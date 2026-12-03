@@ -67,9 +67,11 @@ const {
     },
   },
   // runReviews returns one clean reviewer outcome by default.
-  runReviews: vi.fn(async () => [
-    { name: "code", ok: true, result: cleanResult },
-  ]),
+  runReviews: vi.fn(
+    async (_cfg: { readonly workdir: string }, _l?: unknown, _o?: unknown) => [
+      { name: "code", ok: true, result: cleanResult },
+    ],
+  ),
   state: { merged: false, closed: false },
 }));
 
@@ -367,23 +369,29 @@ describe("handleComment re-review completion gate", () => {
     }
   });
 
-  it("degrades @loupe review to agentic: false when PR head checkout is unavailable", async () => {
+  it("degrades @loupe review to headless in an isolated temp workdir with checkoutValid: false when PR head checkout is unavailable", async () => {
     state.merged = false;
     state.closed = false;
     runReviews.mockClear();
-    runReviews.mockResolvedValueOnce([
-      { name: "code", ok: true, result: cleanResult },
-    ]);
+    let seenWorkdir = "";
+    runReviews.mockImplementationOnce(async (c) => {
+      seenWorkdir = c.workdir;
+      expect(existsSync(seenWorkdir)).toBe(true);
+      return [{ name: "code", ok: true, result: cleanResult }];
+    });
 
     const cfg = eventConfig("@loupe review");
     await handleComment(cfg, logger);
 
+    expect(seenWorkdir).not.toBe(cfg.workdir);
+    expect(existsSync(seenWorkdir)).toBe(false);
     expect(runReviews).toHaveBeenCalledWith(
-      cfg,
+      expect.objectContaining({ workdir: seenWorkdir }),
       logger,
       expect.objectContaining({
         full: true,
         agentic: false,
+        checkoutValid: false,
       }),
     );
   });

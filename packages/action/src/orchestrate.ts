@@ -169,6 +169,12 @@ export type RunReviewsOptions = {
    */
   readonly agentic?: boolean;
   /**
+   * Whether `config.workdir` matches the PR head (default true). When false,
+   * both primary review and verification run headless and worktree-derived
+   * context (skills, call sites, formal specs, verify-command) is skipped.
+   */
+  readonly checkoutValid?: boolean;
+  /**
    * Pre-loaded reviewer profiles from the trusted base-branch checkout, used by
    * `@loupe review` before switching the working tree to the PR head.
    */
@@ -197,13 +203,17 @@ export async function runReviews(
     pullNumber: config.pullNumber,
     harnessName: config.harnessName,
     workdir: config.workdir,
+    checkoutValid: opts.checkoutValid,
     conventionPaths: config.conventionPaths,
     providers: config.providers,
     dirs: config.dirs,
     verify: config.verify,
     whipConfig: config.whipConfig,
     maxTurns: config.maxTurns,
-    verifyCommand: opts.agentic === false ? undefined : config.verifyCommand,
+    verifyCommand:
+      opts.agentic === false || opts.checkoutValid === false
+        ? undefined
+        : config.verifyCommand,
     maxComments: config.maxComments,
     full,
   };

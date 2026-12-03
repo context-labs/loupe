@@ -1950,4 +1950,31 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     expect(api.repos.compareCommits).toHaveBeenCalledTimes(1);
     expect(runCache.deltas.size).toBe(1);
   });
+
+  it("forces headless verification and skips worktree context when checkoutValid is false even if workdir exists", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const { harness, contexts } = fakeHarness({
+      agentic: new Error("must not run agentic when checkoutValid is false"),
+      headless: reviewJson([
+        { path: "svc/a.ts", line: 2, severity: "warning", body: "real bug" },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const produced = await produceReview(
+      request(api, harness, workdir, {
+        agentic: false,
+        checkoutValid: false,
+        skills: ["svc/a.ts"],
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    // Primary review and verify pass must both run headless (agentic: false),
+    // never reading stale base-branch files from workdir.
+    expect(contexts).toHaveLength(2);
+    expect(contexts[0]?.agentic).toBe(false);
+    expect(contexts[1]?.agentic).toBe(false);
+  });
 });

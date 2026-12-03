@@ -787,14 +787,28 @@ export async function handleComment(
         logger,
         config.token,
       );
-      // Reviewer failures are already reported per reviewer by runReviews;
-      // only a setup error reaches the catch below. Outcomes are returned so
-      // main() can surface the run's status even when summary posting throws.
-      outcomes = await runReviews(config, logger, {
-        full: true,
-        agentic: hasPrHead ? undefined : false,
-        prefetchedReviewers,
-      });
+      const fallbackWorkdir = hasPrHead
+        ? undefined
+        : mkdtempSync(join(tmpdir(), "loupe-review-"));
+      try {
+        // Reviewer failures are already reported per reviewer by runReviews;
+        // only a setup error reaches the catch below. Outcomes are returned so
+        // main() can surface the run's status even when summary posting throws.
+        outcomes = await runReviews(
+          fallbackWorkdir ? { ...config, workdir: fallbackWorkdir } : config,
+          logger,
+          {
+            full: true,
+            agentic: hasPrHead ? undefined : false,
+            checkoutValid: hasPrHead,
+            prefetchedReviewers,
+          },
+        );
+      } finally {
+        if (fallbackWorkdir) {
+          rmSync(fallbackWorkdir, { recursive: true, force: true });
+        }
+      }
       if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
       const { data: pr } = await octokit.pulls.get(ref);
       // Apply the same freshness rule as the combined-summary gate (issue #39):
