@@ -11,11 +11,14 @@
  *                  throttled us. A mode-switch retry hits the same provider so
  *                  it is also doomed; suppress it (a backoff retry is a future
  *                  concern).
+ * - "timeout":    the harness subprocess exceeded its wall-clock or stream-idle
+ *                  ceiling and was terminated. Still retryable via the
+ *                  agentic→one-shot fallback.
  * - "unknown":    anything we cannot classify (a crash, a parse failure, a
  *                  transient network blip). Preserves today's behavior: the
  *                  agentic→one-shot fallback still runs.
  */
-export type HarnessErrorKind = "quota" | "rate-limit" | "unknown";
+export type HarnessErrorKind = "quota" | "rate-limit" | "timeout" | "unknown";
 
 /**
  * Every failure from a harness subprocess is wrapped in `HarnessError` so a

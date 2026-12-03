@@ -225,16 +225,31 @@ export function armTimeout(
   const timer = setTimeout(() => {
     killProcessTree(child, "SIGKILL", detached);
     reject(
-      new HarnessError(`${label} timed out after ${HARNESS_TIMEOUT_MS}ms`),
+      new HarnessError(
+        `${label} timed out after ${HARNESS_TIMEOUT_MS}ms`,
+        "timeout",
+      ),
     );
   }, HARNESS_TIMEOUT_MS);
   timer.unref?.();
   return () => clearTimeout(timer);
 }
 
+/** Control handle for `armIdleTimeout`. */
+export type IdleTimerHandle = {
+  readonly touch: () => void;
+  readonly pause: () => void;
+  readonly resume: () => void;
+  readonly clear: () => void;
+};
+
 /**
  * Kill `child` if it emits no output for `idleMs` milliseconds. Calling
  * `touch()` resets the deadline whenever stdout/stderr activity arrives.
+ * Calling `pause()` suspends the idle deadline during silent blocking tools
+ * (such as `whip`'s `subagent` tool, which does not stream inner progress while
+ * the hard wall-clock ceiling remains armed); `touch()` is ignored while paused
+ * until `resume()` re-arms a fresh idle window.
  */
 export function armIdleTimeout(
   child: KillableChild,
@@ -242,19 +257,23 @@ export function armIdleTimeout(
   reject: (err: HarnessError) => void,
   idleMs = HARNESS_IDLE_TIMEOUT_MS,
   detached = false,
-): { readonly touch: () => void; readonly clear: () => void } {
+): IdleTimerHandle {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cleared = false;
+  let paused = false;
   const reset = (): void => {
-    if (cleared) return;
+    if (cleared || paused) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
-      if (cleared) return;
+      if (cleared || paused) return;
       cleared = true;
       timer = undefined;
       killProcessTree(child, "SIGKILL", detached);
       reject(
-        new HarnessError(`${label} stalled with no output for ${idleMs}ms`),
+        new HarnessError(
+          `${label} stalled with no output for ${idleMs}ms`,
+          "timeout",
+        ),
       );
     }, idleMs);
     timer.unref?.();
@@ -262,8 +281,20 @@ export function armIdleTimeout(
   reset();
   return {
     touch: reset,
+    pause: () => {
+      if (cleared) return;
+      paused = true;
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+    },
+    resume: () => {
+      if (cleared || !paused) return;
+      paused = false;
+      reset();
+    },
     clear: () => {
       cleared = true;
+      paused = false;
       if (timer) clearTimeout(timer);
       timer = undefined;
     },
@@ -428,6 +459,7 @@ export function runWhipStreaming(
   args: readonly string[],
   ctx: HarnessContext,
   binary = "whip",
+  idleTimeoutMs = HARNESS_IDLE_TIMEOUT_MS,
 ): Promise<string> {
   const log = ctx.logger.child("whip");
   // Known secrets (resolved credential values handed to the subprocess via env)
@@ -467,11 +499,13 @@ export function runWhipStreaming(
     });
     let settled = false;
     let clearTimer = (): void => {};
-    let idleTimer: { readonly touch: () => void; readonly clear: () => void } =
-      {
-        touch: () => {},
-        clear: () => {},
-      };
+    let idleTimer: IdleTimerHandle = {
+      touch: () => {},
+      pause: () => {},
+      resume: () => {},
+      clear: () => {},
+    };
+    let inFlightSubagents = 0;
     const clearAllTimers = (): void => {
       clearTimer();
       idleTimer.clear();
@@ -493,7 +527,7 @@ export function runWhipStreaming(
       child,
       "whip",
       settleReject,
-      HARNESS_IDLE_TIMEOUT_MS,
+      idleTimeoutMs,
       detached,
     );
     let buffer = ""; // partial NDJSON line
@@ -538,6 +572,10 @@ export function runWhipStreaming(
           }
           break;
         case "tool_start":
+          if (event["name"] === "subagent") {
+            inFlightSubagents += 1;
+            if (inFlightSubagents === 1) idleTimer.pause();
+          }
           log.info("tool call", {
             name: event["name"],
             // args may arrive as a string or an object; scrub a string form so
@@ -552,6 +590,10 @@ export function runWhipStreaming(
           });
           break;
         case "tool_end":
+          if (event["name"] === "subagent" && inFlightSubagents > 0) {
+            inFlightSubagents -= 1;
+            if (inFlightSubagents === 0) idleTimer.resume();
+          }
           log.info("tool result", {
             name: event["name"],
             result:
@@ -753,8 +795,49 @@ export function shouldRetryWithoutCacheKey(
 }
 
 /**
+ * Decide whether a whip failure is an older binary rejecting `-system-file` so
+ * we can fall back to passing `-system` directly on argv.
+ */
+export function shouldRetryWithoutSystemFile(
+  err: unknown,
+  usedSystemFile: boolean,
+): boolean {
+  if (!usedSystemFile) return false;
+  return /flag provided but not defined: -system-file/.test(String(err));
+}
+
+/** Argument list for `whip run`; exported so flag selection is unit-testable. */
+export function buildWhipArgs(opts: {
+  readonly maxTurns: string;
+  readonly systemFile?: string;
+  readonly systemPrompt?: string;
+  readonly model?: string;
+  readonly cacheKey?: string;
+}): string[] {
+  const args = [
+    "run",
+    "--format",
+    "json",
+    "-quiet",
+    "-no-session",
+    "-max-turns",
+    opts.maxTurns,
+  ];
+  if (opts.systemFile) {
+    args.push("-system-file", opts.systemFile);
+  } else if (opts.systemPrompt !== undefined) {
+    args.push("-system", opts.systemPrompt);
+  }
+  if (opts.model) args.push("-m", opts.model);
+  if (opts.cacheKey) args.push("-cache-key", opts.cacheKey);
+  return args;
+}
+
+/**
  * whip (context-labs custom harness): runs `whip run --format json` and streams
- * the event log live. `-system` sets the reviewer/output/headless instructions.
+ * the event log live. `-system-file` passes the reviewer/output/headless
+ * instructions via a temp file (avoiding Linux's 128 KiB MAX_ARG_STRLEN E2BIG
+ * limit on argv), with automatic fallback to `-system` for older whip binaries.
  * By default it self-authenticates from its own local login (~/.whip/); when a
  * `whipConfig` is supplied, loupe writes a throwaway WHIP_HOME config declaring
  * the provider + model panel instead. `-max-turns` caps the tool loop as a
@@ -775,18 +858,6 @@ export function whipHarness(): Harness {
       // diff-only reviews should answer in one turn, capped as a safety net.
       // The agentic cap is configurable (config.json maxTurns / --max-turns).
       const maxTurns = ctx.agentic ? String(ctx.maxTurns ?? 20) : "10";
-      const args = [
-        "run",
-        "--format",
-        "json",
-        "-quiet",
-        "-no-session",
-        "-max-turns",
-        maxTurns,
-        "-system",
-        ctx.systemPrompt,
-      ];
-      if (ctx.model) args.push("-m", ctx.model);
       const whipEnv: Record<string, string> = ctx.whipConfig
         ? materializeWhipHome(ctx.whipConfig, ctx.reasoning)
         : {};
@@ -798,37 +869,55 @@ export function whipHarness(): Harness {
           );
       }
       const runCtx = { ...ctx, env: { ...ctx.env, ...whipEnv } };
-      // Stable cache key → the provider reuses the cached prefix across runs.
-      // Tolerate an older whip that predates the flag: on "flag not defined:
-      // -cache-key", retry without it (caching off, but the review still runs).
-      const withKey = ctx.cacheKey
-        ? [...args, "-cache-key", ctx.cacheKey]
-        : args;
-      const whipHomeDir = whipEnv["WHIP_HOME"];
+      const tempDir =
+        whipEnv["WHIP_HOME"] ?? mkdtempSync(join(tmpdir(), "loupe-whip-"));
+      const systemFilePath = join(tempDir, "system-prompt.txt");
+      let useSystemFile = true;
+      let cacheKey = ctx.cacheKey;
       try {
-        return await runWhipStreaming(withKey, runCtx, binary).catch(
-          (err: unknown) => {
-            // A reviewer that opted out via promptCache:false has cacheKey
-            // undefined, so this never fires for it — no wasted retry.
-            if (shouldRetryWithoutCacheKey(err, ctx.cacheKey)) {
+        writeFileSync(systemFilePath, ctx.systemPrompt, "utf8");
+        // Bounded flag-compatibility retries: at most one downgrade for
+        // `-system-file` (older whip) and one for `-cache-key` (older whip or
+        // strict provider rejecting prompt_cache_key).
+        for (;;) {
+          const args = buildWhipArgs({
+            maxTurns,
+            ...(useSystemFile
+              ? { systemFile: systemFilePath }
+              : { systemPrompt: ctx.systemPrompt }),
+            model: ctx.model,
+            cacheKey,
+          });
+          try {
+            return await runWhipStreaming(args, runCtx, binary);
+          } catch (err: unknown) {
+            if (shouldRetryWithoutSystemFile(err, useSystemFile)) {
+              ctx.logger
+                .child("whip")
+                .warn(
+                  "whip binary does not support -system-file; retrying with -system",
+                );
+              useSystemFile = false;
+              continue;
+            }
+            if (shouldRetryWithoutCacheKey(err, cacheKey)) {
               ctx.logger
                 .child("whip")
                 .warn(
                   "prompt cache key rejected; retrying without it. " +
                     "Set promptCache:false to skip this retry.",
                 );
-              return runWhipStreaming(args, runCtx, binary);
+              cacheKey = undefined;
+              continue;
             }
             throw err;
-          },
-        );
-      } finally {
-        if (whipHomeDir) {
-          try {
-            rmSync(whipHomeDir, { recursive: true, force: true });
-          } catch {
-            // Best-effort temp cleanup.
           }
+        }
+      } finally {
+        try {
+          rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort temp cleanup.
         }
       }
     },

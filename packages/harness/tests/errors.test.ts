@@ -54,7 +54,10 @@ describe("isNonRetryableHarnessError", () => {
     ).toBe(true);
   });
 
-  it("is false for unknown HarnessErrors, bare Errors, and other values", () => {
+  it("is false for timeout and unknown HarnessErrors, bare Errors, and other values", () => {
+    expect(isNonRetryableHarnessError(new HarnessError("t", "timeout"))).toBe(
+      false,
+    );
     expect(isNonRetryableHarnessError(new HarnessError("u", "unknown"))).toBe(
       false,
     );
