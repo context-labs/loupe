@@ -6,7 +6,9 @@ import {
   cleanupStrandedThreads,
   dismissalKey,
   fetchPullContext,
+  fetchPullHistory,
   getLastReviewed,
+  isSelfGraphqlAuthor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   postReview,
@@ -40,6 +42,7 @@ type Thread = {
   path: string;
   line?: number | null;
   isResolved?: boolean;
+  resolvedBy?: string | null;
   viewerCanResolve?: boolean;
   root?: { body: string; login: string; reply?: boolean; url?: string } | null;
 };
@@ -50,6 +53,12 @@ function threadNode(t: Thread) {
     path: t.path,
     line: t.line ?? null,
     isResolved: t.isResolved ?? false,
+    resolvedBy:
+      t.resolvedBy === undefined
+        ? null
+        : t.resolvedBy === null
+          ? null
+          : { login: t.resolvedBy },
     viewerCanResolve: t.viewerCanResolve ?? true,
     comments: {
       nodes: t.root
@@ -1502,5 +1511,150 @@ describe("dismissalKey", () => {
   it("distinguishes different paths and different bodies", () => {
     expect(dismissalKey("a.ts", "same")).not.toBe(dismissalKey("b.ts", "same"));
     expect(dismissalKey("a.ts", "one")).not.toBe(dismissalKey("a.ts", "two"));
+  });
+});
+
+describe("GraphQL bot login matching and bot-vs-human thread resolution", () => {
+  const sha = "a".repeat(40);
+  const marker = `<!-- loupe:code sha=${sha} -->`;
+
+  it("matches GraphQL bare bot login against REST [bot] login", () => {
+    expect(isSelfGraphqlAuthor("github-actions", "github-actions[bot]")).toBe(
+      true,
+    );
+    expect(
+      isSelfGraphqlAuthor("github-actions[bot]", "github-actions[bot]"),
+    ).toBe(true);
+    expect(isSelfGraphqlAuthor("loupe-app", "loupe-app[bot]")).toBe(true);
+    expect(isSelfGraphqlAuthor("alice", "github-actions[bot]")).toBe(false);
+    expect(isSelfGraphqlAuthor(null, "github-actions[bot]")).toBe(false);
+    expect(isSelfGraphqlAuthor(undefined, "github-actions[bot]")).toBe(false);
+  });
+
+  it("resolves prior threads authored by github-actions when token login is github-actions[bot]", async () => {
+    api = octokit({
+      login: "github-actions[bot]",
+      threadPages: [
+        [
+          {
+            id: "t-actions-bot",
+            path: "src/a.ts",
+            root: { body: `finding\n\n${marker}`, login: "github-actions" },
+          },
+          {
+            id: "t-human-quote",
+            path: "src/a.ts",
+            root: { body: `quoting ${marker}`, login: "alice" },
+          },
+        ],
+      ],
+    });
+    api.users.getAuthenticated.mockRejectedValue(
+      new Error("Resource not accessible by integration"),
+    );
+
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: "d".repeat(40),
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+    });
+
+    const resolvedIds = api.graphql.mock.calls
+      .filter(([q]) => (q as string).includes("resolveReviewThread"))
+      .map(([, vars]) => (vars as { threadId: string }).threadId);
+    expect(resolvedIds).toEqual(["t-actions-bot"]);
+  });
+
+  it("excludes bot-resolved supersede threads from listResolvedLoupeFindings while keeping human dismissals", async () => {
+    api = octokit({
+      login: "github-actions[bot]",
+      threadPages: [
+        [
+          {
+            id: "t-bot-superseded",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: true,
+            resolvedBy: "github-actions",
+            root: { body: `stale bug\n\n${marker}`, login: "github-actions" },
+          },
+          {
+            id: "t-human-dismissed",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: true,
+            resolvedBy: "alice",
+            root: {
+              body: `intentional design\n\n${marker}`,
+              login: "github-actions",
+            },
+          },
+          {
+            id: "t-null-resolver",
+            path: "src/c.ts",
+            line: 30,
+            isResolved: true,
+            resolvedBy: null,
+            root: {
+              body: `ghost user dismissal\n\n${marker}`,
+              login: "github-actions",
+            },
+          },
+        ],
+      ],
+    });
+
+    const resolved = await listResolvedLoupeFindings(api as never, ref);
+    expect(resolved.map((r) => r.path)).toEqual(["src/b.ts", "src/c.ts"]);
+    expect(resolved.map((r) => r.body)).toEqual([
+      "intentional design",
+      "ghost user dismissal",
+    ]);
+  });
+});
+
+describe("fetchPullHistory shared incremental lookup", () => {
+  it("reuses one issue-comment fetch across multiple reviewers and lazily caches reviews on miss", async () => {
+    const shaCode = "1".repeat(40);
+    const shaSec = "2".repeat(40);
+    const shaLegacy = "3".repeat(40);
+    api = octokit({
+      issueComments: [
+        {
+          id: 10,
+          body: `summary\n<!-- loupe:summary:code sha=${shaCode} -->\n<!-- loupe:summary:security sha=${shaSec} -->`,
+          user: bot,
+        },
+      ],
+      reviews: [
+        {
+          id: 20,
+          body: `legacy\n<!-- loupe:docs sha=${shaLegacy} -->`,
+          user: bot,
+        },
+      ],
+    });
+
+    const history = await fetchPullHistory(api as never, ref);
+    expect(api.paginate).toHaveBeenCalledTimes(1);
+
+    await expect(
+      getLastReviewed(api as never, ref, "code", history),
+    ).resolves.toEqual({ unknown: false, sha: shaCode });
+    await expect(
+      getLastReviewed(api as never, ref, "security", history),
+    ).resolves.toEqual({ unknown: false, sha: shaSec });
+    // Both hit the prefetched summary comments — no extra paginate calls.
+    expect(api.paginate).toHaveBeenCalledTimes(1);
+
+    // Miss triggers lazy reviews fetch once, and a second miss reuses it.
+    await expect(
+      getLastReviewed(api as never, ref, "docs", history),
+    ).resolves.toEqual({ unknown: false, sha: shaLegacy });
+    await expect(
+      getLastReviewed(api as never, ref, "missing", history),
+    ).resolves.toEqual({ unknown: false });
+    expect(api.paginate).toHaveBeenCalledTimes(2);
   });
 });

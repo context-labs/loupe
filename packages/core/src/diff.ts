@@ -72,13 +72,70 @@ export function renderFileTree(files: readonly DiffFile[]): string {
     .join("\n");
 }
 
-/** Compact text of the diff for the prompt: path headers + patches. */
-export function renderDiff(files: readonly DiffFile[]): string {
-  return files
-    .map((f) =>
-      f.patch
-        ? `### ${f.path}\n${f.patch}`
-        : `### ${f.path}\n(no textual diff — binary or too large)`,
-    )
-    .join("\n\n");
+/** Test / generated / lockfile paths are lower-priority when an inline diff must be budgeted. */
+const LOW_PRIORITY_DIFF_PATH =
+  /(^|\/)(tests?|__tests__|__snapshots__|fixtures?|mocks?|e2e)\/|\.(test|spec|snap|lock|generated\.[a-z]+)\b|\.d\.ts$|\b(package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock)$/i;
+
+/** Compact text of the diff for the prompt: path headers + patches.
+ * When `opts.maxChars` is supplied (inline/fallback prompts), prioritizes
+ * non-test, non-generated files first and appends a concise list of omitted
+ * files instead of blowing the model's context window on huge PRs. */
+export function renderDiff(
+  files: readonly DiffFile[],
+  opts?: { readonly maxChars?: number },
+): string {
+  const formatFile = (f: DiffFile): string =>
+    f.patch
+      ? `### ${f.path}\n${f.patch}`
+      : `### ${f.path}\n(no textual diff — binary or too large)`;
+
+  const maxChars = opts?.maxChars;
+  if (maxChars === undefined || maxChars <= 0) {
+    return files.map(formatFile).join("\n\n");
+  }
+
+  // Keep relative order within each priority tier so small/medium PRs render
+  // identically while huge PRs drop tests/generated files before core source.
+  const ordered = [
+    ...files.filter((f) => !LOW_PRIORITY_DIFF_PATH.test(f.path)),
+    ...files.filter((f) => LOW_PRIORITY_DIFF_PATH.test(f.path)),
+  ];
+
+  const included: string[] = [];
+  const omitted: DiffFile[] = [];
+  let used = 0;
+
+  for (const f of ordered) {
+    const block = formatFile(f);
+    const sepLen = included.length > 0 ? 2 : 0;
+    if (used + sepLen + block.length <= maxChars) {
+      included.push(block);
+      used += sepLen + block.length;
+    } else if (included.length === 0) {
+      // Single giant file: include a truncated prefix so the model still sees
+      // the start of the diff rather than an empty prompt.
+      included.push(
+        `${block.slice(0, Math.max(200, maxChars - 80))}\n... (truncated to inline diff budget)`,
+      );
+      used = maxChars;
+    } else {
+      omitted.push(f);
+    }
+  }
+
+  if (omitted.length === 0) return included.join("\n\n");
+
+  const summary = omitted
+    .slice(0, 40)
+    .map((f) => {
+      const { added, removed } = patchStats(f.patch);
+      return `- ${f.path}${f.patch ? ` (+${added} −${removed})` : " (binary/too large)"}`;
+    })
+    .join("\n");
+  const more =
+    omitted.length > 40 ? `\n- ... and ${omitted.length - 40} more` : "";
+  included.push(
+    `(${omitted.length} additional file${omitted.length === 1 ? "" : "s"} omitted from inline diff due to size budget:\n${summary}${more})`,
+  );
+  return included.join("\n\n");
 }

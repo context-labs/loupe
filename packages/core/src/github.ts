@@ -162,6 +162,51 @@ export function getSelfLogin(octokit: Octokit): Promise<string> {
 }
 
 /**
+ * Match a GraphQL `author.login` or `resolvedBy.login` against `getSelfLogin`.
+ * REST returns `"<slug>[bot]"` for GitHub App and Actions tokens while GraphQL
+ * omits the `[bot]` suffix and returns `"<slug>"`.
+ */
+export function isSelfGraphqlAuthor(
+  login: string | null | undefined,
+  self: string,
+): boolean {
+  if (!login) return false;
+  if (login === self) return true;
+  return self.endsWith("[bot]") && login === self.slice(0, -"[bot]".length);
+}
+
+/**
+ * Shared PR comment/review history fetched once per orchestrator run so
+ * concurrent reviewers avoid N redundant paginated `listComments` /
+ * `listReviews` walks during incremental `getLastReviewed` lookups.
+ */
+export type PullHistory = {
+  readonly self: string;
+  readonly issueComments: readonly {
+    readonly user?: { readonly login?: string } | null;
+    readonly body?: string | null;
+  }[];
+  /** Lazily loaded only when a reviewer has no marker in issue comments. */
+  reviews?: Promise<
+    readonly {
+      readonly user?: { readonly login?: string } | null;
+      readonly body?: string | null;
+    }[]
+  >;
+};
+
+export async function fetchPullHistory(
+  octokit: Octokit,
+  ref: PullRef,
+): Promise<PullHistory> {
+  const [self, issueComments] = await Promise.all([
+    getSelfLogin(octokit),
+    listIssueComments(octokit, ref),
+  ]);
+  return { self, issueComments };
+}
+
+/**
  * What we know about this reviewer's previous review of the PR. `unknown`
  * means the lookup itself failed, which is different from "no prior review":
  * the caller must then do a full review without touching prior comments.
@@ -178,10 +223,13 @@ export async function getLastReviewed(
   octokit: Octokit,
   ref: PullRef,
   reviewerName: string | undefined,
+  prefetchedHistory?: PullHistory,
 ): Promise<LastReviewed> {
   try {
-    const self = await getSelfLogin(octokit);
-    const comments = await listIssueComments(octokit, ref);
+    const self = prefetchedHistory?.self ?? (await getSelfLogin(octokit));
+    const comments = prefetchedHistory
+      ? [...prefetchedHistory.issueComments]
+      : await listIssueComments(octokit, ref);
     for (const comment of comments.reverse()) {
       if (comment.user?.login !== self) continue;
       const sha = shaFromMarker(
@@ -191,12 +239,25 @@ export async function getLastReviewed(
       if (sha) return { unknown: false, sha };
     }
 
-    const reviews = await octokit.paginate(
-      octokit.pulls.listReviews,
-      { ...ref, per_page: 100 },
-      capPages(),
-    );
-    for (const review of reviews.reverse()) {
+    let reviews: readonly {
+      readonly user?: { readonly login?: string } | null;
+      readonly body?: string | null;
+    }[];
+    if (prefetchedHistory) {
+      prefetchedHistory.reviews ??= octokit.paginate(
+        octokit.pulls.listReviews,
+        { ...ref, per_page: 100 },
+        capPages(),
+      );
+      reviews = [...(await prefetchedHistory.reviews)];
+    } else {
+      reviews = await octokit.paginate(
+        octokit.pulls.listReviews,
+        { ...ref, per_page: 100 },
+        capPages(),
+      );
+    }
+    for (const review of [...reviews].reverse()) {
       if (review.user?.login !== self) continue;
       const sha = shaFromMarker(review.body, markerPrefix(reviewerName));
       if (sha) return { unknown: false, sha };
@@ -406,6 +467,7 @@ type ReviewThreadsPage = {
           path: string;
           line: number | null;
           isResolved: boolean;
+          resolvedBy?: { login: string } | null;
           viewerCanResolve: boolean;
           comments: {
             nodes: ReadonlyArray<{
@@ -432,6 +494,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           path
           line
           isResolved
+          resolvedBy { login }
           viewerCanResolve
           comments(first: 10) {
             nodes { body url author { login } replyTo { id } }
@@ -487,12 +550,20 @@ async function listLoupeFindingsByResolution(
     const conn = page.repository.pullRequest.reviewThreads;
     for (const thread of conn.nodes) {
       if (!thread || thread.isResolved !== resolved) continue;
+      // Threads loupe itself resolved during prior-comment supersede cleanup
+      // are not human dismissals; treating them as dismissed would silently
+      // suppress unfixed findings on subsequent commits (formal/thread-lifecycle).
+      if (resolved && isSelfGraphqlAuthor(thread.resolvedBy?.login, self)) {
+        continue;
+      }
       const root = thread.comments.nodes[0];
-      const rootAuthor = root?.author?.login;
-      const authoredBySelf =
-        rootAuthor === self ||
-        (self === "github-actions[bot]" && rootAuthor === "github-actions");
-      if (!root || root.replyTo || !authoredBySelf) continue;
+      if (
+        !root ||
+        root.replyTo ||
+        !isSelfGraphqlAuthor(root.author?.login, self)
+      ) {
+        continue;
+      }
       const marker = parseFindingMarker(root.body);
       if (!marker) continue;
       if (reviewers && !reviewers.has(marker.reviewer)) continue;
@@ -506,10 +577,7 @@ async function listLoupeFindingsByResolution(
       for (const c of thread.comments.nodes.slice(1)) {
         if (!c) continue;
         const author = c.author?.login ?? "unknown";
-        const isSelf =
-          author === self ||
-          (self === "github-actions[bot]" && author === "github-actions");
-        if (isSelf) continue;
+        if (isSelfGraphqlAuthor(author, self)) continue;
         const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
         if (text) replies.push({ author, body: text });
       }
@@ -620,7 +688,13 @@ async function snapshotPriorComments(
       for (const t of conn.nodes) {
         if (!t || t.isResolved || (scope && !scope(t.path))) continue;
         const root = t.comments.nodes[0];
-        if (!root || root.replyTo || root.author?.login !== self) continue;
+        if (
+          !root ||
+          root.replyTo ||
+          !isSelfGraphqlAuthor(root.author?.login, self)
+        ) {
+          continue;
+        }
         if (!root.body.includes(prefix)) continue;
         if (!t.viewerCanResolve) {
           logger.warn("Cannot resolve a prior loupe thread; leaving it open", {

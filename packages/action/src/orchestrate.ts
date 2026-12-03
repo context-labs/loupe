@@ -1,9 +1,11 @@
 import {
   checkPrOpen,
   checkPublishable,
+  createReviewRunCache,
   dedupeFindings,
   fetchConventions,
   fetchPullContext,
+  fetchPullHistory,
   listResolvedLoupeFindings,
   makeOctokit,
   postIssueComment,
@@ -12,6 +14,7 @@ import {
   type OpenLoupeFinding,
   type ProducedReview,
   type PullContext,
+  type PullHistory,
   type ReviewDiagnostics,
   type ReviewResult,
   type ReviewerFindings,
@@ -280,57 +283,75 @@ export async function runReviews(
   }
   let prefetchedPull: PullContext | undefined;
   let prefetchedResolved: readonly OpenLoupeFinding[] | undefined;
+  let prefetchedHistory: PullHistory | undefined;
+  const runCache =
+    typeof createReviewRunCache === "function"
+      ? createReviewRunCache()
+      : undefined;
   const prefetchedConventions = new Map<
     string,
     { readonly text: string; readonly found: readonly string[] }
   >();
   if (typeof fetchPullContext === "function") {
-    const [pullResult, resolvedResult, convEntries] = await Promise.all([
-      fetchPullContext(sharedOctokit, ref).catch((err: unknown) => {
-        logger.warn(
-          "Shared PR context prefetch failed; falling back per reviewer",
-          {
-            error: err instanceof Error ? err.message : String(err),
-          },
-        );
-        return undefined;
-      }),
-      typeof listResolvedLoupeFindings === "function"
-        ? listResolvedLoupeFindings(sharedOctokit, ref).catch(
-            (err: unknown) => {
-              logger.warn(
-                "Could not prefetch resolved threads; continuing without",
-                {
-                  error: err instanceof Error ? err.message : String(err),
-                },
-              );
-              return undefined;
+    const [pullResult, resolvedResult, historyResult, convEntries] =
+      await Promise.all([
+        fetchPullContext(sharedOctokit, ref).catch((err: unknown) => {
+          logger.warn(
+            "Shared PR context prefetch failed; falling back per reviewer",
+            {
+              error: err instanceof Error ? err.message : String(err),
             },
-          )
-        : Promise.resolve(undefined),
-      typeof fetchConventions === "function"
-        ? Promise.all(
-            [...conventionKeys.entries()].map(async ([key, paths]) => {
-              const conv = await fetchConventions(
-                sharedOctokit,
-                ref,
-                paths,
-              ).catch((err: unknown) => {
+          );
+          return undefined;
+        }),
+        typeof listResolvedLoupeFindings === "function"
+          ? listResolvedLoupeFindings(sharedOctokit, ref).catch(
+              (err: unknown) => {
                 logger.warn(
-                  "Shared conventions prefetch failed; falling back per reviewer",
+                  "Could not prefetch resolved threads; continuing without",
                   {
                     error: err instanceof Error ? err.message : String(err),
                   },
                 );
                 return undefined;
-              });
-              return [key, conv] as const;
-            }),
-          )
-        : Promise.resolve([]),
-    ]);
+              },
+            )
+          : Promise.resolve(undefined),
+        !full && typeof fetchPullHistory === "function"
+          ? fetchPullHistory(sharedOctokit, ref).catch((err: unknown) => {
+              logger.warn(
+                "Shared PR history prefetch failed; falling back per reviewer",
+                {
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+              return undefined;
+            })
+          : Promise.resolve(undefined),
+        typeof fetchConventions === "function"
+          ? Promise.all(
+              [...conventionKeys.entries()].map(async ([key, paths]) => {
+                const conv = await fetchConventions(
+                  sharedOctokit,
+                  ref,
+                  paths,
+                ).catch((err: unknown) => {
+                  logger.warn(
+                    "Shared conventions prefetch failed; falling back per reviewer",
+                    {
+                      error: err instanceof Error ? err.message : String(err),
+                    },
+                  );
+                  return undefined;
+                });
+                return [key, conv] as const;
+              }),
+            )
+          : Promise.resolve([]),
+      ]);
     prefetchedPull = pullResult;
     prefetchedResolved = resolvedResult;
+    prefetchedHistory = historyResult;
     for (const [key, conv] of convEntries) {
       if (conv) prefetchedConventions.set(key, conv);
     }
@@ -356,6 +377,8 @@ export async function runReviews(
         prefetchedPull,
         prefetchedConventions: prefetchedConventions.get(convKey),
         prefetchedResolved,
+        prefetchedHistory,
+        runCache,
       },
     };
   }

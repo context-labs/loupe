@@ -9,6 +9,7 @@ import {
   type Finding,
   type Note,
   type ReviewOutput,
+  type Severity,
 } from "./types";
 
 /**
@@ -174,7 +175,11 @@ export function parseReviewOutput(stdout: string): ParsedReview {
   };
 }
 
-export type Verdict = { readonly real: boolean; readonly reason?: string };
+export type Verdict = {
+  readonly real: boolean;
+  readonly reason?: string;
+  readonly severity?: Severity;
+};
 
 /**
  * The verification pass result. `valid` is true only when the output carries
@@ -210,7 +215,13 @@ export function parseVerification(
   for (const v of result.data.verdicts) {
     if (v.index >= expectedCount) reasons.push(`index ${v.index} out of range`);
     else if (verdicts.has(v.index)) reasons.push(`duplicate index ${v.index}`);
-    else verdicts.set(v.index, { real: v.real, reason: v.reason });
+    else {
+      verdicts.set(v.index, {
+        real: v.real,
+        reason: v.reason,
+        ...(v.severity ? { severity: v.severity } : {}),
+      });
+    }
   }
   for (let i = 0; i < expectedCount; i++) {
     if (!verdicts.has(i)) reasons.push(`missing verdict for #${i}`);

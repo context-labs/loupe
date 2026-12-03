@@ -12,6 +12,9 @@ const {
   updateIssueComment,
   pullsGet,
   getCollaboratorPermissionLevel,
+  listOpenLoupeFindings,
+  removeDiffFile,
+  harnessReview,
   runReviews,
   state,
   cleanResult,
@@ -27,6 +30,9 @@ const {
   pullsGet: vi.fn(async () => ({
     data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
   })),
+  listOpenLoupeFindings: vi.fn(async () => []),
+  removeDiffFile: vi.fn(),
+  harnessReview: vi.fn(async () => "Looks safe."),
   // A full ReviewResult so renderReviewCompletion's outcomeLine can read
   // inline/diagnostics without crashing.
   cleanResult: {
@@ -81,7 +87,10 @@ vi.mock("@loupe/core", () => ({
   })),
   buildChatSystemPrompt: vi.fn(() => ""),
   buildChatUserPrompt: vi.fn(() => ""),
-  listOpenLoupeFindings: vi.fn(async () => []),
+  listOpenLoupeFindings,
+  writeDiffFile: vi.fn(() => "/tmp/loupe-diff-test/pr.diff"),
+  removeDiffFile,
+  checkPrOpen: vi.fn(async () => ({ open: true as const })),
 }));
 vi.mock("@loupe/credentials", () => ({
   resolveCredentials: vi.fn(async () => ({})),
@@ -91,7 +100,7 @@ vi.mock("@loupe/harness", () => ({
     name: "fake",
     credentialKeys: [],
     available: async () => true,
-    review: vi.fn(),
+    review: harnessReview,
   })),
 }));
 vi.mock("../src/orchestrate", () => ({
@@ -289,5 +298,67 @@ describe("handleComment author authorization gate", () => {
     expect(postIssueComment).not.toHaveBeenCalled();
     expect(updateIssueComment).not.toHaveBeenCalled();
     expect(runReviews).not.toHaveBeenCalled();
+  });
+});
+
+describe("handleComment @loupe fix and chat guards", () => {
+  it("refuses @loupe fix immediately when the PR is already merged", async () => {
+    state.merged = true;
+    state.closed = true;
+    postIssueComment.mockClear();
+    updateIssueComment.mockClear();
+    listOpenLoupeFindings.mockClear();
+    harnessReview.mockClear();
+
+    await handleComment(eventConfig("@loupe fix"), logger);
+
+    expect(postIssueComment).toHaveBeenCalledTimes(1);
+    expect(updateIssueComment).toHaveBeenCalledTimes(1);
+    expect(updateIssueComment.mock.calls[0]![3]).toContain(
+      "PR is no longer open",
+    );
+    expect(listOpenLoupeFindings).not.toHaveBeenCalled();
+    expect(harnessReview).not.toHaveBeenCalled();
+  });
+
+  it("refuses @loupe fix <instruction> immediately when the PR is closed", async () => {
+    state.merged = false;
+    state.closed = true;
+    postIssueComment.mockClear();
+    updateIssueComment.mockClear();
+    harnessReview.mockClear();
+
+    await handleComment(eventConfig("@loupe fix rename foo"), logger);
+
+    expect(updateIssueComment).toHaveBeenCalledTimes(1);
+    expect(updateIssueComment.mock.calls[0]![3]).toContain(
+      "PR is no longer open",
+    );
+    expect(harnessReview).not.toHaveBeenCalled();
+  });
+
+  it("falls back to headless mode and cleans up diff files for @loupe <question> without a matching checkout", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    removeDiffFile.mockClear();
+    harnessReview.mockClear();
+    harnessReview.mockResolvedValueOnce("Yes, the retry loop is bounded.");
+
+    const cfg = {
+      ...eventConfig("@loupe is the retry loop safe?"),
+      workdir: "/nonexistent/loupe-chat-dir",
+    };
+    await handleComment(cfg, logger);
+
+    expect(harnessReview).toHaveBeenCalledWith(
+      expect.objectContaining({ agentic: false, maxTurns: 10 }),
+    );
+    expect(postIssueComment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "Yes, the retry loop is bounded.",
+    );
+    expect(removeDiffFile).toHaveBeenCalledTimes(1);
   });
 });
