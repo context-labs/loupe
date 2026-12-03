@@ -84,7 +84,7 @@ Policy `priorComments`, default `resolve`:
 
 | Policy    | Effect on this reviewer's earlier threads                                                                                                                                        |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolve` | Thread is resolved (visible under "Show resolved"). Future runs suppress matching findings (exact or same-path ±15 lines with trigram similarity ≥ 0.45) and pass human replies on resolved threads as fenced context. Threads the token cannot resolve are left open with a warning. |
+| `resolve` | Thread is resolved for cleanup/history retention (visible under "Show resolved"). Threads resolved by loupe itself, another bot, or an unattributed actor do **not** suppress future findings. Only threads resolved by an attributable human suppress future matching findings (exact `dismissalKey` or same-path ±15 lines with trigram similarity ≥ 0.45) and pass replies as fenced context. Threads the token cannot resolve are left open with a warning. |
 | `delete`  | Comment is deleted.                                                                                                                                                              |
 | `keep`    | Nothing is touched. New comments accumulate.                                                                                                                                     |
 

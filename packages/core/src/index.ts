@@ -29,6 +29,7 @@ import {
   fetchConventions,
   fetchPullContext,
   getLastReviewed,
+  isBotLogin,
   listResolvedLoupeFindings,
   normalizeFindingBody,
   postReview,
@@ -596,10 +597,21 @@ const MAX_PRIOR_DISCUSSIONS = 15;
 const MAX_PRIOR_DISCUSSIONS_CHARS = 4_000;
 
 /**
- * True when a candidate finding matches a resolved Loupe thread either by
+ * Defense-in-depth guard for callers passing resolved threads into dismissal
+ * matching or prompt rendering: reject threads explicitly attributed to a bot
+ * or an empty/unattributed resolver.
+ */
+function isEligibleDismissal(r: OpenLoupeFinding): boolean {
+  if (r.resolvedBy === undefined) return true;
+  return Boolean(r.resolvedBy) && !isBotLogin(r.resolvedBy);
+}
+
+/**
+ * True when a candidate finding matches a human-resolved Loupe thread either by
  * exact normalized text (`dismissalKey`) OR semantically: same file, within
  * ±15 lines, and high trigram similarity (`>= 0.45`). Handles LLM rewordings
- * across re-reviews so dismissed issues stay dismissed.
+ * across re-reviews so human-dismissed issues stay dismissed without letting
+ * bot-auto-resolved cleanup threads suppress later findings.
  */
 export function isDismissedFinding(
   finding: {
@@ -612,6 +624,7 @@ export function isDismissedFinding(
   const key = dismissalKey(finding.path, finding.body);
   const norm = normalizeFindingBody(finding.body);
   for (const r of resolved) {
+    if (!isEligibleDismissal(r)) continue;
     if (r.path !== finding.path) continue;
     if (dismissalKey(r.path, r.body) === key) return true;
     if (
@@ -627,8 +640,8 @@ export function isDismissedFinding(
 }
 
 /**
- * Render prior resolved Loupe threads (prioritizing threads with human replies)
- * into a compact context block for the reviewer and verifier prompts.
+ * Render prior human-resolved Loupe threads (prioritizing threads with human
+ * replies) into a compact context block for the reviewer and verifier prompts.
  */
 export function renderPriorDiscussions(
   resolved: readonly OpenLoupeFinding[],
@@ -636,9 +649,10 @@ export function renderPriorDiscussions(
 ): string {
   const filtered = resolved.filter(
     (r) =>
-      (r.replies && r.replies.length > 0) ||
-      !scopePaths ||
-      scopePaths.has(r.path),
+      isEligibleDismissal(r) &&
+      ((r.replies && r.replies.length > 0) ||
+        !scopePaths ||
+        scopePaths.has(r.path)),
   );
   if (filtered.length === 0) return "";
   // Prioritize threads where a human actually replied explaining why they resolved it.
