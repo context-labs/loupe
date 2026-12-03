@@ -127,11 +127,20 @@ export function severityRank(severity: Severity): number {
   return SEVERITY_RANK[severity];
 }
 
+/** Optional severity calibration from the verification pass (downgrade-only). */
+const optionalSeveritySchema = z
+  .string()
+  .optional()
+  .transform((s): Severity | undefined =>
+    s ? SEVERITY_ALIASES[s.toLowerCase().trim()] : undefined,
+  );
+
 /** One verdict from the verification pass, keyed by finding index. */
 export const verdictSchema = z.object({
   index: z.coerce.number().int().nonnegative(),
   real: z.boolean(),
   reason: z.string().optional(),
+  severity: optionalSeveritySchema,
 });
 export const verificationSchema = z.object({
   verdicts: z.array(verdictSchema).default([]),

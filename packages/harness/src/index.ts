@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -161,6 +161,17 @@ const HARNESS_TIMEOUT_MS = (() => {
 })();
 
 /**
+ * Ceiling on continuous silence (no stdout/stderr bytes at all) from a
+ * streaming harness subprocess, so a wedged upstream stream fails fast
+ * instead of burning the full 15-minute wall-clock timeout. Overridable via
+ * LOUPE_HARNESS_IDLE_TIMEOUT_MS; default 5 minutes.
+ */
+const HARNESS_IDLE_TIMEOUT_MS = (() => {
+  const raw = Number(process.env["LOUPE_HARNESS_IDLE_TIMEOUT_MS"]);
+  return Number.isFinite(raw) && raw > 0 ? raw : 5 * 60_000;
+})();
+
+/**
  * Kill `child` if it outlives the timeout and reject with a classifiable error.
  * Returns a clear() the caller invokes on normal completion. A post-kill
  * `close`/`error` that rejects again is a harmless no-op on a settled promise.
@@ -178,6 +189,37 @@ export function armTimeout(
   }, HARNESS_TIMEOUT_MS);
   timer.unref?.();
   return () => clearTimeout(timer);
+}
+
+/**
+ * Kill `child` if it emits no output for `idleMs` milliseconds. Calling
+ * `touch()` resets the deadline whenever stdout/stderr activity arrives.
+ */
+export function armIdleTimeout(
+  child: Pick<ChildProcess, "kill">,
+  label: string,
+  reject: (err: HarnessError) => void,
+  idleMs = HARNESS_IDLE_TIMEOUT_MS,
+): { readonly touch: () => void; readonly clear: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reset = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(
+        new HarnessError(`${label} stalled with no output for ${idleMs}ms`),
+      );
+    }, idleMs);
+    timer.unref?.();
+  };
+  reset();
+  return {
+    touch: reset,
+    clear: () => {
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+    },
+  };
 }
 
 function commandExists(cmd: string): Promise<boolean> {
@@ -361,6 +403,11 @@ export function runWhipStreaming(
       env: childEnv(ctx.env),
     });
     const clearTimer = armTimeout(child, "whip", reject);
+    const idleTimer = armIdleTimeout(child, "whip", reject);
+    const clearAllTimers = (): void => {
+      clearTimer();
+      idleTimer.clear();
+    };
     let buffer = ""; // partial NDJSON line
     let text = ""; // accumulated assistant reply
     let logged = 0; // chars already flushed to the log
@@ -431,6 +478,9 @@ export function runWhipStreaming(
               : text;
           break;
         case "error": {
+          clearAllTimers();
+          child.kill("SIGKILL");
+          child.unref?.();
           // The error payload can echo provider responses or the agent's own
           // text, which may carry a known secret; this message reaches a PR
           // failure comment, so it is scrubbed like every other egress copy.
@@ -444,22 +494,24 @@ export function runWhipStreaming(
     };
 
     child.stdout.on("data", (d: Buffer) => {
+      idleTimer.touch();
       buffer += d.toString();
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) handle(line);
     });
     child.stderr.on("data", (d: Buffer) => {
+      idleTimer.touch();
       const chunk = d.toString();
       stderr += chunk;
       log.debug(chunk.trimEnd());
     });
     child.on("error", (e) => {
-      clearTimer();
+      clearAllTimers();
       reject(new HarnessError(e instanceof Error ? e.message : String(e)));
     });
     child.on("close", (code) => {
-      clearTimer();
+      clearAllTimers();
       if (buffer.trim()) handle(buffer);
       const out = final ?? text;
       log.debug("Harness exited", { code, replyChars: out.length });
@@ -657,20 +709,33 @@ export function whipHarness(): Harness {
       const withKey = ctx.cacheKey
         ? [...args, "-cache-key", ctx.cacheKey]
         : args;
-      return runWhipStreaming(withKey, runCtx, binary).catch((err: unknown) => {
-        // A reviewer that opted out via promptCache:false has cacheKey
-        // undefined, so this never fires for it — no wasted retry.
-        if (shouldRetryWithoutCacheKey(err, ctx.cacheKey)) {
-          ctx.logger
-            .child("whip")
-            .warn(
-              "prompt cache key rejected; retrying without it. " +
-                "Set promptCache:false to skip this retry.",
-            );
-          return runWhipStreaming(args, runCtx, binary);
+      const whipHomeDir = whipEnv["WHIP_HOME"];
+      try {
+        return await runWhipStreaming(withKey, runCtx, binary).catch(
+          (err: unknown) => {
+            // A reviewer that opted out via promptCache:false has cacheKey
+            // undefined, so this never fires for it — no wasted retry.
+            if (shouldRetryWithoutCacheKey(err, ctx.cacheKey)) {
+              ctx.logger
+                .child("whip")
+                .warn(
+                  "prompt cache key rejected; retrying without it. " +
+                    "Set promptCache:false to skip this retry.",
+                );
+              return runWhipStreaming(args, runCtx, binary);
+            }
+            throw err;
+          },
+        );
+      } finally {
+        if (whipHomeDir) {
+          try {
+            rmSync(whipHomeDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort temp cleanup.
+          }
         }
-        throw err;
-      });
+      }
     },
   };
 }

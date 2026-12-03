@@ -1,5 +1,7 @@
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   buildChatSystemPrompt,
@@ -7,11 +9,14 @@ import {
   buildFixFindingsUserPrompt,
   buildFixSystemPrompt,
   buildFixUserPrompt,
+  checkPrOpen,
   fetchPullContext,
   listOpenLoupeFindings,
   makeOctokit,
   postIssueComment,
+  removeDiffFile,
   updateIssueComment,
+  writeDiffFile,
   type OpenLoupeFinding,
   type PullRef,
   type ReviewResult,
@@ -138,6 +143,174 @@ function git(cwd: string, args: readonly string[]): string {
   return res.status === 0 ? res.stdout.trim() : "";
 }
 
+const FIX_VERIFY_TIMEOUT_MS = 180_000;
+const FIX_VERIFY_MAX_CHARS = 6_000;
+
+/**
+ * Non-secret environment variables forwarded to `verifyCommand`. In GitHub
+ * Actions, `GITHUB_TOKEN` (with `contents: write`) and provider API keys live
+ * in `process.env`; running repo test/typecheck scripts with a safelisted env
+ * prevents PR-branch code from reading workflow secrets.
+ */
+const VERIFY_ENV_SAFELIST = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "SHELL",
+  "USER",
+  "CI",
+  "NODE_OPTIONS",
+  "BUN_INSTALL",
+  "GOPATH",
+  "GOROOT",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+] as const;
+
+function verifyEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of VERIFY_ENV_SAFELIST) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+/** Run the trusted base-workflow verifyCommand after `@loupe fix` edits files. */
+export function runFixVerify(
+  cwd: string,
+  cmd: string,
+  token: string,
+  timeoutMs = FIX_VERIFY_TIMEOUT_MS,
+): Promise<{ readonly ok: boolean; readonly output: string }> {
+  return new Promise((resolve) => {
+    const detached = process.platform !== "win32";
+    const child = spawn(cmd, {
+      cwd,
+      env: verifyEnv(),
+      shell: true,
+      detached,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let settled = false;
+    const finish = (result: {
+      readonly ok: boolean;
+      readonly output: string;
+    }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const killTree = (signal: NodeJS.Signals): void => {
+      if (detached && child.pid) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // Process group already exited; fall through to direct kill.
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Already exited.
+      }
+    };
+    const append = (chunk: Buffer): void => {
+      if (out.length < 2 * 1024 * 1024) out += chunk.toString("utf8");
+    };
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
+    const timer = setTimeout(() => {
+      killTree("SIGTERM");
+      setTimeout(() => killTree("SIGKILL"), 2_000).unref();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      finish({
+        ok: false,
+        output: `verifyCommand timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    timer.unref();
+    child.on("error", (err) => {
+      finish({
+        ok: false,
+        output: err.message.replaceAll(token, "[REDACTED]"),
+      });
+    });
+    child.on("close", (code) => {
+      finish({
+        ok: code === 0,
+        output: out
+          .trim()
+          .slice(-FIX_VERIFY_MAX_CHARS)
+          .replaceAll(token, "[REDACTED]"),
+      });
+    });
+  });
+}
+
+/**
+ * Ensure `cwd` is checked out at `headSha` before running agentic `@loupe`
+ * Q&A. On `issue_comment` events, `actions/checkout` defaults to the base
+ * branch; fetching `pull/<n>/head` (works for forks too) ensures the agent
+ * reads the PR's actual code instead of stale base-branch files.
+ */
+function checkoutPrHeadForRead(
+  cwd: string,
+  pullNumber: number,
+  headSha: string,
+  logger: Logger,
+): boolean {
+  if (!existsSync(cwd)) return false;
+  const current = git(cwd, ["rev-parse", "HEAD"]);
+  if (current === headSha) return true;
+  if (!current) return false;
+  const fetched = spawnSync(
+    "git",
+    ["fetch", "--depth=1", "origin", `pull/${pullNumber}/head`],
+    { cwd, encoding: "utf8" },
+  );
+  if (fetched.status !== 0) {
+    logger.warn("Could not fetch PR head for agentic chat; using inline diff", {
+      pullNumber,
+      stderr: fetched.stderr.trim().slice(0, 300),
+    });
+    return false;
+  }
+  const checkedOut = spawnSync("git", ["checkout", "--detach", headSha], {
+    cwd,
+    encoding: "utf8",
+  });
+  if (checkedOut.status !== 0) {
+    logger.warn(
+      "Could not checkout PR head for agentic chat; using inline diff",
+      {
+        pullNumber,
+        stderr: checkedOut.stderr.trim().slice(0, 300),
+      },
+    );
+    return false;
+  }
+  return true;
+}
+
 /**
  * `@loupe fix`: check out the PR branch, let the agentic harness make the
  * requested change, then commit and push it back to the PR. Refuses on forks
@@ -153,6 +326,14 @@ async function runFix(
   expectedHead?: string,
 ): Promise<void> {
   const { data: pr } = await octokit.pulls.get(ref);
+  if (pr.merged || pr.state === "closed") {
+    await postIssueComment(
+      octokit,
+      ref,
+      "⏸️ This PR is no longer open, so I did not apply or push a fix.",
+    );
+    return;
+  }
   if (expectedHead && pr.head.sha !== expectedHead) {
     throw new Error(
       "The PR changed while findings were being collected. Please run `@loupe fix` again.",
@@ -194,31 +375,94 @@ async function runFix(
     config.providers,
   );
   const pull = await fetchPullContext(octokit, ref);
-  logger.info("Fix: running agentic harness", { chars: instruction.length });
-  await harness.review({
-    systemPrompt: buildFixSystemPrompt(),
-    userPrompt: findings
-      ? buildFixFindingsUserPrompt(findings, pull.files)
-      : buildFixUserPrompt(instruction, pull.files),
-    model: config.model,
-    agentic: true,
-    workdir: cwd,
-    env,
-    whipConfig: config.whipConfig,
-    maxTurns: config.maxTurns,
-    reasoning: config.reasoning,
-    cacheKey:
-      config.promptCache !== false
-        ? `loupe/${config.owner}/${config.repo}/fix`
-        : undefined,
-    logger,
-  });
+  const diffPath = writeDiffFile(pull.files, logger);
+  let verifyNote = "";
+  try {
+    logger.info("Fix: running agentic harness", { chars: instruction.length });
+    await harness.review({
+      systemPrompt: buildFixSystemPrompt(),
+      userPrompt: findings
+        ? buildFixFindingsUserPrompt(findings, pull.files, { diffPath })
+        : buildFixUserPrompt(instruction, pull.files, { diffPath }),
+      model: config.model,
+      agentic: true,
+      workdir: cwd,
+      env,
+      whipConfig: config.whipConfig,
+      maxTurns: config.maxTurns,
+      reasoning: config.reasoning,
+      cacheKey:
+        config.promptCache !== false
+          ? `loupe/${config.owner}/${config.repo}/fix`
+          : undefined,
+      logger,
+    });
+
+    if (!git(cwd, ["status", "--porcelain"])) {
+      await postIssueComment(
+        octokit,
+        ref,
+        "I looked at it but didn't make any changes — nothing to fix, or I wasn't sure how.",
+      );
+      return;
+    }
+
+    // If the repo workflow supplies a trusted verifyCommand, run it after the
+    // edit; on failure give the agent one repair pass with the diagnostics.
+    if (config.verifyCommand) {
+      let check = await runFixVerify(cwd, config.verifyCommand, config.token);
+      if (!check.ok) {
+        logger.info("Fix verifyCommand failed; running one repair pass", {
+          cmd: config.verifyCommand,
+        });
+        await harness.review({
+          systemPrompt: buildFixSystemPrompt(),
+          userPrompt: [
+            `The verification command (\`${config.verifyCommand}\`) failed after your edit. Fix the errors below without undoing the requested fix:`,
+            "```",
+            check.output || "(no output)",
+            "```",
+          ].join("\n\n"),
+          model: config.model,
+          agentic: true,
+          workdir: cwd,
+          env,
+          whipConfig: config.whipConfig,
+          maxTurns: Math.min(config.maxTurns ?? 10, 8),
+          reasoning: config.reasoning,
+          cacheKey:
+            config.promptCache !== false
+              ? `loupe/${config.owner}/${config.repo}/fix`
+              : undefined,
+          logger,
+        });
+        check = await runFixVerify(cwd, config.verifyCommand, config.token);
+      }
+      verifyNote = check.ok
+        ? " (`verify-command` passed)"
+        : " (⚠️ `verify-command` still reported errors — check CI)";
+    }
+  } finally {
+    removeDiffFile(diffPath);
+  }
 
   if (!git(cwd, ["status", "--porcelain"])) {
     await postIssueComment(
       octokit,
       ref,
       "I looked at it but didn't make any changes — nothing to fix, or I wasn't sure how.",
+    );
+    return;
+  }
+
+  const open = await checkPrOpen(octokit, ref).catch(
+    () => ({ open: true }) as const,
+  );
+  if (!open.open) {
+    await postIssueComment(
+      octokit,
+      ref,
+      `⏸️ The PR ${open.reason} while I was working, so I did not push the fix.`,
     );
     return;
   }
@@ -272,7 +516,7 @@ async function runFix(
   await postIssueComment(
     octokit,
     ref,
-    `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`). Re-review with \`@loupe review\`.`,
+    `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`)${verifyNote}. Re-review with \`@loupe review\`.`,
   );
 }
 
@@ -470,11 +714,20 @@ export async function handleComment(
       "🔧 Got it — preparing the fix and collecting the current findings.",
     );
     try {
+      const { data: pr } = await octokit.pulls.get(ref);
+      if (pr.merged || pr.state === "closed") {
+        await updateIssueComment(
+          octokit,
+          ref,
+          ackId,
+          "⏸️ This PR is no longer open, so I did not apply or push a fix.",
+        );
+        return;
+      }
       const requested = fixMatch[1]?.trim() ?? "";
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
       if (!requested || /^all$/i.test(requested)) {
-        const { data: pr } = await octokit.pulls.get(ref);
         findingsHead = pr.head.sha;
         const configured = config.configPath
           ? loadReviewers(config.configPath)
@@ -531,8 +784,12 @@ export async function handleComment(
     return;
   }
 
-  // Free-form question → answer from the diff.
+  // Free-form question → answer agentically with checkout access when
+  // available, falling back to a bounded inline diff in an isolated temp dir
+  // otherwise (so a failed PR-head checkout can never expose stale base files).
   logger.info("Chat question", { chars: instruction.length });
+  let chatDiffPath: string | undefined;
+  let headlessWorkdir: string | undefined;
   try {
     const harness = getHarness(config.harnessName);
     const env = await resolveCredentials(
@@ -540,15 +797,27 @@ export async function handleComment(
       config.providers,
     );
     const pull = await fetchPullContext(octokit, ref);
+    const agenticChat = checkoutPrHeadForRead(
+      config.workdir,
+      ref.pull_number,
+      pull.headSha,
+      logger,
+    );
+    chatDiffPath = agenticChat ? writeDiffFile(pull.files, logger) : undefined;
+    const chatWorkdir = agenticChat
+      ? config.workdir
+      : (headlessWorkdir = mkdtempSync(join(tmpdir(), "loupe-chat-")));
     const stdout = await harness.review({
-      systemPrompt: buildChatSystemPrompt(),
-      userPrompt: buildChatUserPrompt(instruction, pull.files),
+      systemPrompt: buildChatSystemPrompt({ agentic: agenticChat }),
+      userPrompt: buildChatUserPrompt(instruction, pull.files, {
+        diffPath: chatDiffPath,
+      }),
       model: config.model,
-      agentic: false,
-      workdir: config.workdir,
+      agentic: agenticChat,
+      workdir: chatWorkdir,
       env,
       whipConfig: config.whipConfig,
-      maxTurns: config.maxTurns,
+      maxTurns: config.maxTurns ? Math.min(config.maxTurns, 10) : 10,
       reasoning: config.reasoning,
       cacheKey:
         config.promptCache !== false
@@ -560,5 +829,14 @@ export async function handleComment(
     await postIssueComment(octokit, ref, answer);
   } catch (err) {
     await postFailure(octokit, ref, "answer", err, logger);
+  } finally {
+    removeDiffFile(chatDiffPath);
+    if (headlessWorkdir) {
+      try {
+        rmSync(headlessWorkdir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
   }
 }

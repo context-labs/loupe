@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { commentableLines } from "../src/diff";
+import { commentableLines, renderDiff } from "../src/diff";
 import { buildVerifySystemPrompt } from "../src/prompt";
 import { parseReviewOutput, parseVerification } from "../src/parse";
 import { severitiesForProfile } from "../src/types";
@@ -218,6 +218,84 @@ describe("parseVerification", () => {
       1,
     );
     expect(range.valid).toBe(false);
+  });
+
+  it("parses optional calibrated severity and ignores unknown values", () => {
+    const r = parseVerification(
+      JSON.stringify({
+        verdicts: [
+          { index: 0, real: true, severity: "warning", reason: "downgraded" },
+          { index: 1, real: true, severity: "minor" },
+          { index: 2, real: true, severity: "unrecognized" },
+        ],
+      }),
+      3,
+    );
+    expect(r.valid).toBe(true);
+    if (!r.valid) return;
+    expect(r.verdicts.get(0)).toEqual({
+      real: true,
+      reason: "downgraded",
+      severity: "warning",
+    });
+    expect(r.verdicts.get(1)).toEqual({
+      real: true,
+      reason: undefined,
+      severity: "nit",
+    });
+    expect(r.verdicts.get(2)).toEqual({
+      real: true,
+      reason: undefined,
+      severity: undefined,
+    });
+  });
+});
+
+describe("renderDiff budgeting", () => {
+  it("prioritizes core source files ahead of tests and lockfiles when over budget", () => {
+    const big = "+".repeat(300);
+    const rendered = renderDiff(
+      [
+        {
+          path: "packages/app/tests/foo.test.ts",
+          patch: `@@ -1 +1 @@\n${big}`,
+        },
+        { path: "bun.lock", patch: `@@ -1 +1 @@\n${big}` },
+        {
+          path: "packages/app/src/core.ts",
+          patch: `@@ -1 +1 @@\n+const x = 1;`,
+        },
+      ],
+      { maxChars: 200 },
+    );
+    expect(rendered).toContain("### packages/app/src/core.ts");
+    expect(rendered).not.toContain("### packages/app/tests/foo.test.ts");
+    expect(rendered).toContain("2 additional files omitted from inline diff");
+    expect(rendered).toContain("- packages/app/tests/foo.test.ts");
+    expect(rendered).toContain("- bun.lock");
+  });
+
+  it("truncates a single oversized file rather than returning an empty diff", () => {
+    const huge = `+${"a".repeat(2_000)}`;
+    const rendered = renderDiff([{ path: "src/huge.ts", patch: huge }], {
+      maxChars: 300,
+    });
+    expect(rendered).toContain("### src/huge.ts");
+    expect(rendered).toContain("truncated to inline diff budget");
+    expect(rendered.length).toBeLessThan(400);
+  });
+
+  it("renders all files verbatim when under budget", () => {
+    const rendered = renderDiff(
+      [
+        { path: "src/a.ts", patch: "+a" },
+        { path: "src/b.test.ts", patch: "+b" },
+      ],
+      { maxChars: 5_000 },
+    );
+    expect(rendered).toContain("### src/a.ts");
+    expect(rendered).toContain("### src/b.test.ts");
+    expect(rendered).not.toContain("omitted from inline diff");
   });
 });
 

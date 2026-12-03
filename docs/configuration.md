@@ -135,8 +135,14 @@ Two scopes:
 ## Signal-to-noise features
 
 - **Verification pass** (on by default) — after inline findings and PR-level
-  `concerns` are produced, a second inference judges each one real or not;
-  rejected findings and concerns are dropped. Set `verifyModel` /
+  `concerns` are produced (and after any already-human-resolved findings are
+  filtered out), a second inference judges each one real or not (`real:
+  true|false`) and may optionally suggest a lower `severity` (downgrade-only:
+  `blocker → warning|nit`, `warning → nit`; never escalates). Rejected findings
+  and concerns are dropped, and the reviewer's noise `profile` is re-applied
+  after calibration — so downgrading `blocker → warning` can remove a
+  `REQUEST_CHANGES` verdict, and downgrading `warning → nit` is suppressed
+  under `chill`. Set `verifyModel` /
   `verifyReasoning` (or the `verify-model` / `verify-reasoning` Action inputs)
   to run verification on a second model family (cross-model verification)
   instead of reusing the reviewer's own `model` / `reasoning`. When the review

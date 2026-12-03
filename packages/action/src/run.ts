@@ -12,10 +12,12 @@ import {
   type ProducedReview,
   type Profile,
   type PullContext,
+  type PullHistory,
   type ReasoningEffort,
   type ReviewDiagnostics,
   type ReviewRequest,
   type ReviewResult,
+  type ReviewRunCache,
 } from "@loupe/core";
 import {
   resolveCredentials,
@@ -58,6 +60,8 @@ export type RunInput = {
     readonly found: readonly string[];
   };
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
+  readonly prefetchedHistory?: PullHistory;
+  readonly runCache?: ReviewRunCache;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   readonly ensembleModels?: readonly string[];
   readonly skills?: readonly string[];
@@ -137,6 +141,8 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     prefetchedPull: input.prefetchedPull,
     prefetchedConventions: input.prefetchedConventions,
     prefetchedResolved: input.prefetchedResolved,
+    prefetchedHistory: input.prefetchedHistory,
+    runCache: input.runCache,
     pathInstructions: input.pathInstructions,
     ensembleModels: input.ensembleModels,
     skills: input.skills,

@@ -57,6 +57,14 @@ vi.mock("@loupe/core", () => ({
     files: [],
   })),
   fetchConventions: vi.fn(async () => ({ text: "", found: [] })),
+  fetchPullHistory: vi.fn(async () => ({
+    self: "github-actions[bot]",
+    issueComments: [],
+  })),
+  createReviewRunCache: () => ({
+    callSites: new Map(),
+    formalSpecs: new Map(),
+  }),
   listResolvedLoupeFindings,
   // Mirror checkPrOpen's real merged-then-closed ordering via the shared pullsGet.
   checkPrOpen: async () => {

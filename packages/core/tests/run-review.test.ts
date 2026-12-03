@@ -17,8 +17,12 @@ import type { Finding } from "../src/types";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  calibrateSeverity,
+  createReviewRunCache,
   isDegraded,
   isDismissedFinding,
+  produceReview,
+  publishReview,
   renderPriorDiscussions,
   reviewResultFromProduced,
   runReview,
@@ -770,20 +774,36 @@ describe("runReview end to end", () => {
       ]),
       verify: verifyAll(1),
     });
+    let diskDiffDuringRun = "";
+    let diffPathDuringRun: string | undefined;
+    const origReview = harness.review.bind(harness);
+    const observingHarness: Harness = {
+      ...harness,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("primary")) {
+          const found = /`(\/[^`]*pr\.diff)`/.exec(ctx.userPrompt)?.[1];
+          diffPathDuringRun = found;
+          if (found && existsSync(found)) {
+            diskDiffDuringRun = readFileSync(found, "utf8");
+          }
+        }
+        return origReview(ctx);
+      },
+    };
     const workdir = checkout();
 
-    const result = await runReview(request(api, harness, workdir));
+    const result = await runReview(request(api, observingHarness, workdir));
 
     // The agent ran in the subdir and saw: the whole in-scope diff on disk,
     // a tree of both files, a focus list naming only B, and the cwd mapping.
     const agenticCtx = contexts[0]!;
     expect(agenticCtx.agentic).toBe(true);
     expect(agenticCtx.workdir).toBe(join(workdir, "svc"));
-    const diffPath = /`(\/[^`]*pr\.diff)`/.exec(agenticCtx.userPrompt)?.[1];
-    expect(diffPath !== undefined && existsSync(diffPath)).toBe(true);
-    const diskDiff = readFileSync(diffPath!, "utf8");
-    expect(diskDiff).toContain("### svc/a.ts");
-    expect(diskDiff).toContain("### svc/b.ts");
+    expect(diffPathDuringRun).toBeDefined();
+    expect(diskDiffDuringRun).toContain("### svc/a.ts");
+    expect(diskDiffDuringRun).toContain("### svc/b.ts");
+    // Temp diff directory is cleaned up once the review finishes.
+    expect(existsSync(diffPathDuringRun!)).toBe(false);
     const focus = /Files to reassess[^]*?\n\n/.exec(agenticCtx.userPrompt)![0];
     expect(focus).toContain("- svc/b.ts");
     expect(focus).not.toContain("- svc/a.ts");
@@ -1743,5 +1763,150 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     expect(result.inlineCount).toBe(1);
     expect(result.requestedChanges).toBe(false);
     expect(result.diagnostics.verifyDropped).toBe(1);
+  });
+
+  it("calibrateSeverity downgrades but never escalates", () => {
+    expect(calibrateSeverity("blocker", "warning")).toBe("warning");
+    expect(calibrateSeverity("blocker", "nit")).toBe("nit");
+    expect(calibrateSeverity("warning", "nit")).toBe("nit");
+    expect(calibrateSeverity("warning", "blocker")).toBe("warning");
+    expect(calibrateSeverity("nit", "warning")).toBe("nit");
+    expect(calibrateSeverity("nit", "blocker")).toBe("nit");
+    expect(calibrateSeverity("blocker", undefined)).toBe("blocker");
+  });
+
+  it("verifier severity calibration downgrades blockers and re-applies profile filtering", async () => {
+    const api = fakeOctokit({});
+    const { harness } = fakeHarness({
+      agentic: JSON.stringify({
+        summary: "Reviewed",
+        findings: [
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "blocker",
+            body: "Overstated blocker that is really a warning",
+          },
+          {
+            path: "svc/b.ts",
+            line: 11,
+            severity: "warning",
+            body: "Actually just a minor nit",
+          },
+        ],
+        concerns: [
+          {
+            title: "Overstated blocker concern",
+            detail: "Non-blocking operational note",
+            severity: "blocker",
+          },
+        ],
+        highlights: [],
+      }),
+      verify: JSON.stringify({
+        verdicts: [
+          {
+            index: 0,
+            real: true,
+            severity: "warning",
+            reason: "real bug, non-blocking",
+          },
+          {
+            index: 1,
+            real: true,
+            severity: "nit",
+            reason: "style preference only",
+          },
+          {
+            index: 2,
+            real: true,
+            severity: "warning",
+            reason: "operational note, not a blocker",
+          },
+        ],
+      }),
+    });
+
+    const result = await runReview(
+      request(api, harness, checkout(), {
+        profile: "chill",
+      }),
+    );
+
+    // Blocker finding downgraded to warning -> stays inline, no REQUEST_CHANGES.
+    // Warning finding downgraded to nit -> dropped by chill profile.
+    // Blocker concern downgraded to warning -> no REQUEST_CHANGES.
+    expect(result.inline).toHaveLength(1);
+    expect(result.inline[0]?.path).toBe("svc/a.ts");
+    expect(result.inline[0]?.severity).toBe("warning");
+    expect(result.requestedChanges).toBe(false);
+    expect(result.diagnostics.profileDropped).toBe(1);
+    expect(result.diagnostics.verifyDropped).toBe(0);
+  });
+
+  it("drops already-dismissed findings before running verify and avoids double-counting on publish", async () => {
+    const api = fakeOctokit({});
+    const { harness, contexts } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "warning",
+          body: "Intentional tradeoff already dismissed by a human",
+        },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const prefetchedResolved = [
+      {
+        reviewer: "code",
+        path: "svc/a.ts",
+        line: 2,
+        body: "🟡 **warning** Intentional tradeoff already dismissed by a human",
+        sha: SHA_A,
+        resolvedBy: "alice",
+      },
+    ];
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), { prefetchedResolved }),
+    );
+
+    // Verify pass was completely skipped because the lone finding was already dismissed.
+    expect(contexts).toHaveLength(1);
+    expect(produced.diagnostics.verify).toBe("skipped");
+    expect(produced.diagnostics.dismissedDropped).toBe(1);
+    expect(produced.inline).toEqual([]);
+
+    const summaryBody = await publishReview(
+      api as never,
+      ref,
+      produced,
+      logger,
+      { prefetchedResolved },
+    );
+    expect(summaryBody).toContain("1 already resolved by a human");
+    expect(summaryBody).not.toContain("2 already resolved by a human");
+  });
+
+  it("shares call-site and formal-spec scans across reviewers via ReviewRunCache", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const runCache = createReviewRunCache();
+    const { harness: h1 } = fakeHarness({ agentic: reviewJson([]) });
+    const { harness: h2 } = fakeHarness({ agentic: reviewJson([]) });
+
+    await produceReview(
+      request(api, h1, workdir, { reviewerName: "code", runCache }),
+    );
+    expect(runCache.callSites.size).toBe(1);
+    expect(runCache.formalSpecs.size).toBe(1);
+
+    await produceReview(
+      request(api, h2, workdir, { reviewerName: "security", runCache }),
+    );
+    expect(runCache.callSites.size).toBe(1);
+    expect(runCache.formalSpecs.size).toBe(1);
   });
 });

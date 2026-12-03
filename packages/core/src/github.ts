@@ -162,6 +162,37 @@ export function getSelfLogin(octokit: Octokit): Promise<string> {
 }
 
 /**
+ * Shared PR comment/review history fetched once per orchestrator run so
+ * concurrent reviewers avoid N redundant paginated `listComments` /
+ * `listReviews` walks during incremental `getLastReviewed` lookups.
+ */
+export type PullHistory = {
+  readonly self: string;
+  readonly issueComments: readonly {
+    readonly user?: { readonly login?: string } | null;
+    readonly body?: string | null;
+  }[];
+  /** Lazily loaded only when a reviewer has no marker in issue comments. */
+  reviews?: Promise<
+    readonly {
+      readonly user?: { readonly login?: string } | null;
+      readonly body?: string | null;
+    }[]
+  >;
+};
+
+export async function fetchPullHistory(
+  octokit: Octokit,
+  ref: PullRef,
+): Promise<PullHistory> {
+  const [self, issueComments] = await Promise.all([
+    getSelfLogin(octokit),
+    listIssueComments(octokit, ref),
+  ]);
+  return { self, issueComments };
+}
+
+/**
  * What we know about this reviewer's previous review of the PR. `unknown`
  * means the lookup itself failed, which is different from "no prior review":
  * the caller must then do a full review without touching prior comments.
@@ -178,10 +209,13 @@ export async function getLastReviewed(
   octokit: Octokit,
   ref: PullRef,
   reviewerName: string | undefined,
+  prefetchedHistory?: PullHistory,
 ): Promise<LastReviewed> {
   try {
-    const self = await getSelfLogin(octokit);
-    const comments = await listIssueComments(octokit, ref);
+    const self = prefetchedHistory?.self ?? (await getSelfLogin(octokit));
+    const comments = prefetchedHistory
+      ? [...prefetchedHistory.issueComments]
+      : await listIssueComments(octokit, ref);
     for (const comment of comments.reverse()) {
       if (comment.user?.login !== self) continue;
       const sha = shaFromMarker(
@@ -191,12 +225,25 @@ export async function getLastReviewed(
       if (sha) return { unknown: false, sha };
     }
 
-    const reviews = await octokit.paginate(
-      octokit.pulls.listReviews,
-      { ...ref, per_page: 100 },
-      capPages(),
-    );
-    for (const review of reviews.reverse()) {
+    let reviews: readonly {
+      readonly user?: { readonly login?: string } | null;
+      readonly body?: string | null;
+    }[];
+    if (prefetchedHistory) {
+      prefetchedHistory.reviews ??= octokit.paginate(
+        octokit.pulls.listReviews,
+        { ...ref, per_page: 100 },
+        capPages(),
+      );
+      reviews = [...(await prefetchedHistory.reviews)];
+    } else {
+      reviews = await octokit.paginate(
+        octokit.pulls.listReviews,
+        { ...ref, per_page: 100 },
+        capPages(),
+      );
+    }
+    for (const review of [...reviews].reverse()) {
       if (review.user?.login !== self) continue;
       const sha = shaFromMarker(review.body, markerPrefix(reviewerName));
       if (sha) return { unknown: false, sha };
@@ -451,7 +498,10 @@ function stripBotSuffix(login: string): string {
 }
 
 /** True when `login` identifies the same actor as `self` (accounting for GraphQL omitting `[bot]`). */
-function isSameActor(login: string | null | undefined, self: string): boolean {
+export function isSameActor(
+  login: string | null | undefined,
+  self: string,
+): boolean {
   if (!login) return false;
   if (login.toLowerCase() === self.toLowerCase()) return true;
   const loginIsBot = /\[bot\]$/i.test(login);
@@ -662,7 +712,9 @@ async function snapshotPriorComments(
       for (const t of conn.nodes) {
         if (!t || t.isResolved || (scope && !scope(t.path))) continue;
         const root = t.comments.nodes[0];
-        if (!root || root.replyTo || root.author?.login !== self) continue;
+        if (!root || root.replyTo || !isSameActor(root.author?.login, self)) {
+          continue;
+        }
         if (!root.body.includes(prefix)) continue;
         if (!t.viewerCanResolve) {
           logger.warn("Cannot resolve a prior loupe thread; leaving it open", {

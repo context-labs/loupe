@@ -3,12 +3,13 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 
 import {
   HarnessError,
@@ -36,6 +37,7 @@ import {
   type OpenLoupeFinding,
   type PriorComments,
   type PullContext,
+  type PullHistory,
   type PullRef,
   type ReviewDiagnostics,
   type SkipReason,
@@ -45,6 +47,7 @@ import {
   hasEverystate,
   renderFormalSpecs,
   runEverystateOnChangedSpecs,
+  type FormalSpecHit,
 } from "./formal";
 import {
   bodySimilarity,
@@ -295,10 +298,13 @@ export async function withRateLimitRetry<T>(
 
 /**
  * Write the full unified diff to a throwaway temp file and return its path, so
- * an agentic review can read hunks from it on demand instead of carrying the
- * whole diff inline in every turn's prompt.
+ * an agentic review or `@loupe` command can read hunks from it on demand
+ * instead of carrying the whole diff inline in every turn's prompt.
  */
-function writeDiffFile(files: readonly DiffFile[], logger: Logger): string {
+export function writeDiffFile(
+  files: readonly DiffFile[],
+  logger: Logger,
+): string {
   const dir = mkdtempSync(join(tmpdir(), "loupe-diff-"));
   const path = join(dir, "pr.diff");
   writeFileSync(path, renderDiff(files));
@@ -307,6 +313,35 @@ function writeDiffFile(files: readonly DiffFile[], logger: Logger): string {
     files: files.length,
   });
   return path;
+}
+
+/** Remove the throwaway temp directory created by {@link writeDiffFile}. */
+export function removeDiffFile(diffPath: string | undefined): void {
+  if (!diffPath) return;
+  const dir = dirname(diffPath);
+  if (!basename(dir).startsWith("loupe-diff-")) return;
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup of temp directory.
+  }
+}
+
+/**
+ * Ephemeral per-run cache shared across concurrent reviewers within a single
+ * orchestrator run, avoiding redundant synchronous call-site scans and
+ * `formal/` directory walks when multiple reviewers share the same file scope.
+ */
+export type ReviewRunCache = {
+  readonly callSites: Map<string, string>;
+  readonly formalSpecs: Map<string, readonly FormalSpecHit[]>;
+};
+
+export function createReviewRunCache(): ReviewRunCache {
+  return {
+    callSites: new Map(),
+    formalSpecs: new Map(),
+  };
 }
 
 export * from "./types";
@@ -391,6 +426,10 @@ export type ReviewRequest = {
   };
   /** Optional pre-fetched resolved Loupe threads shared across concurrent reviewers. */
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
+  /** Optional pre-fetched PR comment/review history for incremental lookups. */
+  readonly prefetchedHistory?: PullHistory;
+  /** Optional per-run cache shared across concurrent reviewers for pre-flight work. */
+  readonly runCache?: ReviewRunCache;
   /** Force a full review instead of the incremental delta since last review. */
   readonly full?: boolean;
   /**
@@ -740,7 +779,10 @@ export async function publishReview(
   );
   const diagnostics =
     dismissedDropped > 0
-      ? { ...baseDiagnostics, dismissedDropped }
+      ? {
+          ...baseDiagnostics,
+          dismissedDropped: baseDiagnostics.dismissedDropped + dismissedDropped,
+        }
       : baseDiagnostics;
   const reviewForPost = reviewForPosting(
     produced.review,
@@ -1012,7 +1054,12 @@ export async function produceReview(
   let refreshPaths = new Set(scopedFiles.map((f) => f.path));
   let incremental: ReviewDiagnostics["incremental"] = "full";
   if (!req.full) {
-    const last = await getLastReviewed(octokit, req.ref, req.reviewerName);
+    const last = await getLastReviewed(
+      octokit,
+      req.ref,
+      req.reviewerName,
+      req.prefetchedHistory,
+    );
     if (last.unknown) {
       logger.warn(
         "Could not read prior review history; full review, keeping prior comments",
@@ -1135,366 +1182,419 @@ export async function produceReview(
   };
   const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
   const diffPath = treeMode ? writeDiffFile(scopedFiles, logger) : undefined;
-  const scopedCwdPaths = scopedFiles.map((f) => f.path.slice(prefix.length));
-  // Callers of the exports this diff changes, found mechanically in the
-  // checkout so the agent does not spend its turn budget grepping for them.
-  // Diff paths are repo-relative; the checkout cwd is the subdir, so strip the
-  // prefix to exclude/grep and add it back when rendering.
-  const changed = treeMode
-    ? changedExports(scopedFiles).map((c) => ({
-        ...c,
-        file: c.file.slice(prefix.length),
-      }))
-    : [];
-  const callSites = treeMode
-    ? renderCallSites(
-        transitiveCallSites(harnessCwd, changed, new Set(scopedCwdPaths)),
-        prefix,
-      )
-    : "";
-  if (callSites) {
-    logger.info("Located call sites of changed exports", {
-      exports: changed.map((c) => c.name),
-    });
-  }
-  const formalSpecHits = treeMode
-    ? discoverFormalSpecs(harnessCwd, scopedCwdPaths)
-    : [];
-  const formalSpecs =
-    formalSpecHits.length > 0 ? renderFormalSpecs(formalSpecHits, prefix) : "";
-  if (formalSpecHits.length > 0) {
-    logger.info("Discovered formal TLA+ specs for changed files", {
-      specs: formalSpecHits.map((h) => h.dir),
-    });
-  }
-  // Opt-in type-check + static everystate run on modified .tla/.cfg specs run
-  // concurrently and non-blockingly (each memoized across reviewers).
-  const [typeCheck, everystateReport] = await Promise.all([
-    treeMode && req.verifyCommand
-      ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
-      : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
-    treeMode
-      ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
-      : Promise.resolve(undefined),
-  ]);
-  const priorDiscussions = req.prefetchedResolved?.length
-    ? renderPriorDiscussions(
-        req.prefetchedResolved,
-        new Set(scopedFiles.map((f) => f.path)),
-      )
-    : "";
-  const commonPrompt = {
-    title: pull.title,
-    description: pull.description,
-    pathInstructions,
-    timezone: req.timezone,
-    priorDiscussions: priorDiscussions || undefined,
-  };
-  const headlessUserPrompt = buildUserPrompt({ ...commonPrompt, files });
-  const agenticUserPrompt = diffPath
-    ? buildUserPrompt({
-        ...commonPrompt,
-        files: scopedFiles,
-        diffPath,
-        cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
-        callSites,
-        formalSpecs,
-        everystateReport,
-        typeCheckReport: typeCheck.report,
-        focusPaths: files.length < scopedFiles.length ? [...focus] : undefined,
-      })
-    : headlessUserPrompt;
-
-  // Stable prompt-cache key per repo+reviewer so whip reuses the cached system
-  // prefix across runs (and its own turns within a run). Omitted when a
-  // reviewer opted out of prompt caching (promptCache:false) — a model whose
-  // endpoint rejects prompt_cache_key. whip then never sends -cache-key, so no
-  // 400 and no self-heal retry. Those models cache the prefix by match anyway.
-  const cacheKey =
-    req.promptCache !== false
-      ? `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}`
-      : undefined;
-
-  // Noise profile: hard-filter by severity (the prompt asks too, this enforces).
-  const keep = new Set(severitiesForProfile(profile));
-
-  const counts = {
-    mode: (agentic ? "agentic" : "headless") as ReviewDiagnostics["mode"],
-    malformedFindings: 0,
-    malformedConcerns: 0,
-    salvagedFindings: 0,
-    outOfScope: 0,
-    profileDropped: 0,
-  };
-
-  // Run one model and return its (scope-, profile-filtered, diff-anchored)
-  // findings. A subprocess failure OR unparseable output from the agentic run
-  // falls back once to a one-shot diff-only review so something still posts;
-  // the fallback's own failure propagates. `tag` labels the provenance of the
-  // pass on trace events ("primary" for the single/majority model, "ensemble"
-  // for an additional ensemble model); the model id is appended when known.
-  const produceOne = async (
-    model: string | undefined,
-    tag = "primary",
-  ): Promise<{
-    inline: Finding[];
-    review: ReviewOutput;
-    dropped: Note[];
-  }> => {
-    logger.info("Running harness", {
-      harness: req.harness.name,
-      model: model ?? "(harness default)",
-      agentic,
-      tag,
-      filesInScope: files.length,
-      cwd: harnessCwd,
-    });
-    const run = (useAgentic: boolean, phase: string) =>
-      withRateLimitRetry(
-        () =>
-          req.harness.review({
-            systemPrompt: useAgentic
-              ? systemPrompt
-              : buildSystemPrompt({ ...promptOpts, agentic: false }),
-            userPrompt: useAgentic ? agenticUserPrompt : headlessUserPrompt,
-            model,
-            agentic: useAgentic,
-            workdir: harnessCwd,
-            env: req.harnessEnv,
-            whipConfig: req.whipConfig,
-            maxTurns: req.maxTurns,
-            reasoning: req.reasoning,
-            cacheKey,
-            trace: req.trace,
-            phase,
-            logger,
-          }),
-        {
-          onRetry: (attempt, waitMs) =>
-            logger.warn("Rate-limited; backing off before retry", {
-              attempt,
-              waitMs,
-              phase,
-            }),
-        },
-      ).then(parseReviewOutput);
-    let parsed;
-    try {
-      parsed = await run(agentic, model ? `${tag}:${model}` : tag);
-    } catch (err) {
-      // Agentic runs can run away (hit the tool-turn cap) or otherwise fail;
-      // fall back to a one-shot diff-only review so we still post something.
-      // A quota/rate-limit failure is not helped by switching modes (same
-      // provider, same billing/throttle), so re-throw immediately instead of
-      // spending a second doomed call per reviewer.
-      if (!agentic || isNonRetryableHarnessError(err)) throw err;
-      logger.warn("Agentic review failed; retrying one-shot from the diff", {
-        error: err instanceof Error ? err.message : String(err),
-        kind: err instanceof HarnessError ? err.kind : undefined,
-      });
-      // Set the fallback mode only once the headless retry actually resolves.
-      // In an ensemble, this runs per leg against shared counts; a leg that
-      // dies on the fallback too must not leave "fallback" behind to taint the
-      // survivors' mode (otherwise a fully-agentic survivor review renders as
-      // "headless fallback (agentic run failed)" in Run details).
-      parsed = await run(false, model ? `fallback:${model}` : "fallback");
-      counts.mode = "fallback";
-    }
-    counts.malformedFindings += parsed.malformedFindings;
-    counts.malformedConcerns += parsed.malformedConcerns;
-    // Incremental runs reassess only the focus files; a finding anchored on a
-    // context file would duplicate a prior comment we deliberately kept.
-    const inScope = parsed.review.findings.filter((f) => focus.has(f.path));
-    counts.outOfScope += parsed.review.findings.length - inScope.length;
-    // Salvaged findings have no anchor to validate, so they go straight to the
-    // off-diff notes — under the same scope rule as everything else.
-    const salvaged = parsed.salvagedFindings.filter((f) => focus.has(f.path));
-    counts.salvagedFindings += salvaged.length;
-    counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
-    const validated = validateFindings(inScope, files);
-    const inline = validated.inline.filter((f) => keep.has(f.severity));
-    counts.profileDropped += validated.inline.length - inline.length;
-    return {
-      inline,
-      review: parsed.review,
-      dropped: [...validated.dropped, ...salvaged],
-    };
-  };
-
-  const ensemble =
-    req.ensembleModels && req.ensembleModels.length >= 2
-      ? req.ensembleModels
-      : undefined;
-
-  let review: ReviewOutput;
-  let dropped: Note[];
-  let inline: Finding[];
-  let uncertain: Finding[] = [];
-  let verify: ReviewDiagnostics["verify"] = "skipped";
-  let verifyDropped = 0;
-  // Models that failed and were dropped from an ensemble merge so the
-  // surviving legs' findings still post. Stays empty for a non-ensemble run or
-  // a fully-successful one; populated per leg below. Surfaced on the summary as
-  // a degraded-run note so a lost leg never reads as silence.
-  let failedLegs: string[] = [];
-
-  if (ensemble) {
-    logger.info("Ensemble review", { models: ensemble });
-    // Legs are independent model calls; run them concurrently and keep input
-    // order (allSettled preserves it) so "first survivor" below still means the
-    // first configured leg that lived. A rejected leg degrades the ensemble
-    // without taking down the survivors, exactly as the serial version did.
-    const settled = await Promise.allSettled(
-      ensemble.map((model) => produceOne(model, "ensemble")),
-    );
-    const runs: { inline: Finding[]; review: ReviewOutput; dropped: Note[] }[] =
-      [];
-    settled.forEach((result, i) => {
-      if (result.status === "fulfilled") {
-        runs.push(result.value);
-        return;
+  try {
+    const scopedCwdPaths = scopedFiles.map((f) => f.path.slice(prefix.length));
+    const scopeCacheKey = `${harnessCwd}\0${prefix}\0${scopedCwdPaths.join("\0")}`;
+    // Callers of the exports this diff changes, found mechanically in the
+    // checkout so the agent does not spend its turn budget grepping for them.
+    // Diff paths are repo-relative; the checkout cwd is the subdir, so strip the
+    // prefix to exclude/grep and add it back when rendering.
+    let callSites = "";
+    if (treeMode) {
+      const cachedCallSites = req.runCache?.callSites.get(scopeCacheKey);
+      if (cachedCallSites !== undefined) {
+        callSites = cachedCallSites;
+      } else {
+        const changed = changedExports(scopedFiles).map((c) => ({
+          ...c,
+          file: c.file.slice(prefix.length),
+        }));
+        callSites = renderCallSites(
+          transitiveCallSites(harnessCwd, changed, new Set(scopedCwdPaths)),
+          prefix,
+        );
+        req.runCache?.callSites.set(scopeCacheKey, callSites);
+        if (callSites) {
+          logger.info("Located call sites of changed exports", {
+            exports: changed.map((c) => c.name),
+          });
+        }
       }
-      const legModel = ensemble[i] ?? "(harness default)";
-      failedLegs.push(legModel);
-      logger.warn("Ensemble leg failed; degrading to remaining models", {
-        model: legModel,
-        error:
-          result.reason instanceof Error
-            ? result.reason.message
-            : String(result.reason),
+    }
+    let formalSpecHits: readonly FormalSpecHit[] = [];
+    if (treeMode) {
+      const cachedSpecs = req.runCache?.formalSpecs.get(scopeCacheKey);
+      if (cachedSpecs !== undefined) {
+        formalSpecHits = cachedSpecs;
+      } else {
+        formalSpecHits = discoverFormalSpecs(harnessCwd, scopedCwdPaths);
+        req.runCache?.formalSpecs.set(scopeCacheKey, formalSpecHits);
+      }
+    }
+    const formalSpecs =
+      formalSpecHits.length > 0
+        ? renderFormalSpecs(formalSpecHits, prefix)
+        : "";
+    if (formalSpecHits.length > 0) {
+      logger.info("Discovered formal TLA+ specs for changed files", {
+        specs: formalSpecHits.map((h) => h.dir),
       });
-    });
-    // Borrow the review narrative (summary) from the first surviving leg, not
-    // the first configured leg — the first leg may be one that failed. Merging
-    // prose summaries across models reads worse than picking one, so the first
-    // survivor's summary wins (tradeoff: later legs' summaries are dropped).
-    // If no leg survived, let the reviewer-level failure path post the ⚠️
-    // comment and exit 1 rather than posting a vacuous "clean" review.
-    const [firstSurvivor] = runs;
-    if (!firstSurvivor) {
-      throw new Error(`all ensemble models failed: ${failedLegs.join(", ")}`);
     }
-    // Union the structured parts across ALL surviving legs instead of keeping
-    // only the first survivor's — issues #40/#41: every surviving model's
-    // off-diff notes, concerns, and highlights deserve to surface, and the
-    // offDiff diagnostic must count the union, not one leg's slice.
-    review = {
-      ...firstSurvivor.review,
-      concerns: mergeEnsembleConcerns(runs.map((r) => r.review.concerns)),
-      highlights: mergeHighlights(runs.map((r) => r.review.highlights)),
+    // Opt-in type-check + static everystate run on modified .tla/.cfg specs run
+    // concurrently and non-blockingly (each memoized across reviewers).
+    const [typeCheck, everystateReport] = await Promise.all([
+      treeMode && req.verifyCommand
+        ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
+        : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
+      treeMode
+        ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
+        : Promise.resolve(undefined),
+    ]);
+    const priorDiscussions = req.prefetchedResolved?.length
+      ? renderPriorDiscussions(
+          req.prefetchedResolved,
+          new Set(scopedFiles.map((f) => f.path)),
+        )
+      : "";
+    const commonPrompt = {
+      title: pull.title,
+      description: pull.description,
+      pathInstructions,
+      timezone: req.timezone,
+      priorDiscussions: priorDiscussions || undefined,
     };
-    dropped = dedupeNotes(runs.map((r) => r.dropped));
-    // Keep the majority threshold relative to the configured panel, not the
-    // survivors: a lone survivor's findings have models.size < threshold and
-    // flow into the existing lower-confidence section — the honest claim for a
-    // degraded ensemble, never a false "majority confirmed".
-    const merged = mergeEnsemble(
-      runs.map((r) => r.inline),
-      majority(ensemble.length),
-    );
-    inline = [...merged.confirmed];
-    uncertain = [...merged.uncertain];
-    logger.info("Ensemble merged", {
-      confirmed: inline.length,
-      uncertain: uncertain.length,
-      degradedLegs: failedLegs,
-    });
-  } else {
-    const one = await produceOne(req.model);
-    review = one.review;
-    dropped = one.dropped;
-    inline = one.inline;
-  }
+    const headlessUserPrompt = buildUserPrompt({ ...commonPrompt, files });
+    const agenticUserPrompt = diffPath
+      ? buildUserPrompt({
+          ...commonPrompt,
+          files: scopedFiles,
+          diffPath,
+          cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+          callSites,
+          formalSpecs,
+          everystateReport,
+          typeCheckReport: typeCheck.report,
+          focusPaths:
+            files.length < scopedFiles.length ? [...focus] : undefined,
+        })
+      : headlessUserPrompt;
 
-  // Verification pass: a second opinion that drops false positives. Runs after
-  // both a single-model review and an ensemble merge — majority agreement
-  // filters cross-model noise but not the outside-diff class (several models
-  // can agree on a claim the surrounding code refutes), so the verifier still
-  // reads the checkout and marks `real: false` when it does. When the review
-  // was agentic and a real checkout exists, verify agentic too so the verifier
-  // can read the surrounding code that refutes (or confirms) each finding
-  // — instead of acquitting outside-diff claims it can't see.
-  if (
-    req.verify !== false &&
-    (inline.length > 0 || review.concerns.length > 0)
-  ) {
-    const v = await verifyInline(
-      req,
-      files,
-      inline,
-      review.concerns,
-      harnessCwd,
-      hasCheckout,
-      {
-        cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
-        diffPath,
-        typeCheckReport: typeCheck.report,
-        priorDiscussions: priorDiscussions || undefined,
-        everystateAvailable,
-      },
-    );
-    verify = v.status;
-    verifyDropped =
-      inline.length -
-      v.kept.length +
-      (review.concerns.length - v.keptConcerns.length);
-    inline = v.kept;
-    if (v.keptConcerns.length !== review.concerns.length) {
-      review = { ...review, concerns: v.keptConcerns };
+    // Stable prompt-cache key per repo+reviewer so whip reuses the cached system
+    // prefix across runs (and its own turns within a run). Omitted when a
+    // reviewer opted out of prompt caching (promptCache:false) — a model whose
+    // endpoint rejects prompt_cache_key. whip then never sends -cache-key, so no
+    // 400 and no self-heal retry. Those models cache the prefix by match anyway.
+    const cacheKey =
+      req.promptCache !== false
+        ? `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}`
+        : undefined;
+
+    // Noise profile: hard-filter by severity (the prompt asks too, this enforces).
+    const keep = new Set(severitiesForProfile(profile));
+
+    const counts = {
+      mode: (agentic ? "agentic" : "headless") as ReviewDiagnostics["mode"],
+      malformedFindings: 0,
+      malformedConcerns: 0,
+      salvagedFindings: 0,
+      outOfScope: 0,
+      profileDropped: 0,
+    };
+
+    // Run one model and return its (scope-, profile-filtered, diff-anchored)
+    // findings. A subprocess failure OR unparseable output from the agentic run
+    // falls back once to a one-shot diff-only review so something still posts;
+    // the fallback's own failure propagates. `tag` labels the provenance of the
+    // pass on trace events ("primary" for the single/majority model, "ensemble"
+    // for an additional ensemble model); the model id is appended when known.
+    const produceOne = async (
+      model: string | undefined,
+      tag = "primary",
+    ): Promise<{
+      inline: Finding[];
+      review: ReviewOutput;
+      dropped: Note[];
+    }> => {
+      logger.info("Running harness", {
+        harness: req.harness.name,
+        model: model ?? "(harness default)",
+        agentic,
+        tag,
+        filesInScope: files.length,
+        cwd: harnessCwd,
+      });
+      const run = (useAgentic: boolean, phase: string) =>
+        withRateLimitRetry(
+          () =>
+            req.harness.review({
+              systemPrompt: useAgentic
+                ? systemPrompt
+                : buildSystemPrompt({ ...promptOpts, agentic: false }),
+              userPrompt: useAgentic ? agenticUserPrompt : headlessUserPrompt,
+              model,
+              agentic: useAgentic,
+              workdir: harnessCwd,
+              env: req.harnessEnv,
+              whipConfig: req.whipConfig,
+              maxTurns: req.maxTurns,
+              reasoning: req.reasoning,
+              cacheKey,
+              trace: req.trace,
+              phase,
+              logger,
+            }),
+          {
+            onRetry: (attempt, waitMs) =>
+              logger.warn("Rate-limited; backing off before retry", {
+                attempt,
+                waitMs,
+                phase,
+              }),
+          },
+        ).then(parseReviewOutput);
+      let parsed;
+      try {
+        parsed = await run(agentic, model ? `${tag}:${model}` : tag);
+      } catch (err) {
+        // Agentic runs can run away (hit the tool-turn cap) or otherwise fail;
+        // fall back to a one-shot diff-only review so we still post something.
+        // A quota/rate-limit failure is not helped by switching modes (same
+        // provider, same billing/throttle), so re-throw immediately instead of
+        // spending a second doomed call per reviewer.
+        if (!agentic || isNonRetryableHarnessError(err)) throw err;
+        logger.warn("Agentic review failed; retrying one-shot from the diff", {
+          error: err instanceof Error ? err.message : String(err),
+          kind: err instanceof HarnessError ? err.kind : undefined,
+        });
+        // Set the fallback mode only once the headless retry actually resolves.
+        // In an ensemble, this runs per leg against shared counts; a leg that
+        // dies on the fallback too must not leave "fallback" behind to taint the
+        // survivors' mode (otherwise a fully-agentic survivor review renders as
+        // "headless fallback (agentic run failed)" in Run details).
+        parsed = await run(false, model ? `fallback:${model}` : "fallback");
+        counts.mode = "fallback";
+      }
+      counts.malformedFindings += parsed.malformedFindings;
+      counts.malformedConcerns += parsed.malformedConcerns;
+      // Incremental runs reassess only the focus files; a finding anchored on a
+      // context file would duplicate a prior comment we deliberately kept.
+      const inScope = parsed.review.findings.filter((f) => focus.has(f.path));
+      counts.outOfScope += parsed.review.findings.length - inScope.length;
+      // Salvaged findings have no anchor to validate, so they go straight to the
+      // off-diff notes — under the same scope rule as everything else.
+      const salvaged = parsed.salvagedFindings.filter((f) => focus.has(f.path));
+      counts.salvagedFindings += salvaged.length;
+      counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
+      const validated = validateFindings(inScope, files);
+      const inline = validated.inline.filter((f) => keep.has(f.severity));
+      counts.profileDropped += validated.inline.length - inline.length;
+      return {
+        inline,
+        review: parsed.review,
+        dropped: [...validated.dropped, ...salvaged],
+      };
+    };
+
+    const ensemble =
+      req.ensembleModels && req.ensembleModels.length >= 2
+        ? req.ensembleModels
+        : undefined;
+
+    let review: ReviewOutput;
+    let dropped: Note[];
+    let inline: Finding[];
+    let uncertain: Finding[] = [];
+    let verify: ReviewDiagnostics["verify"] = "skipped";
+    let verifyDropped = 0;
+    let preVerifyDismissed = 0;
+    // Models that failed and were dropped from an ensemble merge so the
+    // surviving legs' findings still post. Stays empty for a non-ensemble run or
+    // a fully-successful one; populated per leg below. Surfaced on the summary as
+    // a degraded-run note so a lost leg never reads as silence.
+    let failedLegs: string[] = [];
+
+    if (ensemble) {
+      logger.info("Ensemble review", { models: ensemble });
+      // Legs are independent model calls; run them concurrently and keep input
+      // order (allSettled preserves it) so "first survivor" below still means the
+      // first configured leg that lived. A rejected leg degrades the ensemble
+      // without taking down the survivors, exactly as the serial version did.
+      const settled = await Promise.allSettled(
+        ensemble.map((model) => produceOne(model, "ensemble")),
+      );
+      const runs: {
+        inline: Finding[];
+        review: ReviewOutput;
+        dropped: Note[];
+      }[] = [];
+      settled.forEach((result, i) => {
+        if (result.status === "fulfilled") {
+          runs.push(result.value);
+          return;
+        }
+        const legModel = ensemble[i] ?? "(harness default)";
+        failedLegs.push(legModel);
+        logger.warn("Ensemble leg failed; degrading to remaining models", {
+          model: legModel,
+          error:
+            result.reason instanceof Error
+              ? result.reason.message
+              : String(result.reason),
+        });
+      });
+      // Borrow the review narrative (summary) from the first surviving leg, not
+      // the first configured leg — the first leg may be one that failed. Merging
+      // prose summaries across models reads worse than picking one, so the first
+      // survivor's summary wins (tradeoff: later legs' summaries are dropped).
+      // If no leg survived, let the reviewer-level failure path post the ⚠️
+      // comment and exit 1 rather than posting a vacuous "clean" review.
+      const [firstSurvivor] = runs;
+      if (!firstSurvivor) {
+        throw new Error(`all ensemble models failed: ${failedLegs.join(", ")}`);
+      }
+      // Union the structured parts across ALL surviving legs instead of keeping
+      // only the first survivor's — issues #40/#41: every surviving model's
+      // off-diff notes, concerns, and highlights deserve to surface, and the
+      // offDiff diagnostic must count the union, not one leg's slice.
+      review = {
+        ...firstSurvivor.review,
+        concerns: mergeEnsembleConcerns(runs.map((r) => r.review.concerns)),
+        highlights: mergeHighlights(runs.map((r) => r.review.highlights)),
+      };
+      dropped = dedupeNotes(runs.map((r) => r.dropped));
+      // Keep the majority threshold relative to the configured panel, not the
+      // survivors: a lone survivor's findings have models.size < threshold and
+      // flow into the existing lower-confidence section — the honest claim for a
+      // degraded ensemble, never a false "majority confirmed".
+      const merged = mergeEnsemble(
+        runs.map((r) => r.inline),
+        majority(ensemble.length),
+      );
+      inline = [...merged.confirmed];
+      uncertain = [...merged.uncertain];
+      logger.info("Ensemble merged", {
+        confirmed: inline.length,
+        uncertain: uncertain.length,
+        degradedLegs: failedLegs,
+      });
+    } else {
+      const one = await produceOne(req.model);
+      review = one.review;
+      dropped = one.dropped;
+      inline = one.inline;
     }
-  }
 
-  if (dropped.length > 0) {
-    logger.warn("Some findings could not anchor to the diff", {
+    // Filter findings already resolved by a human BEFORE running the
+    // verification pass so we never spend a second-opinion model call on a
+    // finding that will immediately be dropped at publish time.
+    const prefetchedResolved = req.prefetchedResolved;
+    if (
+      prefetchedResolved &&
+      prefetchedResolved.length > 0 &&
+      inline.length > 0
+    ) {
+      const remaining = inline.filter(
+        (f) => !isDismissedFinding(f, prefetchedResolved),
+      );
+      preVerifyDismissed = inline.length - remaining.length;
+      if (preVerifyDismissed > 0) {
+        logger.info(
+          "Suppressed already-resolved findings before verification",
+          {
+            dropped: preVerifyDismissed,
+          },
+        );
+        inline = remaining;
+      }
+    }
+
+    // Verification pass: a second opinion that drops false positives and
+    // calibrates over-inflated severities. Runs after both a single-model
+    // review and an ensemble merge — majority agreement filters cross-model
+    // noise but not the outside-diff class (several models can agree on a
+    // claim the surrounding code refutes), so the verifier still reads the
+    // checkout and marks `real: false` when it does.
+    if (
+      req.verify !== false &&
+      (inline.length > 0 || review.concerns.length > 0)
+    ) {
+      const v = await verifyInline(
+        req,
+        files,
+        inline,
+        review.concerns,
+        harnessCwd,
+        hasCheckout,
+        {
+          cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+          diffPath,
+          typeCheckReport: typeCheck.report,
+          priorDiscussions: priorDiscussions || undefined,
+          everystateAvailable,
+        },
+      );
+      verify = v.status;
+      verifyDropped =
+        inline.length -
+        v.kept.length +
+        (review.concerns.length - v.keptConcerns.length);
+      // Re-apply the noise profile in case the verifier calibrated a finding
+      // down below this reviewer's minimum severity (e.g. warning -> nit under chill).
+      const afterProfile = v.kept.filter((f) => keep.has(f.severity));
+      counts.profileDropped += v.kept.length - afterProfile.length;
+      inline = afterProfile;
+      if (
+        v.keptConcerns.length !== review.concerns.length ||
+        v.calibratedConcerns
+      ) {
+        review = { ...review, concerns: v.keptConcerns };
+      }
+    }
+
+    if (dropped.length > 0) {
+      logger.warn("Some findings could not anchor to the diff", {
+        dropped: dropped.length,
+      });
+    }
+
+    const diagnostics: ReviewDiagnostics = {
+      mode: counts.mode,
+      verify,
+      incremental,
+      malformedDropped: {
+        findings: counts.malformedFindings,
+        concerns: counts.malformedConcerns,
+      },
+      outOfScopeDropped: counts.outOfScope,
+      profileDropped: counts.profileDropped,
+      verifyDropped,
+      dismissedDropped: preVerifyDismissed,
+      ...(typeCheck.status === "ran" ? { typeCheck: "ran" as const } : {}),
+      crossReviewerDropped: 0,
+      offDiff: dropped.length,
+      cappedDropped: 0,
+      salvagedFindings: counts.salvagedFindings,
+      degradedLegs: failedLegs,
+    };
+
+    const produced: ProducedReview = {
+      reviewerName: req.reviewerName,
+      review,
+      inline,
+      uncertain,
+      overflow: [],
+      commentCap: req.maxComments ?? DEFAULT_MAX_COMMENTS,
+      dropped,
+      diagnostics,
+      headSha: pull.headSha,
+      refreshPaths,
+      headPaths: pull.headPaths,
+      fileCount: files.length,
+    };
+
+    logger.info("Review produced", {
+      reviewer: req.reviewerName ?? "default",
+      inline: inline.length,
+      uncertain: uncertain.length,
       dropped: dropped.length,
+      profile,
+      diagnostics,
     });
+
+    return produced;
+  } finally {
+    removeDiffFile(diffPath);
   }
-
-  const diagnostics: ReviewDiagnostics = {
-    mode: counts.mode,
-    verify,
-    incremental,
-    malformedDropped: {
-      findings: counts.malformedFindings,
-      concerns: counts.malformedConcerns,
-    },
-    outOfScopeDropped: counts.outOfScope,
-    profileDropped: counts.profileDropped,
-    verifyDropped,
-    dismissedDropped: 0, // set at publish time by applyDismissals
-    ...(typeCheck.status === "ran" ? { typeCheck: "ran" as const } : {}),
-    crossReviewerDropped: 0,
-    offDiff: dropped.length,
-    cappedDropped: 0,
-    salvagedFindings: counts.salvagedFindings,
-    degradedLegs: failedLegs,
-  };
-
-  const produced: ProducedReview = {
-    reviewerName: req.reviewerName,
-    review,
-    inline,
-    uncertain,
-    overflow: [],
-    commentCap: req.maxComments ?? DEFAULT_MAX_COMMENTS,
-    dropped,
-    diagnostics,
-    headSha: pull.headSha,
-    refreshPaths,
-    headPaths: pull.headPaths,
-    fileCount: files.length,
-  };
-
-  logger.info("Review produced", {
-    reviewer: req.reviewerName ?? "default",
-    inline: inline.length,
-    uncertain: uncertain.length,
-    dropped: dropped.length,
-    profile,
-    diagnostics,
-  });
-
-  return produced;
 }
 
 /**
@@ -1572,11 +1672,22 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
   return { ...result, summaryBody, reviewedHeadSha: produced.headSha };
 }
 
-/** Ask the harness to judge each finding real or not; drop the ones it rejects.
- * Agentic when the review was agentic and a real checkout exists (reads the
- * surrounding code to confirm or refute each finding); one-shot from the diff
- * otherwise. Fail-open: an error or an incomplete/invalid verdict set keeps
- * every finding and reports why. */
+/** Downgrade-only severity calibration: the verifier can lower an inflated
+ * severity (e.g. blocker -> warning), never silently escalate one. */
+export function calibrateSeverity(
+  original: Severity,
+  suggested: Severity | undefined,
+): Severity {
+  if (suggested && severityRank(suggested) > severityRank(original)) {
+    return suggested;
+  }
+  return original;
+}
+
+/** Ask the harness to judge each finding real or not (and optionally calibrate
+ * inflated severities down); drop the ones it rejects. Agentic whenever a real
+ * checkout exists; one-shot from the diff otherwise. Fail-open: an error or an
+ * incomplete/invalid verdict set keeps every finding unchanged. */
 async function verifyInline(
   req: ReviewRequest,
   files: readonly { path: string; patch: string | undefined }[],
@@ -1594,6 +1705,7 @@ async function verifyInline(
 ): Promise<{
   kept: Finding[];
   keptConcerns: Concern[];
+  calibratedConcerns: boolean;
   status: ReviewDiagnostics["verify"];
 }> {
   // Verify agentically whenever a real checkout exists — even if the primary
@@ -1650,10 +1762,12 @@ async function verifyInline(
       return {
         kept: [...findings],
         keptConcerns: [...concerns],
+        calibratedConcerns: false,
         status: "invalid",
       };
     }
     const kept: Finding[] = [];
+    let calibrated = 0;
     findings.forEach((f, i) => {
       const v = result.verdicts.get(i);
       if (v?.real === false) {
@@ -1663,10 +1777,24 @@ async function verifyInline(
           reason: v.reason,
         });
       } else {
-        kept.push(f);
+        const nextSeverity = calibrateSeverity(f.severity, v?.severity);
+        if (nextSeverity !== f.severity) {
+          calibrated++;
+          req.logger.info("Verification calibrated finding severity", {
+            path: f.path,
+            line: f.line,
+            from: f.severity,
+            to: nextSeverity,
+            reason: v?.reason,
+          });
+          kept.push({ ...f, severity: nextSeverity });
+        } else {
+          kept.push(f);
+        }
       }
     });
     const keptConcerns: Concern[] = [];
+    let calibratedConcerns = false;
     concerns.forEach((c, j) => {
       const v = result.verdicts.get(findings.length + j);
       if (v?.real === false) {
@@ -1675,17 +1803,31 @@ async function verifyInline(
           reason: v.reason,
         });
       } else {
-        keptConcerns.push(c);
+        const nextSeverity = calibrateSeverity(c.severity, v?.severity);
+        if (nextSeverity !== c.severity) {
+          calibrated++;
+          calibratedConcerns = true;
+          req.logger.info("Verification calibrated concern severity", {
+            title: c.title,
+            from: c.severity,
+            to: nextSeverity,
+            reason: v?.reason,
+          });
+          keptConcerns.push({ ...c, severity: nextSeverity });
+        } else {
+          keptConcerns.push(c);
+        }
       }
     });
     req.logger.info("Verification pass", {
       before: totalCount,
       after: kept.length + keptConcerns.length,
       dropped: totalCount - kept.length - keptConcerns.length,
+      calibrated,
       agentic: verifyAgentic,
       model: verifyModel ?? "(harness default)",
     });
-    return { kept, keptConcerns, status: "passed" };
+    return { kept, keptConcerns, calibratedConcerns, status: "passed" };
   } catch (err) {
     req.logger.warn("Verification pass failed; keeping all findings", {
       error: err instanceof Error ? err.message : String(err),
@@ -1694,6 +1836,7 @@ async function verifyInline(
     return {
       kept: [...findings],
       keptConcerns: [...concerns],
+      calibratedConcerns: false,
       status: "failed",
     };
   }
