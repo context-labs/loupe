@@ -81,13 +81,16 @@ and only works on same-repo branches, not forks.
 
 ## Inputs
 
-`harness`, `model`, `reasoning`, `profile`, `verify`, `full`, `prompt-file`,
-`config`, `reviewer`, `dir`, `convention-paths`, `credential-providers`,
-`ensemble`, `skills`, `timezone`, `max-turns`, `verify-command`, `max-comments`, `cross-reviewer-dedup` (default `true`), `prompt-cache` (default
-`true`), `prior-comments` (default
-`resolve`), `github-token`. Each maps to a `LOUPE_*` env var (see below);
-config/prompt paths resolve against `GITHUB_WORKSPACE` (the checkout), not the
-action's own directory.
+`harness`, `model`, `reasoning`, `verify-model`, `verify-reasoning`, `profile`,
+`verify`, `full`, `prompt-file`, `config`, `reviewer`, `dir`,
+`convention-paths`, `credential-providers`, `ensemble`, `skills`, `timezone`,
+`max-turns`, `verify-command`, `max-comments`, `cross-reviewer-dedup` (default
+`true`), `prompt-cache` (default `true`), `prior-comments` (default `resolve`),
+`github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
+paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
+directory. `verify-model` and `verify-reasoning` override the model and
+reasoning effort for the verification pass (cross-model verification); when
+unset, verification uses the reviewer's `model` and `reasoning`.
 
 ### Type-check ground truth (`verify-command`)
 
@@ -110,10 +113,10 @@ command is killed and the review proceeds without type-check context.
 The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `GITHUB_EVENT_PATH`, `GITHUB_WORKSPACE`,
 `LOUPE_PR_NUMBER`, `LOUPE_HARNESS`, `LOUPE_MODEL`, `LOUPE_REASONING`,
-`LOUPE_PROMPT_FILE`, `LOUPE_CONFIG`, `LOUPE_REVIEWER`, `LOUPE_DIR`,
-`LOUPE_CONVENTION_PATHS`, `LOUPE_CREDENTIAL_PROVIDERS`, `LOUPE_INFISICAL_ENV`,
+`LOUPE_VERIFY_MODEL`, `LOUPE_VERIFY_REASONING`, `LOUPE_PROMPT_FILE`,
+`LOUPE_CONFIG`, `LOUPE_REVIEWER`, `LOUPE_DIR`, `LOUPE_CONVENTION_PATHS`,
+`LOUPE_CREDENTIAL_PROVIDERS`, `LOUPE_INFISICAL_ENV`,
 `LOUPE_INFISICAL_PROJECT_ID`, `LOUPE_PROFILE`, `LOUPE_VERIFY`, `LOUPE_FULL`,
-`LOUPE_ENSEMBLE`, `LOUPE_SKILLS`, `LOUPE_TIMEZONE`, `LOUPE_MAX_TURNS`,
 `LOUPE_ENSEMBLE`, `LOUPE_SKILLS`, `LOUPE_TIMEZONE`, `LOUPE_MAX_TURNS`,
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`, `LOUPE_PROMPT_CACHE`,
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)).

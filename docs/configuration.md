@@ -31,11 +31,14 @@ whose globs match a changed file and posts each as its own labeled review
 |---|---|---|
 | `name` | yes | Label on the posted review; also the comment marker for de-dup. |
 | `prompt` or `promptFile` | one | Reviewer guidance. `promptFile` resolves relative to the config file and must stay inside the workspace (absolute paths, `../` traversal, and symlinks that point outside are rejected). |
-| `include` | no | Globs; reviewer runs only when a changed file matches. **Omit = the whole PR.** |
+| `include` | no | Globs; reviewer runs only when a changed file matches and sees only matching files. **Omit = the whole PR.** |
+| `whenChanged` | no | Trigger globs; reviewer is skipped unless at least one in-scope changed file matches, but once triggered it still reviews **all** in-scope files (unlike `include`, which narrows the file set). Useful for cross-cutting reviewers such as migration/code compatibility checks. |
 | `dir` | no | One directory or a list. Overrides the top-level `dir` for this reviewer. |
 | `exclude` | no | Globs removed from scope (lockfiles, generated output, …). |
 | `model` | no | Overrides the run's model for this reviewer. |
 | `reasoning` | no | `low` \| `medium` \| `high`. Passed to the harness natively (whip `defaultEffort` in the materialized `WHIP_HOME`, `claude --effort`, codex `model_reasoning_effort`) and noted in the prompt. Unset = the harness's own default. whip without a `whip` config block keeps its own default effort; only the prompt note applies. |
+| `verifyModel` | no | Overrides the model for the verification pass (cross-model verification). Also a top-level default and the `verify-model` Action input / `LOUPE_VERIFY_MODEL` env var. Precedence: Action input / env > per-reviewer > top-level config; unset falls back to the reviewer's `model`. |
+| `verifyReasoning` | no | `low` \| `medium` \| `high`. Overrides the reasoning effort for the verification pass. Also a top-level default and the `verify-reasoning` Action input / `LOUPE_VERIFY_REASONING` env var. Precedence: Action input / env > per-reviewer > top-level config; unset falls back to the reviewer's `reasoning`. |
 | `agentic` | no | `false` to run one-shot; omitted = agentic (the default). |
 | `profile` | no | Noise profile: `quiet` (blockers) \| `chill` (default) \| `assertive` (all). |
 | `verify` | no | `false` to skip the verification pass (default on). |
@@ -131,14 +134,20 @@ Two scopes:
 
 ## Signal-to-noise features
 
-- **Verification pass** (on by default) — after findings are produced, a second
-  inference judges each one real or not; rejected findings are dropped. When the
-  review is agentic and a checkout exists, the verifier runs agentic too — it
-  reads the surrounding code to confirm or refute each finding (e.g. whether an
-  early return makes a crash unreachable, whether a caller nulls a value), so
-  outside-diff claims are checked against the real code instead of acquitting
-  them. In one-shot mode it judges from the diff alone and rejects claims that
-  depend on code it can't see. Turn off with `verify: false` / `--no-verify`.
+- **Verification pass** (on by default) — after inline findings and PR-level
+  `concerns` are produced, a second inference judges each one real or not;
+  rejected findings and concerns are dropped. Set `verifyModel` /
+  `verifyReasoning` (or the `verify-model` / `verify-reasoning` Action inputs)
+  to run verification on a second model family (cross-model verification)
+  instead of reusing the reviewer's own `model` / `reasoning`. When the review
+  is agentic and a checkout exists, the verifier runs agentic too — it reads
+  the surrounding code (and `pr.diff`, type-check output, prior resolved
+  discussions, and `everystate` if installed) to confirm or refute each item
+  (e.g. whether an early return makes a crash unreachable, whether a caller
+  nulls a value), so outside-diff claims are checked against the real code
+  instead of acquitting them. In one-shot mode it judges from the diff alone
+  and rejects claims that depend on code it can't see. Turn off with
+  `verify: false` / `--no-verify`.
 - **Ensemble** — run the review across several models (`ensemble` /
   `--ensemble`); only findings a majority agree on are posted, the rest go to a
   lower-confidence section. The verification pass still runs after the merge:

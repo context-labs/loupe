@@ -259,7 +259,7 @@ function enclosingFunction(
  */
 function importLineNumbers(lines: readonly string[]): Set<number> {
   const set = new Set<number>();
-  let inBlock = false;
+  let inBlock: false | "import" | "export" = false;
   for (let i = 0; i < lines.length; i++) {
     const l = (lines[i] ?? "").trim();
     if (!inBlock) {
@@ -267,16 +267,31 @@ function importLineNumbers(lines: readonly string[]): Set<number> {
         /^(?:import|export)\b/.test(l) &&
         (/\bfrom\s+["']/.test(l) ||
           /^import\b/.test(l) ||
-          /^export\s*\{/.test(l))
+          /^export\s+(?:type\s+)?\{/.test(l))
       ) {
         set.add(i + 1);
-        if (!/\bfrom\s+["']/.test(l) && !l.endsWith(";")) inBlock = true;
+        const isExport = /^export\b/.test(l);
+        if (
+          !/\bfrom\s+["']/.test(l) &&
+          !l.endsWith(";") &&
+          !(isExport && /\}/.test(l)) &&
+          !/^import\s+["']/.test(l)
+        ) {
+          inBlock = isExport ? "export" : "import";
+        }
       } else if (/\brequire\s*\(/.test(l)) {
         set.add(i + 1);
       }
     } else {
       set.add(i + 1);
-      if (/\bfrom\s+["']/.test(l) || l.endsWith(";")) inBlock = false;
+      if (
+        /\bfrom\s+["']/.test(l) ||
+        l.endsWith(";") ||
+        (inBlock === "export" && /\}/.test(l)) ||
+        (inBlock === "import" && /^["'][^"']+["'];?$/.test(l))
+      ) {
+        inBlock = false;
+      }
     }
   }
   return set;

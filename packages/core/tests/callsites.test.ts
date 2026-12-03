@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   changedExports,
   findCallSites,
+  importsSymbol,
   packageRoot,
   renderCallSites,
   transitiveCallSites,
@@ -309,6 +310,51 @@ describe("elixir", () => {
     );
     expect(sites.get("resolve")!.map((s) => `${s.path}:${s.line}`)).toEqual([
       "engine/lib/handler.ex:2",
+    ]);
+  });
+});
+
+describe("multi-line export blocks without from or semicolon", () => {
+  it("closes the block at `}` so subsequent call sites are still found and not treated as imports", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-export-block-"));
+    mkdirSync(join(cwd, "pkg/src"), { recursive: true });
+    writeFileSync(join(cwd, "pkg/package.json"), '{"name":"@acme/pkg"}');
+    writeFileSync(
+      join(cwd, "pkg/src/a.ts"),
+      "export function targetFn() { return 1 }\n",
+    );
+    writeFileSync(
+      join(cwd, "pkg/src/b.ts"),
+      [
+        "const local = 1",
+        "export {",
+        "  local,",
+        "}",
+        "function run() {",
+        "  return targetFn()",
+        "}",
+      ].join("\n"),
+    );
+
+    const bLines = [
+      "const local = 1",
+      "export {",
+      "  local,",
+      "}",
+      "function run() {",
+      "  return targetFn()",
+      "}",
+    ];
+    expect(importsSymbol(bLines, "targetFn")).toBe(false);
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "targetFn", file: "pkg/src/a.ts" }],
+      new Set(["pkg/src/a.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/src/b.ts:6",
     ]);
   });
 });

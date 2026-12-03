@@ -403,11 +403,11 @@ export async function runReviews(
     (p): p is typeof p & { outcome: { ok: true; produced: ProducedReview } } =>
       p.outcome.ok,
   );
-  const withFindings = okProduced.filter((p) => !p.outcome.produced.empty);
-  const shouldDedup = config.crossReviewerDedup && withFindings.length >= 2;
+  const activeProduced = okProduced.filter((p) => !p.outcome.produced.empty);
+  const shouldDedup = config.crossReviewerDedup && activeProduced.length >= 2;
   const deduped = shouldDedup
     ? dedupeFindings(
-        withFindings.map((p) => ({
+        activeProduced.map((p) => ({
           reviewer: p.label,
           findings: [...p.outcome.produced.inline],
         })) as ReviewerFindings[],
@@ -425,10 +425,13 @@ export async function runReviews(
     });
   }
 
-  // PHASE 3 — publish. Gate once per distinct reviewed headSha before posting
-  // any reviewer (proven in formal/review-publish/Spec.tla: per-reviewer checks
-  // allow a push between reviewer A and B to skip A's deduped winner while B
-  // posts without the finding). Fails open on transient API errors.
+  // PHASE 3 — publish. Gate once per distinct reviewed headSha across all
+  // active (non-empty) reviewers before posting (proven in
+  // formal/review-publish/Spec.tla: per-reviewer checks allow a push between
+  // reviewer A and B to skip A's deduped winner while B posts without the
+  // finding). Also refresh resolved threads once when any reviewer has inline
+  // findings so threads a human resolved mid-run are suppressed at publish
+  // time without repeating the query per reviewer.
   const publishableBySha = new Map<
     string,
     Promise<
@@ -436,7 +439,7 @@ export async function runReviews(
       | { readonly publishable: false; readonly reason: SkipReason }
     >
   >();
-  for (const p of withFindings) {
+  for (const p of activeProduced) {
     const sha = p.outcome.produced.headSha;
     if (!publishableBySha.has(sha)) {
       publishableBySha.set(
@@ -447,34 +450,52 @@ export async function runReviews(
       );
     }
   }
+  const anyHasInline = activeProduced.some(
+    (p) => p.outcome.produced.inline.length > 0,
+  );
+  const refreshResolvedPromise = anyHasInline
+    ? listResolvedLoupeFindings(sharedOctokit, ref).catch((err: unknown) => {
+        logger.debug(
+          "Publish-time resolved-thread refresh failed; using initial snapshot",
+          {
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        return prefetchedResolved;
+      })
+    : Promise.resolve(prefetchedResolved);
+
   const publishVerdicts = new Map<
     string,
     | { readonly publishable: true }
     | { readonly publishable: false; readonly reason: SkipReason }
   >();
-  await Promise.all(
-    [...publishableBySha.entries()].map(async ([sha, promise]) => {
-      publishVerdicts.set(sha, await promise);
-    }),
-  );
+  const [, publishResolved] = await Promise.all([
+    Promise.all(
+      [...publishableBySha.entries()].map(async ([sha, promise]) => {
+        publishVerdicts.set(sha, await promise);
+      }),
+    ),
+    refreshResolvedPromise,
+  ]);
 
   const outcomes = await Promise.all(
-    produced.map((p): Promise<ReviewerOutcome> => {
+    produced.map(async (p): Promise<ReviewerOutcome> => {
       if (!p.outcome.ok) {
-        return Promise.resolve({
+        return {
           name: p.outcome.name,
           ok: false,
           error: p.outcome.error,
           kind: p.outcome.kind,
-        });
+        };
       }
       const producedReview = p.outcome.produced;
       if (producedReview.empty) {
-        return Promise.resolve({
+        return {
           name: p.outcome.name,
           ok: true,
           result: resultFromProduced(producedReview),
-        });
+        };
       }
       const inline: readonly Finding[] = deduped
         ? (deduped.find((d) => d.reviewer === p.label)?.inline ??
@@ -488,19 +509,27 @@ export async function runReviews(
       const result = resultFromProduced(producedReview, inline, diagnostics);
       const publishable =
         publishVerdicts.get(producedReview.headSha) ??
-        ({ publishable: true } as const);
+        (await checkPublishable(
+          sharedOctokit,
+          ref,
+          producedReview.headSha,
+        ).catch(() => ({ publishable: true }) as const));
       if (!publishable.publishable) {
         logger.warn(`[${p.label}] skipping publish — PR no longer safe`, {
           reason: publishable.reason,
         });
-        return Promise.resolve({
+        return {
           name: p.outcome.name,
           ok: true,
           result: { ...result, skipped: { reason: publishable.reason } },
-        });
+        };
       }
+      const publishInput: RunInput = {
+        ...p.input,
+        prefetchedResolved: publishResolved,
+      };
       return publishReviewPullRequest(
-        p.input,
+        publishInput,
         producedReview,
         inline,
         diagnostics,

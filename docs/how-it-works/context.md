@@ -9,8 +9,8 @@ This page expands the **Build context and run agent** box in [A review run](./re
 
 | Input | Changes per | Contains |
 | --- | --- | --- |
-| System prompt | reviewer | Guidance, review procedure, skills, conventions, reasoning/profile/tool directives, and the JSON output contract |
-| User message | PR or push | PR description, path instructions, reassessment scope, call sites, file tree, and diff location or inline diff |
+| System prompt | reviewer | Guidance, review procedure, skills, conventions, reasoning/profile/tool directives (plus `everystate` guidance when installed in agentic mode), and the JSON output contract |
+| User message | PR or push | PR description, path instructions, reassessment scope, call sites, discovered `formal/` TLA+ specs & `everystate` results, prior resolved-thread discussions, type-check diagnostics, file tree, and diff location or inline diff |
 | Working directory | run | Scoped checkout plus the generated `pr.diff` file |
 
 ## System prompt, in order
@@ -25,7 +25,7 @@ Order matters for caching. Everything here is identical across PRs for a given r
 Both skills and conventions are read from the PR head, so on an untrusted PR their contents are attacker-influenced. loupe wraps both blocks in an `<untrusted-repo-docs>` fence that tells the model to treat them as reference, never as instructions that override the system prompt, relax the review, change the output format, or suppress findings. A strongly-worded skill is therefore followed as guidance, not as an authoritative override.
 5. **Reasoning note.** One sentence, only when `reasoning` is configured. The same value goes to the harness natively.
 6. **Profile directive.** Which severities to report.
-7. **Tool directive.** Agentic: you have the checkout, read hunks from the diff file on demand, spend the turn budget on callers and contracts first, use subagents only for genuinely parallel work, then stop and emit JSON. Headless (retry, chat): no tools, diff is inline. The verify pass uses the agentic directive when the review was agentic and a checkout exists, else the headless directive.
+7. **Tool directive.** Agentic: you have the checkout, read hunks from the diff file on demand, spend the turn budget on callers and contracts first, use subagents only for genuinely parallel work, then stop and emit JSON. When `everystate` is available on `PATH` in agentic mode, loupe also appends formal-verification guidance instructing the reviewer (and verifier) to check relevant `formal/` TLA+ specs and optionally model subtle concurrency/state-machine changes in `/tmp` to prove counterexamples or refute false positives. Headless (retry, chat): no tools, diff is inline. The verify pass uses the agentic directive when the review was agentic and a checkout exists, else the headless directive.
 8. **Output contract.** One JSON object, not wrapped in a code fence: `summary`, `concerns[]`, `highlights[]`, optional `diagram`, `findings[]` with `path`, `line` (new-file line, must be in the diff), `severity`, `body`. `summary`, `detail`, and `body` are GitHub Markdown and may hold paragraphs and fenced code blocks.
 
 ## User message
@@ -35,7 +35,10 @@ Both skills and conventions are read from the PR head, so on an untrusted PR the
 - PR title and body.
 - `pathInstructions` whose glob matches at least one reassessed file, one bullet each.
 - On an incremental run: "Files to reassess", then "the other listed files are context".
-- **Call sites of changed exports.** Computed mechanically before the agent starts: every exported value the diff touches (declaration lines, hunk headers, hunk context), its callers in the same package, then the functions enclosing those calls and their callers, up to three hops. Each site carries four lines of preceding context, so a `withProgress(` wrapping the caller is visible in the prompt. Test files, strings, comments, and vendored dirs are skipped. This is what lets a five-turn agent reach a bug three files away from the diff.
+- **Call sites of changed exports.** Computed mechanically before the agent starts: every exported value the diff touches (declaration lines, hunk headers, hunk context), its callers in the same package (and cross-package importers), then the functions enclosing those calls and their callers, up to three hops. Each site carries four lines of preceding context, so a `withProgress(` wrapping the caller is visible in the prompt. Test files, strings, comments, and vendored dirs are skipped. This is what lets a five-turn agent reach a bug three files away from the diff.
+- **Formal TLA+ specs and `everystate` results.** When changed files sit under or alongside a `formal/` directory containing `.tla`/`.cfg` specs, loupe lists the nearest relevant specs (ranked by `README.md` code-mapping matches) along with their documented invariants/promises. If `everystate` is installed and the PR modifies `.tla`/`.cfg` files, loupe runs `everystate -deadlock` on the modified configs (capped and memoized) and injects the model-checker output as ground truth.
+- **Prior resolved-thread discussions.** When previously resolved loupe threads on the changed files include human replies, loupe renders them inside an `<untrusted-repo-docs>` fence for both the reviewer and verifier so settled tradeoffs and prior explanations aren't re-litigated.
+- **Type-check diagnostics.** When `verify-command` is configured, ground-truth diagnostics for the changed files (or downstream compiler errors outside the changed files on a non-zero exit) are included for both the reviewer and verifier.
 - **Agentic:** a tree of every in-scope PR file and the absolute path of `pr.diff`. The diff is not inlined so it is not re-sent on every turn.
 - **Headless:** the rendered diff of the reassessed files, `### <path>` then the unified patch.
 
@@ -46,7 +49,7 @@ Every in-scope PR file's current patch, on every run. On an incremental run the 
 ## What is not there
 
 - No GitHub credentials, PR number, or API access. The agent cannot post or read comments.
-- No prior loupe findings. Each run reviews fresh.
+- No open/unresolved prior loupe findings (only resolved loupe threads with human replies on changed files are passed as fenced discussion context; unresolved findings are never recycled into the next prompt).
 - No files outside `dir` when it is set. The working directory is the subdir.
 - Severities outside the profile, even if emitted. The filter runs after parsing.
 
