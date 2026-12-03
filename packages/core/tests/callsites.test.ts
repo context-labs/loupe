@@ -1,8 +1,14 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   changedExports,
@@ -393,5 +399,87 @@ describe("multi-line export blocks without from or semicolon", () => {
     expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
       "pkg/src/b.ts:6",
     ]);
+  });
+});
+
+describe("callsites subprocess env sanitization", () => {
+  it("strips workflow secrets and OIDC tokens when invoking rg and grep", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-env-"));
+    const saved: Record<string, string | undefined> = {
+      PATH: process.env["PATH"],
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN:
+        process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+      ACTIONS_ID_TOKEN_REQUEST_URL: process.env["ACTIONS_ID_TOKEN_REQUEST_URL"],
+      GITHUB_TOKEN: process.env["GITHUB_TOKEN"],
+      GITHUB_ENV: process.env["GITHUB_ENV"],
+      INFERENCE_NET_API_KEY: process.env["INFERENCE_NET_API_KEY"],
+    };
+    process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc-secret-token";
+    process.env["ACTIONS_ID_TOKEN_REQUEST_URL"] = "https://oidc.invalid/token";
+    process.env["GITHUB_TOKEN"] = "ghs_secret_github_token";
+    process.env["GITHUB_ENV"] = "/tmp/github_env";
+    process.env["INFERENCE_NET_API_KEY"] = "inf_secret_key";
+
+    try {
+      // 1) rg available path (probe + search)
+      const rgBinDir = mkdtempSync(join(tmpdir(), "loupe-rg-bin-"));
+      const rgLog = join(rgBinDir, "rg.log");
+      const fakeRg = join(rgBinDir, "rg");
+      writeFileSync(
+        fakeRg,
+        [
+          "#!/bin/sh",
+          `printf '%s|OIDC_TOK=%s|OIDC_URL=%s|GH_TOK=%s|GH_ENV=%s|API=%s|PATH=%s\\n' "$1" "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+LEAKED}" "\${ACTIONS_ID_TOKEN_REQUEST_URL:+LEAKED}" "\${GITHUB_TOKEN:+LEAKED}" "\${GITHUB_ENV:+LEAKED}" "\${INFERENCE_NET_API_KEY:+LEAKED}" "\${PATH:+OK}" >> "${rgLog}"`,
+          'if [ "$1" = "--version" ]; then echo "ripgrep 14.0.0"; exit 0; fi',
+          "exit 1",
+        ].join("\n"),
+      );
+      chmodSync(fakeRg, 0o755);
+      process.env["PATH"] = `${rgBinDir}${delimiter}${saved["PATH"] ?? ""}`;
+
+      vi.resetModules();
+      const rgMod = await import("../src/callsites");
+      rgMod.findCallSites(cwd, ["targetFn"], new Set());
+      const rgLines = readFileSync(rgLog, "utf8").trim().split("\n");
+      expect(rgLines).toHaveLength(2);
+      expect(rgLines[0]).toBe(
+        "--version|OIDC_TOK=|OIDC_URL=|GH_TOK=|GH_ENV=|API=|PATH=OK",
+      );
+      expect(rgLines[1]).toBe(
+        "--no-heading|OIDC_TOK=|OIDC_URL=|GH_TOK=|GH_ENV=|API=|PATH=OK",
+      );
+
+      // 2) grep fallback path (rg probe fails -> grep runs)
+      const grepBinDir = mkdtempSync(join(tmpdir(), "loupe-grep-bin-"));
+      const grepLog = join(grepBinDir, "grep.log");
+      const failingRg = join(grepBinDir, "rg");
+      writeFileSync(failingRg, "#!/bin/sh\nexit 127\n");
+      chmodSync(failingRg, 0o755);
+      const fakeGrep = join(grepBinDir, "grep");
+      writeFileSync(
+        fakeGrep,
+        [
+          "#!/bin/sh",
+          `printf '%s|OIDC_TOK=%s|OIDC_URL=%s|GH_TOK=%s|GH_ENV=%s|API=%s|PATH=%s\\n' "$1" "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+LEAKED}" "\${ACTIONS_ID_TOKEN_REQUEST_URL:+LEAKED}" "\${GITHUB_TOKEN:+LEAKED}" "\${GITHUB_ENV:+LEAKED}" "\${INFERENCE_NET_API_KEY:+LEAKED}" "\${PATH:+OK}" >> "${grepLog}"`,
+          "exit 1",
+        ].join("\n"),
+      );
+      chmodSync(fakeGrep, 0o755);
+      process.env["PATH"] = `${grepBinDir}${delimiter}${saved["PATH"] ?? ""}`;
+
+      vi.resetModules();
+      const grepMod = await import("../src/callsites");
+      grepMod.findCallSites(cwd, ["targetFn"], new Set());
+      const grepLines = readFileSync(grepLog, "utf8").trim().split("\n");
+      expect(grepLines).toHaveLength(1);
+      expect(grepLines[0]).toBe(
+        "-rnE|OIDC_TOK=|OIDC_URL=|GH_TOK=|GH_ENV=|API=|PATH=OK",
+      );
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

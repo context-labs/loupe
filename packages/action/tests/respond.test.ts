@@ -1,10 +1,21 @@
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
-import type { ReviewResult } from "@loupe/core";
+import {
+  VERIFY_ENV_SAFELIST as CORE_VERIFY_ENV_SAFELIST,
+  type ReviewResult,
+} from "@loupe/core";
 
 import type { ReviewerOutcome } from "../src/orchestrate";
 import {
+  VERIFY_ENV_SAFELIST,
   closureMessageIfPrNotOpen,
+  gitAuthHeader,
+  gitFetch,
+  redactGitAuth,
   renderReviewCompletion,
 } from "../src/respond";
 
@@ -133,5 +144,114 @@ describe("closureMessageIfPrNotOpen", () => {
     expect(
       closureMessageIfPrNotOpen({ merged: true, state: "closed" }),
     ).toContain("merged");
+  });
+});
+
+describe("VERIFY_ENV_SAFELIST consistency", () => {
+  it("stays in sync with @loupe/core, includes GOMEMLIMIT, and excludes secrets", () => {
+    expect([...VERIFY_ENV_SAFELIST]).toEqual([...CORE_VERIFY_ENV_SAFELIST]);
+    expect(VERIFY_ENV_SAFELIST).toContain("GOMEMLIMIT");
+    expect(VERIFY_ENV_SAFELIST).toContain("PATH");
+    for (const secret of [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "ACTIONS_ID_TOKEN_REQUEST_URL",
+      "GITHUB_TOKEN",
+      "GITHUB_ENV",
+      "INFERENCE_NET_API_KEY",
+      "INFERENCE_API_KEY",
+    ]) {
+      expect(VERIFY_ENV_SAFELIST).not.toContain(secret);
+    }
+  });
+});
+
+describe("gitFetch auth extraheader and redaction", () => {
+  it("passes -c http.https://github.com/.extraheader when token is present and omits it when absent", () => {
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-git-bin-"));
+    const argsFile = join(binDir, "args.json");
+    const fakeGit = join(binDir, "git");
+    writeFileSync(
+      fakeGit,
+      [
+        "#!/usr/bin/env node",
+        `const fs = require("node:fs");`,
+        `fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));`,
+        "process.exit(0);",
+      ].join("\n"),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const savedPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}${delimiter}${savedPath ?? ""}`;
+    try {
+      const token = "ghs_test_persist_creds_false_token";
+      const expectedHeader = gitAuthHeader(token);
+      const withToken = gitFetch(
+        binDir,
+        ["--depth=1", "origin", "pull/7/head"],
+        token,
+      );
+      expect(withToken.status).toBe(0);
+      expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
+        "-c",
+        "http.https://github.com/.extraheader=",
+        "-c",
+        `http.https://github.com/.extraheader=${expectedHeader}`,
+        "fetch",
+        "--depth=1",
+        "origin",
+        "pull/7/head",
+      ]);
+
+      const withoutToken = gitFetch(binDir, ["origin", "main"]);
+      expect(withoutToken.status).toBe(0);
+      expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
+        "fetch",
+        "origin",
+        "main",
+      ]);
+    } finally {
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
+  it("redacts token, base64 payload, and full auth header when git fetch fails", () => {
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-git-fail-"));
+    const fakeGit = join(binDir, "git");
+    const token = "ghs_secret_fetch_failure_token_9876";
+    const encoded = Buffer.from(`x-access-token:${token}`).toString("base64");
+    writeFileSync(
+      fakeGit,
+      [
+        "#!/usr/bin/env node",
+        `process.stderr.write("fatal: auth failed for header=" + process.argv.join(" ") + " raw=${token} b64=${encoded}\\n");`,
+        "process.exit(128);",
+      ].join("\n"),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const savedPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}${delimiter}${savedPath ?? ""}`;
+    try {
+      const res = gitFetch(binDir, ["origin", "feature/test"], token);
+      expect(res.status).toBe(128);
+      expect(res.stderr).toContain("[REDACTED]");
+      expect(res.stderr).not.toContain(token);
+      expect(res.stderr).not.toContain(encoded);
+      expect(res.stderr).not.toContain("Authorization: Basic");
+    } finally {
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
+  it("redactGitAuth handles empty token without mutating text", () => {
+    expect(redactGitAuth("fatal: remote hung up", undefined)).toBe(
+      "fatal: remote hung up",
+    );
+    expect(redactGitAuth("fatal: remote hung up", "")).toBe(
+      "fatal: remote hung up",
+    );
   });
 });

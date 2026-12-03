@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import type { DiffFile } from "./diff";
+import { minimalToolEnv } from "./env";
 
 /** An exported value the diff touches, with the file that declares it. */
 export type ChangedExport = { readonly name: string; readonly file: string };
@@ -147,7 +148,10 @@ let rgAvailable: boolean | undefined;
 
 function hasRg(): boolean {
   if (rgAvailable !== undefined) return rgAvailable;
-  const probe = spawnSync("rg", ["--version"], { encoding: "utf8" });
+  const probe = spawnSync("rg", ["--version"], {
+    encoding: "utf8",
+    env: minimalToolEnv(),
+  });
   rgAvailable = !probe.error && probe.status === 0;
   return rgAvailable;
 }
@@ -186,7 +190,12 @@ export function findCallSites(
           pattern,
           target,
         ],
-        { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+        {
+          cwd,
+          env: minimalToolEnv(),
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+        },
       )
     : spawnSync(
         "grep",
@@ -198,7 +207,12 @@ export function findCallSites(
           pattern,
           target,
         ],
-        { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+        {
+          cwd,
+          env: minimalToolEnv(),
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+        },
       );
   if (res.error || (res.status !== 0 && res.status !== 1)) return out;
   const wordRe = new Map(names.map((n) => [n, symbolRe(n)]));

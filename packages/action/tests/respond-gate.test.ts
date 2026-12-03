@@ -372,17 +372,37 @@ describe("handleComment @loupe fix and chat guards", () => {
   });
 
   it("runFixVerify settles on timeout even when a shell spawns a persistent child and strips secrets from env", async () => {
-    const prevSecret = process.env["GITHUB_TOKEN"];
+    const saved: Record<string, string | undefined> = {
+      GITHUB_TOKEN: process.env["GITHUB_TOKEN"],
+      GITHUB_ENV: process.env["GITHUB_ENV"],
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN:
+        process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+      ACTIONS_ID_TOKEN_REQUEST_URL: process.env["ACTIONS_ID_TOKEN_REQUEST_URL"],
+      INFERENCE_NET_API_KEY: process.env["INFERENCE_NET_API_KEY"],
+      GOMEMLIMIT: process.env["GOMEMLIMIT"],
+    };
     process.env["GITHUB_TOKEN"] = "ghs_super_secret_token_test";
+    process.env["GITHUB_ENV"] = "/tmp/github_env_secret";
+    process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc_secret_token_test";
+    process.env["ACTIONS_ID_TOKEN_REQUEST_URL"] = "https://oidc.invalid/test";
+    process.env["INFERENCE_NET_API_KEY"] = "inf_secret_key_test";
+    process.env["GOMEMLIMIT"] = "4GiB";
     try {
       const envCheck = await runFixVerify(
         tmpdir(),
-        "node -e \"console.log(process.env.GITHUB_TOKEN ?? 'STRIPPED')\"",
+        `node -e "console.log(JSON.stringify({ ghTok: process.env.GITHUB_TOKEN ?? 'STRIPPED', ghEnv: process.env.GITHUB_ENV ?? 'STRIPPED', oidcTok: process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? 'STRIPPED', oidcUrl: process.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? 'STRIPPED', apiKey: process.env.INFERENCE_NET_API_KEY ?? 'STRIPPED', gomem: process.env.GOMEMLIMIT ?? 'MISSING' }))"`,
         "ghs_super_secret_token_test",
         5_000,
       );
       expect(envCheck.ok).toBe(true);
-      expect(envCheck.output).toBe("STRIPPED");
+      expect(JSON.parse(envCheck.output)).toEqual({
+        ghTok: "STRIPPED",
+        ghEnv: "STRIPPED",
+        oidcTok: "STRIPPED",
+        oidcUrl: "STRIPPED",
+        apiKey: "STRIPPED",
+        gomem: "4GiB",
+      });
 
       // Shell spawns a persistent child holding stdout open; timeout must kill
       // the process group and settle promptly instead of hanging on `close`.
@@ -397,8 +417,10 @@ describe("handleComment @loupe fix and chat guards", () => {
       expect(timed.output).toContain("timed out after 250ms");
       expect(Date.now() - start).toBeLessThan(3_000);
     } finally {
-      if (prevSecret === undefined) delete process.env["GITHUB_TOKEN"];
-      else process.env["GITHUB_TOKEN"] = prevSecret;
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 });

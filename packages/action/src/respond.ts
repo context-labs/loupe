@@ -143,32 +143,102 @@ function git(cwd: string, args: readonly string[]): string {
   return res.status === 0 ? res.stdout.trim() : "";
 }
 
+/**
+ * Build an HTTP Basic auth header for a GitHub token, using the `x-access-token`
+ * username GitHub Actions expects. Passed via `-c http.https://github.com/.extraheader=...`
+ * so credentials are never written to `.git/config` or embedded in remote URLs.
+ */
+export function gitAuthHeader(token: string): string {
+  return `Authorization: Basic ${Buffer.from(
+    `x-access-token:${token}`,
+  ).toString("base64")}`;
+}
+
+/** Redact raw token, base64 payload, and full Authorization header from output. */
+export function redactGitAuth(text: string, token?: string): string {
+  if (!token) return text;
+  const encoded = Buffer.from(`x-access-token:${token}`).toString("base64");
+  const header = `Authorization: Basic ${encoded}`;
+  return text
+    .replaceAll(header, "[REDACTED]")
+    .replaceAll(encoded, "[REDACTED]")
+    .replaceAll(token, "[REDACTED]");
+}
+
+/**
+ * Run `git fetch` with an ephemeral GitHub extraheader when `token` is set, so
+ * checkouts created with `persist-credentials: false` can still fetch PR refs
+ * on private repos. Redacts any echoed token/header from stdout and stderr.
+ */
+export function gitFetch(
+  cwd: string,
+  fetchArgs: readonly string[],
+  token?: string,
+): {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+} {
+  // Reset any persisted extraheader from `.git/config` first (an empty value
+  // clears Git's multi-valued header list) so workflows using either
+  // `persist-credentials: false` OR the default `persist-credentials: true`
+  // send exactly one Authorization header.
+  const args = token
+    ? [
+        "-c",
+        "http.https://github.com/.extraheader=",
+        "-c",
+        `http.https://github.com/.extraheader=${gitAuthHeader(token)}`,
+        "fetch",
+        ...fetchArgs,
+      ]
+    : ["fetch", ...fetchArgs];
+  const res = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  return {
+    status: res.status,
+    stdout: redactGitAuth(res.stdout ?? "", token),
+    stderr: redactGitAuth(res.stderr || res.error?.message || "", token),
+  };
+}
+
 const FIX_VERIFY_TIMEOUT_MS = 180_000;
 const FIX_VERIFY_MAX_CHARS = 6_000;
 
 /**
- * Non-secret environment variables forwarded to `verifyCommand`. In GitHub
- * Actions, `GITHUB_TOKEN` (with `contents: write`) and provider API keys live
- * in `process.env`; running repo test/typecheck scripts with a safelisted env
+ * Non-secret environment variables forwarded to `verifyCommand`. Kept in sync
+ * with `VERIFY_ENV_SAFELIST` in `@loupe/core`. In GitHub Actions, `GITHUB_TOKEN`
+ * (with `contents: write`), OIDC request tokens, and provider API keys live in
+ * `process.env`; running repo test/typecheck scripts with a safelisted env
  * prevents PR-branch code from reading workflow secrets.
  */
-const VERIFY_ENV_SAFELIST = [
+export const VERIFY_ENV_SAFELIST = [
   "PATH",
   "HOME",
+  "USER",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
   "TMPDIR",
   "TMP",
   "TEMP",
-  "LANG",
-  "LC_ALL",
-  "SHELL",
-  "USER",
+  "TERM",
   "CI",
+  "NODE_ENV",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "GOMEMLIMIT",
   "NODE_OPTIONS",
   "BUN_INSTALL",
   "GOPATH",
   "GOROOT",
   "CARGO_HOME",
   "RUSTUP_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
   "HTTP_PROXY",
   "HTTPS_PROXY",
   "NO_PROXY",
@@ -277,15 +347,16 @@ function checkoutPrHeadForRead(
   pullNumber: number,
   headSha: string,
   logger: Logger,
+  token?: string,
 ): boolean {
   if (!existsSync(cwd)) return false;
   const current = git(cwd, ["rev-parse", "HEAD"]);
   if (current === headSha) return true;
   if (!current) return false;
-  const fetched = spawnSync(
-    "git",
-    ["fetch", "--depth=1", "origin", `pull/${pullNumber}/head`],
-    { cwd, encoding: "utf8" },
+  const fetched = gitFetch(
+    cwd,
+    ["--depth=1", "origin", `pull/${pullNumber}/head`],
+    token,
   );
   if (fetched.status !== 0) {
     logger.warn("Could not fetch PR head for agentic chat; using inline diff", {
@@ -360,7 +431,14 @@ async function runFix(
   const originalHead = pr.head.sha;
   const cwd = config.workdir;
 
-  git(cwd, ["fetch", "origin", headRef]);
+  const preFetch = gitFetch(cwd, ["origin", headRef], config.token);
+  if (preFetch.status !== 0) {
+    const stderr = preFetch.stderr.trim().slice(0, 300);
+    logger.warn("Fix pre-fetch failed", { headRef, stderr });
+    throw new Error(
+      `Could not fetch PR branch \`${headRef}\`: ${stderr || "git fetch failed"}`,
+    );
+  }
   const fetchedHead = git(cwd, ["rev-parse", "FETCH_HEAD"]);
   if (fetchedHead !== originalHead) {
     throw new Error(
@@ -471,7 +549,14 @@ async function runFix(
   git(cwd, ["config", "user.email", "loupe@users.noreply.github.com"]);
   git(cwd, ["add", "-A"]);
   git(cwd, ["commit", "-m", `loupe: ${instruction.slice(0, 60)}`]);
-  git(cwd, ["fetch", "origin", headRef]);
+  const postFetch = gitFetch(cwd, ["origin", headRef], config.token);
+  if (postFetch.status !== 0) {
+    const stderr = postFetch.stderr.trim().slice(0, 300);
+    logger.warn("Fix post-fetch failed", { headRef, stderr });
+    throw new Error(
+      `Could not verify PR branch \`${headRef}\` before pushing: ${stderr || "git fetch failed"}`,
+    );
+  }
   if (git(cwd, ["rev-parse", "FETCH_HEAD"]) !== originalHead) {
     await postIssueComment(
       octokit,
@@ -481,29 +566,30 @@ async function runFix(
     return;
   }
   const token = config.token;
-  // Pass the token as an auth header, not in the remote URL: a URL-embedded
-  // token is visible in the process table (argv) and can echo into git's own
-  // error text. The header value never appears in a printed URL, and we still
-  // redact both the token and the encoded header from any logged stderr.
-  const authHeader = `Authorization: Basic ${Buffer.from(
-    `x-access-token:${token}`,
-  ).toString("base64")}`;
+  // Pass the token as an auth header scoped to github.com, not in the remote
+  // URL: a URL-embedded token is visible in git's own error text and persists
+  // if written to `.git/config`. We still redact both the token and the encoded
+  // header from any logged stderr before truncating.
+  const authHeader = gitAuthHeader(token);
   const push = spawnSync(
     "git",
     [
       "-c",
-      `http.extraheader=${authHeader}`,
+      "http.https://github.com/.extraheader=",
+      "-c",
+      `http.https://github.com/.extraheader=${authHeader}`,
       "push",
       `https://github.com/${ref.owner}/${ref.repo}.git`,
       `HEAD:${headRef}`,
     ],
-    { cwd, encoding: "utf8" },
+    {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    },
   );
   if (push.status !== 0) {
-    const stderr = push.stderr
-      .slice(0, 500)
-      .replaceAll(token, "[REDACTED]")
-      .replaceAll(authHeader, "[REDACTED]");
+    const stderr = redactGitAuth(push.stderr, token).slice(0, 500);
     logger.warn("Fix push failed", { stderr });
     await postIssueComment(
       octokit,
@@ -802,6 +888,7 @@ export async function handleComment(
       ref.pull_number,
       pull.headSha,
       logger,
+      config.token,
     );
     chatDiffPath = agenticChat ? writeDiffFile(pull.files, logger) : undefined;
     const chatWorkdir = agenticChat
