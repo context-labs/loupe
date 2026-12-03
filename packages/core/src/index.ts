@@ -991,7 +991,12 @@ export async function produceReview(
   const [pull, conventions] = await Promise.all([
     req.prefetchedPull ?? fetchPullContext(octokit, req.ref),
     req.prefetchedConventions ??
-      fetchConventions(octokit, req.ref, conventionPaths),
+      fetchConventions(
+        octokit,
+        req.ref,
+        conventionPaths,
+        req.prefetchedPull?.headSha,
+      ),
   ]);
 
   logger.info("Loaded PR", {

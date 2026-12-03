@@ -6,8 +6,10 @@ import { describe, expect, it } from "vitest";
 import {
   buildClaudeArgs,
   buildCodexArgs,
+  buildWhipArgs,
   materializeWhipHome,
   shouldRetryWithoutCacheKey,
+  shouldRetryWithoutSystemFile,
   type WhipConfig,
 } from "../src/index";
 
@@ -132,5 +134,74 @@ describe("shouldRetryWithoutCacheKey", () => {
     expect(
       shouldRetryWithoutCacheKey("prompt_cache_key rejected", undefined),
     ).toBe(false);
+  });
+});
+
+describe("buildWhipArgs", () => {
+  it("passes -system-file when given a path, avoiding argv length limits", () => {
+    expect(
+      buildWhipArgs({
+        maxTurns: "20",
+        systemFile: "/tmp/loupe-whip-abc/system-prompt.txt",
+        model: "glm-5.3-flash",
+        cacheKey: "loupe/acme/app/code",
+      }),
+    ).toEqual([
+      "run",
+      "--format",
+      "json",
+      "-quiet",
+      "-no-session",
+      "-max-turns",
+      "20",
+      "-system-file",
+      "/tmp/loupe-whip-abc/system-prompt.txt",
+      "-m",
+      "glm-5.3-flash",
+      "-cache-key",
+      "loupe/acme/app/code",
+    ]);
+  });
+
+  it("falls back to -system when systemFile is omitted", () => {
+    expect(
+      buildWhipArgs({
+        maxTurns: "10",
+        systemPrompt: "Review carefully.",
+      }),
+    ).toEqual([
+      "run",
+      "--format",
+      "json",
+      "-quiet",
+      "-no-session",
+      "-max-turns",
+      "10",
+      "-system",
+      "Review carefully.",
+    ]);
+  });
+});
+
+describe("shouldRetryWithoutSystemFile", () => {
+  it("retries when an older whip binary rejects -system-file", () => {
+    expect(
+      shouldRetryWithoutSystemFile(
+        "whip exited 2: flag provided but not defined: -system-file",
+        true,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not retry when -system-file was not used or the error is unrelated", () => {
+    expect(
+      shouldRetryWithoutSystemFile(
+        "flag provided but not defined: -system-file",
+        false,
+      ),
+    ).toBe(false);
+    expect(shouldRetryWithoutSystemFile("whip exited 1: boom", true)).toBe(
+      false,
+    );
   });
 });

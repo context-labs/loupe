@@ -125,7 +125,7 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`, `LOUPE_PROMPT_CACHE`,
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness subprocess in ms; default 15 minutes),
-`LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap on whip streaming in ms; default 5 minutes, reset on any stdout/stderr output — raise for legitimate long-silent model runs),
+`LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap on whip streaming in ms; default 5 minutes, reset on any stdout/stderr output, paused while any whip `subagent` tool call is active and re-armed with a fresh window once the last `subagent` finishes — raise for legitimate long-silent model turns),
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes).
 Comment/chat mode is auto-detected from `GITHUB_EVENT_NAME` (`issue_comment` /
 `pull_request_review_comment`), which the runner sets.

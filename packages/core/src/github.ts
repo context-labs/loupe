@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 
 import { Octokit } from "@octokit/rest";
@@ -460,31 +461,52 @@ export type Conventions = {
   readonly found: readonly string[];
 };
 
+/**
+ * Fetch convention documents (e.g. CLAUDE.md, AGENTS.md) at the PR head commit.
+ * Paths are fetched in parallel while preserving input order, and duplicate
+ * documents (such as `CLAUDE.md -> AGENTS.md` symlinks, which GitHub's content
+ * API resolves to identical file content under distinct blob SHAs) are
+ * deduplicated by trimmed content hash so the system prompt is never inflated
+ * with identical copies.
+ */
 export async function fetchConventions(
   octokit: Octokit,
   ref: PullRef,
   paths: readonly string[],
+  headSha?: string,
 ): Promise<Conventions> {
-  const { data: pr } = await octokit.pulls.get(ref);
-  const sha = pr.head.sha;
+  const sha = headSha ?? (await octokit.pulls.get(ref)).data.head.sha;
+  const fetched = await Promise.all(
+    paths.map(async (path) => {
+      try {
+        const { data } = await octokit.repos.getContent({
+          owner: ref.owner,
+          repo: ref.repo,
+          path,
+          ref: sha,
+        });
+        if ("content" in data && data.type === "file") {
+          const text = Buffer.from(data.content, "base64").toString("utf8");
+          return { path, text };
+        }
+      } catch {
+        // file not present at head — skip
+      }
+      return undefined;
+    }),
+  );
   const parts: string[] = [];
   const found: string[] = [];
-  for (const path of paths) {
-    try {
-      const { data } = await octokit.repos.getContent({
-        owner: ref.owner,
-        repo: ref.repo,
-        path,
-        ref: sha,
-      });
-      if ("content" in data && data.type === "file") {
-        const text = Buffer.from(data.content, "base64").toString("utf8");
-        parts.push(`# ${path}\n\n${text}`);
-        found.push(path);
-      }
-    } catch {
-      // file not present at head — skip
-    }
+  const seenContent = new Set<string>();
+  for (const item of fetched) {
+    if (!item) continue;
+    const normalized = item.text.trim();
+    if (!normalized) continue;
+    const digest = createHash("sha256").update(normalized).digest("hex");
+    if (seenContent.has(digest)) continue;
+    seenContent.add(digest);
+    parts.push(`# ${item.path}\n\n${item.text}`);
+    found.push(item.path);
   }
   return { text: parts.join("\n\n---\n\n"), found };
 }

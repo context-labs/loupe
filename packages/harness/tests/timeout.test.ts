@@ -7,6 +7,7 @@ import {
   armTimeout,
   HarnessError,
   killProcessTree,
+  runWhipStreaming,
 } from "../src/index";
 
 describe("armTimeout", () => {
@@ -27,6 +28,7 @@ describe("armTimeout", () => {
     expect(reject).toHaveBeenCalledTimes(1);
     const err = reject.mock.calls[0]![0] as HarnessError;
     expect(err).toBeInstanceOf(HarnessError);
+    expect(err.kind).toBe("timeout");
     expect(err.message).toContain("timed out");
   });
 
@@ -61,6 +63,7 @@ describe("armIdleTimeout", () => {
     expect(reject).toHaveBeenCalledTimes(1);
     const err = reject.mock.calls[0]![0] as HarnessError;
     expect(err).toBeInstanceOf(HarnessError);
+    expect(err.kind).toBe("timeout");
     expect(err.message).toContain("stalled with no output");
   });
 
@@ -110,6 +113,114 @@ describe("armIdleTimeout", () => {
 
     expect(kill).not.toHaveBeenCalled();
     expect(reject).not.toHaveBeenCalled();
+  });
+
+  it("suspends firing while paused (ignoring touch()) and re-arms a fresh window on resume()", () => {
+    vi.useFakeTimers();
+    const kill = vi.fn();
+    const reject = vi.fn();
+    const idle = armIdleTimeout({ kill }, "whip", reject, 30_000);
+
+    vi.advanceTimersByTime(20_000);
+    idle.pause();
+    // Touch while paused must not re-arm the timer.
+    idle.touch();
+    vi.advanceTimersByTime(120_000);
+
+    expect(kill).not.toHaveBeenCalled();
+    expect(reject).not.toHaveBeenCalled();
+
+    // Resuming arms a full fresh 30s window.
+    idle.resume();
+    vi.advanceTimersByTime(29_999);
+    expect(kill).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(reject).toHaveBeenCalledTimes(1);
+    expect((reject.mock.calls[0]![0] as HarnessError).kind).toBe("timeout");
+  });
+
+  it("ignores resume() after clear()", () => {
+    vi.useFakeTimers();
+    const kill = vi.fn();
+    const reject = vi.fn();
+    const idle = armIdleTimeout({ kill }, "whip", reject, 30_000);
+
+    idle.pause();
+    idle.clear();
+    idle.resume();
+    vi.advanceTimersByTime(60_000);
+
+    expect(kill).not.toHaveBeenCalled();
+    expect(reject).not.toHaveBeenCalled();
+  });
+});
+
+describe("runWhipStreaming subagent idle pause", () => {
+  const noopLogger = {
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+    child: () => noopLogger,
+  };
+
+  it("does not idle-kill while parallel subagent calls are in flight, and resumes once all finish", async () => {
+    // Emit two parallel subagent tool_starts, finish #1 immediately, stay silent
+    // for 350ms (> 150ms idle timeout) while #2 runs, then finish #2 and emit done.
+    const script = [
+      `console.log(JSON.stringify({ type: "tool_start", name: "subagent", args: "a" }));`,
+      `console.log(JSON.stringify({ type: "tool_start", name: "subagent", args: "b" }));`,
+      `console.log(JSON.stringify({ type: "tool_end", name: "subagent", result: "a-done" }));`,
+      `setTimeout(() => {`,
+      `  console.log(JSON.stringify({ type: "tool_end", name: "subagent", result: "b-done" }));`,
+      `  console.log(JSON.stringify({ type: "done", text: "ok-after-subagents" }));`,
+      `}, 350);`,
+    ].join("\n");
+
+    const result = await runWhipStreaming(
+      ["-e", script],
+      {
+        systemPrompt: "",
+        userPrompt: "",
+        workdir: process.cwd(),
+        env: {},
+        logger: noopLogger,
+      },
+      process.execPath,
+      150,
+    );
+    expect(result).toBe("ok-after-subagents");
+  });
+
+  it("re-arms the idle timeout after the last subagent completes", async () => {
+    // Subagent finishes cleanly, then the process stalls silently past 150ms.
+    const script = [
+      `console.log(JSON.stringify({ type: "tool_start", name: "subagent", args: "a" }));`,
+      `setTimeout(() => {`,
+      `  console.log(JSON.stringify({ type: "tool_end", name: "subagent", result: "a-done" }));`,
+      `  setTimeout(() => {}, 10000);`,
+      `}, 50);`,
+    ].join("\n");
+
+    await expect(
+      runWhipStreaming(
+        ["-e", script],
+        {
+          systemPrompt: "",
+          userPrompt: "",
+          workdir: process.cwd(),
+          env: {},
+          logger: noopLogger,
+        },
+        process.execPath,
+        150,
+      ),
+    ).rejects.toMatchObject({
+      name: "HarnessError",
+      kind: "timeout",
+    });
   });
 });
 

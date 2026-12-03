@@ -72,6 +72,7 @@ function kindToStatus(kind: HarnessErrorKind | undefined): string {
 const RANK: Record<HarnessErrorKind, number> = {
   quota: 3,
   "rate-limit": 2,
+  timeout: 1,
   unknown: 1,
 };
 

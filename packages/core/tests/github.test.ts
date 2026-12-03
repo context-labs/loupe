@@ -12,6 +12,7 @@ import {
   checkPublishable,
   cleanupStrandedThreads,
   dismissalKey,
+  fetchConventions,
   fetchPullContext,
   fetchPullHistory,
   getLastReviewed,
@@ -1821,5 +1822,93 @@ describe("changedFilesBetween local git fallback", () => {
         { workdir: "/nonexistent/loupe-git-dir", logger },
       ),
     ).rejects.toThrow(/300 files/);
+  });
+});
+
+describe("fetchConventions", () => {
+  const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+
+  it("fetches paths in parallel, preserves order, deduplicates identical symlinked content, and skips missing/empty files", async () => {
+    const sharedDoc = "# Monorepo Conventions\n\nFollow strict typing.\n";
+    const otherDoc = "# Elixir Conventions\n\nUse OTP.\n";
+    const getContent = vi.fn(async ({ path }: { path: string }) => {
+      // GitHub resolves symlinks (CLAUDE.md -> AGENTS.md) to type:"file" with
+      // identical content under distinct blob SHAs.
+      if (path === "inference/CLAUDE.md") {
+        return {
+          data: { type: "file", sha: "sha-symlink", content: b64(sharedDoc) },
+        };
+      }
+      if (path === "inference/AGENTS.md") {
+        return {
+          data: {
+            type: "file",
+            sha: "sha-target",
+            content: b64(`${sharedDoc}\n`),
+          },
+        };
+      }
+      if (path === "elixir_engine/AGENTS.md") {
+        return {
+          data: { type: "file", sha: "sha-elixir", content: b64(otherDoc) },
+        };
+      }
+      if (path === "EMPTY.md") {
+        return {
+          data: { type: "file", sha: "sha-empty", content: b64("   \n\t ") },
+        };
+      }
+      throw new Error("404 Not Found");
+    });
+    const pullsGet = vi.fn(async () => ({
+      data: { head: { sha: "a".repeat(40) } },
+    }));
+    const fakeApi = {
+      pulls: { get: pullsGet },
+      repos: { getContent },
+    };
+
+    const result = await fetchConventions(fakeApi as never, ref, [
+      "MISSING.md",
+      "inference/CLAUDE.md",
+      "inference/AGENTS.md",
+      "EMPTY.md",
+      "elixir_engine/AGENTS.md",
+    ]);
+
+    expect(pullsGet).toHaveBeenCalledTimes(1);
+    expect(getContent).toHaveBeenCalledTimes(5);
+    expect(result.found).toEqual([
+      "inference/CLAUDE.md",
+      "elixir_engine/AGENTS.md",
+    ]);
+    expect(result.text).toBe(
+      `# inference/CLAUDE.md\n\n${sharedDoc}\n\n---\n\n# elixir_engine/AGENTS.md\n\n${otherDoc}`,
+    );
+  });
+
+  it("reuses a provided headSha without calling pulls.get", async () => {
+    const headSha = "b".repeat(40);
+    const pullsGet = vi.fn();
+    const getContent = vi.fn(async () => ({
+      data: { type: "file", sha: "sha-1", content: b64("Rule 1") },
+    }));
+    const fakeApi = {
+      pulls: { get: pullsGet },
+      repos: { getContent },
+    };
+
+    const result = await fetchConventions(
+      fakeApi as never,
+      ref,
+      ["AGENTS.md"],
+      headSha,
+    );
+
+    expect(pullsGet).not.toHaveBeenCalled();
+    expect(getContent).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "AGENTS.md", ref: headSha }),
+    );
+    expect(result.found).toEqual(["AGENTS.md"]);
   });
 });
