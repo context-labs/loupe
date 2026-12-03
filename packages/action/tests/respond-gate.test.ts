@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,7 +32,9 @@ const {
   })),
   listOpenLoupeFindings: vi.fn(async () => []),
   removeDiffFile: vi.fn(),
-  harnessReview: vi.fn(async () => "Looks safe."),
+  harnessReview: vi.fn(
+    async (_ctx: { readonly workdir: string }) => "Looks safe.",
+  ),
   // A full ReviewResult so renderReviewCompletion's outcomeLine can read
   // inline/diagnostics without crashing.
   cleanResult: {
@@ -110,7 +112,7 @@ vi.mock("../src/orchestrate", () => ({
 }));
 vi.mock("../src/reviewers", () => ({ loadReviewers: vi.fn(() => []) }));
 
-import { handleComment } from "../src/respond";
+import { handleComment, runFixVerify } from "../src/respond";
 import type { Config } from "../src/config";
 
 const logger = {
@@ -337,13 +339,18 @@ describe("handleComment @loupe fix and chat guards", () => {
     expect(harnessReview).not.toHaveBeenCalled();
   });
 
-  it("falls back to headless mode and cleans up diff files for @loupe <question> without a matching checkout", async () => {
+  it("falls back to headless mode in an isolated temp workdir and cleans up for @loupe <question>", async () => {
     state.merged = false;
     state.closed = false;
     postIssueComment.mockClear();
     removeDiffFile.mockClear();
     harnessReview.mockClear();
-    harnessReview.mockResolvedValueOnce("Yes, the retry loop is bounded.");
+    let seenWorkdir = "";
+    harnessReview.mockImplementationOnce(async (ctx: { workdir: string }) => {
+      seenWorkdir = ctx.workdir;
+      expect(existsSync(seenWorkdir)).toBe(true);
+      return "Yes, the retry loop is bounded.";
+    });
 
     const cfg = {
       ...eventConfig("@loupe is the retry loop safe?"),
@@ -354,11 +361,44 @@ describe("handleComment @loupe fix and chat guards", () => {
     expect(harnessReview).toHaveBeenCalledWith(
       expect.objectContaining({ agentic: false, maxTurns: 10 }),
     );
+    expect(seenWorkdir).not.toBe(cfg.workdir);
+    expect(existsSync(seenWorkdir)).toBe(false);
     expect(postIssueComment).toHaveBeenCalledWith(
       expect.anything(),
       expect.anything(),
       "Yes, the retry loop is bounded.",
     );
     expect(removeDiffFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("runFixVerify settles on timeout even when a shell spawns a persistent child and strips secrets from env", async () => {
+    const prevSecret = process.env["GITHUB_TOKEN"];
+    process.env["GITHUB_TOKEN"] = "ghs_super_secret_token_test";
+    try {
+      const envCheck = await runFixVerify(
+        tmpdir(),
+        "node -e \"console.log(process.env.GITHUB_TOKEN ?? 'STRIPPED')\"",
+        "ghs_super_secret_token_test",
+        5_000,
+      );
+      expect(envCheck.ok).toBe(true);
+      expect(envCheck.output).toBe("STRIPPED");
+
+      // Shell spawns a persistent child holding stdout open; timeout must kill
+      // the process group and settle promptly instead of hanging on `close`.
+      const start = Date.now();
+      const timed = await runFixVerify(
+        tmpdir(),
+        'node -e "setTimeout(() => {}, 30000)" & wait',
+        "ghs_super_secret_token_test",
+        250,
+      );
+      expect(timed.ok).toBe(false);
+      expect(timed.output).toContain("timed out after 250ms");
+      expect(Date.now() - start).toBeLessThan(3_000);
+    } finally {
+      if (prevSecret === undefined) delete process.env["GITHUB_TOKEN"];
+      else process.env["GITHUB_TOKEN"] = prevSecret;
+    }
   });
 });

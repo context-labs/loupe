@@ -34,9 +34,9 @@ Same pipeline as a push, with `full` forced. See [First run vs later runs](./fir
 
 ## `@loupe <question>`
 
-The chat job fetches the PR and its changed files, then makes one headless agent call with the question and full inline diff. The prose answer is posted as a top-level issue comment.
+The chat job fetches the PR and its changed files, then attempts a detached checkout of `pull/<n>/head` at the PR's head SHA. When the checkout succeeds, loupe writes the full PR diff to a temp file and runs an agentic call (capped at 10 turns) with read access to the PR checkout so it can inspect surrounding files and answer from the actual PR code.
 
-Headless: no tools, no checkout access, whole PR diff inlined regardless of reviewer globs. No reviewer guidance, skills, or conventions are included. The answer is prose, not JSON.
+When a matching checkout is unavailable (for example, fetch or checkout fails), loupe falls back to a headless call in an isolated empty temp directory with no repo access and an inline diff bounded to 180,000 characters (prioritizing source files ahead of tests/generated/lockfiles, with an omitted-file summary). No reviewer guidance, skills, or conventions are included. The answer is prose, not JSON, posted as a top-level issue comment.
 
 ## `@loupe fix` and `@loupe fix <what>`
 
@@ -46,12 +46,14 @@ one fixer. `@loupe fix <what>` keeps the targeted-instruction behavior.
 
 The fix path is longer because it can write to the branch:
 
-1. For bare/all fix, collect current unresolved Loupe-owned inline threads; stop if there are none.
-2. Post a “🔧 On it” acknowledgement and fetch the PR.
+1. Post a “🔧 Got it” acknowledgement and fetch the PR; immediately stop and update the acknowledgement if the PR is already merged or closed.
+2. For bare/all fix, collect current unresolved Loupe-owned inline threads; stop if there are none.
 3. Refuse forked PRs, which the Actions token cannot push to.
-4. Check out the exact PR head, give one agent all findings (or the explicit instruction) and the changed-file list, and let it edit the checkout.
-5. If files changed, commit as loupe. Re-fetch the branch, verify its head is unchanged, then make a normal fast-forward push.
-6. Ask the user to run `@loupe review`. The token-authored push does not trigger the review workflow.
+4. Check out the exact PR head, write the PR diff to a temp file, give one agent all findings (or the explicit instruction) and the changed-file list, and let it edit the checkout.
+5. If files changed and the workflow supplies a trusted `verify-command`, run it in a secret-stripped environment safelist (`PATH`, `HOME`, toolchain/proxy vars — never `GITHUB_TOKEN` or provider API keys). If it fails, give the agent one automatic repair pass with the diagnostics and run verification once more, then annotate the pushed-fix comment with the pass/warning status.
+6. Re-check that the PR is still open (`checkPrOpen`) before committing; if it merged or closed while the fix ran, leave the changes unpushed and post a notice.
+7. If files changed, commit as loupe. Re-fetch the branch, verify its head is unchanged, then make a normal fast-forward push.
+8. Ask the user to run `@loupe review`. The token-authored push does not trigger the review workflow.
 
 - Commit message: `loupe: <first 60 chars of instruction>`. Author `loupe <loupe@users.noreply.github.com>`.
 - The push does **not** trigger a new review run. Pushes made with the Actions token do not fire `pull_request` workflows. Ask for `@loupe review` after.

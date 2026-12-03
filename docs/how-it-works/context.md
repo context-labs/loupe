@@ -39,8 +39,8 @@ Both skills and conventions are read from the PR head, so on an untrusted PR the
 - **Formal TLA+ specs and `everystate` results.** When changed files sit under or alongside a `formal/` directory containing `.tla`/`.cfg` specs, loupe lists the nearest relevant specs (ranked by `README.md` code-mapping matches) along with their documented invariants/promises. If `everystate` is installed and the PR modifies `.tla`/`.cfg` files, loupe runs `everystate -deadlock` on the modified configs (capped and memoized) and injects the model-checker output as ground truth.
 - **Prior resolved-thread discussions.** When previously resolved loupe threads on the changed files include human replies, loupe renders them inside an `<untrusted-repo-docs>` fence for both the reviewer and verifier so settled tradeoffs and prior explanations aren't re-litigated.
 - **Type-check diagnostics.** When `verify-command` is configured, ground-truth diagnostics for the changed files (or downstream compiler errors outside the changed files on a non-zero exit) are included for both the reviewer and verifier.
-- **Agentic:** a tree of every in-scope PR file and the absolute path of `pr.diff`. The diff is not inlined so it is not re-sent on every turn.
-- **Headless:** the rendered diff of the reassessed files, `### <path>` then the unified patch.
+- **Agentic:** a tree of every in-scope PR file and the absolute path of `pr.diff` (always written in full on disk, never truncated). The diff is not inlined so it is not re-sent on every turn.
+- **Headless (one-shot review/fallback, headless verification, headless chat fallback):** the rendered diff of the reassessed files (`### <path>` then the unified patch), bounded to a fixed 180,000-character budget. When over budget, core source files are prioritized ahead of test, fixture, generated, and lockfile paths, and any omitted files are listed in a trailing summary.
 
 ## What is in the diff file
 

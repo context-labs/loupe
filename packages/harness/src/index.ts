@@ -479,6 +479,8 @@ export function runWhipStreaming(
           break;
         case "error": {
           clearAllTimers();
+          child.kill("SIGKILL");
+          child.unref?.();
           // The error payload can echo provider responses or the agent's own
           // text, which may carry a known secret; this message reaches a PR
           // failure comment, so it is scrubbed like every other egress copy.

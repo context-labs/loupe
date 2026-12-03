@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   buildChatSystemPrompt,
@@ -188,48 +190,72 @@ function verifyEnv(): Record<string, string> {
 }
 
 /** Run the trusted base-workflow verifyCommand after `@loupe fix` edits files. */
-function runFixVerify(
+export function runFixVerify(
   cwd: string,
   cmd: string,
   token: string,
+  timeoutMs = FIX_VERIFY_TIMEOUT_MS,
 ): Promise<{ readonly ok: boolean; readonly output: string }> {
   return new Promise((resolve) => {
+    const detached = process.platform !== "win32";
     const child = spawn(cmd, {
       cwd,
       env: verifyEnv(),
       shell: true,
+      detached,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
-    let timedOut = false;
+    let settled = false;
+    const finish = (result: {
+      readonly ok: boolean;
+      readonly output: string;
+    }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const killTree = (signal: NodeJS.Signals): void => {
+      if (detached && child.pid) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // Process group already exited; fall through to direct kill.
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Already exited.
+      }
+    };
     const append = (chunk: Buffer): void => {
       if (out.length < 2 * 1024 * 1024) out += chunk.toString("utf8");
     };
     child.stdout.on("data", append);
     child.stderr.on("data", append);
     const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
-    }, FIX_VERIFY_TIMEOUT_MS);
+      killTree("SIGTERM");
+      setTimeout(() => killTree("SIGKILL"), 2_000).unref();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      finish({
+        ok: false,
+        output: `verifyCommand timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
     timer.unref();
     child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({
+      finish({
         ok: false,
         output: err.message.replaceAll(token, "[REDACTED]"),
       });
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
-      if (timedOut) {
-        resolve({
-          ok: false,
-          output: `verifyCommand timed out after ${FIX_VERIFY_TIMEOUT_MS}ms`,
-        });
-        return;
-      }
-      resolve({
+      finish({
         ok: code === 0,
         output: out
           .trim()
@@ -759,9 +785,11 @@ export async function handleComment(
   }
 
   // Free-form question → answer agentically with checkout access when
-  // available, falling back to a bounded inline diff otherwise.
+  // available, falling back to a bounded inline diff in an isolated temp dir
+  // otherwise (so a failed PR-head checkout can never expose stale base files).
   logger.info("Chat question", { chars: instruction.length });
   let chatDiffPath: string | undefined;
+  let headlessWorkdir: string | undefined;
   try {
     const harness = getHarness(config.harnessName);
     const env = await resolveCredentials(
@@ -776,6 +804,9 @@ export async function handleComment(
       logger,
     );
     chatDiffPath = agenticChat ? writeDiffFile(pull.files, logger) : undefined;
+    const chatWorkdir = agenticChat
+      ? config.workdir
+      : (headlessWorkdir = mkdtempSync(join(tmpdir(), "loupe-chat-")));
     const stdout = await harness.review({
       systemPrompt: buildChatSystemPrompt({ agentic: agenticChat }),
       userPrompt: buildChatUserPrompt(instruction, pull.files, {
@@ -783,7 +814,7 @@ export async function handleComment(
       }),
       model: config.model,
       agentic: agenticChat,
-      workdir: config.workdir,
+      workdir: chatWorkdir,
       env,
       whipConfig: config.whipConfig,
       maxTurns: config.maxTurns ? Math.min(config.maxTurns, 10) : 10,
@@ -800,5 +831,12 @@ export async function handleComment(
     await postFailure(octokit, ref, "answer", err, logger);
   } finally {
     removeDiffFile(chatDiffPath);
+    if (headlessWorkdir) {
+      try {
+        rmSync(headlessWorkdir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
   }
 }
