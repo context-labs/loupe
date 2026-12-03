@@ -6,7 +6,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 
@@ -30,12 +30,21 @@ import {
   fetchPullContext,
   getLastReviewed,
   listResolvedLoupeFindings,
+  normalizeFindingBody,
   postReview,
+  type OpenLoupeFinding,
   type PriorComments,
+  type PullContext,
   type PullRef,
   type ReviewDiagnostics,
   type SkipReason,
 } from "./github";
+import {
+  discoverFormalSpecs,
+  hasEverystate,
+  renderFormalSpecs,
+  runEverystateOnChangedSpecs,
+} from "./formal";
 import {
   bodySimilarity,
   dedupeNotes,
@@ -81,60 +90,162 @@ const TYPE_CHECK_TIMEOUT_MS = (() => {
   return Number.isFinite(raw) && raw > 0 ? raw : 180_000;
 })();
 const TYPE_CHECK_MAX_CHARS = 8_000;
+const TYPE_CHECK_MAX_BYTES = 16 * 1024 * 1024;
 type TypeCheckResult = {
   readonly report?: string;
   readonly status: "ran" | "skipped";
 };
-const typeCheckCache = new Map<string, Promise<TypeCheckResult>>();
+type RawTypeCheck =
+  | { readonly status: "skipped" }
+  | {
+      readonly status: "ran";
+      readonly exit: number | null;
+      readonly lines: readonly string[];
+    };
+const typeCheckCache = new Map<string, Promise<RawTypeCheck>>();
+
+/** Run `cmd` asynchronously in `cwd` with a hard timeout; never blocks the event loop. */
+function execTypeCheckRaw(
+  cwd: string,
+  cmd: string,
+  logger: Logger,
+): Promise<RawTypeCheck> {
+  if (!existsSync(cwd)) {
+    logger.warn("verifyCommand cwd missing; skipping type-check context", {
+      cwd,
+      cmd,
+    });
+    return Promise.resolve({ status: "skipped" });
+  }
+  return new Promise((resolve) => {
+    const child = spawn(cmd, {
+      cwd,
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let timedOut = false;
+    const append = (chunk: Buffer): void => {
+      if (out.length < TYPE_CHECK_MAX_BYTES) out += chunk.toString("utf8");
+    };
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
+    }, TYPE_CHECK_TIMEOUT_MS);
+    timer.unref();
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      logger.warn("verifyCommand did not run; skipping type-check context", {
+        error: err.message,
+        cmd,
+      });
+      resolve({ status: "skipped" });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        logger.warn("verifyCommand timed out; skipping type-check context", {
+          timeoutMs: TYPE_CHECK_TIMEOUT_MS,
+          cmd,
+        });
+        resolve({ status: "skipped" });
+        return;
+      }
+      resolve({
+        status: "ran",
+        exit: code,
+        lines: out.split("\n"),
+      });
+    });
+  });
+}
+
+function formatTypeCheckReport(
+  raw: Extract<RawTypeCheck, { status: "ran" }>,
+  changedPaths: readonly string[],
+): { readonly report: string; readonly relevantCount: number } {
+  const relevant = raw.lines.filter((l) =>
+    changedPaths.some((p) => l.includes(p)),
+  );
+  if (raw.exit === 0 || raw.exit === null) {
+    const report =
+      relevant.length > 0
+        ? relevant.join("\n").slice(0, TYPE_CHECK_MAX_CHARS)
+        : "The type-check command reported no diagnostics on the changed files.";
+    return { report, relevantCount: relevant.length };
+  }
+  const downstream = raw.lines.filter(
+    (l) => /\berror\b/i.test(l) && !changedPaths.some((p) => l.includes(p)),
+  );
+  if (relevant.length > 0 && downstream.length > 0) {
+    const combined = [
+      ...relevant,
+      "",
+      "Downstream diagnostics outside the changed files (possible caller breakage):",
+      ...downstream.slice(0, 40),
+    ].join("\n");
+    return {
+      report: combined.slice(0, TYPE_CHECK_MAX_CHARS),
+      relevantCount: relevant.length + downstream.length,
+    };
+  }
+  if (relevant.length > 0) {
+    return {
+      report: relevant.join("\n").slice(0, TYPE_CHECK_MAX_CHARS),
+      relevantCount: relevant.length,
+    };
+  }
+  if (downstream.length > 0) {
+    const report = [
+      `The type-check command exited with code ${raw.exit}. Downstream errors appeared outside the changed files (possible caller breakage):`,
+      ...downstream.slice(0, 60),
+    ]
+      .join("\n")
+      .slice(0, TYPE_CHECK_MAX_CHARS);
+    return { report, relevantCount: downstream.length };
+  }
+  const fallback = raw.lines.filter((l) => l.trim().length > 0).slice(0, 40);
+  const report = [
+    `The type-check command exited with code ${raw.exit}:`,
+    ...fallback,
+  ]
+    .join("\n")
+    .slice(0, TYPE_CHECK_MAX_CHARS);
+  return { report, relevantCount: fallback.length };
+}
 
 /**
- * Run the opt-in verifyCommand once per checkout (memoized across reviewers in
- * the run) and return its diagnostics, filtered to the changed files and capped.
+ * Run the opt-in verifyCommand once per checkout (raw output memoized across
+ * reviewers in the run) and return its diagnostics formatted for this
+ * reviewer's changed files, including downstream errors on non-zero exit.
  * The command is base-workflow-controlled (never from PR-head config), so shell
- * execution is in-trust. Best-effort: a failed spawn skips the context rather
- * than failing the review.
+ * execution is in-trust. Best-effort: a failed spawn or timeout skips the
+ * context rather than failing the review.
  */
-export function runTypeCheck(
+export async function runTypeCheck(
   cwd: string,
   cmd: string,
   changedPaths: readonly string[],
   logger: Logger,
 ): Promise<TypeCheckResult> {
   const key = `${cwd}\0${cmd}`;
-  const cached = typeCheckCache.get(key);
-  if (cached) return cached;
-  const pending = (async (): Promise<TypeCheckResult> => {
-    const res = spawnSync(cmd, {
-      cwd,
-      shell: true,
-      encoding: "utf8",
-      timeout: TYPE_CHECK_TIMEOUT_MS,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    if (res.error) {
-      logger.warn("verifyCommand did not run; skipping type-check context", {
-        error: res.error.message,
-        cmd,
-      });
-      return { status: "skipped" };
-    }
-    const out = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
-    const relevant = out
-      .split("\n")
-      .filter((l) => changedPaths.some((p) => l.includes(p)));
-    const report =
-      relevant.length > 0
-        ? relevant.join("\n").slice(0, TYPE_CHECK_MAX_CHARS)
-        : "The type-check command reported no diagnostics on the changed files.";
-    logger.info("Type-check context attached", {
-      cmd,
-      exit: res.status,
-      diagnostics: relevant.length,
-    });
-    return { report, status: "ran" };
-  })();
-  typeCheckCache.set(key, pending);
-  return pending;
+  let pending = typeCheckCache.get(key);
+  if (!pending) {
+    pending = execTypeCheckRaw(cwd, cmd, logger);
+    typeCheckCache.set(key, pending);
+  }
+  const raw = await pending;
+  if (raw.status === "skipped") return { status: "skipped" };
+  const { report, relevantCount } = formatTypeCheckReport(raw, changedPaths);
+  logger.info("Type-check context attached", {
+    cmd,
+    exit: raw.exit,
+    diagnostics: relevantCount,
+  });
+  return { report, status: "ran" };
 }
 
 /** Parse a "retry after N" / "Retry-After: N" (seconds) hint from a provider
@@ -205,6 +316,7 @@ export * from "./validate";
 export * from "./github";
 export * from "./ensemble";
 export * from "./callsites";
+export * from "./formal";
 
 export type ReviewRequest = {
   /** Authenticated GitHub client; see makeOctokit. */
@@ -250,6 +362,13 @@ export type ReviewRequest = {
   readonly include?: readonly string[];
   /** Exclude changed files matching these globs. */
   readonly exclude?: readonly string[];
+  /**
+   * Only run this reviewer when at least one in-scope changed file matches one
+   * of these globs. Unlike `include`, when triggered the reviewer still sees
+   * ALL its in-scope files (ideal for cross-cutting reviewers like
+   * rollout-separation that need full PR context only when migrations change).
+   */
+  readonly whenChanged?: readonly string[];
   /** Let the harness use tools to explore the checkout (needs a real workdir). */
   readonly agentic?: boolean;
   /** Noise profile: quiet (blockers) | chill (default) | assertive (all). */
@@ -258,6 +377,19 @@ export type ReviewRequest = {
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   /** Second-opinion verification pass to drop false positives (default true). */
   readonly verify?: boolean;
+  /** Optional model override for the verification pass (cross-model verification). */
+  readonly verifyModel?: string;
+  /** Optional reasoning override for the verification pass. */
+  readonly verifyReasoning?: ReasoningEffort;
+  /** Optional pre-fetched PR context shared across concurrent reviewers. */
+  readonly prefetchedPull?: PullContext;
+  /** Optional pre-fetched repo conventions shared across concurrent reviewers. */
+  readonly prefetchedConventions?: {
+    readonly text: string;
+    readonly found: readonly string[];
+  };
+  /** Optional pre-fetched resolved Loupe threads shared across concurrent reviewers. */
+  readonly prefetchedResolved?: readonly OpenLoupeFinding[];
   /** Force a full review instead of the incremental delta since last review. */
   readonly full?: boolean;
   /**
@@ -454,39 +586,104 @@ export type PublishOptions = {
   readonly priorComments?: PriorComments;
   /** Let a higher-level orchestrator publish one summary for all reviewers. */
   readonly deferSummary?: boolean;
+  /** Pre-fetched resolved Loupe threads to avoid redundant GraphQL queries per reviewer. */
+  readonly prefetchedResolved?: readonly OpenLoupeFinding[];
 };
 
+const DISMISSAL_LINE_WINDOW = 15;
+const DISMISSAL_SIMILARITY_THRESHOLD = 0.45;
+const MAX_PRIOR_DISCUSSIONS = 15;
+const MAX_PRIOR_DISCUSSIONS_CHARS = 4_000;
+
 /**
- * Post a produced review as inline comments + (unless deferred) a summary.
- * A caller that deduplicated across reviewers passes the deduped `inline` and
- * updated `diagnostics` so only the surviving findings post and the run-details
- * line reflects the suppressed duplicates.
+ * True when a candidate finding matches a resolved Loupe thread either by
+ * exact normalized text (`dismissalKey`) OR semantically: same file, within
+ * ±15 lines, and high trigram similarity (`>= 0.45`). Handles LLM rewordings
+ * across re-reviews so dismissed issues stay dismissed.
  */
+export function isDismissedFinding(
+  finding: {
+    readonly path: string;
+    readonly line: number;
+    readonly body: string;
+  },
+  resolved: readonly OpenLoupeFinding[],
+): boolean {
+  const key = dismissalKey(finding.path, finding.body);
+  const norm = normalizeFindingBody(finding.body);
+  for (const r of resolved) {
+    if (r.path !== finding.path) continue;
+    if (dismissalKey(r.path, r.body) === key) return true;
+    if (
+      r.line !== undefined &&
+      Math.abs(finding.line - r.line) <= DISMISSAL_LINE_WINDOW &&
+      bodySimilarity(norm, normalizeFindingBody(r.body)) >=
+        DISMISSAL_SIMILARITY_THRESHOLD
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Render prior resolved Loupe threads (prioritizing threads with human replies)
+ * into a compact context block for the reviewer and verifier prompts.
+ */
+export function renderPriorDiscussions(
+  resolved: readonly OpenLoupeFinding[],
+  scopePaths?: ReadonlySet<string>,
+): string {
+  const filtered = resolved.filter(
+    (r) =>
+      (r.replies && r.replies.length > 0) ||
+      !scopePaths ||
+      scopePaths.has(r.path),
+  );
+  if (filtered.length === 0) return "";
+  // Prioritize threads where a human actually replied explaining why they resolved it.
+  const ordered = [...filtered]
+    .sort((a, b) => (b.replies?.length ?? 0) - (a.replies?.length ?? 0))
+    .slice(0, MAX_PRIOR_DISCUSSIONS);
+  const lines: string[] = [];
+  let total = 0;
+  for (const r of ordered) {
+    const loc = r.line !== undefined ? `${r.path}:${r.line}` : r.path;
+    const summary = r.body.replace(/\s+/g, " ").trim().slice(0, 220);
+    const replyBlock = (r.replies ?? [])
+      .slice(0, 2)
+      .map((rep) => `  - Reply (@${rep.author}): ${rep.body.slice(0, 240)}`)
+      .join("\n");
+    const entry = replyBlock
+      ? `- ${loc} [${r.reviewer}]: ${summary}\n${replyBlock}`
+      : `- ${loc} [${r.reviewer}] (resolved): ${summary}`;
+    if (total + entry.length > MAX_PRIOR_DISCUSSIONS_CHARS) break;
+    lines.push(entry);
+    total += entry.length + 1;
+  }
+  return lines.join("\n");
+}
+
 /**
  * Drop findings a human already RESOLVED on this PR (dismissed as not-a-bug, or
- * fixed) so loupe does not re-raise them. This is loupe's one feedback loop —
- * the resolved-thread signal it already has access to, used instead of thrown
- * away. Matched by path + normalized body across all reviewers (a dismissal
- * sticks whoever re-raises it). Runs only at publish time, so a dry run or an
- * unpublishable PR never issues the lookup. Best-effort: a lookup failure posts
- * everything rather than silently dropping the review.
+ * fixed) so loupe does not re-raise them. Matched by path + normalized body OR
+ * line proximity + text similarity across all reviewers (a dismissal sticks
+ * whoever re-raises it, even when reworded). Best-effort: a lookup failure
+ * posts everything rather than silently dropping the review.
  */
 async function applyDismissals(
   octokit: Octokit,
   ref: PullRef,
   findings: readonly Finding[],
   logger: Logger,
+  prefetchedResolved?: readonly OpenLoupeFinding[],
 ): Promise<{ kept: readonly Finding[]; dismissedDropped: number }> {
   if (findings.length === 0) return { kept: findings, dismissedDropped: 0 };
   try {
-    const resolved = await listResolvedLoupeFindings(octokit, ref);
+    const resolved =
+      prefetchedResolved ?? (await listResolvedLoupeFindings(octokit, ref));
     if (resolved.length === 0) return { kept: findings, dismissedDropped: 0 };
-    const dismissed = new Set(
-      resolved.map((r) => dismissalKey(r.path, r.body)),
-    );
-    const kept = findings.filter(
-      (f) => !dismissed.has(dismissalKey(f.path, f.body)),
-    );
+    const kept = findings.filter((f) => !isDismissedFinding(f, resolved));
     const dismissedDropped = findings.length - kept.length;
     if (dismissedDropped > 0) {
       logger.info("Suppressed findings a human already resolved", {
@@ -521,6 +718,7 @@ export async function publishReview(
     ref,
     opts?.inline ?? produced.inline,
     logger,
+    opts?.prefetchedResolved,
   );
   const { inline, overflow } = applyCommentCap(
     afterDismissal,
@@ -721,8 +919,9 @@ export async function produceReview(
   const { octokit } = req;
   logger.debug("Fetching PR context and conventions", { conventionPaths });
   const [pull, conventions] = await Promise.all([
-    fetchPullContext(octokit, req.ref),
-    fetchConventions(octokit, req.ref, conventionPaths),
+    req.prefetchedPull ?? fetchPullContext(octokit, req.ref),
+    req.prefetchedConventions ??
+      fetchConventions(octokit, req.ref, conventionPaths),
   ]);
 
   logger.info("Loaded PR", {
@@ -777,6 +976,17 @@ export async function produceReview(
   if (scopedFiles.length === 0) {
     logger.info("No changed files in scope; nothing to review", { dirs });
     return emptyProduced("No changed files in scope.");
+  }
+
+  if (req.whenChanged && req.whenChanged.length > 0) {
+    const trigger = picomatch([...req.whenChanged], { dot: true });
+    if (!scopedFiles.some((f) => trigger(f.path))) {
+      logger.info("No trigger files changed in scope; skipping reviewer", {
+        reviewer: req.reviewerName ?? "default",
+        whenChanged: req.whenChanged,
+      });
+      return emptyProduced("No changed files in scope.");
+    }
   }
 
   // Incremental review: reassess only the in-scope files changed since this
@@ -876,15 +1086,6 @@ export async function produceReview(
     logger.info("Loaded skills", { count: skills.length });
   }
 
-  const promptOpts = {
-    guidance: req.guidance,
-    reasoning: req.reasoning,
-    profile,
-    skills,
-    procedure: req.procedure,
-    conventions: conventions.text,
-  };
-  const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
   // The harness runs where the repo is checked out. Scope to the subdir only if
   // it actually exists on disk; fall back to the workdir (or cwd) so a run
   // without a local checkout — the whole diff is in the prompt — still spawns.
@@ -908,7 +1109,19 @@ export async function produceReview(
   // list when only some are being reassessed. Headless reviews (and agentic
   // with no checkout) inline only the files under review.
   const treeMode = agentic && existsSync(scoped);
+  const everystateAvailable = hasCheckout && hasEverystate();
+  const promptOpts = {
+    guidance: req.guidance,
+    reasoning: req.reasoning,
+    profile,
+    skills,
+    procedure: req.procedure,
+    conventions: conventions.text,
+    everystateAvailable,
+  };
+  const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
   const diffPath = treeMode ? writeDiffFile(scopedFiles, logger) : undefined;
+  const scopedCwdPaths = scopedFiles.map((f) => f.path.slice(prefix.length));
   // Callers of the exports this diff changes, found mechanically in the
   // checkout so the agent does not spend its turn budget grepping for them.
   // Diff paths are repo-relative; the checkout cwd is the subdir, so strip the
@@ -921,11 +1134,7 @@ export async function produceReview(
     : [];
   const callSites = treeMode
     ? renderCallSites(
-        transitiveCallSites(
-          harnessCwd,
-          changed,
-          new Set(scopedFiles.map((f) => f.path.slice(prefix.length))),
-        ),
+        transitiveCallSites(harnessCwd, changed, new Set(scopedCwdPaths)),
         prefix,
       )
     : "";
@@ -934,22 +1143,38 @@ export async function produceReview(
       exports: changed.map((c) => c.name),
     });
   }
-  // Opt-in: run the project's own type-check in the checkout and attach its
-  // diagnostics as ground truth. Memoized so N reviewers share one run.
-  const typeCheck: TypeCheckResult =
+  const formalSpecHits = treeMode
+    ? discoverFormalSpecs(harnessCwd, scopedCwdPaths)
+    : [];
+  const formalSpecs =
+    formalSpecHits.length > 0 ? renderFormalSpecs(formalSpecHits, prefix) : "";
+  if (formalSpecHits.length > 0) {
+    logger.info("Discovered formal TLA+ specs for changed files", {
+      specs: formalSpecHits.map((h) => h.dir),
+    });
+  }
+  // Opt-in type-check + static everystate run on modified .tla/.cfg specs run
+  // concurrently and non-blockingly (each memoized across reviewers).
+  const [typeCheck, everystateReport] = await Promise.all([
     treeMode && req.verifyCommand
-      ? await runTypeCheck(
-          harnessCwd,
-          req.verifyCommand,
-          scopedFiles.map((f) => f.path.slice(prefix.length)),
-          logger,
-        )
-      : { status: "skipped" };
+      ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
+      : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
+    treeMode
+      ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
+      : Promise.resolve(undefined),
+  ]);
+  const priorDiscussions = req.prefetchedResolved?.length
+    ? renderPriorDiscussions(
+        req.prefetchedResolved,
+        new Set(scopedFiles.map((f) => f.path)),
+      )
+    : "";
   const commonPrompt = {
     title: pull.title,
     description: pull.description,
     pathInstructions,
     timezone: req.timezone,
+    priorDiscussions: priorDiscussions || undefined,
   };
   const headlessUserPrompt = buildUserPrompt({ ...commonPrompt, files });
   const agenticUserPrompt = diffPath
@@ -959,6 +1184,8 @@ export async function produceReview(
         diffPath,
         cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
         callSites,
+        formalSpecs,
+        everystateReport,
         typeCheckReport: typeCheck.report,
         focusPaths: files.length < scopedFiles.length ? [...focus] : undefined,
       })
@@ -1173,18 +1400,34 @@ export async function produceReview(
   // was agentic and a real checkout exists, verify agentic too so the verifier
   // can read the surrounding code that refutes (or confirms) each finding
   // — instead of acquitting outside-diff claims it can't see.
-  if (req.verify !== false && inline.length > 0) {
+  if (
+    req.verify !== false &&
+    (inline.length > 0 || review.concerns.length > 0)
+  ) {
     const v = await verifyInline(
       req,
       files,
       inline,
+      review.concerns,
       harnessCwd,
       hasCheckout,
-      subdir && harnessCwd === scoped ? subdir : undefined,
+      {
+        cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+        diffPath,
+        typeCheckReport: typeCheck.report,
+        priorDiscussions: priorDiscussions || undefined,
+        everystateAvailable,
+      },
     );
     verify = v.status;
-    verifyDropped = inline.length - v.kept.length;
+    verifyDropped =
+      inline.length -
+      v.kept.length +
+      (review.concerns.length - v.keptConcerns.length);
     inline = v.kept;
+    if (v.keptConcerns.length !== review.concerns.length) {
+      review = { ...review, concerns: v.keptConcerns };
+    }
   }
 
   if (dropped.length > 0) {
@@ -1324,36 +1567,57 @@ async function verifyInline(
   req: ReviewRequest,
   files: readonly { path: string; patch: string | undefined }[],
   findings: readonly Finding[],
+  concerns: readonly Concern[],
   harnessCwd: string,
   hasCheckout: boolean,
-  cwdSubdir?: string,
-): Promise<{ kept: Finding[]; status: ReviewDiagnostics["verify"] }> {
+  opts: {
+    readonly cwdSubdir?: string;
+    readonly diffPath?: string;
+    readonly typeCheckReport?: string;
+    readonly priorDiscussions?: string;
+    readonly everystateAvailable?: boolean;
+  } = {},
+): Promise<{
+  kept: Finding[];
+  keptConcerns: Concern[];
+  status: ReviewDiagnostics["verify"];
+}> {
   // Verify agentically whenever a real checkout exists — even if the primary
   // ran headless. A reading verifier can confirm/refute cross-file claims; a
   // headless one can only guess and (per its directive) drops them, losing true
   // positives. The checkout is the only thing agentic verify actually needs.
   const verifyAgentic = hasCheckout;
+  const verifyModel = req.verifyModel ?? req.model;
+  const verifyReasoning = req.verifyReasoning ?? req.reasoning;
+  const totalCount = findings.length + concerns.length;
   try {
     const stdout = await withRateLimitRetry(
       () =>
         req.harness.review({
-          systemPrompt: buildVerifySystemPrompt({ agentic: verifyAgentic }),
-          userPrompt: buildVerifyUserPrompt(findings, files, {
-            cwdSubdir: verifyAgentic ? cwdSubdir : undefined,
+          systemPrompt: buildVerifySystemPrompt({
+            agentic: verifyAgentic,
+            everystateAvailable: opts.everystateAvailable,
           }),
-          model: req.model,
+          userPrompt: buildVerifyUserPrompt(findings, files, {
+            cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
+            diffPath: verifyAgentic ? opts.diffPath : undefined,
+            typeCheckReport: opts.typeCheckReport,
+            priorDiscussions: opts.priorDiscussions,
+            concerns,
+          }),
+          model: verifyModel,
           agentic: verifyAgentic,
           workdir: harnessCwd,
           env: req.harnessEnv,
           whipConfig: req.whipConfig,
           maxTurns: req.maxTurns,
-          reasoning: req.reasoning,
+          reasoning: verifyReasoning,
           cacheKey:
             req.promptCache !== false
-              ? `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}/verify`
+              ? `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}/verify/${verifyModel ?? "default"}`
               : undefined,
           trace: req.trace,
-          phase: req.model ? `verify:${req.model}` : "verify",
+          phase: verifyModel ? `verify:${verifyModel}` : "verify",
           logger: req.logger,
         }),
       {
@@ -1364,12 +1628,16 @@ async function verifyInline(
           }),
       },
     );
-    const result = parseVerification(stdout, findings.length);
+    const result = parseVerification(stdout, totalCount);
     if (!result.valid) {
       req.logger.warn("Verification output invalid; keeping all findings", {
         reasons: result.reasons,
       });
-      return { kept: [...findings], status: "invalid" };
+      return {
+        kept: [...findings],
+        keptConcerns: [...concerns],
+        status: "invalid",
+      };
     }
     const kept: Finding[] = [];
     findings.forEach((f, i) => {
@@ -1384,19 +1652,36 @@ async function verifyInline(
         kept.push(f);
       }
     });
-    req.logger.info("Verification pass", {
-      before: findings.length,
-      after: kept.length,
-      dropped: findings.length - kept.length,
-      agentic: verifyAgentic,
+    const keptConcerns: Concern[] = [];
+    concerns.forEach((c, j) => {
+      const v = result.verdicts.get(findings.length + j);
+      if (v?.real === false) {
+        req.logger.info("Verification rejected a concern", {
+          title: c.title,
+          reason: v.reason,
+        });
+      } else {
+        keptConcerns.push(c);
+      }
     });
-    return { kept, status: "passed" };
+    req.logger.info("Verification pass", {
+      before: totalCount,
+      after: kept.length + keptConcerns.length,
+      dropped: totalCount - kept.length - keptConcerns.length,
+      agentic: verifyAgentic,
+      model: verifyModel ?? "(harness default)",
+    });
+    return { kept, keptConcerns, status: "passed" };
   } catch (err) {
     req.logger.warn("Verification pass failed; keeping all findings", {
       error: err instanceof Error ? err.message : String(err),
       agentic: verifyAgentic,
     });
-    return { kept: [...findings], status: "failed" };
+    return {
+      kept: [...findings],
+      keptConcerns: [...concerns],
+      status: "failed",
+    };
   }
 }
 

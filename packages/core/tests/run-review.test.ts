@@ -18,6 +18,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   isDegraded,
+  isDismissedFinding,
+  renderPriorDiscussions,
   reviewResultFromProduced,
   runReview,
   type ProducedReview,
@@ -1477,5 +1479,133 @@ describe("runReview end to end", () => {
     expect(api.calls).toEqual(["createReview", "createComment"]);
     expect(result.skipped).toBeUndefined();
     expect(result.reviewedHeadSha).toBe(SHA_B);
+  });
+});
+
+describe("semantic dismissal, whenChanged, and cross-model concern verification", () => {
+  it("suppresses semantically reworded dismissed findings near the same line while keeping unrelated ones", () => {
+    const resolved = [
+      {
+        reviewer: "code",
+        path: "svc/a.ts",
+        line: 40,
+        body: "🟡 **warning** The default lower bound of 30 days hides retained admissions older than 30 days because seat_admissions keeps rows for 180 days.",
+        sha: SHA_A,
+        replies: [
+          {
+            author: "dev",
+            body: "Intentional tradeoff: 30-day default is fast path.",
+          },
+        ],
+      },
+    ];
+    // Reworded same finding 3 lines away -> dismissed
+    expect(
+      isDismissedFinding(
+        {
+          path: "svc/a.ts",
+          line: 43,
+          body: "The default lower bound of 30 days hides retained seat_admissions rows older than 30 days even though retention is 180 days.",
+        },
+        resolved,
+      ),
+    ).toBe(true);
+    // Unrelated finding on the same line -> NOT dismissed
+    expect(
+      isDismissedFinding(
+        {
+          path: "svc/a.ts",
+          line: 40,
+          body: "Missing null check before dereferencing user.email crashes when guest session is active.",
+        },
+        resolved,
+      ),
+    ).toBe(false);
+    // Same text on a faraway line (diff > 15 lines) -> NOT semantically dismissed
+    expect(
+      isDismissedFinding(
+        {
+          path: "svc/a.ts",
+          line: 200,
+          body: "The default lower bound of 30 days hides retained seat_admissions rows older than 30 days even though retention is 180 days.",
+        },
+        resolved,
+      ),
+    ).toBe(false);
+
+    const rendered = renderPriorDiscussions(resolved, new Set(["svc/a.ts"]));
+    expect(rendered).toContain("svc/a.ts:40");
+    expect(rendered).toContain("Reply (@dev): Intentional tradeoff");
+  });
+
+  it("skips spawning the harness when whenChanged globs do not match any changed file, and passes all in-scope files when they do", async () => {
+    const api = fakeOctokit({});
+    const { harness, contexts } = fakeHarness({
+      agentic: reviewJson([]),
+    });
+    const skipped = await runReview(
+      request(api, harness, checkout(), {
+        whenChanged: ["**/*.sql"],
+      }),
+    );
+    expect(contexts).toHaveLength(0);
+    expect(skipped.summary).toBe("No changed files in scope.");
+
+    const api2 = fakeOctokit({});
+    const { harness: h2, contexts: contexts2 } = fakeHarness({
+      agentic: reviewJson([]),
+    });
+    await runReview(
+      request(api2, h2, checkout(), {
+        whenChanged: ["**/b.ts"],
+      }),
+    );
+    expect(contexts2).toHaveLength(1);
+    // Triggered by b.ts, yet still sees BOTH a.ts and b.ts in scope!
+    expect(contexts2[0]?.userPrompt).toContain("svc/a.ts");
+    expect(contexts2[0]?.userPrompt).toContain("svc/b.ts");
+  });
+
+  it("verifies PR-level concerns and uses verifyModel + verifyReasoning when configured", async () => {
+    const api = fakeOctokit({});
+    const { harness, contexts } = fakeHarness({
+      agentic: JSON.stringify({
+        summary: "Reviewed",
+        findings: [
+          { path: "svc/a.ts", line: 2, severity: "warning", body: "real bug" },
+        ],
+        concerns: [
+          {
+            title: "Bogus blocker concern",
+            detail: "Refuted by surrounding code",
+            severity: "blocker",
+          },
+        ],
+        highlights: [],
+      }),
+      verify: JSON.stringify({
+        verdicts: [
+          { index: 0, real: true, reason: "confirmed" },
+          { index: 1, real: false, reason: "refuted" },
+        ],
+      }),
+    });
+    const result = await runReview(
+      request(api, harness, checkout(), {
+        model: "primary-model",
+        reasoning: "medium",
+        verifyModel: "verifier-model",
+        verifyReasoning: "high",
+      }),
+    );
+    expect(contexts).toHaveLength(2);
+    expect(contexts[0]?.model).toBe("primary-model");
+    expect(contexts[0]?.reasoning).toBe("medium");
+    expect(contexts[1]?.model).toBe("verifier-model");
+    expect(contexts[1]?.reasoning).toBe("high");
+    expect(contexts[1]?.userPrompt).toContain("Bogus blocker concern");
+    expect(result.inlineCount).toBe(1);
+    expect(result.requestedChanges).toBe(false);
+    expect(result.diagnostics.verifyDropped).toBe(1);
   });
 });

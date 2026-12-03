@@ -36,6 +36,8 @@ const envSchema = z.object({
   LOUPE_HARNESS: optionalInput,
   LOUPE_MODEL: optionalInput,
   LOUPE_REASONING: optionalInput,
+  LOUPE_VERIFY_MODEL: optionalInput,
+  LOUPE_VERIFY_REASONING: optionalInput,
   LOUPE_PROMPT_FILE: z.string().optional(),
   LOUPE_CONVENTION_PATHS: z
     .string()
@@ -135,6 +137,10 @@ export type Config = {
   readonly model: string;
   /** Unset = harness default effort and no reasoning note in the prompt. */
   readonly reasoning?: ReasoningEffort;
+  /** Optional model override for the verification pass (cross-model verification). */
+  readonly verifyModel?: string;
+  /** Optional reasoning override for the verification pass. */
+  readonly verifyReasoning?: ReasoningEffort;
   readonly guidance?: string;
   readonly configPath?: string;
   readonly reviewerFilter?: string;
@@ -198,6 +204,9 @@ export function loadConfig(
     dirs: asDirs(env.LOUPE_DIR) ?? file.dirs,
     model: env.LOUPE_MODEL ?? file.model ?? "moonshotai/kimi-k3.1-pro",
     reasoning: asReasoning(env.LOUPE_REASONING) ?? file.reasoning,
+    verifyModel: env.LOUPE_VERIFY_MODEL ?? file.verifyModel,
+    verifyReasoning:
+      asReasoning(env.LOUPE_VERIFY_REASONING) ?? file.verifyReasoning,
     guidance: env.LOUPE_PROMPT_FILE
       ? readFileSync(inWorkspace(env.LOUPE_PROMPT_FILE), "utf8")
       : undefined,

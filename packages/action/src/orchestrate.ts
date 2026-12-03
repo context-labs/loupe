@@ -2,11 +2,16 @@ import {
   checkPrOpen,
   checkPublishable,
   dedupeFindings,
+  fetchConventions,
+  fetchPullContext,
+  listResolvedLoupeFindings,
   makeOctokit,
   postIssueComment,
   upsertCombinedSummary,
   type Finding,
+  type OpenLoupeFinding,
   type ProducedReview,
+  type PullContext,
   type ReviewDiagnostics,
   type ReviewResult,
   type ReviewerFindings,
@@ -197,15 +202,19 @@ export async function runReviews(
         label: r.name,
         input: {
           ...base,
+          dirs: r.dirs ?? base.dirs,
           reviewerName: r.name,
           guidance: r.guidance,
           include: r.include,
           exclude: r.exclude,
+          whenChanged: r.whenChanged,
           agentic: r.agentic,
           model: r.model ?? config.model,
           reasoning: r.reasoning ?? config.reasoning,
           profile: r.profile ?? config.profile,
           verify: r.verify ?? config.verify,
+          verifyModel: r.verifyModel ?? config.verifyModel,
+          verifyReasoning: r.verifyReasoning ?? config.verifyReasoning,
           pathInstructions: r.pathInstructions,
           ensembleModels:
             r.ensemble ??
@@ -229,6 +238,8 @@ export async function runReviews(
         ...base,
         model: config.model,
         reasoning: config.reasoning,
+        verifyModel: config.verifyModel,
+        verifyReasoning: config.verifyReasoning,
         profile: config.profile,
         guidance: config.guidance,
         ensembleModels: config.ensembleModels.length
@@ -244,6 +255,109 @@ export async function runReviews(
         logger,
       },
     });
+  }
+
+  // Prefetch shared GitHub context ONCE for all concurrent reviewers:
+  // 1. PullContext (anchors every reviewer on the exact same headSha — avoids
+  //    split-head dedupe races proven in formal/review-publish/Spec.tla).
+  // 2. Resolved Loupe threads (powers both prompt context and publish-time
+  //    dismissal filtering without N redundant GraphQL walks).
+  // 3. Convention docs, memoized per distinct (dirs, conventionPaths) tuple.
+  const sharedOctokit = makeOctokit(config.token, logger);
+  const conventionKeys = new Map<string, readonly string[]>();
+  for (const { input } of inputs) {
+    const normalizedDirs = (input.dirs ?? [])
+      .map((d) => d.replace(/^\/+|\/+$/g, ""))
+      .filter(Boolean);
+    const paths =
+      normalizedDirs.length > 0
+        ? normalizedDirs.flatMap((d) =>
+            input.conventionPaths.map((p) => `${d}/${p}`),
+          )
+        : [...input.conventionPaths];
+    const key = paths.join("\0");
+    if (!conventionKeys.has(key)) conventionKeys.set(key, paths);
+  }
+  let prefetchedPull: PullContext | undefined;
+  let prefetchedResolved: readonly OpenLoupeFinding[] | undefined;
+  const prefetchedConventions = new Map<
+    string,
+    { readonly text: string; readonly found: readonly string[] }
+  >();
+  if (typeof fetchPullContext === "function") {
+    const [pullResult, resolvedResult, convEntries] = await Promise.all([
+      fetchPullContext(sharedOctokit, ref).catch((err: unknown) => {
+        logger.warn(
+          "Shared PR context prefetch failed; falling back per reviewer",
+          {
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        return undefined;
+      }),
+      typeof listResolvedLoupeFindings === "function"
+        ? listResolvedLoupeFindings(sharedOctokit, ref).catch(
+            (err: unknown) => {
+              logger.warn(
+                "Could not prefetch resolved threads; continuing without",
+                {
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+              return undefined;
+            },
+          )
+        : Promise.resolve(undefined),
+      typeof fetchConventions === "function"
+        ? Promise.all(
+            [...conventionKeys.entries()].map(async ([key, paths]) => {
+              const conv = await fetchConventions(
+                sharedOctokit,
+                ref,
+                paths,
+              ).catch((err: unknown) => {
+                logger.warn(
+                  "Shared conventions prefetch failed; falling back per reviewer",
+                  {
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                );
+                return undefined;
+              });
+              return [key, conv] as const;
+            }),
+          )
+        : Promise.resolve([]),
+    ]);
+    prefetchedPull = pullResult;
+    prefetchedResolved = resolvedResult;
+    for (const [key, conv] of convEntries) {
+      if (conv) prefetchedConventions.set(key, conv);
+    }
+  }
+
+  for (let i = 0; i < inputs.length; i++) {
+    const entry = inputs[i];
+    if (!entry) continue;
+    const normalizedDirs = (entry.input.dirs ?? [])
+      .map((d) => d.replace(/^\/+|\/+$/g, ""))
+      .filter(Boolean);
+    const convKey = (
+      normalizedDirs.length > 0
+        ? normalizedDirs.flatMap((d) =>
+            entry.input.conventionPaths.map((p) => `${d}/${p}`),
+          )
+        : [...entry.input.conventionPaths]
+    ).join("\0");
+    inputs[i] = {
+      label: entry.label,
+      input: {
+        ...entry.input,
+        prefetchedPull,
+        prefetchedConventions: prefetchedConventions.get(convKey),
+        prefetchedResolved,
+      },
+    };
   }
 
   // PHASE 1 — produce. All reviewers run concurrently. Each writes only into
@@ -311,12 +425,39 @@ export async function runReviews(
     });
   }
 
-  // PHASE 3 — publish. Each reviewer posts its surviving inline findings
-  // (deduped, or unchanged when dedup didn't apply). Posting is concurrent so
-  // the wall-clock cost of N reviewers' GitHub calls overlaps, matching the
-  // pre-refactor behavior. Per-reviewer markers (<!-- loupe:… -->) keep each
-  // reviewer's thread/comment management independent, so concurrent posting
-  // doesn't race on shared state.
+  // PHASE 3 — publish. Gate once per distinct reviewed headSha before posting
+  // any reviewer (proven in formal/review-publish/Spec.tla: per-reviewer checks
+  // allow a push between reviewer A and B to skip A's deduped winner while B
+  // posts without the finding). Fails open on transient API errors.
+  const publishableBySha = new Map<
+    string,
+    Promise<
+      | { readonly publishable: true }
+      | { readonly publishable: false; readonly reason: SkipReason }
+    >
+  >();
+  for (const p of withFindings) {
+    const sha = p.outcome.produced.headSha;
+    if (!publishableBySha.has(sha)) {
+      publishableBySha.set(
+        sha,
+        checkPublishable(sharedOctokit, ref, sha).catch(
+          () => ({ publishable: true }) as const,
+        ),
+      );
+    }
+  }
+  const publishVerdicts = new Map<
+    string,
+    | { readonly publishable: true }
+    | { readonly publishable: false; readonly reason: SkipReason }
+  >();
+  await Promise.all(
+    [...publishableBySha.entries()].map(async ([sha, promise]) => {
+      publishVerdicts.set(sha, await promise);
+    }),
+  );
+
   const outcomes = await Promise.all(
     produced.map((p): Promise<ReviewerOutcome> => {
       if (!p.outcome.ok) {
@@ -345,80 +486,79 @@ export async function runReviews(
         crossReviewerDropped: suppressed,
       };
       const result = resultFromProduced(producedReview, inline, diagnostics);
-      // Gate each reviewer's publish on the PR still being safe to post onto
-      // (issue #39). The produce/publish split moved posting out of runReview,
-      // so the gate that runReview had must be applied here too — otherwise the
-      // multi-reviewer path posts to a merged/closed/head-moved diff. Fails open:
-      // a transient API error posts rather than dropping a completed review.
-      return checkPublishable(
-        makeOctokit(p.input.token, logger),
-        {
-          owner: p.input.owner,
-          repo: p.input.repo,
-          pull_number: p.input.pullNumber,
-        },
-        producedReview.headSha,
+      const publishable =
+        publishVerdicts.get(producedReview.headSha) ??
+        ({ publishable: true } as const);
+      if (!publishable.publishable) {
+        logger.warn(`[${p.label}] skipping publish — PR no longer safe`, {
+          reason: publishable.reason,
+        });
+        return Promise.resolve({
+          name: p.outcome.name,
+          ok: true,
+          result: { ...result, skipped: { reason: publishable.reason } },
+        });
+      }
+      return publishReviewPullRequest(
+        p.input,
+        producedReview,
+        inline,
+        diagnostics,
       )
-        .catch(() => ({ publishable: true }) as const)
-        .then((publishable): Promise<ReviewerOutcome> => {
-          if (!publishable.publishable) {
-            logger.warn(`[${p.label}] skipping publish — PR no longer safe`, {
-              reason: publishable.reason,
-            });
-            return Promise.resolve({
-              name: p.outcome.name,
-              ok: true,
-              result: { ...result, skipped: { reason: publishable.reason } },
-            });
-          }
-          return publishReviewPullRequest(
-            p.input,
-            producedReview,
-            inline,
-            diagnostics,
-          )
-            .then((summaryBody) => {
-              logger.info(`[${p.label}] ${formatResult(result)}`);
-              return {
-                name: p.outcome.name,
-                ok: true as const,
-                result: {
-                  ...result,
-                  summaryBody,
-                  reviewedHeadSha: producedReview.headSha,
-                },
-              };
-            })
-            .catch((err: unknown) => {
-              // Publishing failed after a successful produce. Report it as a failed
-              // outcome so the combined summary surfaces it, without re-running the
-              // reviewer (the model calls already succeeded).
-              const reason = err instanceof Error ? err.message : String(err);
-              logger.error(`[${p.label}] review post failed`, {
-                error: reason,
-              });
-              return {
-                name: p.outcome.name,
-                ok: false as const,
-                error: reason,
-                kind: err instanceof HarnessError ? err.kind : undefined,
-              };
-            });
+        .then((summaryBody) => {
+          logger.info(`[${p.label}] ${formatResult(result)}`);
+          return {
+            name: p.outcome.name,
+            ok: true as const,
+            result: {
+              ...result,
+              summaryBody,
+              reviewedHeadSha: producedReview.headSha,
+            },
+          };
+        })
+        .catch((err: unknown) => {
+          // Publishing failed after a successful produce. Report it as a failed
+          // outcome so the combined summary surfaces it, without re-running the
+          // reviewer (the model calls already succeeded).
+          const reason = err instanceof Error ? err.message : String(err);
+          logger.error(`[${p.label}] review post failed`, {
+            error: reason,
+          });
+          return {
+            name: p.outcome.name,
+            ok: false as const,
+            error: reason,
+            kind: err instanceof HarnessError ? err.kind : undefined,
+          };
         });
     }),
   );
 
-  // Gate the combined summary on the PR being still open (issue #39). The
-  // summary carries finding summaries and must not land on a PR that merged or
-  // closed while the reviewers were running; the prior summary (posted when the
-  // PR was open) stays in place rather than being overwritten on a dead diff.
-  // A head move is deliberately NOT checked here: head movement is already
-  // handled per reviewer (`checkPublishable` anchors on each reviewer's own
-  // fetched head), and a run-start head anchor would race the reviewers' own
-  // fetches and falsely skip a summary whose inline comments are valid on the
-  // current head. Fails open: a transient API error posts rather than dropping
-  // a completed review's summary.
-  const open = await checkPrOpen(makeOctokit(config.token, logger), ref).catch(
+  // Preserve the prior valid combined summary when every non-empty reviewer in
+  // this run was skipped (e.g. head moved while reviewers ran); overwriting it
+  // with an all-skipped placeholder would wipe out the earlier review summary.
+  const anySkipped = outcomes.some(
+    (o) => o.ok && o.result.skipped !== undefined,
+  );
+  const allNonEmptySkipped =
+    anySkipped &&
+    outcomes.every(
+      (o) =>
+        o.ok &&
+        (o.result.skipped !== undefined ||
+          o.result.summary.startsWith("No changed files in scope") ||
+          o.result.summary.startsWith("No in-scope changes since")),
+    );
+  if (allNonEmptySkipped) {
+    logger.warn(
+      "Skipping combined summary — all active reviewers were skipped",
+    );
+    return outcomes;
+  }
+
+  // Gate the combined summary on the PR being still open (issue #39).
+  const open = await checkPrOpen(sharedOctokit, ref).catch(
     () => ({ open: true }) as const,
   );
   if (!open.open) {
@@ -430,7 +570,7 @@ export async function runReviews(
 
   try {
     await upsertCombinedSummary(
-      makeOctokit(config.token, logger),
+      sharedOctokit,
       ref,
       renderCombinedSummary(outcomes),
     );

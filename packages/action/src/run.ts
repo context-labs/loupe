@@ -7,9 +7,11 @@ import {
   reviewResultFromProduced,
   runReview,
   type Finding,
+  type OpenLoupeFinding,
   type PriorComments,
   type ProducedReview,
   type Profile,
+  type PullContext,
   type ReasoningEffort,
   type ReviewDiagnostics,
   type ReviewRequest,
@@ -43,10 +45,19 @@ export type RunInput = {
   readonly reviewerName?: string;
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
+  readonly whenChanged?: readonly string[];
   readonly agentic?: boolean;
   readonly profile?: Profile;
   readonly verify?: boolean;
+  readonly verifyModel?: string;
+  readonly verifyReasoning?: ReasoningEffort;
   readonly full?: boolean;
+  readonly prefetchedPull?: PullContext;
+  readonly prefetchedConventions?: {
+    readonly text: string;
+    readonly found: readonly string[];
+  };
+  readonly prefetchedResolved?: readonly OpenLoupeFinding[];
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   readonly ensembleModels?: readonly string[];
   readonly skills?: readonly string[];
@@ -116,10 +127,16 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     reviewerName: input.reviewerName,
     include: input.include,
     exclude: input.exclude,
+    whenChanged: input.whenChanged,
     agentic: input.agentic,
     profile: input.profile,
     verify: input.verify,
+    verifyModel: input.verifyModel,
+    verifyReasoning: input.verifyReasoning,
     full: input.full,
+    prefetchedPull: input.prefetchedPull,
+    prefetchedConventions: input.prefetchedConventions,
+    prefetchedResolved: input.prefetchedResolved,
     pathInstructions: input.pathInstructions,
     ensembleModels: input.ensembleModels,
     skills: input.skills,
@@ -180,6 +197,7 @@ export async function publishReviewPullRequest(
       diagnostics,
       priorComments: input.priorComments,
       deferSummary: input.deferSummary,
+      prefetchedResolved: input.prefetchedResolved,
     },
   );
 }

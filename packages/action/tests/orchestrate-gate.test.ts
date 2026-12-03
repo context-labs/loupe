@@ -17,6 +17,7 @@ const { upsertCombinedSummary, postIssueComment, pullsGet, state } = vi.hoisted(
     state: {
       open: true,
       reason: "merged" as "merged" | "closed",
+      headSha: "h".repeat(40),
       throws: false,
     },
   }),
@@ -30,13 +31,22 @@ pullsGet.mockImplementation(async () => {
     data: {
       merged: !state.open && state.reason === "merged",
       state: state.open ? "open" : "closed",
-      head: { sha: "h".repeat(40) },
+      head: { sha: state.headSha },
     },
   };
 });
 
 vi.mock("@loupe/core", () => ({
   makeOctokit: () => ({ pulls: { get: pullsGet } }),
+  fetchPullContext: vi.fn(async () => ({
+    title: "PR",
+    description: "",
+    headSha: "h".repeat(40),
+    headPaths: new Set<string>(),
+    files: [],
+  })),
+  fetchConventions: vi.fn(async () => ({ text: "", found: [] })),
+  listResolvedLoupeFindings: vi.fn(async () => []),
   // Mirror checkPrOpen's real merged-then-closed ordering via the shared pullsGet.
   checkPrOpen: async () => {
     const pr = await pullsGet();
@@ -182,10 +192,26 @@ describe("runReviews combined-summary freshness gate", () => {
 
   it("fails open: a transient checkPrOpen error still writes the summary", async () => {
     state.open = true;
+    state.headSha = "h".repeat(40);
     state.throws = true;
     upsertCombinedSummary.mockClear();
     await runReviews(baseConfig(), logger);
     expect(upsertCombinedSummary).toHaveBeenCalledTimes(1);
     state.throws = false;
+  });
+
+  it("preserves prior combined summary when head moves and skips all active reviewers", async () => {
+    state.open = true;
+    state.headSha = "n".repeat(40);
+    state.throws = false;
+    upsertCombinedSummary.mockClear();
+    const outcomes = await runReviews(baseConfig(), logger);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]?.ok).toBe(true);
+    if (outcomes[0]?.ok) {
+      expect(outcomes[0].result.skipped?.reason).toBe("head-moved");
+    }
+    expect(upsertCombinedSummary).not.toHaveBeenCalled();
+    state.headSha = "h".repeat(40);
   });
 });

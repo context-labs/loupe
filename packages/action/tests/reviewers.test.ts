@@ -228,4 +228,28 @@ describe("whip provider egress validation (F-90)", () => {
       /job-infrastructure secret/,
     );
   });
+
+  it("parses whenChanged, verifyModel, and verifyReasoning at top level and per reviewer", () => {
+    const p = config({
+      model: "kimi",
+      verifyModel: "gpt-5.6-luna",
+      verifyReasoning: "high",
+      reviewers: [
+        {
+          name: "rollout",
+          prompt: "check",
+          whenChanged: ["**/migrations/**/*.sql"],
+          verifyModel: "override-verifier",
+          verifyReasoning: "medium",
+        },
+      ],
+    });
+    const settings = loadSettings(p);
+    expect(settings.verifyModel).toBe("gpt-5.6-luna");
+    expect(settings.verifyReasoning).toBe("high");
+    const [r] = loadReviewers(p);
+    expect(r?.whenChanged).toEqual(["**/migrations/**/*.sql"]);
+    expect(r?.verifyModel).toBe("override-verifier");
+    expect(r?.verifyReasoning).toBe("medium");
+  });
 });

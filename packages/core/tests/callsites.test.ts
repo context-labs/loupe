@@ -201,6 +201,77 @@ describe("transitiveCallSites cross-package", () => {
     expect(sitePaths).toContain("pkg/consumer/src/use.ts");
     expect(sitePaths.some((p) => p.startsWith("pkg/other/"))).toBe(false);
   });
+
+  it("finds cross-package callers that use multi-line import blocks and omits the import lines themselves", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-multiline-"));
+    for (const d of ["pkg/core/src", "pkg/consumer/src"]) {
+      mkdirSync(join(cwd, d), { recursive: true });
+    }
+    writeFileSync(join(cwd, "pkg/core/package.json"), '{"name":"@acme/core"}');
+    writeFileSync(
+      join(cwd, "pkg/consumer/package.json"),
+      '{"name":"@acme/consumer"}',
+    );
+    writeFileSync(
+      join(cwd, "pkg/core/src/plan.ts"),
+      "export function computeQuote() {}\n",
+    );
+    writeFileSync(
+      join(cwd, "pkg/consumer/src/use.ts"),
+      [
+        "import {",
+        "  otherHelper,",
+        "  computeQuote,",
+        '} from "@acme/core";',
+        "export function run() {",
+        "  return computeQuote();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "computeQuote", file: "pkg/core/src/plan.ts" }],
+      new Set(["pkg/core/src/plan.ts"]),
+    );
+    const sites = groups.flatMap((g) => g.sites);
+    expect(sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/consumer/src/use.ts:6",
+    ]);
+  });
+});
+
+describe("multi-language exports", () => {
+  it("extracts re-exports, Rust pub fn, Go exported func, and Elixir ? functions", () => {
+    const names = changedExports([
+      {
+        path: "src/index.ts",
+        patch: [
+          "@@ -1,2 +1,3 @@",
+          "+export { alpha, beta as gamma, type Ignored } from './impl';",
+        ].join("\n"),
+      },
+      {
+        path: "crates/a/src/lib.rs",
+        patch: ["@@ -1,1 +1,2 @@", "+pub async fn fetch_state() {}"].join("\n"),
+      },
+      {
+        path: "pkg/srv/handler.go",
+        patch: ["@@ -1,1 +1,2 @@", "+func (s *Srv) HandleReq() {}"].join("\n"),
+      },
+      {
+        path: "lib/check.ex",
+        patch: ["@@ -1,1 +1,2 @@", "+  def valid?(x), do: x > 0"].join("\n"),
+      },
+    ]);
+    expect(names).toEqual([
+      { name: "alpha", file: "src/index.ts" },
+      { name: "gamma", file: "src/index.ts" },
+      { name: "fetch_state", file: "crates/a/src/lib.rs" },
+      { name: "HandleReq", file: "pkg/srv/handler.go" },
+      { name: "valid?", file: "lib/check.ex" },
+    ]);
+  });
 });
 
 describe("elixir", () => {
