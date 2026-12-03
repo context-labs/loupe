@@ -483,3 +483,60 @@ describe("callsites subprocess env sanitization", () => {
     }
   });
 });
+
+describe("changedExports test-file and Python private filtering", () => {
+  it("skips test files across TS, Python, Go, Elixir, and Rust", () => {
+    const names = changedExports([
+      {
+        path: "pkg/src/billing.test.ts",
+        patch: "@@ -1,2 +1,2 @@\n+export class MockBillingStore {}\n",
+      },
+      {
+        path: "pkg/tests/helpers.ts",
+        patch: "@@ -1,2 +1,2 @@\n+export function makeFixture() {}\n",
+      },
+      {
+        path: "scripts/test_allocator.py",
+        patch: "@@ -1,2 +1,2 @@\n+def test_alloc_budget():\n+  pass\n",
+      },
+      {
+        path: "scripts/test-allocator.py",
+        patch: "@@ -1,2 +1,2 @@\n+def helper_case():\n+  pass\n",
+      },
+      {
+        path: "crates/cli/src/client_test.rs",
+        patch: "@@ -1,2 +1,2 @@\n+pub fn fake_client() {}\n",
+      },
+    ]);
+    expect(names).toEqual([]);
+  });
+
+  it("skips Python private/dunder helpers and unittest lifecycle methods while keeping public def/defmacro", () => {
+    const names = changedExports([
+      {
+        path: "svc/allocator.py",
+        patch: [
+          "@@ -1,10 +1,10 @@",
+          "+def __init__(self):",
+          "+def _live_instance_costs(pool):",
+          "+def setUp(self):",
+          "+def tearDown(self):",
+          "+def compute_allocation(pool):",
+        ].join("\n"),
+      },
+      {
+        path: "engine/lib/router.ex",
+        patch: [
+          "@@ -1,4 +1,4 @@",
+          "+defmacro route_match(x) do",
+          "+def valid?(x), do: x > 0",
+        ].join("\n"),
+      },
+    ]);
+    expect(names).toEqual([
+      { name: "compute_allocation", file: "svc/allocator.py" },
+      { name: "route_match", file: "engine/lib/router.ex" },
+      { name: "valid?", file: "engine/lib/router.ex" },
+    ]);
+  });
+});

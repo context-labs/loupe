@@ -1,4 +1,12 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -59,9 +67,11 @@ const {
     },
   },
   // runReviews returns one clean reviewer outcome by default.
-  runReviews: vi.fn(async () => [
-    { name: "code", ok: true, result: cleanResult },
-  ]),
+  runReviews: vi.fn(
+    async (_cfg: { readonly workdir: string }, _l?: unknown, _o?: unknown) => [
+      { name: "code", ok: true, result: cleanResult },
+    ],
+  ),
   state: { merged: false, closed: false },
 }));
 
@@ -110,9 +120,18 @@ vi.mock("../src/orchestrate", () => ({
   CombinedSummaryPublicationError: class extends Error {},
   skipReasonText: (r: string) => r,
 }));
-vi.mock("../src/reviewers", () => ({ loadReviewers: vi.fn(() => []) }));
+const { loadReviewers } = vi.hoisted(() => ({
+  loadReviewers: vi.fn(() => [
+    { name: "trusted-code", guidance: "base rules" },
+  ]),
+}));
+vi.mock("../src/reviewers", () => ({ loadReviewers }));
 
-import { handleComment, runFixVerify } from "../src/respond";
+import {
+  checkoutPrHeadForRead,
+  handleComment,
+  runFixVerify,
+} from "../src/respond";
 import type { Config } from "../src/config";
 
 const logger = {
@@ -141,7 +160,7 @@ function eventConfig(
     repo: "app",
     pullNumber: 7,
     harnessName: "fake",
-    workdir: ".",
+    workdir: "/nonexistent/loupe-test-workdir",
     conventionPaths: ["AGENTS.md"],
     providers: [],
     model: "m",
@@ -178,16 +197,26 @@ describe("handleComment re-review completion gate", () => {
   });
 
   it("posts the closure ack instead of the verdict when the PR merged mid-run", async () => {
-    state.merged = true;
-    state.closed = true;
+    state.merged = false;
+    state.closed = false;
     postIssueComment.mockClear();
     updateIssueComment.mockClear();
+    runReviews.mockClear();
+    // Open when @loupe review starts; merged by the time runReviews finishes.
+    pullsGet
+      .mockResolvedValueOnce({
+        data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
+      })
+      .mockResolvedValueOnce({
+        data: { merged: true, state: "closed", head: { sha: "h".repeat(40) } },
+      });
     runReviews.mockResolvedValueOnce([
       { name: "code", ok: true, result: cleanResult },
     ]);
 
     await handleComment(eventConfig("@loupe review"), logger);
 
+    expect(runReviews).toHaveBeenCalledTimes(1);
     expect(postIssueComment).toHaveBeenCalledTimes(1);
     expect(updateIssueComment).toHaveBeenCalledTimes(1);
     const body = updateIssueComment.mock.calls[0]![3] as string;
@@ -196,20 +225,177 @@ describe("handleComment re-review completion gate", () => {
     expect(body).not.toContain("Re-review of");
   });
 
-  it("posts the closure ack when the PR was closed but not merged", async () => {
+  it("posts the closure ack when the PR was closed mid-run without merging", async () => {
     state.merged = false;
-    state.closed = true;
+    state.closed = false;
     postIssueComment.mockClear();
     updateIssueComment.mockClear();
+    runReviews.mockClear();
+    pullsGet
+      .mockResolvedValueOnce({
+        data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
+      })
+      .mockResolvedValueOnce({
+        data: { merged: false, state: "closed", head: { sha: "h".repeat(40) } },
+      });
     runReviews.mockResolvedValueOnce([
       { name: "code", ok: true, result: cleanResult },
     ]);
 
     await handleComment(eventConfig("@loupe review"), logger);
 
+    expect(runReviews).toHaveBeenCalledTimes(1);
     const body = updateIssueComment.mock.calls[0]![3] as string;
     expect(body).toContain("closed before loupe could publish");
     expect(body).not.toContain("Re-review of");
+  });
+
+  it("short-circuits before running reviewers when the PR is already merged", async () => {
+    state.merged = true;
+    state.closed = true;
+    postIssueComment.mockClear();
+    updateIssueComment.mockClear();
+    runReviews.mockClear();
+
+    await handleComment(eventConfig("@loupe review"), logger);
+
+    expect(runReviews).not.toHaveBeenCalled();
+    expect(updateIssueComment).toHaveBeenCalledTimes(1);
+    expect(updateIssueComment.mock.calls[0]![3]).toContain(
+      "merged before loupe could publish",
+    );
+  });
+
+  it("checks out PR head for @loupe review after preloading reviewers from the trusted base checkout", async () => {
+    const runGit = (cwd: string, args: readonly string[]): string => {
+      const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+      if (res.status !== 0) {
+        throw new Error(
+          `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`,
+        );
+      }
+      return res.stdout.trim();
+    };
+
+    const root = mkdtempSync(join(tmpdir(), "loupe-chat-review-"));
+    try {
+      const bare = join(root, "origin.git");
+      const work = join(root, "work");
+      const checkoutDir = join(root, "checkout");
+      mkdirSync(bare);
+      mkdirSync(work);
+      runGit(bare, ["init", "--bare", "-b", "main"]);
+      runGit(work, ["init", "-b", "main"]);
+      runGit(work, ["config", "user.email", "test@example.com"]);
+      runGit(work, ["config", "user.name", "Test"]);
+      runGit(work, ["remote", "add", "origin", bare]);
+
+      writeFileSync(join(work, "app.ts"), "export const v = 'base';\n");
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "base"]);
+      runGit(work, ["push", "origin", "main"]);
+
+      // PR #7 commit pushed to refs/pull/7/head on bare origin.
+      runGit(work, ["checkout", "-b", "pr-7"]);
+      writeFileSync(join(work, "app.ts"), "export const v = 'pr-head';\n");
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "pr head"]);
+      const prHeadSha = runGit(work, ["rev-parse", "HEAD"]);
+      runGit(work, ["push", "origin", "HEAD:refs/pull/7/head"]);
+
+      // Shallow checkout of base branch, matching issue_comment actions/checkout.
+      runGit(root, ["clone", "--depth=1", `file://${bare}`, checkoutDir]);
+      expect(readFileSync(join(checkoutDir, "app.ts"), "utf8")).toContain(
+        "base",
+      );
+
+      state.merged = false;
+      state.closed = false;
+      runReviews.mockClear();
+      loadReviewers.mockClear();
+      let fileContentDuringLoad = "";
+      loadReviewers.mockImplementationOnce(() => {
+        fileContentDuringLoad = readFileSync(
+          join(checkoutDir, "app.ts"),
+          "utf8",
+        );
+        return [{ name: "trusted-code", guidance: "from base" }];
+      });
+      pullsGet.mockResolvedValue({
+        data: { merged: false, state: "open", head: { sha: prHeadSha } },
+      });
+      runReviews.mockResolvedValueOnce([
+        { name: "trusted-code", ok: true, result: cleanResult },
+      ]);
+
+      const cfg: Config = {
+        ...eventConfig("@loupe review"),
+        workdir: checkoutDir,
+        configPath: join(checkoutDir, ".loupe/config.json"),
+      };
+      await handleComment(cfg, logger);
+
+      // Reviewers were loaded from the base checkout BEFORE switching to PR head.
+      expect(fileContentDuringLoad).toContain("base");
+      // Checkout was switched to PR head before runReviews ran.
+      expect(readFileSync(join(checkoutDir, "app.ts"), "utf8")).toContain(
+        "pr-head",
+      );
+      expect(runGit(checkoutDir, ["rev-parse", "HEAD"])).toBe(prHeadSha);
+      expect(runReviews).toHaveBeenCalledWith(
+        cfg,
+        logger,
+        expect.objectContaining({
+          full: true,
+          agentic: undefined,
+          checkoutValid: true,
+          checkedOutSha: prHeadSha,
+          prefetchedReviewers: [
+            { name: "trusted-code", guidance: "from base" },
+          ],
+        }),
+      );
+      // Calling checkoutPrHeadForRead again at the same SHA is a fast no-op.
+      expect(checkoutPrHeadForRead(checkoutDir, 7, prHeadSha, logger)).toBe(
+        true,
+      );
+    } finally {
+      pullsGet.mockImplementation(async () => ({
+        data: {
+          merged: state.merged,
+          state: state.closed ? "closed" : "open",
+          head: { sha: "h".repeat(40) },
+        },
+      }));
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades @loupe review to headless in an isolated temp workdir with checkoutValid: false when PR head checkout is unavailable", async () => {
+    state.merged = false;
+    state.closed = false;
+    runReviews.mockClear();
+    let seenWorkdir = "";
+    runReviews.mockImplementationOnce(async (c) => {
+      seenWorkdir = c.workdir;
+      expect(existsSync(seenWorkdir)).toBe(true);
+      return [{ name: "code", ok: true, result: cleanResult }];
+    });
+
+    const cfg = eventConfig("@loupe review");
+    await handleComment(cfg, logger);
+
+    expect(seenWorkdir).not.toBe(cfg.workdir);
+    expect(existsSync(seenWorkdir)).toBe(false);
+    expect(runReviews).toHaveBeenCalledWith(
+      expect.objectContaining({ workdir: seenWorkdir }),
+      logger,
+      expect.objectContaining({
+        full: true,
+        agentic: false,
+        checkoutValid: false,
+      }),
+    );
   });
 });
 

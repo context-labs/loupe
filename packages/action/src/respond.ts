@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -336,46 +336,71 @@ export function runFixVerify(
   });
 }
 
+const GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const GIT_CHECKOUT_TIMEOUT_MS = 60_000;
+
 /**
  * Ensure `cwd` is checked out at `headSha` before running agentic `@loupe`
- * Q&A. On `issue_comment` events, `actions/checkout` defaults to the base
- * branch; fetching `pull/<n>/head` (works for forks too) ensures the agent
- * reads the PR's actual code instead of stale base-branch files.
+ * commands (`@loupe review` and `@loupe <question>`). On `issue_comment` and
+ * `pull_request_review_comment` events, `actions/checkout` defaults to the base
+ * branch; fetching `pull/<n>/head` (with a direct SHA fallback if a newer push
+ * moved the ref mid-race) ensures agents read the PR's actual code instead of
+ * stale base-branch files.
  */
-function checkoutPrHeadForRead(
+export function checkoutPrHeadForRead(
   cwd: string,
   pullNumber: number,
   headSha: string,
   logger: Logger,
   token?: string,
 ): boolean {
-  if (!existsSync(cwd)) return false;
+  if (!existsSync(cwd) || !GIT_SHA_RE.test(headSha)) return false;
   const current = git(cwd, ["rev-parse", "HEAD"]);
   if (current === headSha) return true;
   if (!current) return false;
-  const fetched = gitFetch(
-    cwd,
-    ["--depth=1", "origin", `pull/${pullNumber}/head`],
-    token,
-  );
-  if (fetched.status !== 0) {
-    logger.warn("Could not fetch PR head for agentic chat; using inline diff", {
-      pullNumber,
-      stderr: fetched.stderr.trim().slice(0, 300),
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  const runGit = (args: readonly string[]) =>
+    spawnSync("git", args, {
+      cwd,
+      env: gitEnv,
+      encoding: "utf8",
+      timeout: GIT_CHECKOUT_TIMEOUT_MS,
     });
-    return false;
+  let checkedOut: SpawnSyncReturns<string> | undefined;
+  if (runGit(["cat-file", "-e", `${headSha}^{commit}`]).status === 0) {
+    checkedOut = runGit(["checkout", "--detach", headSha]);
   }
-  const checkedOut = spawnSync("git", ["checkout", "--detach", headSha], {
-    cwd,
-    encoding: "utf8",
-  });
-  if (checkedOut.status !== 0) {
+  let fetchStderr = "";
+  if (!checkedOut || checkedOut.status !== 0) {
+    const fetchHead = gitFetch(
+      cwd,
+      ["--depth=1", "--no-tags", "origin", `pull/${pullNumber}/head`],
+      token,
+    );
+    fetchStderr = fetchHead.stderr;
+    if (fetchHead.status === 0) {
+      checkedOut = runGit(["checkout", "--detach", headSha]);
+    }
+  }
+  if (!checkedOut || checkedOut.status !== 0) {
+    // If the PR moved after pulls.get, try fetching the exact commit SHA.
+    const fetchSha = gitFetch(
+      cwd,
+      ["--depth=1", "--no-tags", "origin", headSha],
+      token,
+    );
+    if (fetchSha.stderr) fetchStderr = fetchSha.stderr;
+    if (fetchSha.status === 0) {
+      checkedOut = runGit(["checkout", "--detach", headSha]);
+    }
+  }
+  if (!checkedOut || checkedOut.status !== 0) {
+    const stderr = redactGitAuth(checkedOut?.stderr || fetchStderr, token)
+      .trim()
+      .slice(0, 300);
     logger.warn(
-      "Could not checkout PR head for agentic chat; using inline diff",
-      {
-        pullNumber,
-        stderr: checkedOut.stderr.trim().slice(0, 300),
-      },
+      "Could not checkout PR head for agentic chat; falling back to inline diff",
+      { pullNumber, headSha: headSha.slice(0, 9), stderr },
     );
     return false;
   }
@@ -736,10 +761,55 @@ export async function handleComment(
     );
     let outcomes: readonly ReviewerOutcome[] | undefined;
     try {
-      // Reviewer failures are already reported per reviewer by runReviews;
-      // only a setup error reaches the catch below. Outcomes are returned so
-      // main() can surface the run's status even when summary posting throws.
-      outcomes = await runReviews(config, logger, true);
+      const { data: initialPr } = await octokit.pulls.get(ref);
+      const initialClosure = closureMessageIfPrNotOpen({
+        merged: Boolean(initialPr.merged),
+        state: initialPr.state,
+      });
+      if (initialClosure) {
+        logger.warn("Skipping re-review — PR no longer open", {
+          merged: Boolean(initialPr.merged),
+          state: initialPr.state,
+        });
+        await updateIssueComment(octokit, ref, ackId, initialClosure);
+        return [];
+      }
+      // Load reviewers from the trusted base checkout BEFORE switching workdir
+      // to the PR head, so a PR branch cannot tamper with reviewer definitions
+      // or break older branches that predate `.loupe/config.json`.
+      const prefetchedReviewers = config.configPath
+        ? loadReviewers(config.configPath)
+        : undefined;
+      const hasPrHead = checkoutPrHeadForRead(
+        config.workdir,
+        ref.pull_number,
+        initialPr.head.sha,
+        logger,
+        config.token,
+      );
+      const fallbackWorkdir = hasPrHead
+        ? undefined
+        : mkdtempSync(join(tmpdir(), "loupe-review-"));
+      try {
+        // Reviewer failures are already reported per reviewer by runReviews;
+        // only a setup error reaches the catch below. Outcomes are returned so
+        // main() can surface the run's status even when summary posting throws.
+        outcomes = await runReviews(
+          fallbackWorkdir ? { ...config, workdir: fallbackWorkdir } : config,
+          logger,
+          {
+            full: true,
+            agentic: hasPrHead ? undefined : false,
+            checkoutValid: hasPrHead,
+            checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
+            prefetchedReviewers,
+          },
+        );
+      } finally {
+        if (fallbackWorkdir) {
+          rmSync(fallbackWorkdir, { recursive: true, force: true });
+        }
+      }
       if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
       const { data: pr } = await octokit.pulls.get(ref);
       // Apply the same freshness rule as the combined-summary gate (issue #39):

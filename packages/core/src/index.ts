@@ -337,12 +337,14 @@ export function removeDiffFile(diffPath: string | undefined): void {
 export type ReviewRunCache = {
   readonly callSites: Map<string, string>;
   readonly formalSpecs: Map<string, readonly FormalSpecHit[]>;
+  readonly deltas: Map<string, Promise<Set<string>>>;
 };
 
 export function createReviewRunCache(): ReviewRunCache {
   return {
     callSites: new Map(),
     formalSpecs: new Map(),
+    deltas: new Map(),
   };
 }
 
@@ -363,6 +365,15 @@ export type ReviewRequest = {
   readonly ref: PullRef;
   readonly harness: Harness;
   readonly workdir: string;
+  /**
+   * Whether `workdir` actually matches the PR head being reviewed (default true).
+   * Set false when PR-head checkout failed so neither the primary review nor the
+   * verifier, call-site scanner, formal-spec scanner, or skill loader reads stale
+   * base-branch files.
+   */
+  readonly checkoutValid?: boolean;
+  /** Optional GitHub token for ephemeral `git fetch` auth during local delta fallback. */
+  readonly gitToken?: string;
   /** Secrets to inject into the harness subprocess (e.g. ANTHROPIC_API_KEY). */
   readonly harnessEnv: Record<string, string>;
   /** whip provider/model catalog to materialize into a throwaway WHIP_HOME. */
@@ -1081,12 +1092,19 @@ export async function produceReview(
       !last.sha.startsWith(pull.headSha)
     ) {
       try {
-        const delta = await changedFilesBetween(
-          octokit,
-          req.ref,
-          last.sha,
-          pull.headSha,
-        );
+        const deltaKey = `${last.sha}\0${pull.headSha}`;
+        let deltaPromise = req.runCache?.deltas.get(deltaKey);
+        if (!deltaPromise) {
+          deltaPromise = changedFilesBetween(
+            octokit,
+            req.ref,
+            last.sha,
+            pull.headSha,
+            { workdir: req.workdir, token: req.gitToken, logger },
+          );
+          req.runCache?.deltas.set(deltaKey, deltaPromise);
+        }
+        const delta = await deltaPromise;
         files = scopedFiles.filter((f) => delta.has(f.path));
         refreshPaths = new Set(files.map((f) => f.path));
         incremental = "delta";
@@ -1145,16 +1163,20 @@ export async function produceReview(
     })
     .map((pi) => `(${pi.glob}) ${pi.instruction}`);
 
-  const skills = loadSkills(req.workdir, req.skills, logger);
+  const checkoutValid = req.checkoutValid !== false;
+  const skills = checkoutValid
+    ? loadSkills(req.workdir, req.skills, logger)
+    : [];
   if (skills.length > 0) {
     logger.info("Loaded skills", { count: skills.length });
   }
 
   // The harness runs where the repo is checked out. Scope to the subdir only if
-  // it actually exists on disk; fall back to the workdir (or cwd) so a run
-  // without a local checkout — the whole diff is in the prompt — still spawns.
+  // it actually exists on disk and matches the PR head; fall back to the workdir
+  // (or cwd) so a run without a local checkout — the whole diff is in the prompt
+  // — still spawns.
   const scoped = subdir ? join(req.workdir, subdir) : req.workdir;
-  const hasCheckout = existsSync(scoped);
+  const hasCheckout = checkoutValid && existsSync(scoped);
   const harnessCwd = hasCheckout
     ? scoped
     : existsSync(req.workdir)
@@ -1172,7 +1194,7 @@ export async function produceReview(
   // in-scope PR file plus a diff file holding all their patches, and a focus
   // list when only some are being reassessed. Headless reviews (and agentic
   // with no checkout) inline only the files under review.
-  const treeMode = agentic && existsSync(scoped);
+  const treeMode = agentic && hasCheckout;
   const everystateAvailable = hasCheckout && hasEverystate();
   const promptOpts = {
     guidance: req.guidance,

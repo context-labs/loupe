@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { parseReviewOutput } from "../src/parse";
+import { verificationSchema } from "../src/types";
 
 describe("parseReviewOutput — recognizable review", () => {
   it("accepts a minimal object with no summary as an empty clean review", () => {
@@ -28,6 +29,67 @@ describe("parseReviewOutput — recognizable review", () => {
 
   it("rejects a non-string summary", () => {
     expect(() => parseReviewOutput('{"summary":123}')).toThrow(/not a review/);
+  });
+
+  it("accepts null optional review fields instead of failing schema validation", () => {
+    const r = parseReviewOutput(
+      JSON.stringify({
+        summary: "Clean change.",
+        findings: [
+          {
+            path: "a.ts",
+            line: 10,
+            severity: null,
+            body: "Null severity defaults to warning",
+          },
+        ],
+        concerns: null,
+        highlights: ["good", null, 42],
+        diagram: null,
+      }),
+    );
+    expect(r.review.summary).toBe("Clean change.");
+    expect(r.review.findings).toEqual([
+      {
+        path: "a.ts",
+        line: 10,
+        severity: "warning",
+        body: "Null severity defaults to warning",
+      },
+    ]);
+    expect(r.review.concerns).toEqual([]);
+    expect(r.review.highlights).toEqual(["good"]);
+    expect(r.review.diagram).toBeUndefined();
+  });
+
+  it("accepts null summary/findings/highlights in a minimal review object", () => {
+    const r = parseReviewOutput(
+      JSON.stringify({
+        summary: null,
+        findings: null,
+        concerns: null,
+        highlights: null,
+        diagram: null,
+      }),
+    );
+    expect(r.review.summary).toBe("");
+    expect(r.review.findings).toEqual([]);
+    expect(r.review.concerns).toEqual([]);
+    expect(r.review.highlights).toEqual([]);
+    expect(r.review.diagram).toBeUndefined();
+  });
+
+  it("normalizes null severity and reason in verifier verdicts", () => {
+    const parsed = verificationSchema.parse({
+      verdicts: [
+        { index: 0, real: true, severity: null, reason: null },
+        { index: 1, real: false, severity: "blocker", reason: "verified" },
+      ],
+    });
+    expect(parsed.verdicts).toEqual([
+      { index: 0, real: true, severity: undefined, reason: undefined },
+      { index: 1, real: false, severity: "blocker", reason: "verified" },
+    ]);
   });
 
   it("throws on empty output", () => {

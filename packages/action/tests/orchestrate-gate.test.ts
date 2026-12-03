@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+
 import { describe, expect, it, vi } from "vitest";
 
 import type { ReviewResult } from "@loupe/core";
@@ -274,5 +276,49 @@ describe("runReviews combined-summary freshness gate", () => {
       | { prefetchedResolved?: unknown[] }
       | undefined;
     expect(publishInput?.prefetchedResolved).toEqual(midRunResolved);
+  });
+
+  it("downgrades to headless in a cleaned-up temp dir when checkedOutSha does not match prefetchedPull.headSha", async () => {
+    state.open = true;
+    state.headSha = "h".repeat(40);
+    state.throws = false;
+    produceReviewPullRequest.mockClear();
+    let seenInput:
+      | {
+          workdir: string;
+          agentic?: boolean;
+          checkoutValid?: boolean;
+          verifyCommand?: string;
+        }
+      | undefined;
+    produceReviewPullRequest.mockImplementationOnce(
+      async (input: {
+        workdir: string;
+        agentic?: boolean;
+        checkoutValid?: boolean;
+        verifyCommand?: string;
+      }) => {
+        seenInput = input;
+        expect(existsSync(input.workdir)).toBe(true);
+        return produced;
+      },
+    );
+
+    const cfg = {
+      ...baseConfig(),
+      workdir: "/repo/base",
+      verifyCommand: "tsc --build",
+    };
+    await runReviews(cfg, logger, {
+      full: true,
+      checkoutValid: true,
+      checkedOutSha: "a".repeat(40),
+    });
+
+    expect(seenInput?.agentic).toBe(false);
+    expect(seenInput?.checkoutValid).toBe(false);
+    expect(seenInput?.verifyCommand).toBeUndefined();
+    expect(seenInput?.workdir).not.toBe("/repo/base");
+    expect(existsSync(seenInput?.workdir ?? "")).toBe(false);
   });
 });

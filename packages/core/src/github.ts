@@ -1,3 +1,6 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+
 import { Octokit } from "@octokit/rest";
 
 import type { Logger } from "@loupe/logger";
@@ -289,11 +292,100 @@ export async function updateIssueComment(
 
 /** GitHub's compare endpoint lists at most this many files; at the cap the list may be incomplete. */
 const COMPARE_FILE_CAP = 300;
+const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const GIT_FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const GIT_COMPARE_TIMEOUT_MS = 30_000;
 
 /**
- * Files changed between two commits (the incremental-review delta). Throws
- * when the response hits GitHub's file cap, because a silently truncated delta
- * would drop files from the review and then advance the reviewed SHA past them.
+ * Compute the exact set of paths whose content differs between `base` and
+ * `head` using local git, bypassing GitHub's 300-file REST compare cap.
+ * Fetches missing commits shallowly (`--depth=1`) when `base`/`head` are full
+ * 40-char SHAs; returns `undefined` if `cwd` is not a git repo or either commit
+ * cannot be resolved locally.
+ */
+export function changedFilesBetweenViaGit(
+  cwd: string,
+  base: string,
+  head: string,
+  pullNumber?: number,
+  token?: string,
+): Set<string> | undefined {
+  if (!existsSync(cwd) || !GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) {
+    return undefined;
+  }
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  const runGit = (args: readonly string[]) =>
+    spawnSync("git", args, {
+      cwd,
+      env: gitEnv,
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  if (runGit(["rev-parse", "--git-dir"]).status !== 0) return undefined;
+
+  // Use ephemeral per-host HTTP Basic auth when `token` is provided so
+  // checkouts created with `persist-credentials: false` can still fetch
+  // missing commits on private repos.
+  const fetchArgs = (refSpec: string): readonly string[] =>
+    token
+      ? [
+          "-c",
+          "http.https://github.com/.extraheader=",
+          "-c",
+          `http.https://github.com/.extraheader=Authorization: Basic ${Buffer.from(
+            `x-access-token:${token}`,
+          ).toString("base64")}`,
+          "fetch",
+          "--depth=1",
+          "--no-tags",
+          "origin",
+          refSpec,
+        ]
+      : ["fetch", "--depth=1", "--no-tags", "origin", refSpec];
+
+  const ensureCommit = (sha: string, fallbackRef?: string): boolean => {
+    if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) return true;
+    if (GIT_FULL_SHA_RE.test(sha)) {
+      runGit(fetchArgs(sha));
+      if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
+        return true;
+      }
+    }
+    if (fallbackRef) {
+      runGit(fetchArgs(fallbackRef));
+      if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (
+    !ensureCommit(base) ||
+    !ensureCommit(head, pullNumber ? `pull/${pullNumber}/head` : undefined)
+  ) {
+    return undefined;
+  }
+  const diff = runGit([
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    base,
+    head,
+  ]);
+  if (diff.status !== 0 || diff.error) return undefined;
+  return new Set(diff.stdout.split("\0").filter(Boolean));
+}
+
+/**
+ * Files changed between two commits (the incremental-review delta). When
+ * GitHub's REST compare hits its 300-file cap (common after merging a busy
+ * base branch into a PR), falls back to local `git diff --name-only` when a
+ * checkout is available. Throws if neither source can produce a complete list,
+ * because a silently truncated delta would drop files from the review and
+ * advance the reviewed SHA past them.
  *
  * Renamed files need no special handling here: threads stranded at a vanished
  * old path are swept by `snapshotPriorComments` (via `headPaths`), which covers
@@ -304,20 +396,56 @@ export async function changedFilesBetween(
   ref: PullRef,
   base: string,
   head: string,
+  opts?: {
+    readonly workdir?: string;
+    readonly token?: string;
+    readonly logger?: Logger;
+  },
 ): Promise<Set<string>> {
-  const { data } = await octokit.repos.compareCommits({
-    owner: ref.owner,
-    repo: ref.repo,
-    base,
-    head,
-  });
-  const files = data.files ?? [];
-  if (files.length >= COMPARE_FILE_CAP) {
+  let files: readonly { readonly filename: string }[] | undefined;
+  let compareErr: unknown;
+  try {
+    const { data } = await octokit.repos.compareCommits({
+      owner: ref.owner,
+      repo: ref.repo,
+      base,
+      head,
+    });
+    files = data.files ?? [];
+  } catch (err) {
+    compareErr = err;
+  }
+  if (compareErr !== undefined || (files && files.length >= COMPARE_FILE_CAP)) {
+    const gitDelta = opts?.workdir
+      ? changedFilesBetweenViaGit(
+          opts.workdir,
+          base,
+          head,
+          ref.pull_number,
+          opts.token,
+        )
+      : undefined;
+    if (gitDelta) {
+      opts?.logger?.info(
+        compareErr !== undefined
+          ? "GitHub compare failed; computed incremental delta via local git"
+          : "GitHub compare hit 300-file cap; computed incremental delta via local git",
+        {
+          base: base.slice(0, 7),
+          head: head.slice(0, 7),
+          changedFiles: gitDelta.size,
+        },
+      );
+      return gitDelta;
+    }
+    if (compareErr !== undefined) {
+      throw compareErr;
+    }
     throw new Error(
-      `compare ${base.slice(0, 7)}..${head.slice(0, 7)} returned ${files.length} files (GitHub cap); delta may be incomplete`,
+      `compare ${base.slice(0, 7)}..${head.slice(0, 7)} returned ${files?.length ?? COMPARE_FILE_CAP} files (GitHub cap); delta may be incomplete`,
     );
   }
-  return new Set(files.map((f) => f.filename));
+  return new Set((files ?? []).map((f) => f.filename));
 }
 
 /**

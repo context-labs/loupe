@@ -13,11 +13,17 @@ export type ChangedExport = { readonly name: string; readonly file: string };
  * Intentionally skips TS type/interface declarations (handled by the compiler).
  */
 const VALUE_DECL =
-  /export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|enum)\s+([A-Za-z_$][\w$]*)|^\s*def(?:macro)?\s+([a-z_][\w?!]*)|^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+([a-z_][\w]*)|^\s*func\s+(?:\([^)]*\)\s*)?([A-Z][\w]*)\s*\(/;
+  /export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|enum)\s+([A-Za-z_$][\w$]*)|^\s*def(?:macro)?\s+([a-z][\w?!]*)|^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+([a-z_][\w]*)|^\s*func\s+(?:\([^)]*\)\s*)?([A-Z][\w]*)\s*\(/;
 
 const REEXPORT_DECL = /^\s*export\s+(?!type\b)\{([^}]+)\}/;
 
 const SKIP_REEXPORT = new Set(["default", "type"]);
+const SKIP_EXPORTS = new Set([
+  "setUp",
+  "tearDown",
+  "setUpClass",
+  "tearDownClass",
+]);
 
 /**
  * Exported values (not types) the diff touches: a declaration line it adds or
@@ -31,12 +37,14 @@ export function changedExports(files: readonly DiffFile[]): ChangedExport[] {
   const out: ChangedExport[] = [];
   const seen = new Set<string>();
   const push = (file: string, name: string): void => {
+    if (SKIP_EXPORTS.has(name)) return;
     const key = `${file}\0${name}`;
     if (seen.has(key)) return;
     seen.add(key);
     out.push({ name, file });
   };
   for (const f of files) {
+    if (TEST_PATH.test(f.path)) continue;
     for (const line of f.patch?.split("\n") ?? []) {
       let text: string | undefined;
       if (line.startsWith("@@")) text = line.replace(/^@@[^@]*@@\s*/, "");
@@ -109,7 +117,7 @@ const EXCLUDE_DIRS = [
 ];
 /** Test code calls everything and breaks nothing at runtime; it only crowds out real callers. */
 const TEST_PATH =
-  /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec|e2e)\.[cm]?[jt]sx?$|_test\.(exs|go|py)$/;
+  /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec|e2e)\.[cm]?[jt]sx?$|_(test|tests)\.(exs|go|py|rs)$|(^|\/)test[_-][^/]*\.py$/;
 
 /**
  * The nearest ancestor of `file` (relative to `cwd`) that holds a

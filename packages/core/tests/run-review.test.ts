@@ -1909,4 +1909,72 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     expect(runCache.callSites.size).toBe(1);
     expect(runCache.formalSpecs.size).toBe(1);
   });
+
+  it("memoizes incremental changedFilesBetween deltas across concurrent reviewers via ReviewRunCache", async () => {
+    const api = fakeOctokit({ compare: ["svc/a.ts"] });
+    const prefetchedHistory = {
+      self: "bot",
+      issueComments: [
+        {
+          id: 1,
+          body: [
+            `<!-- loupe:summary:code sha=${SHA_A} -->`,
+            `<!-- loupe:summary:security sha=${SHA_A} -->`,
+          ].join("\n"),
+          user: { login: "bot" },
+        },
+      ],
+    };
+    const workdir = checkout();
+    const runCache = createReviewRunCache();
+    const { harness: h1 } = fakeHarness({ agentic: reviewJson([]) });
+    const { harness: h2 } = fakeHarness({ agentic: reviewJson([]) });
+
+    await Promise.all([
+      produceReview(
+        request(api, h1, workdir, {
+          reviewerName: "code",
+          prefetchedHistory,
+          runCache,
+        }),
+      ),
+      produceReview(
+        request(api, h2, workdir, {
+          reviewerName: "security",
+          prefetchedHistory,
+          runCache,
+        }),
+      ),
+    ]);
+
+    expect(api.repos.compareCommits).toHaveBeenCalledTimes(1);
+    expect(runCache.deltas.size).toBe(1);
+  });
+
+  it("forces headless verification and skips worktree context when checkoutValid is false even if workdir exists", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const { harness, contexts } = fakeHarness({
+      agentic: new Error("must not run agentic when checkoutValid is false"),
+      headless: reviewJson([
+        { path: "svc/a.ts", line: 2, severity: "warning", body: "real bug" },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const produced = await produceReview(
+      request(api, harness, workdir, {
+        agentic: false,
+        checkoutValid: false,
+        skills: ["svc/a.ts"],
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    // Primary review and verify pass must both run headless (agentic: false),
+    // never reading stale base-branch files from workdir.
+    expect(contexts).toHaveLength(2);
+    expect(contexts[0]?.agentic).toBe(false);
+    expect(contexts[1]?.agentic).toBe(false);
+  });
 });

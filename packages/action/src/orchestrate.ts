@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import {
   checkPrOpen,
   checkPublishable,
@@ -24,7 +28,7 @@ import { HarnessError, type HarnessErrorKind } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
 import type { Config } from "./config";
-import { loadReviewers } from "./reviewers";
+import { loadReviewers, type Reviewer } from "./reviewers";
 import {
   formatResult,
   produceReviewPullRequest,
@@ -160,12 +164,45 @@ export function renderCombinedSummary(
   ].join("\n\n---\n\n");
 }
 
+export type RunReviewsOptions = {
+  /** Override `config.full` (e.g. `@loupe review` forces a full review). */
+  readonly full?: boolean;
+  /**
+   * Override agentic mode for every reviewer (e.g. force `false` when `@loupe review`
+   * could not check out the PR head, so agents never read stale base-branch files).
+   */
+  readonly agentic?: boolean;
+  /**
+   * Whether `config.workdir` matches the PR head (default true). When false,
+   * both primary review and verification run headless and worktree-derived
+   * context (skills, call sites, formal specs, verify-command) is skipped.
+   */
+  readonly checkoutValid?: boolean;
+  /**
+   * The exact PR head SHA checked out in `config.workdir` (when known, e.g.
+   * after `@loupe review` runs `checkoutPrHeadForRead`). If `prefetchedPull`
+   * returns a newer head SHA (or prefetch fails so head alignment cannot be
+   * guaranteed), `runReviews` downgrades to headless in an isolated temp dir
+   * so agents never inspect a stale checkout while reviewing a newer diff.
+   */
+  readonly checkedOutSha?: string;
+  /**
+   * Pre-loaded reviewer profiles from the trusted base-branch checkout, used by
+   * `@loupe review` before switching the working tree to the PR head.
+   */
+  readonly prefetchedReviewers?: readonly Reviewer[];
+};
+
 export async function runReviews(
   config: Config,
   logger: Logger,
-  overrideFull?: boolean,
+  overrideFullOrOpts?: boolean | RunReviewsOptions,
 ): Promise<ReviewerOutcome[]> {
-  const full = overrideFull ?? config.full;
+  const opts: RunReviewsOptions =
+    typeof overrideFullOrOpts === "boolean"
+      ? { full: overrideFullOrOpts }
+      : (overrideFullOrOpts ?? {});
+  const full = opts.full ?? config.full;
   const ref = {
     owner: config.owner,
     repo: config.repo,
@@ -178,13 +215,17 @@ export async function runReviews(
     pullNumber: config.pullNumber,
     harnessName: config.harnessName,
     workdir: config.workdir,
+    checkoutValid: opts.checkoutValid,
     conventionPaths: config.conventionPaths,
     providers: config.providers,
     dirs: config.dirs,
     verify: config.verify,
     whipConfig: config.whipConfig,
     maxTurns: config.maxTurns,
-    verifyCommand: config.verifyCommand,
+    verifyCommand:
+      opts.agentic === false || opts.checkoutValid === false
+        ? undefined
+        : config.verifyCommand,
     maxComments: config.maxComments,
     full,
   };
@@ -192,8 +233,11 @@ export async function runReviews(
   // Build the RunInput for each reviewer (or a single default review) without
   // posting — the orchestrator deduplicates the union before publishing.
   const inputs: { label: string; input: RunInput }[] = [];
-  if (config.configPath) {
-    let reviewers = loadReviewers(config.configPath);
+  const resolvedReviewers =
+    opts.prefetchedReviewers ??
+    (config.configPath ? loadReviewers(config.configPath) : undefined);
+  if (resolvedReviewers) {
+    let reviewers = resolvedReviewers;
     if (config.reviewerFilter) {
       reviewers = reviewers.filter((r) => r.name === config.reviewerFilter);
     }
@@ -211,7 +255,7 @@ export async function runReviews(
           include: r.include,
           exclude: r.exclude,
           whenChanged: r.whenChanged,
-          agentic: r.agentic,
+          agentic: opts.agentic ?? r.agentic,
           model: r.model ?? config.model,
           reasoning: r.reasoning ?? config.reasoning,
           profile: r.profile ?? config.profile,
@@ -239,6 +283,7 @@ export async function runReviews(
       label: "default",
       input: {
         ...base,
+        agentic: opts.agentic,
         model: config.model,
         reasoning: config.reasoning,
         verifyModel: config.verifyModel,
@@ -357,6 +402,25 @@ export async function runReviews(
     }
   }
 
+  // If the caller checked out a specific PR SHA (e.g. `@loupe review`), ensure
+  // it still matches the prefetched PR head before allowing agentic analysis or
+  // worktree-derived context. If the PR moved in between (or prefetch failed),
+  // fall back to headless review in an isolated empty temp directory.
+  const checkoutMismatched =
+    opts.checkedOutSha !== undefined &&
+    prefetchedPull?.headSha !== opts.checkedOutSha;
+  let mismatchWorkdir: string | undefined;
+  if (checkoutMismatched) {
+    mismatchWorkdir = mkdtempSync(join(tmpdir(), "loupe-mismatch-"));
+    logger.warn(
+      "Checked-out PR SHA does not match prefetched PR head; falling back to headless review",
+      {
+        checkedOutSha: opts.checkedOutSha?.slice(0, 9),
+        prefetchedSha: prefetchedPull?.headSha.slice(0, 9) ?? "unknown",
+      },
+    );
+  }
+
   for (let i = 0; i < inputs.length; i++) {
     const entry = inputs[i];
     if (!entry) continue;
@@ -374,6 +438,14 @@ export async function runReviews(
       label: entry.label,
       input: {
         ...entry.input,
+        ...(mismatchWorkdir
+          ? {
+              workdir: mismatchWorkdir,
+              agentic: false,
+              checkoutValid: false,
+              verifyCommand: undefined,
+            }
+          : {}),
         prefetchedPull,
         prefetchedConventions: prefetchedConventions.get(convKey),
         prefetchedResolved,
@@ -397,13 +469,25 @@ export async function runReviews(
     const collector = createTraceCollector(label, config.harnessName);
     return { label, input, collector };
   });
-  const settled = await Promise.all(
-    collectors.map(({ label, input, collector }) =>
-      produceOne(config, input, label, logger, collector.emit).then(
-        (outcome) => ({ label, input, outcome, readTrace: collector.read }),
+  let settled: {
+    label: string;
+    input: RunInput;
+    outcome: ProducedOutcome;
+    readTrace: () => ReviewerTrace;
+  }[];
+  try {
+    settled = await Promise.all(
+      collectors.map(({ label, input, collector }) =>
+        produceOne(config, input, label, logger, collector.emit).then(
+          (outcome) => ({ label, input, outcome, readTrace: collector.read }),
+        ),
       ),
-    ),
-  );
+    );
+  } finally {
+    if (mismatchWorkdir) {
+      rmSync(mismatchWorkdir, { recursive: true, force: true });
+    }
+  }
   for (const s of settled) produced.push(s);
   const traces = produced.map((r) => r.readTrace());
 

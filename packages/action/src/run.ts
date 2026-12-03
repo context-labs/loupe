@@ -37,6 +37,7 @@ export type RunInput = {
   readonly pullNumber: number;
   readonly harnessName: string;
   readonly workdir: string;
+  readonly checkoutValid?: boolean;
   readonly conventionPaths: readonly string[];
   readonly providers: readonly CredentialProvider[];
   readonly dirs?: readonly string[];
@@ -120,6 +121,8 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     },
     harness,
     workdir: input.workdir,
+    checkoutValid: input.checkoutValid,
+    gitToken: input.token,
     harnessEnv,
     whipConfig: input.whipConfig,
     conventionPaths: input.conventionPaths,
