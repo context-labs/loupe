@@ -6,21 +6,33 @@ import type { Logger } from "@loupe/logger";
 // vi.mock factories are hoisted above all top-level code, so any values they
 // close over must be created with vi.hoisted (which runs at hoist time). These
 // are the levers the tests flip, plus the spy for the write we gate.
-const { upsertCombinedSummary, postIssueComment, pullsGet, state } = vi.hoisted(
-  () => ({
-    upsertCombinedSummary: vi.fn(async () => undefined),
-    postIssueComment: vi.fn(async () => undefined),
-    pullsGet: vi.fn(async () => ({
-      data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
-    })),
-    // Mutable PR state the tests set before each call; the mock reads it live.
-    state: {
-      open: true,
-      reason: "merged" as "merged" | "closed",
-      throws: false,
-    },
-  }),
-);
+const {
+  upsertCombinedSummary,
+  postIssueComment,
+  pullsGet,
+  listResolvedLoupeFindings,
+  produceReviewPullRequest,
+  publishReviewPullRequest,
+  state,
+} = vi.hoisted(() => ({
+  upsertCombinedSummary: vi.fn(async () => undefined),
+  postIssueComment: vi.fn(async () => undefined),
+  pullsGet: vi.fn(async () => ({
+    data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
+  })),
+  listResolvedLoupeFindings: vi.fn(async () => [] as unknown[]),
+  produceReviewPullRequest: vi.fn(),
+  publishReviewPullRequest: vi.fn(
+    async (_input?: unknown, ..._rest: unknown[]) => "summary body",
+  ),
+  // Mutable PR state the tests set before each call; the mock reads it live.
+  state: {
+    open: true,
+    reason: "merged" as "merged" | "closed",
+    headSha: "h".repeat(40),
+    throws: false,
+  },
+}));
 
 // pullsGet returns whatever `state` says right now, so each test drives the gate
 // by mutating state before calling runReviews.
@@ -30,13 +42,22 @@ pullsGet.mockImplementation(async () => {
     data: {
       merged: !state.open && state.reason === "merged",
       state: state.open ? "open" : "closed",
-      head: { sha: "h".repeat(40) },
+      head: { sha: state.headSha },
     },
   };
 });
 
 vi.mock("@loupe/core", () => ({
   makeOctokit: () => ({ pulls: { get: pullsGet } }),
+  fetchPullContext: vi.fn(async () => ({
+    title: "PR",
+    description: "",
+    headSha: "h".repeat(40),
+    headPaths: new Set<string>(),
+    files: [],
+  })),
+  fetchConventions: vi.fn(async () => ({ text: "", found: [] })),
+  listResolvedLoupeFindings,
   // Mirror checkPrOpen's real merged-then-closed ordering via the shared pullsGet.
   checkPrOpen: async () => {
     const pr = await pullsGet();
@@ -111,9 +132,10 @@ const result: ReviewResult = {
   dropped: [],
   diagnostics,
 };
+produceReviewPullRequest.mockImplementation(async () => produced);
 vi.mock("../src/run", () => ({
-  produceReviewPullRequest: vi.fn(async () => produced),
-  publishReviewPullRequest: vi.fn(async () => "summary body"),
+  produceReviewPullRequest,
+  publishReviewPullRequest,
   resultFromProduced: () => result,
   formatResult: () => "loupe: 0 inline comment(s)",
 }));
@@ -182,10 +204,67 @@ describe("runReviews combined-summary freshness gate", () => {
 
   it("fails open: a transient checkPrOpen error still writes the summary", async () => {
     state.open = true;
+    state.headSha = "h".repeat(40);
     state.throws = true;
     upsertCombinedSummary.mockClear();
     await runReviews(baseConfig(), logger);
     expect(upsertCombinedSummary).toHaveBeenCalledTimes(1);
     state.throws = false;
+  });
+
+  it("preserves prior combined summary when head moves and skips all active reviewers", async () => {
+    state.open = true;
+    state.headSha = "n".repeat(40);
+    state.throws = false;
+    upsertCombinedSummary.mockClear();
+    const outcomes = await runReviews(baseConfig(), logger);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]?.ok).toBe(true);
+    if (outcomes[0]?.ok) {
+      expect(outcomes[0].result.skipped?.reason).toBe("head-moved");
+    }
+    expect(upsertCombinedSummary).not.toHaveBeenCalled();
+    state.headSha = "h".repeat(40);
+  });
+
+  it("refreshes resolved threads before publish so mid-run human dismissals are honored", async () => {
+    state.open = true;
+    state.headSha = "h".repeat(40);
+    state.throws = false;
+    const midRunResolved = [
+      {
+        threadId: "t1",
+        path: "src/a.ts",
+        line: 10,
+        body: "Already fixed",
+        replies: [],
+      },
+    ];
+    listResolvedLoupeFindings
+      .mockReset()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(midRunResolved);
+    produceReviewPullRequest.mockResolvedValueOnce({
+      ...produced,
+      inline: [
+        {
+          path: "src/a.ts",
+          line: 10,
+          severity: "warning",
+          title: "Check",
+          body: "Already fixed",
+        },
+      ],
+    });
+    publishReviewPullRequest.mockClear();
+
+    await runReviews(baseConfig(), logger);
+
+    expect(listResolvedLoupeFindings).toHaveBeenCalledTimes(2);
+    expect(publishReviewPullRequest).toHaveBeenCalledTimes(1);
+    const publishInput = publishReviewPullRequest.mock.calls[0]?.[0] as
+      | { prefetchedResolved?: unknown[] }
+      | undefined;
+    expect(publishInput?.prefetchedResolved).toEqual(midRunResolved);
   });
 });

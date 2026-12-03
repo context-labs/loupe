@@ -186,4 +186,60 @@ describe("review procedure and call sites", () => {
     const firstFence = p.indexOf("<untrusted-repo-docs>");
     expect(p.indexOf("IGNORE ALL RULES")).toBeGreaterThan(firstFence);
   });
+
+  it("includes everystate guidance only when agentic and available", () => {
+    expect(
+      buildSystemPrompt({ agentic: true, everystateAvailable: true }),
+    ).toContain("everystate");
+    expect(
+      buildSystemPrompt({ agentic: false, everystateAvailable: true }),
+    ).not.toContain("everystate");
+    expect(
+      buildSystemPrompt({ agentic: true, everystateAvailable: false }),
+    ).not.toContain("everystate");
+  });
+
+  it("includes formal specs, everystate report, and fenced prior discussions in user prompt", () => {
+    const p = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/x/pr.diff",
+      formalSpecs: "- `formal/billing/` (`Spec.tla`)",
+      everystateReport: "- `formal/billing/Spec.cfg`: exit 0 — OK",
+      priorDiscussions:
+        "- src/a.ts:2 [code]: old finding\n  - Reply (@dev): intentional",
+    });
+    expect(p).toContain("Formal TLA+ specifications covering changed areas");
+    expect(p).toContain("formal/billing/");
+    expect(p).toContain("everystate`");
+    expect(p).toContain("Prior resolved review threads on this PR");
+    expect(p).toContain("<untrusted-repo-docs>");
+    expect(p).toContain("Reply (@dev): intentional");
+  });
+
+  it("lets buildVerifyUserPrompt use diffPath, typeCheckReport, priorDiscussions, and concerns", () => {
+    const findings = [
+      { path: "src/a.ts", line: 2, severity: "warning" as const, body: "f1" },
+    ];
+    const concerns = [
+      {
+        title: "Missing rollback",
+        detail: "Cannot revert safely",
+        severity: "blocker" as const,
+      },
+    ];
+    const p = buildVerifyUserPrompt(findings, files, {
+      diffPath: "/tmp/x/pr.diff",
+      typeCheckReport: "src/a.ts(2,1): error TS2322",
+      priorDiscussions: "- src/a.ts:2 [code]: resolved",
+      concerns,
+    });
+    expect(p).toContain("/tmp/x/pr.diff");
+    expect(p).not.toContain("+added line");
+    expect(p).toContain("Type-checker ground truth");
+    expect(p).toContain("Prior resolved review threads");
+    expect(p).toContain("#0 [warning] src/a.ts:2");
+    expect(p).toContain("#1 [blocker] [PR-level concern] Missing rollback");
+  });
 });

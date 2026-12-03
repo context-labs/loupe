@@ -380,6 +380,11 @@ type PriorSnapshot = {
 
 const EMPTY_SNAPSHOT: PriorSnapshot = { commentIds: [], threadIds: [] };
 
+export type ThreadReply = {
+  readonly author: string;
+  readonly body: string;
+};
+
 export type OpenLoupeFinding = {
   readonly reviewer: string;
   readonly path: string;
@@ -387,6 +392,8 @@ export type OpenLoupeFinding = {
   readonly body: string;
   readonly sha: string;
   readonly url?: string;
+  /** Follow-up replies from other participants on this thread (captured on resolved threads). */
+  readonly replies?: readonly ThreadReply[];
 };
 
 type ReviewThreadsPage = {
@@ -426,7 +433,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           line
           isResolved
           viewerCanResolve
-          comments(first: 1) {
+          comments(first: 10) {
             nodes { body url author { login } replyTo { id } }
           }
         }
@@ -435,6 +442,16 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
   }
 }`;
 
+/** Normalize a finding body by stripping markers, severity prefix, and excess whitespace. */
+export function normalizeFindingBody(body: string): string {
+  return body
+    .replace(/<!--[^]*?-->/g, " ")
+    .replace(/^\s*\S*\s*\*\*[a-z]+\*\*\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 /**
  * Normalized identity of a finding, for matching the same finding across runs:
  * its path plus its body with the `emoji **severity**` prefix, loupe markers,
@@ -442,13 +459,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
  * posted form of the same finding (`🔴 **blocker** …`) collapse to one key.
  */
 export function dismissalKey(path: string, body: string): string {
-  const text = body
-    .replace(/<!--[^]*?-->/g, " ")
-    .replace(/^\s*\S*\s*\*\*[a-z]+\*\*\s*/i, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-  return `${path}\0${text}`;
+  return `${path}\0${normalizeFindingBody(body)}`;
 }
 
 /** Shared walker over this PR's loupe-authored review threads, selecting either
@@ -491,6 +502,17 @@ async function listLoupeFindingsByResolution(
           "",
         )
         .trim();
+      const replies: ThreadReply[] = [];
+      for (const c of thread.comments.nodes.slice(1)) {
+        if (!c) continue;
+        const author = c.author?.login ?? "unknown";
+        const isSelf =
+          author === self ||
+          (self === "github-actions[bot]" && author === "github-actions");
+        if (isSelf) continue;
+        const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
+        if (text) replies.push({ author, body: text });
+      }
       findings.push({
         reviewer: marker.reviewer,
         path: thread.path,
@@ -498,6 +520,7 @@ async function listLoupeFindingsByResolution(
         body,
         sha: marker.sha,
         ...(root.url ? { url: root.url } : {}),
+        ...(replies.length > 0 ? { replies } : {}),
       });
     }
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;

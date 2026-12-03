@@ -61,4 +61,29 @@ describe("runTypeCheck", () => {
     expect(existsSync(marker)).toBe(true);
     expect(readFileSync(marker, "utf8")).toBe("x");
   });
+
+  it("filters cached raw output per reviewer instead of poisoning later reviewers with the first reviewer's scope", async () => {
+    const cwd = tmp();
+    const marker = join(cwd, "ran.count");
+    const cmd = `printf x >> ${marker}; printf 'src/a.ts(1,1): error TS2322 bad\\nsrc/b.ts(2,2): error TS2345 nope\\n'`;
+    const [migrations, code] = await Promise.all([
+      runTypeCheck(cwd, cmd, ["migrations/001.sql"], logger),
+      runTypeCheck(cwd, cmd, ["src/a.ts"], logger),
+    ]);
+    expect(readFileSync(marker, "utf8")).toBe("x");
+    expect(migrations.report).toMatch(/no diagnostics on the changed files/i);
+    expect(code.report).toContain("src/a.ts(1,1): error TS2322 bad");
+    expect(code.report).not.toContain("src/b.ts");
+  });
+
+  it("surfaces downstream errors when the type-check command exits non-zero", async () => {
+    const cwd = tmp();
+    const cmd =
+      "printf 'src/caller.ts(9,3): error TS2554 Expected 2 arguments, but got 1.\\n'; exit 2";
+    const r = await runTypeCheck(cwd, cmd, ["src/changed.ts"], logger);
+    expect(r.status).toBe("ran");
+    expect(r.report).toContain("exited with code 2");
+    expect(r.report).toContain("src/caller.ts(9,3): error TS2554");
+    expect(r.report).not.toMatch(/no diagnostics on the changed files/i);
+  });
 });

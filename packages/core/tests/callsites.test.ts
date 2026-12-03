@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   changedExports,
   findCallSites,
+  importsSymbol,
   packageRoot,
   renderCallSites,
   transitiveCallSites,
@@ -201,6 +202,77 @@ describe("transitiveCallSites cross-package", () => {
     expect(sitePaths).toContain("pkg/consumer/src/use.ts");
     expect(sitePaths.some((p) => p.startsWith("pkg/other/"))).toBe(false);
   });
+
+  it("finds cross-package callers that use multi-line import blocks and omits the import lines themselves", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-multiline-"));
+    for (const d of ["pkg/core/src", "pkg/consumer/src"]) {
+      mkdirSync(join(cwd, d), { recursive: true });
+    }
+    writeFileSync(join(cwd, "pkg/core/package.json"), '{"name":"@acme/core"}');
+    writeFileSync(
+      join(cwd, "pkg/consumer/package.json"),
+      '{"name":"@acme/consumer"}',
+    );
+    writeFileSync(
+      join(cwd, "pkg/core/src/plan.ts"),
+      "export function computeQuote() {}\n",
+    );
+    writeFileSync(
+      join(cwd, "pkg/consumer/src/use.ts"),
+      [
+        "import {",
+        "  otherHelper,",
+        "  computeQuote,",
+        '} from "@acme/core";',
+        "export function run() {",
+        "  return computeQuote();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "computeQuote", file: "pkg/core/src/plan.ts" }],
+      new Set(["pkg/core/src/plan.ts"]),
+    );
+    const sites = groups.flatMap((g) => g.sites);
+    expect(sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/consumer/src/use.ts:6",
+    ]);
+  });
+});
+
+describe("multi-language exports", () => {
+  it("extracts re-exports, Rust pub fn, Go exported func, and Elixir ? functions", () => {
+    const names = changedExports([
+      {
+        path: "src/index.ts",
+        patch: [
+          "@@ -1,2 +1,3 @@",
+          "+export { alpha, beta as gamma, type Ignored } from './impl';",
+        ].join("\n"),
+      },
+      {
+        path: "crates/a/src/lib.rs",
+        patch: ["@@ -1,1 +1,2 @@", "+pub async fn fetch_state() {}"].join("\n"),
+      },
+      {
+        path: "pkg/srv/handler.go",
+        patch: ["@@ -1,1 +1,2 @@", "+func (s *Srv) HandleReq() {}"].join("\n"),
+      },
+      {
+        path: "lib/check.ex",
+        patch: ["@@ -1,1 +1,2 @@", "+  def valid?(x), do: x > 0"].join("\n"),
+      },
+    ]);
+    expect(names).toEqual([
+      { name: "alpha", file: "src/index.ts" },
+      { name: "gamma", file: "src/index.ts" },
+      { name: "fetch_state", file: "crates/a/src/lib.rs" },
+      { name: "HandleReq", file: "pkg/srv/handler.go" },
+      { name: "valid?", file: "lib/check.ex" },
+    ]);
+  });
 });
 
 describe("elixir", () => {
@@ -238,6 +310,88 @@ describe("elixir", () => {
     );
     expect(sites.get("resolve")!.map((s) => `${s.path}:${s.line}`)).toEqual([
       "engine/lib/handler.ex:2",
+    ]);
+  });
+
+  it("finds call sites for Elixir ?/! functions even after single-line `import Foo`", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ex-bang-"));
+    mkdirSync(join(cwd, "engine/lib"), { recursive: true });
+    writeFileSync(join(cwd, "engine/mix.exs"), "");
+    writeFileSync(
+      join(cwd, "engine/lib/check.ex"),
+      "def valid?(x), do: x > 0\ndef save!(x), do: x\n",
+    );
+    writeFileSync(
+      join(cwd, "engine/lib/caller.ex"),
+      [
+        "defmodule Caller do",
+        "  import Ecto.Query",
+        "  def run(x) do",
+        "    if Check.valid?(x), do: Check.save!(x)",
+        "  end",
+        "end",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [
+        { name: "valid?", file: "engine/lib/check.ex" },
+        { name: "save!", file: "engine/lib/check.ex" },
+      ],
+      new Set(["engine/lib/check.ex"]),
+    );
+    expect(groups.map((g) => g.name)).toEqual(["valid?", "save!"]);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "engine/lib/caller.ex:4",
+    ]);
+    expect(groups[1]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "engine/lib/caller.ex:4",
+    ]);
+  });
+});
+
+describe("multi-line export blocks without from or semicolon", () => {
+  it("closes the block at `}` so subsequent call sites are still found and not treated as imports", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-export-block-"));
+    mkdirSync(join(cwd, "pkg/src"), { recursive: true });
+    writeFileSync(join(cwd, "pkg/package.json"), '{"name":"@acme/pkg"}');
+    writeFileSync(
+      join(cwd, "pkg/src/a.ts"),
+      "export function targetFn() { return 1 }\n",
+    );
+    writeFileSync(
+      join(cwd, "pkg/src/b.ts"),
+      [
+        "const local = 1",
+        "export {",
+        "  local,",
+        "}",
+        "function run() {",
+        "  return targetFn()",
+        "}",
+      ].join("\n"),
+    );
+
+    const bLines = [
+      "const local = 1",
+      "export {",
+      "  local,",
+      "}",
+      "function run() {",
+      "  return targetFn()",
+      "}",
+    ];
+    expect(importsSymbol(bLines, "targetFn")).toBe(false);
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "targetFn", file: "pkg/src/a.ts" }],
+      new Set(["pkg/src/a.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/src/b.ts:6",
     ]);
   });
 });

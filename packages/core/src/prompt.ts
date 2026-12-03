@@ -1,7 +1,11 @@
 import type { ReasoningEffort } from "@loupe/harness";
 
 import { renderDiff, renderFileTree, type DiffFile } from "./diff";
-import type { Finding, Profile } from "./types";
+import {
+  EVERYSTATE_REVIEW_GUIDANCE,
+  EVERYSTATE_VERIFY_GUIDANCE,
+} from "./formal";
+import type { Concern, Finding, Profile } from "./types";
 
 export type { ReasoningEffort };
 
@@ -202,6 +206,8 @@ export function buildSystemPrompt(opts: {
   /** Omitted: no reasoning note; the harness's native default applies. */
   reasoning?: ReasoningEffort;
   agentic?: boolean;
+  /** True when the `everystate` TLA+ model checker is available in PATH. */
+  everystateAvailable?: boolean;
   profile?: Profile;
   /** Loaded skill docs (SKILL.md bodies) to fold into the reviewer's behavior. */
   skills?: readonly string[];
@@ -228,6 +234,8 @@ export function buildSystemPrompt(opts: {
         opts.conventions.trim(),
       )
     : "";
+  const everystateBlock =
+    opts.agentic && opts.everystateAvailable ? EVERYSTATE_REVIEW_GUIDANCE : "";
   // Order matters for prompt caching: everything here is stable per reviewer/
   // repo, so the whole system message is a cacheable prefix. Per-PR content (the
   // diff, path notes, current date) lives in the user message instead.
@@ -239,6 +247,7 @@ export function buildSystemPrompt(opts: {
     opts.reasoning ? REASONING_NOTE[opts.reasoning] : "",
     PROFILE_DIRECTIVE[opts.profile ?? "chill"],
     opts.agentic ? AGENTIC_DIRECTIVE : HEADLESS_DIRECTIVE,
+    everystateBlock,
     OUTPUT_CONTRACT,
   ]
     .filter(Boolean)
@@ -309,6 +318,12 @@ export type UserPromptInput = {
    * model confirms type-dependent findings against the real compiler.
    */
   readonly typeCheckReport?: string;
+  /** Formal TLA+ specs discovered in sibling `formal/` directories covering changed areas. */
+  readonly formalSpecs?: string;
+  /** Ground-truth `everystate` output for `.tla`/`.cfg` specs modified by this PR. */
+  readonly everystateReport?: string;
+  /** Prior resolved Loupe threads (with human replies) on this PR. */
+  readonly priorDiscussions?: string;
 };
 
 /** The per-PR user message: environment, metadata, per-path notes, and either
@@ -334,6 +349,18 @@ export function buildUserPrompt(input: UserPromptInput): string {
   const callSitesNote = input.callSites?.trim()
     ? `Call sites of changed exports (outside the diff, repo-relative path:line). Read each one and check it still holds:\n\n${input.callSites.trim()}`
     : "";
+  const formalSpecsNote = input.formalSpecs?.trim()
+    ? `Formal TLA+ specifications covering changed areas. If a changed file appears in a spec's code mapping or touches the modeled state machine, read the spec/README and check whether this diff violates an invariant or drifts from the spec:\n\n${input.formalSpecs.trim()}`
+    : "";
+  const everystateNote = input.everystateReport?.trim()
+    ? `Formal model-checker (\`everystate\`) output on modified TLA+ specs in this checkout — GROUND TRUTH:\n\n${input.everystateReport.trim()}`
+    : "";
+  const priorDiscussionsNote = input.priorDiscussions?.trim()
+    ? fenceUntrusted(
+        "Prior resolved review threads on this PR (for context on decisions/tradeoffs already discussed — do NOT re-raise a finding a human already explained and resolved unless a newer commit re-introduced or broke it):",
+        input.priorDiscussions.trim(),
+      )
+    : "";
   const diffSection = input.diffPath
     ? [
         "Changed files (the full diff is NOT inlined — explore it yourself):",
@@ -342,7 +369,7 @@ export function buildUserPrompt(input: UserPromptInput): string {
       ].join("\n\n")
     : ["Diff under review:", renderDiff(input.files)].join("\n\n");
   const typeCheckNote = input.typeCheckReport?.trim()
-    ? `Type-checker output for this checkout — GROUND TRUTH (the project's own type-check command ran here). Treat it as authoritative: do NOT raise a type error it does not report, and an error it reports on a changed file that you would otherwise miss IS a finding:\n\n${input.typeCheckReport.trim()}`
+    ? `Type-checker output for this checkout — GROUND TRUTH (the project's own type-check command ran here). Treat it as authoritative: do NOT raise a type error it does not report, and an error it reports on a changed file or downstream caller that you would otherwise miss IS a finding:\n\n${input.typeCheckReport.trim()}`
     : "";
   return [
     environmentLine(input.timezone),
@@ -352,7 +379,10 @@ export function buildUserPrompt(input: UserPromptInput): string {
     pathNotes,
     focusNote,
     callSitesNote,
+    formalSpecsNote,
+    everystateNote,
     typeCheckNote,
+    priorDiscussionsNote,
     diffSection,
   ]
     .filter(Boolean)
@@ -388,17 +418,27 @@ the diff — you can read it, so read it and judge. Reject findings that are
 speculative, factually wrong about what the code does, or duplicates. Keep
 findings that are real and correct.`.trim();
 
-export function buildVerifySystemPrompt(opts?: { agentic?: boolean }): string {
+export function buildVerifySystemPrompt(opts?: {
+  agentic?: boolean;
+  everystateAvailable?: boolean;
+}): string {
   const directive = opts?.agentic
     ? AGENTIC_VERIFY_DIRECTIVE
     : HEADLESS_VERIFY_DIRECTIVE;
+  const everystateBlock =
+    opts?.agentic && opts?.everystateAvailable
+      ? EVERYSTATE_VERIFY_GUIDANCE
+      : "";
   return [
     "You are a strict reviewer verifying another reviewer's findings.",
     directive,
+    everystateBlock,
     "Respond with ONE JSON object and nothing else:",
     '{ "verdicts": [ { "index": <finding index>, "real": true|false, "reason": "<short>" } ] }',
     "Include a verdict for every finding index.",
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /**
@@ -471,15 +511,49 @@ export function buildFixUserPrompt(
 export function buildVerifyUserPrompt(
   findings: readonly Finding[],
   files: readonly DiffFile[],
-  opts?: { cwdSubdir?: string },
+  opts?: {
+    cwdSubdir?: string;
+    diffPath?: string;
+    typeCheckReport?: string;
+    priorDiscussions?: string;
+    concerns?: readonly Concern[];
+  },
 ): string {
   const cwdNote = opts?.cwdSubdir
     ? `Your working directory is \`${opts.cwdSubdir}/\` inside the repository. Finding paths are repository-relative: when reading a file from this directory, remove the leading \`${opts.cwdSubdir}/\`.`
     : "";
-  const list = findings
-    .map((f, i) => `#${i} [${f.severity}] ${f.path}:${f.line}\n${f.body}`)
-    .join("\n\n");
-  return [cwdNote, "Diff:", renderDiff(files), "Findings to verify:", list]
+  const typeCheckNote = opts?.typeCheckReport?.trim()
+    ? `Type-checker ground truth (treat as authoritative for type errors):\n\n${opts.typeCheckReport.trim()}`
+    : "";
+  const priorNote = opts?.priorDiscussions?.trim()
+    ? fenceUntrusted(
+        "Prior resolved review threads on this PR (reject findings that merely re-raise an already-explained/accepted tradeoff or previously refuted point):",
+        opts.priorDiscussions.trim(),
+      )
+    : "";
+  const diffSection = opts?.diffPath
+    ? [
+        "Changed files (read relevant hunks from the diff file and inspect surrounding code in the checkout):",
+        renderFileTree(files),
+        `Full unified diff path: \`${opts.diffPath}\``,
+      ].join("\n\n")
+    : ["Diff:", renderDiff(files)].join("\n\n");
+  const findingLines = findings.map(
+    (f, i) => `#${i} [${f.severity}] ${f.path}:${f.line}\n${f.body}`,
+  );
+  const concernLines = (opts?.concerns ?? []).map(
+    (c, j) =>
+      `#${findings.length + j} [${c.severity}] [PR-level concern] ${c.title}\n${c.detail}`,
+  );
+  const list = [...findingLines, ...concernLines].join("\n\n");
+  return [
+    cwdNote,
+    typeCheckNote,
+    priorNote,
+    diffSection,
+    "Findings to verify:",
+    list,
+  ]
     .filter(Boolean)
     .join("\n\n");
 }

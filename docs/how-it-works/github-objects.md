@@ -12,7 +12,7 @@ Three kinds of object, all owned by loupe's TypeScript, never by the agent.
 
 ## The posting sequence
 
-This page expands the **Post review and summary** box in [A review run](./review-run.md#pipeline). Right before a reviewer publishes, a freshness check re-reads the PR and skips that reviewer's publish if it has merged, closed, or had its head move since the reviewer fetched the PR — the findings stay computed but nothing is written onto a diff nobody can act on (issue #39). Each reviewer snapshots eligible prior threads, posts any required inline review, and then resolves, deletes, or keeps that snapshot according to `priorComments`. After all parallel reviewers finish, a lighter check gates the combined summary against only a merge or close (head movement is already handled per reviewer, so no run-start head anchor is needed): a merged/closed PR keeps its prior summary rather than being overwritten with new findings. On migration, old bot-authored per-reviewer summaries are removed after the combined comment exists.
+This page expands the **Post review and summary** box in [A review run](./review-run.md#pipeline). Right before publishing, a batch freshness check gates each distinct reviewed `headSha` once (skipping publish if the PR has merged, closed, or had its head move since the review fetched the PR) and refreshes resolved loupe threads once across the batch so threads resolved mid-run by a human are still suppressed at publish time. Each reviewer then filters findings against resolved threads (exact `dismissalKey` match or same file within ±15 lines with trigram similarity ≥ 0.45), snapshots eligible prior threads, posts any required inline review, and resolves, deletes, or keeps that snapshot according to `priorComments`. After all parallel reviewers finish, a lighter check gates the combined summary against a merge or close (and skips rewriting when every active reviewer was skipped for `head-moved`, preserving the last valid summary). On migration, old bot-authored per-reviewer summaries are removed after the combined comment exists.
 
 ## Review verdict
 
@@ -84,7 +84,7 @@ Policy `priorComments`, default `resolve`:
 
 | Policy    | Effect on this reviewer's earlier threads                                                                                                                                        |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolve` | Thread is resolved (visible under "Show resolved"). Means "superseded by a newer review", not "bug proven fixed". Threads the token cannot resolve are left open with a warning. |
+| `resolve` | Thread is resolved (visible under "Show resolved"). Future runs suppress matching findings (exact or same-path ±15 lines with trigram similarity ≥ 0.45) and pass human replies on resolved threads as fenced context. Threads the token cannot resolve are left open with a warning. |
 | `delete`  | Comment is deleted.                                                                                                                                                              |
 | `keep`    | Nothing is touched. New comments accumulate.                                                                                                                                     |
 

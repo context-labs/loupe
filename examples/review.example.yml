@@ -21,6 +21,8 @@ jobs:
           harness: whip
           model: moonshotai/kimi-k3.1-pro
           reasoning: medium
+          verify-model: gpt-5.6-luna # optional: cross-model verification (unset = reuse model)
+          verify-reasoning: high     # optional: reasoning effort for verification (unset = reuse reasoning)
           dir: inference # scope a monorepo to one folder (optional)
 
   # --- Variant B: external (claude + API key secret) ------------------------

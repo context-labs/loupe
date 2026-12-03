@@ -55,6 +55,14 @@ inputs:
     description: "Run the second-opinion verification pass (true/false)."
     required: false
     default: "true"
+  verify-model:
+    description: "Optional model id for the verification pass (cross-model verification). Overrides .loupe.json; unset = same as model."
+    required: false
+    default: ""
+  verify-reasoning:
+    description: "Optional reasoning effort for the verification pass (low, medium, high). Overrides .loupe.json; unset = same as reasoning."
+    required: false
+    default: ""
   full:
     description: "Review the whole PR instead of the incremental delta (true/false)."
     required: false
@@ -124,6 +132,8 @@ runs:
         LOUPE_REVIEWER: ${{ inputs.reviewer }}
         LOUPE_PROFILE: ${{ inputs.profile }}
         LOUPE_VERIFY: ${{ inputs.verify }}
+        LOUPE_VERIFY_MODEL: ${{ inputs.verify-model }}
+        LOUPE_VERIFY_REASONING: ${{ inputs.verify-reasoning }}
         LOUPE_FULL: ${{ inputs.full }}
         LOUPE_ENSEMBLE: ${{ inputs.ensemble }}
         LOUPE_SKILLS: ${{ inputs.skills }}

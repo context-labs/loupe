@@ -1,6 +1,8 @@
 {
   "harness": "whip",
   "model": "moonshotai/kimi-k3.1-pro",
+  "verifyModel": "gpt-5.6-luna",
+  "verifyReasoning": "high",
   "timezone": "PST",
   "dir": "inference",
   "whip": {
@@ -31,6 +33,16 @@
       "name": "migrations",
       "promptFile": "reviewers/migrations.md",
       "include": [
+        "**/migrations/**/*.sql",
+        "**/migrations/**/migration.ts",
+        "**/migrations/**/*.up.sql"
+      ],
+      "reasoning": "high"
+    },
+    {
+      "name": "rollout-separation",
+      "promptFile": "reviewers/rollout-separation.md",
+      "whenChanged": [
         "**/migrations/**/*.sql",
         "**/migrations/**/migration.ts",
         "**/migrations/**/*.up.sql"

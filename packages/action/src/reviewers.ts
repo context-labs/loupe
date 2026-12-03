@@ -26,6 +26,8 @@ const reviewerSchema = z
     /** Only run this reviewer when changed files match these globs. */
     include: z.array(z.string()).optional(),
     exclude: z.array(z.string()).optional(),
+    /** Only run this reviewer if at least one in-scope file matches these globs (still sees all in-scope files). */
+    whenChanged: z.array(z.string()).optional(),
     model: z.string().optional(),
     reasoning: z.enum(["low", "medium", "high"]).optional(),
     /** Let this reviewer use tools to explore the checkout (needs a workdir). */
@@ -34,6 +36,10 @@ const reviewerSchema = z
     profile: z.enum(["quiet", "chill", "assertive"]).optional(),
     /** Second-opinion verification pass to cut false positives (default true). */
     verify: z.boolean().optional(),
+    /** Optional model override for the verification pass (cross-model verification). */
+    verifyModel: z.string().optional(),
+    /** Optional reasoning override for the verification pass. */
+    verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
     /** Per-glob extra review instructions. */
     pathInstructions: z
       .array(z.object({ glob: z.string(), instruction: z.string() }))
@@ -156,6 +162,8 @@ const configSchema = z.object({
   harness: z.string().optional(),
   model: z.string().optional(),
   reasoning: z.enum(["low", "medium", "high"]).optional(),
+  verifyModel: z.string().optional(),
+  verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
   profile: z.enum(["quiet", "chill", "assertive"]).optional(),
   timezone: z.string().optional(),
   /** One directory or several; several are reviewed together from the repo root. */
@@ -176,6 +184,8 @@ export type LoupeSettings = {
   readonly harness?: string;
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
+  readonly verifyModel?: string;
+  readonly verifyReasoning?: ReasoningEffort;
   readonly profile?: Profile;
   readonly timezone?: string;
   readonly dirs?: readonly string[];
@@ -205,6 +215,8 @@ export function loadSettings(
     harness: c.harness,
     model: c.model,
     reasoning: c.reasoning,
+    verifyModel: c.verifyModel,
+    verifyReasoning: c.verifyReasoning,
     profile: c.profile,
     timezone: c.timezone,
     dirs: asDirs(c.dir),
@@ -223,11 +235,14 @@ export type Reviewer = {
   readonly guidance?: string;
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
+  readonly whenChanged?: readonly string[];
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
   readonly agentic?: boolean;
   readonly profile?: Profile;
   readonly verify?: boolean;
+  readonly verifyModel?: string;
+  readonly verifyReasoning?: ReasoningEffort;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   readonly ensemble?: readonly string[];
   readonly skills?: readonly string[];
@@ -271,11 +286,14 @@ export function loadReviewers(configPath: string): Reviewer[] {
         : undefined),
     include: r.include,
     exclude: r.exclude,
+    whenChanged: r.whenChanged,
     model: r.model,
     reasoning: r.reasoning,
     agentic: r.agentic,
     profile: r.profile,
     verify: r.verify,
+    verifyModel: r.verifyModel,
+    verifyReasoning: r.verifyReasoning,
     pathInstructions: r.pathInstructions,
     ensemble: r.ensemble,
     // Top-level skills apply to every reviewer, plus any reviewer-specific ones.

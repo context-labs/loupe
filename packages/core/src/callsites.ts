@@ -7,9 +7,16 @@ import type { DiffFile } from "./diff";
 /** An exported value the diff touches, with the file that declares it. */
 export type ChangedExport = { readonly name: string; readonly file: string };
 
-/** TS/JS `export function foo` … and Elixir `def foo(`/`defmacro foo(` (public only; defp is private). */
+/**
+ * Exported value declarations across TS/JS, Elixir, Rust, Python, and Go.
+ * Intentionally skips TS type/interface declarations (handled by the compiler).
+ */
 const VALUE_DECL =
-  /export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class)\s+([A-Za-z_$][\w$]*)|^\s*def(?:macro)?\s+([a-z_][\w?!]*)/;
+  /export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|enum)\s+([A-Za-z_$][\w$]*)|^\s*def(?:macro)?\s+([a-z_][\w?!]*)|^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+([a-z_][\w]*)|^\s*func\s+(?:\([^)]*\)\s*)?([A-Z][\w]*)\s*\(/;
+
+const REEXPORT_DECL = /^\s*export\s+(?!type\b)\{([^}]+)\}/;
+
+const SKIP_REEXPORT = new Set(["default", "type"]);
 
 /**
  * Exported values (not types) the diff touches: a declaration line it adds or
@@ -22,18 +29,39 @@ const VALUE_DECL =
 export function changedExports(files: readonly DiffFile[]): ChangedExport[] {
   const out: ChangedExport[] = [];
   const seen = new Set<string>();
+  const push = (file: string, name: string): void => {
+    const key = `${file}\0${name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ name, file });
+  };
   for (const f of files) {
     for (const line of f.patch?.split("\n") ?? []) {
       let text: string | undefined;
       if (line.startsWith("@@")) text = line.replace(/^@@[^@]*@@\s*/, "");
       else if (/^[+\- ]/.test(line)) text = line.slice(1);
-      const m = text ? VALUE_DECL.exec(text) : null;
-      const name = m ? (m[1] ?? m[2]) : undefined;
-      if (!name) continue;
-      const key = `${f.path}\0${name}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ name, file: f.path });
+      if (!text) continue;
+      const m = VALUE_DECL.exec(text);
+      const name = m ? (m[1] ?? m[2] ?? m[3] ?? m[4]) : undefined;
+      if (name) {
+        push(f.path, name);
+        continue;
+      }
+      const reexport = REEXPORT_DECL.exec(text);
+      if (reexport?.[1]) {
+        for (const item of reexport[1].split(",")) {
+          const trimmed = item.trim();
+          if (!trimmed || trimmed.startsWith("type ")) continue;
+          const parts = trimmed.split(/\s+as\s+/);
+          const exported = (parts[1] ?? parts[0] ?? "").trim();
+          if (
+            /^[A-Za-z_$][\w$]*$/.test(exported) &&
+            !SKIP_REEXPORT.has(exported)
+          ) {
+            push(f.path, exported);
+          }
+        }
+      }
     }
   }
   return out;
@@ -56,6 +84,9 @@ const SOURCE_GLOBS = [
   "*.cjs",
   "*.ex",
   "*.exs",
+  "*.rs",
+  "*.py",
+  "*.go",
 ];
 /** Files that mark a package root; callers of a package's exports live inside it. */
 const PACKAGE_MARKERS = [
@@ -65,10 +96,19 @@ const PACKAGE_MARKERS = [
   "Cargo.toml",
   "pyproject.toml",
 ];
-const EXCLUDE_DIRS = ["node_modules", "dist", "build", ".git", "coverage"];
+const EXCLUDE_DIRS = [
+  "node_modules",
+  "dist",
+  "build",
+  ".git",
+  "coverage",
+  "target",
+  "_build",
+  "deps",
+];
 /** Test code calls everything and breaks nothing at runtime; it only crowds out real callers. */
 const TEST_PATH =
-  /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec|e2e)\.[cm]?[jt]sx?$/;
+  /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec|e2e)\.[cm]?[jt]sx?$|_test\.(exs|go|py)$/;
 
 /**
  * The nearest ancestor of `file` (relative to `cwd`) that holds a
@@ -85,20 +125,39 @@ export function packageRoot(cwd: string, file: string): string {
   return "";
 }
 
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function symbolRe(name: string): RegExp {
+  const escaped = escapeRe(name);
+  const tail = /[?!]$/.test(name) ? "(?![\\w?!])" : "\\b";
+  return new RegExp(`\\b${escaped}${tail}`);
+}
+
 /** True when the only occurrences of `name` on the line sit inside a string literal or a comment. */
 function inStringOrComment(text: string, name: string): boolean {
   const trimmed = text.trimStart();
   if (/^(\/\/|\*|\/\*|#)/.test(trimmed)) return true;
   const stripped = text.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""');
-  return !new RegExp(`\\b${name}\\b`).test(stripped);
+  return !symbolRe(name).test(stripped);
+}
+
+let rgAvailable: boolean | undefined;
+
+function hasRg(): boolean {
+  if (rgAvailable !== undefined) return rgAvailable;
+  const probe = spawnSync("rg", ["--version"], { encoding: "utf8" });
+  rgAvailable = !probe.error && probe.status === 0;
+  return rgAvailable;
 }
 
 /**
  * Whole-word references to `names` under `cwd/searchDir`, excluding the files
  * already in the diff, generated/vendored directories, and matches that occur
  * only inside strings or comments. Paths come back relative to `cwd`.
- * Best-effort: no grep, or a grep error, yields an empty map. Capped so a hot
- * identifier cannot flood the prompt.
+ * Best-effort: no search binary, or a search error, yields an empty map. Capped
+ * so a hot identifier cannot flood the prompt.
  */
 export function findCallSites(
   cwd: string,
@@ -109,21 +168,40 @@ export function findCallSites(
 ): Map<string, CallSite[]> {
   const out = new Map<string, CallSite[]>();
   if (names.length === 0) return out;
-  const args = [
-    "-rnw",
-    ...SOURCE_GLOBS.flatMap((g) => ["--include", g]),
-    ...EXCLUDE_DIRS.flatMap((d) => ["--exclude-dir", d]),
-    "-e",
-    names.join("\\|"),
-    searchDir || ".",
-  ];
-  const res = spawnSync("grep", args, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  const target = searchDir || ".";
+  const pattern = names.map(escapeRe).join("|");
+  const res = hasRg()
+    ? spawnSync(
+        "rg",
+        [
+          "--no-heading",
+          "--with-filename",
+          "--line-number",
+          "--no-ignore",
+          "--sort",
+          "path",
+          ...SOURCE_GLOBS.flatMap((g) => ["--glob", g]),
+          ...EXCLUDE_DIRS.flatMap((d) => ["--glob", `!**/${d}/**`]),
+          "-e",
+          pattern,
+          target,
+        ],
+        { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      )
+    : spawnSync(
+        "grep",
+        [
+          "-rnE",
+          ...SOURCE_GLOBS.flatMap((g) => ["--include", g]),
+          ...EXCLUDE_DIRS.flatMap((d) => ["--exclude-dir", d]),
+          "-e",
+          pattern,
+          target,
+        ],
+        { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      );
   if (res.error || (res.status !== 0 && res.status !== 1)) return out;
-  const wordRe = new Map(names.map((n) => [n, new RegExp(`\\b${n}\\b`)]));
+  const wordRe = new Map(names.map((n) => [n, symbolRe(n)]));
   for (const raw of res.stdout.split("\n")) {
     const m = /^(?:\.\/)?(.+?):(\d+):(.*)$/.exec(raw);
     const [, path, lineNo, rest] = m ?? [];
@@ -176,16 +254,62 @@ function enclosingFunction(
 }
 
 /**
- * True when `lines` contains an import/require statement that pulls in `name`.
- * A sibling package that imports a symbol of the same name as a changed export
- * is almost certainly consuming that export; an unrelated same-named function
- * defined locally has no such import. This gate is what lets the caller search
- * cross the package boundary without dragging in same-name collisions.
+ * Set of 1-based line numbers belonging to import/re-export/require statements
+ * in `lines`, including multi-line `import {\n  foo,\n} from "..."` blocks.
  */
-function importsSymbol(lines: readonly string[], name: string): boolean {
-  const re = new RegExp(`\\b${name}\\b`);
-  for (const l of lines) {
-    if (/\b(?:import|require)\b/.test(l) && re.test(l)) return true;
+function importLineNumbers(lines: readonly string[]): Set<number> {
+  const set = new Set<number>();
+  let inBlock: false | "import" | "export" | "paren" = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = (lines[i] ?? "").trim();
+    if (!inBlock) {
+      if (
+        /^(?:import|export)\b/.test(l) &&
+        (/\bfrom\s+["']/.test(l) ||
+          /^import\b/.test(l) ||
+          /^export\s+(?:type\s+)?\{/.test(l))
+      ) {
+        set.add(i + 1);
+        const isExport = /^export\b/.test(l);
+        const opensBrace = /\{/.test(l) && !/\}/.test(l);
+        const opensParen = /\(/.test(l) && !/\)/.test(l);
+        const trailingFrom = /\bfrom\s*$/.test(l);
+        if (opensParen) {
+          inBlock = "paren";
+        } else if (opensBrace || trailingFrom) {
+          inBlock = isExport ? "export" : "import";
+        }
+      } else if (/\brequire\s*\(/.test(l)) {
+        set.add(i + 1);
+      }
+    } else {
+      set.add(i + 1);
+      if (inBlock === "paren") {
+        if (/\)/.test(l)) inBlock = false;
+      } else if (
+        /\bfrom\s+["']/.test(l) ||
+        l.endsWith(";") ||
+        (inBlock === "export" && /\}/.test(l)) ||
+        (inBlock === "import" && /^["'][^"']+["'];?$/.test(l))
+      ) {
+        inBlock = false;
+      }
+    }
+  }
+  return set;
+}
+
+/**
+ * True when `lines` contains a single- or multi-line import/require/re-export
+ * statement that pulls in `name`. A sibling package that imports a symbol of
+ * the same name as a changed export is almost certainly consuming that export;
+ * an unrelated same-named function defined locally has no such import.
+ */
+export function importsSymbol(lines: readonly string[], name: string): boolean {
+  const re = symbolRe(name);
+  for (const lineNo of importLineNumbers(lines)) {
+    const l = lines[lineNo - 1] ?? "";
+    if (re.test(l) && !inStringOrComment(l, name)) return true;
   }
   return false;
 }
@@ -250,7 +374,10 @@ export function transitiveCallSites(
       );
       for (const fn of fns) {
         const sites = (found.get(fn.name) ?? [])
-          .filter((s) => !FN_DECL.test(s.text) && !/^import\b/.test(s.text))
+          .filter((s) => {
+            if (FN_DECL.test(s.text) || /^import\b/.test(s.text)) return false;
+            return !importLineNumbers(linesOf(cache, cwd, s.path)).has(s.line);
+          })
           .map((s) => withContext(linesOf(cache, cwd, s.path), s));
         if (sites.length === 0) continue;
         groups.push({
@@ -291,13 +418,20 @@ export function transitiveCallSites(
   for (const c of changed) {
     if (crossByName.has(c.name)) continue;
     const extra = (wide.get(c.name) ?? [])
-      .filter(
-        (s) =>
-          packageRoot(cwd, s.path) !== declRoot.get(c.name) &&
-          !FN_DECL.test(s.text) &&
-          !/^import\b/.test(s.text) &&
-          importsSymbol(linesOf(cache, cwd, s.path), c.name),
-      )
+      .filter((s) => {
+        if (
+          packageRoot(cwd, s.path) === declRoot.get(c.name) ||
+          FN_DECL.test(s.text) ||
+          /^import\b/.test(s.text)
+        ) {
+          return false;
+        }
+        const fileLines = linesOf(cache, cwd, s.path);
+        return (
+          !importLineNumbers(fileLines).has(s.line) &&
+          importsSymbol(fileLines, c.name)
+        );
+      })
       .map((s) => withContext(linesOf(cache, cwd, s.path), s));
     if (extra.length > 0) crossByName.set(c.name, extra);
   }
