@@ -162,20 +162,6 @@ export function getSelfLogin(octokit: Octokit): Promise<string> {
 }
 
 /**
- * Match a GraphQL `author.login` or `resolvedBy.login` against `getSelfLogin`.
- * REST returns `"<slug>[bot]"` for GitHub App and Actions tokens while GraphQL
- * omits the `[bot]` suffix and returns `"<slug>"`.
- */
-export function isSelfGraphqlAuthor(
-  login: string | null | undefined,
-  self: string,
-): boolean {
-  if (!login) return false;
-  if (login === self) return true;
-  return self.endsWith("[bot]") && login === self.slice(0, -"[bot]".length);
-}
-
-/**
  * Shared PR comment/review history fetched once per orchestrator run so
  * concurrent reviewers avoid N redundant paginated `listComments` /
  * `listReviews` walks during incremental `getLastReviewed` lookups.
@@ -455,6 +441,8 @@ export type OpenLoupeFinding = {
   readonly url?: string;
   /** Follow-up replies from other participants on this thread (captured on resolved threads). */
   readonly replies?: readonly ThreadReply[];
+  /** Login of the actor who resolved the thread (present on human-resolved threads). */
+  readonly resolvedBy?: string;
 };
 
 type ReviewThreadsPage = {
@@ -505,6 +493,46 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
   }
 }`;
 
+function stripBotSuffix(login: string): string {
+  return login.toLowerCase().replace(/\[bot\]$/, "");
+}
+
+/** True when `login` identifies the same actor as `self` (accounting for GraphQL omitting `[bot]`). */
+export function isSameActor(
+  login: string | null | undefined,
+  self: string,
+): boolean {
+  if (!login) return false;
+  if (login.toLowerCase() === self.toLowerCase()) return true;
+  const loginIsBot = /\[bot\]$/i.test(login);
+  const selfIsBot = /\[bot\]$/i.test(self);
+  if (loginIsBot !== selfIsBot) {
+    return stripBotSuffix(login) === stripBotSuffix(self);
+  }
+  return false;
+}
+
+/** True when a login belongs to a GitHub App / Actions bot rather than a human user. */
+export function isBotLogin(login: string): boolean {
+  const lower = login.toLowerCase();
+  return lower.endsWith("[bot]") || lower === "github-actions";
+}
+
+/**
+ * True when a review thread's `resolvedBy.login` represents an attributable
+ * human reviewer (not null/missing, not loupe's own token `self`, and not
+ * any GitHub App / Actions bot).
+ */
+export function isHumanResolver(
+  resolvedByLogin: string | null | undefined,
+  self: string,
+): boolean {
+  if (!resolvedByLogin) return false;
+  if (isSameActor(resolvedByLogin, self)) return false;
+  if (isBotLogin(resolvedByLogin)) return false;
+  return true;
+}
+
 /** Normalize a finding body by stripping markers, severity prefix, and excess whitespace. */
 export function normalizeFindingBody(body: string): string {
   return body
@@ -550,20 +578,15 @@ async function listLoupeFindingsByResolution(
     const conn = page.repository.pullRequest.reviewThreads;
     for (const thread of conn.nodes) {
       if (!thread || thread.isResolved !== resolved) continue;
-      // Threads loupe itself resolved during prior-comment supersede cleanup
-      // are not human dismissals; treating them as dismissed would silently
-      // suppress unfixed findings on subsequent commits (formal/thread-lifecycle).
-      if (resolved && isSelfGraphqlAuthor(thread.resolvedBy?.login, self)) {
-        continue;
-      }
+      // Only human-resolved threads count as dismissals. Threads auto-resolved
+      // by loupe's own cleanup (`cleanupPriorComments` / `cleanupStrandedThreads`),
+      // another bot, or an unattributed actor (`resolvedBy == null`) must never
+      // suppress future findings or bias reviewer prompts.
+      const resolvedBy = thread.resolvedBy?.login;
+      if (resolved && !isHumanResolver(resolvedBy, self)) continue;
       const root = thread.comments.nodes[0];
-      if (
-        !root ||
-        root.replyTo ||
-        !isSelfGraphqlAuthor(root.author?.login, self)
-      ) {
-        continue;
-      }
+      const authoredBySelf = isSameActor(root?.author?.login, self);
+      if (!root || root.replyTo || !authoredBySelf) continue;
       const marker = parseFindingMarker(root.body);
       if (!marker) continue;
       if (reviewers && !reviewers.has(marker.reviewer)) continue;
@@ -577,7 +600,7 @@ async function listLoupeFindingsByResolution(
       for (const c of thread.comments.nodes.slice(1)) {
         if (!c) continue;
         const author = c.author?.login ?? "unknown";
-        if (isSelfGraphqlAuthor(author, self)) continue;
+        if (isSameActor(author, self)) continue;
         const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
         if (text) replies.push({ author, body: text });
       }
@@ -589,6 +612,7 @@ async function listLoupeFindingsByResolution(
         sha: marker.sha,
         ...(root.url ? { url: root.url } : {}),
         ...(replies.length > 0 ? { replies } : {}),
+        ...(resolved && resolvedBy ? { resolvedBy } : {}),
       });
     }
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
@@ -688,11 +712,7 @@ async function snapshotPriorComments(
       for (const t of conn.nodes) {
         if (!t || t.isResolved || (scope && !scope(t.path))) continue;
         const root = t.comments.nodes[0];
-        if (
-          !root ||
-          root.replyTo ||
-          !isSelfGraphqlAuthor(root.author?.login, self)
-        ) {
+        if (!root || root.replyTo || !isSameActor(root.author?.login, self)) {
           continue;
         }
         if (!root.body.includes(prefix)) continue;

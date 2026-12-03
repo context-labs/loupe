@@ -8,7 +8,7 @@ import {
   fetchPullContext,
   fetchPullHistory,
   getLastReviewed,
-  isSelfGraphqlAuthor,
+  isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   postReview,
@@ -42,7 +42,7 @@ type Thread = {
   path: string;
   line?: number | null;
   isResolved?: boolean;
-  resolvedBy?: string | null;
+  resolvedBy?: { login: string } | null;
   viewerCanResolve?: boolean;
   root?: { body: string; login: string; reply?: boolean; url?: string } | null;
 };
@@ -53,12 +53,7 @@ function threadNode(t: Thread) {
     path: t.path,
     line: t.line ?? null,
     isResolved: t.isResolved ?? false,
-    resolvedBy:
-      t.resolvedBy === undefined
-        ? null
-        : t.resolvedBy === null
-          ? null
-          : { login: t.resolvedBy },
+    resolvedBy: t.resolvedBy === undefined ? null : t.resolvedBy,
     viewerCanResolve: t.viewerCanResolve ?? true,
     comments: {
       nodes: t.root
@@ -1466,7 +1461,7 @@ describe("pagination is capped (N11)", () => {
 });
 
 describe("listResolvedLoupeFindings", () => {
-  it("returns only the human-resolved loupe threads", async () => {
+  it("returns only human-resolved loupe threads and excludes bot/auto/unattributed resolutions", async () => {
     const sha = "a".repeat(40);
     api = octokit({
       threadPages: [
@@ -1481,11 +1476,57 @@ describe("listResolvedLoupeFindings", () => {
             },
           },
           {
-            id: "resolved",
+            id: "human-resolved",
             path: "src/b.ts",
+            line: 20,
             isResolved: true,
+            resolvedBy: { login: "alice" },
             root: {
               body: `null deref\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+          },
+          {
+            id: "self-auto-resolved",
+            path: "src/c.ts",
+            line: 30,
+            isResolved: true,
+            resolvedBy: { login: "loupe-bot" },
+            root: {
+              body: `stale finding cleaned up by loupe\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+          },
+          {
+            id: "actions-bot-resolved",
+            path: "src/d.ts",
+            line: 40,
+            isResolved: true,
+            resolvedBy: { login: "github-actions[bot]" },
+            root: {
+              body: `auto-resolved by actions token\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+          },
+          {
+            id: "other-bot-resolved",
+            path: "src/e.ts",
+            line: 50,
+            isResolved: true,
+            resolvedBy: { login: "cursor[bot]" },
+            root: {
+              body: `resolved by another bot\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+          },
+          {
+            id: "unattributed-resolved",
+            path: "src/f.ts",
+            line: 60,
+            isResolved: true,
+            resolvedBy: null,
+            root: {
+              body: `resolved with null resolvedBy\n\n<!-- loupe:code sha=${sha} -->`,
               login: "loupe-bot",
             },
           },
@@ -1495,6 +1536,43 @@ describe("listResolvedLoupeFindings", () => {
     const resolved = await listResolvedLoupeFindings(api as never, ref);
     expect(resolved.map((r) => r.path)).toEqual(["src/b.ts"]);
     expect(resolved[0]?.body).toBe("null deref");
+    expect(resolved[0]?.resolvedBy).toBe("alice");
+  });
+
+  it("excludes github-actions (without [bot]) resolutions when running as github-actions[bot]", async () => {
+    const sha = "a".repeat(40);
+    api = octokit({
+      login: "github-actions[bot]",
+      threadPages: [
+        [
+          {
+            id: "actions-bare",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: true,
+            resolvedBy: { login: "github-actions" },
+            root: {
+              body: `auto-resolved\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "github-actions",
+            },
+          },
+          {
+            id: "human",
+            path: "src/b.ts",
+            line: 15,
+            isResolved: true,
+            resolvedBy: { login: "bob" },
+            root: {
+              body: `real dismissal\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "github-actions",
+            },
+          },
+        ],
+      ],
+    });
+    const resolved = await listResolvedLoupeFindings(api as never, ref);
+    expect(resolved.map((r) => r.path)).toEqual(["src/b.ts"]);
+    expect(resolved[0]?.resolvedBy).toBe("bob");
   });
 });
 
@@ -1514,21 +1592,19 @@ describe("dismissalKey", () => {
   });
 });
 
-describe("GraphQL bot login matching and bot-vs-human thread resolution", () => {
+describe("GraphQL bot login matching for prior-comment resolution", () => {
   const sha = "a".repeat(40);
   const marker = `<!-- loupe:code sha=${sha} -->`;
 
   it("matches GraphQL bare bot login against REST [bot] login", () => {
-    expect(isSelfGraphqlAuthor("github-actions", "github-actions[bot]")).toBe(
+    expect(isSameActor("github-actions", "github-actions[bot]")).toBe(true);
+    expect(isSameActor("github-actions[bot]", "github-actions[bot]")).toBe(
       true,
     );
-    expect(
-      isSelfGraphqlAuthor("github-actions[bot]", "github-actions[bot]"),
-    ).toBe(true);
-    expect(isSelfGraphqlAuthor("loupe-app", "loupe-app[bot]")).toBe(true);
-    expect(isSelfGraphqlAuthor("alice", "github-actions[bot]")).toBe(false);
-    expect(isSelfGraphqlAuthor(null, "github-actions[bot]")).toBe(false);
-    expect(isSelfGraphqlAuthor(undefined, "github-actions[bot]")).toBe(false);
+    expect(isSameActor("loupe-app", "loupe-app[bot]")).toBe(true);
+    expect(isSameActor("alice", "github-actions[bot]")).toBe(false);
+    expect(isSameActor(null, "github-actions[bot]")).toBe(false);
+    expect(isSameActor(undefined, "github-actions[bot]")).toBe(false);
   });
 
   it("resolves prior threads authored by github-actions when token login is github-actions[bot]", async () => {
@@ -1564,53 +1640,6 @@ describe("GraphQL bot login matching and bot-vs-human thread resolution", () => 
       .filter(([q]) => (q as string).includes("resolveReviewThread"))
       .map(([, vars]) => (vars as { threadId: string }).threadId);
     expect(resolvedIds).toEqual(["t-actions-bot"]);
-  });
-
-  it("excludes bot-resolved supersede threads from listResolvedLoupeFindings while keeping human dismissals", async () => {
-    api = octokit({
-      login: "github-actions[bot]",
-      threadPages: [
-        [
-          {
-            id: "t-bot-superseded",
-            path: "src/a.ts",
-            line: 10,
-            isResolved: true,
-            resolvedBy: "github-actions",
-            root: { body: `stale bug\n\n${marker}`, login: "github-actions" },
-          },
-          {
-            id: "t-human-dismissed",
-            path: "src/b.ts",
-            line: 20,
-            isResolved: true,
-            resolvedBy: "alice",
-            root: {
-              body: `intentional design\n\n${marker}`,
-              login: "github-actions",
-            },
-          },
-          {
-            id: "t-null-resolver",
-            path: "src/c.ts",
-            line: 30,
-            isResolved: true,
-            resolvedBy: null,
-            root: {
-              body: `ghost user dismissal\n\n${marker}`,
-              login: "github-actions",
-            },
-          },
-        ],
-      ],
-    });
-
-    const resolved = await listResolvedLoupeFindings(api as never, ref);
-    expect(resolved.map((r) => r.path)).toEqual(["src/b.ts", "src/c.ts"]);
-    expect(resolved.map((r) => r.body)).toEqual([
-      "intentional design",
-      "ghost user dismissal",
-    ]);
   });
 });
 

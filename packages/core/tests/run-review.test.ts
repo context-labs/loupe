@@ -71,6 +71,14 @@ type FakeGitHub = {
   compare?: string[] | Error;
   /** Review threads on the PR, one per path, rooted by loupe with the marker. */
   threads?: string[];
+  /** Resolved review threads on the PR, for exercising publish-time dismissal filtering. */
+  resolvedThreads?: ReadonlyArray<{
+    readonly id: string;
+    readonly path: string;
+    readonly line: number;
+    readonly body: string;
+    readonly resolvedBy: { readonly login: string } | null;
+  }>;
   /** Makes the FIRST issue-comment listing throw (the history lookup). */
   listCommentsError?: Error;
   /**
@@ -100,21 +108,44 @@ function fakeOctokit(gh: FakeGitHub) {
           pullRequest: {
             reviewThreads: {
               pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: (gh.threads ?? []).map((path) => ({
-                id: `thread:${path}`,
-                path,
-                isResolved: false,
-                viewerCanResolve: true,
-                comments: {
-                  nodes: [
-                    {
-                      body: `old ${marker}`,
-                      author: { login: "bot" },
-                      replyTo: null,
-                    },
-                  ],
-                },
-              })),
+              nodes: [
+                ...(gh.threads ?? []).map((path) => ({
+                  id: `thread:${path}`,
+                  path,
+                  line: 1,
+                  isResolved: false,
+                  resolvedBy: null,
+                  viewerCanResolve: true,
+                  comments: {
+                    nodes: [
+                      {
+                        body: `old ${marker}`,
+                        url: "https://example.test/open",
+                        author: { login: "bot" },
+                        replyTo: null,
+                      },
+                    ],
+                  },
+                })),
+                ...(gh.resolvedThreads ?? []).map((t) => ({
+                  id: t.id,
+                  path: t.path,
+                  line: t.line,
+                  isResolved: true,
+                  resolvedBy: t.resolvedBy,
+                  viewerCanResolve: false,
+                  comments: {
+                    nodes: [
+                      {
+                        body: `${t.body}\n\n${marker}`,
+                        url: `https://example.test/${t.id}`,
+                        author: { login: "bot" },
+                        replyTo: null,
+                      },
+                    ],
+                  },
+                })),
+              ],
             },
           },
         },
@@ -168,10 +199,18 @@ function fakeOctokit(gh: FakeGitHub) {
       listFiles: vi.fn(),
       listReviews: vi.fn(),
       listReviewComments: vi.fn(),
-      createReview: vi.fn(async () => {
-        calls.push("createReview");
-        return {};
-      }),
+      createReview: vi.fn(
+        async (_input?: {
+          comments?: ReadonlyArray<{
+            path: string;
+            line?: number;
+            body: string;
+          }>;
+        }) => {
+          calls.push("createReview");
+          return {};
+        },
+      ),
       deleteReviewComment: vi.fn(),
     },
     issues: {
@@ -1558,6 +1597,103 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     expect(rendered).toContain("Reply (@dev): Intentional tradeoff");
   });
 
+  it("ignores bot-auto-resolved threads in semantic dismissal and prior-discussion prompt rendering", () => {
+    const botResolved = [
+      {
+        reviewer: "code",
+        path: "svc/a.ts",
+        line: 40,
+        body: "🔴 **blocker** Missing authorization check on user.role in handleRequest allows privilege escalation.",
+        sha: SHA_A,
+        resolvedBy: "github-actions[bot]",
+      },
+      {
+        reviewer: "code",
+        path: "svc/a.ts",
+        line: 42,
+        body: "🔴 **blocker** Missing authorization check on user.role in handleRequest allows token reuse.",
+        sha: SHA_A,
+        resolvedBy: "github-actions",
+      },
+      {
+        reviewer: "code",
+        path: "svc/a.ts",
+        line: 44,
+        body: "🔴 **blocker** Missing authorization check on user.role in handleRequest allows bypass.",
+        sha: SHA_A,
+        resolvedBy: "",
+      },
+    ];
+    // Distinct nearby finding with overlapping prose MUST NOT be suppressed by bot-resolved threads
+    expect(
+      isDismissedFinding(
+        {
+          path: "svc/a.ts",
+          line: 41,
+          body: "Missing authorization check on user.role in handleRequest allows privilege escalation on admin routes.",
+        },
+        botResolved,
+      ),
+    ).toBe(false);
+    // Exact re-raised finding MUST NOT be suppressed by bot-resolved threads
+    expect(
+      isDismissedFinding(
+        {
+          path: "svc/a.ts",
+          line: 40,
+          body: "Missing authorization check on user.role in handleRequest allows privilege escalation.",
+        },
+        botResolved,
+      ),
+    ).toBe(false);
+    // Bot-resolved threads MUST NOT be injected into reviewer/verifier prompt context
+    expect(renderPriorDiscussions(botResolved, new Set(["svc/a.ts"]))).toBe("");
+  });
+
+  it("runReview keeps findings near bot-auto-resolved threads while suppressing human-resolved ones", async () => {
+    const api = fakeOctokit({
+      resolvedThreads: [
+        {
+          id: "bot-auto-resolved",
+          path: "svc/a.ts",
+          line: 1,
+          body: "🔴 **blocker** Missing authorization check on user.role in handleRequest allows privilege escalation.",
+          resolvedBy: { login: "bot" },
+        },
+        {
+          id: "human-dismissed",
+          path: "svc/b.ts",
+          line: 1,
+          body: "🟡 **warning** The default lower bound of 30 days hides retained seat_admissions rows older than 30 days.",
+          resolvedBy: { login: "alice" },
+        },
+      ],
+    });
+    const { harness } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Missing authorization check on user.role in handleRequest allows privilege escalation on admin routes.",
+        },
+        {
+          path: "svc/b.ts",
+          line: 2,
+          severity: "warning",
+          body: "The default lower bound of 30 days hides retained seat_admissions rows older than 30 days even when retained.",
+        },
+      ]),
+    });
+    await runReview(request(api, harness, checkout()));
+    // svc/a.ts finding MUST be posted (prior thread was bot-auto-resolved)
+    // svc/b.ts finding MUST be suppressed (prior thread was human-resolved)
+    const postedReview = api.pulls.createReview.mock.calls[0]?.[0];
+    expect(postedReview?.comments?.map((c) => c.path)).toEqual(["svc/a.ts"]);
+    const postedSummary = api.issues.createComment.mock.calls[0]?.[0]?.body;
+    expect(postedSummary).toContain("1 already resolved by a human");
+  });
+
   it("skips spawning the harness when whenChanged globs do not match any changed file, and passes all in-scope files when they do", async () => {
     const api = fakeOctokit({});
     const { harness, contexts } = fakeHarness({
@@ -1729,6 +1865,7 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
         line: 2,
         body: "🟡 **warning** Intentional tradeoff already dismissed by a human",
         sha: SHA_A,
+        resolvedBy: "alice",
       },
     ];
 
