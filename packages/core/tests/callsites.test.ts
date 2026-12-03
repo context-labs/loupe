@@ -312,6 +312,43 @@ describe("elixir", () => {
       "engine/lib/handler.ex:2",
     ]);
   });
+
+  it("finds call sites for Elixir ?/! functions even after single-line `import Foo`", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ex-bang-"));
+    mkdirSync(join(cwd, "engine/lib"), { recursive: true });
+    writeFileSync(join(cwd, "engine/mix.exs"), "");
+    writeFileSync(
+      join(cwd, "engine/lib/check.ex"),
+      "def valid?(x), do: x > 0\ndef save!(x), do: x\n",
+    );
+    writeFileSync(
+      join(cwd, "engine/lib/caller.ex"),
+      [
+        "defmodule Caller do",
+        "  import Ecto.Query",
+        "  def run(x) do",
+        "    if Check.valid?(x), do: Check.save!(x)",
+        "  end",
+        "end",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [
+        { name: "valid?", file: "engine/lib/check.ex" },
+        { name: "save!", file: "engine/lib/check.ex" },
+      ],
+      new Set(["engine/lib/check.ex"]),
+    );
+    expect(groups.map((g) => g.name)).toEqual(["valid?", "save!"]);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "engine/lib/caller.ex:4",
+    ]);
+    expect(groups[1]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "engine/lib/caller.ex:4",
+    ]);
+  });
 });
 
 describe("multi-line export blocks without from or semicolon", () => {

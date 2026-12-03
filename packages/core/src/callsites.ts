@@ -169,6 +169,7 @@ export function findCallSites(
   const out = new Map<string, CallSite[]>();
   if (names.length === 0) return out;
   const target = searchDir || ".";
+  const pattern = names.map(escapeRe).join("|");
   const res = hasRg()
     ? spawnSync(
         "rg",
@@ -176,14 +177,13 @@ export function findCallSites(
           "--no-heading",
           "--with-filename",
           "--line-number",
-          "--word-regexp",
           "--no-ignore",
           "--sort",
           "path",
           ...SOURCE_GLOBS.flatMap((g) => ["--glob", g]),
           ...EXCLUDE_DIRS.flatMap((d) => ["--glob", `!**/${d}/**`]),
           "-e",
-          names.map(escapeRe).join("|"),
+          pattern,
           target,
         ],
         { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
@@ -191,11 +191,11 @@ export function findCallSites(
     : spawnSync(
         "grep",
         [
-          "-rnw",
+          "-rnE",
           ...SOURCE_GLOBS.flatMap((g) => ["--include", g]),
           ...EXCLUDE_DIRS.flatMap((d) => ["--exclude-dir", d]),
           "-e",
-          names.map(escapeRe).join("\\|"),
+          pattern,
           target,
         ],
         { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
@@ -259,7 +259,7 @@ function enclosingFunction(
  */
 function importLineNumbers(lines: readonly string[]): Set<number> {
   const set = new Set<number>();
-  let inBlock: false | "import" | "export" = false;
+  let inBlock: false | "import" | "export" | "paren" = false;
   for (let i = 0; i < lines.length; i++) {
     const l = (lines[i] ?? "").trim();
     if (!inBlock) {
@@ -271,12 +271,12 @@ function importLineNumbers(lines: readonly string[]): Set<number> {
       ) {
         set.add(i + 1);
         const isExport = /^export\b/.test(l);
-        if (
-          !/\bfrom\s+["']/.test(l) &&
-          !l.endsWith(";") &&
-          !(isExport && /\}/.test(l)) &&
-          !/^import\s+["']/.test(l)
-        ) {
+        const opensBrace = /\{/.test(l) && !/\}/.test(l);
+        const opensParen = /\(/.test(l) && !/\)/.test(l);
+        const trailingFrom = /\bfrom\s*$/.test(l);
+        if (opensParen) {
+          inBlock = "paren";
+        } else if (opensBrace || trailingFrom) {
           inBlock = isExport ? "export" : "import";
         }
       } else if (/\brequire\s*\(/.test(l)) {
@@ -284,7 +284,9 @@ function importLineNumbers(lines: readonly string[]): Set<number> {
       }
     } else {
       set.add(i + 1);
-      if (
+      if (inBlock === "paren") {
+        if (/\)/.test(l)) inBlock = false;
+      } else if (
         /\bfrom\s+["']/.test(l) ||
         l.endsWith(";") ||
         (inBlock === "export" && /\}/.test(l)) ||
