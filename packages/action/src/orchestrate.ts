@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import {
   checkPrOpen,
   checkPublishable,
@@ -174,6 +178,14 @@ export type RunReviewsOptions = {
    * context (skills, call sites, formal specs, verify-command) is skipped.
    */
   readonly checkoutValid?: boolean;
+  /**
+   * The exact PR head SHA checked out in `config.workdir` (when known, e.g.
+   * after `@loupe review` runs `checkoutPrHeadForRead`). If `prefetchedPull`
+   * returns a newer head SHA (or prefetch fails so head alignment cannot be
+   * guaranteed), `runReviews` downgrades to headless in an isolated temp dir
+   * so agents never inspect a stale checkout while reviewing a newer diff.
+   */
+  readonly checkedOutSha?: string;
   /**
    * Pre-loaded reviewer profiles from the trusted base-branch checkout, used by
    * `@loupe review` before switching the working tree to the PR head.
@@ -390,6 +402,25 @@ export async function runReviews(
     }
   }
 
+  // If the caller checked out a specific PR SHA (e.g. `@loupe review`), ensure
+  // it still matches the prefetched PR head before allowing agentic analysis or
+  // worktree-derived context. If the PR moved in between (or prefetch failed),
+  // fall back to headless review in an isolated empty temp directory.
+  const checkoutMismatched =
+    opts.checkedOutSha !== undefined &&
+    prefetchedPull?.headSha !== opts.checkedOutSha;
+  let mismatchWorkdir: string | undefined;
+  if (checkoutMismatched) {
+    mismatchWorkdir = mkdtempSync(join(tmpdir(), "loupe-mismatch-"));
+    logger.warn(
+      "Checked-out PR SHA does not match prefetched PR head; falling back to headless review",
+      {
+        checkedOutSha: opts.checkedOutSha?.slice(0, 9),
+        prefetchedSha: prefetchedPull?.headSha.slice(0, 9) ?? "unknown",
+      },
+    );
+  }
+
   for (let i = 0; i < inputs.length; i++) {
     const entry = inputs[i];
     if (!entry) continue;
@@ -407,6 +438,14 @@ export async function runReviews(
       label: entry.label,
       input: {
         ...entry.input,
+        ...(mismatchWorkdir
+          ? {
+              workdir: mismatchWorkdir,
+              agentic: false,
+              checkoutValid: false,
+              verifyCommand: undefined,
+            }
+          : {}),
         prefetchedPull,
         prefetchedConventions: prefetchedConventions.get(convKey),
         prefetchedResolved,
@@ -430,13 +469,25 @@ export async function runReviews(
     const collector = createTraceCollector(label, config.harnessName);
     return { label, input, collector };
   });
-  const settled = await Promise.all(
-    collectors.map(({ label, input, collector }) =>
-      produceOne(config, input, label, logger, collector.emit).then(
-        (outcome) => ({ label, input, outcome, readTrace: collector.read }),
+  let settled: {
+    label: string;
+    input: RunInput;
+    outcome: ProducedOutcome;
+    readTrace: () => ReviewerTrace;
+  }[];
+  try {
+    settled = await Promise.all(
+      collectors.map(({ label, input, collector }) =>
+        produceOne(config, input, label, logger, collector.emit).then(
+          (outcome) => ({ label, input, outcome, readTrace: collector.read }),
+        ),
       ),
-    ),
-  );
+    );
+  } finally {
+    if (mismatchWorkdir) {
+      rmSync(mismatchWorkdir, { recursive: true, force: true });
+    }
+  }
   for (const s of settled) produced.push(s);
   const traces = produced.map((r) => r.readTrace());
 

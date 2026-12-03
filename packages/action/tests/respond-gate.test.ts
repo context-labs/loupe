@@ -348,6 +348,8 @@ describe("handleComment re-review completion gate", () => {
         expect.objectContaining({
           full: true,
           agentic: undefined,
+          checkoutValid: true,
+          checkedOutSha: prHeadSha,
           prefetchedReviewers: [
             { name: "trusted-code", guidance: "from base" },
           ],

@@ -801,6 +801,7 @@ export async function handleComment(
             full: true,
             agentic: hasPrHead ? undefined : false,
             checkoutValid: hasPrHead,
+            checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
             prefetchedReviewers,
           },
         );
