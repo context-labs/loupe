@@ -4,8 +4,10 @@ name: "loupe chat"
 # Separate file from the self-review so neither shows as a perpetually "skipped"
 # job on the other's events.
 #
-# loupe is PUBLIC: this runs with secrets and contents: write, so it is gated to
-# trusted commenters (OWNER/MEMBER/COLLABORATOR).
+# loupe is PUBLIC: this runs with secrets and contents: write, so it is gated
+# both at the job level (cheap pre-filter) and by a pre-secret GitHub API step
+# verifying (a) admin/write collaborator permission and (b) same-repo PR head
+# (never forks) before requesting OIDC/Infisical secrets.
 
 on:
   issue_comment:
@@ -23,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  INFISICAL_IDENTITY_ID: "46f034e9-14e7-49ad-b3f7-f0d8ad8a989f" # Github-Ci
+  INFISICAL_IDENTITY_ID: "6882701b-2a16-4d00-ac3a-9a9e0a279c0a" # github-ci-loupe
 
 jobs:
   chat:
@@ -36,22 +38,61 @@ jobs:
       contains(github.event.comment.body, '@loupe') &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
     steps:
-      - uses: actions/checkout@v5
-      - name: Install whip (pinned v0.6.5)
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Pin to v0.6.5 — the last release whose binary installs as `whip`.
-          # (v1.0.0 renamed the binary to `whipcode`.) The harness resolves
-          # either name, but CI stays on the pinned `whip` for stability.
-          tag="v0.6.5"
-          echo "Installing whip $tag"
-          gh release download "$tag" --repo context-labs/whip --pattern "*-linux-x64" --output whip --clobber
-          chmod +x whip
-          sudo mv whip /usr/local/bin/whip
-          whip --version || true
+      - name: Authorize commenter and verify same-repo PR
+        id: authz
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            try {
+              const { owner, repo } = context.repo;
+              const login = context.payload.comment?.user?.login;
+              const pullNumber =
+                context.payload.issue?.number ??
+                context.payload.pull_request?.number;
+              if (!login || !pullNumber) {
+                core.info("Missing comment author or PR number; skipping.");
+                core.setOutput("allowed", "false");
+                return;
+              }
+              const { data: perm } =
+                await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username: login,
+                });
+              if (!["admin", "write"].includes(perm.permission)) {
+                core.info(
+                  `Commenter ${login} has permission '${perm.permission}' (need admin/write); skipping.`,
+                );
+                core.setOutput("allowed", "false");
+                return;
+              }
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: pullNumber,
+              });
+              const expectedRepo = `${owner}/${repo}`;
+              if (pr.head.repo?.full_name !== expectedRepo) {
+                core.info(
+                  `PR #${pullNumber} is from fork '${pr.head.repo?.full_name ?? "unknown"}' (expected ${expectedRepo}); skipping.`,
+                );
+                core.setOutput("allowed", "false");
+                return;
+              }
+              core.setOutput("allowed", "true");
+            } catch (err) {
+              core.warning(
+                `Pre-secret authorization check failed; skipping: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              core.setOutput("allowed", "false");
+            }
+      - if: steps.authz.outputs.allowed == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Install everystate (v0.4.6)
+        if: steps.authz.outputs.allowed == 'true'
         continue-on-error: true
         run: |
           tag="v0.4.6"
@@ -62,20 +103,28 @@ jobs:
           curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
           echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
           tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
-          chmod +x "$tmpdir/everystate"
-          sudo mv "$tmpdir/everystate" /usr/local/bin/everystate
-          everystate --version || true
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmpdir/everystate" "$HOME/.local/bin/everystate"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/everystate" --version || true
       - name: Load loupe secrets from Infisical
+        if: steps.authz.outputs.allowed == 'true'
         continue-on-error: true
-        uses: Infisical/secrets-action@v1.0.15
+        uses: Infisical/secrets-action@8802effbe453d0576cd923567dcc2c97a1f54058 # v1.0.15
         with:
           method: "oidc"
           identity-id: ${{ env.INFISICAL_IDENTITY_ID }}
           project-slug: "ci-cd"
           env-slug: dev
           secret-path: "/loupe"
-          include-imports: true
+          include-imports: false
+      - name: Revoke passwordless sudo
+        if: steps.authz.outputs.allowed == 'true'
+        run: |
+          sudo sh -c "sed -i '/NOPASSWD/d' /etc/sudoers && rm -rf /etc/sudoers.d/*"
+          sudo -k
       - name: Respond
+        if: steps.authz.outputs.allowed == 'true'
         continue-on-error: true
         uses: context-labs/loupe@main
         with:

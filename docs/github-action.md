@@ -102,7 +102,11 @@ reported error it missed as a finding. Your workflow must install the repo's
 deps first (loupe does not), or the command skips silently. **Security:** this
 is read only from the base-controlled action input / `LOUPE_VERIFY_COMMAND`,
 never from a PR's `.loupe.json` (which is attacker-controlled on forks and
-would otherwise be remote code execution in the runner).
+would otherwise be remote code execution in the runner). The command runs with
+an explicit non-secret environment safelist (`VERIFY_ENV_SAFELIST` in
+`packages/core/src/env.ts`: `PATH`, `HOME`, `GOMEMLIMIT`, `NODE_OPTIONS`,
+toolchain/XDG/proxy vars) — workflow secrets, `GITHUB_TOKEN`, `GITHUB_ENV`, and
+OIDC request tokens are stripped.
 
 The command is capped at 3 minutes by default. A large monorepo whose cold
 type-check runs longer needs `LOUPE_TYPE_CHECK_TIMEOUT_MS` raised (ms), or the

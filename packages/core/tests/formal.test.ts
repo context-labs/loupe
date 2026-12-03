@@ -1,6 +1,12 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -121,4 +127,66 @@ describe("runEverystateOnChangedSpecs", () => {
       expect(report).toContain("Invariant Bounded is violated");
     },
   );
+
+  it("sanitizes child env for both hasEverystate and runEverystateOnChangedSpecs", async () => {
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-es-bin-"));
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-es-env-"));
+    const dumpLog = join(binDir, "env-calls.log");
+    mkdirSync(join(cwd, "formal/sample"), { recursive: true });
+    writeFileSync(join(cwd, "formal/sample/Sample.tla"), "");
+    writeFileSync(join(cwd, "formal/sample/Sample.cfg"), "");
+
+    const fakeBin = join(binDir, "everystate");
+    writeFileSync(
+      fakeBin,
+      [
+        "#!/bin/sh",
+        `printf '%s|OIDC_TOK=%s|OIDC_URL=%s|GH_TOK=%s|GH_ENV=%s|API=%s|PATH=%s\\n' "$1" "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+LEAKED}" "\${ACTIONS_ID_TOKEN_REQUEST_URL:+LEAKED}" "\${GITHUB_TOKEN:+LEAKED}" "\${GITHUB_ENV:+LEAKED}" "\${INFERENCE_NET_API_KEY:+LEAKED}" "\${PATH:+OK}" >> "${dumpLog}"`,
+        'if [ "$1" = "--version" ]; then echo "everystate 0.4.6"; exit 0; fi',
+        'echo "10 distinct states found"',
+        "exit 0",
+      ].join("\n"),
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const saved: Record<string, string | undefined> = {
+      PATH: process.env["PATH"],
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN:
+        process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+      ACTIONS_ID_TOKEN_REQUEST_URL: process.env["ACTIONS_ID_TOKEN_REQUEST_URL"],
+      GITHUB_TOKEN: process.env["GITHUB_TOKEN"],
+      GITHUB_ENV: process.env["GITHUB_ENV"],
+      INFERENCE_NET_API_KEY: process.env["INFERENCE_NET_API_KEY"],
+    };
+    process.env["PATH"] = `${binDir}${delimiter}${saved["PATH"] ?? ""}`;
+    process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc-secret-token";
+    process.env["ACTIONS_ID_TOKEN_REQUEST_URL"] = "https://oidc.invalid/token";
+    process.env["GITHUB_TOKEN"] = "ghs_secret_github_token";
+    process.env["GITHUB_ENV"] = "/tmp/github_env";
+    process.env["INFERENCE_NET_API_KEY"] = "inf_secret_key";
+    try {
+      vi.resetModules();
+      const fresh = await import("../src/formal");
+      expect(fresh.hasEverystate()).toBe(true);
+      const report = await fresh.runEverystateOnChangedSpecs(
+        cwd,
+        ["formal/sample/Sample.cfg"],
+        logger,
+      );
+      expect(report).toContain("exit 0 — OK");
+      const lines = readFileSync(dumpLog, "utf8").trim().split("\n");
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toBe(
+        "--version|OIDC_TOK=|OIDC_URL=|GH_TOK=|GH_ENV=|API=|PATH=OK",
+      );
+      expect(lines[1]).toBe(
+        "-deadlock|OIDC_TOK=|OIDC_URL=|GH_TOK=|GH_ENV=|API=|PATH=OK",
+      );
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

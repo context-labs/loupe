@@ -4,6 +4,8 @@ import { basename, dirname, join, relative } from "node:path";
 
 import type { Logger } from "@loupe/logger";
 
+import { minimalToolEnv } from "./env";
+
 export type FormalSpecHit = {
   /** Directory containing the TLA+ spec, relative to `cwd`. */
   readonly dir: string;
@@ -34,6 +36,7 @@ export function hasEverystate(): boolean {
   const probe = spawnSync("everystate", ["--version"], {
     encoding: "utf8",
     timeout: 5_000,
+    env: minimalToolEnv(),
   });
   everystateAvailableCache = !probe.error && probe.status === 0;
   return everystateAvailableCache;
@@ -242,7 +245,7 @@ function runEverystateOnce(
     const child = spawn(
       "everystate",
       ["-deadlock", "-config", cfgFile, tlaFile],
-      { cwd, stdio: ["ignore", "pipe", "pipe"] },
+      { cwd, env: minimalToolEnv(), stdio: ["ignore", "pipe", "pipe"] },
     );
     let out = "";
     let timedOut = false;

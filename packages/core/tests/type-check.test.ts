@@ -86,4 +86,40 @@ describe("runTypeCheck", () => {
     expect(r.report).toContain("src/caller.ts(9,3): error TS2554");
     expect(r.report).not.toMatch(/no diagnostics on the changed files/i);
   });
+
+  it("strips workflow secrets and OIDC tokens from child env while preserving GOMEMLIMIT and PATH", async () => {
+    const cwd = tmp();
+    const saved: Record<string, string | undefined> = {
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN:
+        process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+      ACTIONS_ID_TOKEN_REQUEST_URL: process.env["ACTIONS_ID_TOKEN_REQUEST_URL"],
+      GITHUB_TOKEN: process.env["GITHUB_TOKEN"],
+      GITHUB_ENV: process.env["GITHUB_ENV"],
+      INFERENCE_NET_API_KEY: process.env["INFERENCE_NET_API_KEY"],
+      GOMEMLIMIT: process.env["GOMEMLIMIT"],
+    };
+    process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc-secret-token";
+    process.env["ACTIONS_ID_TOKEN_REQUEST_URL"] = "https://oidc.invalid/token";
+    process.env["GITHUB_TOKEN"] = "ghs_secret_github_token";
+    process.env["GITHUB_ENV"] = "/tmp/github_env_secret";
+    process.env["INFERENCE_NET_API_KEY"] = "inf_secret_api_key";
+    process.env["GOMEMLIMIT"] = "4GiB";
+    try {
+      const cmd = `node -e 'console.log("src/a.ts: " + JSON.stringify({ oidcTok: process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? "STRIPPED", oidcUrl: process.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "STRIPPED", ghTok: process.env.GITHUB_TOKEN ?? "STRIPPED", ghEnv: process.env.GITHUB_ENV ?? "STRIPPED", apiKey: process.env.INFERENCE_NET_API_KEY ?? "STRIPPED", gomem: process.env.GOMEMLIMIT ?? "MISSING", hasPath: Boolean(process.env.PATH) }))'`;
+      const r = await runTypeCheck(cwd, cmd, ["src/a.ts"], logger);
+      expect(r.status).toBe("ran");
+      expect(r.report).toContain('"oidcTok":"STRIPPED"');
+      expect(r.report).toContain('"oidcUrl":"STRIPPED"');
+      expect(r.report).toContain('"ghTok":"STRIPPED"');
+      expect(r.report).toContain('"ghEnv":"STRIPPED"');
+      expect(r.report).toContain('"apiKey":"STRIPPED"');
+      expect(r.report).toContain('"gomem":"4GiB"');
+      expect(r.report).toContain('"hasPath":true');
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

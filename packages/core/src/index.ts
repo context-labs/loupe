@@ -79,6 +79,7 @@ import {
   transitiveCallSites,
   renderCallSites,
 } from "./callsites";
+import { verifyCommandEnv } from "./env";
 import { renderDiff, type DiffFile } from "./diff";
 import { validateFindings } from "./validate";
 
@@ -124,6 +125,7 @@ function execTypeCheckRaw(
   return new Promise((resolve) => {
     const child = spawn(cmd, {
       cwd,
+      env: verifyCommandEnv(),
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -352,6 +354,7 @@ export * from "./validate";
 export * from "./github";
 export * from "./ensemble";
 export * from "./callsites";
+export * from "./env";
 export * from "./formal";
 
 export type ReviewRequest = {
