@@ -337,12 +337,14 @@ export function removeDiffFile(diffPath: string | undefined): void {
 export type ReviewRunCache = {
   readonly callSites: Map<string, string>;
   readonly formalSpecs: Map<string, readonly FormalSpecHit[]>;
+  readonly deltas: Map<string, Promise<Set<string>>>;
 };
 
 export function createReviewRunCache(): ReviewRunCache {
   return {
     callSites: new Map(),
     formalSpecs: new Map(),
+    deltas: new Map(),
   };
 }
 
@@ -363,6 +365,8 @@ export type ReviewRequest = {
   readonly ref: PullRef;
   readonly harness: Harness;
   readonly workdir: string;
+  /** Optional GitHub token for ephemeral `git fetch` auth during local delta fallback. */
+  readonly gitToken?: string;
   /** Secrets to inject into the harness subprocess (e.g. ANTHROPIC_API_KEY). */
   readonly harnessEnv: Record<string, string>;
   /** whip provider/model catalog to materialize into a throwaway WHIP_HOME. */
@@ -1081,12 +1085,19 @@ export async function produceReview(
       !last.sha.startsWith(pull.headSha)
     ) {
       try {
-        const delta = await changedFilesBetween(
-          octokit,
-          req.ref,
-          last.sha,
-          pull.headSha,
-        );
+        const deltaKey = `${last.sha}\0${pull.headSha}`;
+        let deltaPromise = req.runCache?.deltas.get(deltaKey);
+        if (!deltaPromise) {
+          deltaPromise = changedFilesBetween(
+            octokit,
+            req.ref,
+            last.sha,
+            pull.headSha,
+            { workdir: req.workdir, token: req.gitToken, logger },
+          );
+          req.runCache?.deltas.set(deltaKey, deltaPromise);
+        }
+        const delta = await deltaPromise;
         files = scopedFiles.filter((f) => delta.has(f.path));
         refreshPaths = new Set(files.map((f) => f.path));
         incremental = "delta";

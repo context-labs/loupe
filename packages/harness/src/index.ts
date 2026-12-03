@@ -171,18 +171,59 @@ const HARNESS_IDLE_TIMEOUT_MS = (() => {
   return Number.isFinite(raw) && raw > 0 ? raw : 5 * 60_000;
 })();
 
+/** Minimal child-process handle needed to tear down a subprocess tree. */
+export type KillableChild = Pick<ChildProcess, "kill"> & {
+  readonly pid?: number;
+  readonly stdout?: { destroy?: () => void } | null;
+  readonly stderr?: { destroy?: () => void } | null;
+  readonly unref?: () => void;
+};
+
+/**
+ * Terminate a harness subprocess and, when spawned detached on POSIX, its whole
+ * process group so child tool commands (bash, subagents, everystate) do not
+ * survive as orphans holding stdio pipes open.
+ */
+export function killProcessTree(
+  child: KillableChild,
+  signal: NodeJS.Signals = "SIGKILL",
+  detached = false,
+): void {
+  if (detached && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      try {
+        child.kill(signal);
+      } catch {
+        // Process already exited.
+      }
+    }
+  } else {
+    try {
+      child.kill(signal);
+    } catch {
+      // Process already exited.
+    }
+  }
+  child.stdout?.destroy?.();
+  child.stderr?.destroy?.();
+  child.unref?.();
+}
+
 /**
  * Kill `child` if it outlives the timeout and reject with a classifiable error.
  * Returns a clear() the caller invokes on normal completion. A post-kill
  * `close`/`error` that rejects again is a harmless no-op on a settled promise.
  */
 export function armTimeout(
-  child: Pick<ChildProcess, "kill">,
+  child: KillableChild,
   label: string,
   reject: (err: HarnessError) => void,
+  detached = false,
 ): () => void {
   const timer = setTimeout(() => {
-    child.kill("SIGKILL");
+    killProcessTree(child, "SIGKILL", detached);
     reject(
       new HarnessError(`${label} timed out after ${HARNESS_TIMEOUT_MS}ms`),
     );
@@ -196,16 +237,22 @@ export function armTimeout(
  * `touch()` resets the deadline whenever stdout/stderr activity arrives.
  */
 export function armIdleTimeout(
-  child: Pick<ChildProcess, "kill">,
+  child: KillableChild,
   label: string,
   reject: (err: HarnessError) => void,
   idleMs = HARNESS_IDLE_TIMEOUT_MS,
+  detached = false,
 ): { readonly touch: () => void; readonly clear: () => void } {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let cleared = false;
   const reset = (): void => {
+    if (cleared) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      if (cleared) return;
+      cleared = true;
+      timer = undefined;
+      killProcessTree(child, "SIGKILL", detached);
       reject(
         new HarnessError(`${label} stalled with no output for ${idleMs}ms`),
       );
@@ -216,6 +263,7 @@ export function armIdleTimeout(
   return {
     touch: reset,
     clear: () => {
+      cleared = true;
       if (timer) clearTimeout(timer);
       timer = undefined;
     },
@@ -260,11 +308,26 @@ export function runCli(
     });
   log.debug("Spawning harness", { args, cwd: ctx.workdir, model: ctx.model });
   return new Promise((resolve, reject) => {
+    const detached = process.platform !== "win32";
     const child = spawn(cmd, args, {
       cwd: ctx.workdir,
       env: childEnv(ctx.env),
+      detached,
     });
-    const clearTimer = armTimeout(child, cmd, reject);
+    let settled = false;
+    const settleResolve = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      resolve(value);
+    };
+    const settleReject = (err: HarnessError): void => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      reject(err);
+    };
+    const clearTimer = armTimeout(child, cmd, settleReject, detached);
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d: Buffer) => {
@@ -278,14 +341,12 @@ export function runCli(
       log.debug(chunk.trimEnd());
     });
     child.on("error", (err) => {
-      clearTimer();
       emit({ type: "error", error: err.message });
-      reject(
+      settleReject(
         new HarnessError(err instanceof Error ? err.message : String(err)),
       );
     });
     child.on("close", (code) => {
-      clearTimer();
       log.debug("Harness exited", { code, stdoutChars: stdout.length });
       log.debug("Harness stdout", { stdout });
       if (code === 0) {
@@ -293,11 +354,11 @@ export function runCli(
         // Redaction belongs on the value the harness RETURNS, not only on the
         // trace copy: every publisher of the reply (PR comment, summary)
         // inherits it from here.
-        resolve(redactSecrets(stdout, secrets));
+        settleResolve(redactSecrets(stdout, secrets));
       } else {
         const message = `${cmd} exited ${code}: ${redactSecrets(stderr.slice(0, 2000), secrets)}`;
         emit({ type: "error", error: message });
-        reject(new HarnessError(message, classifyHarnessError(message)));
+        settleReject(new HarnessError(message, classifyHarnessError(message)));
       }
     });
     child.stdin.write(stdin);
@@ -398,16 +459,43 @@ export function runWhipStreaming(
     });
   log.debug("Spawning harness", { args, cwd: ctx.workdir, model: ctx.model });
   return new Promise((resolve, reject) => {
+    const detached = process.platform !== "win32";
     const child = spawn(binary, args, {
       cwd: ctx.workdir,
       env: childEnv(ctx.env),
+      detached,
     });
-    const clearTimer = armTimeout(child, "whip", reject);
-    const idleTimer = armIdleTimeout(child, "whip", reject);
+    let settled = false;
+    let clearTimer = (): void => {};
+    let idleTimer: { readonly touch: () => void; readonly clear: () => void } =
+      {
+        touch: () => {},
+        clear: () => {},
+      };
     const clearAllTimers = (): void => {
       clearTimer();
       idleTimer.clear();
     };
+    const settleResolve = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      clearAllTimers();
+      resolve(value);
+    };
+    const settleReject = (err: HarnessError): void => {
+      if (settled) return;
+      settled = true;
+      clearAllTimers();
+      reject(err);
+    };
+    clearTimer = armTimeout(child, "whip", settleReject, detached);
+    idleTimer = armIdleTimeout(
+      child,
+      "whip",
+      settleReject,
+      HARNESS_IDLE_TIMEOUT_MS,
+      detached,
+    );
     let buffer = ""; // partial NDJSON line
     let text = ""; // accumulated assistant reply
     let logged = 0; // chars already flushed to the log
@@ -417,6 +505,7 @@ export function runWhipStreaming(
     let final: string | undefined;
 
     const handle = (line: string): void => {
+      if (settled) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let event: Record<string, unknown>;
@@ -479,13 +568,14 @@ export function runWhipStreaming(
           break;
         case "error": {
           clearAllTimers();
-          child.kill("SIGKILL");
-          child.unref?.();
+          killProcessTree(child, "SIGKILL", detached);
           // The error payload can echo provider responses or the agent's own
           // text, which may carry a known secret; this message reaches a PR
           // failure comment, so it is scrubbed like every other egress copy.
           const message = `whip error: ${scrub(JSON.stringify(event["error"])) ?? ""}`;
-          reject(new HarnessError(message, classifyHarnessError(message)));
+          settleReject(
+            new HarnessError(message, classifyHarnessError(message)),
+          );
           break;
         }
         default:
@@ -494,6 +584,7 @@ export function runWhipStreaming(
     };
 
     child.stdout.on("data", (d: Buffer) => {
+      if (settled) return;
       idleTimer.touch();
       buffer += d.toString();
       const lines = buffer.split("\n");
@@ -501,24 +592,28 @@ export function runWhipStreaming(
       for (const line of lines) handle(line);
     });
     child.stderr.on("data", (d: Buffer) => {
+      if (settled) return;
       idleTimer.touch();
       const chunk = d.toString();
       stderr += chunk;
       log.debug(chunk.trimEnd());
     });
     child.on("error", (e) => {
-      clearAllTimers();
-      reject(new HarnessError(e instanceof Error ? e.message : String(e)));
+      settleReject(
+        new HarnessError(e instanceof Error ? e.message : String(e)),
+      );
     });
     child.on("close", (code) => {
+      if (settled) return;
       clearAllTimers();
       if (buffer.trim()) handle(buffer);
+      if (settled) return;
       const out = final ?? text;
       log.debug("Harness exited", { code, replyChars: out.length });
-      if (code === 0) resolve(out);
+      if (code === 0) settleResolve(out);
       else {
         const message = `whip exited ${code}: ${redactSecrets(stderr.slice(0, 2000), secrets)}`;
-        reject(new HarnessError(message, classifyHarnessError(message)));
+        settleReject(new HarnessError(message, classifyHarnessError(message)));
       }
     });
     child.stdin.write(ctx.userPrompt);

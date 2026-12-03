@@ -17,7 +17,7 @@ flowchart TD
     R2 -->|sha found| C
     C -->|yes| FULL
     C -->|no| CMP[repos.compareCommits sha..head]
-    CMP -->|error or 300-file cap| UNK
+    CMP -->|error or 300-file cap, and local git fallback unavailable| UNK
     CMP -->|delta| INC[Incremental run: reassess in-scope delta files, whole in-scope diff as context]
     INC -->|0 files| KEEP[Post nothing, keep prior comments]
 ```
@@ -46,7 +46,7 @@ Head moves to C, `compareCommits B..C` returns only files outside this reviewer'
 
 ## History lookup failed
 
-If reading the markers or comparing commits throws, or the compare hits GitHub's 300-file cap, loupe cannot tell what its prior comments covered. It reviews every in-scope file, posts normally with the new SHA, and cleans up nothing. The summary's run details say `scope: unknown` and the stat line shows `⚠️ degraded run`.
+If reading the markers fails, or comparing commits fails / hits GitHub's 300-file cap and local `git diff --name-only` cannot resolve both commits (for example, no checkout or a GC'd force-pushed commit), loupe cannot tell what its prior comments covered. It reviews every in-scope file, posts normally with the new SHA, and cleans up nothing. The summary's run details say `scope: unknown` and the stat line shows `⚠️ degraded run`. When a local git checkout is present, loupe falls back to shallowly fetching any missing commit and running `git diff --name-only --no-renames -z <prior> <head>`, keeping incremental runs working even after merging a busy base branch pushes GitHub's compare endpoint past 300 files.
 
 ## Consequences worth knowing
 

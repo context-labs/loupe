@@ -120,6 +120,7 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     },
     harness,
     workdir: input.workdir,
+    gitToken: input.token,
     harnessEnv,
     whipConfig: input.whipConfig,
     conventionPaths: input.conventionPaths,

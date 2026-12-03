@@ -24,10 +24,10 @@ const SEVERITY_ALIASES: Record<string, Severity> = {
   suggestion: "nit",
 };
 
-// Severity is often missing or off-scale; never let that reject a finding.
+// Severity is often missing, null, or off-scale; never let that reject a finding.
 const severitySchema = z
   .string()
-  .optional()
+  .nullish()
   .transform(
     (s): Severity =>
       s ? (SEVERITY_ALIASES[s.toLowerCase().trim()] ?? "warning") : "warning",
@@ -91,12 +91,29 @@ export type Concern = z.infer<typeof concernSchema>;
  * loose here.
  */
 export const reviewOutputSchema = z.object({
-  summary: z.string().default(""),
-  findings: z.array(z.unknown()).default([]),
-  concerns: z.array(z.unknown()).default([]),
-  highlights: z.array(z.string()).default([]),
+  summary: z
+    .string()
+    .nullish()
+    .transform((v) => v ?? ""),
+  findings: z
+    .array(z.unknown())
+    .nullish()
+    .transform((v) => v ?? []),
+  concerns: z
+    .array(z.unknown())
+    .nullish()
+    .transform((v) => v ?? []),
+  highlights: z
+    .array(z.unknown())
+    .nullish()
+    .transform((arr) =>
+      (arr ?? []).filter((item): item is string => typeof item === "string"),
+    ),
   // Optional Mermaid diagram (body only, no fences) for a genuinely complex flow.
-  diagram: z.string().optional(),
+  diagram: z
+    .string()
+    .nullish()
+    .transform((v) => v || undefined),
 });
 export type ReviewOutput = {
   readonly summary: string;
@@ -130,7 +147,7 @@ export function severityRank(severity: Severity): number {
 /** Optional severity calibration from the verification pass (downgrade-only). */
 const optionalSeveritySchema = z
   .string()
-  .optional()
+  .nullish()
   .transform((s): Severity | undefined =>
     s ? SEVERITY_ALIASES[s.toLowerCase().trim()] : undefined,
   );
@@ -139,7 +156,10 @@ const optionalSeveritySchema = z
 export const verdictSchema = z.object({
   index: z.coerce.number().int().nonnegative(),
   real: z.boolean(),
-  reason: z.string().optional(),
+  reason: z
+    .string()
+    .nullish()
+    .transform((v) => v ?? undefined),
   severity: optionalSeveritySchema,
 });
 export const verificationSchema = z.object({

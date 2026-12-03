@@ -92,7 +92,7 @@ export function parseReviewOutput(stdout: string): ParsedReview {
     diagram?: unknown;
   } | null;
   const isArrayOrAbsent = (v: unknown): boolean =>
-    v === undefined || Array.isArray(v);
+    v === undefined || v === null || Array.isArray(v);
   // "Recognizable review" = an object carrying at least one review key. A model
   // that has nothing to report may emit a minimal object (e.g.
   // `{"highlights":[],"diagram":""}`) with no `summary` — that is an empty clean
@@ -111,7 +111,9 @@ export function parseReviewOutput(stdout: string): ParsedReview {
     reviewKeys.some((k) => k in shape);
   if (
     !hasReviewKey ||
-    (shape?.summary !== undefined && typeof shape.summary !== "string") ||
+    (shape?.summary !== undefined &&
+      shape.summary !== null &&
+      typeof shape.summary !== "string") ||
     !isArrayOrAbsent(shape?.findings) ||
     !isArrayOrAbsent(shape?.concerns)
   ) {

@@ -24,7 +24,7 @@ import { HarnessError, type HarnessErrorKind } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
 import type { Config } from "./config";
-import { loadReviewers } from "./reviewers";
+import { loadReviewers, type Reviewer } from "./reviewers";
 import {
   formatResult,
   produceReviewPullRequest,
@@ -160,12 +160,31 @@ export function renderCombinedSummary(
   ].join("\n\n---\n\n");
 }
 
+export type RunReviewsOptions = {
+  /** Override `config.full` (e.g. `@loupe review` forces a full review). */
+  readonly full?: boolean;
+  /**
+   * Override agentic mode for every reviewer (e.g. force `false` when `@loupe review`
+   * could not check out the PR head, so agents never read stale base-branch files).
+   */
+  readonly agentic?: boolean;
+  /**
+   * Pre-loaded reviewer profiles from the trusted base-branch checkout, used by
+   * `@loupe review` before switching the working tree to the PR head.
+   */
+  readonly prefetchedReviewers?: readonly Reviewer[];
+};
+
 export async function runReviews(
   config: Config,
   logger: Logger,
-  overrideFull?: boolean,
+  overrideFullOrOpts?: boolean | RunReviewsOptions,
 ): Promise<ReviewerOutcome[]> {
-  const full = overrideFull ?? config.full;
+  const opts: RunReviewsOptions =
+    typeof overrideFullOrOpts === "boolean"
+      ? { full: overrideFullOrOpts }
+      : (overrideFullOrOpts ?? {});
+  const full = opts.full ?? config.full;
   const ref = {
     owner: config.owner,
     repo: config.repo,
@@ -184,7 +203,7 @@ export async function runReviews(
     verify: config.verify,
     whipConfig: config.whipConfig,
     maxTurns: config.maxTurns,
-    verifyCommand: config.verifyCommand,
+    verifyCommand: opts.agentic === false ? undefined : config.verifyCommand,
     maxComments: config.maxComments,
     full,
   };
@@ -192,8 +211,11 @@ export async function runReviews(
   // Build the RunInput for each reviewer (or a single default review) without
   // posting — the orchestrator deduplicates the union before publishing.
   const inputs: { label: string; input: RunInput }[] = [];
-  if (config.configPath) {
-    let reviewers = loadReviewers(config.configPath);
+  const resolvedReviewers =
+    opts.prefetchedReviewers ??
+    (config.configPath ? loadReviewers(config.configPath) : undefined);
+  if (resolvedReviewers) {
+    let reviewers = resolvedReviewers;
     if (config.reviewerFilter) {
       reviewers = reviewers.filter((r) => r.name === config.reviewerFilter);
     }
@@ -211,7 +233,7 @@ export async function runReviews(
           include: r.include,
           exclude: r.exclude,
           whenChanged: r.whenChanged,
-          agentic: r.agentic,
+          agentic: opts.agentic ?? r.agentic,
           model: r.model ?? config.model,
           reasoning: r.reasoning ?? config.reasoning,
           profile: r.profile ?? config.profile,
@@ -239,6 +261,7 @@ export async function runReviews(
       label: "default",
       input: {
         ...base,
+        agentic: opts.agentic,
         model: config.model,
         reasoning: config.reasoning,
         verifyModel: config.verifyModel,

@@ -1,6 +1,13 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  changedFilesBetween,
+  changedFilesBetweenViaGit,
   checkPrOpen,
   checkPublishable,
   cleanupStrandedThreads,
@@ -1685,5 +1692,134 @@ describe("fetchPullHistory shared incremental lookup", () => {
       getLastReviewed(api as never, ref, "missing", history),
     ).resolves.toEqual({ unknown: false });
     expect(api.paginate).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("changedFilesBetween local git fallback", () => {
+  function runGit(cwd: string, args: readonly string[]): string {
+    const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+    if (res.status !== 0) {
+      throw new Error(
+        `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`,
+      );
+    }
+    return res.stdout.trim();
+  }
+
+  function makeRepoWithTwoCommits(): {
+    root: string;
+    shallow: string;
+    shaBase: string;
+    shaHead: string;
+  } {
+    const root = mkdtempSync(join(tmpdir(), "loupe-git-delta-"));
+    const bare = join(root, "origin.git");
+    const work = join(root, "work");
+    const shallow = join(root, "shallow");
+    mkdirSync(bare);
+    mkdirSync(work);
+    runGit(bare, ["init", "--bare", "-b", "main"]);
+    runGit(work, ["init", "-b", "main"]);
+    runGit(work, ["config", "user.email", "test@example.com"]);
+    runGit(work, ["config", "user.name", "Test"]);
+    runGit(work, ["remote", "add", "origin", bare]);
+
+    writeFileSync(join(work, "old.ts"), "export const a = 1;\n");
+    writeFileSync(join(work, "keep.ts"), "export const k = 1;\n");
+    runGit(work, ["add", "."]);
+    runGit(work, ["commit", "-m", "base"]);
+    const shaBase = runGit(work, ["rev-parse", "HEAD"]);
+    runGit(work, ["push", "origin", "main"]);
+
+    // Commit 2: rename old.ts -> new name.ts and modify it, leave keep.ts untouched.
+    rmSync(join(work, "old.ts"));
+    writeFileSync(join(work, "new name.ts"), "export const a = 2;\n");
+    runGit(work, ["add", "-A"]);
+    runGit(work, ["commit", "-m", "head"]);
+    const shaHead = runGit(work, ["rev-parse", "HEAD"]);
+    runGit(work, ["push", "origin", "main"]);
+
+    // Shallow depth-1 clone has only shaHead, matching actions/checkout defaults.
+    runGit(root, ["clone", "--depth=1", `file://${bare}`, shallow]);
+    return { root, shallow, shaBase, shaHead };
+  }
+
+  it("fetches missing base commit shallowly and computes exact --no-renames delta with spaces", () => {
+    const { root, shallow, shaBase, shaHead } = makeRepoWithTwoCommits();
+    try {
+      const delta = changedFilesBetweenViaGit(shallow, shaBase, shaHead);
+      expect(delta).toEqual(new Set(["old.ts", "new name.ts"]));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to local git when GitHub compare hits the 300-file cap", async () => {
+    const { root, shallow, shaBase, shaHead } = makeRepoWithTwoCommits();
+    try {
+      const cappedFiles = Array.from({ length: 300 }, (_, i) => ({
+        filename: `f${i}.ts`,
+      }));
+      const fakeApi = {
+        repos: {
+          compareCommits: vi.fn(async () => ({
+            data: { files: cappedFiles },
+          })),
+        },
+      };
+      const delta = await changedFilesBetween(
+        fakeApi as never,
+        ref,
+        shaBase,
+        shaHead,
+        { workdir: shallow, logger },
+      );
+      expect(delta).toEqual(new Set(["old.ts", "new name.ts"]));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to local git when GitHub compare throws (e.g. 422 diff too large)", async () => {
+    const { root, shallow, shaBase, shaHead } = makeRepoWithTwoCommits();
+    try {
+      const fakeApi = {
+        repos: {
+          compareCommits: vi.fn(async () => {
+            throw new Error("422 diff too large");
+          }),
+        },
+      };
+      const delta = await changedFilesBetween(
+        fakeApi as never,
+        ref,
+        shaBase,
+        shaHead,
+        { workdir: shallow, logger },
+      );
+      expect(delta).toEqual(new Set(["old.ts", "new name.ts"]));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("still throws when GitHub compare hits the 300-file cap and no git workdir is available", async () => {
+    const cappedFiles = Array.from({ length: 300 }, (_, i) => ({
+      filename: `f${i}.ts`,
+    }));
+    const fakeApi = {
+      repos: {
+        compareCommits: vi.fn(async () => ({ data: { files: cappedFiles } })),
+      },
+    };
+    await expect(
+      changedFilesBetween(
+        fakeApi as never,
+        ref,
+        "a".repeat(40),
+        "b".repeat(40),
+        { workdir: "/nonexistent/loupe-git-dir", logger },
+      ),
+    ).rejects.toThrow(/300 files/);
   });
 });
