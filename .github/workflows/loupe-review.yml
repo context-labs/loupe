@@ -48,6 +48,20 @@ jobs:
           chmod +x whip
           sudo mv whip /usr/local/bin/whip
           whip --version || true
+      - name: Install everystate (v0.4.6)
+        continue-on-error: true
+        run: |
+          tag="v0.4.6"
+          sha="aa98e9503c5f44e75746a0cbe6521a17f1f31537fef62820beb4550db4d12c9f"
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          echo "Installing everystate $tag"
+          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
+          echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
+          tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
+          chmod +x "$tmpdir/everystate"
+          sudo mv "$tmpdir/everystate" /usr/local/bin/everystate
+          everystate --version || true
       - name: Load loupe secrets from Infisical
         continue-on-error: true
         uses: Infisical/secrets-action@v1.0.15
