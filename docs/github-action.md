@@ -198,12 +198,13 @@ supply a verified comment payload (ignored on all other triggers, so
 ## Review traces in the step summary
 
 After every reviewer finishes, loupe appends a bounded Markdown **review trace**
-to the Actions step summary (`GITHUB_STEP_SUMMARY`) — the reasoning each
-reviewer emitted (collapsed), its tool calls/results, reply text, and final
-result/error. It is automatic (the action already sets `GITHUB_STEP_SUMMARY`),
-offline (no model calls), and writes nothing into the repo. For local
-verification, set `GITHUB_STEP_SUMMARY=/tmp/loupe-summary.md`. See
-[Review traces](review-traces.md).
+to the Actions step summary (`GITHUB_STEP_SUMMARY`) — a multi-reviewer overview
+table (`Reviewer | Status | Harness | Model | Inspections`) when more than one
+reviewer ran, followed by each reviewer's collapsed reasoning, tool
+calls/results, reply text, and final result/error. It is automatic (the action
+already sets `GITHUB_STEP_SUMMARY`), offline (no model calls), and writes
+nothing into the repo. For local verification, set
+`GITHUB_STEP_SUMMARY=/tmp/loupe-summary.md`. See [Review traces](review-traces.md).
 
 ## Private-repo action access
 
