@@ -408,6 +408,36 @@ export function checkoutPrHeadForRead(
 }
 
 /**
+ * True only when a PR's head repository matches its base repository (and, when
+ * provided, the expected `owner/repo`), failing closed on forks, deleted forks
+ * (`head.repo === null`), or missing repository metadata. Prevents credentialed
+ * chat/fix workflows from checking out or running an agent on untrusted fork
+ * code even when a consuming workflow omits a workflow-level fork guard.
+ */
+export function isSameRepoPull(
+  pr: {
+    readonly head?: {
+      readonly repo?: { readonly full_name?: string | null } | null;
+    };
+    readonly base?: {
+      readonly repo?: { readonly full_name?: string | null } | null;
+    };
+  },
+  expectedRepo?: string,
+): boolean {
+  const headRepo = pr.head?.repo?.full_name?.trim().toLowerCase();
+  const baseRepo = pr.base?.repo?.full_name?.trim().toLowerCase();
+  if (!headRepo || !baseRepo || headRepo !== baseRepo) return false;
+  if (expectedRepo && headRepo !== expectedRepo.trim().toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+const FORK_CHAT_REFUSAL =
+  "I can't run `@loupe` commands on a fork PR from this workflow. Push the branch to this repository or run Loupe locally instead.";
+
+/**
  * `@loupe fix`: check out the PR branch, let the agentic harness make the
  * requested change, then commit and push it back to the PR. Refuses on forks
  * (no push access) and reports when nothing changed.
@@ -435,7 +465,7 @@ async function runFix(
       "The PR changed while findings were being collected. Please run `@loupe fix` again.",
     );
   }
-  if (pr.head.repo?.full_name !== pr.base.repo.full_name) {
+  if (!isSameRepoPull(pr, `${ref.owner}/${ref.repo}`)) {
     await postIssueComment(
       octokit,
       ref,
@@ -752,7 +782,53 @@ export async function handleComment(
     return;
   }
 
-  if (/^(full\s+)?review\b/i.test(instruction)) {
+  const isReviewCommand = /^(full\s+)?review\b/i.test(instruction);
+  const fixMatch = isReviewCommand
+    ? null
+    : /^fix\b[:\s]*(.*)/is.exec(instruction);
+  const expectedRepo = `${config.owner}/${config.repo}`;
+
+  // Fail closed before any ack, reviewer preload, credential resolution, or
+  // PR-head checkout: chat commands run with base-repo credentials and
+  // potentially tool-capable agents, so fork PRs (including deleted forks with
+  // head.repo === null) must be refused regardless of whether the calling
+  // workflow gated forks (INF-9039).
+  let initialPr: Awaited<ReturnType<Octokit["pulls"]["get"]>>["data"];
+  try {
+    ({ data: initialPr } = await octokit.pulls.get(ref));
+  } catch (err) {
+    const what = isReviewCommand ? "re-review" : fixMatch ? "fix" : "answer";
+    if (isReviewCommand) process.exitCode = 1;
+    try {
+      await postFailure(octokit, ref, what, err, logger);
+    } catch (postErr) {
+      logger.warn("Could not post chat failure comment", {
+        what,
+        error: postErr instanceof Error ? postErr.message : String(postErr),
+      });
+    }
+    if (isReviewCommand) throw err;
+    return;
+  }
+
+  if (!isSameRepoPull(initialPr, expectedRepo)) {
+    logger.warn("Refusing @loupe command on fork PR", {
+      command: isReviewCommand ? "review" : fixMatch ? "fix" : "question",
+      headRepo: initialPr.head?.repo?.full_name ?? null,
+      baseRepo: initialPr.base?.repo?.full_name ?? null,
+      expectedRepo,
+    });
+    await postIssueComment(
+      octokit,
+      ref,
+      fixMatch
+        ? "I can't push fixes to a fork's branch. Please pull the change in yourself."
+        : FORK_CHAT_REFUSAL,
+    );
+    return;
+  }
+
+  if (isReviewCommand) {
     logger.info("Chat command: review");
     const ackId = await postIssueComment(
       octokit,
@@ -761,7 +837,6 @@ export async function handleComment(
     );
     let outcomes: readonly ReviewerOutcome[] | undefined;
     try {
-      const { data: initialPr } = await octokit.pulls.get(ref);
       const initialClosure = closureMessageIfPrNotOpen({
         merged: Boolean(initialPr.merged),
         state: initialPr.state,
@@ -861,7 +936,6 @@ export async function handleComment(
     return outcomes;
   }
 
-  const fixMatch = /^fix\b[:\s]*(.*)/is.exec(instruction);
   if (fixMatch) {
     logger.info("Chat command: fix");
     const ackId = await postIssueComment(
@@ -870,8 +944,7 @@ export async function handleComment(
       "🔧 Got it — preparing the fix and collecting the current findings.",
     );
     try {
-      const { data: pr } = await octokit.pulls.get(ref);
-      if (pr.merged || pr.state === "closed") {
+      if (initialPr.merged || initialPr.state === "closed") {
         await updateIssueComment(
           octokit,
           ref,
@@ -884,7 +957,7 @@ export async function handleComment(
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
       if (!requested || /^all$/i.test(requested)) {
-        findingsHead = pr.head.sha;
+        findingsHead = initialPr.head.sha;
         const configured = config.configPath
           ? loadReviewers(config.configPath)
               .filter(
@@ -897,7 +970,7 @@ export async function handleComment(
         findings = await listOpenLoupeFindings(
           octokit,
           ref,
-          pr.head.sha,
+          initialPr.head.sha,
           new Set(configured),
         );
         if (findings.length === 0) {
