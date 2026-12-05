@@ -31,40 +31,63 @@ flowchart LR
 
 ## Inline comment body
 
-```
-🔴 **blocker** <finding body>
+When the finding includes a `title`:
+
+```markdown
+#### 🔴 <finding title>
+<sub>**Blocker** · `<reviewer>`</sub>
+
+<finding body>
 
 <!-- loupe:<reviewer> sha=<head> -->
 ```
 
-Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit.
+When `title` is omitted:
+
+```markdown
+🔴 **Blocker** · `<reviewer>`
+
+<finding body>
+
+<!-- loupe:<reviewer> sha=<head> -->
+```
+
+Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit. `normalizeFindingBody` strips both the current header formats and legacy `🔴 **blocker**` prefixes so human-resolved dismissals match across versions.
 
 ## Summary comment body
 
-In multi-reviewer runs, loupe publishes one combined summary comment with a top-level overview table (issues and failures sorted first), expanded sections for reviewers with findings/concerns/notes/degraded runs, collapsed `<details>` blocks for clean reviewers, and hidden stubs for `Not run` reviewers (which stay in the overview table without empty headings below). On incremental runs, unchanged reviewers' prior sections are preserved and the overview table is rebuilt so preserved rows show their carried-over verdict (`_(unchanged)_`) and commit SHA.
+In multi-reviewer runs, loupe publishes one combined summary comment with:
+
+1. An aggregate verdict header (`## 🔍 Loupe review · ...`).
+2. A priority-sorted overview table for reviewers that ran, failed, or were skipped (showing a 1-line `Summary` takeaway and adding a `Commit` column only when reviewers span multiple SHAs; if every reviewer is `Not run`, the table is omitted in favor of a single quiet line).
+3. Expanded sections only for reviewers with findings, concerns, notes, failures, diagrams, or degraded runs, with a severity-sorted clickable **Findings** table linking straight to each posted `#discussion_r...` inline thread (falling back to commit blob links when needed) using compact disambiguated paths.
+4. One grouped `<details>` drawer for all passed (clean) reviewers.
+5. A quiet footer listing `Not run` reviewers, the shared reviewed commit link, and a context-aware `@loupe` hint (`@loupe fix` only when open findings exist).
+
+On incremental runs, unchanged reviewers' prior sections are preserved and the layout + overview table are rebuilt so preserved rows show `_(unchanged)_` and mixed commit SHAs surface cleanly.
 
 ````markdown
-# 🔍 Loupe review
+## 🔍 Loupe review · 🔴 1 blocker · 🟡 2 warnings
 
-| Reviewer | Verdict | Scope | Commit |
+| Reviewer | Verdict | Scope | Summary |
 | --- | --- | --- | --- |
-| **side-effects** | 🔴 1 · 🟡 2 | 4 files | [`abc1234`](link) |
-| **code** | ✅ No issues | 4 files | [`abc1234`](link) |
-| **migrations** | ➖ Not run | No changed files in scope. | — |
+| **side-effects** | 🔴 1 · 🟡 2 | 4 files | Found one blocker in webhook handling. |
+| **code** | ✅ No issues | 4 files | No regressions across auth or billing. |
 
 ### side-effects · 🔴 1 · 🟡 2 · 4 files
 
 <concise verdict from the agent>
 
-#### Concerns
+#### PR-level concerns
 
-🟡 **title**
+##### 🟡 <title>
 
 <detail>
 
-#### Findings (3 inline)
-- 🔴 `path:line` — <single-line lead from finding body>
-- 🟡 `path:line` — <single-line lead from finding body>
+| Severity | Location | Finding |
+| --- | --- | --- |
+| 🔴 Blocker | [`src/webhook.ts:84`](thread-url "packages/billing/src/webhook.ts:84") | Webhook write runs outside transaction |
+| 🟡 Warning | [`src/retry.ts:41`](thread-url "packages/billing/src/retry.ts:41") | Backoff delay is uncapped when Retry-After is absent |
 
 #### Highlights
 - ✅ ...
@@ -73,21 +96,27 @@ In multi-reviewer runs, loupe publishes one combined summary comment with a top-
 ...
 ```
 
-<details><summary>Other notes (n)</summary> off-diff findings, each as its own Markdown block </details>
+<details><summary>Other notes (n)</summary> off-diff findings with clickable blob links </details>
 
-<details><summary>Run details</summary> checked callers/absence notes + mode / verification / scope / non-zero filtered counts </details>
+<details><summary>Run details · k checks</summary> checked callers/absence notes + mode / verification / scope / non-zero filtered counts </details>
 
 <sub>Commit: [`abc1234`](link)</sub>
 
 <details>
-<summary>✅ <strong>code</strong> — No issues · 4 files</summary>
+<summary>✅ Passed reviewer details (<code>code</code>)</summary>
+
+#### **code** · 4 files
 
 <concise verdict + optional Checked list + compact metadata footer>
 
 </details>
+
+<sub>Not run (no files in scope): `migrations`</sub>
+
+<sub>Reviewed [`abc1234`](link) · Use `@loupe fix` to address open findings, or mention `@loupe` to ask about this PR.</sub>
 ````
 
-Standalone single-reviewer runs (`deferSummary: false`) render the same expanded structure under `### 🔍 loupe · <reviewer>` with `Last reviewed commit: [\`abc1234\`](link)` and `<!-- loupe:summary:<reviewer> sha=<head> -->`. Zero-value filter counters are omitted from `Run details`.
+Standalone single-reviewer runs (`deferSummary: false`) render the same expanded structure under `## 🔍 Loupe · <reviewer> · <verdict>` with the clickable findings table, `Run details`, and `<sub>Reviewed [\`abc1234\`](link) · ...</sub>` plus `<!-- loupe:summary:<reviewer> sha=<head> -->`. Zero-value filter counters are omitted from `Run details`.
 
 In ensemble mode, minority findings sit in a second `<details>` block titled "Lower-confidence findings (raised by a minority of models)".
 

@@ -22,7 +22,7 @@ flowchart TD
     PR -->|fork / missing repo| FORK[post fork refusal comment]
     PR -->|same-repo| R{starts with review}
     R -->|yes| ACK1[post 🔍 ack] --> RV[runReviews full = true]
-    RV --> EDIT[edit ack into completion line: head SHA, per-reviewer verdicts]
+    RV --> EDIT[edit ack into completion line: head SHA, active verdicts + grouped out-of-scope line]
     R -->|no| F{starts with fix}
     F -->|yes| ACK2[post 🔧 ack] --> FIX[runFix]
     F -->|no| Q[free-form question]
@@ -35,7 +35,7 @@ Question, help, fork refusal, fix, and failure replies are top-level issue comme
 
 ## `@loupe review`
 
-Same pipeline as a push, with `full` forced. See [First run vs later runs](./first-vs-incremental.md#forced-full-run). After the shared same-repository PR check passes, loupe posts the "🔍 On it" ack, checks that the PR is still open (short-circuiting with a closure notice if it is already merged or closed), loads configured reviewers from the trusted base-branch checkout, and switches the checkout to the PR head (`pull/<n>/head`, with a direct SHA fallback) so agentic reviewers read the PR's actual code rather than the default branch. If the checkout cannot be switched to the PR head, loupe falls back to headless review and verification in an isolated empty temp directory (`checkoutValid: false`, skipping skills, call-site/formal-spec scans, and `verify-command`) rather than inspecting stale base-branch files. All configured reviewers run in parallel, then one combined summary is updated in place. When the run finishes the "🔍 On it" ack is edited into a completion line: the head SHA, one verdict per reviewer, and a note when no changed file fell under the config's configured directories. A reviewer that fails is represented in the combined summary and gets its own failure comment; the job exits nonzero.
+Same pipeline as a push, with `full` forced. See [First run vs later runs](./first-vs-incremental.md#forced-full-run). After the shared same-repository PR check passes, loupe posts the "🔍 On it" ack, checks that the PR is still open (short-circuiting with a closure notice if it is already merged or closed), loads configured reviewers from the trusted base-branch checkout, and switches the checkout to the PR head (`pull/<n>/head`, with a direct SHA fallback) so agentic reviewers read the PR's actual code rather than the default branch. If the checkout cannot be switched to the PR head, loupe falls back to headless review and verification in an isolated empty temp directory (`checkoutValid: false`, skipping skills, call-site/formal-spec scans, and `verify-command`) rather than inspecting stale base-branch files. All configured reviewers run in parallel, then one combined summary is updated in place. When the run finishes the "🔍 On it" ack is edited into a completion reply showing the head SHA, bolded verdicts for reviewers that had files in scope, and a single quiet `Not run (no files in scope)` line listing any out-of-scope reviewers (or a single `Nothing to review` notice listing the configured directories and out-of-scope reviewers when every reviewer is out of scope). A reviewer that fails is represented in the combined summary and gets its own failure comment; the job exits nonzero.
 
 ## `@loupe <question>`
 

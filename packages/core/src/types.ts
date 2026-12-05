@@ -33,6 +33,11 @@ const severitySchema = z
       s ? (SEVERITY_ALIASES[s.toLowerCase().trim()] ?? "warning") : "warning",
   );
 
+const optionalTitleSchema = z
+  .string()
+  .nullish()
+  .transform((v) => v?.replace(/\s+/g, " ").trim() || undefined);
+
 /**
  * A single review finding, anchored to a line in the new version of a file.
  * `line` is the line number in the file as it exists after the PR (RIGHT side
@@ -42,6 +47,7 @@ export const findingSchema = z.object({
   path: z.string(),
   line: z.coerce.number().int().positive(),
   severity: severitySchema,
+  title: optionalTitleSchema,
   body: z.string(),
 });
 export type Finding = z.infer<typeof findingSchema>;
@@ -69,6 +75,7 @@ export const salvagedFindingSchema = z.object({
   severity: severitySchema.transform(
     (s: Severity): Severity => (s === "blocker" ? "warning" : s),
   ),
+  title: optionalTitleSchema,
   body: z.string().trim().min(1),
 });
 

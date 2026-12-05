@@ -285,6 +285,23 @@ export function renderReviewsTrace(traces: readonly ReviewerTrace[]): string {
     `## 🔎 Loupe trace`,
     `${traces.length} reviewer${traces.length === 1 ? "" : "s"} · Review → verify → post`,
   ];
+  if (traces.length > 1) {
+    const rows = [
+      "| Reviewer | Status | Harness | Model | Inspections |",
+      "| --- | --- | --- | --- | --- |",
+    ];
+    for (const trace of traces) {
+      const failed = trace.events.some((e) => e.type === "error");
+      const completed = trace.events.some((e) => e.type === "done");
+      const status = failed ? "⚠️ Failed" : completed ? "✅ Done" : "➖ Empty";
+      const model = trace.events.find((e) => e.model)?.model;
+      const tools = trace.events.filter((e) => e.type === "tool_start").length;
+      rows.push(
+        `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${model ? `\`${inline(model)}\`` : "—"} | ${tools} |`,
+      );
+    }
+    parts.push("", rows.join("\n"));
+  }
   for (const trace of traces) {
     const section = renderTraceSection(trace.reviewer, trace.events, {
       harness: trace.harness,

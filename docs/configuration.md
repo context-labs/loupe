@@ -183,10 +183,10 @@ Two scopes:
   `Run details` block listing verified `Checked` notes (when present), the
   review mode (agentic, headless, or fallback), verification status, scope, and
   any non-zero filtered/off-diff counts (zero counters are omitted). In combined
-  summaries, clean reviewers collapse into a single `<details>` block that
-  renders `Checked` notes and a compact metadata line directly inside it instead
-  of a nested `Run details` toggle. The stat line and overview table show
-  `⚠️ degraded run` when the review lost something.
+  summaries, passed (clean) reviewers group into one shared collapsed `<details>`
+  drawer that renders each reviewer's `Checked` notes and compact metadata line
+  directly instead of nested `Run details` toggles. The stat line and overview
+  table show `⚠️ degraded run` when the review lost something.
 - **Reviewer failures are visible** — a reviewer that throws posts a
   `⚠️ loupe · <name> could not complete this review` comment (no marker, no
   SHA) and the job exits 1; the other reviewers still run.
@@ -198,15 +198,19 @@ empty body. In multi-reviewer runs it maintains one combined summary issue
 comment (updating in place on re-review); standalone single-reviewer runs
 maintain one persistent summary comment per reviewer.
 
-- **Summary comment** — combined summaries open with a priority-sorted overview
-  table (`Reviewer | Verdict | Scope | Commit`), followed by expanded sections
-  for reviewers with findings/concerns/notes/degraded runs (concise verdict,
-  **Concerns**, a scannable **Findings (N inline)** bullet index, optional
-  **Highlights** / Mermaid diagram, **Other notes**, and `Run details`) and
-  collapsed `<details>` rows for clean reviewers.
-- **Inline comments** — one per `finding`, on the exact diff line. If the model's
-  line is a few off (common in agentic mode), loupe **snaps it to the nearest
-  commentable line** rather than demoting it to a note, so findings land inline.
+- **Summary comment** — combined summaries open with an aggregate verdict header
+  (`## 🔍 Loupe review · ...`) and a priority-sorted overview table (`Reviewer |
+  Verdict | Scope | Summary`, plus `Commit` when reviewers span multiple SHAs),
+  followed by expanded sections for reviewers with findings/concerns/notes/degraded
+  runs (concise verdict, **PR-level concerns**, a clickable severity-sorted
+  findings table linking to each inline thread, optional **Highlights** /
+  Mermaid diagram, **Other notes**, and `Run details`), one shared collapsed
+  drawer for passed reviewers, and a quiet footer listing `Not run` reviewers.
+- **Inline comments** — one per `finding`, on the exact diff line, rendered with
+  a bold `####` headline (when `title` is present), severity + reviewer badge,
+  and scannable body. If the model's line is a few off (common in agentic mode),
+  loupe **snaps it to the nearest commentable line** rather than demoting it to
+  a note, so findings land inline.
 
 ## Severities
 

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  assembleCombinedSummary,
   checkPrOpen,
   checkPublishable,
   createReviewRunCache,
@@ -16,15 +17,16 @@ import {
   makeOctokit,
   parseSummaryRow,
   postIssueComment,
-  renderOverviewTable,
-  summaryRowPriority,
+  summaryTakeaway,
   upsertCombinedSummary,
+  type CombinedSectionEntry,
   type CombinedSummaryRow,
   type Finding,
   type OpenLoupeFinding,
   type ProducedReview,
   type PullContext,
   type PullHistory,
+  type PullRef,
   type ReviewDiagnostics,
   type ReviewResult,
   type ReviewerFindings,
@@ -146,52 +148,72 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
   const all = [...(result.inline ?? []), ...(result.overflow ?? [])];
   const n = (s: Finding["severity"]): number =>
     all.filter((f) => f.severity === s).length;
+  const blockers = n("blocker") || (result.requestedChanges ? 1 : 0);
+  const warnings = n("warning");
+  const nits = n("nit");
+  const degraded = Boolean(
+    result.diagnostics && isDegraded(result.diagnostics),
+  );
   const bits: string[] = [];
-  if (n("blocker")) bits.push(`🔴 ${n("blocker")}`);
-  else if (result.requestedChanges) bits.push("🔴 1");
-  if (n("warning")) bits.push(`🟡 ${n("warning")}`);
-  if (n("nit")) bits.push(`🔵 ${n("nit")}`);
+  if (blockers) bits.push(`🔴 ${blockers}`);
+  if (warnings) bits.push(`🟡 ${warnings}`);
+  if (nits) bits.push(`🔵 ${nits}`);
   if (bits.length === 0) bits.push("✅ No issues");
-  if (result.diagnostics && isDegraded(result.diagnostics)) {
-    bits.push("⚠️ degraded run");
-  }
+  if (degraded) bits.push("⚠️ degraded run");
+  const takeaway = result.summary ? summaryTakeaway(result.summary) : undefined;
   return {
     verdict: bits.join(" · "),
     scope: "—",
+    ...(takeaway ? { takeaway } : {}),
     ...(result.reviewedHeadSha ? { sha: result.reviewedHeadSha } : {}),
+    blockers,
+    warnings,
+    nits,
+    ...(degraded ? { degraded: true } : {}),
   };
 }
 
 export function renderCombinedSummary(
   outcomes: readonly ReviewerOutcome[],
+  ref?: PullRef,
 ): string {
-  const items = outcomes.map((outcome, index) => {
-    const start = `<!-- loupe:section:${outcome.name}:start -->`;
-    const end = `<!-- loupe:section:${outcome.name}:end -->`;
+  const sections: CombinedSectionEntry[] = outcomes.map((outcome) => {
     let content: string;
     let row: CombinedSummaryRow;
     if (!outcome.ok) {
-      row = { verdict: "⚠️ Failed", scope: "—" };
+      const firstLine = outcome.error.split("\n")[0]?.slice(0, 300) ?? "";
+      row = {
+        verdict: "⚠️ Failed",
+        scope: "—",
+        takeaway: firstLine || "Reviewer failed",
+        failed: true,
+      };
       content = [
         `### ⚠️ ${outcome.name} · Failed`,
-        `> Reviewer failed: ${outcome.error.split("\n")[0]?.slice(0, 300)}`,
+        `> Reviewer failed: ${firstLine}`,
         encodeSummaryRow(row),
       ].join("\n\n");
     } else if (outcome.result.skipped) {
       const reasonText = skipReasonText(outcome.result.skipped.reason);
-      row = { verdict: "⏸️ Skipped", scope: `PR ${reasonText}` };
+      row = {
+        verdict: "⏸️ Skipped",
+        scope: `PR ${reasonText}`,
+        takeaway: `PR ${reasonText} before publishing`,
+        skipped: true,
+      };
       content = [
-        `> ⏸️ **${outcome.name}** — Skipped: the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
+        `> ⏸️ **${outcome.name}** (skipped): the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
         `${encodeSummaryRow(row)}\n<!-- loupe:stub:skipped -->`,
       ].join("\n\n");
     } else if (!outcome.result.summaryBody) {
       const reason =
         outcome.result.summary.trim() || "No changed files in scope.";
-      row = { verdict: "➖ Not run", scope: reason };
+      row = { verdict: "➖ Not run", scope: reason, notRun: true };
       content = `${encodeSummaryRow(row)}\n<!-- loupe:stub:not-run -->`;
     } else {
       const normalized = outcome.result.summaryBody
         .trim()
+        .replace(/^## 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`)
         .replace(/^### 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`);
       const parsed = parseSummaryRow(normalized);
       if (parsed) {
@@ -203,28 +225,13 @@ export function renderCombinedSummary(
       }
     }
     return {
-      index,
       reviewer: outcome.name,
       row,
-      section: `${start}\n${content}\n${end}`,
+      content,
     };
   });
 
-  const ordered = [...items].sort(
-    (a, b) =>
-      summaryRowPriority(a.row.verdict) - summaryRowPriority(b.row.verdict) ||
-      a.index - b.index,
-  );
-  const overview = renderOverviewTable(
-    ordered.map(({ reviewer, row }) => ({ reviewer, row })),
-  );
-
-  return [
-    "# 🔍 Loupe review",
-    overview,
-    ...ordered.map(({ section }) => section),
-    "<sub>Use `@loupe fix` to address open findings.</sub>",
-  ].join("\n\n");
+  return assembleCombinedSummary(sections, ref);
 }
 
 export type RunReviewsOptions = {
@@ -771,7 +778,7 @@ export async function runReviews(
     await upsertCombinedSummary(
       sharedOctokit,
       ref,
-      renderCombinedSummary(outcomes),
+      renderCombinedSummary(outcomes, ref),
     );
   } catch (err) {
     // The reviewers already finished; carry their outcomes so a caller can

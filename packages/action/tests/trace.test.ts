@@ -267,6 +267,26 @@ describe("writeReviewsTraceToSummary", () => {
     expect(output).toContain("### ✅ code");
   });
 
+  it("renders a summary table when multiple reviewer traces are present", () => {
+    const path = join(
+      mkdtempSync(join(tmpdir(), "loupe-summary-multi-")),
+      "summary.md",
+    );
+    writeReviewsTraceToSummary(
+      [
+        { reviewer: "code", harness: "whip", events: sample() },
+        { reviewer: "security", harness: "whip", events: [] },
+      ],
+      { GITHUB_STEP_SUMMARY: path } as NodeJS.ProcessEnv,
+    );
+    const output = readFileSync(path, "utf8");
+    expect(output).toContain(
+      "| Reviewer | Status | Harness | Model | Inspections |",
+    );
+    expect(output).toContain("| **code** | ✅ Done | `whip` |");
+    expect(output).toContain("| **security** | ➖ Empty | `whip` | — | 0 |");
+  });
+
   it("throws for an unwritable summary path so orchestration can warn", () => {
     expect(() =>
       writeReviewsTraceToSummary([{ reviewer: "code", events: sample() }], {

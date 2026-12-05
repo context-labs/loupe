@@ -146,6 +146,9 @@ export function parseReviewOutput(stdout: string): ParsedReview {
     if (kept.success) {
       keptFindings.push({
         ...kept.data,
+        ...(kept.data.title
+          ? { title: neutralizeMarkers(kept.data.title) }
+          : {}),
         body: neutralizeMarkers(kept.data.body),
       });
       continue;
@@ -157,6 +160,9 @@ export function parseReviewOutput(stdout: string): ParsedReview {
     if (salvaged.success)
       salvagedFindings.push({
         ...salvaged.data,
+        ...(salvaged.data.title
+          ? { title: neutralizeMarkers(salvaged.data.title) }
+          : {}),
         body: neutralizeMarkers(salvaged.data.body),
       });
     else malformedFindings++;

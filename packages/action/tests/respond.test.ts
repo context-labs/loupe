@@ -81,14 +81,20 @@ describe("renderReviewCompletion", () => {
       },
     };
     const body = renderReviewCompletion(
-      [clean("code"), warned, { name: "docs", ok: false, error: "boom" }],
+      [
+        clean("code"),
+        warned,
+        { name: "docs", ok: false, error: "boom" },
+        outOfScope("migrations"),
+      ],
       "c61996e".padEnd(40, "0"),
       ["inference"],
     );
     expect(body).toContain("✅ Re-review of `c61996e` done.");
-    expect(body).toContain("- code: ✅ no issues");
-    expect(body).toContain("- zdr: 🟡 1");
-    expect(body).toContain("- docs: ⚠️ failed");
+    expect(body).toContain("- **code**: ✅ No issues");
+    expect(body).toContain("- **zdr**: 🟡 1");
+    expect(body).toContain("- **docs**: ⚠️ failed");
+    expect(body).toContain("Not run (no files in scope): `migrations`");
     expect(body).toContain("updated in place");
   });
 
@@ -98,9 +104,8 @@ describe("renderReviewCompletion", () => {
       "7".repeat(40),
       ["inference", "elixir_engine"],
     );
-    expect(body).toContain("- code: no changed files in scope");
     expect(body).toContain(
-      "covers `inference/`, `elixir_engine/` and no changed file is under it",
+      "covers `inference/`, `elixir_engine/` and no changed file is under it (`code`, `zdr`)",
     );
     expect(body).not.toContain("updated in place");
   });
@@ -111,8 +116,8 @@ describe("renderReviewCompletion", () => {
       "7".repeat(40),
       undefined,
     );
-    expect(body).toContain("- code: ⏸️ skipped (PR merged)");
-    expect(body).toContain("- zdr: ✅ no issues");
+    expect(body).toContain("- **code**: ⏸️ skipped (PR merged)");
+    expect(body).toContain("- **zdr**: ✅ No issues");
   });
 
   it("notes nothing was posted when every reviewer was skipped", () => {
@@ -121,8 +126,8 @@ describe("renderReviewCompletion", () => {
       "7".repeat(40),
       ["inference"],
     );
-    expect(body).toContain("- code: ⏸️ skipped (PR merged)");
-    expect(body).toContain("- zdr: ⏸️ skipped (PR head moved)");
+    expect(body).toContain("- **code**: ⏸️ skipped (PR merged)");
+    expect(body).toContain("- **zdr**: ⏸️ skipped (PR head moved)");
     expect(body).toContain("The PR changed before loupe could publish");
     expect(body).not.toContain("updated in place");
   });

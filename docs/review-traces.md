@@ -15,6 +15,10 @@ all outcomes have completed.
 
 ## What lands in the summary
 
+When more than one reviewer is traced, the summary opens with a compact overview
+table (`Reviewer | Status | Harness | Model | Inspections`) summarizing every
+reviewer at a glance.
+
 For every reviewer (or the single default review), the summary gets one section
 (`### \`<reviewer>\``) containing:
 
