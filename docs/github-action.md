@@ -44,21 +44,73 @@ variants. The live monorepo wiring is `inference/.loupe/` + the
 
 ## Chat: `@loupe` in PR comments
 
-Add a second job triggered by comment events so people can talk to loupe:
+Add a comment-triggered workflow with an unprivileged gate job that verifies
+both (a) `admin`/`write` repository permission and (b) same-repo PR head (never
+forks) **before** loading secrets or running Loupe:
 
 ```yaml
 on:
   issue_comment: { types: [created] }
   pull_request_review_comment: { types: [created] }
+permissions:
+  contents: read
 jobs:
-  chat:
+  gate:
     if: >-
-      github.event.issue.pull_request != null &&
+      ( github.event_name == 'pull_request_review_comment' ||
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ) &&
       contains(github.event.comment.body, '@loupe') &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.authz.outputs.allowed }}
+    steps:
+      - id: authz
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const login = context.payload.comment?.user?.login;
+            const pullNumber =
+              context.payload.issue?.number ??
+              context.payload.pull_request?.number;
+            if (!login || !pullNumber) {
+              core.setOutput("allowed", "false");
+              return;
+            }
+            const { data: perm } =
+              await github.rest.repos.getCollaboratorPermissionLevel({
+                owner,
+                repo,
+                username: login,
+              });
+            if (!["admin", "write"].includes(perm.permission)) {
+              core.setOutput("allowed", "false");
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+            const sameRepo =
+              pr.head.repo?.full_name?.toLowerCase() ===
+              `${owner}/${repo}`.toLowerCase();
+            core.setOutput("allowed", sameRepo ? "true" : "false");
+  chat:
+    needs: gate
+    if: needs.gate.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # required only if you use @loupe fix
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: context-labs/loupe@v0
         with: { harness: whip, config: .loupe.json }
         env:
@@ -67,14 +119,23 @@ jobs:
           LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
 ```
 
+> **Public repositories using OIDC (`id-token: write`):** do not grant
+> `id-token: write` in an `issue_comment` workflow on a public repository. Keep
+> the `issue_comment` workflow unprivileged (`actions: write`, `contents: read`,
+> `pull-requests: read`) and dispatch a separate `workflow_dispatch` runner
+> workflow with `LOUPE_EVENT_NAME` and `LOUPE_EVENT_PATH` (see this repo's
+> `.github/workflows/loupe-chat.yml` and `.github/workflows/loupe-chat-run.yml`).
+
 Commands: `@loupe review` (re-review the whole PR), `@loupe fix` (fix all open
 Loupe findings in one commit), `@loupe fix <what>` (make a specific change and
 push it to the PR branch), `@loupe <question>` (answer grounded
 in the diff), `@loupe help`. loupe auto-detects the comment event and switches to
-chat mode; a comment without `@loupe` is ignored. loupe also ignores comments
-from untrusted authors (author association outside `OWNER`/`MEMBER`/`COLLABORATOR`)
-regardless of the workflow `if:`, so the `author_association` gate above is
-defense in depth, not the only check.
+chat mode; a comment without `@loupe` is ignored. As defense in depth, loupe
+itself verifies both `admin`/`write` repository permission and that the PR head
+comes from the base repository (`head.repo.full_name === base.repo.full_name`)
+before resolving credentials or checking out PR head across `@loupe review`,
+`@loupe fix`, and `@loupe <question>` — fork PRs are refused regardless of
+whether the calling workflow gated them.
 
 `@loupe fix` needs the chat job to have `permissions: contents: write` (to push)
 and only works on same-repo branches, not forks.
@@ -128,7 +189,11 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap on whip streaming in ms; default 5 minutes, reset on any stdout/stderr output, paused while any whip `subagent` tool call is active and re-armed with a fresh window once the last `subagent` finishes — raise for legitimate long-silent model turns),
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes).
 Comment/chat mode is auto-detected from `GITHUB_EVENT_NAME` (`issue_comment` /
-`pull_request_review_comment`), which the runner sets.
+`pull_request_review_comment`), which the runner sets. Under `workflow_dispatch`
+only, a gated runner workflow may pass `LOUPE_EVENT_NAME`
+(`issue_comment` | `pull_request_review_comment`) and `LOUPE_EVENT_PATH` to
+supply a verified comment payload (ignored on all other triggers, so
+`pull_request_target` can never be overridden).
 
 ## Review traces in the step summary
 

@@ -1,0 +1,306 @@
+name: "loupe chat runner"
+
+# Privileged runner for @loupe PR comments on loupe's own PRs, dispatched by
+# loupe-chat.yml after authorization and same-repo PR verification. Kept in a
+# separate workflow_dispatch workflow so the public issue_comment workflow
+# never requests id-token: write or contents: write (INF-8987).
+#
+# Defense in depth: the unprivileged `verify` job re-verifies comment binding,
+# @loupe mention, admin/write collaborator permission, and same-repo PR head
+# from the GitHub API before the `chat` job receives OIDC/Infisical secrets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: "Same-repo pull request number"
+        required: true
+        type: string
+      comment_id:
+        description: "GitHub comment ID mentioning @loupe"
+        required: true
+        type: string
+      comment_event:
+        description: "Originating comment event type"
+        required: true
+        type: choice
+        options:
+          - issue_comment
+          - pull_request_review_comment
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loupe-chat-${{ inputs.pull_number }}
+  cancel-in-progress: false
+
+env:
+  INFISICAL_IDENTITY_ID: "6882701b-2a16-4d00-ac3a-9a9e0a279c0a" # github-ci-loupe
+
+jobs:
+  verify:
+    name: "verify chat request"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.authz.outputs.allowed }}
+      pull_number: ${{ steps.authz.outputs.pull_number }}
+      comment_id: ${{ steps.authz.outputs.comment_id }}
+      comment_event: ${{ steps.authz.outputs.comment_event }}
+    steps:
+      - name: Re-verify commenter permission, comment binding, and same-repo PR
+        id: authz
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          INPUT_PULL_NUMBER: ${{ inputs.pull_number }}
+          INPUT_COMMENT_ID: ${{ inputs.comment_id }}
+          INPUT_COMMENT_EVENT: ${{ inputs.comment_event }}
+        with:
+          script: |
+            const deny = (msg) => {
+              core.info(msg);
+              core.setOutput("allowed", "false");
+            };
+            try {
+              const { owner, repo } = context.repo;
+              const pullNumber = Number(process.env.INPUT_PULL_NUMBER);
+              const commentId = Number(process.env.INPUT_COMMENT_ID);
+              const commentEvent = process.env.INPUT_COMMENT_EVENT ?? "";
+              if (
+                !Number.isInteger(pullNumber) ||
+                pullNumber <= 0 ||
+                !Number.isInteger(commentId) ||
+                commentId <= 0 ||
+                !["issue_comment", "pull_request_review_comment"].includes(
+                  commentEvent,
+                )
+              ) {
+                deny("Invalid workflow_dispatch inputs; skipping.");
+                return;
+              }
+              const comment =
+                commentEvent === "issue_comment"
+                  ? (
+                      await github.rest.issues.getComment({
+                        owner,
+                        repo,
+                        comment_id: commentId,
+                      })
+                    ).data
+                  : (
+                      await github.rest.pulls.getReviewComment({
+                        owner,
+                        repo,
+                        comment_id: commentId,
+                      })
+                    ).data;
+
+              const resourceUrl =
+                commentEvent === "issue_comment"
+                  ? comment.issue_url
+                  : comment.pull_request_url;
+              const expectedPath = (
+                commentEvent === "issue_comment"
+                  ? `/repos/${owner}/${repo}/issues/${pullNumber}`
+                  : `/repos/${owner}/${repo}/pulls/${pullNumber}`
+              ).toLowerCase();
+              let actualPath = "";
+              try {
+                actualPath = resourceUrl
+                  ? new URL(resourceUrl).pathname.toLowerCase()
+                  : "";
+              } catch {
+                actualPath = "";
+              }
+              if (actualPath !== expectedPath) {
+                deny(
+                  `Comment ${commentId} does not belong to ${owner}/${repo} PR #${pullNumber}; skipping.`,
+                );
+                return;
+              }
+              if (!/@loupe\b/i.test(comment.body ?? "")) {
+                deny(`Comment ${commentId} does not mention @loupe; skipping.`);
+                return;
+              }
+              const assoc = comment.author_association ?? "";
+              if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(assoc)) {
+                deny(
+                  `Comment ${commentId} author_association '${assoc}' is not trusted; skipping.`,
+                );
+                return;
+              }
+              const login = comment.user?.login;
+              if (!login) {
+                deny("Comment has no author login; skipping.");
+                return;
+              }
+              const { data: perm } =
+                await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username: login,
+                });
+              if (!["admin", "write"].includes(perm.permission)) {
+                deny(
+                  `Commenter ${login} has permission '${perm.permission}' (need admin/write); skipping.`,
+                );
+                return;
+              }
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: pullNumber,
+              });
+              const expectedRepo = `${owner}/${repo}`.toLowerCase();
+              if (pr.head.repo?.full_name?.toLowerCase() !== expectedRepo) {
+                deny(
+                  `PR #${pullNumber} is from fork '${pr.head.repo?.full_name ?? "unknown"}' (expected ${owner}/${repo}); skipping.`,
+                );
+                return;
+              }
+              core.setOutput("pull_number", String(pullNumber));
+              core.setOutput("comment_id", String(commentId));
+              core.setOutput("comment_event", commentEvent);
+              core.setOutput("allowed", "true");
+            } catch (err) {
+              core.warning(
+                `Pre-secret verification failed; skipping: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              core.setOutput("allowed", "false");
+            }
+
+  chat:
+    name: "loupe chat"
+    needs: verify
+    if: needs.verify.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      id-token: write # OIDC for Infisical
+      contents: write # @loupe fix pushes a commit
+      issues: read # read issue_comment payload by ID
+      pull-requests: write
+    steps:
+      - name: Materialize verified comment event payload
+        id: event
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          VERIFIED_PULL_NUMBER: ${{ needs.verify.outputs.pull_number }}
+          VERIFIED_COMMENT_ID: ${{ needs.verify.outputs.comment_id }}
+          VERIFIED_COMMENT_EVENT: ${{ needs.verify.outputs.comment_event }}
+        with:
+          script: |
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { owner, repo } = context.repo;
+            const pullNumber = Number(process.env.VERIFIED_PULL_NUMBER);
+            const commentId = Number(process.env.VERIFIED_COMMENT_ID);
+            const commentEvent = process.env.VERIFIED_COMMENT_EVENT ?? "";
+            if (
+              !Number.isInteger(pullNumber) ||
+              pullNumber <= 0 ||
+              !Number.isInteger(commentId) ||
+              commentId <= 0 ||
+              !["issue_comment", "pull_request_review_comment"].includes(
+                commentEvent,
+              )
+            ) {
+              throw new Error("Invalid verified comment metadata");
+            }
+            const comment =
+              commentEvent === "issue_comment"
+                ? (
+                    await github.rest.issues.getComment({
+                      owner,
+                      repo,
+                      comment_id: commentId,
+                    })
+                  ).data
+                : (
+                    await github.rest.pulls.getReviewComment({
+                      owner,
+                      repo,
+                      comment_id: commentId,
+                    })
+                  ).data;
+            const resourceUrl =
+              commentEvent === "issue_comment"
+                ? comment.issue_url
+                : comment.pull_request_url;
+            const expectedPath = (
+              commentEvent === "issue_comment"
+                ? `/repos/${owner}/${repo}/issues/${pullNumber}`
+                : `/repos/${owner}/${repo}/pulls/${pullNumber}`
+            ).toLowerCase();
+            if (
+              !resourceUrl ||
+              new URL(resourceUrl).pathname.toLowerCase() !== expectedPath
+            ) {
+              throw new Error(
+                `Comment ${commentId} does not belong to ${owner}/${repo} PR #${pullNumber}`,
+              );
+            }
+            const outPath = path.join(
+              process.env.RUNNER_TEMP,
+              "loupe-chat-event.json",
+            );
+            const payload = {
+              issue: { number: pullNumber },
+              pull_request: { number: pullNumber },
+              comment: {
+                body: comment.body ?? "",
+                author_association: comment.author_association ?? "NONE",
+                user: { login: comment.user?.login ?? "" },
+              },
+            };
+            fs.writeFileSync(outPath, JSON.stringify(payload), {
+              mode: 0o600,
+            });
+            core.setOutput("path", outPath);
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install everystate (v0.4.6)
+        continue-on-error: true
+        run: |
+          tag="v0.4.6"
+          sha="aa98e9503c5f44e75746a0cbe6521a17f1f31537fef62820beb4550db4d12c9f"
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          echo "Installing everystate $tag"
+          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
+          echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
+          tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmpdir/everystate" "$HOME/.local/bin/everystate"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/everystate" --version || true
+      - name: Load loupe secrets from Infisical
+        continue-on-error: true
+        uses: Infisical/secrets-action@8802effbe453d0576cd923567dcc2c97a1f54058 # v1.0.15
+        with:
+          method: "oidc"
+          identity-id: ${{ env.INFISICAL_IDENTITY_ID }}
+          project-slug: "ci-cd"
+          env-slug: dev
+          secret-path: "/loupe"
+          include-imports: false
+      - name: Revoke passwordless sudo
+        run: |
+          sudo sh -c "sed -i '/NOPASSWD/d' /etc/sudoers && rm -rf /etc/sudoers.d/*"
+          sudo -k
+      - name: Respond
+        continue-on-error: true
+        uses: context-labs/loupe@main
+        with:
+          config: .loupe/config.json
+        env:
+          LOUPE_PR_NUMBER: ${{ needs.verify.outputs.pull_number }}
+          LOUPE_EVENT_NAME: ${{ needs.verify.outputs.comment_event }}
+          LOUPE_EVENT_PATH: ${{ steps.event.outputs.path }}
+          INFERENCE_API_KEY: ${{ env.INFERENCE_NET_API_KEY }}
+          LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net

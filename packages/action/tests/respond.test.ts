@@ -1,6 +1,13 @@
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
@@ -15,6 +22,7 @@ import {
   closureMessageIfPrNotOpen,
   gitAuthHeader,
   gitFetch,
+  isSameRepoPull,
   redactGitAuth,
   renderReviewCompletion,
 } from "../src/respond";
@@ -253,5 +261,115 @@ describe("gitFetch auth extraheader and redaction", () => {
     expect(redactGitAuth("fatal: remote hung up", "")).toBe(
       "fatal: remote hung up",
     );
+  });
+});
+
+describe("isSameRepoPull", () => {
+  it("accepts matching head and base repositories (case-insensitive)", () => {
+    expect(
+      isSameRepoPull(
+        {
+          head: { repo: { full_name: "context-labs/loupe" } },
+          base: { repo: { full_name: "context-labs/loupe" } },
+        },
+        "context-labs/loupe",
+      ),
+    ).toBe(true);
+    expect(
+      isSameRepoPull(
+        {
+          head: { repo: { full_name: "Context-Labs/Loupe" } },
+          base: { repo: { full_name: "context-labs/loupe" } },
+        },
+        "context-labs/loupe",
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects forks, deleted forks, missing metadata, and mismatched expected repo", () => {
+    expect(
+      isSameRepoPull(
+        {
+          head: { repo: { full_name: "attacker/loupe" } },
+          base: { repo: { full_name: "context-labs/loupe" } },
+        },
+        "context-labs/loupe",
+      ),
+    ).toBe(false);
+    expect(
+      isSameRepoPull(
+        {
+          head: { repo: null },
+          base: { repo: { full_name: "context-labs/loupe" } },
+        },
+        "context-labs/loupe",
+      ),
+    ).toBe(false);
+    expect(
+      isSameRepoPull(
+        {
+          head: {},
+          base: { repo: { full_name: "context-labs/loupe" } },
+        },
+        "context-labs/loupe",
+      ),
+    ).toBe(false);
+    expect(
+      isSameRepoPull(
+        {
+          head: { repo: { full_name: "other/loupe" } },
+          base: { repo: { full_name: "other/loupe" } },
+        },
+        "context-labs/loupe",
+      ),
+    ).toBe(false);
+  });
+});
+
+function findRepoRoot(start: string): string {
+  let dir = start;
+  for (let i = 0; i < 8; i++) {
+    if (existsSync(join(dir, ".github", "workflows", "loupe-chat.yml"))) {
+      return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  throw new Error(`Could not locate repo root from ${start}`);
+}
+
+describe("public repo chat workflow OIDC isolation (INF-8987)", () => {
+  const repoRoot = findRepoRoot(dirname(fileURLToPath(import.meta.url)));
+
+  it("keeps id-token: write and secrets out of the public issue_comment workflow", () => {
+    const gateWf = readFileSync(
+      join(repoRoot, ".github", "workflows", "loupe-chat.yml"),
+      "utf8",
+    );
+    const activeYaml = gateWf.replace(/^\s*#.*$/gm, "");
+    expect(activeYaml).toMatch(/^\s*issue_comment:/m);
+    expect(activeYaml).not.toMatch(/^\s*id-token\s*:\s*write/im);
+    expect(activeYaml).not.toMatch(/^\s*contents\s*:\s*write/im);
+    expect(activeYaml).not.toMatch(/^\s*pull-requests\s*:\s*write/im);
+    expect(activeYaml).not.toMatch(/Infisical\/secrets-action/i);
+    expect(activeYaml).toContain("createWorkflowDispatch");
+    expect(activeYaml).toContain("loupe-chat-run.yml");
+  });
+
+  it("gates OIDC in loupe-chat-run.yml behind workflow_dispatch + an unprivileged verify job", () => {
+    const runnerWf = readFileSync(
+      join(repoRoot, ".github", "workflows", "loupe-chat-run.yml"),
+      "utf8",
+    );
+    const activeYaml = runnerWf.replace(/^\s*#.*$/gm, "");
+    expect(activeYaml).toMatch(/^\s*workflow_dispatch:/m);
+    expect(activeYaml).not.toMatch(/^\s*issue_comment:/m);
+    expect(activeYaml).not.toMatch(/^\s*pull_request_target:/m);
+    expect(activeYaml).toMatch(/needs:\s*verify/);
+    expect(activeYaml).toMatch(/needs\.verify\.outputs\.allowed\s*==\s*'true'/);
+    expect(activeYaml).toContain("persist-credentials: false");
+    expect(activeYaml).toContain("LOUPE_EVENT_NAME:");
+    expect(activeYaml).toContain("LOUPE_EVENT_PATH:");
   });
 });
