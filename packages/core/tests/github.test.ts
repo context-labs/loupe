@@ -12,6 +12,7 @@ import {
   checkPublishable,
   cleanupStrandedThreads,
   dismissalKey,
+  encodeSummaryRow,
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
@@ -19,7 +20,9 @@ import {
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
+  parseSummaryRow,
   postReview,
+  refreshCombinedOverview,
   upsertCombinedSummary,
 } from "../src/github";
 
@@ -1910,5 +1913,229 @@ describe("fetchConventions", () => {
       expect.objectContaining({ path: "AGENTS.md", ref: headSha }),
     );
     expect(result.found).toEqual(["AGENTS.md"]);
+  });
+});
+
+describe("readable summary formatting & overview table", () => {
+  const sha1 = "1".repeat(40);
+  const sha2 = "2".repeat(40);
+  const cleanDiag = {
+    mode: "agentic" as const,
+    verify: "skipped" as const,
+    incremental: "full" as const,
+    malformedDropped: { findings: 0, concerns: 0 },
+    outOfScopeDropped: 0,
+    profileDropped: 0,
+    verifyDropped: 0,
+    dismissedDropped: 0,
+    crossReviewerDropped: 0,
+    cappedDropped: 0,
+    offDiff: 0,
+    salvagedFindings: 0,
+    degradedLegs: [] as string[],
+  };
+
+  it("collapses a clean combined reviewer into a single <details> block and omits zero counters", async () => {
+    api = octokit();
+    const summaryBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "No regressions across auth or billing.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+        checked: [
+          "Verified `releaseLease` callers in `apps/relay/src/worker.ts`.",
+        ],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: sha1,
+        fileCount: 12,
+        diagnostics: cleanDiag,
+        deferSummary: true,
+      },
+    );
+
+    expect(summaryBody).toMatch(
+      /^<details>\n<summary>✅ <strong>code<\/strong> — No issues · 12 files<\/summary>/,
+    );
+    expect(summaryBody).toContain("No regressions across auth or billing.");
+    expect(summaryBody).toContain(
+      "**Checked**\n- Verified `releaseLease` callers in `apps/relay/src/worker.ts`.",
+    );
+    expect(summaryBody).toContain(
+      "<sub>Mode: agentic · Verification: skipped · Scope: full · Commit:",
+    );
+    expect(summaryBody).not.toContain("0 malformed finding");
+    expect(summaryBody).not.toContain("0 out of scope");
+    expect(summaryBody).toContain(`<!-- loupe:summary:code sha=${sha1} -->`);
+    expect(parseSummaryRow(summaryBody)).toEqual({
+      verdict: "✅ No issues",
+      scope: "12 files",
+      sha: sha1,
+      commitUrl: `https://github.com/context-labs/loupe/commit/${sha1}`,
+    });
+  });
+
+  it("renders a scannable inline findings index and omits zero Run details counters when issues exist", async () => {
+    api = octokit();
+    const summaryBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found one blocker in webhook handling.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+        checked: ["Checked all 4 callers of `grantWelcomeCredits`."],
+      },
+      [
+        {
+          path: "packages/billing/src/webhook.ts",
+          line: 84,
+          severity: "blocker",
+          body: "Runs outside transaction, leaving partial state on retry.\n\n```ts\nawait db.transaction(...)\n```",
+        },
+        {
+          path: "packages/billing/src/retry.ts",
+          line: 41,
+          severity: "warning",
+          body: "Backoff delay is uncapped when `Retry-After` is absent.",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "side-effects",
+        headSha: sha1,
+        fileCount: 5,
+        diagnostics: { ...cleanDiag, verify: "passed", verifyDropped: 2 },
+        deferSummary: true,
+      },
+    );
+
+    expect(summaryBody).toMatch(/^### side-effects · 🔴 1 · 🟡 1 · 5 files/);
+    expect(summaryBody).toContain("#### Findings (2 inline)");
+    expect(summaryBody).toContain(
+      "- 🔴 `packages/billing/src/webhook.ts:84` — Runs outside transaction, leaving partial state on retry.",
+    );
+    expect(summaryBody).toContain(
+      "- 🟡 `packages/billing/src/retry.ts:41` — Backoff delay is uncapped when `Retry-After` is absent.",
+    );
+    expect(summaryBody).toContain("**Checked**\n- Checked all 4 callers");
+    expect(summaryBody).toContain("**Filtered:** 2 rejected by verification");
+    expect(summaryBody).not.toContain("0 malformed finding");
+    expect(summaryBody).not.toContain("0 below profile");
+  });
+
+  it("escapes --> inside encoded row metadata so it never breaks the HTML comment", () => {
+    const marker = encodeSummaryRow({
+      verdict: "✅ No issues",
+      scope: "a --> b",
+    });
+    expect(marker).toBe(
+      '<!-- loupe:row:{"verdict":"✅ No issues","scope":"a --\\u003e b"} -->',
+    );
+    expect(parseSummaryRow(marker)).toEqual({
+      verdict: "✅ No issues",
+      scope: "a --> b",
+    });
+  });
+
+  it("refreshes the overview table after restoring a collapsed prior section and avoids duplicating Not updated notes", async () => {
+    api = octokit();
+    const priorCodeBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Clean initial pass.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: sha1,
+        fileCount: 8,
+        diagnostics: cleanDiag,
+        deferSummary: true,
+      },
+    );
+
+    const priorCombined = [
+      "# 🔍 Loupe review",
+      "<!-- loupe:overview:start -->\n| Reviewer | Verdict | Scope | Commit |\n| --- | --- | --- | --- |\n| **code** | ✅ No issues | 8 files | [`1111111`](https://github.com/context-labs/loupe/commit/" +
+        sha1 +
+        ") |\n<!-- loupe:overview:end -->",
+      `<!-- loupe:section:code:start -->\n${priorCodeBody}\n<!-- loupe:section:code:end -->`,
+      `<!-- loupe:section:migrations:start -->\n${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope." })}\n<!-- loupe:stub:not-run -->\n<!-- loupe:section:migrations:end -->`,
+      "<!-- loupe:summary:combined -->",
+    ].join("\n\n");
+
+    api = octokit({
+      issueComments: [{ id: 10, body: priorCombined, user: bot }],
+    });
+
+    const nextCombined = [
+      "# 🔍 Loupe review",
+      "<!-- loupe:overview:start -->\n| Reviewer | Verdict | Scope | Commit |\n| --- | --- | --- | --- |\n| **security** | 🔴 1 | 2 files | [`2222222`](https://github.com/context-labs/loupe/commit/" +
+        sha2 +
+        ") |\n| **code** | ➖ Not run | No in-scope changes since the last review. | — |\n| **migrations** | ➖ Not run | No changed files in scope. | — |\n<!-- loupe:overview:end -->",
+      `<!-- loupe:section:security:start -->\n### security · 🔴 1 · 2 files\n\nAuth issue.\n\n${encodeSummaryRow({ verdict: "🔴 1", scope: "2 files", sha: sha2, commitUrl: `https://github.com/context-labs/loupe/commit/${sha2}` })}\n<!-- loupe:summary:security sha=${sha2} -->\n<!-- loupe:section:security:end -->`,
+      `<!-- loupe:section:code:start -->\n${encodeSummaryRow({ verdict: "➖ Not run", scope: "No in-scope changes since the last review." })}\n<!-- loupe:stub:not-run -->\n<!-- loupe:section:code:end -->`,
+      `<!-- loupe:section:migrations:start -->\n${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope." })}\n<!-- loupe:stub:not-run -->\n<!-- loupe:section:migrations:end -->`,
+    ].join("\n\n");
+
+    await upsertCombinedSummary(api as never, ref, nextCombined);
+    const updatedBody = (
+      api.issues.updateComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+
+    // Code's prior collapsed section was restored with the unchanged note inside </details>
+    expect(updatedBody).toContain("Clean initial pass.");
+    expect(updatedBody).toContain("> ℹ️ Not updated in this run.\n</details>");
+    // Overview table now reflects code's restored verdict + (unchanged) + sha1 link
+    expect(updatedBody).toContain(
+      `| **code** | ✅ No issues _(unchanged)_ | 8 files | [\`1111111\`](https://github.com/context-labs/loupe/commit/${sha1}) |`,
+    );
+    // Migrations was a not-run stub before and remains cleanly not-run (not wrapped with Not updated)
+    expect(updatedBody).toContain(
+      "| **migrations** | ➖ Not run | No changed files in scope. | — |",
+    );
+    // Security (blocker) stays ranked above code (clean) and migrations (not run)
+    expect(updatedBody.indexOf("| **security** |")).toBeLessThan(
+      updatedBody.indexOf("| **code** |"),
+    );
+
+    // Running a second incremental push where code is again untouched must not duplicate the note.
+    api = octokit({
+      issueComments: [{ id: 10, body: updatedBody, user: bot }],
+    });
+    await upsertCombinedSummary(api as never, ref, nextCombined);
+    const twiceUpdated = (
+      api.issues.updateComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+    expect(twiceUpdated.match(/Not updated in this run\./g)).toHaveLength(1);
+    expect(twiceUpdated).not.toContain("_(unchanged)_ _(unchanged)_");
+  });
+
+  it("rebuilds overview rows gracefully when restoring a legacy pre-row-marker section", () => {
+    const body = [
+      "# 🔍 Loupe review",
+      "<!-- loupe:overview:start -->\n| Reviewer | Verdict | Scope | Commit |\n| --- | --- | --- | --- |\n| **code** | ➖ Not run | — | — |\n<!-- loupe:overview:end -->",
+      `<!-- loupe:section:code:start -->\n## code\n\n🔴 1 · 3 files\n\nOld blocker.\n\n<!-- loupe:summary:code sha=${sha1} -->\n\n> ℹ️ Not updated in this run.\n<!-- loupe:section:code:end -->`,
+    ].join("\n\n");
+    const refreshed = refreshCombinedOverview(body, ref);
+    expect(refreshed).toContain(
+      `| **code** | 🔴 1 _(unchanged)_ | 3 files | [\`1111111\`](https://github.com/context-labs/loupe/commit/${sha1}) |`,
+    );
   });
 });

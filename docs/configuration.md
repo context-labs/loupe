@@ -179,11 +179,14 @@ Two scopes:
   `priorComments`. `--full` / `full: true` forces a whole-PR review. If the
   history lookup or compare fails, loupe does a full review and touches no
   prior comment.
-- **Run details** — every summary carries a collapsed `Run details` block:
-  the review mode (agentic, headless, or fallback), the verification status, the scope, and
-  how many findings were dropped as malformed, out of scope, below the noise
-  profile, or rejected by verification. The stat line shows `⚠️ degraded run`
-  when the review lost something.
+- **Run details** — expanded and standalone summaries carry a collapsed
+  `Run details` block listing verified `Checked` notes (when present), the
+  review mode (agentic, headless, or fallback), verification status, scope, and
+  any non-zero filtered/off-diff counts (zero counters are omitted). In combined
+  summaries, clean reviewers collapse into a single `<details>` block that
+  renders `Checked` notes and a compact metadata line directly inside it instead
+  of a nested `Run details` toggle. The stat line and overview table show
+  `⚠️ degraded run` when the review lost something.
 - **Reviewer failures are visible** — a reviewer that throws posts a
   `⚠️ loupe · <name> could not complete this review` comment (no marker, no
   SHA) and the job exits 1; the other reviewers still run.
@@ -191,14 +194,16 @@ Two scopes:
 ## What a review looks like
 
 loupe posts inline, line-anchored findings as a real GitHub **review** with an
-empty body. It separately maintains one summary issue comment per reviewer,
-updating that comment in place on every re-review so stale summaries do not
-accumulate in the timeline.
+empty body. In multi-reviewer runs it maintains one combined summary issue
+comment (updating in place on re-review); standalone single-reviewer runs
+maintain one persistent summary comment per reviewer.
 
-- **Summary comment** — a stat line (🔴/🟡/🔵 counts · files), the summary, a
-  **Concerns** section (PR-level risks not tied to a line), optional
-  **Highlights**, an optional Mermaid diagram (only for a genuinely complex
-  flow), and an "Other notes" section for findings that couldn't be anchored.
+- **Summary comment** — combined summaries open with a priority-sorted overview
+  table (`Reviewer | Verdict | Scope | Commit`), followed by expanded sections
+  for reviewers with findings/concerns/notes/degraded runs (concise verdict,
+  **Concerns**, a scannable **Findings (N inline)** bullet index, optional
+  **Highlights** / Mermaid diagram, **Other notes**, and `Run details`) and
+  collapsed `<details>` rows for clean reviewers.
 - **Inline comments** — one per `finding`, on the exact diff line. If the model's
   line is a few off (common in agentic mode), loupe **snaps it to the nearest
   commentable line** rather than demoting it to a note, so findings land inline.
