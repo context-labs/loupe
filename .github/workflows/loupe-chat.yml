@@ -1,13 +1,14 @@
 name: "loupe chat"
 
-# Answers @loupe mentions on loupe's own PRs (review | fix | question | help).
-# Separate file from the self-review so neither shows as a perpetually "skipped"
-# job on the other's events.
+# Unprivileged gate for @loupe mentions on loupe's own PRs (review | fix |
+# question | help). Separate file from the self-review so neither shows as a
+# perpetually "skipped" job on the other's events.
 #
-# loupe is PUBLIC: this runs with secrets and contents: write, so it is gated
-# both at the job level (cheap pre-filter) and by a pre-secret GitHub API step
-# verifying (a) admin/write collaborator permission and (b) same-repo PR head
-# (never forks) before requesting OIDC/Infisical secrets.
+# loupe is PUBLIC: this issue_comment / pull_request_review_comment workflow
+# NEVER requests id-token: write, contents: write, pull-requests: write, or any
+# secrets (INF-8987). It verifies (a) admin/write collaborator permission and
+# (b) same-repo PR head (never forks), then dispatches loupe-chat-run.yml on
+# main with only validated numeric IDs and the event kind.
 
 on:
   issue_comment:
@@ -16,20 +17,13 @@ on:
     types: [created]
 
 permissions:
-  id-token: write # OIDC for Infisical
-  contents: write # @loupe fix pushes a commit
-  pull-requests: write
-
-concurrency:
-  group: loupe-chat-${{ github.event.issue.number || github.event.pull_request.number }}
-  cancel-in-progress: false
-
-env:
-  INFISICAL_IDENTITY_ID: "6882701b-2a16-4d00-ac3a-9a9e0a279c0a" # github-ci-loupe
+  actions: write # dispatch loupe-chat-run.yml after authz + same-repo gate
+  contents: read
+  pull-requests: read
 
 jobs:
-  chat:
-    name: "loupe chat"
+  authorize:
+    name: "authorize loupe chat"
     runs-on: ubuntu-latest
     continue-on-error: true
     if: >-
@@ -38,97 +32,65 @@ jobs:
       contains(github.event.comment.body, '@loupe') &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
     steps:
-      - name: Authorize commenter and verify same-repo PR
-        id: authz
+      - name: Authorize commenter, verify same-repo PR, and dispatch runner
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
-            try {
-              const { owner, repo } = context.repo;
-              const login = context.payload.comment?.user?.login;
-              const pullNumber =
-                context.payload.issue?.number ??
-                context.payload.pull_request?.number;
-              if (!login || !pullNumber) {
-                core.info("Missing comment author or PR number; skipping.");
-                core.setOutput("allowed", "false");
-                return;
-              }
-              const { data: perm } =
-                await github.rest.repos.getCollaboratorPermissionLevel({
-                  owner,
-                  repo,
-                  username: login,
-                });
-              if (!["admin", "write"].includes(perm.permission)) {
-                core.info(
-                  `Commenter ${login} has permission '${perm.permission}' (need admin/write); skipping.`,
-                );
-                core.setOutput("allowed", "false");
-                return;
-              }
-              const { data: pr } = await github.rest.pulls.get({
+            const { owner, repo } = context.repo;
+            const login = context.payload.comment?.user?.login;
+            const commentId = context.payload.comment?.id;
+            const pullNumber =
+              context.payload.issue?.number ??
+              context.payload.pull_request?.number;
+            const commentEvent = context.eventName;
+            if (
+              !login ||
+              !Number.isInteger(commentId) ||
+              commentId <= 0 ||
+              !Number.isInteger(pullNumber) ||
+              pullNumber <= 0 ||
+              !["issue_comment", "pull_request_review_comment"].includes(
+                commentEvent,
+              )
+            ) {
+              core.info("Missing or invalid comment/PR metadata; skipping.");
+              return;
+            }
+            const { data: perm } =
+              await github.rest.repos.getCollaboratorPermissionLevel({
                 owner,
                 repo,
-                pull_number: pullNumber,
+                username: login,
               });
-              const expectedRepo = `${owner}/${repo}`;
-              if (pr.head.repo?.full_name !== expectedRepo) {
-                core.info(
-                  `PR #${pullNumber} is from fork '${pr.head.repo?.full_name ?? "unknown"}' (expected ${expectedRepo}); skipping.`,
-                );
-                core.setOutput("allowed", "false");
-                return;
-              }
-              core.setOutput("allowed", "true");
-            } catch (err) {
-              core.warning(
-                `Pre-secret authorization check failed; skipping: ${err instanceof Error ? err.message : String(err)}`,
+            if (!["admin", "write"].includes(perm.permission)) {
+              core.info(
+                `Commenter ${login} has permission '${perm.permission}' (need admin/write); skipping.`,
               );
-              core.setOutput("allowed", "false");
+              return;
             }
-      - if: steps.authz.outputs.allowed == 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - name: Install everystate (v0.4.6)
-        if: steps.authz.outputs.allowed == 'true'
-        continue-on-error: true
-        run: |
-          tag="v0.4.6"
-          sha="aa98e9503c5f44e75746a0cbe6521a17f1f31537fef62820beb4550db4d12c9f"
-          tmpdir=$(mktemp -d)
-          trap 'rm -rf "$tmpdir"' EXIT
-          echo "Installing everystate $tag"
-          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
-          echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
-          tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
-          mkdir -p "$HOME/.local/bin"
-          install -m 0755 "$tmpdir/everystate" "$HOME/.local/bin/everystate"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/everystate" --version || true
-      - name: Load loupe secrets from Infisical
-        if: steps.authz.outputs.allowed == 'true'
-        continue-on-error: true
-        uses: Infisical/secrets-action@8802effbe453d0576cd923567dcc2c97a1f54058 # v1.0.15
-        with:
-          method: "oidc"
-          identity-id: ${{ env.INFISICAL_IDENTITY_ID }}
-          project-slug: "ci-cd"
-          env-slug: dev
-          secret-path: "/loupe"
-          include-imports: false
-      - name: Revoke passwordless sudo
-        if: steps.authz.outputs.allowed == 'true'
-        run: |
-          sudo sh -c "sed -i '/NOPASSWD/d' /etc/sudoers && rm -rf /etc/sudoers.d/*"
-          sudo -k
-      - name: Respond
-        if: steps.authz.outputs.allowed == 'true'
-        continue-on-error: true
-        uses: context-labs/loupe@main
-        with:
-          config: .loupe/config.json
-        env:
-          INFERENCE_API_KEY: ${{ env.INFERENCE_NET_API_KEY }}
-          LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+            const expectedRepo = `${owner}/${repo}`.toLowerCase();
+            if (pr.head.repo?.full_name?.toLowerCase() !== expectedRepo) {
+              core.info(
+                `PR #${pullNumber} is from fork '${pr.head.repo?.full_name ?? "unknown"}' (expected ${owner}/${repo}); skipping.`,
+              );
+              return;
+            }
+            await github.rest.actions.createWorkflowDispatch({
+              owner,
+              repo,
+              workflow_id: "loupe-chat-run.yml",
+              ref: "main",
+              inputs: {
+                pull_number: String(pullNumber),
+                comment_id: String(commentId),
+                comment_event: commentEvent,
+              },
+            });
+            core.info(
+              `Dispatched loupe-chat-run.yml for PR #${pullNumber} comment ${commentId} (${commentEvent}).`,
+            );

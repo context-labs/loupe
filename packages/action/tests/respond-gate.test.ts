@@ -21,13 +21,17 @@ const {
   pullsGet,
   getCollaboratorPermissionLevel,
   listOpenLoupeFindings,
+  fetchPullContext,
+  resolveCredentials,
   removeDiffFile,
   harnessReview,
   runReviews,
   state,
   cleanResult,
 } = vi.hoisted(() => ({
-  postIssueComment: vi.fn(async () => ({ data: { id: 42 } })),
+  postIssueComment: vi.fn(async (_o: unknown, _r: unknown, _body: string) => ({
+    data: { id: 42 },
+  })),
   // Default: the actor has push access. Individual tests override per case.
   getCollaboratorPermissionLevel: vi.fn(async () => ({
     data: { permission: "write" },
@@ -35,10 +39,32 @@ const {
   updateIssueComment: vi.fn(
     async (_o: unknown, _r: unknown, _id: number, _body: string) => undefined,
   ),
-  pullsGet: vi.fn(async () => ({
-    data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
-  })),
+  pullsGet: vi.fn(
+    async (): Promise<{
+      data: {
+        merged: boolean;
+        state: string;
+        head: { sha: string; repo?: { full_name: string } | null };
+        base?: { repo?: { full_name: string } | null };
+      };
+    }> => ({
+      data: {
+        merged: false,
+        state: "open",
+        head: { sha: "h".repeat(40), repo: { full_name: "acme/app" } },
+        base: { repo: { full_name: "acme/app" } },
+      },
+    }),
+  ),
   listOpenLoupeFindings: vi.fn(async () => []),
+  fetchPullContext: vi.fn(async () => ({
+    title: "t",
+    description: "",
+    files: [],
+    headSha: "h".repeat(40),
+    headPaths: new Set<string>(),
+  })),
+  resolveCredentials: vi.fn(async () => ({})),
   removeDiffFile: vi.fn(),
   harnessReview: vi.fn(
     async (_ctx: { readonly workdir: string }) => "Looks safe.",
@@ -72,16 +98,39 @@ const {
       { name: "code", ok: true, result: cleanResult },
     ],
   ),
-  state: { merged: false, closed: false },
+  state: {
+    merged: false,
+    closed: false,
+    headRepo: "acme/app" as string | null | undefined,
+    baseRepo: "acme/app" as string | null | undefined,
+  },
 }));
 
-pullsGet.mockImplementation(async () => ({
+const defaultPr = (sha = "h".repeat(40)) => ({
   data: {
     merged: state.merged,
     state: state.closed ? "closed" : "open",
-    head: { sha: "h".repeat(40) },
+    head: {
+      sha,
+      repo:
+        state.headRepo === null
+          ? null
+          : state.headRepo === undefined
+            ? undefined
+            : { full_name: state.headRepo },
+    },
+    base: {
+      repo:
+        state.baseRepo === null
+          ? null
+          : state.baseRepo === undefined
+            ? undefined
+            : { full_name: state.baseRepo },
+    },
   },
-}));
+});
+
+pullsGet.mockImplementation(async () => defaultPr());
 
 vi.mock("@loupe/core", () => ({
   makeOctokit: () => ({
@@ -90,13 +139,7 @@ vi.mock("@loupe/core", () => ({
   }),
   postIssueComment,
   updateIssueComment,
-  fetchPullContext: vi.fn(async () => ({
-    title: "t",
-    description: "",
-    files: [],
-    headSha: "h".repeat(40),
-    headPaths: new Set<string>(),
-  })),
+  fetchPullContext,
   buildChatSystemPrompt: vi.fn(() => ""),
   buildChatUserPrompt: vi.fn(() => ""),
   listOpenLoupeFindings,
@@ -105,7 +148,7 @@ vi.mock("@loupe/core", () => ({
   checkPrOpen: vi.fn(async () => ({ open: true as const })),
 }));
 vi.mock("@loupe/credentials", () => ({
-  resolveCredentials: vi.fn(async () => ({})),
+  resolveCredentials,
 }));
 vi.mock("@loupe/harness", () => ({
   getHarness: vi.fn(() => ({
@@ -205,10 +248,20 @@ describe("handleComment re-review completion gate", () => {
     // Open when @loupe review starts; merged by the time runReviews finishes.
     pullsGet
       .mockResolvedValueOnce({
-        data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
+        data: {
+          merged: false,
+          state: "open",
+          head: { sha: "h".repeat(40), repo: { full_name: "acme/app" } },
+          base: { repo: { full_name: "acme/app" } },
+        },
       })
       .mockResolvedValueOnce({
-        data: { merged: true, state: "closed", head: { sha: "h".repeat(40) } },
+        data: {
+          merged: true,
+          state: "closed",
+          head: { sha: "h".repeat(40), repo: { full_name: "acme/app" } },
+          base: { repo: { full_name: "acme/app" } },
+        },
       });
     runReviews.mockResolvedValueOnce([
       { name: "code", ok: true, result: cleanResult },
@@ -233,10 +286,20 @@ describe("handleComment re-review completion gate", () => {
     runReviews.mockClear();
     pullsGet
       .mockResolvedValueOnce({
-        data: { merged: false, state: "open", head: { sha: "h".repeat(40) } },
+        data: {
+          merged: false,
+          state: "open",
+          head: { sha: "h".repeat(40), repo: { full_name: "acme/app" } },
+          base: { repo: { full_name: "acme/app" } },
+        },
       })
       .mockResolvedValueOnce({
-        data: { merged: false, state: "closed", head: { sha: "h".repeat(40) } },
+        data: {
+          merged: false,
+          state: "closed",
+          head: { sha: "h".repeat(40), repo: { full_name: "acme/app" } },
+          base: { repo: { full_name: "acme/app" } },
+        },
       });
     runReviews.mockResolvedValueOnce([
       { name: "code", ok: true, result: cleanResult },
@@ -322,7 +385,12 @@ describe("handleComment re-review completion gate", () => {
         return [{ name: "trusted-code", guidance: "from base" }];
       });
       pullsGet.mockResolvedValue({
-        data: { merged: false, state: "open", head: { sha: prHeadSha } },
+        data: {
+          merged: false,
+          state: "open",
+          head: { sha: prHeadSha, repo: { full_name: "acme/app" } },
+          base: { repo: { full_name: "acme/app" } },
+        },
       });
       runReviews.mockResolvedValueOnce([
         { name: "trusted-code", ok: true, result: cleanResult },
@@ -360,13 +428,7 @@ describe("handleComment re-review completion gate", () => {
         true,
       );
     } finally {
-      pullsGet.mockImplementation(async () => ({
-        data: {
-          merged: state.merged,
-          state: state.closed ? "closed" : "open",
-          head: { sha: "h".repeat(40) },
-        },
-      }));
+      pullsGet.mockImplementation(async () => defaultPr());
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -607,6 +669,241 @@ describe("handleComment @loupe fix and chat guards", () => {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+});
+
+describe("handleComment same-repository fork guard (INF-9039)", () => {
+  const forkCases: {
+    readonly label: string;
+    readonly headRepo: string | null | undefined;
+    readonly baseRepo: string | null | undefined;
+  }[] = [
+    {
+      label: "cross-repository fork PR",
+      headRepo: "attacker/app",
+      baseRepo: "acme/app",
+    },
+    {
+      label: "deleted fork PR (head.repo is null)",
+      headRepo: null,
+      baseRepo: "acme/app",
+    },
+    {
+      label: "missing head.repo metadata",
+      headRepo: undefined,
+      baseRepo: "acme/app",
+    },
+    {
+      label: "mismatched base.repo metadata",
+      headRepo: "other/app",
+      baseRepo: "other/app",
+    },
+  ];
+
+  for (const forkCase of forkCases) {
+    it(`rejects @loupe <question> on ${forkCase.label} before resolving credentials or checking out PR head`, async () => {
+      state.merged = false;
+      state.closed = false;
+      state.headRepo = forkCase.headRepo;
+      state.baseRepo = forkCase.baseRepo;
+      postIssueComment.mockClear();
+      updateIssueComment.mockClear();
+      resolveCredentials.mockClear();
+      fetchPullContext.mockClear();
+      harnessReview.mockClear();
+      try {
+        await handleComment(
+          eventConfig("@loupe is this retry loop safe?"),
+          logger,
+        );
+
+        expect(resolveCredentials).not.toHaveBeenCalled();
+        expect(fetchPullContext).not.toHaveBeenCalled();
+        expect(harnessReview).not.toHaveBeenCalled();
+        expect(postIssueComment).toHaveBeenCalledTimes(1);
+        expect(postIssueComment.mock.calls[0]![2]).toMatch(/fork/i);
+      } finally {
+        state.headRepo = "acme/app";
+        state.baseRepo = "acme/app";
+      }
+    });
+
+    it(`rejects @loupe review on ${forkCase.label} before loading reviewers, checking out PR head, or running reviews`, async () => {
+      state.merged = false;
+      state.closed = false;
+      state.headRepo = forkCase.headRepo;
+      state.baseRepo = forkCase.baseRepo;
+      postIssueComment.mockClear();
+      updateIssueComment.mockClear();
+      loadReviewers.mockClear();
+      resolveCredentials.mockClear();
+      runReviews.mockClear();
+      try {
+        const cfg: Config = {
+          ...eventConfig("@loupe review"),
+          configPath: "/nonexistent/.loupe/config.json",
+        };
+        await handleComment(cfg, logger);
+
+        expect(loadReviewers).not.toHaveBeenCalled();
+        expect(resolveCredentials).not.toHaveBeenCalled();
+        expect(runReviews).not.toHaveBeenCalled();
+        expect(updateIssueComment).not.toHaveBeenCalled();
+        expect(postIssueComment).toHaveBeenCalledTimes(1);
+        expect(postIssueComment.mock.calls[0]![2]).toMatch(/fork/i);
+      } finally {
+        state.headRepo = "acme/app";
+        state.baseRepo = "acme/app";
+      }
+    });
+
+    it(`rejects @loupe fix on ${forkCase.label} before listing findings or resolving credentials`, async () => {
+      state.merged = false;
+      state.closed = false;
+      state.headRepo = forkCase.headRepo;
+      state.baseRepo = forkCase.baseRepo;
+      postIssueComment.mockClear();
+      updateIssueComment.mockClear();
+      listOpenLoupeFindings.mockClear();
+      resolveCredentials.mockClear();
+      harnessReview.mockClear();
+      try {
+        await handleComment(eventConfig("@loupe fix"), logger);
+
+        expect(listOpenLoupeFindings).not.toHaveBeenCalled();
+        expect(resolveCredentials).not.toHaveBeenCalled();
+        expect(harnessReview).not.toHaveBeenCalled();
+        expect(updateIssueComment).not.toHaveBeenCalled();
+        expect(postIssueComment).toHaveBeenCalledTimes(1);
+        expect(postIssueComment.mock.calls[0]![2]).toMatch(/fork/i);
+      } finally {
+        state.headRepo = "acme/app";
+        state.baseRepo = "acme/app";
+      }
+    });
+  }
+
+  it("never checks out fork PR head on disk even when a valid git checkout exists", async () => {
+    const runGit = (cwd: string, args: readonly string[]): string => {
+      const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+      if (res.status !== 0) {
+        throw new Error(
+          `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`,
+        );
+      }
+      return res.stdout.trim();
+    };
+
+    const root = mkdtempSync(join(tmpdir(), "loupe-fork-guard-"));
+    try {
+      const bare = join(root, "origin.git");
+      const work = join(root, "work");
+      const checkoutDir = join(root, "checkout");
+      mkdirSync(bare);
+      mkdirSync(work);
+      runGit(bare, ["init", "--bare", "-b", "main"]);
+      runGit(work, ["init", "-b", "main"]);
+      runGit(work, ["config", "user.email", "test@example.com"]);
+      runGit(work, ["config", "user.name", "Test"]);
+      runGit(work, ["remote", "add", "origin", bare]);
+
+      writeFileSync(join(work, "app.ts"), "export const v = 'trusted-base';\n");
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "base"]);
+      const baseSha = runGit(work, ["rev-parse", "HEAD"]);
+      runGit(work, ["push", "origin", "main"]);
+
+      runGit(work, ["checkout", "-b", "fork-pr-7"]);
+      writeFileSync(
+        join(work, "app.ts"),
+        "export const v = 'untrusted-fork';\n",
+      );
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "fork head"]);
+      const forkHeadSha = runGit(work, ["rev-parse", "HEAD"]);
+      runGit(work, ["push", "origin", "HEAD:refs/pull/7/head"]);
+
+      runGit(root, ["clone", "--depth=1", `file://${bare}`, checkoutDir]);
+
+      state.merged = false;
+      state.closed = false;
+      state.headRepo = "attacker/app";
+      state.baseRepo = "acme/app";
+      resolveCredentials.mockClear();
+      fetchPullContext.mockClear();
+      harnessReview.mockClear();
+      runReviews.mockClear();
+      pullsGet.mockResolvedValue({
+        data: {
+          merged: false,
+          state: "open",
+          head: { sha: forkHeadSha, repo: { full_name: "attacker/app" } },
+          base: { repo: { full_name: "acme/app" } },
+        },
+      });
+
+      const questionCfg: Config = {
+        ...eventConfig("@loupe explain app.ts"),
+        workdir: checkoutDir,
+      };
+      await handleComment(questionCfg, logger);
+
+      const reviewCfg: Config = {
+        ...eventConfig("@loupe review"),
+        workdir: checkoutDir,
+      };
+      await handleComment(reviewCfg, logger);
+
+      expect(runGit(checkoutDir, ["rev-parse", "HEAD"])).toBe(baseSha);
+      expect(readFileSync(join(checkoutDir, "app.ts"), "utf8")).toContain(
+        "trusted-base",
+      );
+      expect(resolveCredentials).not.toHaveBeenCalled();
+      expect(fetchPullContext).not.toHaveBeenCalled();
+      expect(harnessReview).not.toHaveBeenCalled();
+      expect(runReviews).not.toHaveBeenCalled();
+    } finally {
+      state.headRepo = "acme/app";
+      state.baseRepo = "acme/app";
+      pullsGet.mockImplementation(async () => defaultPr());
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on @loupe <question> when pulls.get throws (never resolves credentials)", async () => {
+    resolveCredentials.mockClear();
+    fetchPullContext.mockClear();
+    harnessReview.mockClear();
+    postIssueComment.mockClear();
+    pullsGet.mockRejectedValueOnce(new Error("GitHub API unavailable"));
+
+    await handleComment(eventConfig("@loupe is this safe?"), logger);
+
+    expect(resolveCredentials).not.toHaveBeenCalled();
+    expect(fetchPullContext).not.toHaveBeenCalled();
+    expect(harnessReview).not.toHaveBeenCalled();
+    expect(postIssueComment).toHaveBeenCalledTimes(1);
+    expect(postIssueComment.mock.calls[0]![2]).toContain(
+      "GitHub API unavailable",
+    );
+  });
+
+  it("allows same-repo PRs when owner/repo casing differs", async () => {
+    state.merged = false;
+    state.closed = false;
+    state.headRepo = "Acme/App";
+    state.baseRepo = "acme/app";
+    resolveCredentials.mockClear();
+    harnessReview.mockClear();
+    postIssueComment.mockClear();
+    try {
+      await handleComment(eventConfig("@loupe is this safe?"), logger);
+      expect(resolveCredentials).toHaveBeenCalledTimes(1);
+      expect(harnessReview).toHaveBeenCalledTimes(1);
+    } finally {
+      state.headRepo = "acme/app";
+      state.baseRepo = "acme/app";
     }
   });
 });

@@ -29,6 +29,14 @@ const envSchema = z.object({
   GITHUB_REPOSITORY: z.string().regex(/^[^/]+\/[^/]+$/, "expected owner/repo"),
   GITHUB_EVENT_PATH: z.string().optional(),
   GITHUB_EVENT_NAME: z.string().optional(),
+  // Optional overrides for a privileged workflow_dispatch runner dispatched by
+  // an unprivileged issue_comment / pull_request_review_comment gate workflow.
+  // Ignored for every non-workflow_dispatch trigger so pull_request_target can
+  // never be overridden.
+  LOUPE_EVENT_NAME: optionalInput.pipe(
+    z.enum(["issue_comment", "pull_request_review_comment"]).optional(),
+  ),
+  LOUPE_EVENT_PATH: optionalInput,
   GITHUB_WORKSPACE: z.string().optional(),
   LOUPE_PR_NUMBER: z.coerce.number().int().positive().optional(),
   // Movable defaults: an unset input yields "" → undefined here, so a value in
@@ -167,12 +175,46 @@ export type Config = {
   readonly eventPath?: string;
 };
 
+/**
+ * Resolve the effective event name and payload path. `LOUPE_EVENT_NAME` /
+ * `LOUPE_EVENT_PATH` are honored ONLY when the real workflow trigger is
+ * `workflow_dispatch` (and both are provided), allowing a public repo to split
+ * its unprivileged `issue_comment` gate from a privileged `workflow_dispatch`
+ * runner without ever allowing `pull_request_target` (or any other trigger) to
+ * be masked.
+ */
+export function resolveEventContext(env: {
+  readonly GITHUB_EVENT_NAME?: string;
+  readonly GITHUB_EVENT_PATH?: string;
+  readonly LOUPE_EVENT_NAME?: "issue_comment" | "pull_request_review_comment";
+  readonly LOUPE_EVENT_PATH?: string;
+}): {
+  readonly eventName?: string;
+  readonly eventPath?: string;
+} {
+  if (
+    env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+    env.LOUPE_EVENT_NAME &&
+    env.LOUPE_EVENT_PATH
+  ) {
+    return {
+      eventName: env.LOUPE_EVENT_NAME,
+      eventPath: env.LOUPE_EVENT_PATH,
+    };
+  }
+  return {
+    eventName: env.GITHUB_EVENT_NAME,
+    eventPath: env.GITHUB_EVENT_PATH,
+  };
+}
+
 export function loadConfig(
   logger: Logger = createRootLogger("loupe-config"),
 ): Config {
   const env = envSchema.parse(process.env);
   const [owner, repo] = env.GITHUB_REPOSITORY.split("/") as [string, string];
   const workdir = env.GITHUB_WORKSPACE ?? process.cwd();
+  const { eventName, eventPath } = resolveEventContext(env);
   // Config/prompt paths are relative to the checked-out repo, not the action's
   // own cwd (the composite action runs from its own directory).
   const inWorkspace = (p: string): string => resolve(workdir, p);
@@ -194,7 +236,7 @@ export function loadConfig(
     token: env.GITHUB_TOKEN,
     owner,
     repo,
-    pullNumber: resolvePullNumber(env.LOUPE_PR_NUMBER, env.GITHUB_EVENT_PATH),
+    pullNumber: resolvePullNumber(env.LOUPE_PR_NUMBER, eventPath),
     harnessName: env.LOUPE_HARNESS ?? file.harness ?? "whip",
     workdir,
     conventionPaths: env.LOUPE_CONVENTION_PATHS.split(",")
@@ -235,8 +277,8 @@ export function loadConfig(
       env.LOUPE_CROSS_REVIEWER_DEDUP ?? file.crossReviewerDedup ?? true,
     promptCache: env.LOUPE_PROMPT_CACHE ?? file.promptCache,
     whipConfig: file.whip,
-    eventName: env.GITHUB_EVENT_NAME,
-    eventPath: env.GITHUB_EVENT_PATH,
+    eventName,
+    eventPath,
   };
 }
 
