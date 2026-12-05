@@ -61,16 +61,16 @@ async function postFailure(
 
 /** One reviewer's line in the re-review completion comment. */
 function outcomeLine(o: ReviewerOutcome): string {
-  if (!o.ok) return `${o.name}: ⚠️ failed (see the failure comment)`;
+  if (!o.ok) return `**${o.name}**: ⚠️ failed (see the failure comment)`;
   const r: ReviewResult = o.result;
   if (r.skipped) {
-    return `${o.name}: ⏸️ skipped (PR ${skipReasonText(r.skipped.reason)})`;
+    return `**${o.name}**: ⏸️ skipped (PR ${skipReasonText(r.skipped.reason)})`;
   }
   if (
     r.inlineCount === 0 &&
     r.summary.startsWith("No changed files in scope")
   ) {
-    return `${o.name}: no changed files in scope`;
+    return `**${o.name}**: no changed files in scope`;
   }
   const n = (s: "blocker" | "warning" | "nit"): number =>
     [...r.inline, ...r.overflow].filter((f) => f.severity === s).length;
@@ -79,8 +79,17 @@ function outcomeLine(o: ReviewerOutcome): string {
     n("warning") ? `🟡 ${n("warning")}` : "",
     n("nit") ? `🔵 ${n("nit")}` : "",
   ].filter(Boolean);
-  const verdict = bits.length ? bits.join(" ") : "✅ no issues";
-  return `${o.name}: ${verdict}${r.requestedChanges ? " (changes requested)" : ""}`;
+  const verdict = bits.length ? bits.join(" · ") : "✅ No issues";
+  return `**${o.name}**: ${verdict}${r.requestedChanges ? " (changes requested)" : ""}`;
+}
+
+function isOutOfScopeOutcome(o: ReviewerOutcome): boolean {
+  return (
+    o.ok &&
+    !o.result.skipped &&
+    o.result.inlineCount === 0 &&
+    o.result.summary.startsWith("No changed files in scope")
+  );
 }
 
 /**
@@ -113,21 +122,34 @@ export function renderReviewCompletion(
   headSha: string,
   dirs: readonly string[] | undefined,
 ): string {
-  const lines = outcomes.map((o) => `- ${outcomeLine(o)}`).join("\n");
-  const noneInScope =
-    outcomes.length > 0 &&
-    outcomes.every(
-      (o) => o.ok && o.result.summary.startsWith("No changed files in scope"),
-    );
+  const active = outcomes.filter((o) => !isOutOfScopeOutcome(o));
+  const outOfScope = outcomes.filter((o) => isOutOfScopeOutcome(o));
+  const noneInScope = outcomes.length > 0 && active.length === 0;
   const allSkipped =
     outcomes.length > 0 &&
     outcomes.every((o) => o.ok && o.result.skipped !== undefined);
-  const scopeNote = noneInScope
-    ? `\n\nNothing to review: this loupe config covers ${dirs?.length ? dirs.map((d) => `\`${d}/\``).join(", ") : "the whole repo"} and no changed file is under it.`
-    : allSkipped
-      ? "\n\nThe PR changed before loupe could publish, so nothing was posted."
-      : "\n\nThe combined Loupe summary above was updated in place.";
-  return `✅ Re-review of \`${headSha.slice(0, 7)}\` done.\n\n${lines}${scopeNote}`;
+
+  const parts: string[] = [`✅ Re-review of \`${headSha.slice(0, 7)}\` done.`];
+  if (active.length > 0) {
+    parts.push(active.map((o) => `- ${outcomeLine(o)}`).join("\n"));
+  }
+  if (outOfScope.length > 0 && !noneInScope) {
+    parts.push(
+      `<sub>Not run (no files in scope): ${outOfScope.map((o) => `\`${o.name}\``).join(", ")}</sub>`,
+    );
+  }
+  if (noneInScope) {
+    parts.push(
+      `Nothing to review: this loupe config covers ${dirs?.length ? dirs.map((d) => `\`${d}/\``).join(", ") : "the whole repo"} and no changed file is under it (${outOfScope.map((o) => `\`${o.name}\``).join(", ")}).`,
+    );
+  } else if (allSkipped) {
+    parts.push(
+      "The PR changed before loupe could publish, so nothing was posted.",
+    );
+  } else {
+    parts.push("The combined Loupe summary above was updated in place.");
+  }
+  return parts.join("\n\n");
 }
 
 const HELP = `**loupe commands** (mention \`@loupe\`):

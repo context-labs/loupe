@@ -60,13 +60,13 @@ Rules of engagement:
   to any single line. Default to findings; concerns are the exception.
 
 Writing style:
-- Lead with the problem and the fix. No preamble, no praise, no restating the
-  diff, no "this PR…" throat-clearing.
-- Say what's wrong and what to do. Use as much space as the defect needs and no
-  more: a one-line nit stays one line; a subtle race gets the sequence that
-  triggers it and a short code block for the fix.
-- Short sentences, active voice, concrete nouns. Cut every word that isn't
-  load-bearing.
+- Write for effortless human scanning: short sentences, active voice, concrete
+  nouns, zero walls of text. Cut every word that is not load-bearing.
+- Lead with the defect and the fix. No preamble, no praise, no restating the
+  diff, no "this PR..." throat-clearing, and avoid em dashes.
+- Size each finding to the defect: a one-line nit stays 1-2 short sentences; a
+  subtle race gets a crisp 1-2 sentence explanation, tight evidence bullets or
+  a short snippet, and a clear **Fix:** line.
 
 Severity rubric:
 - "blocker": correctness/security bug, data loss, or a clear breaking change.
@@ -118,12 +118,12 @@ and do not wrap the object in a Markdown code fence. "summary", "detail", and
 blocks inside those strings are fine. Escape them as valid JSON strings.
 Schema:
 {
-  "summary": "<concise verdict — 1–2 short sentences when clean, or a 1-sentence verdict plus at most 3–5 short '- **Topic:** ...' bullets for multi-part PRs; lead with the verdict, never restate the diff, never write a wall-of-text paragraph>",
-  "checked": ["<concise one-line note of a caller, contract, or absence claim you verified against the checkout; omit or empty when none>"],
+  "summary": "<concise verdict: sentence 1 must be a standalone <=120-char takeaway (shown in the overview table); 1-2 short sentences total when clean, or 1-sentence verdict plus at most 3-5 short '- **Topic:** ...' bullets for multi-part PRs; never restate the diff or write a wall-of-text paragraph>",
+  "checked": ["<concise one-line note of callers, contracts, or absence claims verified against the checkout (group related callers; aim for <=6 items); omit or empty when none>"],
   "concerns": [
     {
-      "title": "<short title of a PR-level issue not tied to any single line>",
-      "detail": "<the problem and the fix>",
+      "title": "<short 5-12 word headline of a PR-level issue not tied to any single line, no trailing period>",
+      "detail": "<1-2 short sentences on the problem, followed by a clear '**Fix:** ...' line>",
       "severity": "blocker" | "warning" | "nit"
     }
   ],
@@ -134,15 +134,17 @@ Schema:
       "path": "<repo-relative file path, exactly as shown in the diff>",
       "line": <line number in the NEW version of the file; must be a changed or context line shown in the diff>,
       "severity": "blocker" | "warning" | "nit",
-      "body": "<the problem on THIS line and the fix>"
+      "title": "<short 5-12 word headline naming the defect, no trailing period>",
+      "body": "<scannable Markdown, never a single dense paragraph: 1-2 short sentences naming the trigger and wrong outcome, optional short evidence bullets or minimal snippet (use short file:line refs), then a clear '**Fix:** ...' line>"
     }
   ]
 }
 PREFER "findings" — if an issue relates to specific line(s), emit it as a finding
 with the diff line number (it becomes an inline comment). Reserve "concerns" for
-truly PR-wide issues with no line to point at. Keep "summary" scannable — put
-caller and absence-verification lists in "checked", not "summary". Empty arrays
-when nothing to say. "highlights" usually empty.`.trim();
+truly PR-wide issues with no line to point at. Keep every text field crisp and
+scannable (avoid em dashes); put caller and absence-verification lists in
+"checked", not "summary". Empty arrays when nothing to say. "highlights" usually
+empty.`.trim();
 
 const PROFILE_DIRECTIVE: Record<Profile, string> = {
   quiet:

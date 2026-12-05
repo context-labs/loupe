@@ -287,11 +287,14 @@ const skipped = (
 describe("renderCombinedSummary", () => {
   it("renders a skipped reviewer as a skipped section, not _Not run_", () => {
     const body = renderCombinedSummary([skipped("code", "merged")]);
+    expect(body).toContain("## 🔍 Loupe review · ⏸️ Skipped");
     expect(body).toContain("<!-- loupe:overview:start -->");
-    expect(body).toContain("| **code** | ⏸️ Skipped | PR merged | — |");
+    expect(body).toContain(
+      "| **code** | ⏸️ Skipped | PR merged | PR merged before publishing |",
+    );
     expect(body).toContain("<!-- loupe:section:code:start -->");
     expect(body).toContain(
-      "⏸️ **code** — Skipped: the PR merged before loupe could publish",
+      "⏸️ **code** (skipped): the PR merged before loupe could publish",
     );
     expect(body).toContain("Findings were computed but not posted");
     expect(body).toContain("<!-- loupe:stub:skipped -->");
@@ -307,17 +310,23 @@ describe("renderCombinedSummary", () => {
     );
   });
 
-  it("keeps the section markers and sorts issues/failures ahead of clean and not-run reviewers", () => {
+  it("keeps the section markers, sorts issues ahead of clean/skipped, and moves not-run reviewers to the footer", () => {
     const sha = "a".repeat(40);
     const body = renderCombinedSummary([
-      clean("zdr"),
+      {
+        ...clean("zdr"),
+        result: {
+          ...clean("zdr").result,
+          summary: "No changed files in scope.",
+        },
+      },
       {
         name: "code",
         ok: true,
         result: {
           ...clean("code").result,
           reviewedHeadSha: sha,
-          summaryBody: `<details>\n<summary>✅ <strong>code</strong> — No issues · 3 files</summary>\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"3 files","sha":"${sha}"} -->\n<!-- loupe:summary:code sha=${sha} -->\n</details>`,
+          summaryBody: `#### **code** · 3 files\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"3 files","takeaway":"Clean.","sha":"${sha}","clean":true} -->\n<!-- loupe:summary:code sha=${sha} -->`,
         },
       },
       {
@@ -329,26 +338,30 @@ describe("renderCombinedSummary", () => {
           requestedChanges: true,
           inline: [f("src/auth.ts", 10, "blocker", "Auth bypass")],
           reviewedHeadSha: sha,
-          summaryBody: `### security · 🔴 1 · 3 files\n\nAuth bug.\n\n<!-- loupe:row:{"verdict":"🔴 1","scope":"3 files","sha":"${sha}"} -->\n<!-- loupe:summary:security sha=${sha} -->`,
+          summaryBody: `### security · 🔴 1 · 3 files\n\nAuth bug.\n\n<!-- loupe:row:{"verdict":"🔴 1","scope":"3 files","takeaway":"Auth bug.","sha":"${sha}","blockers":1,"clean":false} -->\n<!-- loupe:summary:security sha=${sha} -->`,
         },
       },
       skipped("docs", "head-moved"),
     ]);
+    expect(body).toContain("## 🔍 Loupe review · 🔴 1 blocker");
     expect(body).toContain("<!-- loupe:section:zdr:start -->");
     expect(body).toContain("<!-- loupe:section:docs:start -->");
     expect(body).toContain("<!-- loupe:section:docs:end -->");
-    expect(body).toContain("⏸️ **docs** — Skipped: the PR head moved");
-    // Overview table lists security (blocker) before code (clean) before docs (skipped) before zdr (not run).
+    expect(body).toContain("⏸️ **docs** (skipped): the PR head moved");
+    // Overview table lists security (blocker) before code (clean) before docs (skipped).
     expect(body.indexOf("| **security** |")).toBeLessThan(
       body.indexOf("| **code** |"),
     );
     expect(body.indexOf("| **code** |")).toBeLessThan(
       body.indexOf("| **docs** |"),
     );
-    expect(body.indexOf("| **docs** |")).toBeLessThan(
-      body.indexOf("| **zdr** |"),
+    // Clean reviewer is grouped into the collapsed Passed reviewer details drawer.
+    expect(body).toContain(
+      "<summary>✅ Passed reviewer details (<code>code</code>)</summary>",
     );
-    // Not-run reviewer stays only in the overview table + hidden stub, with no redundant heading.
+    // Not-run reviewer stays out of the overview table and lives in the quiet footer + hidden stub.
+    expect(body).not.toContain("| **zdr** |");
+    expect(body).toContain("Not run (no files in scope): `zdr`");
     expect(body).toContain("<!-- loupe:stub:not-run -->");
     expect(body).not.toContain("## zdr");
   });

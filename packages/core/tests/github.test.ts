@@ -6,23 +6,28 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  assembleCombinedSummary,
   changedFilesBetween,
   changedFilesBetweenViaGit,
   checkPrOpen,
   checkPublishable,
   cleanupStrandedThreads,
+  compactPathLabels,
   dismissalKey,
   encodeSummaryRow,
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  formatInlineComment,
   getLastReviewed,
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
+  normalizeFindingBody,
   parseSummaryRow,
   postReview,
   refreshCombinedOverview,
+  summaryTakeaway,
   upsertCombinedSummary,
 } from "../src/github";
 
@@ -168,7 +173,7 @@ describe("GitHub review publishing", () => {
     expect(api.issues.createComment).toHaveBeenCalledWith(
       expect.objectContaining({
         body: expect.stringMatching(
-          /Last reviewed commit: \[`aaaaaaa`\]\(https:\/\/github\.com\/context-labs\/loupe\/commit\/a{40}\)[\s\S]*<!-- loupe:summary:code sha=/,
+          /Reviewed \[`aaaaaaa`\]\(https:\/\/github\.com\/context-labs\/loupe\/commit\/a{40}\)[\s\S]*<!-- loupe:summary:code sha=/,
         ),
       }),
     );
@@ -199,7 +204,7 @@ describe("GitHub review publishing", () => {
       expect.objectContaining({
         comment_id: 7,
         body: expect.stringContaining(
-          `Last reviewed commit: [\`ddddddd\`](https://github.com/context-labs/loupe/commit/${"d".repeat(40)})`,
+          `Reviewed [\`ddddddd\`](https://github.com/context-labs/loupe/commit/${"d".repeat(40)})`,
         ),
       }),
     );
@@ -305,7 +310,9 @@ describe("postReview on the token identity's own PR", () => {
         comments: [
           expect.objectContaining({
             path: "src/a.ts",
-            body: expect.stringContaining("**blocker** Breaks old pods"),
+            body: expect.stringMatching(
+              /🔴 \*\*Blocker\*\* · `side-effects`\n\nBreaks old pods/,
+            ),
           }),
         ],
       }),
@@ -1935,7 +1942,7 @@ describe("readable summary formatting & overview table", () => {
     degradedLegs: [] as string[],
   };
 
-  it("collapses a clean combined reviewer into a single <details> block and omits zero counters", async () => {
+  it("formats a clean combined reviewer for the shared passed-reviewer drawer and omits zero counters", async () => {
     api = octokit();
     const summaryBody = await postReview(
       api as never,
@@ -1961,9 +1968,7 @@ describe("readable summary formatting & overview table", () => {
       },
     );
 
-    expect(summaryBody).toMatch(
-      /^<details>\n<summary>✅ <strong>code<\/strong> — No issues · 12 files<\/summary>/,
-    );
+    expect(summaryBody).toMatch(/^#### \*\*code\*\* · 12 files/);
     expect(summaryBody).toContain("No regressions across auth or billing.");
     expect(summaryBody).toContain(
       "**Checked**\n- Verified `releaseLease` callers in `apps/relay/src/worker.ts`.",
@@ -1977,13 +1982,42 @@ describe("readable summary formatting & overview table", () => {
     expect(parseSummaryRow(summaryBody)).toEqual({
       verdict: "✅ No issues",
       scope: "12 files",
+      takeaway: "No regressions across auth or billing.",
       sha: sha1,
       commitUrl: `https://github.com/context-labs/loupe/commit/${sha1}`,
+      blockers: 0,
+      warnings: 0,
+      nits: 0,
+      clean: true,
     });
   });
 
-  it("renders a scannable inline findings index and omits zero Run details counters when issues exist", async () => {
+  it("renders a clickable findings table sorted by severity with compact paths and omits zero Run details counters", async () => {
+    const discussionUrl =
+      "https://github.com/context-labs/loupe/pull/13#discussion_r999";
     api = octokit();
+    api.pulls.createReview.mockResolvedValue({ data: { id: 42 } });
+    const listCommentsForReview = vi.fn();
+    (
+      api.pulls as unknown as {
+        listCommentsForReview: typeof listCommentsForReview;
+      }
+    ).listCommentsForReview = listCommentsForReview;
+    api.paginate.mockImplementation(async (fn: unknown) => {
+      if (fn === listCommentsForReview) {
+        return [
+          {
+            id: 999,
+            body: "",
+            path: "packages/billing/src/webhook.ts",
+            line: 84,
+            html_url: discussionUrl,
+          },
+        ] as never;
+      }
+      return [];
+    });
+
     const summaryBody = await postReview(
       api as never,
       ref,
@@ -1996,16 +2030,17 @@ describe("readable summary formatting & overview table", () => {
       },
       [
         {
-          path: "packages/billing/src/webhook.ts",
-          line: 84,
-          severity: "blocker",
-          body: "Runs outside transaction, leaving partial state on retry.\n\n```ts\nawait db.transaction(...)\n```",
-        },
-        {
           path: "packages/billing/src/retry.ts",
           line: 41,
           severity: "warning",
           body: "Backoff delay is uncapped when `Retry-After` is absent.",
+        },
+        {
+          path: "packages/billing/src/webhook.ts",
+          line: 84,
+          severity: "blocker",
+          title: "Webhook write runs outside transaction",
+          body: "Runs outside transaction, leaving partial state on retry.\n\n```ts\nawait db.transaction(...)\n```",
         },
       ],
       [],
@@ -2020,17 +2055,91 @@ describe("readable summary formatting & overview table", () => {
     );
 
     expect(summaryBody).toMatch(/^### side-effects · 🔴 1 · 🟡 1 · 5 files/);
-    expect(summaryBody).toContain("#### Findings (2 inline)");
-    expect(summaryBody).toContain(
-      "- 🔴 `packages/billing/src/webhook.ts:84` — Runs outside transaction, leaving partial state on retry.",
+    expect(summaryBody).toContain("| Severity | Location | Finding |");
+    // Blocker is ranked ahead of warning in the findings table.
+    const blockerRow = `| 🔴 Blocker | [\`src/webhook.ts:84\`](${discussionUrl} "packages/billing/src/webhook.ts:84") | Webhook write runs outside transaction |`;
+    const warningRow = `| 🟡 Warning | [\`src/retry.ts:41\`](https://github.com/context-labs/loupe/blob/${sha1}/packages/billing/src/retry.ts#L41 "packages/billing/src/retry.ts:41") | Backoff delay is uncapped when \`Retry-After\` is absent. |`;
+    expect(summaryBody).toContain(blockerRow);
+    expect(summaryBody).toContain(warningRow);
+    expect(summaryBody.indexOf(blockerRow)).toBeLessThan(
+      summaryBody.indexOf(warningRow),
     );
-    expect(summaryBody).toContain(
-      "- 🟡 `packages/billing/src/retry.ts:41` — Backoff delay is uncapped when `Retry-After` is absent.",
-    );
+    expect(summaryBody).toContain("<summary>Run details · 1 check</summary>");
     expect(summaryBody).toContain("**Checked**\n- Checked all 4 callers");
     expect(summaryBody).toContain("**Filtered:** 2 rejected by verification");
     expect(summaryBody).not.toContain("0 malformed finding");
     expect(summaryBody).not.toContain("0 below profile");
+  });
+
+  it("formats inline comments with title/reviewer chips and collapses all formats to the same dismissal key", () => {
+    const tag = `<!-- loupe:side-effects sha=${sha1} -->`;
+    const rawBody =
+      "Runs outside transaction.\n\n**Fix:** Wrap in db.transaction().";
+    const withTitle = formatInlineComment(
+      {
+        path: "src/a.ts",
+        line: 10,
+        severity: "blocker",
+        title: "Write runs outside transaction",
+        body: rawBody,
+      },
+      "side-effects",
+      tag,
+    );
+    const withoutTitle = formatInlineComment(
+      {
+        path: "src/a.ts",
+        line: 10,
+        severity: "blocker",
+        body: rawBody,
+      },
+      "side-effects",
+      tag,
+    );
+    const legacy = `🔴 **blocker** ${rawBody}\n\n${tag}`;
+
+    expect(withTitle).toBe(
+      `#### 🔴 Write runs outside transaction\n<sub>**Blocker** · \`side-effects\`</sub>\n\n${rawBody}\n\n${tag}`,
+    );
+    expect(withoutTitle).toBe(
+      `🔴 **Blocker** · \`side-effects\`\n\n${rawBody}\n\n${tag}`,
+    );
+    const expected = normalizeFindingBody(rawBody);
+    expect(normalizeFindingBody(withTitle)).toBe(expected);
+    expect(normalizeFindingBody(withoutTitle)).toBe(expected);
+    expect(normalizeFindingBody(legacy)).toBe(expected);
+    expect(dismissalKey("src/a.ts", withTitle)).toBe(
+      dismissalKey("src/a.ts", rawBody),
+    );
+  });
+
+  it("compacts file paths to parent/file and disambiguates collisions", () => {
+    const labels = compactPathLabels([
+      "inference/apps/web/src/routes/index.ts",
+      "inference/apps/fast-web/src/routes/index.ts",
+      "inference/packages/db/src/schema/orgs.ts",
+      "README.md",
+    ]);
+    expect(labels.get("inference/apps/web/src/routes/index.ts")).toBe(
+      "web/src/routes/index.ts",
+    );
+    expect(labels.get("inference/apps/fast-web/src/routes/index.ts")).toBe(
+      "fast-web/src/routes/index.ts",
+    );
+    expect(labels.get("inference/packages/db/src/schema/orgs.ts")).toBe(
+      "schema/orgs.ts",
+    );
+    expect(labels.get("README.md")).toBe("README.md");
+  });
+
+  it("extracts crisp single-line takeaways without splitting inline code", () => {
+    expect(
+      summaryTakeaway("No defects found. Extra details follow here."),
+    ).toBe("No defects found.");
+    const long = `Verified \`${"a".repeat(120)}\` cleanly across callers.`;
+    const takeaway = summaryTakeaway(long);
+    expect(takeaway).toBeDefined();
+    expect(((takeaway ?? "").match(/`/g) ?? []).length % 2).toBe(0);
   });
 
   it("escapes --> inside encoded row metadata so it never breaks the HTML comment", () => {
@@ -2047,7 +2156,7 @@ describe("readable summary formatting & overview table", () => {
     });
   });
 
-  it("refreshes the overview table after restoring a collapsed prior section and avoids duplicating Not updated notes", async () => {
+  it("rebuilds the overview table, groups clean sections, shows mixed commits, and avoids duplicating Not updated notes", async () => {
     api = octokit();
     const priorCodeBody = await postReview(
       api as never,
@@ -2071,12 +2180,25 @@ describe("readable summary formatting & overview table", () => {
     );
 
     const priorCombined = [
-      "# 🔍 Loupe review",
-      "<!-- loupe:overview:start -->\n| Reviewer | Verdict | Scope | Commit |\n| --- | --- | --- | --- |\n| **code** | ✅ No issues | 8 files | [`1111111`](https://github.com/context-labs/loupe/commit/" +
-        sha1 +
-        ") |\n<!-- loupe:overview:end -->",
-      `<!-- loupe:section:code:start -->\n${priorCodeBody}\n<!-- loupe:section:code:end -->`,
-      `<!-- loupe:section:migrations:start -->\n${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope." })}\n<!-- loupe:stub:not-run -->\n<!-- loupe:section:migrations:end -->`,
+      assembleCombinedSummary(
+        [
+          {
+            reviewer: "code",
+            row: parseSummaryRow(priorCodeBody)!,
+            content: priorCodeBody,
+          },
+          {
+            reviewer: "migrations",
+            row: {
+              verdict: "➖ Not run",
+              scope: "No changed files in scope.",
+              notRun: true,
+            },
+            content: `${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope.", notRun: true })}\n<!-- loupe:stub:not-run -->`,
+          },
+        ],
+        ref,
+      ),
       "<!-- loupe:summary:combined -->",
     ].join("\n\n");
 
@@ -2084,33 +2206,69 @@ describe("readable summary formatting & overview table", () => {
       issueComments: [{ id: 10, body: priorCombined, user: bot }],
     });
 
-    const nextCombined = [
-      "# 🔍 Loupe review",
-      "<!-- loupe:overview:start -->\n| Reviewer | Verdict | Scope | Commit |\n| --- | --- | --- | --- |\n| **security** | 🔴 1 | 2 files | [`2222222`](https://github.com/context-labs/loupe/commit/" +
-        sha2 +
-        ") |\n| **code** | ➖ Not run | No in-scope changes since the last review. | — |\n| **migrations** | ➖ Not run | No changed files in scope. | — |\n<!-- loupe:overview:end -->",
-      `<!-- loupe:section:security:start -->\n### security · 🔴 1 · 2 files\n\nAuth issue.\n\n${encodeSummaryRow({ verdict: "🔴 1", scope: "2 files", sha: sha2, commitUrl: `https://github.com/context-labs/loupe/commit/${sha2}` })}\n<!-- loupe:summary:security sha=${sha2} -->\n<!-- loupe:section:security:end -->`,
-      `<!-- loupe:section:code:start -->\n${encodeSummaryRow({ verdict: "➖ Not run", scope: "No in-scope changes since the last review." })}\n<!-- loupe:stub:not-run -->\n<!-- loupe:section:code:end -->`,
-      `<!-- loupe:section:migrations:start -->\n${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope." })}\n<!-- loupe:stub:not-run -->\n<!-- loupe:section:migrations:end -->`,
-    ].join("\n\n");
+    const nextCombined = assembleCombinedSummary(
+      [
+        {
+          reviewer: "security",
+          row: {
+            verdict: "🔴 1",
+            scope: "2 files",
+            takeaway: "Auth issue.",
+            sha: sha2,
+            commitUrl: `https://github.com/context-labs/loupe/commit/${sha2}`,
+            blockers: 1,
+            warnings: 0,
+            nits: 0,
+            clean: false,
+          },
+          content: `### security · 🔴 1 · 2 files\n\nAuth issue.\n\n${encodeSummaryRow({ verdict: "🔴 1", scope: "2 files", takeaway: "Auth issue.", sha: sha2, commitUrl: `https://github.com/context-labs/loupe/commit/${sha2}`, blockers: 1, warnings: 0, nits: 0, clean: false })}\n<!-- loupe:summary:security sha=${sha2} -->`,
+        },
+        {
+          reviewer: "code",
+          row: {
+            verdict: "➖ Not run",
+            scope: "No in-scope changes since the last review.",
+            notRun: true,
+          },
+          content: `${encodeSummaryRow({ verdict: "➖ Not run", scope: "No in-scope changes since the last review.", notRun: true })}\n<!-- loupe:stub:not-run -->`,
+        },
+        {
+          reviewer: "migrations",
+          row: {
+            verdict: "➖ Not run",
+            scope: "No changed files in scope.",
+            notRun: true,
+          },
+          content: `${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope.", notRun: true })}\n<!-- loupe:stub:not-run -->`,
+        },
+      ],
+      ref,
+    );
 
     await upsertCombinedSummary(api as never, ref, nextCombined);
     const updatedBody = (
       api.issues.updateComment.mock.calls[0] as unknown as [{ body: string }]
     )[0].body;
 
-    // Code's prior collapsed section was restored with the unchanged note inside </details>
+    // Top-level heading shows aggregate verdict; mixed SHAs enable Commit column.
+    expect(updatedBody).toContain("## 🔍 Loupe review · 🔴 1 blocker");
+    expect(updatedBody).toContain(
+      "| Reviewer | Verdict | Scope | Commit | Summary |",
+    );
     expect(updatedBody).toContain("Clean initial pass.");
-    expect(updatedBody).toContain("> ℹ️ Not updated in this run.\n</details>");
-    // Overview table now reflects code's restored verdict + (unchanged) + sha1 link
+    expect(updatedBody).toContain("> ℹ️ Not updated in this run.");
     expect(updatedBody).toContain(
-      `| **code** | ✅ No issues _(unchanged)_ | 8 files | [\`1111111\`](https://github.com/context-labs/loupe/commit/${sha1}) |`,
+      `<summary>✅ Passed reviewer details (<code>code</code>)</summary>`,
     );
-    // Migrations was a not-run stub before and remains cleanly not-run (not wrapped with Not updated)
     expect(updatedBody).toContain(
-      "| **migrations** | ➖ Not run | No changed files in scope. | — |",
+      `| **code** | ✅ No issues _(unchanged)_ | 8 files | [\`1111111\`](https://github.com/context-labs/loupe/commit/${sha1}) | Clean initial pass. |`,
     );
-    // Security (blocker) stays ranked above code (clean) and migrations (not run)
+    // Migrations stays out of the overview table and lands in the quiet footer line.
+    expect(updatedBody).not.toContain("| **migrations** |");
+    expect(updatedBody).toContain("Not run (no files in scope): `migrations`");
+    // Open findings surface the @loupe fix hint.
+    expect(updatedBody).toContain("Use `@loupe fix`");
+    // Security (blocker) stays ranked above code (clean).
     expect(updatedBody.indexOf("| **security** |")).toBeLessThan(
       updatedBody.indexOf("| **code** |"),
     );
@@ -2127,6 +2285,18 @@ describe("readable summary formatting & overview table", () => {
     expect(twiceUpdated).not.toContain("_(unchanged)_ _(unchanged)_");
   });
 
+  it("unwraps legacy v0.19.3 per-reviewer <details> blocks when grouping clean reviewers", () => {
+    const legacyClean = `<details>\n<summary>✅ <strong>code</strong> — No issues · 4 files</summary>\n\nAll good.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"4 files","sha":"${sha1}"} -->\n<!-- loupe:summary:code sha=${sha1} -->\n</details>`;
+    const body = `<!-- loupe:section:code:start -->\n${legacyClean}\n<!-- loupe:section:code:end -->`;
+    const refreshed = refreshCombinedOverview(body, ref);
+    // Only one <details> wrapper (no nested <details>).
+    expect(refreshed.match(/<details>/g)).toHaveLength(1);
+    expect(refreshed).toContain("#### **code** · 4 files");
+    expect(refreshed).toContain("All good.");
+    // No @loupe fix prompt when there are zero findings.
+    expect(refreshed).not.toContain("Use `@loupe fix`");
+  });
+
   it("rebuilds overview rows gracefully when restoring a legacy pre-row-marker section", () => {
     const body = [
       "# 🔍 Loupe review",
@@ -2134,8 +2304,39 @@ describe("readable summary formatting & overview table", () => {
       `<!-- loupe:section:code:start -->\n## code\n\n🔴 1 · 3 files\n\nOld blocker.\n\n<!-- loupe:summary:code sha=${sha1} -->\n\n> ℹ️ Not updated in this run.\n<!-- loupe:section:code:end -->`,
     ].join("\n\n");
     const refreshed = refreshCombinedOverview(body, ref);
+    expect(refreshed).toContain("## 🔍 Loupe review · 🔴 1 blocker");
+    expect(refreshed).toContain("| **code** | 🔴 1 _(unchanged)_ | 3 files |");
     expect(refreshed).toContain(
-      `| **code** | 🔴 1 _(unchanged)_ | 3 files | [\`1111111\`](https://github.com/context-labs/loupe/commit/${sha1}) |`,
+      `Reviewed [\`1111111\`](https://github.com/context-labs/loupe/commit/${sha1})`,
     );
+  });
+
+  it("renders a compact 3-line summary without an empty table when every reviewer is not run", () => {
+    const body = assembleCombinedSummary([
+      {
+        reviewer: "code",
+        row: {
+          verdict: "➖ Not run",
+          scope: "No changed files in scope.",
+          notRun: true,
+        },
+        content: `${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope.", notRun: true })}\n<!-- loupe:stub:not-run -->`,
+      },
+      {
+        reviewer: "docs",
+        row: {
+          verdict: "➖ Not run",
+          scope: "No changed files in scope.",
+          notRun: true,
+        },
+        content: `${encodeSummaryRow({ verdict: "➖ Not run", scope: "No changed files in scope.", notRun: true })}\n<!-- loupe:stub:not-run -->`,
+      },
+    ]);
+    expect(body).toContain("## 🔍 Loupe review · ➖ Nothing in scope");
+    expect(body).toContain(
+      "No changed files in scope for any configured reviewer (`code`, `docs`).",
+    );
+    expect(body).not.toContain("| Reviewer |");
+    expect(body).not.toContain("@loupe fix");
   });
 });

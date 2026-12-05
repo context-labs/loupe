@@ -10,6 +10,7 @@ import type { Logger } from "@loupe/logger";
 import type { DiffFile } from "./diff";
 import {
   anchorLabel,
+  severityRank,
   type Finding,
   type Note,
   type ReviewOutput,
@@ -684,11 +685,15 @@ export function isHumanResolver(
   return true;
 }
 
-/** Normalize a finding body by stripping markers, severity prefix, and excess whitespace. */
+/** Normalize a finding body by stripping markers, severity/title header, and excess whitespace. */
 export function normalizeFindingBody(body: string): string {
   return body
     .replace(/<!--[^]*?-->/g, " ")
-    .replace(/^\s*\S*\s*\*\*[a-z]+\*\*\s*/i, "")
+    .replace(
+      /^\s*####\s+\S+\s+[^\n]+\r?\n<sub>\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?<\/sub>\s*/i,
+      "",
+    )
+    .replace(/^\s*\S*\s*\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?\s*/i, "")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
@@ -935,6 +940,29 @@ const SEV_EMOJI: Record<Finding["severity"], string> = {
   nit: "🔵",
 };
 
+const SEV_LABEL: Record<Finding["severity"], string> = {
+  blocker: "Blocker",
+  warning: "Warning",
+  nit: "Nit",
+};
+
+/** Format an inline PR review comment with a scannable title, severity badge, and reviewer tag. */
+export function formatInlineComment(
+  finding: Finding,
+  reviewerName: string | undefined,
+  tag: string,
+): string {
+  const emoji = SEV_EMOJI[finding.severity];
+  const label = SEV_LABEL[finding.severity];
+  const reviewerChip = reviewerName ? ` · \`${reviewerName}\`` : "";
+  const body = finding.body.trim();
+  const cleanTitle = finding.title?.replace(/\r?\n/g, " ").trim();
+  if (cleanTitle) {
+    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}\n\n${tag}`;
+  }
+  return `${emoji} **${label}**${reviewerChip}\n\n${body}\n\n${tag}`;
+}
+
 /**
  * How the run went, beyond the findings themselves. Rendered into the summary
  * so a degraded review (fallback, unverified, lossy parse) is visible on the PR
@@ -1049,7 +1077,7 @@ function renderDiagnostics(
   // Only surface an ensemble row when a leg was actually lost.
   if (d.degradedLegs.length > 0) {
     rows.push(
-      `- **Ensemble:** ⚠️ degraded — ${d.degradedLegs.length} model(s) failed and dropped: ${d.degradedLegs.join(", ")}`,
+      `- **Ensemble:** ⚠️ degraded (${d.degradedLegs.length} model(s) failed and dropped: ${d.degradedLegs.join(", ")})`,
     );
   }
   const sections: string[] = [];
@@ -1059,7 +1087,11 @@ function renderDiagnostics(
     );
   }
   sections.push(rows.join("\n"));
-  return `<details><summary>Run details</summary>\n\n${sections.join("\n\n")}\n\n</details>`;
+  const label =
+    checked.length > 0
+      ? `Run details · ${checked.length} check${checked.length === 1 ? "" : "s"}`
+      : "Run details";
+  return `<details><summary>${label}</summary>\n\n${sections.join("\n\n")}\n\n</details>`;
 }
 
 function renderCheckedDetails(checked: readonly string[]): string {
@@ -1084,6 +1116,29 @@ function renderCompactMetaLine(
   return `<sub>${bits.join(" · ")}</sub>`;
 }
 
+type SeverityCounts = {
+  readonly blockers: number;
+  readonly warnings: number;
+  readonly nits: number;
+};
+
+function countSeverities(
+  inline: readonly Finding[],
+  review: ReviewOutput,
+  overflow: readonly Finding[] = [],
+): SeverityCounts {
+  const all = [...inline, ...overflow, ...review.concerns];
+  let blockers = 0;
+  let warnings = 0;
+  let nits = 0;
+  for (const item of all) {
+    if (item.severity === "blocker") blockers++;
+    else if (item.severity === "warning") warnings++;
+    else nits++;
+  }
+  return { blockers, warnings, nits };
+}
+
 /** Concise verdict string across inline findings, overflow, and PR-level concerns. */
 function verdictLabel(
   inline: readonly Finding[],
@@ -1091,13 +1146,15 @@ function verdictLabel(
   degraded: boolean,
   overflow: readonly Finding[] = [],
 ): string {
-  const all = [...inline, ...overflow, ...review.concerns];
-  const n = (s: Finding["severity"]): number =>
-    all.filter((f) => f.severity === s).length;
+  const { blockers, warnings, nits } = countSeverities(
+    inline,
+    review,
+    overflow,
+  );
   const bits: string[] = [];
-  if (n("blocker")) bits.push(`🔴 ${n("blocker")}`);
-  if (n("warning")) bits.push(`🟡 ${n("warning")}`);
-  if (n("nit")) bits.push(`🔵 ${n("nit")}`);
+  if (blockers) bits.push(`🔴 ${blockers}`);
+  if (warnings) bits.push(`🟡 ${warnings}`);
+  if (nits) bits.push(`🔵 ${nits}`);
   if (bits.length === 0) bits.push("✅ No issues");
   if (degraded) bits.push("⚠️ degraded run");
   return bits.join(" · ");
@@ -1118,7 +1175,30 @@ function statLine(
   return `${verdictLabel(inline, review, degraded, overflow)} · ${scopeLabel(fileCount)}`;
 }
 
+function pluralize(count: number, word: string): string {
+  return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
+
+function truncateCleanly(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const slice = text.slice(0, maxChars);
+  const lastSpace = slice.lastIndexOf(" ");
+  let truncated = (
+    lastSpace >= Math.floor(maxChars * 0.55) ? slice.slice(0, lastSpace) : slice
+  )
+    .replace(/[,;:([\s]+$/, "")
+    .trimEnd();
+  // Never leave an unclosed inline code span in a summary line or table cell.
+  const backtickCount = (truncated.match(/`/g) ?? []).length;
+  if (backtickCount % 2 === 1) {
+    const lastTick = truncated.lastIndexOf("`");
+    if (lastTick > 0) truncated = truncated.slice(0, lastTick).trimEnd();
+  }
+  return `${truncated}…`;
+}
+
 const FINDING_LEAD_MAX_CHARS = 140;
+const SUMMARY_TAKEAWAY_MAX_CHARS = 115;
 
 /** Extract a scannable single-line lead from a Markdown finding body. */
 function findingLead(body: string): string {
@@ -1129,28 +1209,127 @@ function findingLead(body: string): string {
       .map((p) => p.replace(/\s+/g, " ").trim())
       .find(Boolean) ?? body.replace(/\s+/g, " ").trim();
   const cleaned = firstPara.replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s+)/, "").trim();
-  if (cleaned.length <= FINDING_LEAD_MAX_CHARS) return cleaned;
-  const slice = cleaned.slice(0, FINDING_LEAD_MAX_CHARS);
-  const lastSpace = slice.lastIndexOf(" ");
-  let truncated = (lastSpace >= 80 ? slice.slice(0, lastSpace) : slice)
-    .replace(/[,;:([\s]+$/, "")
-    .trimEnd();
-  // Never leave an unclosed inline code span in the bullet summary.
-  const backtickCount = (truncated.match(/`/g) ?? []).length;
-  if (backtickCount % 2 === 1) {
-    const lastTick = truncated.lastIndexOf("`");
-    if (lastTick > 0) truncated = truncated.slice(0, lastTick).trimEnd();
-  }
-  return `${truncated}…`;
+  return truncateCleanly(cleaned, FINDING_LEAD_MAX_CHARS);
 }
 
-function renderInlineFindingsIndex(inline: readonly Finding[]): string {
-  const heading = `#### Findings (${inline.length} inline)`;
-  const bullets = inline.map(
-    (f) =>
-      `- ${SEV_EMOJI[f.severity]} \`${f.path}:${f.line}\` — ${findingLead(f.body)}`,
-  );
-  return `${heading}\n${bullets.join("\n")}`;
+/** Extract a crisp 1-line takeaway from a reviewer summary for the overview table. */
+export function summaryTakeaway(summary: string): string | undefined {
+  const withoutCode = summary.replace(/```[\s\S]*?```/g, " ");
+  const firstLine = withoutCode
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s+)/, "").trim())
+    .find(Boolean);
+  if (!firstLine) return undefined;
+  const collapsed = firstLine.replace(/\s+/g, " ").trim();
+  if (!collapsed) return undefined;
+  // Prefer the first sentence when it fits comfortably; fall back to a clean truncation.
+  const sentence = collapsed.match(/^(.+?[.!?])(?:\s|$)/);
+  if (sentence?.[1] && sentence[1].length <= SUMMARY_TAKEAWAY_MAX_CHARS) {
+    const backticks = (sentence[1].match(/`/g) ?? []).length;
+    if (backticks % 2 === 0) return sentence[1];
+  }
+  return truncateCleanly(collapsed, SUMMARY_TAKEAWAY_MAX_CHARS);
+}
+
+function encodeRepoPath(path: string): string {
+  return path
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+function blobLineUrl(
+  ref: PullRef,
+  headSha: string,
+  path: string,
+  line?: number,
+): string {
+  const base = `https://github.com/${ref.owner}/${ref.repo}/blob/${headSha}/${encodeRepoPath(path)}`;
+  return line === undefined ? base : `${base}#L${line}`;
+}
+
+/**
+ * Compute short, readable display paths (starting at `parent/file`, expanding
+ * only when two distinct paths in the same table collide).
+ */
+export function compactPathLabels(
+  paths: readonly string[],
+): Map<string, string> {
+  const unique = [...new Set(paths)];
+  const depth = new Map<string, number>();
+  for (const p of unique) depth.set(p, 2);
+
+  const labelFor = (p: string, d: number): string => {
+    const parts = p.split("/");
+    return parts.length <= d ? p : parts.slice(-d).join("/");
+  };
+
+  for (;;) {
+    const buckets = new Map<string, string[]>();
+    for (const p of unique) {
+      const label = labelFor(p, depth.get(p) ?? 2);
+      const list = buckets.get(label);
+      if (list) list.push(p);
+      else buckets.set(label, [p]);
+    }
+    let expanded = false;
+    for (const colliding of buckets.values()) {
+      if (colliding.length < 2) continue;
+      for (const p of colliding) {
+        const cur = depth.get(p) ?? 2;
+        if (cur < p.split("/").length) {
+          depth.set(p, cur + 1);
+          expanded = true;
+        }
+      }
+    }
+    if (!expanded) break;
+  }
+
+  const out = new Map<string, string>();
+  for (const p of unique) out.set(p, labelFor(p, depth.get(p) ?? 2));
+  return out;
+}
+
+function formatLocationLink(
+  displayLabel: string,
+  fullLabel: string,
+  url: string,
+): string {
+  const safeTitle = fullLabel.replace(/"/g, "&quot;");
+  return `[\`${escapeTableCell(displayLabel)}\`](${url} "${safeTitle}")`;
+}
+
+function renderFindingsTable(
+  inline: readonly Finding[],
+  ref: PullRef,
+  headSha: string,
+  inlineUrls: ReadonlyMap<Finding, string>,
+): string {
+  const sorted = inline
+    .map((finding, index) => ({ finding, index }))
+    .sort(
+      (a, b) =>
+        severityRank(a.finding.severity) - severityRank(b.finding.severity) ||
+        a.index - b.index,
+    )
+    .map(({ finding }) => finding);
+  const labels = compactPathLabels(sorted.map((f) => f.path));
+  const lines = ["| Severity | Location | Finding |", "| --- | --- | --- |"];
+  for (const f of sorted) {
+    const url = inlineUrls.get(f) ?? blobLineUrl(ref, headSha, f.path, f.line);
+    const shortPath = labels.get(f.path) ?? f.path;
+    const location = formatLocationLink(
+      `${shortPath}:${f.line}`,
+      `${f.path}:${f.line}`,
+      url,
+    );
+    const title = f.title?.trim() || findingLead(f.body);
+    lines.push(
+      `| ${SEV_EMOJI[f.severity]} ${SEV_LABEL[f.severity]} | ${location} | ${escapeTableCell(title)} |`,
+    );
+  }
+  return lines.join("\n");
 }
 
 function escapeHtmlText(text: string): string {
@@ -1164,15 +1343,33 @@ function escapeHtmlText(text: string): string {
 export type CombinedSummaryRow = {
   readonly verdict: string;
   readonly scope: string;
+  readonly takeaway?: string;
   readonly sha?: string;
   readonly commitUrl?: string;
+  readonly blockers?: number;
+  readonly warnings?: number;
+  readonly nits?: number;
+  readonly failed?: boolean;
+  readonly degraded?: boolean;
+  readonly skipped?: boolean;
+  readonly notRun?: boolean;
+  readonly clean?: boolean;
 };
 
 const summaryRowSchema = z.object({
   verdict: z.string(),
   scope: z.string(),
+  takeaway: z.string().optional(),
   sha: z.string().optional(),
   commitUrl: z.string().optional(),
+  blockers: z.number().int().nonnegative().optional(),
+  warnings: z.number().int().nonnegative().optional(),
+  nits: z.number().int().nonnegative().optional(),
+  failed: z.boolean().optional(),
+  degraded: z.boolean().optional(),
+  skipped: z.boolean().optional(),
+  notRun: z.boolean().optional(),
+  clean: z.boolean().optional(),
 });
 
 /** Encode overview-table row metadata inside a hidden HTML comment. */
@@ -1224,12 +1421,90 @@ export type OverviewEntry = {
   readonly unchanged?: boolean;
 };
 
+export type CombinedSectionEntry = OverviewEntry & {
+  readonly content: string;
+};
+
+function rowCounts(row: CombinedSummaryRow): {
+  blockers: number;
+  warnings: number;
+  nits: number;
+  failed: boolean;
+  degraded: boolean;
+  skipped: boolean;
+  notRun: boolean;
+} {
+  const parsedCount = (emoji: string): number => {
+    const m = new RegExp(`${emoji}\\s*(\\d+)`).exec(row.verdict);
+    return m?.[1] ? Number(m[1]) : 0;
+  };
+  return {
+    blockers: row.blockers ?? parsedCount("🔴"),
+    warnings: row.warnings ?? parsedCount("🟡"),
+    nits: row.nits ?? parsedCount("🔵"),
+    failed: row.failed ?? row.verdict.includes("Failed"),
+    degraded: row.degraded ?? row.verdict.includes("degraded"),
+    skipped: row.skipped ?? row.verdict.includes("⏸️"),
+    notRun: row.notRun ?? row.verdict.includes("➖"),
+  };
+}
+
+function aggregateVerdict(entries: readonly OverviewEntry[]): {
+  readonly label: string;
+  readonly hasFindings: boolean;
+  readonly ranCount: number;
+} {
+  let blockers = 0;
+  let warnings = 0;
+  let nits = 0;
+  let failed = 0;
+  let degraded = 0;
+  let skipped = 0;
+  let ranCount = 0;
+  for (const { row } of entries) {
+    const c = rowCounts(row);
+    if (c.notRun) continue;
+    if (c.skipped) {
+      skipped++;
+      continue;
+    }
+    if (c.failed) {
+      failed++;
+      continue;
+    }
+    ranCount++;
+    blockers += c.blockers;
+    warnings += c.warnings;
+    nits += c.nits;
+    if (c.degraded) degraded++;
+  }
+  const bits: string[] = [];
+  if (blockers > 0) bits.push(`🔴 ${pluralize(blockers, "blocker")}`);
+  if (warnings > 0) bits.push(`🟡 ${pluralize(warnings, "warning")}`);
+  if (nits > 0) bits.push(`🔵 ${pluralize(nits, "nit")}`);
+  if (failed > 0) bits.push(`⚠️ ${failed} failed`);
+  if (degraded > 0) bits.push("⚠️ degraded");
+  const hasFindings = blockers + warnings + nits > 0;
+  if (bits.length > 0) {
+    return { label: bits.join(" · "), hasFindings, ranCount };
+  }
+  if (ranCount > 0) {
+    return { label: "✅ No issues", hasFindings: false, ranCount };
+  }
+  if (skipped > 0) {
+    return { label: "⏸️ Skipped", hasFindings: false, ranCount: 0 };
+  }
+  return { label: "➖ Nothing in scope", hasFindings: false, ranCount: 0 };
+}
+
 /** Render the top-level overview table for a combined summary comment. */
 export function renderOverviewTable(
   entries: readonly OverviewEntry[],
   ref?: PullRef,
 ): string {
-  const sorted = entries
+  const active = entries.filter(({ row }) => !rowCounts(row).notRun);
+  const shown = active.length > 0 ? active : entries;
+  const sorted = shown
     .map((entry, index) => ({ entry, index }))
     .sort(
       (a, b) =>
@@ -1238,34 +1513,231 @@ export function renderOverviewTable(
     )
     .map(({ entry }) => entry);
 
+  const distinctShas = new Set(
+    sorted.map((e) => e.row.sha).filter((s): s is string => Boolean(s)),
+  );
+  const showCommit = distinctShas.size > 1;
+  const showSummary = sorted.some((e) => Boolean(e.row.takeaway?.trim()));
+
+  const headers = ["Reviewer", "Verdict", "Scope"];
+  if (showCommit) headers.push("Commit");
+  if (showSummary) headers.push("Summary");
+
   const lines = [
     COMBINED_OVERVIEW_START,
-    "| Reviewer | Verdict | Scope | Commit |",
-    "| --- | --- | --- | --- |",
+    `| ${headers.join(" | ")} |`,
+    `| ${headers.map(() => "---").join(" | ")} |`,
   ];
   for (const { reviewer, row, unchanged } of sorted) {
     const verdict =
       unchanged && !row.verdict.includes("(unchanged)")
         ? `${row.verdict} _(unchanged)_`
         : row.verdict;
-    const shortSha = row.sha?.slice(0, 7);
-    const commitUrl =
-      row.commitUrl ??
-      (row.sha && ref
-        ? `https://github.com/${ref.owner}/${ref.repo}/commit/${row.sha}`
-        : undefined);
-    const commit =
-      shortSha && commitUrl
-        ? `[\`${shortSha}\`](${commitUrl})`
-        : shortSha
-          ? `\`${shortSha}\``
-          : "—";
-    lines.push(
-      `| **${escapeTableCell(reviewer)}** | ${escapeTableCell(verdict)} | ${escapeTableCell(row.scope)} | ${commit} |`,
-    );
+    const cells = [
+      `**${escapeTableCell(reviewer)}**`,
+      escapeTableCell(verdict),
+      escapeTableCell(row.scope),
+    ];
+    if (showCommit) {
+      const shortSha = row.sha?.slice(0, 7);
+      const commitUrl =
+        row.commitUrl ??
+        (row.sha && ref
+          ? `https://github.com/${ref.owner}/${ref.repo}/commit/${row.sha}`
+          : undefined);
+      const commit =
+        shortSha && commitUrl
+          ? `[\`${shortSha}\`](${commitUrl})`
+          : shortSha
+            ? `\`${shortSha}\``
+            : "—";
+      cells.push(commit);
+    }
+    if (showSummary) {
+      cells.push(row.takeaway ? escapeTableCell(row.takeaway) : "—");
+    }
+    lines.push(`| ${cells.join(" | ")} |`);
   }
   lines.push(COMBINED_OVERVIEW_END);
   return lines.join("\n");
+}
+
+function isCleanGroupableSection(entry: CombinedSectionEntry): boolean {
+  const c = rowCounts(entry.row);
+  if (c.notRun || c.skipped || c.failed || c.degraded) return false;
+  if (c.blockers + c.warnings + c.nits > 0) return false;
+  if (entry.row.clean === true) return true;
+  if (entry.row.clean === false) return false;
+  // Legacy v0.19.3 clean sections were wrapped in `<details><summary>✅ ...`.
+  return (
+    entry.row.verdict.includes("✅") &&
+    /^<details>\s*\n<summary>✅ /.test(entry.content.trim())
+  );
+}
+
+/** Unwrap a legacy v0.19.3 per-reviewer `<details>` clean block so grouping never nests `<details>`. */
+function normalizeCleanSectionContent(
+  reviewer: string,
+  row: CombinedSummaryRow,
+  content: string,
+): string {
+  const trimmed = content.trim();
+  const match =
+    /^<details>\s*\n<summary>[^\n]*<\/summary>\s*\n([\s\S]*?)\n<\/details>$/.exec(
+      trimmed,
+    );
+  if (!match?.[1]) return trimmed;
+  const inner = match[1].trim();
+  const heading = `#### **${reviewer}** · ${row.scope}`;
+  return inner.startsWith(`#### **${reviewer}**`)
+    ? inner
+    : `${heading}\n\n${inner}`;
+}
+
+function formatNotRunFooter(entries: readonly CombinedSectionEntry[]): string {
+  const standard: string[] = [];
+  const custom: string[] = [];
+  for (const { reviewer, row } of entries) {
+    const reason = row.scope.trim();
+    if (
+      !reason ||
+      reason === "—" ||
+      /^No changed files in scope\.?$/i.test(reason)
+    ) {
+      standard.push(`\`${reviewer}\``);
+    } else {
+      custom.push(`\`${reviewer}\` (${reason})`);
+    }
+  }
+  const bits: string[] = [];
+  if (standard.length > 0) {
+    bits.push(`Not run (no files in scope): ${standard.join(", ")}`);
+  }
+  if (custom.length > 0) {
+    bits.push(`Not run: ${custom.join(", ")}`);
+  }
+  return `<sub>${bits.join(" · ")}</sub>`;
+}
+
+/**
+ * Assemble a complete, scannable combined summary from per-reviewer section entries.
+ * Shared by both initial rendering and incremental preservation so layout never drifts.
+ */
+export function assembleCombinedSummary(
+  sections: readonly CombinedSectionEntry[],
+  ref?: PullRef,
+): string {
+  const aggregate = aggregateVerdict(sections);
+  const heading = `## 🔍 Loupe review · ${aggregate.label}`;
+
+  const sorted = sections
+    .map((entry, index) => ({ entry, index }))
+    .sort(
+      (a, b) =>
+        summaryRowPriority(a.entry.row.verdict) -
+          summaryRowPriority(b.entry.row.verdict) || a.index - b.index,
+    )
+    .map(({ entry }) => entry);
+
+  const notRunEntries = sorted.filter((e) => rowCounts(e.row).notRun);
+  const activeEntries = sorted.filter((e) => !rowCounts(e.row).notRun);
+
+  const wrapSection = (reviewer: string, content: string): string =>
+    `<!-- loupe:section:${reviewer}:start -->\n${content.trim()}\n<!-- loupe:section:${reviewer}:end -->`;
+
+  if (activeEntries.length === 0) {
+    const names = notRunEntries.map((e) => `\`${e.reviewer}\``).join(", ");
+    const blocks: string[] = [
+      heading,
+      names
+        ? `No changed files in scope for any configured reviewer (${names}).`
+        : "No reviewers ran.",
+      ...notRunEntries.map((e) => wrapSection(e.reviewer, e.content)),
+      "<sub>Mention `@loupe review` to run a full review.</sub>",
+    ];
+    return blocks.join("\n\n");
+  }
+
+  const expandedEntries = activeEntries.filter(
+    (e) => !isCleanGroupableSection(e),
+  );
+  const cleanEntries = activeEntries.filter((e) => isCleanGroupableSection(e));
+
+  const parts: string[] = [heading, renderOverviewTable(activeEntries, ref)];
+
+  if (expandedEntries.length > 0) {
+    parts.push(
+      expandedEntries
+        .map((e) => wrapSection(e.reviewer, e.content))
+        .join("\n\n---\n\n"),
+    );
+  }
+
+  if (cleanEntries.length > 0) {
+    const labelNames = cleanEntries
+      .map((e) => `<code>${escapeHtmlText(e.reviewer)}</code>`)
+      .join(", ");
+    const allPassed = expandedEntries.length === 0;
+    const summaryLabel = allPassed
+      ? cleanEntries.length === 1
+        ? `Details &amp; checks (${labelNames})`
+        : `Details &amp; checks (${cleanEntries.length}): ${labelNames}`
+      : cleanEntries.length === 1
+        ? `✅ Passed reviewer details (${labelNames})`
+        : `✅ Passed reviewer details (${cleanEntries.length}): ${labelNames}`;
+    const cleanBody = cleanEntries
+      .map((e) =>
+        wrapSection(
+          e.reviewer,
+          normalizeCleanSectionContent(e.reviewer, e.row, e.content),
+        ),
+      )
+      .join("\n\n---\n\n");
+    parts.push(
+      `<details>\n<summary>${summaryLabel}</summary>\n\n${cleanBody}\n\n</details>`,
+    );
+  }
+
+  if (notRunEntries.length > 0) {
+    parts.push(
+      notRunEntries.map((e) => wrapSection(e.reviewer, e.content)).join("\n\n"),
+    );
+    parts.push(formatNotRunFooter(notRunEntries));
+  }
+
+  const shas = [
+    ...new Set(
+      activeEntries
+        .map((e) => e.row.sha)
+        .filter((s): s is string => Boolean(s)),
+    ),
+  ];
+  const footerBits: string[] = [];
+  if (shas.length === 1 && shas[0]) {
+    const sha = shas[0];
+    const rowWithUrl = activeEntries.find(
+      (e) => e.row.sha === sha && e.row.commitUrl,
+    );
+    const commitUrl =
+      rowWithUrl?.row.commitUrl ??
+      (ref
+        ? `https://github.com/${ref.owner}/${ref.repo}/commit/${sha}`
+        : undefined);
+    const shortSha = sha.slice(0, 7);
+    footerBits.push(
+      commitUrl
+        ? `Reviewed [\`${shortSha}\`](${commitUrl})`
+        : `Reviewed \`${shortSha}\``,
+    );
+  }
+  footerBits.push(
+    aggregate.hasFindings
+      ? "Use `@loupe fix` to address open findings, or mention `@loupe` to ask about this PR."
+      : "Mention `@loupe` to ask about this PR, or `@loupe review` to re-run.",
+  );
+  parts.push(`<sub>${footerBits.join(" · ")}</sub>`);
+
+  return parts.join("\n\n");
 }
 
 function inferLegacySummaryRow(
@@ -1297,13 +1769,13 @@ function inferLegacySummaryRow(
     };
   }
   if (content.includes("⚠️ Reviewer failed:")) {
-    return { verdict: "⚠️ Failed", scope: "—" };
+    return { verdict: "⚠️ Failed", scope: "—", failed: true };
   }
   if (content.includes("⏸️ Skipped:")) {
-    return { verdict: "⏸️ Skipped", scope: "—" };
+    return { verdict: "⏸️ Skipped", scope: "—", skipped: true };
   }
   if (content.includes("_Not run:")) {
-    return { verdict: "➖ Not run", scope: "—" };
+    return { verdict: "➖ Not run", scope: "—", notRun: true };
   }
   return {
     verdict: "Previous review",
@@ -1313,13 +1785,9 @@ function inferLegacySummaryRow(
   };
 }
 
-/** Rebuild the overview table from the final sections (after incremental preservation). */
+/** Rebuild the combined summary layout and overview table from the final sections. */
 export function refreshCombinedOverview(body: string, ref?: PullRef): string {
-  const startIdx = body.indexOf(COMBINED_OVERVIEW_START);
-  if (startIdx < 0) return body;
-  const endIdx = body.indexOf(COMBINED_OVERVIEW_END, startIdx);
-  if (endIdx < 0) return body;
-  const entries: OverviewEntry[] = [];
+  const sections: CombinedSectionEntry[] = [];
   for (const match of body.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
   )) {
@@ -1328,18 +1796,19 @@ export function refreshCombinedOverview(body: string, ref?: PullRef): string {
     if (!reviewer || content === undefined) continue;
     const row =
       parseSummaryRow(content) ?? inferLegacySummaryRow(reviewer, content, ref);
-    entries.push({
+    sections.push({
       reviewer,
       row,
+      content,
       unchanged: content.includes("> ℹ️ Not updated in this run."),
     });
   }
-  if (entries.length === 0) return body;
-  const table = renderOverviewTable(entries, ref);
-  return `${body.slice(0, startIdx)}${table}${body.slice(endIdx + COMBINED_OVERVIEW_END.length)}`;
+  if (sections.length === 0) return body;
+  return assembleCombinedSummary(sections, ref);
 }
 
 type RenderReviewBodyInput = {
+  readonly ref: PullRef;
   readonly title: string;
   readonly reviewerName: string;
   readonly verdict: string;
@@ -1347,6 +1816,7 @@ type RenderReviewBodyInput = {
   readonly stats: string;
   readonly review: ReviewOutput;
   readonly inline: readonly Finding[];
+  readonly inlineUrls: ReadonlyMap<Finding, string>;
   readonly overflow: readonly Finding[];
   readonly dropped: readonly Note[];
   readonly diagnostics: ReviewDiagnostics | undefined;
@@ -1361,6 +1831,7 @@ type RenderReviewBodyInput = {
 /** Assemble the rich Markdown review body from the structured review output. */
 function renderReviewBody(input: RenderReviewBodyInput): string {
   const {
+    ref,
     title,
     reviewerName,
     verdict,
@@ -1368,6 +1839,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     stats,
     review,
     inline,
+    inlineUrls,
     overflow,
     dropped,
     diagnostics,
@@ -1380,16 +1852,11 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const shortSha = headSha.slice(0, 7);
   const commitLink = `[\`${shortSha}\`](${commitUrl})`;
   const checked = review.checked ?? [];
-  const rowMarker = encodeSummaryRow({
-    verdict,
-    scope,
-    sha: headSha,
-    commitUrl,
-  });
+  const counts = countSeverities(inline, review, overflow);
+  const takeaway = summaryTakeaway(review.summary);
 
-  // In a combined summary, collapse clean reviewers into a single `<details>`
-  // row so issues and blockers stand out immediately without scrolling past
-  // clean-reviewer prose.
+  // In a combined summary, clean reviewers group into one shared `<details>`
+  // drawer in `assembleCombinedSummary` so findings stand out immediately.
   const isCleanCollapsible =
     combined &&
     inline.length === 0 &&
@@ -1400,8 +1867,24 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     !review.diagram &&
     !/<\/?details\b/i.test(review.summary);
 
+  const rowMarker = encodeSummaryRow({
+    verdict,
+    scope,
+    ...(takeaway ? { takeaway } : {}),
+    sha: headSha,
+    commitUrl,
+    blockers: counts.blockers,
+    warnings: counts.warnings,
+    nits: counts.nits,
+    ...(degraded ? { degraded: true } : {}),
+    clean: isCleanCollapsible,
+  });
+
   if (isCleanCollapsible) {
-    const inner: string[] = [review.summary.trim() || "No issues found."];
+    const inner: string[] = [
+      `#### **${reviewerName}** · ${scope}`,
+      review.summary.trim() || "No issues found.",
+    ];
     if (checked.length > 0) {
       inner.push(
         `**Checked**\n${checked.map((c) => `- ${c.replace(/\s+/g, " ").trim()}`).join("\n")}`,
@@ -1409,22 +1892,18 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     }
     if (review.highlights.length > 0) {
       inner.push(
-        `#### Highlights\n${review.highlights.map((h) => `- ✅ ${h}`).join("\n")}`,
+        `**Highlights**\n${review.highlights.map((h) => `- ✅ ${h}`).join("\n")}`,
       );
     }
     inner.push(renderCompactMetaLine(diagnostics, commitLink));
     inner.push(`${rowMarker}\n${summaryTag}`);
-    return [
-      "<details>",
-      `<summary>✅ <strong>${escapeHtmlText(reviewerName)}</strong> — No issues · ${scope}</summary>`,
-      "",
-      inner.join("\n\n"),
-      "</details>",
-    ].join("\n");
+    return inner.join("\n\n");
   }
 
   const parts: string[] = [
-    combined ? `### ${reviewerName} · ${stats}` : `### 🔍 ${title}\n\n${stats}`,
+    combined
+      ? `### ${reviewerName} · ${stats}`
+      : `## 🔍 ${title} · ${verdict}\n\n<sub>${scope}</sub>`,
   ];
   if (review.summary.trim()) parts.push(review.summary.trim());
 
@@ -1432,16 +1911,16 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   // code fences, so each one is its own block rather than a bullet.
   if (review.concerns.length > 0) {
     parts.push(
-      `#### Concerns\n\n${review.concerns
+      `#### PR-level concerns\n\n${review.concerns
         .map(
           (c) =>
-            `${SEV_EMOJI[c.severity]} **${c.title}**\n\n${c.detail.trim()}`,
+            `##### ${SEV_EMOJI[c.severity]} ${c.title}\n\n${c.detail.trim()}`,
         )
         .join("\n\n")}`,
     );
   }
   if (inline.length > 0) {
-    parts.push(renderInlineFindingsIndex(inline));
+    parts.push(renderFindingsTable(inline, ref, headSha, inlineUrls));
   }
   if (review.highlights.length > 0) {
     parts.push(
@@ -1452,15 +1931,23 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     parts.push("```mermaid\n" + review.diagram + "\n```");
   }
   if (dropped.length > 0) {
+    const noteLabels = compactPathLabels(dropped.map((f) => f.path));
     parts.push(
       `<details><summary>Other notes (${dropped.length})</summary>\n\n${dropped
-        .map(
-          (f) =>
-            `${SEV_EMOJI[f.severity]} \`${anchorLabel(f)}\`${
-              f.line === undefined ? " _unanchored_" : ""
-            }\n\n${f.body.trim()}`,
-        )
-        .join("\n\n")}\n\n</details>`,
+        .map((f) => {
+          const shortPath = noteLabels.get(f.path) ?? f.path;
+          const displayAnchor =
+            f.line === undefined ? shortPath : `${shortPath}:${f.line}`;
+          const link = formatLocationLink(
+            displayAnchor,
+            anchorLabel(f),
+            blobLineUrl(ref, headSha, f.path, f.line),
+          );
+          const unanchored = f.line === undefined ? " _unanchored_" : "";
+          const noteTitle = f.title ? ` · **${f.title}**` : "";
+          return `${SEV_EMOJI[f.severity]} **${SEV_LABEL[f.severity]}** · ${link}${unanchored}${noteTitle}\n\n${f.body.trim()}`;
+        })
+        .join("\n\n---\n\n")}\n\n</details>`,
     );
   }
   if (diagnostics) {
@@ -1472,7 +1959,13 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     parts.push(`<sub>Commit: ${commitLink}</sub>`);
     parts.push(`${rowMarker}\n${summaryTag}`);
   } else {
-    parts.push(`Last reviewed commit: ${commitLink}\n\n${summaryTag}`);
+    const hasFindings = counts.blockers + counts.warnings + counts.nits > 0;
+    const actionHint = hasFindings
+      ? "Use `@loupe fix` to address open findings, or mention `@loupe` to ask about this PR."
+      : "Mention `@loupe` to ask about this PR, or `@loupe review` to re-run.";
+    parts.push(
+      `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${summaryTag}`,
+    );
   }
   return parts.join("\n\n");
 }
@@ -1783,8 +2276,8 @@ export async function postReview(
     ...review.concerns,
   ].some((f) => f.severity === "blocker");
   const title = opts.reviewerName
-    ? `loupe · ${opts.reviewerName}`
-    : "loupe review";
+    ? `Loupe · ${opts.reviewerName}`
+    : "Loupe review";
   const tag = makeMarker(opts.reviewerName, opts.headSha);
   const summaryTag = makeSummaryMarker(opts.reviewerName, opts.headSha);
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
@@ -1793,26 +2286,10 @@ export async function postReview(
   const verdict = verdictLabel(inline, review, degraded, overflow);
   const scope = scopeLabel(opts.fileCount);
   const stats = statLine(inline, review, opts.fileCount, degraded, overflow);
-  const summaryBody = renderReviewBody({
-    title,
-    reviewerName: opts.reviewerName ?? "default",
-    verdict,
-    scope,
-    stats,
-    review,
-    inline,
-    overflow,
-    dropped,
-    diagnostics: opts.diagnostics,
-    degraded,
-    headSha: opts.headSha,
-    commitUrl,
-    summaryTag,
-    combined: Boolean(opts.deferSummary),
-  });
 
+  const inlineUrls = new Map<Finding, string>();
   if (inline.length > 0 || hasBlocker) {
-    const review = {
+    const reviewPayload = {
       ...ref,
       // GitHub requires content when a review has no inline comments. Keep that
       // body visually empty while preserving PR-level blocker verdicts.
@@ -1820,14 +2297,16 @@ export async function postReview(
       comments: inline.map((f) => ({
         path: f.path,
         line: f.line,
-        body: `${SEV_EMOJI[f.severity]} **${f.severity}** ${f.body}\n\n${tag}`,
+        body: formatInlineComment(f, opts.reviewerName, tag),
       })),
     };
+    let createdReviewId: number | undefined;
     try {
-      await octokit.pulls.createReview({
-        ...review,
+      const created = await octokit.pulls.createReview({
+        ...reviewPayload,
         event: hasBlocker ? "REQUEST_CHANGES" : "COMMENT",
       });
+      createdReviewId = created?.data?.id;
     } catch (err) {
       // GitHub rejects REQUEST_CHANGES (422) when the token's identity authored
       // the PR, e.g. bot-opened promotion PRs reviewed with the same
@@ -1838,9 +2317,67 @@ export async function postReview(
       logger.warn(
         "cannot request changes on own pull request; posting blocker findings as a COMMENT review",
       );
-      await octokit.pulls.createReview({ ...review, event: "COMMENT" });
+      const created = await octokit.pulls.createReview({
+        ...reviewPayload,
+        event: "COMMENT",
+      });
+      createdReviewId = created?.data?.id;
+    }
+
+    if (
+      inline.length > 0 &&
+      typeof createdReviewId === "number" &&
+      typeof octokit.paginate === "function" &&
+      typeof octokit.pulls.listCommentsForReview === "function"
+    ) {
+      try {
+        const posted = await octokit.paginate(
+          octokit.pulls.listCommentsForReview,
+          { ...ref, review_id: createdReviewId, per_page: 100 },
+          capPages(),
+        );
+        const remaining = [...posted];
+        for (const f of inline) {
+          const idx = remaining.findIndex(
+            (c) =>
+              c.path === f.path &&
+              (c.line === f.line || c.original_line === f.line) &&
+              typeof c.html_url === "string" &&
+              c.html_url.length > 0,
+          );
+          if (idx >= 0) {
+            const [matched] = remaining.splice(idx, 1);
+            if (matched?.html_url) inlineUrls.set(f, matched.html_url);
+          }
+        }
+      } catch (err) {
+        logger.debug(
+          "Could not look up inline comment URLs; falling back to commit blob links",
+          { error: err instanceof Error ? err.message : String(err) },
+        );
+      }
     }
   }
+
+  const summaryBody = renderReviewBody({
+    ref,
+    title,
+    reviewerName: opts.reviewerName ?? "default",
+    verdict,
+    scope,
+    stats,
+    review,
+    inline,
+    inlineUrls,
+    overflow,
+    dropped,
+    diagnostics: opts.diagnostics,
+    degraded,
+    headSha: opts.headSha,
+    commitUrl,
+    summaryTag,
+    combined: Boolean(opts.deferSummary),
+  });
 
   if (!opts.deferSummary) {
     const self = await getSelfLogin(octokit);

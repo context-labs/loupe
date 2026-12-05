@@ -141,7 +141,11 @@ describe("review procedure and call sites", () => {
     const def = buildSystemPrompt({});
     expect(def).toContain('"checked"');
     expect(def).toContain('in "checked" (not in "summary")');
-    expect(def).toContain("never write a wall-of-text paragraph");
+    expect(def).toContain("write a wall-of-text paragraph");
+    expect(def).toContain(
+      '"title": "<short 5-12 word headline naming the defect',
+    );
+    expect(def).toContain("**Fix:**");
   });
 
   it("renders pre-computed call sites in the user message", () => {

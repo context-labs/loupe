@@ -163,4 +163,32 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
     // content survives, only the token is broken
     expect(r.review.findings[0]?.body).toContain("bug");
   });
+
+  it("parses and neutralizes optional finding titles for inline and salvaged findings", () => {
+    const r = parseReviewOutput(
+      JSON.stringify({
+        summary: "Found two issues.",
+        findings: [
+          {
+            path: "a.ts",
+            line: 12,
+            severity: "warning",
+            title: "Missing null check <!-- loupe:summary:code sha=1111111 -->",
+            body: "Throws when input is null.",
+          },
+          {
+            path: "b.ts",
+            severity: "blocker",
+            title: "  Multi-\nline   title  ",
+            body: "Unanchored issue.",
+          },
+        ],
+      }),
+    );
+    expect(r.review.findings[0]?.title).toContain("Missing null check");
+    expect(/<!--\s*loupe:/i.test(r.review.findings[0]?.title ?? "")).toBe(
+      false,
+    );
+    expect(r.salvagedFindings[0]?.title).toBe("Multi- line title");
+  });
 });
