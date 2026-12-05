@@ -82,6 +82,13 @@ describe("parseReviewOutput — recognizable review", () => {
     expect(/<!--\s*loupe:/i.test(JSON.stringify(r.review.checked))).toBe(false);
   });
 
+  it("accepts a checked-only clean review object and rejects non-array checked", () => {
+    const ok = parseReviewOutput('{"checked":["Verified caller X."]}');
+    expect(ok.review.summary).toBe("");
+    expect(ok.review.checked).toEqual(["Verified caller X."]);
+    expect(() => parseReviewOutput('{"checked":true}')).toThrow(/not a review/);
+  });
+
   it("accepts null summary/findings/highlights in a minimal review object", () => {
     const r = parseReviewOutput(
       JSON.stringify({

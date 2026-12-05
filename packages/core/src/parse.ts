@@ -89,20 +89,24 @@ export function parseReviewOutput(stdout: string): ParsedReview {
     findings?: unknown;
     concerns?: unknown;
     highlights?: unknown;
+    checked?: unknown;
     diagram?: unknown;
   } | null;
   const isArrayOrAbsent = (v: unknown): boolean =>
     v === undefined || v === null || Array.isArray(v);
   // "Recognizable review" = an object carrying at least one review key. A model
   // that has nothing to report may emit a minimal object (e.g.
-  // `{"highlights":[],"diagram":""}`) with no `summary` — that is an empty clean
-  // review, not a failure (schema defaults summary to "" and the arrays to []).
-  // Unrelated JSON like `{"status":"done"}` carries no review key and still fails.
+  // `{"highlights":[],"diagram":""}` or `{"checked":["..."]}`) with no
+  // `summary` — that is an empty clean review, not a failure (schema defaults
+  // summary to "" and the arrays to []). Unrelated JSON like
+  // `{"status":"done"}` or `{"checked":true}` carries no valid review shape
+  // and still fails.
   const reviewKeys = [
     "summary",
     "findings",
     "concerns",
     "highlights",
+    "checked",
     "diagram",
   ];
   const hasReviewKey =
@@ -115,10 +119,11 @@ export function parseReviewOutput(stdout: string): ParsedReview {
       shape.summary !== null &&
       typeof shape.summary !== "string") ||
     !isArrayOrAbsent(shape?.findings) ||
-    !isArrayOrAbsent(shape?.concerns)
+    !isArrayOrAbsent(shape?.concerns) ||
+    !isArrayOrAbsent(shape?.checked)
   ) {
     throw new Error(
-      `Harness output is not a review (expected an object with a "summary"/"findings"/"concerns"/"highlights"/"diagram" key; "summary" a string and "findings"/"concerns" arrays when present):\n${candidate.slice(0, 1000)}`,
+      `Harness output is not a review (expected an object with a "summary"/"findings"/"concerns"/"highlights"/"checked"/"diagram" key; "summary" a string and "findings"/"concerns"/"checked" arrays when present):\n${candidate.slice(0, 1000)}`,
     );
   }
   const { summary, findings, concerns, highlights, checked, diagram } =
