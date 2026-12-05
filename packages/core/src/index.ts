@@ -1480,6 +1480,7 @@ export async function produceReview(
         ...firstSurvivor.review,
         concerns: mergeEnsembleConcerns(runs.map((r) => r.review.concerns)),
         highlights: mergeHighlights(runs.map((r) => r.review.highlights)),
+        checked: mergeHighlights(runs.map((r) => r.review.checked ?? [])),
       };
       dropped = dedupeNotes(runs.map((r) => r.dropped));
       // Keep the majority threshold relative to the configured panel, not the

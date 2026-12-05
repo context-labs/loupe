@@ -137,6 +137,13 @@ describe("review procedure and call sites", () => {
     );
   });
 
+  it("directs verified callers and absence claims into checked rather than summary", () => {
+    const def = buildSystemPrompt({});
+    expect(def).toContain('"checked"');
+    expect(def).toContain('in "checked" (not in "summary")');
+    expect(def).toContain("never write a wall-of-text paragraph");
+  });
+
   it("renders pre-computed call sites in the user message", () => {
     const p = buildUserPrompt({
       title: "t",

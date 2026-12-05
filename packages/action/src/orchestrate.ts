@@ -7,13 +7,19 @@ import {
   checkPublishable,
   createReviewRunCache,
   dedupeFindings,
+  encodeSummaryRow,
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  isDegraded,
   listResolvedLoupeFindings,
   makeOctokit,
+  parseSummaryRow,
   postIssueComment,
+  renderOverviewTable,
+  summaryRowPriority,
   upsertCombinedSummary,
+  type CombinedSummaryRow,
   type Finding,
   type OpenLoupeFinding,
   type ProducedReview,
@@ -136,32 +142,89 @@ export function skipReasonText(reason: SkipReason): string {
   return "head moved";
 }
 
+function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
+  const all = [...(result.inline ?? []), ...(result.overflow ?? [])];
+  const n = (s: Finding["severity"]): number =>
+    all.filter((f) => f.severity === s).length;
+  const bits: string[] = [];
+  if (n("blocker")) bits.push(`🔴 ${n("blocker")}`);
+  else if (result.requestedChanges) bits.push("🔴 1");
+  if (n("warning")) bits.push(`🟡 ${n("warning")}`);
+  if (n("nit")) bits.push(`🔵 ${n("nit")}`);
+  if (bits.length === 0) bits.push("✅ No issues");
+  if (result.diagnostics && isDegraded(result.diagnostics)) {
+    bits.push("⚠️ degraded run");
+  }
+  return {
+    verdict: bits.join(" · "),
+    scope: "—",
+    ...(result.reviewedHeadSha ? { sha: result.reviewedHeadSha } : {}),
+  };
+}
+
 export function renderCombinedSummary(
   outcomes: readonly ReviewerOutcome[],
 ): string {
-  const sections = outcomes.map((outcome) => {
+  const items = outcomes.map((outcome, index) => {
     const start = `<!-- loupe:section:${outcome.name}:start -->`;
     const end = `<!-- loupe:section:${outcome.name}:end -->`;
     let content: string;
+    let row: CombinedSummaryRow;
     if (!outcome.ok) {
-      content = `## ${outcome.name}\n\n⚠️ Reviewer failed: ${outcome.error.split("\n")[0]?.slice(0, 300)}`;
+      row = { verdict: "⚠️ Failed", scope: "—" };
+      content = [
+        `### ⚠️ ${outcome.name} · Failed`,
+        `> Reviewer failed: ${outcome.error.split("\n")[0]?.slice(0, 300)}`,
+        encodeSummaryRow(row),
+      ].join("\n\n");
     } else if (outcome.result.skipped) {
-      content = `## ${outcome.name}\n\n⏸️ Skipped: the PR ${skipReasonText(outcome.result.skipped.reason)} before loupe could publish. Findings were computed but not posted.`;
+      const reasonText = skipReasonText(outcome.result.skipped.reason);
+      row = { verdict: "⏸️ Skipped", scope: `PR ${reasonText}` };
+      content = [
+        `> ⏸️ **${outcome.name}** — Skipped: the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
+        `${encodeSummaryRow(row)}\n<!-- loupe:stub:skipped -->`,
+      ].join("\n\n");
     } else if (!outcome.result.summaryBody) {
-      content = `## ${outcome.name}\n\n_Not run: ${outcome.result.summary}_`;
+      const reason =
+        outcome.result.summary.trim() || "No changed files in scope.";
+      row = { verdict: "➖ Not run", scope: reason };
+      content = `${encodeSummaryRow(row)}\n<!-- loupe:stub:not-run -->`;
     } else {
-      content = outcome.result.summaryBody.replace(
-        /^### 🔍 [^\n]+\n\n/,
-        `## ${outcome.name}\n\n`,
-      );
+      const normalized = outcome.result.summaryBody
+        .trim()
+        .replace(/^### 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`);
+      const parsed = parseSummaryRow(normalized);
+      if (parsed) {
+        row = parsed;
+        content = normalized;
+      } else {
+        row = fallbackRowForResult(outcome.result);
+        content = `${normalized}\n\n${encodeSummaryRow(row)}`;
+      }
     }
-    return `${start}\n${content}\n${end}`;
+    return {
+      index,
+      reviewer: outcome.name,
+      row,
+      section: `${start}\n${content}\n${end}`,
+    };
   });
+
+  const ordered = [...items].sort(
+    (a, b) =>
+      summaryRowPriority(a.row.verdict) - summaryRowPriority(b.row.verdict) ||
+      a.index - b.index,
+  );
+  const overview = renderOverviewTable(
+    ordered.map(({ reviewer, row }) => ({ reviewer, row })),
+  );
+
   return [
     "# 🔍 Loupe review",
-    ...sections,
-    "Use `@loupe fix` to address all open findings.",
-  ].join("\n\n---\n\n");
+    overview,
+    ...ordered.map(({ section }) => section),
+    "<sub>Use `@loupe fix` to address open findings.</sub>",
+  ].join("\n\n");
 }
 
 export type RunReviewsOptions = {

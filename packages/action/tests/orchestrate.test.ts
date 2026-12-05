@@ -287,12 +287,14 @@ const skipped = (
 describe("renderCombinedSummary", () => {
   it("renders a skipped reviewer as a skipped section, not _Not run_", () => {
     const body = renderCombinedSummary([skipped("code", "merged")]);
+    expect(body).toContain("<!-- loupe:overview:start -->");
+    expect(body).toContain("| **code** | ⏸️ Skipped | PR merged | — |");
     expect(body).toContain("<!-- loupe:section:code:start -->");
-    expect(body).toContain("## code");
     expect(body).toContain(
-      "⏸️ Skipped: the PR merged before loupe could publish",
+      "⏸️ **code** — Skipped: the PR merged before loupe could publish",
     );
     expect(body).toContain("Findings were computed but not posted");
+    expect(body).toContain("<!-- loupe:stub:skipped -->");
     expect(body).not.toContain("_Not run_");
   });
 
@@ -305,14 +307,49 @@ describe("renderCombinedSummary", () => {
     );
   });
 
-  it("keeps the section markers so a skipped reviewer still has boundaries", () => {
+  it("keeps the section markers and sorts issues/failures ahead of clean and not-run reviewers", () => {
+    const sha = "a".repeat(40);
     const body = renderCombinedSummary([
       clean("zdr"),
-      skipped("code", "head-moved"),
+      {
+        name: "code",
+        ok: true,
+        result: {
+          ...clean("code").result,
+          reviewedHeadSha: sha,
+          summaryBody: `<details>\n<summary>✅ <strong>code</strong> — No issues · 3 files</summary>\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"3 files","sha":"${sha}"} -->\n<!-- loupe:summary:code sha=${sha} -->\n</details>`,
+        },
+      },
+      {
+        name: "security",
+        ok: true,
+        result: {
+          ...clean("security").result,
+          inlineCount: 1,
+          requestedChanges: true,
+          inline: [f("src/auth.ts", 10, "blocker", "Auth bypass")],
+          reviewedHeadSha: sha,
+          summaryBody: `### security · 🔴 1 · 3 files\n\nAuth bug.\n\n<!-- loupe:row:{"verdict":"🔴 1","scope":"3 files","sha":"${sha}"} -->\n<!-- loupe:summary:security sha=${sha} -->`,
+        },
+      },
+      skipped("docs", "head-moved"),
     ]);
     expect(body).toContain("<!-- loupe:section:zdr:start -->");
-    expect(body).toContain("<!-- loupe:section:code:start -->");
-    expect(body).toContain("<!-- loupe:section:code:end -->");
-    expect(body).toContain("⏸️ Skipped: the PR head moved");
+    expect(body).toContain("<!-- loupe:section:docs:start -->");
+    expect(body).toContain("<!-- loupe:section:docs:end -->");
+    expect(body).toContain("⏸️ **docs** — Skipped: the PR head moved");
+    // Overview table lists security (blocker) before code (clean) before docs (skipped) before zdr (not run).
+    expect(body.indexOf("| **security** |")).toBeLessThan(
+      body.indexOf("| **code** |"),
+    );
+    expect(body.indexOf("| **code** |")).toBeLessThan(
+      body.indexOf("| **docs** |"),
+    );
+    expect(body.indexOf("| **docs** |")).toBeLessThan(
+      body.indexOf("| **zdr** |"),
+    );
+    // Not-run reviewer stays only in the overview table + hidden stub, with no redundant heading.
+    expect(body).toContain("<!-- loupe:stub:not-run -->");
+    expect(body).not.toContain("## zdr");
   });
 });

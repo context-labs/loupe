@@ -108,17 +108,18 @@ Procedure — do these before writing any finding:
    finding if a tool confirmed the absence. If you cannot confirm an absence
    with a tool, do not flag it.
 4. Only then judge the diff's own logic.
-State in the summary which callers you checked and which absence claims you
-verified against the checkout.`.trim();
+Record which callers you checked and which absence claims you verified against
+the checkout as concise one-line items in "checked" (not in "summary").`.trim();
 
 const OUTPUT_CONTRACT = `
 Respond with ONE JSON object and NOTHING else — no prose before or after it,
 and do not wrap the object in a Markdown code fence. "summary", "detail", and
-"body" values are GitHub Markdown: paragraphs and fenced code blocks inside
-those strings are fine. Escape them as valid JSON strings.
+"body" values are GitHub Markdown: short paragraphs, bullets, and fenced code
+blocks inside those strings are fine. Escape them as valid JSON strings.
 Schema:
 {
-  "summary": "<what this PR does + your verdict>",
+  "summary": "<concise verdict — 1–2 short sentences when clean, or a 1-sentence verdict plus at most 3–5 short '- **Topic:** ...' bullets for multi-part PRs; lead with the verdict, never restate the diff, never write a wall-of-text paragraph>",
+  "checked": ["<concise one-line note of a caller, contract, or absence claim you verified against the checkout; omit or empty when none>"],
   "concerns": [
     {
       "title": "<short title of a PR-level issue not tied to any single line>",
@@ -139,8 +140,9 @@ Schema:
 }
 PREFER "findings" — if an issue relates to specific line(s), emit it as a finding
 with the diff line number (it becomes an inline comment). Reserve "concerns" for
-truly PR-wide issues with no line to point at. Empty arrays when nothing to say.
-"highlights" usually empty.`.trim();
+truly PR-wide issues with no line to point at. Keep "summary" scannable — put
+caller and absence-verification lists in "checked", not "summary". Empty arrays
+when nothing to say. "highlights" usually empty.`.trim();
 
 const PROFILE_DIRECTIVE: Record<Profile, string> = {
   quiet:

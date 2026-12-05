@@ -49,55 +49,59 @@ pullsGet.mockImplementation(async () => {
   };
 });
 
-vi.mock("@loupe/core", () => ({
-  makeOctokit: () => ({ pulls: { get: pullsGet } }),
-  fetchPullContext: vi.fn(async () => ({
-    title: "PR",
-    description: "",
-    headSha: "h".repeat(40),
-    headPaths: new Set<string>(),
-    files: [],
-  })),
-  fetchConventions: vi.fn(async () => ({ text: "", found: [] })),
-  fetchPullHistory: vi.fn(async () => ({
-    self: "github-actions[bot]",
-    issueComments: [],
-  })),
-  createReviewRunCache: () => ({
-    callSites: new Map(),
-    formalSpecs: new Map(),
-  }),
-  listResolvedLoupeFindings,
-  // Mirror checkPrOpen's real merged-then-closed ordering via the shared pullsGet.
-  checkPrOpen: async () => {
-    const pr = await pullsGet();
-    if (pr.data.merged) return { open: false, reason: "merged" as const };
-    if (pr.data.state === "closed")
-      return { open: false, reason: "closed" as const };
-    return { open: true };
-  },
-  // Mirror checkPublishable: same pullsGet, same merged/closed/head-moved order.
-  checkPublishable: async () => {
-    const pr = await pullsGet();
-    if (pr.data.merged)
-      return { publishable: false, reason: "merged" as const };
-    if (pr.data.state === "closed")
-      return { publishable: false, reason: "closed" as const };
-    if (pr.data.head.sha !== "h".repeat(40))
-      return { publishable: false, reason: "head-moved" as const };
-    return { publishable: true };
-  },
-  dedupeFindings: vi.fn(
-    (perReviewer: readonly { reviewer: string; findings: unknown[] }[]) =>
-      perReviewer.map((r) => ({
-        reviewer: r.reviewer,
-        inline: r.findings,
-        suppressed: 0,
-      })),
-  ),
-  upsertCombinedSummary,
-  postIssueComment,
-}));
+vi.mock("@loupe/core", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    makeOctokit: () => ({ pulls: { get: pullsGet } }),
+    fetchPullContext: vi.fn(async () => ({
+      title: "PR",
+      description: "",
+      headSha: "h".repeat(40),
+      headPaths: new Set<string>(),
+      files: [],
+    })),
+    fetchConventions: vi.fn(async () => ({ text: "", found: [] })),
+    fetchPullHistory: vi.fn(async () => ({
+      self: "github-actions[bot]",
+      issueComments: [],
+    })),
+    createReviewRunCache: () => ({
+      callSites: new Map(),
+      formalSpecs: new Map(),
+    }),
+    listResolvedLoupeFindings,
+    // Mirror checkPrOpen's real merged-then-closed ordering via the shared pullsGet.
+    checkPrOpen: async () => {
+      const pr = await pullsGet();
+      if (pr.data.merged) return { open: false, reason: "merged" as const };
+      if (pr.data.state === "closed")
+        return { open: false, reason: "closed" as const };
+      return { open: true };
+    },
+    // Mirror checkPublishable: same pullsGet, same merged/closed/head-moved order.
+    checkPublishable: async () => {
+      const pr = await pullsGet();
+      if (pr.data.merged)
+        return { publishable: false, reason: "merged" as const };
+      if (pr.data.state === "closed")
+        return { publishable: false, reason: "closed" as const };
+      if (pr.data.head.sha !== "h".repeat(40))
+        return { publishable: false, reason: "head-moved" as const };
+      return { publishable: true };
+    },
+    dedupeFindings: vi.fn(
+      (perReviewer: readonly { reviewer: string; findings: unknown[] }[]) =>
+        perReviewer.map((r) => ({
+          reviewer: r.reviewer,
+          inline: r.findings,
+          suppressed: 0,
+        })),
+    ),
+    upsertCombinedSummary,
+    postIssueComment,
+  };
+});
 
 const diagnostics = {
   mode: "agentic" as const,
