@@ -41,12 +41,20 @@ Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit.
 
 ## Summary comment body
 
-````
-### 🔍 loupe · <reviewer>
+In multi-reviewer runs, loupe publishes one combined summary comment with a top-level overview table (issues and failures sorted first), expanded sections for reviewers with findings/concerns/notes/degraded runs, collapsed `<details>` blocks for clean reviewers, and hidden stubs for `Not run` reviewers (which stay in the overview table without empty headings below). On incremental runs, unchanged reviewers' prior sections are preserved and the overview table is rebuilt so preserved rows show their carried-over verdict (`_(unchanged)_`) and commit SHA.
 
-🔴 1 · 🟡 2 · 4 files · ⚠️ degraded run   (the last part only when something was lost)
+````markdown
+# 🔍 Loupe review
 
-<summary from the agent>
+| Reviewer | Verdict | Scope | Commit |
+| --- | --- | --- | --- |
+| **side-effects** | 🔴 1 · 🟡 2 | 4 files | [`abc1234`](link) |
+| **code** | ✅ No issues | 4 files | [`abc1234`](link) |
+| **migrations** | ➖ Not run | No changed files in scope. | — |
+
+### side-effects · 🔴 1 · 🟡 2 · 4 files
+
+<concise verdict from the agent>
 
 #### Concerns
 
@@ -54,10 +62,12 @@ Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit.
 
 <detail>
 
+#### Findings (3 inline)
+- 🔴 `path:line` — <single-line lead from finding body>
+- 🟡 `path:line` — <single-line lead from finding body>
+
 #### Highlights
 - ✅ ...
-
-_3 inline comments on the diff below._
 
 ```mermaid   (only if the agent returned a diagram)
 ...
@@ -65,12 +75,19 @@ _3 inline comments on the diff below._
 
 <details><summary>Other notes (n)</summary> off-diff findings, each as its own Markdown block </details>
 
-<details><summary>Run details</summary> mode / verification / scope / dropped counts </details>
+<details><summary>Run details</summary> checked callers/absence notes + mode / verification / scope / non-zero filtered counts </details>
 
-Last reviewed commit: [`abc1234`](link)
+<sub>Commit: [`abc1234`](link)</sub>
 
-<!-- loupe:summary:<reviewer> sha=<head> -->
+<details>
+<summary>✅ <strong>code</strong> — No issues · 4 files</summary>
+
+<concise verdict + optional Checked list + compact metadata footer>
+
+</details>
 ````
+
+Standalone single-reviewer runs (`deferSummary: false`) render the same expanded structure under `### 🔍 loupe · <reviewer>` with `Last reviewed commit: [\`abc1234\`](link)` and `<!-- loupe:summary:<reviewer> sha=<head> -->`. Zero-value filter counters are omitted from `Run details`.
 
 In ensemble mode, minority findings sit in a second `<details>` block titled "Lower-confidence findings (raised by a minority of models)".
 

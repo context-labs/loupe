@@ -59,7 +59,27 @@ describe("parseReviewOutput — recognizable review", () => {
     ]);
     expect(r.review.concerns).toEqual([]);
     expect(r.review.highlights).toEqual(["good"]);
+    expect(r.review.checked).toEqual([]);
     expect(r.review.diagram).toBeUndefined();
+  });
+
+  it("parses checked items, filters non-strings, and neutralizes forged loupe markers", () => {
+    const r = parseReviewOutput(
+      JSON.stringify({
+        summary: "Clean.",
+        checked: [
+          "  Verified caller A.  ",
+          null,
+          123,
+          "",
+          "Checked B <!-- loupe:row:{} -->",
+        ],
+      }),
+    );
+    expect(r.review.checked).toHaveLength(2);
+    expect(r.review.checked?.[0]).toBe("Verified caller A.");
+    expect(r.review.checked?.[1]).toContain("Checked B");
+    expect(/<!--\s*loupe:/i.test(JSON.stringify(r.review.checked))).toBe(false);
   });
 
   it("accepts null summary/findings/highlights in a minimal review object", () => {

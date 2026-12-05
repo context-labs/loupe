@@ -109,6 +109,12 @@ export const reviewOutputSchema = z.object({
     .transform((arr) =>
       (arr ?? []).filter((item): item is string => typeof item === "string"),
     ),
+  checked: z
+    .array(z.unknown())
+    .nullish()
+    .transform((arr) =>
+      (arr ?? []).filter((item): item is string => typeof item === "string"),
+    ),
   // Optional Mermaid diagram (body only, no fences) for a genuinely complex flow.
   diagram: z
     .string()
@@ -120,6 +126,8 @@ export type ReviewOutput = {
   readonly findings: readonly Finding[];
   readonly concerns: readonly Concern[];
   readonly highlights: readonly string[];
+  /** Concise notes of callers, contracts, or absence claims verified against the checkout. */
+  readonly checked?: readonly string[];
   readonly diagram?: string;
 };
 

@@ -121,7 +121,7 @@ export function parseReviewOutput(stdout: string): ParsedReview {
       `Harness output is not a review (expected an object with a "summary"/"findings"/"concerns"/"highlights"/"diagram" key; "summary" a string and "findings"/"concerns" arrays when present):\n${candidate.slice(0, 1000)}`,
     );
   }
-  const { summary, findings, concerns, highlights, diagram } =
+  const { summary, findings, concerns, highlights, checked, diagram } =
     reviewOutputSchema.parse(parsed);
   // Validate each item independently; drop malformed ones rather than rejecting
   // the entire review.
@@ -169,6 +169,7 @@ export function parseReviewOutput(stdout: string): ParsedReview {
       highlights: highlights
         .map((h) => neutralizeMarkers(h.trim()))
         .filter(Boolean),
+      checked: checked.map((c) => neutralizeMarkers(c.trim())).filter(Boolean),
       diagram: diagram?.trim() ? neutralizeMarkers(diagram.trim()) : undefined,
     },
     salvagedFindings,
