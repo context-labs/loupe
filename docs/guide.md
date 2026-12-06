@@ -128,7 +128,9 @@ Generate a minimal patch for Loupe findings inside an isolated detached git work
 bun run packages/action/src/cli.ts local --format json > findings.json
 bun run packages/action/src/cli.ts fix --findings findings.json --verify-command "bun test"
 
-# Apply verified fixes directly for unresolved Loupe threads on a PR
+# Apply verified fixes directly for unresolved Loupe threads on a PR.
+# Prerequisite: check out the exact PR head SHA first (a default branch or GitHub merge ref is rejected).
+gh pr checkout 123 # or: git fetch origin <head-ref> && git checkout <head-sha>
 bun run packages/action/src/cli.ts fix owner/repo#123 --verify-command "bun run check" --apply
 ```
 

@@ -921,6 +921,121 @@ describe("scorePredictionsJsonl", () => {
     expect(report.failedCases).toBe(2);
     expect(report.matchedFixed).toBe(0);
   });
+
+  it("matches full 40-char prediction SHAs against abbreviated 7-char dataset SHAs", () => {
+    const fullBase = "1111111222222233333334444444555555566666";
+    const fullHead = "aaaaaaa222222233333334444444555555566666";
+    const dataset = [
+      makeEntry({
+        pr: 71,
+        baseSha: fullBase.slice(0, 7),
+        headSha: fullHead.slice(0, 7),
+        path: "src/a.ts",
+        line: 10,
+        title: "Missing idempotency guard",
+        body: "Retrying handler duplicates charges.",
+        outcome: "fixed",
+      }),
+    ];
+
+    const predictions = JSON.stringify({
+      pr: 71,
+      baseSha: fullBase,
+      headSha: fullHead,
+      findings: [
+        {
+          reviewer: "correctness",
+          severity: "blocker",
+          path: "src/a.ts",
+          line: 10,
+          title: "Missing idempotency guard",
+          body: "Retrying handler duplicates charges.",
+        },
+      ],
+    });
+
+    const report = scorePredictionsJsonl(dataset, predictions);
+    expect(report.completedCases).toBe(1);
+    expect(report.failedCases).toBe(0);
+    expect(report.matchedFixed).toBe(1);
+  });
+
+  it("filters offline predictions by meta.reviewerFilter so other or untagged reviewers do not inflate counts", () => {
+    const dataset = [
+      makeEntry({
+        pr: 72,
+        baseSha: "base720",
+        headSha: "head720",
+        reviewer: "security",
+        path: "src/auth.ts",
+        line: 15,
+        title: "Missing tenant authorization check",
+        body: "Cross-tenant read allowed without ownership check.",
+        outcome: "fixed",
+      }),
+    ];
+
+    const predictions = JSON.stringify({
+      pr: 72,
+      baseSha: "base720",
+      headSha: "head720",
+      findings: [
+        // Untagged finding matching the same bug must be filtered out when reviewerFilter="security".
+        {
+          severity: "blocker",
+          path: "src/auth.ts",
+          line: 15,
+          title: "Missing tenant authorization check",
+          body: "Cross-tenant read allowed without ownership check.",
+        },
+        // Finding from a different reviewer must also be filtered out (no novelCount inflation).
+        {
+          reviewer: "docs",
+          severity: "warning",
+          path: "README.md",
+          line: 5,
+          title: "Stale flag doc",
+          body: "Documentation references old flag.",
+        },
+      ],
+    });
+
+    const report = scorePredictionsJsonl(dataset, predictions, {
+      reviewerFilter: "security",
+    });
+    expect(report.completedCases).toBe(1);
+    expect(report.matchedFixed).toBe(0);
+    expect(report.novelCount).toBe(0);
+  });
+
+  it("matches non-ASCII and CJK findings against ground truth", () => {
+    const gt = [
+      makeEntry({
+        pr: 73,
+        path: "src/i18n.ts",
+        line: 12,
+        title: "空指针异常未处理",
+        body: "解析令牌可能返回空值，直接访问属性会崩溃。",
+        outcome: "fixed",
+      }),
+    ];
+    const match = matchFindingsToGroundTruth(
+      [
+        {
+          reviewer: "correctness",
+          severity: "blocker",
+          path: "src/i18n.ts",
+          line: 12,
+          title: "空指针异常未处理",
+          body: "解析令牌可能返回空值，直接访问属性会崩溃。",
+        },
+      ],
+      gt,
+    );
+    expect(match.matchedFixed).toHaveLength(1);
+    expect(match.missedFixed).toHaveLength(0);
+    expect(match.novelPredictions).toHaveLength(0);
+  });
 });
 
 describe("runReplayEval (live git worktree replay)", () => {
@@ -1259,5 +1374,88 @@ describe("runReplayEval (live git worktree replay)", () => {
 
     expect(report.completedCases).toBe(1);
     expect(seenModels.sort()).toEqual(["model-a", "model-b", "model-c"]);
+  });
+
+  it("forwards prTitle/prDescription, incidentMemoryFile, and hotspots config during replay", async () => {
+    const repoDir = initGitRepo();
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(join(repoDir, "src", "billing.ts"), "export const x = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "base"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(repoDir, "src", "billing.ts"), "export const x = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "wip: internal commit subject"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(
+      join(repoDir, "incidents.md"),
+      "## src/billing.ts\n- INC-404: Always require idempotency key on retry.\n",
+    );
+    const configPath = join(repoDir, ".loupe.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        hotspots: false,
+        incidentMemoryFile: "incidents.md",
+        reviewers: [
+          {
+            name: "code",
+            prompt: "Find bugs.",
+            verify: false,
+            agentic: false,
+          },
+        ],
+      }),
+    );
+
+    const seenPrompts: string[] = [];
+    const harness: Harness = {
+      name: "mock-harness",
+      credentialKeys: [],
+      available: vi.fn(async () => true),
+      review: vi.fn(async (ctx: HarnessContext) => {
+        seenPrompts.push(ctx.userPrompt);
+        return JSON.stringify({
+          summary: "Clean",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        });
+      }),
+    };
+
+    const report = await runReplayEval({
+      repoDir,
+      entries: [
+        makeEntry({
+          pr: 106,
+          prTitle: "feat(billing): enforce idempotent retries",
+          prDescription: "Prevents duplicate charges during webhook retries.",
+          baseSha,
+          headSha,
+          reviewer: "code",
+          path: "src/billing.ts",
+          line: 1,
+          outcome: "fixed",
+        }),
+      ],
+      harness,
+      configPath,
+      logger: makeLogger(),
+    });
+
+    expect(report.completedCases).toBe(1);
+    expect(seenPrompts).toHaveLength(1);
+    expect(seenPrompts[0]).toContain(
+      "feat(billing): enforce idempotent retries",
+    );
+    expect(seenPrompts[0]).toContain(
+      "Prevents duplicate charges during webhook retries.",
+    );
+    expect(seenPrompts[0]).not.toContain("wip: internal commit subject");
+    expect(seenPrompts[0]).toContain("INC-404");
+    expect(seenPrompts[0]).not.toContain("Git churn hotspots");
   });
 });

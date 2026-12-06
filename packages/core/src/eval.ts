@@ -124,6 +124,8 @@ const outcomeLiteralSchema = z.enum(["fixed", "dismissed", "ignored", "open"]);
 const replayDatasetEntrySchema = z.object({
   pr: z.number().int().positive(),
   url: z.string(),
+  prTitle: z.string().optional(),
+  prDescription: z.string().optional(),
   baseSha: z.string(),
   headSha: z.string(),
   reviewer: z.string().min(1),
@@ -187,12 +189,16 @@ const evalReviewerConfigSchema = z.object({
   promptCache: z.boolean().optional(),
   dir: z.union([z.string(), z.array(z.string())]).optional(),
   precedentsFile: z.string().min(1).optional(),
+  hotspots: z.boolean().optional(),
+  incidentMemoryFile: z.string().min(1).optional(),
 });
 
 const evalConfigSchema = z.object({
   reviewers: z.array(evalReviewerConfigSchema).min(1),
   skills: z.array(z.string()).optional(),
   precedentsFile: z.string().min(1).optional(),
+  hotspots: z.boolean().optional(),
+  incidentMemoryFile: z.string().min(1).optional(),
   model: z.string().optional(),
   reasoning: z.enum(["low", "medium", "high"]).optional(),
   verifyModel: z.string().optional(),
@@ -210,6 +216,8 @@ export type ReplayCase = {
   readonly key: string;
   readonly pr: number;
   readonly url: string;
+  readonly prTitle?: string;
+  readonly prDescription?: string;
   readonly baseSha: string;
   readonly headSha: string;
   readonly reviewers: readonly string[];
@@ -371,6 +379,8 @@ type ResolvedEvalReviewer = {
   readonly dirs?: readonly string[];
   readonly timezone?: string;
   readonly precedentsText?: string;
+  readonly hotspots?: boolean;
+  readonly incidentMemoryText?: string;
 };
 
 type GitExecResult = {
@@ -401,13 +411,40 @@ function normalizeEvalPath(rawPath: string): string {
     .replace(/^(?:\.\/|\/)+/, "");
 }
 
+function normalizeTextForFallback(text: string): string {
+  return text.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 function tokenizeForMatch(text: string): ReadonlySet<string> {
-  const expanded = text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
-  const matches = expanded.match(/[a-z0-9]{3,}/g);
-  if (!matches) return new Set();
+  const expanded = text
+    .normalize("NFKC")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase();
   const tokens = new Set<string>();
+  // Match Unicode letter/number runs so non-ASCII languages (Cyrillic, Greek,
+  // Arabic, CJK, accented Latin) tokenize instead of yielding empty sets.
+  const matches = expanded.match(/[\p{L}\p{N}]+/gu);
+  if (!matches) return tokens;
   for (const token of matches) {
-    if (!STOPWORDS.has(token)) {
+    const isAscii = /^[a-z0-9]+$/.test(token);
+    if (isAscii) {
+      if (token.length >= 3 && !STOPWORDS.has(token)) {
+        tokens.add(token);
+      }
+      continue;
+    }
+    // For ideographic scripts without spaces (e.g. CJK), emit individual
+    // characters plus adjacent bigrams so slight phrasing edits still overlap.
+    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(token)) {
+      const chars = Array.from(token);
+      for (let i = 0; i < chars.length; i++) {
+        const ch = chars[i];
+        if (ch) tokens.add(ch);
+        if (i + 1 < chars.length) {
+          tokens.add(`${ch}${chars[i + 1]}`);
+        }
+      }
+    } else if (token.length >= 2) {
       tokens.add(token);
     }
   }
@@ -469,6 +506,10 @@ export function parseReplayDatasetJsonl(jsonl: string): ReplayDatasetEntry[] {
     entries.push({
       pr: d.pr,
       url: d.url,
+      ...(d.prTitle !== undefined ? { prTitle: d.prTitle } : {}),
+      ...(d.prDescription !== undefined
+        ? { prDescription: d.prDescription }
+        : {}),
       baseSha: d.baseSha,
       headSha: d.headSha,
       reviewer: d.reviewer,
@@ -497,6 +538,8 @@ export function groupReplayCases(
     {
       pr: number;
       url: string;
+      prTitle?: string;
+      prDescription?: string;
       baseSha: string;
       headSha: string;
       reviewers: Set<string>;
@@ -514,6 +557,10 @@ export function groupReplayCases(
       bucket = {
         pr: entry.pr,
         url: entry.url,
+        ...(entry.prTitle !== undefined ? { prTitle: entry.prTitle } : {}),
+        ...(entry.prDescription !== undefined
+          ? { prDescription: entry.prDescription }
+          : {}),
         baseSha: entry.baseSha,
         headSha: entry.headSha,
         reviewers: new Set<string>(),
@@ -523,6 +570,16 @@ export function groupReplayCases(
         otherFindings: [],
       };
       grouped.set(key, bucket);
+    } else {
+      if (bucket.prTitle === undefined && entry.prTitle !== undefined) {
+        bucket.prTitle = entry.prTitle;
+      }
+      if (
+        bucket.prDescription === undefined &&
+        entry.prDescription !== undefined
+      ) {
+        bucket.prDescription = entry.prDescription;
+      }
     }
     bucket.reviewers.add(entry.reviewer);
     bucket.entries.push(entry);
@@ -539,6 +596,10 @@ export function groupReplayCases(
     key,
     pr: bucket.pr,
     url: bucket.url,
+    ...(bucket.prTitle !== undefined ? { prTitle: bucket.prTitle } : {}),
+    ...(bucket.prDescription !== undefined
+      ? { prDescription: bucket.prDescription }
+      : {}),
     baseSha: bucket.baseSha,
     headSha: bucket.headSha,
     reviewers: Array.from(bucket.reviewers).sort((a, b) => a.localeCompare(b)),
@@ -571,6 +632,9 @@ export function matchFindingsToGroundTruth(
     normPath: normalizeEvalPath(finding.path),
     line: finding.line ?? null,
     tokens: tokenizeForMatch(`${finding.title ?? ""} ${finding.body}`),
+    normText: normalizeTextForFallback(
+      `${finding.title ?? ""} ${finding.body}`,
+    ),
   }));
 
   const labeledGt = groundTruth
@@ -580,6 +644,7 @@ export function matchFindingsToGroundTruth(
       normPath: normalizeEvalPath(entry.path),
       line: entry.line,
       tokens: tokenizeForMatch(`${entry.title} ${entry.body}`),
+      normText: normalizeTextForFallback(`${entry.title} ${entry.body}`),
     }))
     .filter(
       (item) =>
@@ -604,7 +669,12 @@ export function matchFindingsToGroundTruth(
         lineDelta = Math.abs(p.line - g.line);
         if (lineDelta > lineTolerance) continue;
       }
-      const similarity = jaccardSimilarity(p.tokens, g.tokens);
+      const similarity =
+        p.tokens.size === 0 && g.tokens.size === 0
+          ? p.normText.length > 0 && p.normText === g.normText
+            ? 1
+            : 0
+          : jaccardSimilarity(p.tokens, g.tokens);
       if (similarity + FLOAT_EPSILON < minSimilarity) continue;
       candidates.push({
         predIdx: p.index,
@@ -1131,6 +1201,13 @@ export function scorePredictionsJsonl(
     });
   }
 
+  const shasCompatible = (datasetSha: string, predSha: string): boolean => {
+    if (datasetSha === predSha) return true;
+    const minLen = Math.min(datasetSha.length, predSha.length);
+    if (minLen < 7) return false;
+    return datasetSha.startsWith(predSha) || predSha.startsWith(datasetSha);
+  };
+
   const resolveCaseKey = (
     pr: number,
     baseSha?: string,
@@ -1143,25 +1220,27 @@ export function scorePredictionsJsonl(
       if (caseByFullKey.has(exact)) return exact;
       const prefixMatches = candidates.filter(
         (c) =>
-          (c.baseSha === baseSha || c.baseSha.startsWith(baseSha)) &&
-          (c.headSha === headSha || c.headSha.startsWith(headSha)),
+          shasCompatible(c.baseSha, baseSha) &&
+          shasCompatible(c.headSha, headSha),
       );
       return prefixMatches.length === 1 ? prefixMatches[0]?.key : undefined;
     }
     if (headSha !== undefined) {
-      const headMatches = candidates.filter(
-        (c) => c.headSha === headSha || c.headSha.startsWith(headSha),
+      const headMatches = candidates.filter((c) =>
+        shasCompatible(c.headSha, headSha),
       );
       return headMatches.length === 1 ? headMatches[0]?.key : undefined;
     }
     if (baseSha !== undefined) {
-      const baseMatches = candidates.filter(
-        (c) => c.baseSha === baseSha || c.baseSha.startsWith(baseSha),
+      const baseMatches = candidates.filter((c) =>
+        shasCompatible(c.baseSha, baseSha),
       );
       return baseMatches.length === 1 ? baseMatches[0]?.key : undefined;
     }
     return candidates.length === 1 ? candidates[0]?.key : undefined;
   };
+
+  const reviewerFilter = meta?.reviewerFilter;
 
   const lines = predictionsJsonl.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -1200,6 +1279,9 @@ export function scorePredictionsJsonl(
       if (row.error) acc.error = row.error;
       if (row.durationMs !== undefined) acc.durationMs = row.durationMs;
       for (const f of row.findings) {
+        if (reviewerFilter !== undefined && f.reviewer !== reviewerFilter) {
+          continue;
+        }
         acc.findings.push({
           ...(f.reviewer ? { reviewer: f.reviewer } : {}),
           severity: f.severity,
@@ -1223,6 +1305,9 @@ export function scorePredictionsJsonl(
     if (!targetKey) continue;
     const acc = accumulators.get(targetKey);
     if (!acc) continue;
+    if (reviewerFilter !== undefined && row.reviewer !== reviewerFilter) {
+      continue;
+    }
     representedCases.add(targetKey);
     if (row.durationMs !== undefined && row.durationMs > acc.durationMs) {
       acc.durationMs = row.durationMs;
@@ -1378,6 +1463,9 @@ function loadEvalReviewersFromConfig(
   const topPrecedents = cfg.precedentsFile
     ? readOptionalRelativeFile(configDir, cfg.precedentsFile).trim()
     : "";
+  const topIncidentMemory = cfg.incidentMemoryFile
+    ? readOptionalRelativeFile(configDir, cfg.incidentMemoryFile).trim()
+    : "";
 
   const reviewers: ResolvedEvalReviewer[] = cfg.reviewers.map((r) => {
     const guidance = r.promptFile
@@ -1387,6 +1475,12 @@ function loadEvalReviewersFromConfig(
       ? readOptionalRelativeFile(configDir, r.precedentsFile).trim()
       : "";
     const mergedPrecedents = [topPrecedents, revPrecedents]
+      .filter(Boolean)
+      .join("\n\n");
+    const revIncidentMemory = r.incidentMemoryFile
+      ? readOptionalRelativeFile(configDir, r.incidentMemoryFile).trim()
+      : "";
+    const mergedIncidentMemory = [topIncidentMemory, revIncidentMemory]
       .filter(Boolean)
       .join("\n\n");
     const mergedSkills = [...(cfg.skills ?? []), ...(r.skills ?? [])];
@@ -1414,6 +1508,12 @@ function loadEvalReviewersFromConfig(
       dirs: normalizeDirs(r.dir) ?? topDirs,
       timezone: cfg.timezone,
       ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),
+      ...(r.hotspots !== undefined || cfg.hotspots !== undefined
+        ? { hotspots: r.hotspots ?? cfg.hotspots }
+        : {}),
+      ...(mergedIncidentMemory
+        ? { incidentMemoryText: mergedIncidentMemory }
+        : {}),
     };
   });
 
@@ -1539,26 +1639,34 @@ async function runSingleReplayCase(
     }
 
     const files = parseUnifiedDiff(diffRes.stdout);
-    const subjectRes = await runGitAsync(worktreeDir, [
-      "log",
-      "-1",
-      "--pretty=%s",
-      resolvedHead,
-    ]);
-    const bodyRes = await runGitAsync(worktreeDir, [
-      "log",
-      "-1",
-      "--pretty=%b",
-      resolvedHead,
-    ]);
+    let prTitle = replayCase.prTitle;
+    let prDescription = replayCase.prDescription;
+    if (prTitle === undefined) {
+      const subjectRes = await runGitAsync(worktreeDir, [
+        "log",
+        "-1",
+        "--pretty=%s",
+        resolvedHead,
+      ]);
+      prTitle =
+        subjectRes.status === 0 && subjectRes.stdout.trim()
+          ? subjectRes.stdout.trim()
+          : `PR #${replayCase.pr}`;
+    }
+    if (prDescription === undefined) {
+      const bodyRes = await runGitAsync(worktreeDir, [
+        "log",
+        "-1",
+        "--pretty=%b",
+        resolvedHead,
+      ]);
+      prDescription = bodyRes.status === 0 ? bodyRes.stdout.trim() : "";
+    }
     const diffContext: LocalDiffContext = {
       baseRef: resolvedBase,
       headSha: resolvedHead,
-      title:
-        subjectRes.status === 0 && subjectRes.stdout.trim()
-          ? subjectRes.stdout.trim()
-          : `PR #${replayCase.pr}`,
-      description: bodyRes.status === 0 ? bodyRes.stdout.trim() : "",
+      title: prTitle,
+      description: prDescription,
       files,
       headPaths: new Set(files.map((f) => f.path)),
     };
@@ -1649,6 +1757,12 @@ async function runSingleReplayCase(
           : {}),
         ...(reviewer.timezone ? { timezone: reviewer.timezone } : {}),
         ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),
+        ...(reviewer.hotspots !== undefined
+          ? { hotspots: reviewer.hotspots }
+          : {}),
+        ...(reviewer.incidentMemoryText
+          ? { incidentMemoryText: reviewer.incidentMemoryText }
+          : {}),
         runCache,
         logger,
       };

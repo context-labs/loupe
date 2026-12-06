@@ -673,6 +673,7 @@ describe("buildScorecard, rendering, and exports", () => {
     expect(parsedLines[0]).toEqual({
       pr: 1,
       url: "https://github.com/acme/app/pull/10#discussion_r1",
+      prTitle: "feat: add auth middleware",
       baseSha: "1111111111111111111111111111111111111111",
       headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       reviewer: "code-review",
