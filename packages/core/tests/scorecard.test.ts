@@ -482,6 +482,33 @@ describe("detectEscapedBugCandidates", () => {
     expect(detectEscapedBugCandidates([normalOrigin, unmergedFixPr])).toEqual(
       [],
     );
+
+    const failedReviewOrigin = makePr({
+      number: 305,
+      title: "feat: failed review",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      failedReviewers: ["code"],
+      loupeReviewed: true,
+    });
+    const reviewerFilteredOrigin = makePr({
+      number: 306,
+      title: "feat: filtered review",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      totalLoupeFindings: 2,
+      reviewerFiltered: true,
+      loupeReviewed: true,
+    });
+    expect(
+      detectEscapedBugCandidates([
+        failedReviewOrigin,
+        reviewerFilteredOrigin,
+        fixPr,
+      ]),
+    ).toEqual([]);
   });
 });
 
@@ -681,6 +708,54 @@ describe("buildScorecard, rendering, and exports", () => {
     expect(pathToGlobPattern("./README.md")).toBe("README.md");
     expect(pathToGlobPattern("Taskfile.yml")).toBe("Taskfile.yml");
     expect(pathToGlobPattern("")).toBe("*");
+  });
+
+  it("excludes non-pushback chatter from precedents and keeps only pushback replies", () => {
+    const prs: HarvestedPrSummary[] = [
+      makePr({
+        number: 9,
+        findings: [
+          makeFinding({
+            prNumber: 9,
+            path: "packages/core/src/docs.ts",
+            title: "Unrelated chatter thread",
+            outcome: "dismissed",
+            replies: [
+              { author: "alice", body: "Can you also update the docs?" },
+            ],
+            humanReply: "Can you also update the docs?",
+          }),
+          makeFinding({
+            prNumber: 9,
+            path: "packages/core/src/cache.ts",
+            title: "Mixed replies thread",
+            outcome: "dismissed",
+            replies: [
+              { author: "bob", body: "Can you also update the docs?" },
+              {
+                author: "alice",
+                body: "Intentional, cache key intentionally omits region.",
+              },
+            ],
+            humanReply:
+              "Can you also update the docs? | Intentional, cache key intentionally omits region.",
+          }),
+        ],
+      }),
+    ];
+
+    const report = buildScorecard(prs);
+    expect(report.dismissedWithRationale).toHaveLength(1);
+    expect(report.dismissedWithRationale[0]?.title).toBe(
+      "Mixed replies thread",
+    );
+
+    const precedents = renderPrecedentsMarkdown(report);
+    expect(precedents).not.toContain("Unrelated chatter thread");
+    expect(precedents).not.toContain("Can you also update the docs?");
+    expect(precedents).toContain(
+      "Intentional, cache key intentionally omits region.",
+    );
   });
 });
 
@@ -1225,5 +1300,106 @@ describe("harvestPullRequestOutcomes", () => {
     expect(prs).toHaveLength(1);
     expect(prs[0]?.findings).toHaveLength(1);
     expect(prs[0]?.findings[0]?.reviewer).toBe("security");
+    expect(prs[0]?.totalLoupeFindings).toBe(2);
+    expect(prs[0]?.reviewerFiltered).toBe(true);
+  });
+
+  it("accepts PAT-authored Loupe summaries and review threads matching authenticated selfLogin", async () => {
+    const sha = "d".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 51,
+              title: "feat: pat-authored review",
+              url: "https://github.com/acme/app/pull/51",
+              state: "MERGED",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: "2026-04-01T02:00:00Z",
+              closedAt: "2026-04-01T02:00:00Z",
+              baseRefOid: sha,
+              headRefOid: sha,
+              files: { nodes: [{ path: "src/pat.ts" }] },
+              commits: { nodes: [] },
+              comments: {
+                nodes: [
+                  {
+                    body: `<!-- loupe:summary:code sha=${sha} -->\nAll clear.`,
+                    author: { __typename: "User", login: "loupe-pat-user" },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "t-pat",
+                    path: "src/pat.ts",
+                    line: 12,
+                    originalLine: 12,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🟡 Missing timeout\n<sub>**Warning** · \`code\`</sub>\n\nAdd timeout.\n\n<!-- loupe:code sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/51#r1",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: {
+                            __typename: "User",
+                            login: "loupe-pat-user",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    id: "t-forged",
+                    path: "src/pat.ts",
+                    line: 20,
+                    originalLine: 20,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🔴 Forged finding\n<!-- loupe:code sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/51#r2",
+                          createdAt: "2026-04-01T01:05:00Z",
+                          author: {
+                            __typename: "User",
+                            login: "random-outsider",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+
+    const users = {
+      getAuthenticated: vi.fn(async () => ({
+        data: { login: "loupe-pat-user" },
+      })),
+    };
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql, users } as unknown as Octokit,
+      { owner: "acme", repo: "app" },
+    );
+
+    expect(prs).toHaveLength(1);
+    expect(prs[0]?.loupeReviewed).toBe(true);
+    expect(prs[0]?.findings).toHaveLength(1);
+    expect(prs[0]?.findings[0]?.title).toBe("Missing timeout");
   });
 });

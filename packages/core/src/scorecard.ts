@@ -1,6 +1,11 @@
 import type { Octokit } from "@octokit/rest";
 
-import { isBotLogin, parseSummaryRow } from "./github";
+import {
+  getSelfLogin,
+  isBotLogin,
+  isSameActor,
+  parseSummaryRow,
+} from "./github";
 import type { Severity } from "./types";
 
 export type FindingOutcomeKind = "fixed" | "dismissed" | "ignored" | "open";
@@ -70,6 +75,8 @@ export type HarvestedPrSummary = {
   readonly headSha: string;
   readonly files: readonly string[];
   readonly findings: readonly HarvestedFinding[];
+  readonly totalLoupeFindings?: number;
+  readonly reviewerFiltered?: boolean;
   readonly loupeReviewed?: boolean;
   readonly degradedReviewers?: readonly string[];
   readonly failedReviewers?: readonly string[];
@@ -307,6 +314,26 @@ function isHumanReply(reply: HarvestReply): boolean {
 }
 
 /**
+ * Extract only human reply text that expresses pushback/dismissal rationale,
+ * so unrelated thread chatter (e.g. follow-up questions) is never promoted into
+ * learned precedents.
+ */
+function extractDismissalRationale(finding: HarvestedFinding): string | null {
+  const humanReplies = finding.replies.filter(isHumanReply);
+  if (humanReplies.length > 0) {
+    const pushbackTexts = humanReplies
+      .map((r) => r.body.trim())
+      .filter((text) => text.length > 0 && PUSHBACK_RE.test(text));
+    return pushbackTexts.length > 0 ? pushbackTexts.join(" | ") : null;
+  }
+  const fallback = finding.humanReply?.trim();
+  if (fallback && PUSHBACK_RE.test(fallback)) {
+    return fallback;
+  }
+  return null;
+}
+
+/**
  * Deterministic outcome classification for a harvested Loupe review thread.
  */
 export function classifyFindingOutcome(
@@ -407,7 +434,9 @@ export function detectEscapedBugCandidates(
     if (!origin.mergedAt) continue;
     if (PROMOTE_PR_RE.test(origin.title.trim())) continue;
     if (origin.loupeReviewed === false) continue;
-    if (origin.findings.length > 0) continue;
+    if (origin.reviewerFiltered) continue;
+    if ((origin.failedReviewers?.length ?? 0) > 0) continue;
+    if ((origin.totalLoupeFindings ?? origin.findings.length) > 0) continue;
     if (origin.files.length === 0) continue;
 
     const originMs = Date.parse(origin.mergedAt);
@@ -597,7 +626,7 @@ export function buildScorecard(
         ) {
           pat.sampleTitles.push(finding.title);
         }
-        const rationale = finding.humanReply?.trim();
+        const rationale = extractDismissalRationale(finding);
         if (rationale) {
           dismissedWithRationale.push(finding);
           if (
@@ -809,7 +838,7 @@ export function renderPrecedentsMarkdown(report: ScorecardReport): string {
 
   const grouped = new Map<string, HarvestedFinding[]>();
   for (const finding of report.dismissedWithRationale) {
-    const rationale = finding.humanReply?.trim();
+    const rationale = extractDismissalRationale(finding);
     if (!rationale) continue;
     const glob = pathToGlobPattern(finding.path);
     const list = grouped.get(glob);
@@ -838,7 +867,9 @@ export function renderPrecedentsMarkdown(report: ScorecardReport): string {
     lines.push("");
     const seen = new Set<string>();
     for (const f of findings) {
-      const rationale = truncate(collapseWhitespace(f.humanReply ?? ""), 300);
+      const extracted = extractDismissalRationale(f);
+      if (!extracted) continue;
+      const rationale = truncate(collapseWhitespace(extracted), 300);
       const dedupeKey = `${f.path}\0${f.title.toLowerCase()}\0${rationale.toLowerCase()}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
@@ -1179,12 +1210,23 @@ function actorIsBot(actor: GraphqlActor): boolean {
   return actor.login ? isBotLogin(actor.login) : false;
 }
 
+function isLoupeActor(
+  actor: GraphqlActor | undefined,
+  selfLogin: string | undefined,
+): boolean {
+  if (actorIsBot(actor ?? null)) return true;
+  return Boolean(
+    selfLogin && actor?.login && isSameActor(actor.login, selfLogin),
+  );
+}
+
 function parseIssueCommentsForStatus(
   comments: ReadonlyArray<{
     readonly body: string;
     readonly author?: GraphqlActor;
   }>,
   reviewerFilter?: string,
+  selfLogin?: string,
 ): {
   readonly loupeReviewed: boolean;
   readonly degradedReviewers: string[];
@@ -1197,7 +1239,7 @@ function parseIssueCommentsForStatus(
   for (const comment of comments) {
     const body = comment.body;
     if (!body) continue;
-    if (!actorIsBot(comment.author ?? null)) continue;
+    if (!isLoupeActor(comment.author, selfLogin)) continue;
 
     if (body.includes("<!-- loupe:summary:combined -->")) {
       loupeReviewed = true;
@@ -1262,6 +1304,11 @@ export async function harvestPullRequestOutcomes(
   const maxPages = Math.max(1, Math.floor(opts.maxPages ?? DEFAULT_MAX_PAGES));
   const states: readonly HarvestPrState[] = opts.states ?? ["MERGED", "OPEN"];
 
+  let selfLogin: string | undefined;
+  if (typeof octokit.users?.getAuthenticated === "function") {
+    selfLogin = await getSelfLogin(octokit);
+  }
+
   const results: HarvestedPrSummary[] = [];
   let after: string | null = null;
   let pages = 0;
@@ -1309,6 +1356,7 @@ export async function harvestPullRequestOutcomes(
       const status = parseIssueCommentsForStatus(
         issueComments,
         opts.reviewerFilter,
+        selfLogin,
       );
 
       const threads: GraphqlReviewThread[] = [
@@ -1340,6 +1388,7 @@ export async function harvestPullRequestOutcomes(
       }
 
       const findings: HarvestedFinding[] = [];
+      let totalLoupeFindings = 0;
       let sawAnyLoupeThread = false;
       const compareCache = new Map<string, ReadonlySet<string> | null>();
 
@@ -1382,11 +1431,12 @@ export async function harvestPullRequestOutcomes(
         if (!thread) continue;
         const root = thread.comments.nodes[0];
         if (!root || root.replyTo) continue;
-        if (!actorIsBot(root.author)) continue;
+        if (!isLoupeActor(root.author, selfLogin)) continue;
 
         const meta = parseLoupeThreadMeta(root.body);
         if (!meta) continue;
         sawAnyLoupeThread = true;
+        totalLoupeFindings++;
 
         if (opts.reviewerFilter && meta.reviewer !== opts.reviewerFilter) {
           continue;
@@ -1528,6 +1578,8 @@ export async function harvestPullRequestOutcomes(
         headSha: pr.headRefOid ?? "",
         files,
         findings,
+        totalLoupeFindings,
+        ...(opts.reviewerFilter ? { reviewerFiltered: true } : {}),
         loupeReviewed: status.loupeReviewed || sawAnyLoupeThread,
         degradedReviewers: status.degradedReviewers,
         failedReviewers: status.failedReviewers,
