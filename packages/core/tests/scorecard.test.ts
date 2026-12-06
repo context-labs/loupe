@@ -1,0 +1,1405 @@
+import type { Octokit } from "@octokit/rest";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  buildReplayDatasetJsonl,
+  buildScorecard,
+  classifyFindingOutcome,
+  detectEscapedBugCandidates,
+  harvestPullRequestOutcomes,
+  parseLoupeThreadMeta,
+  pathToGlobPattern,
+  renderPrecedentsMarkdown,
+  renderScorecardMarkdown,
+  type HarvestedFinding,
+  type HarvestedPrSummary,
+} from "../src/scorecard";
+
+function makeFinding(
+  overrides: Partial<HarvestedFinding> = {},
+): HarvestedFinding {
+  return {
+    prNumber: 10,
+    prUrl: "https://github.com/acme/app/pull/10",
+    baseSha: "1111111111111111111111111111111111111111",
+    headSha: "2222222222222222222222222222222222222222",
+    reviewer: "code-review",
+    sha: "2222222222222222222222222222222222222222",
+    severity: "warning",
+    path: "packages/core/src/auth.ts",
+    line: 42,
+    title: "Missing null check on session",
+    body: "Session can be undefined after expiry.",
+    bodySnippet: "Session can be undefined after expiry.",
+    url: "https://github.com/acme/app/pull/10#discussion_r1",
+    createdAt: "2026-04-01T10:00:00Z",
+    isResolved: false,
+    isOutdated: false,
+    replies: [],
+    humanReply: null,
+    outcome: "ignored",
+    ...overrides,
+  };
+}
+
+function makePr(
+  overrides: Partial<HarvestedPrSummary> = {},
+): HarvestedPrSummary {
+  return {
+    number: 10,
+    title: "feat: add auth middleware",
+    url: "https://github.com/acme/app/pull/10",
+    state: "MERGED",
+    createdAt: "2026-04-01T09:00:00Z",
+    mergedAt: "2026-04-01T12:00:00Z",
+    baseSha: "1111111111111111111111111111111111111111",
+    headSha: "2222222222222222222222222222222222222222",
+    files: ["packages/core/src/auth.ts"],
+    findings: [],
+    loupeReviewed: true,
+    degradedReviewers: [],
+    failedReviewers: [],
+    ...overrides,
+  };
+}
+
+describe("parseLoupeThreadMeta", () => {
+  it("parses v0.19.4 comments with #### title and <sub> metadata", () => {
+    const body = [
+      "#### 🔴 Unchecked null dereference in token refresh",
+      "<sub>**Blocker** · `security`</sub>",
+      "",
+      "When `refreshToken` expires, `payload.sub` throws a TypeError.",
+      "",
+      "<!-- loupe:security sha=abcdef0123456789abcdef0123456789abcdef01 -->",
+    ].join("\n");
+
+    const parsed = parseLoupeThreadMeta(body);
+    expect(parsed).toEqual({
+      reviewer: "security",
+      sha: "abcdef0123456789abcdef0123456789abcdef01",
+      severity: "blocker",
+      title: "Unchecked null dereference in token refresh",
+      bodySnippet:
+        "When `refreshToken` expires, `payload.sub` throws a TypeError.",
+    });
+  });
+
+  it("parses v0.19.4 comments without a title (badge line + body)", () => {
+    const body = [
+      "🟡 **Warning** · `code-review`",
+      "",
+      "Avoid allocating a new RegExp inside the hot loop.",
+      "",
+      "<!-- loupe:code-review sha=1234567 -->",
+    ].join("\n");
+
+    const parsed = parseLoupeThreadMeta(body);
+    expect(parsed).toEqual({
+      reviewer: "code-review",
+      sha: "1234567",
+      severity: "warning",
+      title: "Avoid allocating a new RegExp inside the hot loop.",
+      bodySnippet: "Avoid allocating a new RegExp inside the hot loop.",
+    });
+  });
+
+  it("parses legacy comments with inline title after severity badge and nit emoji", () => {
+    const body = [
+      "🔵 **nit**: Prefer const over let for non-reassigned bindings",
+      "",
+      "This variable is only assigned once.",
+      "",
+      "<!-- loupe:style sha=deadbeef -->",
+    ].join("\n");
+
+    const parsed = parseLoupeThreadMeta(body);
+    expect(parsed).toEqual({
+      reviewer: "style",
+      sha: "deadbeef",
+      severity: "nit",
+      title: "Prefer const over let for non-reassigned bindings",
+      bodySnippet: "This variable is only assigned once.",
+    });
+  });
+
+  it("parses legacy comments without emojis using severity keywords", () => {
+    const body = [
+      "**blocker**",
+      "",
+      "SQL query interpolates unescaped user input.",
+      "",
+      "<!-- loupe:default sha=9999999 -->",
+    ].join("\n");
+
+    const parsed = parseLoupeThreadMeta(body);
+    expect(parsed?.severity).toBe("blocker");
+    expect(parsed?.reviewer).toBe("default");
+    expect(parsed?.title).toBe("SQL query interpolates unescaped user input.");
+  });
+
+  it("returns undefined for summary comments and non-Loupe comments", () => {
+    expect(
+      parseLoupeThreadMeta(
+        "Summary body\n\n<!-- loupe:summary:code-review sha=abcdef0123456789abcdef0123456789abcdef01 -->",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseLoupeThreadMeta(
+        "Combined summary\n\n<!-- loupe:summary:combined -->",
+      ),
+    ).toBeUndefined();
+    expect(parseLoupeThreadMeta("Looks good to me!")).toBeUndefined();
+  });
+});
+
+describe("classifyFindingOutcome", () => {
+  it("classifies outdated thread with commit pushed after comment as fixed", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: true,
+        createdAt: "2026-04-01T10:00:00Z",
+        hasCommitAfterComment: true,
+      }),
+    ).toBe("fixed");
+  });
+
+  it("does not classify outdated thread as fixed when no commit followed", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: true,
+        createdAt: "2026-04-01T10:00:00Z",
+        hasCommitAfterComment: false,
+      }),
+    ).toBe("dismissed");
+  });
+
+  it("classifies file modified after comment timestamp as fixed", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "OPEN",
+        isResolved: false,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        fileModifiedAfterComment: true,
+      }),
+    ).toBe("fixed");
+  });
+
+  it("classifies non-bot fix confirmation replies as fixed", () => {
+    for (const replyText of [
+      "Fixed in abc1234",
+      "Good catch, addressing now",
+      "Nice catch!",
+      "Fixed!",
+      "Done in the latest push",
+      "Updated with a null guard",
+      "Resolved by checking length first",
+      "Fixed both CLI logout sections in https://github.com/context-labs/monorepo/pull/11571/commits/deadbeef1",
+      "Addressed all 3 review comments in abc1234",
+    ]) {
+      expect(
+        classifyFindingOutcome({
+          prState: "MERGED",
+          isResolved: true,
+          isOutdated: false,
+          createdAt: "2026-04-01T10:00:00Z",
+          replies: [{ author: "alice", body: replyText }],
+        }),
+      ).toBe("fixed");
+    }
+  });
+
+  it("ignores bot replies when detecting fix confirmations", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: false,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        replies: [
+          {
+            author: "github-actions[bot]",
+            body: "Fixed in commit abc1234",
+            isBot: true,
+          },
+        ],
+      }),
+    ).toBe("ignored");
+  });
+
+  it("rejects negated fix replies such as 'not fixed' or 'intentional'", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        replies: [
+          { author: "bob", body: "Not fixed in this PR, out of scope." },
+        ],
+      }),
+    ).toBe("dismissed");
+
+    expect(
+      classifyFindingOutcome({
+        prState: "OPEN",
+        isResolved: false,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        replies: [{ author: "bob", body: "Not fixed!" }],
+      }),
+    ).toBe("open");
+
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: true,
+        hasCommitAfterComment: true,
+        createdAt: "2026-04-01T10:00:00Z",
+        replies: [
+          {
+            author: "bob",
+            body: "Not fixed, this is intentional for exact parity with v1.",
+          },
+        ],
+      }),
+    ).toBe("dismissed");
+  });
+
+  it("classifies resolved thread without fix signal as dismissed", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "OPEN",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        replies: [
+          { author: "carol", body: "False positive, verified against schema." },
+        ],
+      }),
+    ).toBe("dismissed");
+  });
+
+  it("does not count bot auto-resolution as a human dismissal", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        resolvedBy: "github-actions[bot]",
+        resolvedByIsBot: true,
+      }),
+    ).toBe("ignored");
+
+    expect(
+      classifyFindingOutcome({
+        prState: "OPEN",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        resolvedBy: "github-actions[bot]",
+      }),
+    ).toBe("open");
+
+    // Unattributed resolution (resolvedBy: null from GitHub GraphQL) is not a human dismissal.
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        resolvedBy: null,
+        resolvedByIsBot: false,
+      }),
+    ).toBe("ignored");
+  });
+
+  it("classifies unresolved unfixed thread on MERGED PR as ignored", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: false,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+      }),
+    ).toBe("ignored");
+  });
+
+  it("classifies unresolved unfixed thread on OPEN PR as open", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "OPEN",
+        isResolved: false,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+      }),
+    ).toBe("open");
+  });
+});
+
+describe("detectEscapedBugCandidates", () => {
+  it("flags merged 0-finding PRs touched within 7 days by a revert or fix PR", () => {
+    const origin = makePr({
+      number: 100,
+      title: "feat: cache router responses",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/router/cache.ts", "src/router/index.ts"],
+      findings: [],
+      loupeReviewed: true,
+    });
+    const fixWithin7d = makePr({
+      number: 105,
+      title: "fix(router): invalidate stale cache key",
+      mergedAt: "2026-04-05T12:00:00Z",
+      files: ["src/router/cache.ts"],
+      loupeReviewed: false,
+    });
+    const revertWithin7d = makePr({
+      number: 106,
+      title: 'Revert "feat: cache router responses"',
+      mergedAt: "2026-04-07T23:59:00Z",
+      files: ["src/router/index.ts"],
+      loupeReviewed: false,
+    });
+    const fixAfter7d = makePr({
+      number: 120,
+      title: "fix: unrelated later patch",
+      mergedAt: "2026-04-09T00:00:00Z",
+      files: ["src/router/cache.ts"],
+      loupeReviewed: false,
+    });
+    const nonFixPr = makePr({
+      number: 107,
+      title: "chore: format router cache",
+      mergedAt: "2026-04-02T00:00:00Z",
+      files: ["src/router/cache.ts"],
+      loupeReviewed: false,
+    });
+
+    const candidates = detectEscapedBugCandidates([
+      origin,
+      fixWithin7d,
+      revertWithin7d,
+      fixAfter7d,
+      nonFixPr,
+    ]);
+
+    expect(candidates).toHaveLength(2);
+    expect(candidates[0]).toMatchObject({
+      originPr: 100,
+      followUpPr: 105,
+      kind: "fix",
+      daysAfterMerge: 4.5,
+      overlappingFiles: ["src/router/cache.ts"],
+    });
+    expect(candidates[1]).toMatchObject({
+      originPr: 100,
+      followUpPr: 106,
+      kind: "revert",
+      daysAfterMerge: 7,
+      overlappingFiles: ["src/router/index.ts"],
+    });
+  });
+
+  it("does not flag origin PRs that had Loupe findings or were not reviewed by Loupe", () => {
+    const withFinding = makePr({
+      number: 200,
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/a.ts"],
+      findings: [makeFinding({ prNumber: 200, outcome: "fixed" })],
+    });
+    const unreviewed = makePr({
+      number: 201,
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/b.ts"],
+      findings: [],
+      loupeReviewed: false,
+    });
+    const fixPr = makePr({
+      number: 202,
+      title: "fix: repair a and b",
+      mergedAt: "2026-04-02T00:00:00Z",
+      files: ["src/a.ts", "src/b.ts"],
+    });
+
+    expect(
+      detectEscapedBugCandidates([withFinding, unreviewed, fixPr]),
+    ).toEqual([]);
+  });
+
+  it("ignores noisy lockfiles, manifests, and branch promotion PRs", () => {
+    const lockfileOnly = makePr({
+      number: 300,
+      title: "feat: bump package",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["inference/bun.lock", "inference/manifest.json"],
+      findings: [],
+      loupeReviewed: true,
+    });
+    const promotionPr = makePr({
+      number: 301,
+      title: "Promote development to main",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      loupeReviewed: true,
+    });
+    const fixPr = makePr({
+      number: 302,
+      title: "fix: repair real bug and update lockfile",
+      mergedAt: "2026-04-02T00:00:00Z",
+      files: ["inference/bun.lock", "inference/manifest.json", "src/real.ts"],
+      loupeReviewed: false,
+    });
+    const unmergedFixPr = makePr({
+      number: 303,
+      title: "fix: open draft attempt",
+      state: "OPEN",
+      createdAt: "2026-04-02T00:00:00Z",
+      mergedAt: undefined,
+      files: ["src/real.ts"],
+      loupeReviewed: false,
+    });
+    const normalOrigin = makePr({
+      number: 304,
+      title: "feat: real feature",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      loupeReviewed: true,
+    });
+
+    expect(
+      detectEscapedBugCandidates([lockfileOnly, promotionPr, fixPr]),
+    ).toEqual([]);
+    expect(detectEscapedBugCandidates([normalOrigin, unmergedFixPr])).toEqual(
+      [],
+    );
+
+    const failedReviewOrigin = makePr({
+      number: 305,
+      title: "feat: failed review",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      failedReviewers: ["code"],
+      loupeReviewed: true,
+    });
+    const reviewerFilteredOrigin = makePr({
+      number: 306,
+      title: "feat: filtered review",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      totalLoupeFindings: 2,
+      reviewerFiltered: true,
+      loupeReviewed: true,
+    });
+    expect(
+      detectEscapedBugCandidates([
+        failedReviewOrigin,
+        reviewerFilteredOrigin,
+        fixPr,
+      ]),
+    ).toEqual([]);
+  });
+});
+
+describe("buildScorecard, rendering, and exports", () => {
+  it("computes precision, action rate, denominators, zero-division, patterns, and renders outputs", () => {
+    const prs: HarvestedPrSummary[] = [
+      makePr({
+        number: 1,
+        state: "MERGED",
+        mergedAt: "2026-04-01T00:00:00Z",
+        files: ["packages/core/src/a.ts", "packages/core/src/b.ts"],
+        degradedReviewers: ["security"],
+        failedReviewers: ["perf"],
+        findings: [
+          makeFinding({
+            prNumber: 1,
+            reviewer: "code-review",
+            severity: "blocker",
+            path: "packages/core/src/a.ts",
+            title: "Null deref",
+            sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            headSha: "2222222222222222222222222222222222222222",
+            outcome: "fixed",
+            humanReply: "Fixed in commit 1234",
+          }),
+          makeFinding({
+            prNumber: 1,
+            reviewer: "code-review",
+            severity: "warning",
+            path: "packages/core/src/b.ts",
+            title: "Redundant clone",
+            outcome: "dismissed",
+            humanReply: "Intentional defensive copy for caller safety.",
+          }),
+          makeFinding({
+            prNumber: 1,
+            reviewer: "security",
+            severity: "warning",
+            path: "packages/core/src/b.ts",
+            title: "Allowlist check",
+            outcome: "ignored",
+          }),
+        ],
+      }),
+      makePr({
+        number: 2,
+        state: "OPEN",
+        mergedAt: undefined,
+        files: ["README.md"],
+        findings: [
+          makeFinding({
+            prNumber: 2,
+            reviewer: "style",
+            severity: "nit",
+            path: "README.md",
+            title: "Typo in heading",
+            outcome: "open",
+          }),
+        ],
+      }),
+      makePr({
+        number: 3,
+        title: "feat: clean billing change",
+        state: "MERGED",
+        mergedAt: "2026-04-02T00:00:00Z",
+        files: ["packages/billing/src/charge.ts"],
+        findings: [],
+        loupeReviewed: true,
+      }),
+      makePr({
+        number: 4,
+        title: "fix(billing): handle zero amount",
+        state: "MERGED",
+        mergedAt: "2026-04-04T00:00:00Z",
+        files: ["packages/billing/src/charge.ts"],
+        findings: [],
+        loupeReviewed: true,
+      }),
+    ];
+
+    const report = buildScorecard(prs, {
+      repository: "acme/app",
+      generatedAt: "2026-04-10T00:00:00Z",
+    });
+
+    expect(report.prsAnalyzed).toBe(4);
+    expect(report.prsMerged).toBe(3);
+    expect(report.prsOpen).toBe(1);
+    expect(report.degradedRuns).toBe(1);
+    expect(report.failedRuns).toBe(1);
+
+    // Overall: 1 fixed, 1 dismissed, 1 ignored, 1 open
+    expect(report.overall).toEqual({
+      totalFindings: 4,
+      fixed: 1,
+      dismissed: 1,
+      ignored: 1,
+      open: 1,
+      precision: 0.5,
+      precisionDenominator: 2,
+      actionRate: 1 / 3,
+      actionRateDenominator: 3,
+    });
+
+    // Zero-division handling on `style` (only open) and `security` (only ignored) and `perf` (0 findings)
+    const style = report.byReviewer.find((r) => r.reviewer === "style");
+    expect(style?.precision).toBeNull();
+    expect(style?.precisionDenominator).toBe(0);
+    expect(style?.actionRate).toBeNull();
+    expect(style?.actionRateDenominator).toBe(0);
+
+    const security = report.byReviewer.find((r) => r.reviewer === "security");
+    expect(security?.precision).toBeNull();
+    expect(security?.actionRate).toBe(0);
+    expect(security?.actionRateDenominator).toBe(1);
+    expect(security?.degradedRuns).toBe(1);
+
+    const perf = report.byReviewer.find((r) => r.reviewer === "perf");
+    expect(perf?.failedRuns).toBe(1);
+    expect(perf?.totalFindings).toBe(0);
+
+    // Dismissed pattern
+    expect(report.dismissedPatterns).toHaveLength(1);
+    expect(report.dismissedPatterns[0]).toMatchObject({
+      pattern: "packages/core/src/**",
+      dismissedCount: 1,
+      totalCount: 3,
+      reviewers: ["code-review"],
+    });
+
+    // Escaped bug candidate
+    expect(report.escapedBugCandidates).toHaveLength(1);
+    expect(report.escapedBugCandidates[0]?.originPr).toBe(3);
+    expect(report.escapedBugCandidates[0]?.followUpPr).toBe(4);
+
+    // Markdown scorecard
+    const md = renderScorecardMarkdown(report);
+    expect(md).toContain("# Loupe Review Scorecard: acme/app");
+    expect(md).toContain("50.0% (1/2)");
+    expect(md).toContain("33.3% (1/3)");
+    expect(md).toContain("n/a (0/0)");
+    expect(md).toContain("packages/core/src/**");
+    expect(md).toContain("#3");
+    expect(md).not.toContain("\u2014");
+
+    // Precedents markdown
+    const precedents = renderPrecedentsMarkdown(report);
+    expect(precedents).toContain("# Review Precedents");
+    expect(precedents).toContain("## packages/core/src/**");
+    expect(precedents).toContain(
+      "Intentional defensive copy for caller safety.",
+    );
+    expect(precedents).not.toContain("\u2014");
+
+    // JSONL replay dataset (excludes open by default)
+    const jsonl = buildReplayDatasetJsonl(prs);
+    const parsedLines = jsonl
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(parsedLines).toHaveLength(3);
+    expect(parsedLines[0]).toEqual({
+      pr: 1,
+      url: "https://github.com/acme/app/pull/10#discussion_r1",
+      baseSha: "1111111111111111111111111111111111111111",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      reviewer: "code-review",
+      severity: "blocker",
+      path: "packages/core/src/a.ts",
+      line: 42,
+      title: "Null deref",
+      body: "Session can be undefined after expiry.",
+      outcome: "fixed",
+      humanReply: "Fixed in commit 1234",
+    });
+
+    // Including open findings when requested
+    const jsonlWithOpen = buildReplayDatasetJsonl(prs, { includeOpen: true });
+    expect(jsonlWithOpen.trim().split("\n")).toHaveLength(4);
+  });
+
+  it("handles empty report without division by zero", () => {
+    const report = buildScorecard([]);
+    expect(report.overall.precision).toBeNull();
+    expect(report.overall.actionRate).toBeNull();
+    expect(renderScorecardMarkdown(report)).toContain("n/a (0/0)");
+    expect(renderPrecedentsMarkdown(report)).toContain(
+      "No dismissed findings with human rationale found.",
+    );
+    expect(buildReplayDatasetJsonl([])).toBe("");
+  });
+
+  it("converts nested and root paths to glob patterns", () => {
+    expect(pathToGlobPattern("packages/core/src/scorecard.ts")).toBe(
+      "packages/core/src/**",
+    );
+    expect(pathToGlobPattern("./README.md")).toBe("README.md");
+    expect(pathToGlobPattern("Taskfile.yml")).toBe("Taskfile.yml");
+    expect(pathToGlobPattern("")).toBe("*");
+  });
+
+  it("excludes non-pushback chatter from precedents and keeps only pushback replies", () => {
+    const prs: HarvestedPrSummary[] = [
+      makePr({
+        number: 9,
+        findings: [
+          makeFinding({
+            prNumber: 9,
+            path: "packages/core/src/docs.ts",
+            title: "Unrelated chatter thread",
+            outcome: "dismissed",
+            replies: [
+              { author: "alice", body: "Can you also update the docs?" },
+            ],
+            humanReply: "Can you also update the docs?",
+          }),
+          makeFinding({
+            prNumber: 9,
+            path: "packages/core/src/cache.ts",
+            title: "Mixed replies thread",
+            outcome: "dismissed",
+            replies: [
+              { author: "bob", body: "Can you also update the docs?" },
+              {
+                author: "alice",
+                body: "Intentional, cache key intentionally omits region.",
+              },
+            ],
+            humanReply:
+              "Can you also update the docs? | Intentional, cache key intentionally omits region.",
+          }),
+        ],
+      }),
+    ];
+
+    const report = buildScorecard(prs);
+    expect(report.dismissedWithRationale).toHaveLength(1);
+    expect(report.dismissedWithRationale[0]?.title).toBe(
+      "Mixed replies thread",
+    );
+
+    const precedents = renderPrecedentsMarkdown(report);
+    expect(precedents).not.toContain("Unrelated chatter thread");
+    expect(precedents).not.toContain("Can you also update the docs?");
+    expect(precedents).toContain(
+      "Intentional, cache key intentionally omits region.",
+    );
+  });
+});
+
+describe("harvestPullRequestOutcomes", () => {
+  it("paginates PRs and extra reviewThread pages, parses summary statuses, and avoids projectCards", async () => {
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+    const queries: string[] = [];
+
+    const graphql = vi.fn(
+      async (query: string, vars?: Record<string, unknown>) => {
+        queries.push(query);
+
+        if (query.includes("LoupeScorecardPrThreads")) {
+          expect(vars?.number).toBe(101);
+          expect(vars?.after).toBe("thread-cursor-1");
+          return {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "t-page2",
+                      path: "src/worker.ts",
+                      line: 88,
+                      originalLine: 88,
+                      isResolved: true,
+                      isOutdated: false,
+                      resolvedBy: { __typename: "User", login: "alice" },
+                      comments: {
+                        nodes: [
+                          {
+                            body: `#### 🟡 Retry backoff missing\n<sub>**Warning** · \`reliability\`</sub>\n\nAdd exponential backoff.\n\n<!-- loupe:reliability sha=${shaA} -->`,
+                            url: "https://github.com/acme/app/pull/101#discussion_r2",
+                            createdAt: "2026-04-01T10:00:00Z",
+                            author: {
+                              __typename: "Bot",
+                              login: "github-actions",
+                            },
+                            replyTo: null,
+                          },
+                          {
+                            body: "Intentional, caller owns retry loop.",
+                            url: "https://github.com/acme/app/pull/101#discussion_r3",
+                            createdAt: "2026-04-01T10:30:00Z",
+                            author: { __typename: "User", login: "alice" },
+                            replyTo: { id: "c1" },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          };
+        }
+
+        // First PR page
+        if (!vars?.after) {
+          return {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: true, endCursor: "pr-cursor-1" },
+                nodes: [
+                  {
+                    number: 101,
+                    title: "feat: worker loop",
+                    url: "https://github.com/acme/app/pull/101",
+                    state: "MERGED",
+                    createdAt: "2026-04-01T09:00:00Z",
+                    mergedAt: "2026-04-01T12:00:00Z",
+                    closedAt: "2026-04-01T12:00:00Z",
+                    baseRefOid: "0".repeat(40),
+                    headRefOid: shaB,
+                    files: {
+                      nodes: [{ path: "src/worker.ts" }],
+                    },
+                    commits: {
+                      nodes: [
+                        {
+                          commit: {
+                            oid: shaB,
+                            committedDate: "2026-04-01T11:00:00Z",
+                            pushedDate: "2026-04-01T11:01:00Z",
+                          },
+                        },
+                      ],
+                    },
+                    comments: {
+                      nodes: [
+                        {
+                          body: [
+                            "<!-- loupe:summary:combined -->",
+                            "<!-- loupe:section:reliability:start -->",
+                            '<!-- loupe:row:{"verdict":"🟡 1 warning · ⚠️ degraded run","scope":"1 file","degraded":true} -->',
+                            "<!-- loupe:section:reliability:end -->",
+                            "<!-- loupe:section:security:start -->",
+                            '<!-- loupe:row:{"verdict":"⚠️ Failed","scope":"-","failed":true} -->',
+                            "<!-- loupe:section:security:end -->",
+                          ].join("\n"),
+                          createdAt: "2026-04-01T10:00:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                        },
+                      ],
+                    },
+                    reviewThreads: {
+                      pageInfo: {
+                        hasNextPage: true,
+                        endCursor: "thread-cursor-1",
+                      },
+                      nodes: [
+                        {
+                          id: "t-page1",
+                          path: "src/worker.ts",
+                          line: 12,
+                          originalLine: 12,
+                          isResolved: true,
+                          isOutdated: true,
+                          resolvedBy: { __typename: "User", login: "alice" },
+                          comments: {
+                            nodes: [
+                              {
+                                body: `#### 🔴 Unhandled promise rejection\n<sub>**Blocker** · \`reliability\`</sub>\n\nAwait the shutdown hook.\n\n<!-- loupe:reliability sha=${shaA} -->`,
+                                url: "https://github.com/acme/app/pull/101#discussion_r1",
+                                createdAt: "2026-04-01T10:00:00Z",
+                                author: {
+                                  __typename: "Bot",
+                                  login: "github-actions",
+                                },
+                                replyTo: null,
+                              },
+                            ],
+                          },
+                        },
+                        // Non-Loupe human thread should be ignored
+                        {
+                          id: "t-human",
+                          path: "src/worker.ts",
+                          line: 5,
+                          originalLine: 5,
+                          isResolved: false,
+                          isOutdated: false,
+                          comments: {
+                            nodes: [
+                              {
+                                body: "Nice cleanup!",
+                                url: "https://github.com/acme/app/pull/101#discussion_r99",
+                                createdAt: "2026-04-01T10:05:00Z",
+                                author: { __typename: "User", login: "bob" },
+                                replyTo: null,
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+
+        // Second PR page
+        expect(vars.after).toBe("pr-cursor-1");
+        return {
+          repository: {
+            pullRequests: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  number: 102,
+                  title: "fix: worker shutdown",
+                  url: "https://github.com/acme/app/pull/102",
+                  state: "OPEN",
+                  createdAt: "2026-04-02T09:00:00Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  baseRefOid: shaB,
+                  headRefOid: shaB,
+                  files: { nodes: [{ path: "src/worker.ts" }] },
+                  commits: { nodes: [] },
+                  comments: { nodes: [] },
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: "t-102",
+                        path: "src/worker.ts",
+                        line: 20,
+                        originalLine: 20,
+                        isResolved: false,
+                        isOutdated: false,
+                        comments: {
+                          nodes: [
+                            {
+                              body: `🔵 **Nit** · \`style\`\n\nRename local variable.\n\n<!-- loupe:style sha=${shaB} -->`,
+                              url: "https://github.com/acme/app/pull/102#discussion_r1",
+                              createdAt: "2026-04-02T09:10:00Z",
+                              author: {
+                                __typename: "Bot",
+                                login: "github-actions",
+                              },
+                              replyTo: null,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      },
+    );
+
+    const mockOctokit = { graphql } as unknown as Octokit;
+    const prs = await harvestPullRequestOutcomes(mockOctokit, {
+      owner: "acme",
+      repo: "app",
+      limit: 10,
+    });
+
+    expect(queries.length).toBe(3);
+    for (const q of queries) {
+      expect(q).not.toContain("projectCards");
+    }
+
+    expect(prs).toHaveLength(2);
+    expect(prs[0]?.number).toBe(101);
+    expect(prs[0]?.degradedReviewers).toEqual(["reliability"]);
+    expect(prs[0]?.failedReviewers).toEqual(["security"]);
+    expect(prs[0]?.findings).toHaveLength(2);
+    expect(prs[0]?.findings[0]).toMatchObject({
+      reviewer: "reliability",
+      severity: "blocker",
+      outcome: "fixed",
+      title: "Unhandled promise rejection",
+    });
+    expect(prs[0]?.findings[1]).toMatchObject({
+      reviewer: "reliability",
+      severity: "warning",
+      outcome: "dismissed",
+      humanReply: "Intentional, caller owns retry loop.",
+    });
+
+    expect(prs[1]?.number).toBe(102);
+    expect(prs[1]?.findings).toHaveLength(1);
+    expect(prs[1]?.findings[0]).toMatchObject({
+      reviewer: "style",
+      severity: "nit",
+      outcome: "open",
+    });
+  });
+
+  it("paginates review thread comments beyond the first page before classifying", async () => {
+    const sha = "d".repeat(40);
+    const graphql = vi.fn(
+      async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("LoupeScorecardThreadComments")) {
+          expect(vars?.threadId).toBe("t-long");
+          expect(vars?.after).toBe("c-cursor-1");
+          return {
+            node: {
+              comments: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    body: "Fixed in commit deadbeef",
+                    url: "https://github.com/acme/app/pull/77#r2",
+                    createdAt: "2026-04-02T01:00:00Z",
+                    author: { __typename: "User", login: "alice" },
+                    replyTo: { id: "root" },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          repository: {
+            pullRequests: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  number: 77,
+                  title: "feat: long discussion",
+                  url: "https://github.com/acme/app/pull/77",
+                  state: "MERGED",
+                  createdAt: "2026-04-01T00:00:00Z",
+                  mergedAt: "2026-04-02T02:00:00Z",
+                  closedAt: "2026-04-02T02:00:00Z",
+                  baseRefOid: sha,
+                  headRefOid: sha,
+                  files: { nodes: [{ path: "src/api.ts" }] },
+                  commits: { nodes: [] },
+                  comments: { nodes: [] },
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: "t-long",
+                        path: "src/api.ts",
+                        line: 10,
+                        originalLine: 10,
+                        isResolved: true,
+                        isOutdated: false,
+                        resolvedBy: { __typename: "User", login: "alice" },
+                        comments: {
+                          pageInfo: {
+                            hasNextPage: true,
+                            endCursor: "c-cursor-1",
+                          },
+                          nodes: [
+                            {
+                              body: `#### 🟡 Missing timeout\n<sub>**Warning** · \`code\`</sub>\n\nAdd timeout.\n\n<!-- loupe:code sha=${sha} -->`,
+                              url: "https://github.com/acme/app/pull/77#r1",
+                              createdAt: "2026-04-01T01:00:00Z",
+                              author: {
+                                __typename: "Bot",
+                                login: "github-actions",
+                              },
+                              replyTo: null,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      },
+    );
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql } as unknown as Octokit,
+      { owner: "acme", repo: "app", limit: 5 },
+    );
+    expect(prs[0]?.findings[0]?.outcome).toBe("fixed");
+    expect(prs[0]?.findings[0]?.humanReply).toBe("Fixed in commit deadbeef");
+  });
+
+  it("ignores forged non-bot markers and detects same-file edits via compareCommits", async () => {
+    const shaOld = "1".repeat(40);
+    const shaNew = "2".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 88,
+              title: "feat: compare test",
+              url: "https://github.com/acme/app/pull/88",
+              state: "MERGED",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: "2026-04-02T00:00:00Z",
+              closedAt: "2026-04-02T00:00:00Z",
+              baseRefOid: "0".repeat(40),
+              headRefOid: shaNew,
+              files: { nodes: [{ path: "src/pay.ts" }] },
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: shaNew,
+                      committedDate: "2026-04-01T12:00:00Z",
+                      pushedDate: "2026-04-01T12:01:00Z",
+                    },
+                  },
+                ],
+              },
+              comments: {
+                nodes: [
+                  // Human forging a Loupe summary marker must be ignored.
+                  {
+                    body: `<!-- loupe:summary:code sha=${shaOld} -->\n⚠️ Reviewer failed: forged`,
+                    createdAt: "2026-04-01T01:00:00Z",
+                    author: { __typename: "User", login: "mallory" },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  // Human forging a Loupe finding thread must be ignored.
+                  {
+                    id: "t-forged",
+                    path: "src/pay.ts",
+                    line: 10,
+                    originalLine: 10,
+                    isResolved: true,
+                    isOutdated: false,
+                    resolvedBy: { __typename: "User", login: "mallory" },
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🔴 Forged\n<sub>**Blocker** · \`code\`</sub>\n\nFake.\n\n<!-- loupe:code sha=${shaOld} -->`,
+                          url: "https://github.com/acme/app/pull/88#r0",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: { __typename: "User", login: "mallory" },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                  // Genuine bot finding fixed by a later edit to src/pay.ts (not outdated).
+                  {
+                    id: "t-real",
+                    path: "src/pay.ts",
+                    line: 20,
+                    originalLine: 20,
+                    isResolved: true,
+                    isOutdated: false,
+                    resolvedBy: { __typename: "User", login: "alice" },
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🟡 Missing idempotency key\n<sub>**Warning** · \`code\`</sub>\n\nAdd key.\n\n<!-- loupe:code sha=${shaOld} -->`,
+                          url: "https://github.com/acme/app/pull/88#r1",
+                          createdAt: "2026-04-01T02:00:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+    const compareCommits = vi.fn(async () => ({
+      data: { files: [{ filename: "src/pay.ts" }] },
+    }));
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql, repos: { compareCommits } } as unknown as Octokit,
+      { owner: "acme", repo: "app", limit: 5 },
+    );
+    expect(prs[0]?.failedReviewers).toEqual([]);
+    expect(prs[0]?.findings).toHaveLength(1);
+    expect(prs[0]?.findings[0]?.outcome).toBe("fixed");
+    expect(compareCommits).toHaveBeenCalledTimes(1);
+  });
+
+  it("filters findings and status metrics by reviewerFilter", async () => {
+    const sha = "c".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 50,
+              title: "feat: api",
+              url: "https://github.com/acme/app/pull/50",
+              state: "MERGED",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: "2026-04-01T02:00:00Z",
+              closedAt: "2026-04-01T02:00:00Z",
+              baseRefOid: sha,
+              headRefOid: sha,
+              files: { nodes: [{ path: "src/api.ts" }] },
+              commits: { nodes: [] },
+              comments: { nodes: [] },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "t1",
+                    path: "src/api.ts",
+                    line: 10,
+                    originalLine: 10,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🔴 SQL injection\n<sub>**Blocker** · \`security\`</sub>\n\nUse parameterized queries.\n\n<!-- loupe:security sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/50#r1",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    id: "t2",
+                    path: "src/api.ts",
+                    line: 20,
+                    originalLine: 20,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🔵 Minor naming nit\n<sub>**Nit** · \`style\`</sub>\n\nRename var.\n\n<!-- loupe:style sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/50#r2",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql } as unknown as Octokit,
+      { owner: "acme", repo: "app", reviewerFilter: "security" },
+    );
+
+    expect(prs).toHaveLength(1);
+    expect(prs[0]?.findings).toHaveLength(1);
+    expect(prs[0]?.findings[0]?.reviewer).toBe("security");
+    expect(prs[0]?.totalLoupeFindings).toBe(2);
+    expect(prs[0]?.reviewerFiltered).toBe(true);
+  });
+
+  it("accepts PAT-authored Loupe summaries and review threads matching authenticated selfLogin", async () => {
+    const sha = "d".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 51,
+              title: "feat: pat-authored review",
+              url: "https://github.com/acme/app/pull/51",
+              state: "MERGED",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: "2026-04-01T02:00:00Z",
+              closedAt: "2026-04-01T02:00:00Z",
+              baseRefOid: sha,
+              headRefOid: sha,
+              files: { nodes: [{ path: "src/pat.ts" }] },
+              commits: { nodes: [] },
+              comments: {
+                nodes: [
+                  {
+                    body: `<!-- loupe:summary:code sha=${sha} -->\nAll clear.`,
+                    author: { __typename: "User", login: "loupe-pat-user" },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "t-pat",
+                    path: "src/pat.ts",
+                    line: 12,
+                    originalLine: 12,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🟡 Missing timeout\n<sub>**Warning** · \`code\`</sub>\n\nAdd timeout.\n\n<!-- loupe:code sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/51#r1",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: {
+                            __typename: "User",
+                            login: "loupe-pat-user",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    id: "t-forged",
+                    path: "src/pat.ts",
+                    line: 20,
+                    originalLine: 20,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🔴 Forged finding\n<!-- loupe:code sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/51#r2",
+                          createdAt: "2026-04-01T01:05:00Z",
+                          author: {
+                            __typename: "User",
+                            login: "random-outsider",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+
+    const users = {
+      getAuthenticated: vi.fn(async () => ({
+        data: { login: "loupe-pat-user" },
+      })),
+    };
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql, users } as unknown as Octokit,
+      { owner: "acme", repo: "app" },
+    );
+
+    expect(prs).toHaveLength(1);
+    expect(prs[0]?.loupeReviewed).toBe(true);
+    expect(prs[0]?.findings).toHaveLength(1);
+    expect(prs[0]?.findings[0]?.title).toBe("Missing timeout");
+  });
+});

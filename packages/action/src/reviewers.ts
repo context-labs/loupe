@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 
 import {
@@ -61,6 +61,8 @@ const reviewerSchema = z
     promptCache: z.boolean().optional(),
     /** Directory or directories this reviewer covers; overrides the top-level `dir`. */
     dir: z.union([z.string(), z.array(z.string())]).optional(),
+    /** Optional path to a learned-precedents Markdown file, relative to the config file. */
+    precedentsFile: z.string().min(1).optional(),
   })
   .refine((r) => !(r.prompt && r.promptFile), {
     message: "reviewer has both prompt and promptFile; use one",
@@ -152,10 +154,49 @@ function enforceWhipGuard(
   }
 }
 
+const regexPatternSchema = z
+  .string()
+  .min(1)
+  .superRefine((pattern, ctx) => {
+    try {
+      new RegExp(pattern);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `invalid regex pattern "${pattern}": ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+/**
+ * Resolve an optional precedents file relative to the config directory.
+ * Rejects path escapes and outside symlinks via `resolveWithin`; returns an
+ * empty string when the optional file does not exist on disk yet.
+ */
+function readPrecedentsFromConfigDir(
+  configDir: string,
+  relPath: string,
+): { readonly abs: string; readonly text: string } {
+  const abs = resolveWithin(configDir, relPath);
+  if (!existsSync(abs) || !statSync(abs).isFile()) {
+    return { abs, text: "" };
+  }
+  return { abs, text: readFileSync(abs, "utf8") };
+}
+
+function mergePrecedentsTexts(texts: readonly string[]): string | undefined {
+  const nonEmpty = texts.map((t) => t.trim()).filter(Boolean);
+  return nonEmpty.length > 0 ? nonEmpty.join("\n\n") : undefined;
+}
+
 const configSchema = z.object({
   reviewers: z.array(reviewerSchema).min(1),
   /** Skills applied to every reviewer (merged with each reviewer's own). */
   skills: z.array(z.string()).optional(),
+  /** Optional path to a learned-precedents Markdown file shared across reviewers. */
+  precedentsFile: z.string().min(1).optional(),
+  /** PR title regexes that fast-skip non-full runs before invoking any harness. */
+  skipTitlePatterns: z.array(regexPatternSchema).optional(),
   // Top-level review defaults. Action inputs / CLI flags override these; these
   // in turn override loupe's built-in defaults. Keeps harness/model/timezone/dir
   // with the repo's review policy instead of duplicated across workflow files.
@@ -195,6 +236,9 @@ export type LoupeSettings = {
   readonly procedure?: boolean;
   readonly crossReviewerDedup?: boolean;
   readonly promptCache?: boolean;
+  readonly precedentsFile?: string;
+  readonly precedentsText?: string;
+  readonly skipTitlePatterns?: readonly string[];
   readonly whip?: z.infer<typeof whipConfigSchema>;
 };
 
@@ -211,6 +255,9 @@ export function loadSettings(
   const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
   const c = configSchema.parse(raw);
   if (c.whip && guard) enforceWhipGuard(c.whip, guard);
+  const topPrecedents = c.precedentsFile
+    ? readPrecedentsFromConfigDir(dirname(configPath), c.precedentsFile)
+    : undefined;
   return {
     harness: c.harness,
     model: c.model,
@@ -226,6 +273,11 @@ export function loadSettings(
     procedure: c.procedure,
     crossReviewerDedup: c.crossReviewerDedup,
     promptCache: c.promptCache,
+    precedentsFile: c.precedentsFile,
+    precedentsText: topPrecedents
+      ? mergePrecedentsTexts([topPrecedents.text])
+      : undefined,
+    skipTitlePatterns: c.skipTitlePatterns,
     whip: c.whip,
   };
 }
@@ -252,6 +304,8 @@ export type Reviewer = {
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
   readonly dirs?: readonly string[];
+  readonly precedentsFile?: string;
+  readonly precedentsText?: string;
 };
 
 /** Normalize the `dir` setting (string or list) into a list; undefined stays undefined. */
@@ -275,34 +329,52 @@ export function loadReviewers(configPath: string): Reviewer[] {
   const config = configSchema.parse(raw);
   const dir = dirname(configPath);
   const topSkills = config.skills ?? [];
-  return config.reviewers.map((r) => ({
-    name: r.name,
-    guidance:
-      r.prompt ??
-      // promptFile comes from the reviewed PR's config, so contain it to the
-      // config's own directory before reading it as a reviewer system prompt.
-      (r.promptFile
-        ? readFileSync(resolveWithin(dir, r.promptFile), "utf8")
-        : undefined),
-    include: r.include,
-    exclude: r.exclude,
-    whenChanged: r.whenChanged,
-    model: r.model,
-    reasoning: r.reasoning,
-    agentic: r.agentic,
-    profile: r.profile,
-    verify: r.verify,
-    verifyModel: r.verifyModel,
-    verifyReasoning: r.verifyReasoning,
-    pathInstructions: r.pathInstructions,
-    ensemble: r.ensemble,
-    // Top-level skills apply to every reviewer, plus any reviewer-specific ones.
-    skills: [...new Set([...topSkills, ...(r.skills ?? [])])],
-    maxTurns: r.maxTurns,
-    maxComments: r.maxComments,
-    priorComments: r.priorComments,
-    procedure: r.procedure,
-    promptCache: r.promptCache,
-    dirs: asDirs(r.dir),
-  }));
+  const topPrecedents = config.precedentsFile
+    ? readPrecedentsFromConfigDir(dir, config.precedentsFile)
+    : undefined;
+  return config.reviewers.map((r) => {
+    const reviewerPrecedents = r.precedentsFile
+      ? readPrecedentsFromConfigDir(dir, r.precedentsFile)
+      : undefined;
+    const precedentParts: string[] = [];
+    if (topPrecedents?.text) precedentParts.push(topPrecedents.text);
+    if (
+      reviewerPrecedents?.text &&
+      reviewerPrecedents.abs !== topPrecedents?.abs
+    ) {
+      precedentParts.push(reviewerPrecedents.text);
+    }
+    return {
+      name: r.name,
+      guidance:
+        r.prompt ??
+        // promptFile comes from the reviewed PR's config, so contain it to the
+        // config's own directory before reading it as a reviewer system prompt.
+        (r.promptFile
+          ? readFileSync(resolveWithin(dir, r.promptFile), "utf8")
+          : undefined),
+      include: r.include,
+      exclude: r.exclude,
+      whenChanged: r.whenChanged,
+      model: r.model,
+      reasoning: r.reasoning,
+      agentic: r.agentic,
+      profile: r.profile,
+      verify: r.verify,
+      verifyModel: r.verifyModel,
+      verifyReasoning: r.verifyReasoning,
+      pathInstructions: r.pathInstructions,
+      ensemble: r.ensemble,
+      // Top-level skills apply to every reviewer, plus any reviewer-specific ones.
+      skills: [...new Set([...topSkills, ...(r.skills ?? [])])],
+      maxTurns: r.maxTurns,
+      maxComments: r.maxComments,
+      priorComments: r.priorComments,
+      procedure: r.procedure,
+      promptCache: r.promptCache,
+      dirs: asDirs(r.dir),
+      precedentsFile: r.precedentsFile ?? config.precedentsFile,
+      precedentsText: mergePrecedentsTexts(precedentParts),
+    };
+  });
 }

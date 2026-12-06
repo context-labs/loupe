@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 import {
   assembleCombinedSummary,
@@ -263,6 +263,38 @@ export type RunReviewsOptions = {
   readonly prefetchedReviewers?: readonly Reviewer[];
 };
 
+const TITLE_SKIP_REASON = "Skipped: PR title matches skipTitlePatterns";
+
+const SKIP_CLEAN_DIAGNOSTICS: ReviewDiagnostics = {
+  mode: "agentic",
+  verify: "skipped",
+  incremental: "full",
+  malformedDropped: { findings: 0, concerns: 0 },
+  outOfScopeDropped: 0,
+  profileDropped: 0,
+  verifyDropped: 0,
+  dismissedDropped: 0,
+  crossReviewerDropped: 0,
+  offDiff: 0,
+  cappedDropped: 0,
+  salvagedFindings: 0,
+  degradedLegs: [],
+};
+
+function findMatchingTitlePattern(
+  title: string,
+  patterns: readonly string[],
+): string | undefined {
+  for (const pattern of patterns) {
+    try {
+      if (new RegExp(pattern, "i").test(title)) return pattern;
+    } catch {
+      // Invalid regexes are rejected at config load time; skip safely here.
+    }
+  }
+  return undefined;
+}
+
 export async function runReviews(
   config: Config,
   logger: Logger,
@@ -302,7 +334,23 @@ export async function runReviews(
 
   // Build the RunInput for each reviewer (or a single default review) without
   // posting — the orchestrator deduplicates the union before publishing.
-  const inputs: { label: string; input: RunInput }[] = [];
+  type InputEntry = {
+    label: string;
+    input: RunInput;
+    precedentsPaths: readonly string[];
+  };
+  const inputs: InputEntry[] = [];
+  const toRepoRel = (absPath: string): string =>
+    relative(config.workdir, absPath).replace(/\\/g, "/");
+  const configDir = config.configPath
+    ? dirname(config.configPath)
+    : config.workdir;
+  const configPrecedentsRel = config.precedentsFile
+    ? toRepoRel(resolve(configDir, config.precedentsFile))
+    : undefined;
+  const configFileRel = config.configPath
+    ? toRepoRel(config.configPath)
+    : undefined;
   const resolvedReviewers =
     opts.prefetchedReviewers ??
     (config.configPath ? loadReviewers(config.configPath) : undefined);
@@ -315,8 +363,17 @@ export async function runReviews(
       reviewers: reviewers.map((r) => r.name),
     });
     for (const r of reviewers) {
+      const reviewerPrecedentsPaths: string[] = [];
+      if (configPrecedentsRel)
+        reviewerPrecedentsPaths.push(configPrecedentsRel);
+      if (r.precedentsFile) {
+        reviewerPrecedentsPaths.push(
+          toRepoRel(resolve(configDir, r.precedentsFile)),
+        );
+      }
       inputs.push({
         label: r.name,
+        precedentsPaths: [...new Set(reviewerPrecedentsPaths)],
         input: {
           ...base,
           dirs: r.dirs ?? base.dirs,
@@ -333,6 +390,7 @@ export async function runReviews(
           verifyModel: r.verifyModel ?? config.verifyModel,
           verifyReasoning: r.verifyReasoning ?? config.verifyReasoning,
           pathInstructions: r.pathInstructions,
+          precedentsText: r.precedentsText ?? config.precedentsText,
           ensembleModels:
             r.ensemble ??
             (config.ensembleModels.length ? config.ensembleModels : undefined),
@@ -351,6 +409,7 @@ export async function runReviews(
   } else {
     inputs.push({
       label: "default",
+      precedentsPaths: configPrecedentsRel ? [configPrecedentsRel] : [],
       input: {
         ...base,
         agentic: opts.agentic,
@@ -360,6 +419,7 @@ export async function runReviews(
         verifyReasoning: config.verifyReasoning,
         profile: config.profile,
         guidance: config.guidance,
+        precedentsText: config.precedentsText,
         ensembleModels: config.ensembleModels.length
           ? config.ensembleModels
           : undefined,
@@ -472,6 +532,86 @@ export async function runReviews(
     }
   }
 
+  const changedFileSet = new Set(
+    (prefetchedPull?.files ?? []).map((f) => f.path),
+  );
+  const prModifiesConfig =
+    configFileRel !== undefined && changedFileSet.has(configFileRel);
+
+  // Do not let a PR weaken its own review by modifying precedents files in the
+  // same PR. Fail closed when shared pull prefetch is unavailable so we never
+  // trust PR-head precedents without verifying changed files.
+  for (const entry of inputs) {
+    if (entry.input.precedentsText === undefined) continue;
+    if (prefetchedPull === undefined) {
+      logger.warn(
+        "Ignoring PR-head precedents because shared pull context prefetch was unavailable",
+        {
+          reviewer: entry.label,
+          precedentsPaths: entry.precedentsPaths,
+        },
+      );
+      entry.input = { ...entry.input, precedentsText: undefined };
+      continue;
+    }
+    if (entry.precedentsPaths.some((p) => changedFileSet.has(p))) {
+      logger.warn(
+        "Ignoring PR-modified precedents file for this review until merged to base",
+        {
+          reviewer: entry.label,
+          precedentsPaths: entry.precedentsPaths,
+        },
+      );
+      entry.input = { ...entry.input, precedentsText: undefined };
+    }
+  }
+
+  // Fast-skip all reviewers before invoking any harness when this is not a
+  // forced full review and the PR title matches a configured skipTitlePattern.
+  // Never allow a PR that modifies the Loupe config file to self-skip.
+  if (
+    !full &&
+    config.skipTitlePatterns &&
+    config.skipTitlePatterns.length > 0 &&
+    prefetchedPull?.title
+  ) {
+    if (prModifiesConfig) {
+      logger.warn(
+        "Ignoring skipTitlePatterns because this PR modifies the Loupe config file",
+        { configFile: configFileRel, title: prefetchedPull.title },
+      );
+    } else {
+      const matchedPattern = findMatchingTitlePattern(
+        prefetchedPull.title,
+        config.skipTitlePatterns,
+      );
+      if (matchedPattern) {
+        logger.info(
+          "Skipping all reviewers: PR title matches skipTitlePatterns",
+          {
+            title: prefetchedPull.title,
+            pattern: matchedPattern,
+            reviewers: inputs.map((entry) => entry.label),
+          },
+        );
+        return inputs.map(({ label }) => ({
+          name: label,
+          ok: true as const,
+          result: {
+            inlineCount: 0,
+            droppedCount: 0,
+            requestedChanges: false,
+            summary: TITLE_SKIP_REASON,
+            inline: [],
+            overflow: [],
+            dropped: [],
+            diagnostics: SKIP_CLEAN_DIAGNOSTICS,
+          },
+        }));
+      }
+    }
+  }
+
   // If the caller checked out a specific PR SHA (e.g. `@loupe review`), ensure
   // it still matches the prefetched PR head before allowing agentic analysis or
   // worktree-derived context. If the PR moved in between (or prefetch failed),
@@ -506,6 +646,7 @@ export async function runReviews(
     ).join("\0");
     inputs[i] = {
       label: entry.label,
+      precedentsPaths: entry.precedentsPaths,
       input: {
         ...entry.input,
         ...(mismatchWorkdir

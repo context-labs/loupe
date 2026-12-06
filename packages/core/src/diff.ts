@@ -8,33 +8,88 @@ export type DiffFile = {
 };
 
 /**
- * The RIGHT-side line numbers in each file that GitHub will accept an inline
- * comment on — i.e. added (`+`) and context (` `) lines within a hunk. A
- * comment on any other line makes the whole createReview call 422, so we use
- * this to drop off-diff findings before posting.
+ * Metadata for one commentable RIGHT-side line inside a unified diff hunk.
  */
-export function commentableLines(
+export type RightSideLine = {
+  /** Zero-based index of the diff hunk containing this line within the file. */
+  readonly hunk: number;
+  /** Exact RIGHT-side text of the line (leading `+` or ` ` stripped). */
+  readonly text: string;
+};
+
+/** Map from RIGHT-side 1-based line number to its hunk index and line text. */
+export type FileDiffRightSide = ReadonlyMap<number, RightSideLine>;
+
+/**
+ * Inspect contiguous RIGHT-side diff hunks per file: every added (`+`) and
+ * context (` `) line mapped to its hunk index and exact RIGHT-side text.
+ * Lines before the first `@@` header and deleted (`-`) lines are skipped.
+ */
+export function rightSideDiffLines(
   files: readonly DiffFile[],
-): Map<string, Set<number>> {
-  const map = new Map<string, Set<number>>();
+): Map<string, FileDiffRightSide> {
+  const map = new Map<string, FileDiffRightSide>();
   for (const file of files) {
     if (!file.patch) continue;
-    const lines = new Set<number>();
+    const lines = new Map<number, RightSideLine>();
     let newLine = 0;
+    let hunk = -1;
     for (const raw of file.patch.split("\n")) {
-      const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+      const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+      const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (header) {
         newLine = Number(header[1]);
+        hunk += 1;
         continue;
       }
-      if (raw.startsWith("-")) continue; // deleted line — not on RIGHT side
-      if (raw.startsWith("+") || raw.startsWith(" ")) {
-        lines.add(newLine);
+      if (hunk < 0) continue;
+      if (line.startsWith("-")) continue; // deleted line (not on RIGHT side)
+      if (line.startsWith("+") || line.startsWith(" ")) {
+        lines.set(newLine, { hunk, text: line.slice(1) });
         newLine += 1;
       }
       // "\ No newline at end of file" and empty lines don't advance the counter
     }
     map.set(file.path, lines);
+  }
+  return map;
+}
+
+/**
+ * Return the exact RIGHT-side text joined with `\n` for `[startLine..endLine]`
+ * when every line in the inclusive range belongs to the same contiguous diff
+ * hunk. Returns `undefined` when `startLine > endLine`, any line is missing,
+ * or the range crosses a hunk boundary.
+ */
+export function rightSideRangeText(
+  fileLines: FileDiffRightSide | undefined,
+  startLine: number,
+  endLine: number,
+): string | undefined {
+  if (!fileLines || startLine > endLine) return undefined;
+  const first = fileLines.get(startLine);
+  if (!first) return undefined;
+  const out: string[] = [first.text];
+  for (let line = startLine + 1; line <= endLine; line++) {
+    const entry = fileLines.get(line);
+    if (!entry || entry.hunk !== first.hunk) return undefined;
+    out.push(entry.text);
+  }
+  return out.join("\n");
+}
+
+/**
+ * The RIGHT-side line numbers in each file that GitHub will accept an inline
+ * comment on: added (`+`) and context (` `) lines within a hunk. A comment on
+ * any other line makes the whole createReview call 422, so we use this to drop
+ * off-diff findings before posting.
+ */
+export function commentableLines(
+  files: readonly DiffFile[],
+): Map<string, Set<number>> {
+  const map = new Map<string, Set<number>>();
+  for (const [path, fileLines] of rightSideDiffLines(files)) {
+    map.set(path, new Set(fileLines.keys()));
   }
   return map;
 }

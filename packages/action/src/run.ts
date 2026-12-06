@@ -25,6 +25,7 @@ import {
 } from "@loupe/credentials";
 import {
   getHarness,
+  type Harness,
   type HarnessTraceEvent,
   type WhipConfig,
 } from "@loupe/harness";
@@ -64,6 +65,7 @@ export type RunInput = {
   readonly prefetchedHistory?: PullHistory;
   readonly runCache?: ReviewRunCache;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
+  readonly precedentsText?: string;
   readonly ensembleModels?: readonly string[];
   readonly skills?: readonly string[];
   readonly timezone?: string;
@@ -81,8 +83,12 @@ export type RunInput = {
 };
 
 /** Resolve the harness, verify it is installed, and forward its env. */
-async function resolveHarness(input: RunInput): Promise<{
-  harness: ReturnType<typeof getHarness>;
+export async function resolveHarness(input: {
+  readonly harnessName: string;
+  readonly providers: readonly CredentialProvider[];
+  readonly logger: Logger;
+}): Promise<{
+  harness: Harness;
   harnessEnv: Record<string, string>;
 }> {
   const { logger } = input;
@@ -147,6 +153,7 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     prefetchedHistory: input.prefetchedHistory,
     runCache: input.runCache,
     pathInstructions: input.pathInstructions,
+    precedentsText: input.precedentsText,
     ensembleModels: input.ensembleModels,
     skills: input.skills,
     timezone: input.timezone,

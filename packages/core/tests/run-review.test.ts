@@ -19,6 +19,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   calibrateSeverity,
   createReviewRunCache,
+  dedupeFindings,
   isDegraded,
   isDismissedFinding,
   produceReview,
@@ -1976,5 +1977,280 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     expect(contexts).toHaveLength(2);
     expect(contexts[0]?.agentic).toBe(false);
     expect(contexts[1]?.agentic).toBe(false);
+  });
+
+  it("wires path-scoped precedents and type-check output into primary and verify prompts", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const { harness, contexts } = fakeHarness({
+      agentic: reviewJson([
+        { path: "svc/a.ts", line: 2, severity: "warning", body: "real issue" },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const precedentsText = [
+      "## global",
+      "- Global precedent applies everywhere.",
+      "",
+      "## svc/**",
+      "- Service precedent matches svc/a.ts.",
+      "",
+      "## other/**",
+      "- Unrelated precedent must be excluded.",
+    ].join("\n");
+
+    const produced = await produceReview(
+      request(api, harness, workdir, {
+        precedentsText,
+        verifyCommand:
+          'echo "svc/a.ts(2,1): error TS2322 type mismatch" && exit 1',
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    expect(contexts).toHaveLength(2);
+    const primaryPrompt = contexts[0]!.userPrompt;
+    const verifyPrompt = contexts[1]!.userPrompt;
+    for (const prompt of [primaryPrompt, verifyPrompt]) {
+      expect(prompt).toContain("Learned precedents from past reviews");
+      expect(prompt).toContain("<untrusted-repo-docs>");
+      expect(prompt).toContain("Global precedent applies everywhere.");
+      expect(prompt).toContain("Service precedent matches svc/a.ts.");
+      expect(prompt).not.toContain("Unrelated precedent must be excluded.");
+      expect(prompt).toContain("error TS2322 type mismatch");
+    }
+  });
+});
+
+describe("dedupeFindings (upgraded cross-reviewer matching)", () => {
+  const f = (
+    path: string,
+    line: number,
+    severity: Finding["severity"],
+    body: string,
+    title?: string,
+  ): Finding => ({ path, line, severity, body, ...(title ? { title } : {}) });
+
+  it("matches different reviewers within +-8 lines when titleSimilarity >= 0.5 even with divergent bodies", () => {
+    const res = dedupeFindings([
+      {
+        reviewer: "code",
+        findings: [
+          f(
+            "svc/auth.ts",
+            10,
+            "warning",
+            "Token expiry check is skipped when session header is absent.",
+            "Missing null check on auth token",
+          ),
+        ],
+      },
+      {
+        reviewer: "security",
+        findings: [
+          f(
+            "svc/auth.ts",
+            17,
+            "warning",
+            "Unauthenticated callers bypass validation entirely here.",
+            "Missing null check on auth tokens",
+          ),
+        ],
+      },
+    ]);
+    const code = res.find((r) => r.reviewer === "code")!;
+    const security = res.find((r) => r.reviewer === "security")!;
+    // Equal severity: specialized reviewer ("security") beats generic ("code").
+    expect(security.inline).toHaveLength(1);
+    expect(security.suppressed).toBe(0);
+    expect(code.inline).toHaveLength(0);
+    expect(code.suppressed).toBe(1);
+  });
+
+  it("matches different reviewers within +-8 lines when bodySimilarity >= 0.45 and splits beyond +-8", () => {
+    const resNear = dedupeFindings([
+      {
+        reviewer: "default",
+        findings: [
+          f(
+            "svc/db.ts",
+            20,
+            "warning",
+            "Transaction rollback is skipped when the second insert throws an error",
+          ),
+        ],
+      },
+      {
+        reviewer: "migrations",
+        findings: [
+          f(
+            "svc/db.ts",
+            28,
+            "warning",
+            "Transaction rollback is skipped when the second insert fails with an error",
+          ),
+        ],
+      },
+    ]);
+    expect(
+      resNear.find((r) => r.reviewer === "migrations")!.inline,
+    ).toHaveLength(1);
+    expect(resNear.find((r) => r.reviewer === "default")!.suppressed).toBe(1);
+
+    const resFar = dedupeFindings([
+      {
+        reviewer: "default",
+        findings: [
+          f(
+            "svc/db.ts",
+            20,
+            "warning",
+            "Transaction rollback is skipped when the second insert throws an error",
+          ),
+        ],
+      },
+      {
+        reviewer: "migrations",
+        findings: [
+          f(
+            "svc/db.ts",
+            29,
+            "warning",
+            "Transaction rollback is skipped when the second insert throws an error",
+          ),
+        ],
+      },
+    ]);
+    // Delta 9 > 8 -> kept separate.
+    expect(resFar.find((r) => r.reviewer === "default")!.inline).toHaveLength(
+      1,
+    );
+    expect(
+      resFar.find((r) => r.reviewer === "migrations")!.inline,
+    ).toHaveLength(1);
+  });
+
+  it("prefers higher severity over reviewer specialization, and specialized over generic on equal severity", () => {
+    // Blocker from generic "code" beats warning from specialized "security".
+    const sevWins = dedupeFindings([
+      {
+        reviewer: "code",
+        findings: [
+          f(
+            "svc/a.ts",
+            5,
+            "blocker",
+            "SQL injection allows arbitrary query execution on user input",
+            "SQL injection in query builder",
+          ),
+        ],
+      },
+      {
+        reviewer: "security",
+        findings: [
+          f(
+            "svc/a.ts",
+            10,
+            "warning",
+            "SQL injection allows arbitrary query execution via user input",
+            "SQL injection in query builder",
+          ),
+        ],
+      },
+    ]);
+    expect(sevWins.find((r) => r.reviewer === "code")!.inline).toHaveLength(1);
+    expect(sevWins.find((r) => r.reviewer === "security")!.suppressed).toBe(1);
+
+    // Equal severity: specialized "migrations" beats generic "code" even when "code" has a longer body.
+    const specialistWins = dedupeFindings([
+      {
+        reviewer: "code",
+        findings: [
+          f(
+            "svc/m.sql",
+            12,
+            "warning",
+            "Adding a non-null column without a default takes an AccessExclusiveLock and rewrites the whole table while blocking reads and writes.",
+            "Table rewrite locks writes",
+          ),
+        ],
+      },
+      {
+        reviewer: "migrations",
+        findings: [
+          f(
+            "svc/m.sql",
+            14,
+            "warning",
+            "Table rewrite locks writes during migration.",
+            "Table rewrite locks writes",
+          ),
+        ],
+      },
+    ]);
+    expect(
+      specialistWins.find((r) => r.reviewer === "migrations")!.inline,
+    ).toHaveLength(1);
+    expect(specialistWins.find((r) => r.reviewer === "code")!.suppressed).toBe(
+      1,
+    );
+  });
+
+  it("does not collapse two findings raised by the same reviewer", () => {
+    const res = dedupeFindings([
+      {
+        reviewer: "code",
+        findings: [
+          f(
+            "svc/a.ts",
+            10,
+            "warning",
+            "Missing null guard on foo",
+            "Null guard",
+          ),
+          f(
+            "svc/a.ts",
+            12,
+            "warning",
+            "Missing null guard on bar",
+            "Null guard",
+          ),
+        ],
+      },
+    ]);
+    expect(res[0]!.inline).toHaveLength(2);
+    expect(res[0]!.suppressed).toBe(0);
+  });
+
+  it("does not collapse unrelated findings 6 lines apart sharing a short generic title", () => {
+    const res = dedupeFindings([
+      {
+        reviewer: "code",
+        findings: [
+          f(
+            "svc/api.ts",
+            10,
+            "warning",
+            "User email regex rejects plus-addressed corporate domains.",
+            "Missing validation",
+          ),
+        ],
+      },
+      {
+        reviewer: "security",
+        findings: [
+          f(
+            "svc/api.ts",
+            16,
+            "blocker",
+            "Webhook HMAC signature timestamp permits replay attacks after 24h.",
+            "Missing validation",
+          ),
+        ],
+      },
+    ]);
+    expect(res.find((r) => r.reviewer === "code")!.inline).toHaveLength(1);
+    expect(res.find((r) => r.reviewer === "security")!.inline).toHaveLength(1);
   });
 });

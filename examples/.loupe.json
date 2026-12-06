@@ -5,6 +5,8 @@
   "verifyReasoning": "high",
   "timezone": "PST",
   "dir": "inference",
+  "precedentsFile": "precedents.md",
+  "skipTitlePatterns": ["^Promote development to main"],
   "whip": {
     "provider": {
       "name": "inference-net",

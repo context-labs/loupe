@@ -169,8 +169,14 @@ export type Config = {
   readonly procedure?: boolean;
   /** Deduplicate the same finding across reviewers before posting (default true). */
   readonly crossReviewerDedup: boolean;
-  /** Input → file → builtin true. false skips the prompt-cache key. */
+  /** Input -> file -> builtin true. false skips the prompt-cache key. */
   readonly promptCache?: boolean;
+  /** Optional top-level precedents file path relative to `configPath`. */
+  readonly precedentsFile?: string;
+  /** Learned-precedents Markdown pre-loaded from the config checkout. */
+  readonly precedentsText?: string;
+  /** PR title regex patterns that fast-skip non-full runs. */
+  readonly skipTitlePatterns?: readonly string[];
   readonly eventName?: string;
   readonly eventPath?: string;
 };
@@ -276,6 +282,9 @@ export function loadConfig(
     crossReviewerDedup:
       env.LOUPE_CROSS_REVIEWER_DEDUP ?? file.crossReviewerDedup ?? true,
     promptCache: env.LOUPE_PROMPT_CACHE ?? file.promptCache,
+    precedentsFile: file.precedentsFile,
+    precedentsText: file.precedentsText,
+    skipTitlePatterns: file.skipTitlePatterns,
     whipConfig: file.whip,
     eventName,
     eventPath,

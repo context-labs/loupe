@@ -253,3 +253,88 @@ describe("whip provider egress validation (F-90)", () => {
     expect(r?.verifyReasoning).toBe("medium");
   });
 });
+
+describe("precedentsFile and skipTitlePatterns", () => {
+  it("loads top-level and per-reviewer precedentsFile and merges both", () => {
+    const p = config({
+      precedentsFile: "shared-precedents.md",
+      reviewers: [
+        { name: "code", prompt: "x" },
+        {
+          name: "migrations",
+          prompt: "y",
+          precedentsFile: "migrations-precedents.md",
+        },
+        {
+          name: "dup",
+          prompt: "z",
+          precedentsFile: "shared-precedents.md",
+        },
+      ],
+    });
+    const dir = dirname(p);
+    writeFileSync(
+      join(dir, "shared-precedents.md"),
+      "## global\n- Shared rule.",
+    );
+    writeFileSync(
+      join(dir, "migrations-precedents.md"),
+      "## **/*.sql\n- SQL rule.",
+    );
+
+    expect(loadSettings(p).precedentsText).toBe("## global\n- Shared rule.");
+    const [code, migrations, dup] = loadReviewers(p);
+    expect(code?.precedentsText).toBe("## global\n- Shared rule.");
+    expect(migrations?.precedentsText).toBe(
+      "## global\n- Shared rule.\n\n## **/*.sql\n- SQL rule.",
+    );
+    // Same resolved path at top-level and reviewer is not duplicated.
+    expect(dup?.precedentsText).toBe("## global\n- Shared rule.");
+  });
+
+  it("treats a missing in-workspace precedentsFile as optional empty", () => {
+    const p = config({
+      precedentsFile: "missing.md",
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(loadSettings(p).precedentsText).toBeUndefined();
+    expect(loadReviewers(p)[0]?.precedentsText).toBeUndefined();
+  });
+
+  it("rejects escaping precedentsFile paths and outside symlinks", () => {
+    const topEscape = config({
+      precedentsFile: "../../etc/passwd",
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(() => loadSettings(topEscape)).toThrow(/escapes the workspace root/);
+    expect(() => loadReviewers(topEscape)).toThrow(
+      /escapes the workspace root/,
+    );
+
+    const outside = mkdtempSync(join(tmpdir(), "loupe-prec-secret-"));
+    writeFileSync(join(outside, "secret.md"), "## global\n- secret");
+    const symCfg = config({
+      reviewers: [{ name: "code", prompt: "x", precedentsFile: "link.md" }],
+    });
+    symlinkSync(join(outside, "secret.md"), join(dirname(symCfg), "link.md"));
+    expect(() => loadReviewers(symCfg)).toThrow(/escapes the workspace root/);
+  });
+
+  it("validates skipTitlePatterns regexes in Zod and rejects invalid patterns", () => {
+    const valid = config({
+      skipTitlePatterns: ["^chore\\(deps\\):", "\\[skip loupe\\]"],
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(loadSettings(valid).skipTitlePatterns).toEqual([
+      "^chore\\(deps\\):",
+      "\\[skip loupe\\]",
+    ]);
+
+    const invalid = config({
+      skipTitlePatterns: ["^chore:", "[unclosed-bracket"],
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(() => loadSettings(invalid)).toThrow(/invalid regex pattern/i);
+    expect(() => loadReviewers(invalid)).toThrow(/invalid regex pattern/i);
+  });
+});

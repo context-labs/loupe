@@ -38,18 +38,70 @@ const optionalTitleSchema = z
   .nullish()
   .transform((v) => v?.replace(/\s+/g, " ").trim() || undefined);
 
+const positiveIntSchema = z
+  .union([z.number(), z.string().trim().min(1)])
+  .pipe(z.coerce.number().int().positive());
+
+function parseOptionalStartLine(raw: unknown): {
+  readonly value: number | undefined;
+  readonly invalid: boolean;
+} {
+  if (raw === undefined || raw === null) {
+    return { value: undefined, invalid: false };
+  }
+  const parsed = positiveIntSchema.safeParse(raw);
+  if (parsed.success) {
+    return { value: parsed.data, invalid: false };
+  }
+  return { value: undefined, invalid: true };
+}
+
+const optionalSuggestionSchema = z
+  .string()
+  .nullish()
+  .transform((v) => (v && v.trim().length > 0 ? v : undefined))
+  .catch(undefined);
+
 /**
  * A single review finding, anchored to a line in the new version of a file.
  * `line` is the line number in the file as it exists after the PR (RIGHT side
  * of the diff) — GitHub only accepts inline comments on lines in the diff.
  */
-export const findingSchema = z.object({
-  path: z.string(),
-  line: z.coerce.number().int().positive(),
-  severity: severitySchema,
-  title: optionalTitleSchema,
-  body: z.string(),
-});
+export const findingSchema = z
+  .object({
+    path: z.string(),
+    startLine: z.unknown().optional(),
+    line: z.coerce.number().int().positive(),
+    severity: severitySchema,
+    title: optionalTitleSchema,
+    body: z.string(),
+    suggestion: optionalSuggestionSchema,
+  })
+  .transform(
+    ({
+      startLine: rawStartLine,
+      suggestion,
+      ...rest
+    }): {
+      path: string;
+      line: number;
+      severity: Severity;
+      title?: string;
+      body: string;
+      startLine?: number;
+      suggestion?: string;
+    } => {
+      const sl = parseOptionalStartLine(rawStartLine);
+      return {
+        ...rest,
+        ...(sl.value !== undefined ? { startLine: sl.value } : {}),
+        // An invalid non-nullish startLine means the model intended a range
+        // replacement we cannot safely anchor; drop suggestion too so it never
+        // mutates a single line with a multi-line replacement.
+        ...(!sl.invalid && suggestion !== undefined ? { suggestion } : {}),
+      };
+    },
+  );
 export type Finding = z.infer<typeof findingSchema>;
 
 /**
@@ -69,15 +121,40 @@ export type Note = Omit<Finding, "line"> & { readonly line?: number };
  * usable line is lower-trust than one we anchored, so it must not surface as a
  * 🔴 blocker next to verified findings.
  */
-export const salvagedFindingSchema = z.object({
-  path: z.string().trim().min(1),
-  line: z.coerce.number().int().positive().optional().catch(undefined),
-  severity: severitySchema.transform(
-    (s: Severity): Severity => (s === "blocker" ? "warning" : s),
-  ),
-  title: optionalTitleSchema,
-  body: z.string().trim().min(1),
-});
+export const salvagedFindingSchema = z
+  .object({
+    path: z.string().trim().min(1),
+    startLine: z.unknown().optional(),
+    line: z.coerce.number().int().positive().optional().catch(undefined),
+    severity: severitySchema.transform(
+      (s: Severity): Severity => (s === "blocker" ? "warning" : s),
+    ),
+    title: optionalTitleSchema,
+    body: z.string().trim().min(1),
+    suggestion: optionalSuggestionSchema,
+  })
+  .transform(
+    ({
+      startLine: rawStartLine,
+      suggestion,
+      ...rest
+    }): {
+      path: string;
+      line?: number;
+      severity: Severity;
+      title?: string;
+      body: string;
+      startLine?: number;
+      suggestion?: string;
+    } => {
+      const sl = parseOptionalStartLine(rawStartLine);
+      return {
+        ...rest,
+        ...(sl.value !== undefined ? { startLine: sl.value } : {}),
+        ...(!sl.invalid && suggestion !== undefined ? { suggestion } : {}),
+      };
+    },
+  );
 
 /** `path:line`, or just `path` for a note with no usable line. */
 export function anchorLabel(f: Note): string {

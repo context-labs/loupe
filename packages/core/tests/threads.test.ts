@@ -1,0 +1,517 @@
+import type { Octokit } from "@octokit/rest";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  formatThreadsText,
+  listLoupeThreads,
+  parseLoupeThreadComment,
+} from "../src/index";
+
+const REF = { owner: "context-labs", repo: "loupe", pull_number: 42 };
+const SHA = "a".repeat(40);
+
+type MockThreadNode = {
+  id: string;
+  path: string;
+  line: number | null;
+  originalLine?: number | null;
+  isResolved: boolean;
+  isOutdated?: boolean;
+  comments: {
+    nodes: Array<{
+      body: string;
+      url: string;
+      createdAt?: string | null;
+      author: { __typename?: string; login: string } | null;
+      replyTo: { id: string } | null;
+    }>;
+  };
+};
+
+function makeMockOctokit(
+  pages: Array<{
+    nodes: MockThreadNode[];
+    hasNextPage: boolean;
+    endCursor: string | null;
+  }>,
+  selfLogin = "developer-alice",
+) {
+  const queries: Array<{ query: string; variables: Record<string, unknown> }> =
+    [];
+  let idx = 0;
+  const graphql = vi.fn(
+    async (query: string, variables: Record<string, unknown>) => {
+      queries.push({ query, variables });
+      const page = pages[idx++] ?? {
+        nodes: [],
+        hasNextPage: false,
+        endCursor: null,
+      };
+      return {
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: {
+                hasNextPage: page.hasNextPage,
+                endCursor: page.endCursor,
+              },
+              nodes: page.nodes,
+            },
+          },
+        },
+      };
+    },
+  );
+  const octokit = {
+    graphql,
+    users: {
+      getAuthenticated: vi.fn(async () => ({ data: { login: selfLogin } })),
+    },
+  } as unknown as Octokit;
+  return { octokit, graphql, queries };
+}
+
+describe("parseLoupeThreadComment", () => {
+  it("parses v0.19.4 titled header with reviewer chip", () => {
+    const raw = [
+      "#### 🔴 Unhandled null dereference",
+      "<sub>**Blocker** · `code`</sub>",
+      "",
+      "`user.id` throws when `user` is null.",
+      "",
+      `<!-- loupe:code sha=${SHA} -->`,
+    ].join("\n");
+
+    expect(parseLoupeThreadComment(raw)).toEqual({
+      severity: "blocker",
+      title: "Unhandled null dereference",
+      body: "`user.id` throws when `user` is null.",
+    });
+  });
+
+  it("parses v0.19.4 titled header without reviewer chip", () => {
+    const raw = [
+      "#### 🟡 Missing index on foreign key",
+      "<sub>**Warning**</sub>",
+      "",
+      "Add an index on `team_id` to prevent full scans.",
+      "",
+      `<!-- loupe:default sha=${SHA} -->`,
+    ].join("\n");
+
+    expect(parseLoupeThreadComment(raw)).toEqual({
+      severity: "warning",
+      title: "Missing index on foreign key",
+      body: "Add an index on `team_id` to prevent full scans.",
+    });
+  });
+
+  it("parses v0.19.4 untitled header with reviewer chip and preserves leading markdown bullets", () => {
+    const raw = [
+      "🔵 **Nit** · `style`",
+      "",
+      "- Prefer `const` over `let` here.",
+      "- Keep helper private.",
+      "",
+      `<!-- loupe:style sha=${SHA} -->`,
+    ].join("\n");
+
+    expect(parseLoupeThreadComment(raw)).toEqual({
+      severity: "nit",
+      title: undefined,
+      body: "- Prefer `const` over `let` here.\n- Keep helper private.",
+    });
+  });
+
+  it("parses legacy pre-v0.19.4 single-line header", () => {
+    const raw = [
+      "🔴 **blocker** Race condition on shared cache map.",
+      "",
+      `<!-- loupe:code sha=${SHA} -->`,
+    ].join("\n");
+
+    expect(parseLoupeThreadComment(raw)).toEqual({
+      severity: "blocker",
+      title: undefined,
+      body: "Race condition on shared cache map.",
+    });
+  });
+});
+
+describe("listLoupeThreads", () => {
+  it("paginates across GraphQL pages, avoids deprecated fields, and parses threads + replies", async () => {
+    const { octokit, queries } = makeMockOctokit([
+      {
+        hasNextPage: true,
+        endCursor: "cursor-1",
+        nodes: [
+          {
+            id: "PRRT_1",
+            path: "src/auth.ts",
+            line: 42,
+            originalLine: 42,
+            isResolved: false,
+            isOutdated: false,
+            comments: {
+              nodes: [
+                {
+                  body: `#### 🔴 Token validation bypassed\n<sub>**Blocker** · \`security\`</sub>\n\nEmpty bearer header passes.\n\n<!-- loupe:security sha=${SHA} -->`,
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r1",
+                  createdAt: "2026-12-05T10:00:00Z",
+                  author: { __typename: "Bot", login: "github-actions" },
+                  replyTo: null,
+                },
+                {
+                  body: "Fixed in next commit.",
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r2",
+                  createdAt: "2026-12-05T10:05:00Z",
+                  author: { __typename: "User", login: "bob" },
+                  replyTo: { id: "C_1" },
+                },
+              ],
+            },
+          },
+          // Human quoting a Loupe marker: must be ignored
+          {
+            id: "PRRT_FORGED",
+            path: "src/auth.ts",
+            line: 10,
+            isResolved: false,
+            comments: {
+              nodes: [
+                {
+                  body: `🔴 **blocker** Quoting bot\n\n<!-- loupe:code sha=${SHA} -->`,
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r3",
+                  author: { __typename: "User", login: "stranger" },
+                  replyTo: null,
+                },
+              ],
+            },
+          },
+          // Summary marker: must be ignored
+          {
+            id: "PRRT_SUMMARY",
+            path: "src/auth.ts",
+            line: 1,
+            isResolved: false,
+            comments: {
+              nodes: [
+                {
+                  body: `Summary text\n\n<!-- loupe:summary:code sha=${SHA} -->`,
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r4",
+                  author: { __typename: "Bot", login: "github-actions" },
+                  replyTo: null,
+                },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        hasNextPage: false,
+        endCursor: null,
+        nodes: [
+          {
+            id: "PRRT_2",
+            path: "src/db.ts",
+            line: null,
+            originalLine: 88,
+            isResolved: true,
+            isOutdated: true,
+            comments: {
+              nodes: [
+                {
+                  body: `🟡 **warning** Legacy warning text\n\n<!-- loupe:code sha=${SHA} -->`,
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r5",
+                  author: { login: "loupe[bot]" },
+                  replyTo: null,
+                },
+              ],
+            },
+          },
+          // Thread authored by current authenticated user (local PAT review)
+          {
+            id: "PRRT_3",
+            path: "src/ui.ts",
+            line: 12,
+            isResolved: false,
+            isOutdated: false,
+            comments: {
+              nodes: [
+                {
+                  body: `🔵 **Nit** · \`code\`\n\nMinor wording tweak.\n\n<!-- loupe:code sha=${SHA} -->`,
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r6",
+                  author: { __typename: "User", login: "developer-alice" },
+                  replyTo: null,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+
+    const threads = await listLoupeThreads(octokit, REF);
+
+    expect(queries).toHaveLength(2);
+    expect(queries[0]?.variables.after).toBeNull();
+    expect(queries[1]?.variables.after).toBe("cursor-1");
+    expect(queries[0]?.query).not.toContain("projectCards");
+
+    expect(threads).toHaveLength(3);
+    // Open threads sorted by severity first (blocker -> nit), then resolved
+    expect(threads.map((t) => t.threadId)).toEqual([
+      "PRRT_1",
+      "PRRT_3",
+      "PRRT_2",
+    ]);
+
+    expect(threads[0]).toEqual({
+      threadId: "PRRT_1",
+      reviewer: "security",
+      severity: "blocker",
+      title: "Token validation bypassed",
+      body: "Empty bearer header passes.",
+      path: "src/auth.ts",
+      line: 42,
+      isResolved: false,
+      isOutdated: false,
+      url: "https://github.com/context-labs/loupe/pull/42#discussion_r1",
+      sha: SHA,
+      replies: [
+        {
+          author: "bob",
+          body: "Fixed in next commit.",
+          url: "https://github.com/context-labs/loupe/pull/42#discussion_r2",
+          createdAt: "2026-12-05T10:05:00Z",
+        },
+      ],
+    });
+
+    // Outdated thread falls back to originalLine
+    expect(threads[2]).toMatchObject({
+      threadId: "PRRT_2",
+      reviewer: "code",
+      severity: "warning",
+      title: undefined,
+      body: "Legacy warning text",
+      path: "src/db.ts",
+      line: 88,
+      isResolved: true,
+      isOutdated: true,
+    });
+  });
+
+  it("filters by unresolvedOnly and reviewer", async () => {
+    const pages = [
+      {
+        hasNextPage: false,
+        endCursor: null,
+        nodes: [
+          {
+            id: "PRRT_OPEN_CODE",
+            path: "a.ts",
+            line: 1,
+            isResolved: false,
+            comments: {
+              nodes: [
+                {
+                  body: `#### 🔴 Bug\n<sub>**Blocker** · \`code\`</sub>\n\nDetail.\n\n<!-- loupe:code sha=${SHA} -->`,
+                  url: "https://example.test/1",
+                  author: { __typename: "Bot", login: "github-actions" },
+                  replyTo: null,
+                },
+              ],
+            },
+          },
+          {
+            id: "PRRT_RESOLVED_CODE",
+            path: "b.ts",
+            line: 2,
+            isResolved: true,
+            comments: {
+              nodes: [
+                {
+                  body: `#### 🟡 Warn\n<sub>**Warning** · \`code\`</sub>\n\nDetail.\n\n<!-- loupe:code sha=${SHA} -->`,
+                  url: "https://example.test/2",
+                  author: { __typename: "Bot", login: "github-actions" },
+                  replyTo: null,
+                },
+              ],
+            },
+          },
+          {
+            id: "PRRT_OPEN_SEC",
+            path: "c.ts",
+            line: 3,
+            isResolved: false,
+            comments: {
+              nodes: [
+                {
+                  body: `#### 🔴 Sec\n<sub>**Blocker** · \`security\`</sub>\n\nDetail.\n\n<!-- loupe:security sha=${SHA} -->`,
+                  url: "https://example.test/3",
+                  author: { __typename: "Bot", login: "github-actions" },
+                  replyTo: null,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+
+    const unresolved = await listLoupeThreads(
+      makeMockOctokit(pages).octokit,
+      REF,
+      { unresolvedOnly: true },
+    );
+    expect(unresolved.map((t) => t.threadId)).toEqual([
+      "PRRT_OPEN_CODE",
+      "PRRT_OPEN_SEC",
+    ]);
+
+    const codeOnly = await listLoupeThreads(
+      makeMockOctokit(pages).octokit,
+      REF,
+      { reviewer: "code" },
+    );
+    expect(codeOnly.map((t) => t.threadId)).toEqual([
+      "PRRT_OPEN_CODE",
+      "PRRT_RESOLVED_CODE",
+    ]);
+
+    const both = await listLoupeThreads(makeMockOctokit(pages).octokit, REF, {
+      unresolvedOnly: true,
+      reviewer: "code",
+    });
+    expect(both.map((t) => t.threadId)).toEqual(["PRRT_OPEN_CODE"]);
+  });
+
+  it("paginates thread replies beyond the first 50 comments", async () => {
+    const graphql = vi.fn(
+      async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("LoupeListThreadComments")) {
+          expect(vars?.threadId).toBe("PRRT_LONG");
+          expect(vars?.after).toBe("c-page-1");
+          return {
+            node: {
+              comments: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    body: "Reply on page 2",
+                    url: "https://example.test/reply-2",
+                    createdAt: "2026-04-02T00:00:00Z",
+                    author: { __typename: "User", login: "bob" },
+                    replyTo: { id: "root" },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "PRRT_LONG",
+                    path: "src/a.ts",
+                    line: 10,
+                    originalLine: 10,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      pageInfo: { hasNextPage: true, endCursor: "c-page-1" },
+                      nodes: [
+                        {
+                          body: `#### 🟡 Check timeout\n<sub>**Warning** · \`code\`</sub>\n\nAdd timeout.\n\n<!-- loupe:code sha=${SHA} -->`,
+                          url: "https://example.test/root",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                        {
+                          body: "Reply on page 1",
+                          url: "https://example.test/reply-1",
+                          createdAt: "2026-04-01T00:00:00Z",
+                          author: { __typename: "User", login: "alice" },
+                          replyTo: { id: "root" },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        };
+      },
+    );
+
+    const result = await listLoupeThreads(
+      { graphql } as unknown as Octokit,
+      REF,
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]?.replies.map((r) => r.body)).toEqual([
+      "Reply on page 1",
+      "Reply on page 2",
+    ]);
+  });
+});
+
+describe("formatThreadsText", () => {
+  it("renders empty state cleanly", () => {
+    expect(formatThreadsText([])).toBe("No matching Loupe threads.");
+  });
+
+  it("formats open, resolved, outdated threads, metadata, and replies", () => {
+    const out = formatThreadsText([
+      {
+        threadId: "PRRT_1",
+        reviewer: "code",
+        severity: "blocker",
+        title: "Missing guard",
+        body: "Check null before indexing.",
+        path: "src/app.ts",
+        line: 15,
+        isResolved: false,
+        isOutdated: false,
+        url: "https://github.com/org/repo/pull/1#r1",
+        sha: SHA,
+        replies: [{ author: "alice", body: "Will fix shortly." }],
+      },
+      {
+        threadId: "PRRT_2",
+        reviewer: "migrations",
+        severity: "warning",
+        title: undefined,
+        body: "Locking DDL detected.",
+        path: "db/001.sql",
+        line: null,
+        isResolved: true,
+        isOutdated: true,
+        url: "https://github.com/org/repo/pull/1#r2",
+        sha: SHA,
+        replies: [],
+      },
+    ]);
+
+    expect(out).toContain("Found 2 Loupe thread(s) (1 open, 1 resolved)");
+    expect(out).toContain(
+      "[OPEN] 🔴 blocker src/app.ts:15 (code) - Missing guard",
+    );
+    expect(out).toContain("id: PRRT_1 | https://github.com/org/repo/pull/1#r1");
+    expect(out).toContain("Check null before indexing.");
+    expect(out).toContain("Reply (@alice): Will fix shortly.");
+    expect(out).toContain(
+      "[RESOLVED] [OUTDATED] 🟡 warning db/001.sql (migrations)",
+    );
+    expect(out).not.toContain("\u2014");
+  });
+});

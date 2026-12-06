@@ -684,19 +684,34 @@ describe("dedupeFindings", () => {
   });
 
   it("does not chain: a finding beyond proximity of the anchor starts a new cluster", () => {
-    // Three reviewers on the same file. Lines 10 and 12 are within proximity
-    // of each other (anchor = 10); line 14 is 4 lines from the anchor, so it
-    // forms its own cluster instead of chaining through 12.
+    // Three reviewers on the same file. Lines 10 and 16 are within +-8 of each
+    // other (anchor = 10); line 20 is 4 lines from 16 but 10 lines from the
+    // anchor, so it forms its own cluster instead of chaining through 16.
     const res = dedupeFindings([
-      { reviewer: "r1", findings: [f("c.ts", 10, "warning")] },
-      { reviewer: "r2", findings: [f("c.ts", 12, "blocker")] },
-      { reviewer: "r3", findings: [f("c.ts", 14, "warning")] },
+      {
+        reviewer: "r1",
+        findings: [
+          f("c.ts", 10, "warning", "missing null check before dereferencing"),
+        ],
+      },
+      {
+        reviewer: "r2",
+        findings: [
+          f("c.ts", 16, "blocker", "missing null check before dereferencing"),
+        ],
+      },
+      {
+        reviewer: "r3",
+        findings: [
+          f("c.ts", 20, "warning", "missing null check before dereferencing"),
+        ],
+      },
     ]);
-    // Cluster 1 (anchor=10): r1's warning + r2's blocker → r2 owns the survivor.
+    // Cluster 1 (anchor=10): r1's warning + r2's blocker -> r2 owns the survivor.
     expect(res[0]!.suppressed).toBe(1);
     expect(res[1]!.inline).toHaveLength(1);
     expect(res[1]!.inline[0]!.severity).toBe("blocker");
-    // Cluster 2 (anchor=14): r3 is too far to chain → kept, not suppressed.
+    // Cluster 2 (anchor=20): r3 is too far from anchor 10 to chain -> kept.
     expect(res[2]!.inline).toHaveLength(1);
     expect(res[2]!.suppressed).toBe(0);
   });

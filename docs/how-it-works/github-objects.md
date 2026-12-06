@@ -33,26 +33,36 @@ flowchart LR
 
 When the finding includes a `title`:
 
-```markdown
+````markdown
 #### 🔴 <finding title>
 <sub>**Blocker** · `<reviewer>`</sub>
 
 <finding body>
 
-<!-- loupe:<reviewer> sha=<head> -->
+```suggestion
+<optional exact replacement code>
 ```
+
+<!-- loupe:<reviewer> sha=<head> -->
+````
 
 When `title` is omitted:
 
-```markdown
+````markdown
 🔴 **Blocker** · `<reviewer>`
 
 <finding body>
 
-<!-- loupe:<reviewer> sha=<head> -->
+```suggestion
+<optional exact replacement code>
 ```
 
-Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit. `normalizeFindingBody` strips both the current header formats and legacy `🔴 **blocker**` prefixes so human-resolved dismissals match across versions.
+<!-- loupe:<reviewer> sha=<head> -->
+````
+
+- **Committable suggestions:** When a validated `suggestion` is present, loupe appends a GitHub `suggestion` fenced block using a dynamic backtick fence (3 backticks by default, or `maxBacktickRun + 1` backticks when the suggestion itself contains triple or longer backtick runs). Snapped lines, invalid/cross-hunk ranges, and no-op suggestions identical to the current RIGHT-side hunk text are stripped before posting.
+- **Multi-line anchors:** When a finding includes a validated `startLine < line` inside the same contiguous RIGHT-side diff hunk, `pulls.createReview` sends `start_line: startLine` and `start_side: "RIGHT"` alongside `line` so the comment (and any suggestion block) spans `startLine..line`.
+- **Dismissal matching:** Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit. `normalizeFindingBody` strips rendered `suggestion` fenced blocks (3+ backticks), both current header formats, legacy `🔴 **blocker**` prefixes, and markers so `dismissalKey` stays identical with or without a suggestion block.
 
 ## Summary comment body
 

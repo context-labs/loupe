@@ -685,9 +685,67 @@ export function isHumanResolver(
   return true;
 }
 
-/** Normalize a finding body by stripping markers, severity/title header, and excess whitespace. */
+/**
+ * Strip top-level GitHub committable `suggestion` fenced blocks (3+ backticks)
+ * without touching nested example fences inside wider Markdown code blocks.
+ */
+function stripSuggestionBlocks(body: string): string {
+  const lines = body.split(/\r?\n/);
+  const out: string[] = [];
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
+  let skippingSuggestion = false;
+
+  for (const line of lines) {
+    if (openFenceChar === null) {
+      const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+      if (open && open[1]) {
+        const fenceChar = open[1][0] as "`" | "~";
+        const fenceLen = open[1].length;
+        const info = (open[2] ?? "").trim().toLowerCase();
+        // CommonMark: backtick info strings cannot contain backticks.
+        if (fenceChar === "`" && info.includes("`")) {
+          out.push(line);
+          continue;
+        }
+        openFenceChar = fenceChar;
+        openFenceLen = fenceLen;
+        if (fenceChar === "`" && info === "suggestion") {
+          skippingSuggestion = true;
+          continue;
+        }
+        out.push(line);
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+
+    const closeRe =
+      openFenceChar === "`"
+        ? /^[ \t]{0,3}(`{3,})[ \t]*$/
+        : /^[ \t]{0,3}(~{3,})[ \t]*$/;
+    const close = closeRe.exec(line);
+    if (close && close[1] && close[1].length >= openFenceLen) {
+      const wasSkipping = skippingSuggestion;
+      openFenceChar = null;
+      openFenceLen = 0;
+      skippingSuggestion = false;
+      if (!wasSkipping) out.push(line);
+      continue;
+    }
+
+    if (!skippingSuggestion) {
+      out.push(line);
+    }
+  }
+
+  return out.join("\n");
+}
+
+/** Normalize a finding body by stripping suggestion blocks, markers, severity/title header, and excess whitespace. */
 export function normalizeFindingBody(body: string): string {
-  return body
+  return stripSuggestionBlocks(body)
     .replace(/<!--[^]*?-->/g, " ")
     .replace(
       /^\s*####\s+\S+\s+[^\n]+\r?\n<sub>\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?<\/sub>\s*/i,
@@ -946,7 +1004,21 @@ const SEV_LABEL: Record<Finding["severity"], string> = {
   nit: "Nit",
 };
 
-/** Format an inline PR review comment with a scannable title, severity badge, and reviewer tag. */
+function suggestionFence(suggestion: string): string {
+  let maxRun = 0;
+  for (const match of suggestion.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+/** Format a GitHub committable suggestion block using a fence wider than any backtick run inside it. */
+export function formatSuggestionBlock(suggestion: string): string {
+  const fence = suggestionFence(suggestion);
+  return `${fence}suggestion\n${suggestion}\n${fence}`;
+}
+
+/** Format an inline PR review comment with a scannable title, severity badge, optional suggestion block, and reviewer tag. */
 export function formatInlineComment(
   finding: Finding,
   reviewerName: string | undefined,
@@ -956,11 +1028,15 @@ export function formatInlineComment(
   const label = SEV_LABEL[finding.severity];
   const reviewerChip = reviewerName ? ` · \`${reviewerName}\`` : "";
   const body = finding.body.trim();
+  const suggestionBlock =
+    finding.suggestion !== undefined
+      ? `\n\n${formatSuggestionBlock(finding.suggestion)}`
+      : "";
   const cleanTitle = finding.title?.replace(/\r?\n/g, " ").trim();
   if (cleanTitle) {
-    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}\n\n${tag}`;
+    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}${suggestionBlock}\n\n${tag}`;
   }
-  return `${emoji} **${label}**${reviewerChip}\n\n${body}\n\n${tag}`;
+  return `${emoji} **${label}**${reviewerChip}\n\n${body}${suggestionBlock}\n\n${tag}`;
 }
 
 /**
@@ -2291,12 +2367,16 @@ export async function postReview(
   if (inline.length > 0 || hasBlocker) {
     const reviewPayload = {
       ...ref,
+      commit_id: opts.headSha,
       // GitHub requires content when a review has no inline comments. Keep that
       // body visually empty while preserving PR-level blocker verdicts.
       body: inline.length > 0 ? "" : tag,
       comments: inline.map((f) => ({
         path: f.path,
         line: f.line,
+        ...(f.startLine !== undefined && f.startLine < f.line
+          ? { start_line: f.startLine, start_side: "RIGHT" as const }
+          : {}),
         body: formatInlineComment(f, opts.reviewerName, tag),
       })),
     };
