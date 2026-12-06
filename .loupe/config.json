@@ -5,6 +5,7 @@
   "verifyReasoning": "high",
   "timezone": "PST",
   "maxTurns": 15,
+  "streamingPublication": true,
   "whip": {
     "provider": {
       "name": "inference-net",
