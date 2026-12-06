@@ -6,13 +6,31 @@ Three kinds of object, all owned by loupe's TypeScript, never by the agent.
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------- |
 | Pull request review            | `pulls.createReview`                                                                                                              | 0 or 1, only if there are inline findings or a blocker | `<!-- loupe:<reviewer> sha=<head> -->` in the body when no inline comments |
 | Inline review comment          | created inside the review above; prior ones resolved via GraphQL `resolveReviewThread` (or deleted, or kept, per `priorComments`) | n                                                      | Same marker appended to every comment body                                 |
-| Combined summary issue comment | `issues.createComment` first time, `issues.updateComment` after                                                                   | exactly 1, updated after all reviewers finish          | `<!-- loupe:summary:combined -->`, plus each reviewer's SHA marker         |
+| Combined summary issue comment | `issues.createComment` first time, `issues.updateComment` after                                                                   | exactly 1, updated after all reviewers finish (or progressively in streaming mode) | `<!-- loupe:summary:combined -->`, plus each reviewer's SHA marker         |
 
 `<reviewer>` is the reviewer's `name` (or `default` with no config). Inline objects remain reviewer-specific; the single combined summary preserves each reviewer's `<!-- loupe:summary:<reviewer> sha=<head> -->` marker for incremental history.
 
 ## The posting sequence
 
-This page expands the **Post review and summary** box in [A review run](./review-run.md#pipeline). Right before publishing, a batch freshness check gates each distinct reviewed `headSha` once (skipping publish if the PR has merged, closed, or had its head move since the review fetched the PR) and refreshes resolved loupe threads once across the batch so threads resolved mid-run by a human are still suppressed at publish time. Each reviewer then filters findings against resolved threads (exact `dismissalKey` match or same file within ±15 lines with trigram similarity ≥ 0.45), snapshots eligible prior threads, posts any required inline review, and resolves, deletes, or keeps that snapshot according to `priorComments`. After all parallel reviewers finish, a lighter check gates the combined summary against a merge or close (and skips rewriting when every active reviewer was skipped for `head-moved`, preserving the last valid summary). On migration, old bot-authored per-reviewer summaries are removed after the combined comment exists.
+This page expands the **Post review and summary** box in [A review run](./review-run.md#pipeline). Multi-reviewer runs support two publication modes:
+
+### Batch mode (default)
+
+1. All active reviewers finish producing concurrently, then cross-reviewer dedup (`crossReviewerDedup`, default `true`) deduplicates the union of inline findings across reviewers before anything posts.
+2. Right before publishing, a batch freshness check gates each distinct reviewed `headSha` once (skipping publish if the PR has merged, closed, or had its head move since the review fetched the PR) and refreshes resolved loupe threads once across the batch so threads resolved mid-run by a human are still suppressed at publish time.
+3. Each reviewer filters findings against resolved threads (exact `dismissalKey` match or same file within ±15 lines with trigram similarity ≥ 0.45), snapshots eligible prior threads, posts any required inline review, and resolves, deletes, or keeps that snapshot according to `priorComments`.
+4. After all parallel reviewers finish publishing, a lighter open-PR check gates the combined summary against a merge or close (and skips rewriting when every active reviewer was skipped for `head-moved`, preserving the last valid summary).
+
+### Streaming mode (`streamingPublication: true`, opt-in with 2+ active reviewers)
+
+1. Active reviewers still produce concurrently, but as each reviewer finishes it enters a serialized publish queue so fast reviewers do not wait on a slow straggler.
+2. For each finished non-empty reviewer, the publish queue runs a per-reviewer freshness check (`checkPublishable` on its `headSha`) and refreshes resolved loupe threads at publish time (falling back to the initial snapshot on error).
+3. If `crossReviewerDedup` is enabled, **post-publish dedup** compares the reviewer's inline findings only against findings already confirmed published by earlier reviewers in this run, suppressing later duplicates without migrating or editing already-published representatives.
+4. The reviewer filters against refreshed resolved threads, snapshots eligible prior threads, posts its inline review, and cleans up the snapshot per `priorComments`. Only after `publishReviewPullRequest` succeeds are its confirmed posted inline findings (post-dismissal and post-comment-cap) appended to the published set.
+5. While peer reviewers are still running and at least one reviewer has completed a real outcome (not all skipped or not-run), the queue verifies the PR is still open and upserts a progressive combined summary showing `⏳ Running` rows for in-flight reviewers. On re-reviews, each pending stub (`<!-- loupe:stub:pending -->`) preserves that reviewer's prior completed section in the combined summary until its new result lands so a later `head-moved` skip never loses earlier findings.
+6. After the last reviewer settles, the orchestrator runs the same final open-PR check and combined summary update as batch mode (skipping the rewrite if every active reviewer was skipped).
+
+On migration, old bot-authored per-reviewer summaries are removed after the combined comment exists.
 
 ## Review verdict
 
@@ -43,6 +61,15 @@ When the finding includes a `title`:
 <optional exact replacement code>
 ```
 
+<details>
+<summary>Verified repro (<code>&lt;optional command&gt;</code>)</summary>
+
+```text
+<optional failing output>
+```
+
+</details>
+
 <!-- loupe:<reviewer> sha=<head> -->
 ````
 
@@ -57,12 +84,22 @@ When `title` is omitted:
 <optional exact replacement code>
 ```
 
+<details>
+<summary>Verified repro (<code>&lt;optional command&gt;</code>)</summary>
+
+```text
+<optional failing output>
+```
+
+</details>
+
 <!-- loupe:<reviewer> sha=<head> -->
 ````
 
 - **Committable suggestions:** When a validated `suggestion` is present, loupe appends a GitHub `suggestion` fenced block using a dynamic backtick fence (3 backticks by default, or `maxBacktickRun + 1` backticks when the suggestion itself contains triple or longer backtick runs). Snapped lines, invalid/cross-hunk ranges, and no-op suggestions identical to the current RIGHT-side hunk text are stripped before posting.
+- **Verified repro proof blocks:** In agentic mode (with a valid checkout), the verification pass may confirm a kept blocker or warning with a fast read-only or ephemeral command and attach `proof: { command, output }`. Loupe renders it after any suggestion block as a collapsible `<details><summary>Verified repro (<code>...</code>)</summary>...</details>` block (HTML-escaped command, dynamic backtick fence around output, embedded loupe markers stripped). Headless passes cannot run commands against the checkout and strip any model-emitted `proof` blocks before posting.
 - **Multi-line anchors:** When a finding includes a validated `startLine < line` inside the same contiguous RIGHT-side diff hunk, `pulls.createReview` sends `start_line: startLine` and `start_side: "RIGHT"` alongside `line` so the comment (and any suggestion block) spans `startLine..line`.
-- **Dismissal matching:** Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit. `normalizeFindingBody` strips rendered `suggestion` fenced blocks (3+ backticks), both current header formats, legacy `🔴 **blocker**` prefixes, and markers so `dismissalKey` stays identical with or without a suggestion block.
+- **Dismissal matching:** Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit. `normalizeFindingBody` strips collapsible verified-repro proof blocks (`stripProofBlocks`), rendered `suggestion` fenced blocks (3+ backticks), both current header formats, legacy `🔴 **blocker**` prefixes, and markers so `dismissalKey` stays identical with or without a suggestion or proof block.
 
 ## Summary comment body
 

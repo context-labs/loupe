@@ -146,7 +146,10 @@ and only works on same-repo branches, not forks.
 `verify`, `full`, `prompt-file`, `config`, `reviewer`, `dir`,
 `convention-paths`, `credential-providers`, `ensemble`, `skills`, `timezone`,
 `max-turns`, `verify-command`, `max-comments`, `cross-reviewer-dedup` (default
-`true`), `prompt-cache` (default `true`), `prior-comments` (default `resolve`),
+`true`), `streaming-publication` (default empty / `false`; overrides
+`.loupe.json`, and when `true` publishes each reviewer as soon as it finishes
+and updates the combined summary progressively), `prompt-cache` (default
+`true`), `prior-comments` (default `resolve`),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
 directory. `verify-model` and `verify-reasoning` override the model and
@@ -183,7 +186,10 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_CREDENTIAL_PROVIDERS`, `LOUPE_INFISICAL_ENV`,
 `LOUPE_INFISICAL_PROJECT_ID`, `LOUPE_PROFILE`, `LOUPE_VERIFY`, `LOUPE_FULL`,
 `LOUPE_ENSEMBLE`, `LOUPE_SKILLS`, `LOUPE_TIMEZONE`, `LOUPE_MAX_TURNS`,
-`LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`, `LOUPE_PROMPT_CACHE`,
+`LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`,
+`LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
+`.loupe.json` or `false`; `true` enables streaming publication),
+`LOUPE_PROMPT_CACHE`,
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness subprocess in ms; default 15 minutes),
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap on whip streaming in ms; default 5 minutes, reset on any stdout/stderr output, paused while any whip `subagent` tool call is active and re-armed with a fresh window once the last `subagent` finishes — raise for legitimate long-silent model turns),

@@ -802,6 +802,72 @@ describe("runReviews streamingPublication mode", () => {
     expect(slowPub!.diagnostics.crossReviewerDropped).toBe(0);
   });
 
+  it("suppresses a slower blocker when a fast reviewer already published a matching warning (no duplicate post)", async () => {
+    reset();
+    mockPullTitle = "feat: streaming no rep migration";
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") {
+        await slowGate;
+      }
+    };
+    publishHook = async (name) => {
+      if (name === "tests") {
+        fastPublished();
+      }
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true]);
+    const fastPub = publishCalls.find((c) => c.reviewer === "tests")!;
+    const slowPub = publishCalls.find(
+      (c) => c.reviewer === "backend-critical",
+    )!;
+    expect(fastPub.inline).toHaveLength(1);
+    expect(fastPub.inline[0]!.severity).toBe("warning");
+    expect(fastPub.diagnostics.crossReviewerDropped).toBe(0);
+    // Slow reviewer's matching blocker must be suppressed, posting 0 duplicates.
+    expect(slowPub.inline).toHaveLength(0);
+    expect(slowPub.diagnostics.crossReviewerDropped).toBe(1);
+  });
+
   it("ignores PR-head precedents and incidentMemory when the PR modifies .loupe.json", async () => {
     reset();
     mockPullTitle = "chore: tweak loupe config";

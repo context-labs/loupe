@@ -562,6 +562,10 @@ export function matchFindingsToGroundTruth(
   const predPrep = predicted.map((finding, index) => ({
     index,
     finding,
+    reviewer:
+      finding.reviewer !== undefined && finding.reviewer.trim() !== ""
+        ? finding.reviewer
+        : undefined,
     normPath: normalizeEvalPath(finding.path),
     line: finding.line ?? null,
     tokens: tokenizeForMatch(`${finding.title ?? ""} ${finding.body}`),
@@ -591,6 +595,7 @@ export function matchFindingsToGroundTruth(
   const candidates: CandidatePair[] = [];
   for (const p of predPrep) {
     for (const g of labeledGt) {
+      if (p.reviewer !== undefined && p.reviewer !== g.entry.reviewer) continue;
       if (p.normPath !== g.normPath) continue;
       let lineDelta: number | null = null;
       if (p.line !== null && g.line !== null) {
@@ -1115,6 +1120,7 @@ export function scorePredictionsJsonl(
     durationMs: number;
   };
   const accumulators = new Map<string, CaseAccumulator>();
+  const representedCases = new Set<string>();
   for (const c of cases) {
     accumulators.set(c.key, {
       findings: [],
@@ -1175,6 +1181,7 @@ export function scorePredictionsJsonl(
       if (!targetKey) continue;
       const acc = accumulators.get(targetKey);
       if (!acc) continue;
+      representedCases.add(targetKey);
       if (row.status) acc.status = row.status;
       if (row.error) acc.error = row.error;
       if (row.durationMs !== undefined) acc.durationMs = row.durationMs;
@@ -1202,6 +1209,7 @@ export function scorePredictionsJsonl(
     if (!targetKey) continue;
     const acc = accumulators.get(targetKey);
     if (!acc) continue;
+    representedCases.add(targetKey);
     if (row.durationMs !== undefined && row.durationMs > acc.durationMs) {
       acc.durationMs = row.durationMs;
     }
@@ -1216,6 +1224,19 @@ export function scorePredictionsJsonl(
   }
 
   const caseResults: ReplayCaseResult[] = cases.map((c) => {
+    if (!representedCases.has(c.key)) {
+      return {
+        pr: c.pr,
+        url: c.url,
+        baseSha: c.baseSha,
+        headSha: c.headSha,
+        status: "failed",
+        error: "Missing prediction row for case in predictions JSONL",
+        durationMs: 0,
+        predicted: [],
+        match: emptyMatchForCase(c),
+      };
+    }
     const acc = accumulators.get(c.key) ?? {
       findings: [],
       status: "completed" as const,
@@ -1480,16 +1501,25 @@ async function runSingleReplayCase(
     }
     worktreeAdded = true;
 
-    const diffRes = await runGitAsync(worktreeDir, [
+    let diffRes = await runGitAsync(worktreeDir, [
       "diff",
       "--no-ext-diff",
       "-U3",
-      `${resolvedBase}..${resolvedHead}`,
+      `${resolvedBase}...${resolvedHead}`,
       "--",
     ]);
     if (diffRes.status !== 0) {
+      diffRes = await runGitAsync(worktreeDir, [
+        "diff",
+        "--no-ext-diff",
+        "-U3",
+        `${resolvedBase}..${resolvedHead}`,
+        "--",
+      ]);
+    }
+    if (diffRes.status !== 0) {
       return makeFailed(
-        `Failed to compute diff ${resolvedBase.slice(0, 12)}..${resolvedHead.slice(0, 12)}: ${diffRes.stderr.trim()}`,
+        `Failed to compute diff ${resolvedBase.slice(0, 12)}...${resolvedHead.slice(0, 12)}: ${diffRes.stderr.trim()}`,
       );
     }
 
@@ -1604,12 +1634,13 @@ async function runSingleReplayCase(
       };
 
       const reviewResult = await runner.runLocalReview(req);
+      const stampReviewer = Boolean(opts.configPath || opts.reviewerFilter);
       for (const finding of [
         ...reviewResult.inline,
         ...reviewResult.overflow,
       ]) {
         predicted.push({
-          reviewer: reviewer.name,
+          ...(stampReviewer ? { reviewer: reviewer.name } : {}),
           severity: finding.severity,
           path: finding.path,
           line: finding.line,

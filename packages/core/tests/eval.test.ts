@@ -363,6 +363,68 @@ describe("matchFindingsToGroundTruth", () => {
     expect(res.missedFixed).toHaveLength(1);
     expect(res.novelPredictions).toHaveLength(1);
   });
+
+  it("enforces reviewer-scoped matching when predicted.reviewer is set so reviewers never cross-credit", () => {
+    const gt = [
+      makeEntry({
+        reviewer: "security",
+        path: "src/auth.ts",
+        line: 30,
+        title: "Missing tenant authorization check on query",
+        body: "Endpoint allows cross tenant access without verifying tenantId ownership.",
+        outcome: "fixed",
+      }),
+    ];
+
+    // Reviewer A ("correctness") raises the exact same path/line/text as Reviewer B ("security") GT.
+    const wrongReviewer: PredictedEvalFinding[] = [
+      {
+        reviewer: "correctness",
+        severity: "blocker",
+        path: "src/auth.ts",
+        line: 30,
+        title: "Missing tenant authorization check on query",
+        body: "Endpoint allows cross tenant access without verifying tenantId ownership.",
+      },
+    ];
+    const noCrossCredit = matchFindingsToGroundTruth(wrongReviewer, gt);
+    expect(noCrossCredit.matchedFixed).toHaveLength(0);
+    expect(noCrossCredit.missedFixed).toHaveLength(1);
+    expect(noCrossCredit.novelPredictions).toHaveLength(1);
+
+    // When both Reviewer A and Reviewer B raise it, only Reviewer B matches Reviewer B's GT.
+    const bothReviewers: PredictedEvalFinding[] = [
+      ...wrongReviewer,
+      {
+        reviewer: "security",
+        severity: "blocker",
+        path: "src/auth.ts",
+        line: 31,
+        title: "Missing tenant authorization check",
+        body: "Endpoint allows cross tenant access without verifying tenantId.",
+      },
+    ];
+    const scoped = matchFindingsToGroundTruth(bothReviewers, gt);
+    expect(scoped.matchedFixed).toHaveLength(1);
+    expect(scoped.matchedFixed[0]?.predicted.reviewer).toBe("security");
+    expect(scoped.novelPredictions).toHaveLength(1);
+    expect(scoped.novelPredictions[0]?.reviewer).toBe("correctness");
+
+    // Undefined predicted.reviewer keeps deterministic path+line+text matching.
+    const unscoped = matchFindingsToGroundTruth(
+      [
+        {
+          severity: "blocker",
+          path: "src/auth.ts",
+          line: 30,
+          title: "Missing tenant authorization check on query",
+          body: "Endpoint allows cross tenant access without verifying tenantId ownership.",
+        },
+      ],
+      gt,
+    );
+    expect(unscoped.matchedFixed).toHaveLength(1);
+  });
 });
 
 describe("buildEvalReport, compareEvalReports, and renderEvalReportMarkdown", () => {
@@ -705,6 +767,97 @@ describe("scorePredictionsJsonl", () => {
       /Malformed predictions JSON on line 1:/,
     );
   });
+
+  it("marks omitted dataset cases as failed and triggers compareEvalReports regression while allowing explicit 0-finding rows", () => {
+    const dataset = [
+      makeEntry({
+        pr: 60,
+        baseSha: "base60",
+        headSha: "head60",
+        path: "src/pay.ts",
+        line: 20,
+        title: "Missing idempotency key on charge call",
+        body: "Retrying charge without idempotency key causes duplicate billing.",
+        outcome: "fixed",
+      }),
+      makeEntry({
+        pr: 61,
+        baseSha: "base61",
+        headSha: "head61",
+        path: "src/auth.ts",
+        line: 10,
+        title: "Missing tenant authorization check",
+        body: "Endpoint allows cross tenant access without ownership check.",
+        outcome: "fixed",
+      }),
+    ];
+
+    const fullPredictions = [
+      JSON.stringify({
+        pr: 60,
+        baseSha: "base60",
+        headSha: "head60",
+        durationMs: 250,
+        findings: [
+          {
+            reviewer: "correctness",
+            severity: "blocker",
+            path: "src/pay.ts",
+            line: 20,
+            title: "Missing idempotency key on charge call",
+            body: "Retrying charge without idempotency key causes duplicate billing.",
+          },
+        ],
+      }),
+      JSON.stringify({
+        pr: 61,
+        baseSha: "base61",
+        headSha: "head61",
+        durationMs: 300,
+        findings: [],
+      }),
+    ].join("\n");
+
+    const baseline = scorePredictionsJsonl(dataset, fullPredictions);
+    expect(baseline.totalCases).toBe(2);
+    expect(baseline.completedCases).toBe(2);
+    expect(baseline.failedCases).toBe(0);
+    expect(baseline.fixedRecall).toBe(0.5);
+
+    // Partial predictions omitting PR 61 must fail PR 61 instead of silently scoring 0 findings.
+    const partialPredictions = JSON.stringify({
+      pr: 60,
+      baseSha: "base60",
+      headSha: "head60",
+      durationMs: 250,
+      findings: [
+        {
+          reviewer: "correctness",
+          severity: "blocker",
+          path: "src/pay.ts",
+          line: 20,
+          title: "Missing idempotency key on charge call",
+          body: "Retrying charge without idempotency key causes duplicate billing.",
+        },
+      ],
+    });
+
+    const partial = scorePredictionsJsonl(dataset, partialPredictions);
+    expect(partial.totalCases).toBe(2);
+    expect(partial.completedCases).toBe(1);
+    expect(partial.failedCases).toBe(1);
+    expect(partial.cases[1]?.status).toBe("failed");
+    expect(partial.cases[1]?.error).toBe(
+      "Missing prediction row for case in predictions JSONL",
+    );
+    expect(partial.cases[1]?.durationMs).toBe(0);
+
+    const cmp = compareEvalReports(partial, baseline);
+    expect(cmp.regressed).toBe(true);
+    expect(
+      cmp.reasons.some((r) => r.includes("Failed replay cases increased")),
+    ).toBe(true);
+  });
 });
 
 describe("runReplayEval (live git worktree replay)", () => {
@@ -908,5 +1061,73 @@ describe("runReplayEval (live git worktree replay)", () => {
       .split("\n")
       .filter((line) => line.startsWith("worktree "));
     expect(worktreeLines).toHaveLength(1);
+  });
+
+  it("computes 3-dot merge-base PR diff so later commits on base do not pollute the replayed diff", async () => {
+    const repoDir = initGitRepo();
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(join(repoDir, "src", "shared.ts"), "export const v = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "initial common ancestor"]);
+
+    // Create PR branch with one change.
+    git(repoDir, ["checkout", "-b", "feat-pr"]);
+    writeFileSync(
+      join(repoDir, "src", "pr-change.ts"),
+      "export const prValue = 42;\n",
+    );
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: add pr-change"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Advance main after PR branched (so baseSha is no longer an ancestor of headSha).
+    git(repoDir, ["checkout", "main"]);
+    writeFileSync(
+      join(repoDir, "src", "main-only.ts"),
+      "export const unrelatedMainCommit = true;\n",
+    );
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "chore: unrelated main commit"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const seenPrompts: string[] = [];
+    const harness: Harness = {
+      name: "mock-harness",
+      credentialKeys: [],
+      available: vi.fn(async () => true),
+      review: vi.fn(async (ctx: HarnessContext) => {
+        seenPrompts.push(ctx.userPrompt);
+        return JSON.stringify({
+          summary: "Clean",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        });
+      }),
+    };
+
+    const report = await runReplayEval({
+      repoDir,
+      entries: [
+        makeEntry({
+          pr: 99,
+          baseSha,
+          headSha,
+          path: "src/pr-change.ts",
+          line: 1,
+          outcome: "fixed",
+        }),
+      ],
+      harness,
+      verify: false,
+      agentic: false,
+      logger: makeLogger(),
+    });
+
+    expect(report.completedCases).toBe(1);
+    expect(report.failedCases).toBe(0);
+    expect(seenPrompts).toHaveLength(1);
+    expect(seenPrompts[0]).toContain("src/pr-change.ts");
+    expect(seenPrompts[0]).not.toContain("src/main-only.ts");
   });
 });

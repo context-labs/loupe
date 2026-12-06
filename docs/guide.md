@@ -120,7 +120,7 @@ Flags: `--predictions <path>`, `--baseline <path>`, `--repo-dir <dir>`, `--limit
 
 ## Verified auto-fix (`fix`)
 
-Generate and verify a minimal patch for Loupe findings inside an isolated detached git worktree. The patch is atomically applied to `--workdir` only when `--apply` is passed and `--verify-command` exits 0:
+Generate a minimal patch for Loupe findings inside an isolated detached git worktree. `--verify-command` is optional: when supplied, `--apply` writes the patch to `--workdir` only after the command exits 0 and leaves the isolated worktree diff unmodified; when omitted, `--apply` writes the generated patch directly without running a verification command (pass `--verify-command` whenever using `--apply` so only verified patches modify your checkout):
 
 ```bash
 # Dry-run verified fix from `loupe local --format json` output

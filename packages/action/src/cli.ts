@@ -1187,6 +1187,7 @@ program
         infisicalEnv?: string;
         infisicalProject?: string;
       },
+      cmd: Command,
     ) => {
       const format = parseScorecardFormat(opts.format);
       const logger =
@@ -1223,6 +1224,30 @@ program
             providers,
             logger,
           });
+          const verifyOverride =
+            cmd.getOptionValueSource("verify") === "cli"
+              ? opts.verify
+              : undefined;
+          const agenticOverride =
+            cmd.getOptionValueSource("agentic") === "cli"
+              ? opts.agentic
+              : undefined;
+          const modelOverride = opts.config
+            ? opts.model
+            : (opts.model ?? settings.model);
+          const reasoningOverride = opts.reasoning
+            ? parseReasoning(opts.reasoning)
+            : opts.config
+              ? undefined
+              : settings.reasoning;
+          const verifyModelOverride = opts.config
+            ? opts.verifyModel
+            : (opts.verifyModel ?? settings.verifyModel);
+          const verifyReasoningOverride = opts.verifyReasoning
+            ? parseReasoning(opts.verifyReasoning)
+            : opts.config
+              ? undefined
+              : settings.verifyReasoning;
           report = await runReplayEval({
             repoDir: opts.repoDir,
             entries: filteredEntries,
@@ -1231,19 +1256,15 @@ program
             harness,
             harnessEnv,
             whipConfig: settings.whip,
-            model: opts.model ?? settings.model,
-            reasoning: opts.reasoning
-              ? parseReasoning(opts.reasoning)
-              : settings.reasoning,
-            verify: opts.verify,
-            verifyModel: opts.verifyModel ?? settings.verifyModel,
-            verifyReasoning: opts.verifyReasoning
-              ? parseReasoning(opts.verifyReasoning)
-              : settings.verifyReasoning,
+            model: modelOverride,
+            reasoning: reasoningOverride,
+            verify: verifyOverride,
+            verifyModel: verifyModelOverride,
+            verifyReasoning: verifyReasoningOverride,
             reviewerFilter: opts.reviewer,
             configPath: opts.config,
             profile: opts.profile ? parseProfile(opts.profile) : undefined,
-            agentic: opts.agentic,
+            agentic: agenticOverride,
             maxTurns: opts.maxTurns,
             label: opts.label,
             logger,

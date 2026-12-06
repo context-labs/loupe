@@ -38,7 +38,7 @@ The detailed diagrams follow this same path rather than repeating the whole syst
 6. [@loupe chat](./chat.md) covers the separate **comment-command branch**.
 
 - **One job per PR event.** The recommended workflow groups concurrency by PR number so a new push cancels the in-flight review.
-- **Reviewers run in parallel** inside that job. Each one scopes to its globs and posts its inline review; the orchestrator updates one combined summary after all finish.
+- **Reviewers run in parallel** inside that job. In default batch mode, all reviewers finish producing, cross-reviewer dedup runs on the union, each posts its inline review, and the orchestrator updates one combined summary after all finish. In opt-in streaming mode (`streamingPublication: true` with 2+ active reviewers), each reviewer publishes as soon as it finishes using serialized post-publish dedup and updates the combined summary progressively (`⏳ Running` rows for in-flight peers, preserving prior sections on re-reviews) before the final combined update.
 - **The agent never talks to GitHub.** It reads the checkout and a diff file on disk and emits one JSON object. loupe's TypeScript owns every GitHub API call.
 - **Blockers request changes.** Everything else is a `COMMENT` review. loupe never approves.
 - **Advisory by design.** The recommended workflow runs with `continue-on-error: true` and is not a required check.

@@ -4,15 +4,19 @@
  * post-publish cross-reviewer deduplication (`packages/action/src/orchestrate.ts`).
  *
  * Two reviewers (r1, r2) run concurrently against a PR anchored at shared
- * head SHA 1. Both independently discover the same finding F. While reviewers
- * run and publish, external commits may advance the PR head (1 -> 2), the PR
- * may close/merge, or a GitHub publish API call may fail.
+ * head SHA 1. Both independently discover the same finding F with different
+ * severities: r1 raises "warning", r2 raises "blocker". While reviewers run
+ * and publish, external commits may advance the PR head (1 -> 2), the PR may
+ * close/merge, or a GitHub publish API call may fail.
  *
- * Configuration toggles compare the broken in-flight dedup protocol against
- * the fixed serialized post-publish dedup protocol:
+ * Configuration toggles compare broken dedup protocols against the fixed
+ * serialized post-publish dedup protocol:
  *   SerializedPublish       - serialize publish steps via an async queue
  *   PostPublishDedup        - dedupe only against findings confirmed published
  *                             (append to dedup pool only AFTER publish succeeds)
+ *   PreventRepMigration     - suppress any candidate matching an already-published
+ *                             finding regardless of severity (never migrate ownership
+ *                             to a slower higher-severity reviewer)
  *   GuardProgressiveSummary - skip progressive summary upserts when no active
  *                             reviewer has completed without skipping
  *)
@@ -21,17 +25,23 @@ EXTENDS Naturals
 CONSTANTS
   SerializedPublish,
   PostPublishDedup,
+  PreventRepMigration,
   GuardProgressiveSummary
 
 Reviewers == {"r1", "r2"}
+PoolSeverities == {"none", "warning", "blocker"}
 Heads == {1, 2}
+
+ReviewerSeverity(r) == IF r = "r1" THEN "warning" ELSE "blocker"
+SevRank(s) == IF s = "blocker" THEN 2 ELSE IF s = "warning" THEN 1 ELSE 0
+MaxSev(a, b) == IF SevRank(a) >= SevRank(b) THEN a ELSE b
 
 VARIABLES
   prHead,       \* current PR head SHA (1 or 2)
   prOpen,       \* TRUE while PR is open
   rState,       \* [r \in Reviewers |-> "producing" | "produced" | "deduped" | "posted" | "skipped" | "failed"]
   publishLock,  \* "none" or the reviewer holding the serialized publish queue
-  dedupPool,    \* TRUE once finding F is present in the dedup set
+  dedupPool,    \* highest severity of finding F in the dedup pool ("none" | "warning" | "blocker")
   keptFinding,  \* [r \in Reviewers |-> BOOLEAN] (whether r kept F after dedup)
   postedCount,  \* number of times finding F was actually posted to GitHub
   summaryState, \* "prior_valid" | "progressive_running" | "fresh" | "clobbered_skipped"
@@ -45,7 +55,7 @@ TypeOK ==
   /\ prOpen \in BOOLEAN
   /\ rState \in [Reviewers -> {"producing", "produced", "deduped", "posted", "skipped", "failed"}]
   /\ publishLock \in {"none"} \union Reviewers
-  /\ dedupPool \in BOOLEAN
+  /\ dedupPool \in PoolSeverities
   /\ keptFinding \in [Reviewers -> BOOLEAN]
   /\ postedCount \in 0..2
   /\ summaryState \in {"prior_valid", "progressive_running", "fresh", "clobbered_skipped"}
@@ -56,7 +66,7 @@ Init ==
   /\ prOpen = TRUE
   /\ rState = [r \in Reviewers |-> "producing"]
   /\ publishLock = "none"
-  /\ dedupPool = FALSE
+  /\ dedupPool = "none"
   /\ keptFinding = [r \in Reviewers |-> FALSE]
   /\ postedCount = 0
   /\ summaryState = "prior_valid"
@@ -90,13 +100,26 @@ FinishProduce(r) ==
 \* When SerializedPublish = TRUE, only one reviewer enters at a time.
 \* When PostPublishDedup = FALSE, F is claimed in dedupPool BEFORE publish succeeds.
 \* When PostPublishDedup = TRUE, dedupPool is read-only here and updated only after publish succeeds.
+\* When PreventRepMigration = TRUE (`suppressPublishedDuplicates`), any already-published
+\* copy suppresses r regardless of severity.
+\* When PreventRepMigration = FALSE (`dedupeFindings`), a higher-severity reviewer
+\* ("blocker" > "warning") migrates representative ownership and keeps F, causing a duplicate post.
 EnterPublishAndDedupe(r) ==
   /\ ~finalized
   /\ rState[r] = "produced"
   /\ IF SerializedPublish THEN publishLock = "none" ELSE TRUE
   /\ publishLock' = IF SerializedPublish THEN r ELSE publishLock
-  /\ keptFinding' = [keptFinding EXCEPT ![r] = ~dedupPool]
-  /\ dedupPool' = IF PostPublishDedup THEN dedupPool ELSE TRUE
+  /\ LET rSev == ReviewerSeverity(r)
+         shouldKeep ==
+           IF dedupPool = "none"
+           THEN TRUE
+           ELSE IF PreventRepMigration
+                THEN FALSE
+                ELSE SevRank(rSev) > SevRank(dedupPool)
+     IN /\ keptFinding' = [keptFinding EXCEPT ![r] = shouldKeep]
+        /\ dedupPool' = IF PostPublishDedup
+                        THEN dedupPool
+                        ELSE MaxSev(dedupPool, rSev)
   /\ rState' = [rState EXCEPT ![r] = "deduped"]
   /\ UNCHANGED <<prHead, prOpen, postedCount, summaryState, finalized>>
 
@@ -137,7 +160,9 @@ PublishSucceed(r) ==
      IN /\ rState' = nextState
         /\ summaryState' = NextSummaryAfterStep(nextState)
   /\ postedCount' = IF keptFinding[r] THEN postedCount + 1 ELSE postedCount
-  /\ dedupPool' = IF PostPublishDedup THEN (dedupPool \/ keptFinding[r]) ELSE dedupPool
+  /\ dedupPool' = IF PostPublishDedup /\ keptFinding[r]
+                  THEN MaxSev(dedupPool, ReviewerSeverity(r))
+                  ELSE dedupPool
   /\ publishLock' = IF SerializedPublish THEN "none" ELSE publishLock
   /\ UNCHANGED <<prHead, prOpen, keptFinding, finalized>>
 
@@ -197,10 +222,12 @@ NoLostFinding ==
     => (postedCount >= 1)
 
 (*
- * Invariant 2 (NoDuplicateFinding):
- * Finding F is posted at most once across all reviewers.
+ * Invariant 2 (NoDuplicatePublish):
+ * At most one copy of finding F is published across all reviewers, even when
+ * a slower reviewer raises the same finding at higher severity ("blocker"
+ * after an already-published "warning").
  *)
-NoDuplicateFinding ==
+NoDuplicatePublish ==
   postedCount <= 1
 
 (*

@@ -19,6 +19,7 @@ import {
   parseSummaryRow,
   postIssueComment,
   summaryTakeaway,
+  suppressPublishedDuplicates,
   upsertCombinedSummary,
   type CombinedSectionEntry,
   type CombinedSummaryRow,
@@ -942,15 +943,12 @@ export async function runReviews(
                 publishedEntries.length > 0 &&
                 producedReview.inline.length > 0
               ) {
-                const deduped = dedupeFindings([
-                  ...publishedEntries,
-                  { reviewer: label, findings: [...producedReview.inline] },
-                ]);
-                const current = deduped.find((d) => d.reviewer === label);
-                if (current) {
-                  inline = current.inline;
-                  suppressed = current.suppressed;
-                }
+                const deduped = suppressPublishedDuplicates(
+                  producedReview.inline,
+                  publishedEntries,
+                );
+                inline = deduped.inline;
+                suppressed = deduped.suppressed;
                 logger.info("Cross-reviewer dedupe (streaming)", {
                   reviewer: label,
                   inline: inline.length,
