@@ -70,6 +70,27 @@ bun run packages/action/src/cli.ts threads owner/repo#123 --unresolved-only --re
 
 Flags: `--unresolved-only`, `--reviewer <name>`, `--format <text|json>` (default `text`), `-t, --token <token>`.
 
+## Measure review outcomes (`scorecard`)
+
+Harvest recent pull requests and Loupe review threads to measure per-reviewer and per-severity precision, detect 7-day escaped-bug candidates, export replay eval datasets, and distill human pushbacks into a `precedentsFile`:
+
+```bash
+# Markdown precision scorecard over the 50 most recently updated PRs
+bun run packages/action/src/cli.ts scorecard owner/repo
+
+# Machine-readable JSON filtered to one reviewer across 100 PRs
+bun run packages/action/src/cli.ts scorecard owner/repo --limit 100 --reviewer code --format json
+
+# Export a labeled JSONL replay dataset and a glob-scoped precedents file
+bun run packages/action/src/cli.ts scorecard owner/repo \
+  --export-dataset eval-dataset.jsonl \
+  --export-precedents .loupe/precedents.md
+```
+
+Flags: `--limit <n>` (default `50`), `--format <md|json>` (default `md`), `--reviewer <name>`, `--export-dataset <path>`, `--export-precedents <path>`, `-t, --token <token>`.
+
+Review and curate the generated Markdown from `--export-precedents`, commit it alongside `.loupe.json`, and point `precedentsFile` at it so future reviews inherit accepted team patterns for matching paths.
+
 ## GitHub token
 
 Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs

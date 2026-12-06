@@ -367,6 +367,27 @@ describe("runReviews skipTitlePatterns fast-skip and precedents wiring", () => {
       mockPullFiles = ["svc/billing.ts"];
     }
   });
+
+  it("fails closed on PR-head precedents when shared pull prefetch is unavailable", async () => {
+    reset();
+    mockPullTitle = undefined; // triggers fetchPullContext rejection
+    findingsScript = { code: [] };
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-prefetch-fail-"));
+    writeFileSync(join(dir, "precedents.md"), "## global\n- Trusted rule.");
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        precedentsFile: "precedents.md",
+        reviewers: [{ name: "code" }],
+      }),
+    );
+
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+
+    expect(producedCalls).toHaveLength(1);
+    expect(producedCalls[0]?.input.precedentsText).toBeUndefined();
+  });
 });
 
 const diagnostics = {

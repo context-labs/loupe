@@ -386,6 +386,83 @@ describe("listLoupeThreads", () => {
     });
     expect(both.map((t) => t.threadId)).toEqual(["PRRT_OPEN_CODE"]);
   });
+
+  it("paginates thread replies beyond the first 50 comments", async () => {
+    const graphql = vi.fn(
+      async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("LoupeListThreadComments")) {
+          expect(vars?.threadId).toBe("PRRT_LONG");
+          expect(vars?.after).toBe("c-page-1");
+          return {
+            node: {
+              comments: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    body: "Reply on page 2",
+                    url: "https://example.test/reply-2",
+                    createdAt: "2026-04-02T00:00:00Z",
+                    author: { __typename: "User", login: "bob" },
+                    replyTo: { id: "root" },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "PRRT_LONG",
+                    path: "src/a.ts",
+                    line: 10,
+                    originalLine: 10,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      pageInfo: { hasNextPage: true, endCursor: "c-page-1" },
+                      nodes: [
+                        {
+                          body: `#### 🟡 Check timeout\n<sub>**Warning** · \`code\`</sub>\n\nAdd timeout.\n\n<!-- loupe:code sha=${SHA} -->`,
+                          url: "https://example.test/root",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                        {
+                          body: "Reply on page 1",
+                          url: "https://example.test/reply-1",
+                          createdAt: "2026-04-01T00:00:00Z",
+                          author: { __typename: "User", login: "alice" },
+                          replyTo: { id: "root" },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        };
+      },
+    );
+
+    const result = await listLoupeThreads(
+      { graphql } as unknown as Octokit,
+      REF,
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]?.replies.map((r) => r.body)).toEqual([
+      "Reply on page 1",
+      "Reply on page 2",
+    ]);
+  });
 });
 
 describe("formatThreadsText", () => {

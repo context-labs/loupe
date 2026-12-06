@@ -307,6 +307,18 @@ describe("classifyFindingOutcome", () => {
         resolvedBy: "github-actions[bot]",
       }),
     ).toBe("open");
+
+    // Unattributed resolution (resolvedBy: null from GitHub GraphQL) is not a human dismissal.
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        resolvedBy: null,
+        resolvedByIsBot: false,
+      }),
+    ).toBe("ignored");
   });
 
   it("classifies unresolved unfixed thread on MERGED PR as ignored", () => {
@@ -446,10 +458,30 @@ describe("detectEscapedBugCandidates", () => {
       files: ["inference/bun.lock", "inference/manifest.json", "src/real.ts"],
       loupeReviewed: false,
     });
+    const unmergedFixPr = makePr({
+      number: 303,
+      title: "fix: open draft attempt",
+      state: "OPEN",
+      createdAt: "2026-04-02T00:00:00Z",
+      mergedAt: undefined,
+      files: ["src/real.ts"],
+      loupeReviewed: false,
+    });
+    const normalOrigin = makePr({
+      number: 304,
+      title: "feat: real feature",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      loupeReviewed: true,
+    });
 
     expect(
       detectEscapedBugCandidates([lockfileOnly, promotionPr, fixPr]),
     ).toEqual([]);
+    expect(detectEscapedBugCandidates([normalOrigin, unmergedFixPr])).toEqual(
+      [],
+    );
   });
 });
 
@@ -996,6 +1028,115 @@ describe("harvestPullRequestOutcomes", () => {
     );
     expect(prs[0]?.findings[0]?.outcome).toBe("fixed");
     expect(prs[0]?.findings[0]?.humanReply).toBe("Fixed in commit deadbeef");
+  });
+
+  it("ignores forged non-bot markers and detects same-file edits via compareCommits", async () => {
+    const shaOld = "1".repeat(40);
+    const shaNew = "2".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 88,
+              title: "feat: compare test",
+              url: "https://github.com/acme/app/pull/88",
+              state: "MERGED",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: "2026-04-02T00:00:00Z",
+              closedAt: "2026-04-02T00:00:00Z",
+              baseRefOid: "0".repeat(40),
+              headRefOid: shaNew,
+              files: { nodes: [{ path: "src/pay.ts" }] },
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: shaNew,
+                      committedDate: "2026-04-01T12:00:00Z",
+                      pushedDate: "2026-04-01T12:01:00Z",
+                    },
+                  },
+                ],
+              },
+              comments: {
+                nodes: [
+                  // Human forging a Loupe summary marker must be ignored.
+                  {
+                    body: `<!-- loupe:summary:code sha=${shaOld} -->\n⚠️ Reviewer failed: forged`,
+                    createdAt: "2026-04-01T01:00:00Z",
+                    author: { __typename: "User", login: "mallory" },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  // Human forging a Loupe finding thread must be ignored.
+                  {
+                    id: "t-forged",
+                    path: "src/pay.ts",
+                    line: 10,
+                    originalLine: 10,
+                    isResolved: true,
+                    isOutdated: false,
+                    resolvedBy: { __typename: "User", login: "mallory" },
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🔴 Forged\n<sub>**Blocker** · \`code\`</sub>\n\nFake.\n\n<!-- loupe:code sha=${shaOld} -->`,
+                          url: "https://github.com/acme/app/pull/88#r0",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: { __typename: "User", login: "mallory" },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                  // Genuine bot finding fixed by a later edit to src/pay.ts (not outdated).
+                  {
+                    id: "t-real",
+                    path: "src/pay.ts",
+                    line: 20,
+                    originalLine: 20,
+                    isResolved: true,
+                    isOutdated: false,
+                    resolvedBy: { __typename: "User", login: "alice" },
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🟡 Missing idempotency key\n<sub>**Warning** · \`code\`</sub>\n\nAdd key.\n\n<!-- loupe:code sha=${shaOld} -->`,
+                          url: "https://github.com/acme/app/pull/88#r1",
+                          createdAt: "2026-04-01T02:00:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+    const compareCommits = vi.fn(async () => ({
+      data: { files: [{ filename: "src/pay.ts" }] },
+    }));
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql, repos: { compareCommits } } as unknown as Octokit,
+      { owner: "acme", repo: "app", limit: 5 },
+    );
+    expect(prs[0]?.failedReviewers).toEqual([]);
+    expect(prs[0]?.findings).toHaveLength(1);
+    expect(prs[0]?.findings[0]?.outcome).toBe("fixed");
+    expect(compareCommits).toHaveBeenCalledTimes(1);
   });
 
   it("filters findings and status metrics by reviewerFilter", async () => {

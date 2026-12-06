@@ -296,14 +296,23 @@ describe("detectDefaultBaseRef and collectLocalDiff", () => {
     expect(stagedDiff.headSha).toBe("working-tree");
     expect(stagedDiff.files.map((f) => f.path)).toEqual(["src/staged.ts"]);
 
-    // 3. Uncommitted diff (includes both staged and unstaged tracked edits)
+    // 3. Uncommitted diff (includes staged, unstaged tracked edits, and untracked files)
+    writeFileSync(
+      join(dir, "src/untracked.ts"),
+      "export const brandNew = 42;\n",
+    );
     const uncommittedDiff = collectLocalDiff(dir, { uncommitted: true });
     expect(uncommittedDiff.baseRef).toBe("HEAD");
     expect(uncommittedDiff.headSha).toBe("working-tree");
     expect(uncommittedDiff.files.map((f) => f.path).sort()).toEqual([
       "src/app.ts",
       "src/staged.ts",
+      "src/untracked.ts",
     ]);
+    const untrackedFile = uncommittedDiff.files.find(
+      (f) => f.path === "src/untracked.ts",
+    );
+    expect(untrackedFile?.patch).toContain("+export const brandNew = 42;");
 
     // 4. Rejects conflicting flags
     expect(() =>

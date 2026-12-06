@@ -282,9 +282,57 @@ export function detectDefaultBaseRef(workdir: string): string {
   );
 }
 
+const MAX_UNTRACKED_FILES = 200;
+const MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
+
+function buildUntrackedDiffFiles(
+  workdir: string,
+  trackedPaths: ReadonlySet<string>,
+): DiffFile[] {
+  const lsRes = runGit(workdir, [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+  ]);
+  if (lsRes.status !== 0 || !lsRes.stdout) return [];
+
+  const relPaths = lsRes.stdout
+    .split("\0")
+    .filter((p) => p.length > 0 && !trackedPaths.has(p))
+    .slice(0, MAX_UNTRACKED_FILES);
+
+  const extra: DiffFile[] = [];
+  for (const relPath of relPaths) {
+    const absPath = resolveWithin(workdir, relPath);
+    if (!absPath) continue;
+    let buf: Buffer;
+    try {
+      const st = statSync(absPath);
+      if (!st.isFile() || st.size === 0 || st.size > MAX_UNTRACKED_FILE_BYTES) {
+        continue;
+      }
+      buf = readFileSync(absPath);
+    } catch {
+      continue;
+    }
+    // Skip binary files containing NUL bytes.
+    if (buf.includes(0)) continue;
+    const content = buf.toString("utf8");
+    const lines = content.replace(/\r\n/g, "\n").split("\n");
+    if (lines[lines.length - 1] === "") lines.pop();
+    if (lines.length === 0) continue;
+    const header =
+      lines.length === 1 ? "@@ -0,0 +1 @@" : `@@ -0,0 +1,${lines.length} @@`;
+    const patch = [header, ...lines.map((line) => `+${line}`)].join("\n");
+    extra.push({ path: relPath, patch });
+  }
+  return extra;
+}
+
 /**
  * Collect the local git diff and metadata from `workdir` without GitHub API access.
- * Supports `--staged`, `--uncommitted`, and branch diff (`<merge-base>...HEAD`).
+ * Supports `--staged`, `--uncommitted` (tracked + untracked files), and branch diff (`<merge-base>...HEAD`).
  */
 export function collectLocalDiff(
   workdir: string,
@@ -367,6 +415,10 @@ export function collectLocalDiff(
   }
 
   const files = parseUnifiedDiff(diffRes.stdout);
+  if (opts.uncommitted) {
+    const tracked = new Set(files.map((f) => f.path));
+    files.push(...buildUntrackedDiffFiles(workdir, tracked));
+  }
   const headPaths = new Set(files.map((f) => f.path));
 
   let headSha = "working-tree";

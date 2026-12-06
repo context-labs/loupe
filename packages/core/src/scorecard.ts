@@ -31,7 +31,7 @@ export type ClassifyFindingOutcomeInput = {
   readonly hasCommitAfterComment?: boolean;
   readonly fileModifiedAfterComment?: boolean;
   readonly commitTimestampsAfterComment?: readonly string[];
-  readonly resolvedBy?: string;
+  readonly resolvedBy?: string | null;
   readonly resolvedByIsBot?: boolean;
 };
 
@@ -347,9 +347,13 @@ export function classifyFindingOutcome(
 
   const resolvedByBot =
     input.resolvedByIsBot === true ||
-    (input.resolvedBy !== undefined && isBotLogin(input.resolvedBy));
+    (typeof input.resolvedBy === "string" && isBotLogin(input.resolvedBy));
+  // Explicit null means GitHub omitted resolver attribution; do not count
+  // unattributed or bot resolutions as human dismissals.
+  const hasAttributableHumanResolver =
+    !resolvedByBot && input.resolvedBy !== null;
 
-  if (input.isResolved && !resolvedByBot) {
+  if (input.isResolved && hasAttributableHumanResolver) {
     return "dismissed";
   }
 
@@ -378,6 +382,7 @@ export function detectEscapedBugCandidates(
   }> = [];
 
   for (const pr of prs) {
+    if (pr.state !== "MERGED" || !pr.mergedAt) continue;
     let kind: "revert" | "fix" | undefined;
     if (REVERT_PR_RE.test(pr.title.trim())) {
       kind = "revert";
@@ -385,7 +390,7 @@ export function detectEscapedBugCandidates(
       kind = "fix";
     }
     if (!kind) continue;
-    const timestamp = pr.mergedAt ?? pr.createdAt;
+    const timestamp = pr.mergedAt;
     const ms = Date.parse(timestamp);
     if (!Number.isFinite(ms)) continue;
     followUps.push({
@@ -1175,7 +1180,10 @@ function actorIsBot(actor: GraphqlActor): boolean {
 }
 
 function parseIssueCommentsForStatus(
-  comments: ReadonlyArray<{ readonly body: string }>,
+  comments: ReadonlyArray<{
+    readonly body: string;
+    readonly author?: GraphqlActor;
+  }>,
   reviewerFilter?: string,
 ): {
   readonly loupeReviewed: boolean;
@@ -1189,6 +1197,7 @@ function parseIssueCommentsForStatus(
   for (const comment of comments) {
     const body = comment.body;
     if (!body) continue;
+    if (!actorIsBot(comment.author ?? null)) continue;
 
     if (body.includes("<!-- loupe:summary:combined -->")) {
       loupeReviewed = true;
@@ -1293,7 +1302,7 @@ export async function harvestPullRequestOutcomes(
         );
 
       const issueComments = (pr.comments?.nodes ?? []).filter(
-        (c): c is { readonly body: string } =>
+        (c): c is { readonly body: string; readonly author?: GraphqlActor } =>
           c !== null && c !== undefined && typeof c.body === "string",
       );
 
@@ -1332,11 +1341,48 @@ export async function harvestPullRequestOutcomes(
 
       const findings: HarvestedFinding[] = [];
       let sawAnyLoupeThread = false;
+      const compareCache = new Map<string, ReadonlySet<string> | null>();
+
+      const getModifiedFilesSince = async (
+        baseSha: string,
+        headSha: string,
+      ): Promise<ReadonlySet<string> | null> => {
+        if (
+          !baseSha ||
+          !headSha ||
+          baseSha === headSha ||
+          headSha.startsWith(baseSha) ||
+          typeof octokit.repos?.compareCommits !== "function"
+        ) {
+          return null;
+        }
+        const key = `${baseSha}..${headSha}`;
+        if (compareCache.has(key)) return compareCache.get(key) ?? null;
+        try {
+          const res = await octokit.repos.compareCommits({
+            owner: opts.owner,
+            repo: opts.repo,
+            base: baseSha,
+            head: headSha,
+          });
+          const changed = new Set(
+            (res.data.files ?? [])
+              .map((f) => f.filename)
+              .filter((p): p is string => typeof p === "string"),
+          );
+          compareCache.set(key, changed);
+          return changed;
+        } catch {
+          compareCache.set(key, null);
+          return null;
+        }
+      };
 
       for (const thread of threads) {
         if (!thread) continue;
         const root = thread.comments.nodes[0];
         if (!root || root.replyTo) continue;
+        if (!actorIsBot(root.author)) continue;
 
         const meta = parseLoupeThreadMeta(root.body);
         if (!meta) continue;
@@ -1362,6 +1408,21 @@ export async function harvestPullRequestOutcomes(
             if (commit.files?.includes(thread.path)) {
               fileModifiedAfterComment = true;
             }
+          }
+        }
+
+        if (
+          !fileModifiedAfterComment &&
+          !thread.isOutdated &&
+          hasCommitAfterComment &&
+          pr.headRefOid
+        ) {
+          const changedSince = await getModifiedFilesSince(
+            meta.sha,
+            pr.headRefOid,
+          );
+          if (changedSince?.has(thread.path)) {
+            fileModifiedAfterComment = true;
           }
         }
 
@@ -1423,7 +1484,7 @@ export async function harvestPullRequestOutcomes(
           replies,
           hasCommitAfterComment,
           fileModifiedAfterComment,
-          resolvedBy: thread.resolvedBy?.login ?? undefined,
+          resolvedBy: thread.resolvedBy?.login ?? null,
           resolvedByIsBot: actorIsBot(thread.resolvedBy ?? null),
         });
 

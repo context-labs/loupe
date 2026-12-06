@@ -61,6 +61,17 @@ export type ListLoupeThreadsOptions = {
   readonly reviewer?: string;
 };
 
+type ThreadsGraphqlCommentNode = {
+  body: string;
+  url: string;
+  createdAt?: string | null;
+  author: {
+    __typename?: string | null;
+    login?: string | null;
+  } | null;
+  replyTo: { id: string } | null;
+} | null;
+
 type ThreadsGraphqlPage = {
   repository: {
     pullRequest: {
@@ -74,21 +85,25 @@ type ThreadsGraphqlPage = {
           isResolved: boolean;
           isOutdated?: boolean;
           comments: {
-            nodes: ReadonlyArray<{
-              body: string;
-              url: string;
-              createdAt?: string | null;
-              author: {
-                __typename?: string | null;
-                login?: string | null;
-              } | null;
-              replyTo: { id: string } | null;
-            } | null>;
+            pageInfo?: {
+              hasNextPage: boolean;
+              endCursor: string | null;
+            } | null;
+            nodes: ReadonlyArray<ThreadsGraphqlCommentNode>;
           };
         } | null>;
       };
     };
   };
+};
+
+type ThreadCommentsGraphqlPage = {
+  node: {
+    comments?: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      nodes: ReadonlyArray<ThreadsGraphqlCommentNode>;
+    } | null;
+  } | null;
 };
 
 const LIST_LOUPE_THREADS_QUERY = `
@@ -105,6 +120,7 @@ query LoupeListThreads($owner: String!, $repo: String!, $number: Int!, $after: S
           isResolved
           isOutdated
           comments(first: 50) {
+            pageInfo { hasNextPage endCursor }
             nodes {
               body
               url
@@ -118,6 +134,26 @@ query LoupeListThreads($owner: String!, $repo: String!, $number: Int!, $after: S
     }
   }
 }`;
+
+const LIST_THREAD_COMMENTS_QUERY = `
+query LoupeListThreadComments($threadId: ID!, $after: String) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          body
+          url
+          createdAt
+          author { __typename login }
+          replyTo { id }
+        }
+      }
+    }
+  }
+}`;
+
+const MAX_COMMENT_PAGES = 5;
 
 const FINDING_MARKER_RE =
   /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
@@ -256,8 +292,32 @@ export async function listLoupeThreads(
       if (opts.reviewer && marker.reviewer !== opts.reviewer) continue;
 
       const parsed = parseLoupeThreadComment(root.body);
+      const allComments: ThreadsGraphqlCommentNode[] = [
+        ...thread.comments.nodes,
+      ];
+      let commentAfter = thread.comments.pageInfo?.hasNextPage
+        ? (thread.comments.pageInfo.endCursor ?? null)
+        : null;
+      let commentPages = 0;
+      while (commentAfter && commentPages < MAX_COMMENT_PAGES) {
+        const commentPage: ThreadCommentsGraphqlPage = await octokit.graphql(
+          LIST_THREAD_COMMENTS_QUERY,
+          {
+            threadId: thread.id,
+            after: commentAfter,
+          },
+        );
+        const commentConn = commentPage.node?.comments;
+        if (!commentConn) break;
+        allComments.push(...commentConn.nodes);
+        commentAfter = commentConn.pageInfo.hasNextPage
+          ? commentConn.pageInfo.endCursor
+          : null;
+        commentPages++;
+      }
+
       const replies: LoupeThreadReply[] = [];
-      for (const comment of thread.comments.nodes.slice(1)) {
+      for (const comment of allComments.slice(1)) {
         if (!comment) continue;
         const body = comment.body.trim();
         if (!body) continue;

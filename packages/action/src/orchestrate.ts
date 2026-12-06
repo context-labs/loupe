@@ -539,12 +539,22 @@ export async function runReviews(
     configFileRel !== undefined && changedFileSet.has(configFileRel);
 
   // Do not let a PR weaken its own review by modifying precedents files in the
-  // same PR. PR-authored precedents take effect only after merging to base.
+  // same PR. Fail closed when shared pull prefetch is unavailable so we never
+  // trust PR-head precedents without verifying changed files.
   for (const entry of inputs) {
-    if (
-      entry.input.precedentsText !== undefined &&
-      entry.precedentsPaths.some((p) => changedFileSet.has(p))
-    ) {
+    if (entry.input.precedentsText === undefined) continue;
+    if (prefetchedPull === undefined) {
+      logger.warn(
+        "Ignoring PR-head precedents because shared pull context prefetch was unavailable",
+        {
+          reviewer: entry.label,
+          precedentsPaths: entry.precedentsPaths,
+        },
+      );
+      entry.input = { ...entry.input, precedentsText: undefined };
+      continue;
+    }
+    if (entry.precedentsPaths.some((p) => changedFileSet.has(p))) {
       logger.warn(
         "Ignoring PR-modified precedents file for this review until merged to base",
         {
