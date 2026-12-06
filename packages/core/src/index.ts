@@ -45,7 +45,6 @@ import {
 import {
   collectLocalDiff,
   loadLocalConventions,
-  resolveWithin,
   type LocalDiffContext,
 } from "./local";
 import {
