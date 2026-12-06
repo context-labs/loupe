@@ -38,6 +38,38 @@ Always start with `--dry-run` — it computes and prints the review without post
 LOG_LEVEL=debug bun run packages/action/src/cli.ts review owner/repo#123 --dry-run
 ```
 
+## Shift-left local review (no GitHub required)
+
+Review your branch, staged changes, or uncommitted edits before opening a PR using the full review pipeline (conventions, call sites, formal specs, verification, and `.loupe.json` reviewers):
+
+```bash
+# Review current branch against auto-detected base (origin/development, origin/main, main, HEAD~1)
+bun run packages/action/src/cli.ts local
+
+# Review only staged changes and fail CI/pre-commit on warnings or blockers
+bun run packages/action/src/cli.ts local --staged --fail-on warning
+
+# Review uncommitted edits against a specific base or directory, outputting JSON
+bun run packages/action/src/cli.ts local --uncommitted --format json
+bun run packages/action/src/cli.ts local --base origin/main --config .loupe.json --reviewer code --verify-command "bun run check"
+```
+
+Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>`, `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
+
+## Inspect PR threads
+
+Fetch structured Loupe review threads from an open or closed pull request without scraping raw comments:
+
+```bash
+# List all Loupe threads on a PR
+bun run packages/action/src/cli.ts threads owner/repo#123
+
+# Filter to unresolved threads from one reviewer as JSON
+bun run packages/action/src/cli.ts threads owner/repo#123 --unresolved-only --reviewer code --format json
+```
+
+Flags: `--unresolved-only`, `--reviewer <name>`, `--format <text|json>` (default `text`), `-t, --token <token>`.
+
 ## GitHub token
 
 Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs

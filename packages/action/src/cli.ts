@@ -1,14 +1,39 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
-import type { PriorComments, Profile, ReasoningEffort } from "@loupe/core";
-import { createRootLogger, shutdownLogger } from "@loupe/logger";
+import {
+  anchorLabel,
+  collectLocalDiff,
+  createReviewRunCache,
+  dedupeFindings,
+  formatThreadsText,
+  listLoupeThreads,
+  makeOctokit,
+  produceLocalReview,
+  reviewResultFromProduced,
+  severityRank,
+  type Finding,
+  type PriorComments,
+  type ProducedReview,
+  type Profile,
+  type ReasoningEffort,
+  type ReviewResult,
+  type ReviewerFindings,
+  type Severity,
+} from "@loupe/core";
+import { createRootLogger, shutdownLogger, type Logger } from "@loupe/logger";
 import { Command } from "commander";
 
 import { resolveProviders } from "./config";
 import { asDirs, loadReviewers, loadSettings } from "./reviewers";
-import { formatResult, renderReview, reviewPullRequest } from "./run";
+import {
+  formatResult,
+  renderReview,
+  resolveHarness,
+  reviewPullRequest,
+} from "./run";
 
 const REASONING: readonly ReasoningEffort[] = ["low", "medium", "high"];
 const PRIOR_COMMENTS: readonly PriorComments[] = ["resolve", "delete", "keep"];
@@ -32,10 +57,53 @@ function parseReasoning(raw: string): ReasoningEffort {
 }
 
 const PROFILES: readonly Profile[] = ["quiet", "chill", "assertive"];
+const FORMATS = ["text", "json"] as const;
+type OutputFormat = (typeof FORMATS)[number];
+const SEVERITIES: readonly Severity[] = ["blocker", "warning", "nit"];
 
 function parseProfile(raw: string): Profile {
   if ((PROFILES as readonly string[]).includes(raw)) return raw as Profile;
   throw new Error(`Invalid --profile "${raw}". Use: ${PROFILES.join(", ")}`);
+}
+
+function parseFormat(raw: string): OutputFormat {
+  if ((FORMATS as readonly string[]).includes(raw)) return raw as OutputFormat;
+  throw new Error(`Invalid --format "${raw}". Use: ${FORMATS.join(", ")}`);
+}
+
+function parseFailOn(raw: string | undefined): Severity | undefined {
+  if (raw === undefined) return undefined;
+  if ((SEVERITIES as readonly string[]).includes(raw)) return raw as Severity;
+  throw new Error(`Invalid --fail-on "${raw}". Use: ${SEVERITIES.join(", ")}`);
+}
+
+/**
+ * Stderr-only logger used when `--format json` is active so stdout stays pure
+ * parseable JSON.
+ */
+function createStderrLogger(): Logger {
+  const verbose = process.env.LOG_LEVEL?.toLowerCase() === "debug";
+  const write = (
+    level: string,
+    message: string,
+    props?: Record<string, unknown>,
+  ): void => {
+    const extra =
+      props && Object.keys(props).length ? ` ${JSON.stringify(props)}` : "";
+    process.stderr.write(`[${level}] ${message}${extra}\n`);
+  };
+  const logger: Logger = {
+    debug: (m, p) => {
+      if (verbose) write("debug", m, p);
+    },
+    info: (m, p) => {
+      if (verbose) write("info", m, p);
+    },
+    warn: (m, p) => write("warn", m, p),
+    error: (m, p) => write("error", m, p),
+    child: () => logger,
+  };
+  return logger;
 }
 
 /** Parse owner/repo/number from a GitHub PR URL or an owner/repo#N shorthand. */
@@ -334,6 +402,504 @@ program
         if (opts.dryRun) console.log(renderReview(result));
       } finally {
         await shutdownLogger();
+      }
+    },
+  );
+
+const LOCAL_SEVERITY_ICON: Record<Severity, string> = {
+  blocker: "🔴",
+  warning: "🟡",
+  nit: "🔵",
+};
+
+program
+  .command("local")
+  .description("Review local git changes without GitHub API access")
+  .option(
+    "--base <ref>",
+    "base git ref for branch diff (auto-detected if omitted)",
+  )
+  .option("--staged", "review staged changes (git diff --cached)", false)
+  .option(
+    "--uncommitted",
+    "review all uncommitted changes (git diff HEAD)",
+    false,
+  )
+  .option(
+    "-w, --workdir <dir>",
+    "git repository checkout to review",
+    process.cwd(),
+  )
+  .option(
+    "--config <path>",
+    "reviewer-profiles config (.loupe.json); auto-detected in workdir if present",
+  )
+  .option("--reviewer <name>", "run only this named reviewer from config")
+  .option(
+    "-d, --dir <dirs>",
+    "restrict review to repo directories, comma-separated",
+  )
+  .option(
+    "-c, --conventions <paths>",
+    "convention docs to enforce",
+    "CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md",
+  )
+  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option(
+    "-m, --model <name>",
+    "model id for the harness (default moonshotai/kimi-k3.1-pro)",
+  )
+  .option(
+    "-r, --reasoning <level>",
+    "reasoning effort: low|medium|high (default: harness default)",
+  )
+  .option(
+    "--profile <name>",
+    "noise profile: quiet|chill|assertive (default chill)",
+  )
+  .option(
+    "--verify-command <cmd>",
+    "type-check or lint command whose output is attached as ground truth",
+  )
+  .option("--no-verify", "skip the second-opinion verification pass")
+  .option(
+    "--no-agentic",
+    "review one-shot from the diff only, instead of exploring the checkout with tools",
+  )
+  .option("--format <format>", "output format: text|json", "text")
+  .option(
+    "--fail-on <severity>",
+    "exit with code 1 when findings reach severity: blocker|warning|nit",
+  )
+  .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
+  .option("--infisical-env <env>", "Infisical environment slug")
+  .option("--infisical-project <id>", "Infisical project id")
+  .action(
+    async (opts: {
+      base?: string;
+      staged: boolean;
+      uncommitted: boolean;
+      workdir: string;
+      config?: string;
+      reviewer?: string;
+      dir?: string;
+      conventions: string;
+      harness?: string;
+      model?: string;
+      reasoning?: string;
+      profile?: string;
+      verifyCommand?: string;
+      verify: boolean;
+      agentic: boolean;
+      format: string;
+      failOn?: string;
+      providers: string;
+      infisicalEnv?: string;
+      infisicalProject?: string;
+    }) => {
+      const format = parseFormat(opts.format);
+      const failOn = parseFailOn(opts.failOn);
+      const logger =
+        format === "json"
+          ? createStderrLogger()
+          : createRootLogger("loupe-local");
+      try {
+        const autoConfig = join(opts.workdir, ".loupe.json");
+        const configPath =
+          opts.config ?? (existsSync(autoConfig) ? autoConfig : undefined);
+        const settings = configPath ? loadSettings(configPath) : {};
+
+        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const model =
+          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+        const reasoningRaw = opts.reasoning ?? settings.reasoning;
+        const reasoning = reasoningRaw
+          ? parseReasoning(reasoningRaw)
+          : undefined;
+        const profile = parseProfile(
+          opts.profile ?? settings.profile ?? "chill",
+        );
+        const dirs = asDirs(opts.dir) ?? settings.dirs;
+        const conventionPaths = opts.conventions
+          .split(",")
+          .map((p) => p.trim())
+          .filter(Boolean);
+
+        const diff = collectLocalDiff(opts.workdir, {
+          base: opts.base,
+          staged: opts.staged,
+          uncommitted: opts.uncommitted,
+        });
+
+        if (diff.files.length === 0) {
+          if (format === "json") {
+            console.log(
+              JSON.stringify(
+                {
+                  baseRef: diff.baseRef,
+                  headSha: diff.headSha,
+                  reviewers: [],
+                  findings: [],
+                  counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
+                },
+                null,
+                2,
+              ),
+            );
+          } else {
+            console.log(
+              `No changed files to review (base=${diff.baseRef}, head=${diff.headSha.slice(0, 12)}).`,
+            );
+          }
+          return;
+        }
+
+        const providers = resolveProviders(opts.providers, {
+          env: opts.infisicalEnv,
+          projectId: opts.infisicalProject,
+        });
+        const { harness, harnessEnv } = await resolveHarness({
+          harnessName,
+          providers,
+          logger,
+        });
+
+        type LocalSpec = {
+          readonly label: string;
+          readonly run: () => Promise<ProducedReview>;
+        };
+        const runCache = createReviewRunCache();
+        const specs: LocalSpec[] = [];
+
+        if (configPath) {
+          let reviewers = loadReviewers(configPath);
+          if (opts.reviewer) {
+            reviewers = reviewers.filter((r) => r.name === opts.reviewer);
+            if (reviewers.length === 0) {
+              throw new Error(
+                `No reviewer named "${opts.reviewer}" in config "${configPath}"`,
+              );
+            }
+          }
+          for (const r of reviewers) {
+            specs.push({
+              label: r.name,
+              run: () =>
+                produceLocalReview({
+                  diff,
+                  harness,
+                  harnessEnv,
+                  workdir: opts.workdir,
+                  whipConfig: settings.whip,
+                  conventionPaths,
+                  dirs: r.dirs ?? dirs,
+                  reviewerName: r.name,
+                  guidance: r.guidance,
+                  include: r.include,
+                  exclude: r.exclude,
+                  whenChanged: r.whenChanged,
+                  agentic: opts.agentic === false ? false : (r.agentic ?? true),
+                  model: opts.model ?? r.model ?? model,
+                  reasoning: opts.reasoning
+                    ? reasoning
+                    : r.reasoning
+                      ? parseReasoning(r.reasoning)
+                      : reasoning,
+                  profile: opts.profile ? profile : (r.profile ?? profile),
+                  verify: opts.verify === false ? false : (r.verify ?? true),
+                  verifyModel: r.verifyModel ?? settings.verifyModel,
+                  verifyReasoning:
+                    r.verifyReasoning ?? settings.verifyReasoning,
+                  verifyCommand: opts.verifyCommand,
+                  pathInstructions: r.pathInstructions,
+                  ensembleModels: r.ensemble,
+                  skills: r.skills,
+                  timezone: settings.timezone ?? "UTC",
+                  maxTurns: r.maxTurns ?? settings.maxTurns,
+                  maxComments: r.maxComments ?? settings.maxComments,
+                  procedure: r.procedure ?? settings.procedure,
+                  promptCache: r.promptCache ?? settings.promptCache,
+                  runCache,
+                  logger,
+                }),
+            });
+          }
+        } else {
+          if (opts.reviewer) {
+            throw new Error(
+              `No .loupe.json found for --reviewer "${opts.reviewer}". Pass --config <path>.`,
+            );
+          }
+          specs.push({
+            label: "default",
+            run: () =>
+              produceLocalReview({
+                diff,
+                harness,
+                harnessEnv,
+                workdir: opts.workdir,
+                conventionPaths,
+                dirs,
+                agentic: opts.agentic,
+                model,
+                reasoning,
+                profile,
+                verify: opts.verify,
+                verifyCommand: opts.verifyCommand,
+                runCache,
+                logger,
+              }),
+          });
+        }
+
+        type SettledLocal =
+          | {
+              readonly name: string;
+              readonly ok: true;
+              readonly produced: ProducedReview;
+            }
+          | {
+              readonly name: string;
+              readonly ok: false;
+              readonly error: string;
+            };
+
+        const settled: SettledLocal[] = await Promise.all(
+          specs.map(async (spec): Promise<SettledLocal> => {
+            try {
+              const produced = await spec.run();
+              return { name: spec.label, ok: true, produced };
+            } catch (err) {
+              return {
+                name: spec.label,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }),
+        );
+
+        const active = settled.filter(
+          (s): s is Extract<SettledLocal, { ok: true }> =>
+            s.ok && !s.produced.empty,
+        );
+        const shouldDedup =
+          settings.crossReviewerDedup !== false && active.length >= 2;
+        const deduped = shouldDedup
+          ? dedupeFindings(
+              active.map(
+                (s): ReviewerFindings => ({
+                  reviewer: s.name,
+                  findings: [...s.produced.inline],
+                }),
+              ),
+            )
+          : undefined;
+        const dedupedMap = new Map(deduped?.map((d) => [d.reviewer, d]) ?? []);
+
+        type LocalFindingEntry = Finding & {
+          readonly reviewer: string;
+          readonly capped?: boolean;
+        };
+        const allFindings: LocalFindingEntry[] = [];
+        const counts = { blocker: 0, warning: 0, nit: 0, total: 0 };
+        let failedCount = 0;
+
+        const reviewerEntries: Array<
+          | {
+              readonly name: string;
+              readonly ok: true;
+              readonly summary: string;
+              readonly inlineCount: number;
+              readonly overflowCount: number;
+              readonly droppedCount: number;
+              readonly requestedChanges: boolean;
+              readonly result: ReviewResult;
+            }
+          | {
+              readonly name: string;
+              readonly ok: false;
+              readonly error: string;
+            }
+        > = [];
+
+        for (const item of settled) {
+          if (!item.ok) {
+            failedCount += 1;
+            reviewerEntries.push(item);
+            continue;
+          }
+          const d = dedupedMap.get(item.name);
+          const inline = d ? d.inline : item.produced.inline;
+          const diagnostics = d
+            ? {
+                ...item.produced.diagnostics,
+                crossReviewerDropped: d.suppressed,
+              }
+            : item.produced.diagnostics;
+          const result = reviewResultFromProduced(
+            item.produced,
+            inline,
+            diagnostics,
+          );
+          reviewerEntries.push({
+            name: item.name,
+            ok: true,
+            summary: result.summary,
+            inlineCount: result.inlineCount,
+            overflowCount: result.overflow.length,
+            droppedCount: result.droppedCount,
+            requestedChanges: result.requestedChanges,
+            result,
+          });
+          for (const f of result.inline) {
+            allFindings.push({ ...f, reviewer: item.name });
+            counts[f.severity] += 1;
+            counts.total += 1;
+          }
+          for (const f of result.overflow) {
+            allFindings.push({ ...f, reviewer: item.name, capped: true });
+            counts[f.severity] += 1;
+            counts.total += 1;
+          }
+          for (const c of item.produced.review.concerns) {
+            counts[c.severity] += 1;
+            counts.total += 1;
+          }
+        }
+
+        allFindings.sort(
+          (a, b) =>
+            severityRank(a.severity) - severityRank(b.severity) ||
+            a.path.localeCompare(b.path) ||
+            a.line - b.line,
+        );
+
+        if (format === "json") {
+          console.log(
+            JSON.stringify(
+              {
+                baseRef: diff.baseRef,
+                headSha: diff.headSha,
+                reviewers: reviewerEntries.map((r) =>
+                  r.ok
+                    ? {
+                        name: r.name,
+                        ok: true,
+                        summary: r.summary,
+                        inlineCount: r.inlineCount,
+                        overflowCount: r.overflowCount,
+                        droppedCount: r.droppedCount,
+                        requestedChanges: r.requestedChanges,
+                        diagnostics: r.result.diagnostics,
+                      }
+                    : r,
+                ),
+                findings: allFindings,
+                counts,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          const header = `Local review (base=${diff.baseRef}, head=${diff.headSha.slice(0, 12)}, files=${diff.files.length})`;
+          console.log(header);
+          console.log(
+            `Totals: ${counts.blocker} blocker(s), ${counts.warning} warning(s), ${counts.nit} nit(s)`,
+          );
+          for (const r of reviewerEntries) {
+            if (!r.ok) {
+              console.log(`\n[${r.name}] FAILED: ${r.error}`);
+              continue;
+            }
+            console.log(`\n[${r.name}] ${r.summary}`);
+          }
+          if (allFindings.length > 0) {
+            console.log("");
+            for (const f of allFindings) {
+              const icon = LOCAL_SEVERITY_ICON[f.severity];
+              const title = f.title ? ` - ${f.title}` : "";
+              const capped = f.capped ? " [capped]" : "";
+              console.log(
+                `${icon} ${f.severity} ${anchorLabel(f)} (${f.reviewer})${title}${capped}`,
+              );
+              for (const line of f.body.split(/\r?\n/)) {
+                console.log(`  ${line}`);
+              }
+              console.log("");
+            }
+          }
+        }
+
+        const failThresholdReached =
+          failOn !== undefined &&
+          allFindings.some(
+            (f) => severityRank(f.severity) <= severityRank(failOn),
+          );
+        const concernThresholdReached =
+          failOn !== undefined &&
+          settled.some(
+            (s) =>
+              s.ok &&
+              s.produced.review.concerns.some(
+                (c) => severityRank(c.severity) <= severityRank(failOn),
+              ),
+          );
+        if (
+          failedCount > 0 ||
+          failThresholdReached ||
+          concernThresholdReached
+        ) {
+          process.exitCode = 1;
+        }
+      } finally {
+        if (format !== "json") await shutdownLogger();
+      }
+    },
+  );
+
+program
+  .command("threads")
+  .description("List structured Loupe review threads on a pull request")
+  .argument("<pr>", "PR URL (github.com/owner/repo/pull/N) or owner/repo#N")
+  .option("--unresolved-only", "show only unresolved threads", false)
+  .option("--reviewer <name>", "filter to threads from a specific reviewer")
+  .option("--format <format>", "output format: text|json", "text")
+  .option("-t, --token <token>", "GitHub token (else GITHUB_TOKEN or gh)")
+  .action(
+    async (
+      pr: string,
+      opts: {
+        unresolvedOnly: boolean;
+        reviewer?: string;
+        format: string;
+        token?: string;
+      },
+    ) => {
+      const format = parseFormat(opts.format);
+      const logger =
+        format === "json"
+          ? createStderrLogger()
+          : createRootLogger("loupe-threads");
+      try {
+        const { owner, repo, pullNumber } = parsePr(pr);
+        const octokit = makeOctokit(resolveToken(opts.token), logger);
+        const threads = await listLoupeThreads(
+          octokit,
+          { owner, repo, pull_number: pullNumber },
+          {
+            unresolvedOnly: opts.unresolvedOnly,
+            reviewer: opts.reviewer,
+          },
+        );
+        if (format === "json") {
+          console.log(JSON.stringify(threads, null, 2));
+        } else {
+          console.log(formatThreadsText(threads));
+        }
+      } finally {
+        if (format !== "json") await shutdownLogger();
       }
     },
   );

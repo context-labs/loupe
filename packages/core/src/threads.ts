@@ -1,0 +1,338 @@
+import type { Octokit } from "@octokit/rest";
+
+import { getSelfLogin, isBotLogin, isSameActor, type PullRef } from "./github";
+import { severityRank, type Severity } from "./types";
+
+const MAX_PAGES = 20;
+
+const SEVERITY_MAP: Record<string, Severity> = {
+  blocker: "blocker",
+  critical: "blocker",
+  high: "blocker",
+  error: "blocker",
+  warning: "warning",
+  major: "warning",
+  medium: "warning",
+  moderate: "warning",
+  nit: "nit",
+  minor: "nit",
+  low: "nit",
+  info: "nit",
+  trivial: "nit",
+  suggestion: "nit",
+};
+
+const EMOJI_SEVERITY: Record<string, Severity> = {
+  "🔴": "blocker",
+  "🟡": "warning",
+  "🔵": "nit",
+};
+
+const SEVERITY_EMOJI: Record<Severity, string> = {
+  blocker: "🔴",
+  warning: "🟡",
+  nit: "🔵",
+};
+
+export type LoupeThreadReply = {
+  readonly author: string;
+  readonly body: string;
+  readonly url?: string;
+  readonly createdAt?: string;
+};
+
+export type LoupeThread = {
+  readonly threadId: string;
+  readonly reviewer: string;
+  readonly severity: Severity | undefined;
+  readonly title: string | undefined;
+  readonly body: string;
+  readonly path: string;
+  readonly line: number | null;
+  readonly isResolved: boolean;
+  readonly isOutdated: boolean;
+  readonly url: string;
+  readonly sha: string;
+  readonly replies: readonly LoupeThreadReply[];
+};
+
+export type ListLoupeThreadsOptions = {
+  readonly unresolvedOnly?: boolean;
+  readonly reviewer?: string;
+};
+
+type ThreadsGraphqlPage = {
+  repository: {
+    pullRequest: {
+      reviewThreads: {
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        nodes: ReadonlyArray<{
+          id: string;
+          path: string;
+          line: number | null;
+          originalLine?: number | null;
+          isResolved: boolean;
+          isOutdated?: boolean;
+          comments: {
+            nodes: ReadonlyArray<{
+              body: string;
+              url: string;
+              createdAt?: string | null;
+              author: {
+                __typename?: string | null;
+                login?: string | null;
+              } | null;
+              replyTo: { id: string } | null;
+            } | null>;
+          };
+        } | null>;
+      };
+    };
+  };
+};
+
+const LIST_LOUPE_THREADS_QUERY = `
+query LoupeListThreads($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          path
+          line
+          originalLine
+          isResolved
+          isOutdated
+          comments(first: 50) {
+            nodes {
+              body
+              url
+              createdAt
+              author { __typename login }
+              replyTo { id }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+const FINDING_MARKER_RE =
+  /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
+
+function parseFindingMarker(
+  body: string,
+): { readonly reviewer: string; readonly sha: string } | undefined {
+  const match = FINDING_MARKER_RE.exec(body);
+  const reviewer = match?.[1];
+  const sha = match?.[2];
+  return reviewer && sha ? { reviewer, sha } : undefined;
+}
+
+function parseSeverityWord(raw: string | undefined): Severity | undefined {
+  if (!raw) return undefined;
+  return SEVERITY_MAP[raw.toLowerCase().trim()];
+}
+
+/**
+ * Parse a Loupe inline comment body (both v0.19.4 titled/untitled headers and
+ * legacy `🔴 **blocker** ...` headers) into `{ severity, title, body }`.
+ */
+export function parseLoupeThreadComment(rawBody: string): {
+  readonly severity: Severity | undefined;
+  readonly title: string | undefined;
+  readonly body: string;
+} {
+  const withoutMarker = rawBody
+    .replace(
+      /\n*\s*<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
+      "",
+    )
+    .trim();
+
+  // v0.19.4 titled format:
+  // #### 🔴 Short finding title
+  // <sub>**Blocker** · `reviewer`</sub>
+  //
+  // Body...
+  const titledMatch =
+    /^\s*####\s+(?:(🔴|🟡|🔵)\s+)?([^\r\n]+)\r?\n<sub>\*\*([a-z]+)\*\*(?:\s*·\s*`[^`]+`)?<\/sub>\s*/i.exec(
+      withoutMarker,
+    );
+  if (titledMatch) {
+    const emoji = titledMatch[1];
+    const title = titledMatch[2]?.trim() || undefined;
+    const severity =
+      parseSeverityWord(titledMatch[3]) ??
+      (emoji ? EMOJI_SEVERITY[emoji] : undefined);
+    const body = withoutMarker.slice(titledMatch[0].length).trim();
+    return { severity, title, body };
+  }
+
+  // v0.19.4 untitled (`🟡 **Warning** · \`reviewer\`\n\nBody`) or legacy
+  // (`🔴 **blocker** Body`). Keep `[:-]` separator strictly same-line so a
+  // markdown bullet (`- item`) on the next line is never stripped.
+  const headerMatch =
+    /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*(?:[ \t]*·[ \t]*`[^`]+`)?(?:[ \t]*[:-][ \t]+|[ \t]*\r?\n\s*|[ \t]+|$)/i.exec(
+      withoutMarker,
+    );
+  if (headerMatch) {
+    const emoji = headerMatch[1];
+    const severity =
+      parseSeverityWord(headerMatch[2]) ??
+      (emoji ? EMOJI_SEVERITY[emoji] : undefined);
+    const body = withoutMarker.slice(headerMatch[0].length).trim();
+    return { severity, title: undefined, body };
+  }
+
+  // Fallback: detect leading severity emoji without bold label.
+  const emojiOnly = /^\s*(🔴|🟡|🔵)\s+/.exec(withoutMarker);
+  if (emojiOnly?.[1]) {
+    return {
+      severity: EMOJI_SEVERITY[emojiOnly[1]],
+      title: undefined,
+      body: withoutMarker.slice(emojiOnly[0].length).trim(),
+    };
+  }
+
+  return { severity: undefined, title: undefined, body: withoutMarker };
+}
+
+function isLoupeAuthor(
+  author:
+    | { readonly __typename?: string | null; readonly login?: string | null }
+    | null
+    | undefined,
+  self: string | undefined,
+): boolean {
+  if (!author?.login) return false;
+  if (author.__typename === "Bot") return true;
+  if (isBotLogin(author.login)) return true;
+  if (self && isSameActor(author.login, self)) return true;
+  return false;
+}
+
+/**
+ * Fetch and parse Loupe-authored review threads on a pull request via GraphQL.
+ * Paginates across all review threads (capped at 20 pages) without querying
+ * deprecated fields.
+ */
+export async function listLoupeThreads(
+  octokit: Octokit,
+  ref: PullRef,
+  opts: ListLoupeThreadsOptions = {},
+): Promise<LoupeThread[]> {
+  let self: string | undefined;
+  if (typeof octokit.users?.getAuthenticated === "function") {
+    self = await getSelfLogin(octokit);
+  }
+
+  const threads: LoupeThread[] = [];
+  let after: string | null = null;
+  let pages = 0;
+
+  do {
+    const page: ThreadsGraphqlPage = await octokit.graphql(
+      LIST_LOUPE_THREADS_QUERY,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        number: ref.pull_number,
+        after,
+      },
+    );
+    const conn = page.repository.pullRequest.reviewThreads;
+    for (const thread of conn.nodes) {
+      if (!thread) continue;
+      if (opts.unresolvedOnly && thread.isResolved) continue;
+      const root = thread.comments.nodes[0];
+      if (!root || root.replyTo) continue;
+      if (!isLoupeAuthor(root.author, self)) continue;
+
+      const marker = parseFindingMarker(root.body);
+      if (!marker) continue;
+      if (opts.reviewer && marker.reviewer !== opts.reviewer) continue;
+
+      const parsed = parseLoupeThreadComment(root.body);
+      const replies: LoupeThreadReply[] = [];
+      for (const comment of thread.comments.nodes.slice(1)) {
+        if (!comment) continue;
+        const body = comment.body.trim();
+        if (!body) continue;
+        replies.push({
+          author: comment.author?.login ?? "unknown",
+          body,
+          ...(comment.url ? { url: comment.url } : {}),
+          ...(comment.createdAt ? { createdAt: comment.createdAt } : {}),
+        });
+      }
+
+      threads.push({
+        threadId: thread.id,
+        reviewer: marker.reviewer,
+        severity: parsed.severity,
+        title: parsed.title,
+        body: parsed.body,
+        path: thread.path,
+        line: thread.line ?? thread.originalLine ?? null,
+        isResolved: thread.isResolved,
+        isOutdated: Boolean(thread.isOutdated),
+        url: root.url,
+        sha: marker.sha,
+        replies,
+      });
+    }
+    after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+  } while (after && ++pages < MAX_PAGES);
+
+  return threads.sort((a, b) => {
+    if (a.isResolved !== b.isResolved) return a.isResolved ? 1 : -1;
+    const rankA = a.severity ? severityRank(a.severity) : 99;
+    const rankB = b.severity ? severityRank(b.severity) : 99;
+    if (rankA !== rankB) return rankA - rankB;
+    return (
+      a.path.localeCompare(b.path) ||
+      (a.line ?? 0) - (b.line ?? 0) ||
+      a.reviewer.localeCompare(b.reviewer)
+    );
+  });
+}
+
+/** Render structured Loupe threads into crisp, scannable terminal output. */
+export function formatThreadsText(threads: readonly LoupeThread[]): string {
+  if (threads.length === 0) return "No matching Loupe threads.";
+
+  const unresolved = threads.filter((t) => !t.isResolved).length;
+  const resolved = threads.length - unresolved;
+  const lines: string[] = [
+    `Found ${threads.length} Loupe thread(s) (${unresolved} open, ${resolved} resolved)`,
+    "",
+  ];
+
+  for (const t of threads) {
+    const status = t.isResolved ? "[RESOLVED]" : "[OPEN]";
+    const outdated = t.isOutdated ? " [OUTDATED]" : "";
+    const sevIcon = t.severity ? SEVERITY_EMOJI[t.severity] : "*";
+    const sevLabel = t.severity ?? "unknown";
+    const location = t.line === null ? t.path : `${t.path}:${t.line}`;
+    const titlePart = t.title ? ` - ${t.title}` : "";
+    lines.push(
+      `${status}${outdated} ${sevIcon} ${sevLabel} ${location} (${t.reviewer})${titlePart}`,
+    );
+    lines.push(`  id: ${t.threadId}${t.url ? ` | ${t.url}` : ""}`);
+    if (t.body) {
+      for (const bodyLine of t.body.split(/\r?\n/)) {
+        lines.push(`  ${bodyLine}`);
+      }
+    }
+    for (const r of t.replies) {
+      const compact = r.body.replace(/\s+/g, " ").trim();
+      lines.push(`  Reply (@${r.author}): ${compact}`);
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n").trimEnd();
+}
