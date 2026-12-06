@@ -12,6 +12,7 @@ import {
   anchorLabel,
   severityRank,
   type Finding,
+  type FindingProof,
   type Note,
   type ReviewOutput,
 } from "./types";
@@ -743,9 +744,17 @@ function stripSuggestionBlocks(body: string): string {
   return out.join("\n");
 }
 
-/** Normalize a finding body by stripping suggestion blocks, markers, severity/title header, and excess whitespace. */
+/** Strip Loupe collapsible verified-repro proof blocks before body normalization. */
+function stripProofBlocks(body: string): string {
+  return body.replace(
+    /<details>\s*<summary>Verified repro \(<code>[\s\S]*?<\/code>\)<\/summary>[\s\S]*?<\/details>/gi,
+    "",
+  );
+}
+
+/** Normalize a finding body by stripping suggestion/proof blocks, markers, severity/title header, and excess whitespace. */
 export function normalizeFindingBody(body: string): string {
-  return stripSuggestionBlocks(body)
+  return stripSuggestionBlocks(stripProofBlocks(body))
     .replace(/<!--[^]*?-->/g, " ")
     .replace(
       /^\s*####\s+\S+\s+[^\n]+\r?\n<sub>\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?<\/sub>\s*/i,
@@ -1004,21 +1013,47 @@ const SEV_LABEL: Record<Finding["severity"], string> = {
   nit: "Nit",
 };
 
-function suggestionFence(suggestion: string): string {
+function codeFence(content: string): string {
   let maxRun = 0;
-  for (const match of suggestion.matchAll(/`+/g)) {
+  for (const match of content.matchAll(/`+/g)) {
     if (match[0].length > maxRun) maxRun = match[0].length;
   }
   return "`".repeat(Math.max(3, maxRun + 1));
 }
 
+function stripLoupeMarkers(text: string): string {
+  return text
+    .replace(/<!--\s*loupe:[\s\S]*?-->/gi, "")
+    .replace(/<!--\s*loupe:/gi, "");
+}
+
 /** Format a GitHub committable suggestion block using a fence wider than any backtick run inside it. */
 export function formatSuggestionBlock(suggestion: string): string {
-  const fence = suggestionFence(suggestion);
+  const fence = codeFence(suggestion);
   return `${fence}suggestion\n${suggestion}\n${fence}`;
 }
 
-/** Format an inline PR review comment with a scannable title, severity badge, optional suggestion block, and reviewer tag. */
+/** Format a collapsible verified-repro proof block with escaped summary HTML, safe fences, and stripped loupe markers. */
+export function formatProofBlock(proof: FindingProof): string {
+  const cleanCmd = stripLoupeMarkers(proof.command)
+    .replace(/\r?\n/g, " ")
+    .trim();
+  const cleanOut = stripLoupeMarkers(proof.output).trim();
+  if (!cleanCmd || !cleanOut) return "";
+  const fence = codeFence(cleanOut);
+  return [
+    "<details>",
+    `<summary>Verified repro (<code>${escapeHtmlText(cleanCmd)}</code>)</summary>`,
+    "",
+    `${fence}text`,
+    cleanOut,
+    fence,
+    "",
+    "</details>",
+  ].join("\n");
+}
+
+/** Format an inline PR review comment with a scannable title, severity badge, optional suggestion and proof blocks, and reviewer tag. */
 export function formatInlineComment(
   finding: Finding,
   reviewerName: string | undefined,
@@ -1032,11 +1067,14 @@ export function formatInlineComment(
     finding.suggestion !== undefined
       ? `\n\n${formatSuggestionBlock(finding.suggestion)}`
       : "";
+  const formattedProof =
+    finding.proof !== undefined ? formatProofBlock(finding.proof) : "";
+  const proofBlock = formattedProof ? `\n\n${formattedProof}` : "";
   const cleanTitle = finding.title?.replace(/\r?\n/g, " ").trim();
   if (cleanTitle) {
-    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}${suggestionBlock}\n\n${tag}`;
+    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}${suggestionBlock}${proofBlock}\n\n${tag}`;
   }
-  return `${emoji} **${label}**${reviewerChip}\n\n${body}${suggestionBlock}\n\n${tag}`;
+  return `${emoji} **${label}**${reviewerChip}\n\n${body}${suggestionBlock}${proofBlock}\n\n${tag}`;
 }
 
 /**
@@ -1429,6 +1467,7 @@ export type CombinedSummaryRow = {
   readonly degraded?: boolean;
   readonly skipped?: boolean;
   readonly notRun?: boolean;
+  readonly running?: boolean;
   readonly clean?: boolean;
 };
 
@@ -1445,6 +1484,7 @@ const summaryRowSchema = z.object({
   degraded: z.boolean().optional(),
   skipped: z.boolean().optional(),
   notRun: z.boolean().optional(),
+  running: z.boolean().optional(),
   clean: z.boolean().optional(),
 });
 
@@ -1473,15 +1513,16 @@ export function parseSummaryRow(
   }
 }
 
-/** Sort priority for combined-summary overview rows and sections (issues first). */
+/** Sort priority for combined-summary overview rows and sections (issues first, then running, then clean). */
 export function summaryRowPriority(verdict: string): number {
   if (verdict.includes("Failed") || verdict.includes("🔴")) return 0;
   if (verdict.includes("🟡") || verdict.includes("⚠️")) return 1;
   if (verdict.includes("🔵")) return 2;
-  if (verdict.includes("✅")) return 3;
-  if (verdict.includes("⏸️")) return 4;
-  if (verdict.includes("➖")) return 5;
-  return 3;
+  if (verdict.includes("⏳") || /\bRunning\b/i.test(verdict)) return 3;
+  if (verdict.includes("✅")) return 4;
+  if (verdict.includes("⏸️")) return 5;
+  if (verdict.includes("➖")) return 6;
+  return 4;
 }
 
 function escapeTableCell(value: string): string {
@@ -1509,6 +1550,7 @@ function rowCounts(row: CombinedSummaryRow): {
   degraded: boolean;
   skipped: boolean;
   notRun: boolean;
+  running: boolean;
 } {
   const parsedCount = (emoji: string): number => {
     const m = new RegExp(`${emoji}\\s*(\\d+)`).exec(row.verdict);
@@ -1522,6 +1564,9 @@ function rowCounts(row: CombinedSummaryRow): {
     degraded: row.degraded ?? row.verdict.includes("degraded"),
     skipped: row.skipped ?? row.verdict.includes("⏸️"),
     notRun: row.notRun ?? row.verdict.includes("➖"),
+    running:
+      row.running ??
+      (row.verdict.includes("⏳") || /\bRunning\b/i.test(row.verdict)),
   };
 }
 
@@ -1536,10 +1581,15 @@ function aggregateVerdict(entries: readonly OverviewEntry[]): {
   let failed = 0;
   let degraded = 0;
   let skipped = 0;
+  let running = 0;
   let ranCount = 0;
   for (const { row } of entries) {
     const c = rowCounts(row);
     if (c.notRun) continue;
+    if (c.running) {
+      running++;
+      continue;
+    }
     if (c.skipped) {
       skipped++;
       continue;
@@ -1560,6 +1610,13 @@ function aggregateVerdict(entries: readonly OverviewEntry[]): {
   if (nits > 0) bits.push(`🔵 ${pluralize(nits, "nit")}`);
   if (failed > 0) bits.push(`⚠️ ${failed} failed`);
   if (degraded > 0) bits.push("⚠️ degraded");
+  if (running > 0) {
+    bits.push(
+      ranCount === 0 && bits.length === 0
+        ? "⏳ Running"
+        : `⏳ ${running} running`,
+    );
+  }
   const hasFindings = blockers + warnings + nits > 0;
   if (bits.length > 0) {
     return { label: bits.join(" · "), hasFindings, ranCount };
@@ -1640,7 +1697,9 @@ export function renderOverviewTable(
 
 function isCleanGroupableSection(entry: CombinedSectionEntry): boolean {
   const c = rowCounts(entry.row);
-  if (c.notRun || c.skipped || c.failed || c.degraded) return false;
+  if (c.notRun || c.running || c.skipped || c.failed || c.degraded) {
+    return false;
+  }
   if (c.blockers + c.warnings + c.nits > 0) return false;
   if (entry.row.clean === true) return true;
   if (entry.row.clean === false) return false;
@@ -1843,6 +1902,9 @@ function inferLegacySummaryRow(
       ...(sha ? { sha } : {}),
       ...(commitUrl ? { commitUrl } : {}),
     };
+  }
+  if (content.includes("⏳ Running")) {
+    return { verdict: "⏳ Running", scope: "-", running: true };
   }
   if (content.includes("⚠️ Reviewer failed:")) {
     return { verdict: "⚠️ Failed", scope: "—", failed: true };
@@ -2177,11 +2239,16 @@ function priorReviewerSection(
  * the summary gate only blocks merged/closed PRs and a head-moved PR is still
  * open (issue #39).
  */
+function isPendingStub(content: string): boolean {
+  return content.trim().includes("<!-- loupe:stub:pending -->");
+}
+
 function isNoUpdateStub(content: string): boolean {
   const trimmed = content.trim();
   return (
     trimmed.includes("<!-- loupe:stub:not-run -->") ||
     trimmed.includes("<!-- loupe:stub:skipped -->") ||
+    trimmed.includes("<!-- loupe:stub:pending -->") ||
     /^## [^\n]+\n\n_Not run: [^\n]*_$/s.test(trimmed) ||
     /^## [^\n]+\n\n\u23F8\uFE0F Skipped: /.test(trimmed)
   );
@@ -2213,9 +2280,13 @@ function preserveSkippedSummarySections(
         return section;
       }
       const priorSection = priorReviewerSection(priorBody, reviewer);
-      return priorSection
-        ? `<!-- loupe:section:${reviewer}:start -->\n${markUnchangedSection(priorSection)}\n<!-- loupe:section:${reviewer}:end -->`
-        : section;
+      if (!priorSection) return section;
+      // Preserve a prior completed section while a reviewer is still running on
+      // a re-review so a later head-moved skip never loses prior findings.
+      const preserved = isPendingStub(content)
+        ? priorSection
+        : markUnchangedSection(priorSection);
+      return `<!-- loupe:section:${reviewer}:start -->\n${preserved}\n<!-- loupe:section:${reviewer}:end -->`;
     },
   );
 

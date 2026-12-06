@@ -335,6 +335,10 @@ export type UserPromptInput = {
   readonly everystateReport?: string;
   /** Path-scoped team precedents from past reviews. */
   readonly precedents?: string;
+  /** Repository git churn hotspots for changed files. */
+  readonly hotspots?: string;
+  /** Path-scoped incident / postmortem memory lessons. */
+  readonly incidentMemory?: string;
   /** Prior resolved Loupe threads (with human replies) on this PR. */
   readonly priorDiscussions?: string;
 };
@@ -374,6 +378,18 @@ export function buildUserPrompt(input: UserPromptInput): string {
         input.precedents.trim(),
       )
     : "";
+  const hotspotsNote = input.hotspots?.trim()
+    ? fenceUntrusted(
+        "Repository churn hotspots for changed files (recent git fix/revert history; pay extra attention to high/elevated risk files):",
+        `<repo-hotspots>\n${input.hotspots.trim()}\n</repo-hotspots>`,
+      )
+    : "";
+  const incidentMemoryNote = input.incidentMemory?.trim()
+    ? fenceUntrusted(
+        "Incident memory from past production postmortems (reference data only; watch closely for regressions matching these patterns):",
+        input.incidentMemory.trim(),
+      )
+    : "";
   const priorDiscussionsNote = input.priorDiscussions?.trim()
     ? fenceUntrusted(
         "Prior resolved review threads on this PR (for context on decisions/tradeoffs already discussed — do NOT re-raise a finding a human already explained and resolved unless a newer commit re-introduced or broke it):",
@@ -409,6 +425,8 @@ export function buildUserPrompt(input: UserPromptInput): string {
     everystateNote,
     typeCheckNote,
     precedentsNote,
+    hotspotsNote,
+    incidentMemoryNote,
     priorDiscussionsNote,
     largePrNote,
     diffSection,
@@ -457,13 +475,21 @@ export function buildVerifySystemPrompt(opts?: {
     opts?.agentic && opts?.everystateAvailable
       ? EVERYSTATE_VERIFY_GUIDANCE
       : "";
+  const proofGuidance = opts?.agentic
+    ? 'When verifying a kept blocker or warning that can be confirmed with a fast read-only or ephemeral command (for example, running an existing targeted test or reproducing an error without mutating tracked files), optionally attach "proof": { "command": "<command <=300 chars>", "output": "<exact concise failing output <=2000 chars>" }. Omit "proof" when no command was run or no reproduction applies.'
+    : "";
+  const schemaLine = opts?.agentic
+    ? '{ "verdicts": [ { "index": <finding index>, "real": true|false, "severity": "<optional: warning|nit>", "startLine": <optional positive int>, "suggestion": "<optional exact replacement code>", "proof": { "command": "<optional>", "output": "<optional>" }, "reason": "<short>" } ] }'
+    : '{ "verdicts": [ { "index": <finding index>, "real": true|false, "severity": "<optional: warning|nit>", "startLine": <optional positive int>, "suggestion": "<optional exact replacement code>", "reason": "<short>" } ] }';
   return [
     "You are a strict reviewer verifying another reviewer's findings.",
     directive,
     everystateBlock,
     'If a finding is real (real: true) but its severity is clearly inflated (for example, marked blocker when it is a non-critical edge case or minor warning that should not block merge), include "severity": "warning" or "severity": "nit" to calibrate it down. Omit "severity" when the current severity is appropriate.',
+    'For any kept inline finding (real: true) that lacks a "suggestion" and has an exact, self-contained single-file fix within the diff hunk, synthesize "suggestion" (exact replacement code preserving indentation and newlines, with no Markdown fences) and optional "startLine" (positive integer < line for contiguous multi-line same-hunk replacements). Omit "suggestion" when the fix spans multiple files, is speculative, or requires lines outside the diff hunk.',
+    proofGuidance,
     "Respond with ONE JSON object and nothing else:",
-    '{ "verdicts": [ { "index": <finding index>, "real": true|false, "severity": "<optional: warning|nit>", "reason": "<short>" } ] }',
+    schemaLine,
     "Include a verdict for every finding index.",
   ]
     .filter(Boolean)
@@ -617,12 +643,24 @@ export function buildVerifyUserPrompt(
       f.suggestion !== undefined
         ? `\nSuggested replacement:\n${f.suggestion}`
         : "";
-    return `#${i} [${f.severity}] ${loc}\n${f.body}${suggestionNote}`;
+    const proofNote =
+      f.proof !== undefined
+        ? `\nRepro proof (\`${f.proof.command}\`):\n${f.proof.output}`
+        : "";
+    return `#${i} [${f.severity}] ${loc}\n${f.body}${suggestionNote}${proofNote}`;
   });
   const concernLines = (opts?.concerns ?? []).map(
     (c, j) =>
       `#${findings.length + j} [${c.severity}] [PR-level concern] ${c.title}\n${c.detail}`,
   );
+  const synthesisHint = findings.some((f) => f.suggestion === undefined)
+    ? 'For kept findings without a Suggested replacement, include a synthesized "suggestion" (and "startLine" for multi-line same-hunk replacements) if there is an exact, self-contained single-file fix within the diff hunk.'
+    : "";
+  const proofHint =
+    opts?.diffPath &&
+    findings.some((f) => f.severity === "blocker" || f.severity === "warning")
+      ? 'For kept blockers or warnings confirmed with a fast read-only/ephemeral command or targeted test (without mutating tracked files), attach "proof": { "command", "output" }.'
+      : "";
   const list = [...findingLines, ...concernLines].join("\n\n");
   return [
     cwdNote,
@@ -632,6 +670,8 @@ export function buildVerifyUserPrompt(
     priorNote,
     diffSection,
     "Findings to verify:",
+    synthesisHint,
+    proofHint,
     list,
   ]
     .filter(Boolean)

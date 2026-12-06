@@ -69,6 +69,8 @@ vi.mock("@loupe/core", async (importOriginal) => {
     createReviewRunCache: () => ({
       callSites: new Map(),
       formalSpecs: new Map(),
+      deltas: new Map(),
+      hotspots: new Map(),
     }),
     listResolvedLoupeFindings,
     // Mirror checkPrOpen's real merged-then-closed ordering via the shared pullsGet.

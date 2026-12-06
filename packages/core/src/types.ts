@@ -62,6 +62,42 @@ const optionalSuggestionSchema = z
   .transform((v) => (v && v.trim().length > 0 ? v : undefined))
   .catch(undefined);
 
+const LOUPE_MARKER_RE = /<!--\s*loupe:/i;
+const PROOF_COMMAND_MAX_CHARS = 300;
+const PROOF_OUTPUT_MAX_CHARS = 2000;
+
+export type FindingProof = {
+  readonly command: string;
+  readonly output: string;
+};
+
+const optionalProofSchema = z
+  .object({
+    command: z
+      .string()
+      .transform((v) => v.replace(/\r?\n/g, " ").trim())
+      .refine(
+        (v) =>
+          v.length > 0 &&
+          v.length <= PROOF_COMMAND_MAX_CHARS &&
+          !LOUPE_MARKER_RE.test(v),
+      ),
+    output: z
+      .string()
+      .transform((v) => v.trim())
+      .refine(
+        (v) =>
+          v.length > 0 &&
+          v.length <= PROOF_OUTPUT_MAX_CHARS &&
+          !LOUPE_MARKER_RE.test(v),
+      ),
+  })
+  .nullish()
+  .transform((v): FindingProof | undefined =>
+    v ? { command: v.command, output: v.output } : undefined,
+  )
+  .catch(undefined);
+
 /**
  * A single review finding, anchored to a line in the new version of a file.
  * `line` is the line number in the file as it exists after the PR (RIGHT side
@@ -76,11 +112,13 @@ export const findingSchema = z
     title: optionalTitleSchema,
     body: z.string(),
     suggestion: optionalSuggestionSchema,
+    proof: optionalProofSchema,
   })
   .transform(
     ({
       startLine: rawStartLine,
       suggestion,
+      proof,
       ...rest
     }): {
       path: string;
@@ -90,6 +128,7 @@ export const findingSchema = z
       body: string;
       startLine?: number;
       suggestion?: string;
+      proof?: FindingProof;
     } => {
       const sl = parseOptionalStartLine(rawStartLine);
       return {
@@ -99,6 +138,7 @@ export const findingSchema = z
         // replacement we cannot safely anchor; drop suggestion too so it never
         // mutates a single line with a multi-line replacement.
         ...(!sl.invalid && suggestion !== undefined ? { suggestion } : {}),
+        ...(proof !== undefined ? { proof } : {}),
       };
     },
   );
@@ -132,11 +172,13 @@ export const salvagedFindingSchema = z
     title: optionalTitleSchema,
     body: z.string().trim().min(1),
     suggestion: optionalSuggestionSchema,
+    proof: optionalProofSchema,
   })
   .transform(
     ({
       startLine: rawStartLine,
       suggestion,
+      proof,
       ...rest
     }): {
       path: string;
@@ -146,12 +188,14 @@ export const salvagedFindingSchema = z
       body: string;
       startLine?: number;
       suggestion?: string;
+      proof?: FindingProof;
     } => {
       const sl = parseOptionalStartLine(rawStartLine);
       return {
         ...rest,
         ...(sl.value !== undefined ? { startLine: sl.value } : {}),
         ...(!sl.invalid && suggestion !== undefined ? { suggestion } : {}),
+        ...(proof !== undefined ? { proof } : {}),
       };
     },
   );
@@ -245,15 +289,43 @@ const optionalSeveritySchema = z
   );
 
 /** One verdict from the verification pass, keyed by finding index. */
-export const verdictSchema = z.object({
-  index: z.coerce.number().int().nonnegative(),
-  real: z.boolean(),
-  reason: z
-    .string()
-    .nullish()
-    .transform((v) => v ?? undefined),
-  severity: optionalSeveritySchema,
-});
+export const verdictSchema = z
+  .object({
+    index: z.coerce.number().int().nonnegative(),
+    real: z.boolean(),
+    reason: z
+      .string()
+      .nullish()
+      .transform((v) => v ?? undefined),
+    severity: optionalSeveritySchema,
+    startLine: z.unknown().optional(),
+    suggestion: optionalSuggestionSchema,
+    proof: optionalProofSchema,
+  })
+  .transform(
+    ({
+      startLine: rawStartLine,
+      suggestion,
+      proof,
+      ...rest
+    }): {
+      index: number;
+      real: boolean;
+      reason?: string;
+      severity?: Severity;
+      startLine?: number;
+      suggestion?: string;
+      proof?: FindingProof;
+    } => {
+      const sl = parseOptionalStartLine(rawStartLine);
+      return {
+        ...rest,
+        ...(sl.value !== undefined ? { startLine: sl.value } : {}),
+        ...(!sl.invalid && suggestion !== undefined ? { suggestion } : {}),
+        ...(proof !== undefined ? { proof } : {}),
+      };
+    },
+  );
 export const verificationSchema = z.object({
   verdicts: z.array(verdictSchema).default([]),
 });

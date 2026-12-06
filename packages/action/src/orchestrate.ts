@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -13,11 +13,13 @@ import {
   fetchPullContext,
   fetchPullHistory,
   isDegraded,
+  isDismissedFinding,
   listResolvedLoupeFindings,
   makeOctokit,
   parseSummaryRow,
   postIssueComment,
   summaryTakeaway,
+  suppressPublishedDuplicates,
   upsertCombinedSummary,
   type CombinedSectionEntry,
   type CombinedSummaryRow,
@@ -173,65 +175,91 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
   };
 }
 
+function outcomeToSection(outcome: ReviewerOutcome): CombinedSectionEntry {
+  let content: string;
+  let row: CombinedSummaryRow;
+  if (!outcome.ok) {
+    const firstLine = outcome.error.split("\n")[0]?.slice(0, 300) ?? "";
+    row = {
+      verdict: "⚠️ Failed",
+      scope: "—",
+      takeaway: firstLine || "Reviewer failed",
+      failed: true,
+    };
+    content = [
+      `### ⚠️ ${outcome.name} · Failed`,
+      `> Reviewer failed: ${firstLine}`,
+      encodeSummaryRow(row),
+    ].join("\n\n");
+  } else if (outcome.result.skipped) {
+    const reasonText = skipReasonText(outcome.result.skipped.reason);
+    row = {
+      verdict: "⏸️ Skipped",
+      scope: `PR ${reasonText}`,
+      takeaway: `PR ${reasonText} before publishing`,
+      skipped: true,
+    };
+    content = [
+      `> ⏸️ **${outcome.name}** (skipped): the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
+      `${encodeSummaryRow(row)}\n<!-- loupe:stub:skipped -->`,
+    ].join("\n\n");
+  } else if (!outcome.result.summaryBody) {
+    const reason =
+      outcome.result.summary.trim() || "No changed files in scope.";
+    row = { verdict: "➖ Not run", scope: reason, notRun: true };
+    content = `${encodeSummaryRow(row)}\n<!-- loupe:stub:not-run -->`;
+  } else {
+    const normalized = outcome.result.summaryBody
+      .trim()
+      .replace(/^## 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`)
+      .replace(/^### 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`);
+    const parsed = parseSummaryRow(normalized);
+    if (parsed) {
+      row = parsed;
+      content = normalized;
+    } else {
+      row = fallbackRowForResult(outcome.result);
+      content = `${normalized}\n\n${encodeSummaryRow(row)}`;
+    }
+  }
+  return {
+    reviewer: outcome.name,
+    row,
+    content,
+  };
+}
+
+function pendingSection(reviewer: string): CombinedSectionEntry {
+  const row: CombinedSummaryRow = {
+    verdict: "⏳ Running",
+    scope: "In progress",
+    running: true,
+    notRun: false,
+  };
+  const content = [
+    `> ⏳ **${reviewer}** is still running...`,
+    `${encodeSummaryRow(row)}\n<!-- loupe:stub:pending -->`,
+  ].join("\n\n");
+  return { reviewer, row, content };
+}
+
+function renderProgressiveCombinedSummary(
+  entries: readonly { readonly label: string }[],
+  outcomeSlots: readonly (ReviewerOutcome | undefined)[],
+  ref?: PullRef,
+): string {
+  const sections: CombinedSectionEntry[] = entries.map((entry, idx) => {
+    const outcome = outcomeSlots[idx];
+    return outcome ? outcomeToSection(outcome) : pendingSection(entry.label);
+  });
+  return assembleCombinedSummary(sections, ref);
+}
+
 export function renderCombinedSummary(
   outcomes: readonly ReviewerOutcome[],
   ref?: PullRef,
 ): string {
-  const sections: CombinedSectionEntry[] = outcomes.map((outcome) => {
-    let content: string;
-    let row: CombinedSummaryRow;
-    if (!outcome.ok) {
-      const firstLine = outcome.error.split("\n")[0]?.slice(0, 300) ?? "";
-      row = {
-        verdict: "⚠️ Failed",
-        scope: "—",
-        takeaway: firstLine || "Reviewer failed",
-        failed: true,
-      };
-      content = [
-        `### ⚠️ ${outcome.name} · Failed`,
-        `> Reviewer failed: ${firstLine}`,
-        encodeSummaryRow(row),
-      ].join("\n\n");
-    } else if (outcome.result.skipped) {
-      const reasonText = skipReasonText(outcome.result.skipped.reason);
-      row = {
-        verdict: "⏸️ Skipped",
-        scope: `PR ${reasonText}`,
-        takeaway: `PR ${reasonText} before publishing`,
-        skipped: true,
-      };
-      content = [
-        `> ⏸️ **${outcome.name}** (skipped): the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
-        `${encodeSummaryRow(row)}\n<!-- loupe:stub:skipped -->`,
-      ].join("\n\n");
-    } else if (!outcome.result.summaryBody) {
-      const reason =
-        outcome.result.summary.trim() || "No changed files in scope.";
-      row = { verdict: "➖ Not run", scope: reason, notRun: true };
-      content = `${encodeSummaryRow(row)}\n<!-- loupe:stub:not-run -->`;
-    } else {
-      const normalized = outcome.result.summaryBody
-        .trim()
-        .replace(/^## 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`)
-        .replace(/^### 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`);
-      const parsed = parseSummaryRow(normalized);
-      if (parsed) {
-        row = parsed;
-        content = normalized;
-      } else {
-        row = fallbackRowForResult(outcome.result);
-        content = `${normalized}\n\n${encodeSummaryRow(row)}`;
-      }
-    }
-    return {
-      reviewer: outcome.name,
-      row,
-      content,
-    };
-  });
-
-  return assembleCombinedSummary(sections, ref);
+  return assembleCombinedSummary(outcomes.map(outcomeToSection), ref);
 }
 
 export type RunReviewsOptions = {
@@ -264,6 +292,32 @@ export type RunReviewsOptions = {
 };
 
 const TITLE_SKIP_REASON = "Skipped: PR title matches skipTitlePatterns";
+const REVIEWER_TITLE_SKIP_REASON = "Skipped by title rule.";
+
+function makeTitleSkippedOutcome(label: string): ReviewerOutcome {
+  return {
+    name: label,
+    ok: true,
+    result: {
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: REVIEWER_TITLE_SKIP_REASON,
+      inline: [],
+      overflow: [],
+      dropped: [],
+      diagnostics: SKIP_CLEAN_DIAGNOSTICS,
+    },
+  };
+}
+
+function isNotRunSummary(summary: string): boolean {
+  return (
+    summary.startsWith("No changed files in scope") ||
+    summary.startsWith("No in-scope changes since") ||
+    summary === REVIEWER_TITLE_SKIP_REASON
+  );
+}
 
 const SKIP_CLEAN_DIAGNOSTICS: ReviewDiagnostics = {
   mode: "agentic",
@@ -338,19 +392,50 @@ export async function runReviews(
     label: string;
     input: RunInput;
     precedentsPaths: readonly string[];
+    incidentMemoryPaths: readonly string[];
+    skipTitlePatterns?: readonly string[];
+    onlyTitlePatterns?: readonly string[];
   };
   const inputs: InputEntry[] = [];
-  const toRepoRel = (absPath: string): string =>
-    relative(config.workdir, absPath).replace(/\\/g, "/");
+  const realWorkdir = (() => {
+    try {
+      return existsSync(config.workdir)
+        ? realpathSync(config.workdir)
+        : config.workdir;
+    } catch {
+      return config.workdir;
+    }
+  })();
+  const toRepoRelCandidates = (absPath: string): string[] => {
+    const out = new Set<string>();
+    const logical = relative(config.workdir, absPath).replace(/\\/g, "/");
+    if (logical && !logical.startsWith("..")) out.add(logical);
+    try {
+      if (existsSync(absPath)) {
+        const real = relative(realWorkdir, realpathSync(absPath)).replace(
+          /\\/g,
+          "/",
+        );
+        if (real && !real.startsWith("..")) out.add(real);
+      }
+    } catch {
+      // Fall back to logical path only when realpath cannot be resolved.
+    }
+    return [...out];
+  };
   const configDir = config.configPath
     ? dirname(config.configPath)
     : config.workdir;
-  const configPrecedentsRel = config.precedentsFile
-    ? toRepoRel(resolve(configDir, config.precedentsFile))
-    : undefined;
-  const configFileRel = config.configPath
-    ? toRepoRel(config.configPath)
-    : undefined;
+  const configPrecedentsPaths = config.precedentsFile
+    ? toRepoRelCandidates(resolve(configDir, config.precedentsFile))
+    : [];
+  const configIncidentPaths = config.incidentMemoryFile
+    ? toRepoRelCandidates(resolve(configDir, config.incidentMemoryFile))
+    : [];
+  const configFilePaths = config.configPath
+    ? toRepoRelCandidates(config.configPath)
+    : [];
+  const configFileRel = configFilePaths[0];
   const resolvedReviewers =
     opts.prefetchedReviewers ??
     (config.configPath ? loadReviewers(config.configPath) : undefined);
@@ -363,17 +448,24 @@ export async function runReviews(
       reviewers: reviewers.map((r) => r.name),
     });
     for (const r of reviewers) {
-      const reviewerPrecedentsPaths: string[] = [];
-      if (configPrecedentsRel)
-        reviewerPrecedentsPaths.push(configPrecedentsRel);
+      const reviewerPrecedentsPaths: string[] = [...configPrecedentsPaths];
       if (r.precedentsFile) {
         reviewerPrecedentsPaths.push(
-          toRepoRel(resolve(configDir, r.precedentsFile)),
+          ...toRepoRelCandidates(resolve(configDir, r.precedentsFile)),
+        );
+      }
+      const reviewerIncidentPaths: string[] = [...configIncidentPaths];
+      if (r.incidentMemoryFile) {
+        reviewerIncidentPaths.push(
+          ...toRepoRelCandidates(resolve(configDir, r.incidentMemoryFile)),
         );
       }
       inputs.push({
         label: r.name,
         precedentsPaths: [...new Set(reviewerPrecedentsPaths)],
+        incidentMemoryPaths: [...new Set(reviewerIncidentPaths)],
+        skipTitlePatterns: r.skipTitlePatterns,
+        onlyTitlePatterns: r.onlyTitlePatterns,
         input: {
           ...base,
           dirs: r.dirs ?? base.dirs,
@@ -391,6 +483,8 @@ export async function runReviews(
           verifyReasoning: r.verifyReasoning ?? config.verifyReasoning,
           pathInstructions: r.pathInstructions,
           precedentsText: r.precedentsText ?? config.precedentsText,
+          hotspots: r.hotspots ?? config.hotspots,
+          incidentMemoryText: r.incidentMemoryText ?? config.incidentMemoryText,
           ensembleModels:
             r.ensemble ??
             (config.ensembleModels.length ? config.ensembleModels : undefined),
@@ -409,7 +503,8 @@ export async function runReviews(
   } else {
     inputs.push({
       label: "default",
-      precedentsPaths: configPrecedentsRel ? [configPrecedentsRel] : [],
+      precedentsPaths: configPrecedentsPaths,
+      incidentMemoryPaths: configIncidentPaths,
       input: {
         ...base,
         agentic: opts.agentic,
@@ -420,6 +515,8 @@ export async function runReviews(
         profile: config.profile,
         guidance: config.guidance,
         precedentsText: config.precedentsText,
+        hotspots: config.hotspots,
+        incidentMemoryText: config.incidentMemoryText,
         ensembleModels: config.ensembleModels.length
           ? config.ensembleModels
           : undefined,
@@ -535,34 +632,62 @@ export async function runReviews(
   const changedFileSet = new Set(
     (prefetchedPull?.files ?? []).map((f) => f.path),
   );
-  const prModifiesConfig =
-    configFileRel !== undefined && changedFileSet.has(configFileRel);
+  const prModifiesConfig = configFilePaths.some((p) => changedFileSet.has(p));
 
-  // Do not let a PR weaken its own review by modifying precedents files in the
-  // same PR. Fail closed when shared pull prefetch is unavailable so we never
-  // trust PR-head precedents without verifying changed files.
+  // Do not let a PR weaken its own review by modifying precedents, incident
+  // memory files, or the Loupe config file in the same PR. Fail closed when
+  // shared pull prefetch is unavailable so we never trust PR-head policy files
+  // without verifying changed files.
   for (const entry of inputs) {
-    if (entry.input.precedentsText === undefined) continue;
-    if (prefetchedPull === undefined) {
-      logger.warn(
-        "Ignoring PR-head precedents because shared pull context prefetch was unavailable",
-        {
-          reviewer: entry.label,
-          precedentsPaths: entry.precedentsPaths,
-        },
-      );
-      entry.input = { ...entry.input, precedentsText: undefined };
-      continue;
+    if (entry.input.precedentsText !== undefined) {
+      if (prefetchedPull === undefined) {
+        logger.warn(
+          "Ignoring PR-head precedents because shared pull context prefetch was unavailable",
+          {
+            reviewer: entry.label,
+            precedentsPaths: entry.precedentsPaths,
+          },
+        );
+        entry.input = { ...entry.input, precedentsText: undefined };
+      } else if (
+        prModifiesConfig ||
+        entry.precedentsPaths.some((p) => changedFileSet.has(p))
+      ) {
+        logger.warn(
+          "Ignoring PR-modified precedents or config-linked policy for this review until merged to base",
+          {
+            reviewer: entry.label,
+            precedentsPaths: entry.precedentsPaths,
+            prModifiesConfig,
+          },
+        );
+        entry.input = { ...entry.input, precedentsText: undefined };
+      }
     }
-    if (entry.precedentsPaths.some((p) => changedFileSet.has(p))) {
-      logger.warn(
-        "Ignoring PR-modified precedents file for this review until merged to base",
-        {
-          reviewer: entry.label,
-          precedentsPaths: entry.precedentsPaths,
-        },
-      );
-      entry.input = { ...entry.input, precedentsText: undefined };
+    if (entry.input.incidentMemoryText !== undefined) {
+      if (prefetchedPull === undefined) {
+        logger.warn(
+          "Ignoring PR-head incident memory because shared pull context prefetch was unavailable",
+          {
+            reviewer: entry.label,
+            incidentMemoryPaths: entry.incidentMemoryPaths,
+          },
+        );
+        entry.input = { ...entry.input, incidentMemoryText: undefined };
+      } else if (
+        prModifiesConfig ||
+        entry.incidentMemoryPaths.some((p) => changedFileSet.has(p))
+      ) {
+        logger.warn(
+          "Ignoring PR-modified incident memory or config-linked policy for this review until merged to base",
+          {
+            reviewer: entry.label,
+            incidentMemoryPaths: entry.incidentMemoryPaths,
+            prModifiesConfig,
+          },
+        );
+        entry.input = { ...entry.input, incidentMemoryText: undefined };
+      }
     }
   }
 
@@ -612,6 +737,60 @@ export async function runReviews(
     }
   }
 
+  // Enforce per-reviewer skipTitlePatterns and onlyTitlePatterns with the same
+  // !full and !prModifiesConfig policy isolation so a PR editing the config
+  // file can never skip or filter its own reviewers.
+  const hasPerReviewerTitleRules = inputs.some(
+    (entry) =>
+      (entry.skipTitlePatterns && entry.skipTitlePatterns.length > 0) ||
+      (entry.onlyTitlePatterns && entry.onlyTitlePatterns.length > 0),
+  );
+  const preSkippedOutcomes = new Map<number, ReviewerOutcome>();
+  if (!full && hasPerReviewerTitleRules && prefetchedPull?.title) {
+    if (prModifiesConfig) {
+      logger.warn(
+        "Ignoring per-reviewer title rules because this PR modifies the Loupe config file",
+        { configFile: configFileRel, title: prefetchedPull.title },
+      );
+    } else {
+      for (let i = 0; i < inputs.length; i++) {
+        const entry = inputs[i];
+        if (!entry) continue;
+        const skipMatch =
+          entry.skipTitlePatterns && entry.skipTitlePatterns.length > 0
+            ? findMatchingTitlePattern(
+                prefetchedPull.title,
+                entry.skipTitlePatterns,
+              )
+            : undefined;
+        const onlyUnmatched =
+          entry.onlyTitlePatterns && entry.onlyTitlePatterns.length > 0
+            ? findMatchingTitlePattern(
+                prefetchedPull.title,
+                entry.onlyTitlePatterns,
+              ) === undefined
+            : false;
+        if (skipMatch || onlyUnmatched) {
+          logger.info("Skipping reviewer by title rule", {
+            reviewer: entry.label,
+            title: prefetchedPull.title,
+            ...(skipMatch ? { skipPattern: skipMatch } : {}),
+            ...(onlyUnmatched
+              ? { onlyTitlePatterns: entry.onlyTitlePatterns }
+              : {}),
+          });
+          preSkippedOutcomes.set(i, makeTitleSkippedOutcome(entry.label));
+        }
+      }
+      if (preSkippedOutcomes.size === inputs.length) {
+        return inputs.map(
+          (entry, i) =>
+            preSkippedOutcomes.get(i) ?? makeTitleSkippedOutcome(entry.label),
+        );
+      }
+    }
+  }
+
   // If the caller checked out a specific PR SHA (e.g. `@loupe review`), ensure
   // it still matches the prefetched PR head before allowing agentic analysis or
   // worktree-derived context. If the PR moved in between (or prefetch failed),
@@ -647,6 +826,9 @@ export async function runReviews(
     inputs[i] = {
       label: entry.label,
       precedentsPaths: entry.precedentsPaths,
+      incidentMemoryPaths: entry.incidentMemoryPaths,
+      skipTitlePatterns: entry.skipTitlePatterns,
+      onlyTitlePatterns: entry.onlyTitlePatterns,
       input: {
         ...entry.input,
         ...(mismatchWorkdir
@@ -666,221 +848,520 @@ export async function runReviews(
     };
   }
 
-  // PHASE 1 — produce. All reviewers run concurrently. Each writes only into
-  // its own collector array, so there is no shared mutable buffer to race on.
-  // Wait for every outcome (success or failure) before deduping or posting: the
-  // trace must reflect the whole run, including reviewers that errored mid-stream.
-  const produced: {
-    label: string;
-    input: RunInput;
-    outcome: ProducedOutcome;
-    readTrace: () => ReviewerTrace;
-  }[] = [];
-  const collectors = inputs.map(({ label, input }) => {
-    const collector = createTraceCollector(label, config.harnessName);
-    return { label, input, collector };
-  });
-  let settled: {
-    label: string;
-    input: RunInput;
-    outcome: ProducedOutcome;
-    readTrace: () => ReviewerTrace;
-  }[];
-  try {
-    settled = await Promise.all(
-      collectors.map(({ label, input, collector }) =>
-        produceOne(config, input, label, logger, collector.emit).then(
-          (outcome) => ({ label, input, outcome, readTrace: collector.read }),
-        ),
-      ),
+  const activeCollectors = inputs
+    .map((entry, index) => ({
+      index,
+      label: entry.label,
+      input: entry.input,
+      collector: createTraceCollector(entry.label, config.harnessName),
+    }))
+    .filter(({ index }) => !preSkippedOutcomes.has(index));
+
+  let outcomes: ReviewerOutcome[];
+
+  if (config.streamingPublication === true && activeCollectors.length >= 2) {
+    // Streaming publication mode (formally verified in
+    // formal/streaming-publish/Spec.tla): run all active reviewers concurrently
+    // and serialize each reviewer's publish step as it finishes. Cross-reviewer
+    // dedup runs only against findings already confirmed published, and a
+    // reviewer's findings are appended only after publishReviewPullRequest
+    // succeeds.
+    const outcomeSlots: (ReviewerOutcome | undefined)[] = inputs.map((_, i) =>
+      preSkippedOutcomes.get(i),
     );
-  } finally {
-    if (mismatchWorkdir) {
-      rmSync(mismatchWorkdir, { recursive: true, force: true });
-    }
-  }
-  for (const s of settled) produced.push(s);
-  const traces = produced.map((r) => r.readTrace());
+    const traceSlots: (ReviewerTrace | undefined)[] = inputs.map(
+      () => undefined,
+    );
+    const publishedEntries: ReviewerFindings[] = [];
+    let publishChain: Promise<void> = Promise.resolve();
 
-  // Offline, no model calls: append the captured transcripts to the step
-  // summary after outcomes have completed. No-op unless GITHUB_STEP_SUMMARY is
-  // set (e.g. local runs can point it at a scratch file).
-  try {
-    writeReviewsTraceToSummary(traces);
-  } catch (err) {
-    logger.warn("Could not write the review traces to the step summary", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
+    const enqueuePublish = (
+      index: number,
+      label: string,
+      input: RunInput,
+      producedOutcome: ProducedOutcome,
+    ): Promise<void> => {
+      const next = publishChain.then(async () => {
+        let finalOutcome: ReviewerOutcome;
+        if (!producedOutcome.ok) {
+          finalOutcome = {
+            name: producedOutcome.name,
+            ok: false,
+            error: producedOutcome.error,
+            kind: producedOutcome.kind,
+          };
+        } else {
+          const producedReview = producedOutcome.produced;
+          if (producedReview.empty) {
+            finalOutcome = {
+              name: producedOutcome.name,
+              ok: true,
+              result: resultFromProduced(producedReview),
+            };
+          } else {
+            const publishable = await checkPublishable(
+              sharedOctokit,
+              ref,
+              producedReview.headSha,
+            ).catch(() => ({ publishable: true }) as const);
 
-  // PHASE 2 — deduplicate the union of inline findings across reviewers so the
-  // same reworded claim posts once. Only reviewers that produced non-empty
-  // reviews contribute findings; a single reviewer (or dedup disabled) skips
-  // this and posts exactly as before.
-  const okProduced = produced.filter(
-    (p): p is typeof p & { outcome: { ok: true; produced: ProducedReview } } =>
-      p.outcome.ok,
-  );
-  const activeProduced = okProduced.filter((p) => !p.outcome.produced.empty);
-  const shouldDedup = config.crossReviewerDedup && activeProduced.length >= 2;
-  const deduped = shouldDedup
-    ? dedupeFindings(
-        activeProduced.map((p) => ({
-          reviewer: p.label,
-          findings: [...p.outcome.produced.inline],
-        })) as ReviewerFindings[],
-      )
-    : undefined;
-  const suppressedBy = new Map<string, number>();
-  if (deduped) {
-    for (const d of deduped) suppressedBy.set(d.reviewer, d.suppressed);
-    logger.info("Cross-reviewer dedupe", {
-      reviewers: deduped.map((d) => ({
-        reviewer: d.reviewer,
-        inline: d.inline.length,
-        suppressed: d.suppressed,
-      })),
-    });
-  }
+            if (!publishable.publishable) {
+              logger.warn(`[${label}] skipping publish - PR no longer safe`, {
+                reason: publishable.reason,
+              });
+              const result = resultFromProduced(producedReview);
+              finalOutcome = {
+                name: producedOutcome.name,
+                ok: true,
+                result: {
+                  ...result,
+                  skipped: { reason: publishable.reason },
+                },
+              };
+            } else {
+              const publishResolved =
+                producedReview.inline.length > 0 &&
+                typeof listResolvedLoupeFindings === "function"
+                  ? await listResolvedLoupeFindings(sharedOctokit, ref).catch(
+                      (err: unknown) => {
+                        logger.debug(
+                          "Publish-time resolved-thread refresh failed; using initial snapshot",
+                          {
+                            error:
+                              err instanceof Error ? err.message : String(err),
+                          },
+                        );
+                        return prefetchedResolved;
+                      },
+                    )
+                  : prefetchedResolved;
 
-  // PHASE 3 — publish. Gate once per distinct reviewed headSha across all
-  // active (non-empty) reviewers before posting (proven in
-  // formal/review-publish/Spec.tla: per-reviewer checks allow a push between
-  // reviewer A and B to skip A's deduped winner while B posts without the
-  // finding). Also refresh resolved threads once when any reviewer has inline
-  // findings so threads a human resolved mid-run are suppressed at publish
-  // time without repeating the query per reviewer.
-  const publishableBySha = new Map<
-    string,
-    Promise<
-      | { readonly publishable: true }
-      | { readonly publishable: false; readonly reason: SkipReason }
-    >
-  >();
-  for (const p of activeProduced) {
-    const sha = p.outcome.produced.headSha;
-    if (!publishableBySha.has(sha)) {
-      publishableBySha.set(
-        sha,
-        checkPublishable(sharedOctokit, ref, sha).catch(
-          () => ({ publishable: true }) as const,
+              let inline: readonly Finding[] = producedReview.inline;
+              let suppressed = 0;
+              if (
+                config.crossReviewerDedup &&
+                publishedEntries.length > 0 &&
+                producedReview.inline.length > 0
+              ) {
+                const deduped = suppressPublishedDuplicates(
+                  producedReview.inline,
+                  publishedEntries,
+                );
+                inline = deduped.inline;
+                suppressed = deduped.suppressed;
+                logger.info("Cross-reviewer dedupe (streaming)", {
+                  reviewer: label,
+                  inline: inline.length,
+                  suppressed,
+                });
+              }
+
+              const diagnostics: ReviewDiagnostics = {
+                ...producedReview.diagnostics,
+                crossReviewerDropped: suppressed,
+              };
+              const result = resultFromProduced(
+                producedReview,
+                inline,
+                diagnostics,
+              );
+              const publishInput: RunInput = {
+                ...input,
+                prefetchedResolved: publishResolved,
+              };
+
+              try {
+                const summaryBody = await publishReviewPullRequest(
+                  publishInput,
+                  producedReview,
+                  inline,
+                  diagnostics,
+                );
+                // Append ONLY confirmed posted inline findings (post-dismissal
+                // and post-comment-cap) after publishReviewPullRequest succeeds
+                // so a skipped, failed, dismissed, or overflow finding never
+                // suppresses a peer reviewer's inline comment.
+                const afterDismissal =
+                  publishResolved && publishResolved.length > 0
+                    ? inline.filter(
+                        (f) => !isDismissedFinding(f, publishResolved),
+                      )
+                    : inline;
+                const postedInline = resultFromProduced(
+                  producedReview,
+                  afterDismissal,
+                  diagnostics,
+                ).inline;
+                publishedEntries.push({
+                  reviewer: label,
+                  findings: [...postedInline],
+                });
+                logger.info(`[${label}] ${formatResult(result)}`);
+                finalOutcome = {
+                  name: producedOutcome.name,
+                  ok: true,
+                  result: {
+                    ...result,
+                    summaryBody,
+                    reviewedHeadSha: producedReview.headSha,
+                  },
+                };
+              } catch (err: unknown) {
+                const reason = err instanceof Error ? err.message : String(err);
+                logger.error(`[${label}] review post failed`, {
+                  error: reason,
+                });
+                finalOutcome = {
+                  name: producedOutcome.name,
+                  ok: false,
+                  error: reason,
+                  kind: err instanceof HarnessError ? err.kind : undefined,
+                };
+              }
+            }
+          }
+        }
+
+        outcomeSlots[index] = finalOutcome;
+
+        // Upsert progressive combined summary while other reviewers are still
+        // running, but skip if no active reviewer has completed cleanly/failed
+        // yet (preserving any prior valid summary if every reviewer skips).
+        const hasPending = outcomeSlots.some((o) => o === undefined);
+        const completed = outcomeSlots.filter(
+          (o): o is ReviewerOutcome => o !== undefined,
+        );
+        const hasCompletedRealOutcome = completed.some(
+          (o) =>
+            !o.ok ||
+            (o.result.skipped === undefined &&
+              (!isNotRunSummary(o.result.summary) ||
+                Boolean(o.result.summaryBody))),
+        );
+        if (hasPending && hasCompletedRealOutcome) {
+          const open = await checkPrOpen(sharedOctokit, ref).catch(
+            () => ({ open: true }) as const,
+          );
+          if (open.open) {
+            try {
+              await upsertCombinedSummary(
+                sharedOctokit,
+                ref,
+                renderProgressiveCombinedSummary(inputs, outcomeSlots, ref),
+              );
+            } catch (err: unknown) {
+              logger.warn("Progressive combined summary upsert failed", {
+                reviewer: label,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        }
+      });
+      publishChain = next.catch(() => {});
+      return next;
+    };
+
+    try {
+      await Promise.all(
+        activeCollectors.map(({ index, label, input, collector }) =>
+          produceOne(config, input, label, logger, collector.emit).then(
+            (producedOutcome) => {
+              traceSlots[index] = collector.read();
+              return enqueuePublish(index, label, input, producedOutcome);
+            },
+          ),
         ),
       );
+    } finally {
+      if (mismatchWorkdir) {
+        rmSync(mismatchWorkdir, { recursive: true, force: true });
+      }
     }
-  }
-  const anyHasInline = activeProduced.some(
-    (p) => p.outcome.produced.inline.length > 0,
-  );
-  const refreshResolvedPromise = anyHasInline
-    ? listResolvedLoupeFindings(sharedOctokit, ref).catch((err: unknown) => {
-        logger.debug(
-          "Publish-time resolved-thread refresh failed; using initial snapshot",
-          {
-            error: err instanceof Error ? err.message : String(err),
-          },
+
+    const traces = traceSlots.filter(
+      (t): t is ReviewerTrace => t !== undefined,
+    );
+    try {
+      writeReviewsTraceToSummary(traces);
+    } catch (err) {
+      logger.warn("Could not write the review traces to the step summary", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    outcomes = inputs.map((entry, i) => {
+      const slot = outcomeSlots[i];
+      if (!slot) {
+        return {
+          name: entry.label,
+          ok: false as const,
+          error: "Reviewer completed without an outcome",
+        };
+      }
+      return slot;
+    });
+  } else {
+    // PHASE 1 - produce. All active reviewers run concurrently. Each writes only
+    // into its own collector array, so there is no shared mutable buffer to race
+    // on. Wait for every outcome (success or failure) before deduping or posting:
+    // the trace must reflect the whole run, including reviewers that errored
+    // mid-stream.
+    const produced: {
+      index: number;
+      label: string;
+      input: RunInput;
+      outcome: ProducedOutcome;
+      readTrace: () => ReviewerTrace;
+    }[] = [];
+    let settled: {
+      index: number;
+      label: string;
+      input: RunInput;
+      outcome: ProducedOutcome;
+      readTrace: () => ReviewerTrace;
+    }[];
+    try {
+      settled = await Promise.all(
+        activeCollectors.map(({ index, label, input, collector }) =>
+          produceOne(config, input, label, logger, collector.emit).then(
+            (outcome) => ({
+              index,
+              label,
+              input,
+              outcome,
+              readTrace: collector.read,
+            }),
+          ),
+        ),
+      );
+    } finally {
+      if (mismatchWorkdir) {
+        rmSync(mismatchWorkdir, { recursive: true, force: true });
+      }
+    }
+    for (const s of settled) produced.push(s);
+    const traces = produced.map((r) => r.readTrace());
+
+    // Offline, no model calls: append the captured transcripts to the step
+    // summary after outcomes have completed. No-op unless GITHUB_STEP_SUMMARY is
+    // set (e.g. local runs can point it at a scratch file).
+    try {
+      writeReviewsTraceToSummary(traces);
+    } catch (err) {
+      logger.warn("Could not write the review traces to the step summary", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    // PHASE 2 - deduplicate the union of inline findings across reviewers so the
+    // same reworded claim posts once. Only reviewers that produced non-empty
+    // reviews contribute findings; a single reviewer (or dedup disabled) skips
+    // this and posts exactly as before.
+    const okProduced = produced.filter(
+      (
+        p,
+      ): p is typeof p & { outcome: { ok: true; produced: ProducedReview } } =>
+        p.outcome.ok,
+    );
+    const activeProduced = okProduced.filter((p) => !p.outcome.produced.empty);
+    const shouldDedup = config.crossReviewerDedup && activeProduced.length >= 2;
+    const deduped = shouldDedup
+      ? dedupeFindings(
+          activeProduced.map((p) => ({
+            reviewer: p.label,
+            findings: [...p.outcome.produced.inline],
+          })) as ReviewerFindings[],
+        )
+      : undefined;
+    const suppressedBy = new Map<string, number>();
+    if (deduped) {
+      for (const d of deduped) suppressedBy.set(d.reviewer, d.suppressed);
+      logger.info("Cross-reviewer dedupe", {
+        reviewers: deduped.map((d) => ({
+          reviewer: d.reviewer,
+          inline: d.inline.length,
+          suppressed: d.suppressed,
+        })),
+      });
+    }
+
+    // PHASE 3 - publish. Gate once per distinct reviewed headSha across all
+    // active (non-empty) reviewers before posting (proven in
+    // formal/review-publish/Spec.tla: per-reviewer checks allow a push between
+    // reviewer A and B to skip A's deduped winner while B posts without the
+    // finding). Also refresh resolved threads once when any reviewer has inline
+    // findings so threads a human resolved mid-run are suppressed at publish
+    // time without repeating the query per reviewer.
+    const publishableBySha = new Map<
+      string,
+      Promise<
+        | { readonly publishable: true }
+        | { readonly publishable: false; readonly reason: SkipReason }
+      >
+    >();
+    for (const p of activeProduced) {
+      const sha = p.outcome.produced.headSha;
+      if (!publishableBySha.has(sha)) {
+        publishableBySha.set(
+          sha,
+          checkPublishable(sharedOctokit, ref, sha).catch(
+            () => ({ publishable: true }) as const,
+          ),
         );
-        return prefetchedResolved;
-      })
-    : Promise.resolve(prefetchedResolved);
-
-  const publishVerdicts = new Map<
-    string,
-    | { readonly publishable: true }
-    | { readonly publishable: false; readonly reason: SkipReason }
-  >();
-  const [, publishResolved] = await Promise.all([
-    Promise.all(
-      [...publishableBySha.entries()].map(async ([sha, promise]) => {
-        publishVerdicts.set(sha, await promise);
-      }),
-    ),
-    refreshResolvedPromise,
-  ]);
-
-  const outcomes = await Promise.all(
-    produced.map(async (p): Promise<ReviewerOutcome> => {
-      if (!p.outcome.ok) {
-        return {
-          name: p.outcome.name,
-          ok: false,
-          error: p.outcome.error,
-          kind: p.outcome.kind,
-        };
       }
-      const producedReview = p.outcome.produced;
-      if (producedReview.empty) {
-        return {
-          name: p.outcome.name,
-          ok: true,
-          result: resultFromProduced(producedReview),
-        };
-      }
-      const inline: readonly Finding[] = deduped
-        ? (deduped.find((d) => d.reviewer === p.label)?.inline ??
-          producedReview.inline)
-        : producedReview.inline;
-      const suppressed = suppressedBy.get(p.label) ?? 0;
-      const diagnostics: ReviewDiagnostics = {
-        ...producedReview.diagnostics,
-        crossReviewerDropped: suppressed,
-      };
-      const result = resultFromProduced(producedReview, inline, diagnostics);
-      const publishable =
-        publishVerdicts.get(producedReview.headSha) ??
-        (await checkPublishable(
-          sharedOctokit,
-          ref,
-          producedReview.headSha,
-        ).catch(() => ({ publishable: true }) as const));
-      if (!publishable.publishable) {
-        logger.warn(`[${p.label}] skipping publish — PR no longer safe`, {
-          reason: publishable.reason,
-        });
-        return {
-          name: p.outcome.name,
-          ok: true,
-          result: { ...result, skipped: { reason: publishable.reason } },
-        };
-      }
-      const publishInput: RunInput = {
-        ...p.input,
-        prefetchedResolved: publishResolved,
-      };
-      return publishReviewPullRequest(
-        publishInput,
-        producedReview,
-        inline,
-        diagnostics,
-      )
-        .then((summaryBody) => {
-          logger.info(`[${p.label}] ${formatResult(result)}`);
-          return {
-            name: p.outcome.name,
-            ok: true as const,
-            result: {
-              ...result,
-              summaryBody,
-              reviewedHeadSha: producedReview.headSha,
+    }
+    const anyHasInline = activeProduced.some(
+      (p) => p.outcome.produced.inline.length > 0,
+    );
+    const refreshResolvedPromise = anyHasInline
+      ? listResolvedLoupeFindings(sharedOctokit, ref).catch((err: unknown) => {
+          logger.debug(
+            "Publish-time resolved-thread refresh failed; using initial snapshot",
+            {
+              error: err instanceof Error ? err.message : String(err),
             },
-          };
+          );
+          return prefetchedResolved;
         })
-        .catch((err: unknown) => {
-          // Publishing failed after a successful produce. Report it as a failed
-          // outcome so the combined summary surfaces it, without re-running the
-          // reviewer (the model calls already succeeded).
-          const reason = err instanceof Error ? err.message : String(err);
-          logger.error(`[${p.label}] review post failed`, {
-            error: reason,
-          });
-          return {
-            name: p.outcome.name,
-            ok: false as const,
-            error: reason,
-            kind: err instanceof HarnessError ? err.kind : undefined,
+      : Promise.resolve(prefetchedResolved);
+
+    const publishVerdicts = new Map<
+      string,
+      | { readonly publishable: true }
+      | { readonly publishable: false; readonly reason: SkipReason }
+    >();
+    const [, publishResolved] = await Promise.all([
+      Promise.all(
+        [...publishableBySha.entries()].map(async ([sha, promise]) => {
+          publishVerdicts.set(sha, await promise);
+        }),
+      ),
+      refreshResolvedPromise,
+    ]);
+
+    const activeOutcomes = await Promise.all(
+      produced.map(
+        async (p): Promise<{ index: number; outcome: ReviewerOutcome }> => {
+          if (!p.outcome.ok) {
+            return {
+              index: p.index,
+              outcome: {
+                name: p.outcome.name,
+                ok: false,
+                error: p.outcome.error,
+                kind: p.outcome.kind,
+              },
+            };
+          }
+          const producedReview = p.outcome.produced;
+          if (producedReview.empty) {
+            return {
+              index: p.index,
+              outcome: {
+                name: p.outcome.name,
+                ok: true,
+                result: resultFromProduced(producedReview),
+              },
+            };
+          }
+          const inline: readonly Finding[] = deduped
+            ? (deduped.find((d) => d.reviewer === p.label)?.inline ??
+              producedReview.inline)
+            : producedReview.inline;
+          const suppressed = suppressedBy.get(p.label) ?? 0;
+          const diagnostics: ReviewDiagnostics = {
+            ...producedReview.diagnostics,
+            crossReviewerDropped: suppressed,
           };
-        });
-    }),
-  );
+          const result = resultFromProduced(
+            producedReview,
+            inline,
+            diagnostics,
+          );
+          const publishable =
+            publishVerdicts.get(producedReview.headSha) ??
+            (await checkPublishable(
+              sharedOctokit,
+              ref,
+              producedReview.headSha,
+            ).catch(() => ({ publishable: true }) as const));
+          if (!publishable.publishable) {
+            logger.warn(`[${p.label}] skipping publish - PR no longer safe`, {
+              reason: publishable.reason,
+            });
+            return {
+              index: p.index,
+              outcome: {
+                name: p.outcome.name,
+                ok: true,
+                result: { ...result, skipped: { reason: publishable.reason } },
+              },
+            };
+          }
+          const publishInput: RunInput = {
+            ...p.input,
+            prefetchedResolved: publishResolved,
+          };
+          return publishReviewPullRequest(
+            publishInput,
+            producedReview,
+            inline,
+            diagnostics,
+          )
+            .then((summaryBody) => {
+              logger.info(`[${p.label}] ${formatResult(result)}`);
+              return {
+                index: p.index,
+                outcome: {
+                  name: p.outcome.name,
+                  ok: true as const,
+                  result: {
+                    ...result,
+                    summaryBody,
+                    reviewedHeadSha: producedReview.headSha,
+                  },
+                },
+              };
+            })
+            .catch((err: unknown) => {
+              // Publishing failed after a successful produce. Report it as a failed
+              // outcome so the combined summary surfaces it, without re-running the
+              // reviewer (the model calls already succeeded).
+              const reason = err instanceof Error ? err.message : String(err);
+              logger.error(`[${p.label}] review post failed`, {
+                error: reason,
+              });
+              return {
+                index: p.index,
+                outcome: {
+                  name: p.outcome.name,
+                  ok: false as const,
+                  error: reason,
+                  kind: err instanceof HarnessError ? err.kind : undefined,
+                },
+              };
+            });
+        },
+      ),
+    );
+
+    const outcomeByIndex = new Map<number, ReviewerOutcome>(preSkippedOutcomes);
+    for (const { index, outcome } of activeOutcomes) {
+      outcomeByIndex.set(index, outcome);
+    }
+    outcomes = inputs.map((entry, i) => {
+      const slot = outcomeByIndex.get(i);
+      if (!slot) {
+        return {
+          name: entry.label,
+          ok: false as const,
+          error: "Reviewer completed without an outcome",
+        };
+      }
+      return slot;
+    });
+  }
 
   // Preserve the prior valid combined summary when every non-empty reviewer in
   // this run was skipped (e.g. head moved while reviewers ran); overwriting it
@@ -893,9 +1374,7 @@ export async function runReviews(
     outcomes.every(
       (o) =>
         o.ok &&
-        (o.result.skipped !== undefined ||
-          o.result.summary.startsWith("No changed files in scope") ||
-          o.result.summary.startsWith("No in-scope changes since")),
+        (o.result.skipped !== undefined || isNotRunSummary(o.result.summary)),
     );
   if (allNonEmptySkipped) {
     logger.warn(

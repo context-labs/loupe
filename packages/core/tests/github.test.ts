@@ -2339,4 +2339,119 @@ describe("readable summary formatting & overview table", () => {
     expect(body).not.toContain("| Reviewer |");
     expect(body).not.toContain("@loupe fix");
   });
+
+  it("preserves prior completed reviewer section across progressive Running updates and subsequent head-moved skips", async () => {
+    const priorCombined = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "🔴 1",
+            scope: "3 files",
+            takeaway: "Prior code blocker.",
+            sha: sha1,
+            blockers: 1,
+            clean: false,
+          },
+          content: `### code · 🔴 1 · 3 files\n\nPrior code blocker.\n\n${encodeSummaryRow({ verdict: "🔴 1", scope: "3 files", takeaway: "Prior code blocker.", sha: sha1, blockers: 1, clean: false })}\n<!-- loupe:summary:code sha=${sha1} -->`,
+        },
+        {
+          reviewer: "security",
+          row: {
+            verdict: "🟡 1",
+            scope: "3 files",
+            takeaway: "Prior security warning.",
+            sha: sha1,
+            warnings: 1,
+            clean: false,
+          },
+          content: `### security · 🟡 1 · 3 files\n\nPrior security warning.\n\n${encodeSummaryRow({ verdict: "🟡 1", scope: "3 files", takeaway: "Prior security warning.", sha: sha1, warnings: 1, clean: false })}\n<!-- loupe:summary:security sha=${sha1} -->`,
+        },
+      ],
+      ref,
+    );
+
+    // Progressive update: code finished on sha2, security is still pending.
+    const progressive = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "3 files",
+            takeaway: "Clean on sha2.",
+            sha: sha2,
+            clean: true,
+          },
+          content: `#### **code** · 3 files\n\nClean on sha2.\n\n${encodeSummaryRow({ verdict: "✅ No issues", scope: "3 files", takeaway: "Clean on sha2.", sha: sha2, clean: true })}\n<!-- loupe:summary:code sha=${sha2} -->`,
+        },
+        {
+          reviewer: "security",
+          row: {
+            verdict: "⏳ Running",
+            scope: "-",
+            takeaway: "In progress...",
+            running: true,
+          },
+          content: `⏳ **security**: reviewing...\n\n${encodeSummaryRow({ verdict: "⏳ Running", scope: "-", takeaway: "In progress...", running: true })}\n<!-- loupe:stub:pending -->`,
+        },
+      ],
+      ref,
+    );
+
+    api = octokit({
+      issueComments: [
+        {
+          id: 42,
+          body: `${priorCombined}\n\n<!-- loupe:summary:combined -->`,
+          user: bot,
+        },
+      ],
+    });
+    await upsertCombinedSummary(api as never, ref, progressive);
+    const afterProgressive = (
+      api.issues.updateComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+    // Prior completed security findings stay visible instead of being wiped by Running.
+    expect(afterProgressive).toContain("Prior security warning.");
+    expect(afterProgressive).not.toContain("⏳ Running");
+
+    // Next, security skips due to head-moved: prior security findings are STILL preserved.
+    const finalSkipped = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "3 files",
+            takeaway: "Clean on sha2.",
+            sha: sha2,
+            clean: true,
+          },
+          content: `#### **code** · 3 files\n\nClean on sha2.\n\n${encodeSummaryRow({ verdict: "✅ No issues", scope: "3 files", takeaway: "Clean on sha2.", sha: sha2, clean: true })}\n<!-- loupe:summary:code sha=${sha2} -->`,
+        },
+        {
+          reviewer: "security",
+          row: {
+            verdict: "⏸️ Skipped",
+            scope: "Head moved",
+            takeaway: "Head moved before publishing",
+            skipped: true,
+          },
+          content: `⏸️ **security** (skipped): the PR head moved before loupe could publish.\n\n${encodeSummaryRow({ verdict: "⏸️ Skipped", scope: "Head moved", takeaway: "Head moved before publishing", skipped: true })}\n<!-- loupe:stub:skipped -->`,
+        },
+      ],
+      ref,
+    );
+    api = octokit({
+      issueComments: [{ id: 42, body: afterProgressive, user: bot }],
+    });
+    await upsertCombinedSummary(api as never, ref, finalSkipped);
+    const afterSkip = (
+      api.issues.updateComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+    expect(afterSkip).toContain("Prior security warning.");
+    expect(afterSkip).toContain("> ℹ️ Not updated in this run.");
+    expect(afterSkip).not.toContain("⏳ Running");
+  });
 });

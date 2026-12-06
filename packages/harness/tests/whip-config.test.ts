@@ -205,3 +205,44 @@ describe("shouldRetryWithoutSystemFile", () => {
     );
   });
 });
+
+describe("buildClaudeArgs and buildCodexArgs readOnly mode", () => {
+  it("defaults claude to plan mode and switches to acceptEdits when readOnly is false", () => {
+    const roArgs = buildClaudeArgs({ systemPrompt: "review" });
+    expect(roArgs).toContain("plan");
+    expect(roArgs).not.toContain("acceptEdits");
+
+    const rwArgs = buildClaudeArgs({
+      systemPrompt: "fix",
+      readOnly: false,
+      model: "claude-sonnet",
+      reasoning: "high",
+    });
+    expect(rwArgs).toContain("acceptEdits");
+    expect(rwArgs).not.toContain("plan");
+    expect(rwArgs).toContain("--model");
+    expect(rwArgs).toContain("--effort");
+  });
+
+  it("keeps codex read-only by default and passes -s workspace-write when readOnly is false", () => {
+    const roArgs = buildCodexArgs({ model: "gpt-6.2-sol" });
+    expect(roArgs).not.toContain("-s");
+    expect(roArgs).not.toContain("workspace-write");
+
+    const rwArgs = buildCodexArgs({
+      model: "gpt-6.2-sol",
+      reasoning: "high",
+      readOnly: false,
+    });
+    expect(rwArgs).toEqual([
+      "exec",
+      "-s",
+      "workspace-write",
+      "--model",
+      "gpt-6.2-sol",
+      "-c",
+      "model_reasoning_effort=high",
+      "-",
+    ]);
+  });
+});

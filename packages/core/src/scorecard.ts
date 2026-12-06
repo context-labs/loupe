@@ -66,6 +66,7 @@ export type HarvestedFinding = {
 export type HarvestedPrSummary = {
   readonly number: number;
   readonly title: string;
+  readonly body?: string;
   readonly url: string;
   readonly state: HarvestPrState;
   readonly createdAt: string;
@@ -148,6 +149,8 @@ export type ScorecardReport = {
 export type ReplayDatasetEntry = {
   readonly pr: number;
   readonly url: string;
+  readonly prTitle?: string;
+  readonly prDescription?: string;
   readonly baseSha: string;
   readonly headSha: string;
   readonly reviewer: string;
@@ -901,6 +904,8 @@ export function buildReplayDatasetJsonl(
       const entry: ReplayDatasetEntry = {
         pr: finding.prNumber,
         url: finding.url || pr.url,
+        ...(pr.title ? { prTitle: pr.title } : {}),
+        ...(pr.body !== undefined ? { prDescription: pr.body } : {}),
         baseSha: finding.baseSha || pr.baseSha,
         headSha: finding.sha || finding.headSha || pr.headSha,
         reviewer: finding.reviewer,
@@ -968,6 +973,7 @@ type HarvestThreadCommentsPage = {
 type GraphqlPullRequestNode = {
   readonly number: number;
   readonly title: string;
+  readonly body?: string | null;
   readonly url: string;
   readonly state: HarvestPrState;
   readonly createdAt: string;
@@ -1052,6 +1058,7 @@ query LoupeScorecardPrs(
       nodes {
         number
         title
+        body
         url
         state
         createdAt
@@ -1569,6 +1576,7 @@ export async function harvestPullRequestOutcomes(
       results.push({
         number: pr.number,
         title: pr.title,
+        ...(pr.body !== undefined && pr.body !== null ? { body: pr.body } : {}),
         url: pr.url,
         state: pr.state,
         createdAt: pr.createdAt,

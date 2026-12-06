@@ -337,4 +337,45 @@ describe("precedentsFile and skipTitlePatterns", () => {
     expect(() => loadSettings(invalid)).toThrow(/invalid regex pattern/i);
     expect(() => loadReviewers(invalid)).toThrow(/invalid regex pattern/i);
   });
+
+  it("parses and validates per-reviewer skipTitlePatterns, onlyTitlePatterns, and top-level streamingPublication", () => {
+    const valid = config({
+      streamingPublication: true,
+      reviewers: [
+        {
+          name: "code",
+          prompt: "x",
+          skipTitlePatterns: ["^Promote development to main"],
+        },
+        {
+          name: "rollout-separation",
+          prompt: "y",
+          onlyTitlePatterns: ["^Promote development to main", "^release:"],
+        },
+      ],
+    });
+    expect(loadSettings(valid).streamingPublication).toBe(true);
+    const [code, rollout] = loadReviewers(valid);
+    expect(code?.skipTitlePatterns).toEqual(["^Promote development to main"]);
+    expect(code?.onlyTitlePatterns).toBeUndefined();
+    expect(rollout?.skipTitlePatterns).toBeUndefined();
+    expect(rollout?.onlyTitlePatterns).toEqual([
+      "^Promote development to main",
+      "^release:",
+    ]);
+
+    const invalidSkip = config({
+      reviewers: [
+        { name: "code", prompt: "x", skipTitlePatterns: ["[unclosed"] },
+      ],
+    });
+    expect(() => loadReviewers(invalidSkip)).toThrow(/invalid regex pattern/i);
+
+    const invalidOnly = config({
+      reviewers: [
+        { name: "code", prompt: "x", onlyTitlePatterns: ["(unclosed"] },
+      ],
+    });
+    expect(() => loadReviewers(invalidOnly)).toThrow(/invalid regex pattern/i);
+  });
 });

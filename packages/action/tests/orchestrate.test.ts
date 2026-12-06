@@ -21,10 +21,29 @@ const publishCalls: {
   inline: readonly Finding[];
   diagnostics: ReviewDiagnostics;
 }[] = [];
+const summaryCalls: string[] = [];
+let produceHook: ((name: string) => Promise<void>) | undefined;
+let publishHook: ((name: string) => Promise<void>) | undefined;
+let checkPublishableScript:
+  | (() => Promise<
+      | { readonly publishable: true }
+      | {
+          readonly publishable: false;
+          readonly reason: "head-moved" | "closed" | "merged";
+        }
+    >)
+  | undefined;
+let checkPrOpenScript:
+  | (() => Promise<
+      | { readonly open: true }
+      | { readonly open: false; readonly reason: "closed" | "merged" }
+    >)
+  | undefined;
 
 const mockProduce = vi.fn(async (input: RunInput): Promise<ProducedReview> => {
   const name = input.reviewerName ?? "default";
   producedCalls.push({ label: name, input });
+  if (produceHook) await produceHook(name);
   const inline = findingsScript[name] ?? [];
   const clean: ReviewDiagnostics = {
     mode: "agentic",
@@ -52,6 +71,9 @@ const mockProduce = vi.fn(async (input: RunInput): Promise<ProducedReview> => {
     inline,
     uncertain: [],
     overflow: [],
+    ...(input.maxComments !== undefined
+      ? { commentCap: input.maxComments }
+      : {}),
     dropped: [],
     diagnostics: clean,
     headSha: "b".repeat(40),
@@ -67,8 +89,10 @@ const mockPublish = vi.fn(
     inline: readonly Finding[],
     diagnostics: ReviewDiagnostics,
   ): Promise<string> => {
+    const reviewer = input.reviewerName ?? "default";
+    if (publishHook) await publishHook(reviewer);
     publishCalls.push({
-      reviewer: input.reviewerName ?? "default",
+      reviewer,
       inline,
       diagnostics,
     });
@@ -84,15 +108,21 @@ vi.mock("../src/run", () => ({
     p: ProducedReview,
     inline: readonly Finding[] = p.inline,
     d: ReviewDiagnostics = p.diagnostics,
-  ) => ({
-    inlineCount: inline.length,
-    droppedCount: p.dropped.length,
-    requestedChanges: [...inline].some((f) => f.severity === "blocker"),
-    summary: p.review.summary,
-    inline,
-    dropped: p.dropped,
-    diagnostics: d,
-  }),
+  ) => {
+    const cap = p.commentCap ?? 10;
+    const cappedInline = inline.slice(0, cap);
+    const overflow = inline.slice(cap);
+    return {
+      inlineCount: cappedInline.length,
+      droppedCount: p.dropped.length,
+      requestedChanges: [...inline].some((f) => f.severity === "blocker"),
+      summary: p.review.summary,
+      inline: cappedInline,
+      overflow,
+      dropped: p.dropped,
+      diagnostics: { ...d, cappedDropped: overflow.length },
+    };
+  },
   formatResult: () => "formatted",
 }));
 
@@ -102,7 +132,19 @@ const core = (await vi.importActual("@loupe/core")) as Record<string, unknown>;
 let mockPullTitle: string | undefined;
 let mockPullFiles: string[] = ["svc/billing.ts"];
 const mockPostIssueComment = vi.fn(async () => {});
-const mockUpsertCombinedSummary = vi.fn(async () => {});
+const mockUpsertCombinedSummary = vi.fn(
+  async (_octokit: unknown, _ref: unknown, body: string) => {
+    summaryCalls.push(body);
+  },
+);
+const mockCheckPublishable = vi.fn(async () =>
+  checkPublishableScript
+    ? checkPublishableScript()
+    : ({ publishable: true } as const),
+);
+const mockCheckPrOpen = vi.fn(async () =>
+  checkPrOpenScript ? checkPrOpenScript() : ({ open: true } as const),
+);
 vi.mock("@loupe/core", () => ({
   ...core,
   makeOctokit: () => ({}),
@@ -116,6 +158,8 @@ vi.mock("@loupe/core", () => ({
       files: mockPullFiles.map((path) => ({ path, patch: "@@ -1 +1 @@\n+x" })),
     };
   }),
+  checkPublishable: mockCheckPublishable,
+  checkPrOpen: mockCheckPrOpen,
   postIssueComment: mockPostIssueComment,
   upsertCombinedSummary: mockUpsertCombinedSummary,
 }));
@@ -160,7 +204,14 @@ function baseConfig(
   } as unknown as Config;
 }
 
-function writeConfig(reviewers: { name: string }[]): string {
+function writeConfig(
+  reviewers: {
+    name: string;
+    skipTitlePatterns?: string[];
+    onlyTitlePatterns?: string[];
+    maxComments?: number;
+  }[],
+): string {
   const dir = mkdtempSync(join(tmpdir(), "loupe-orch-"));
   writeFileSync(join(dir, ".loupe.json"), JSON.stringify({ reviewers }));
   return join(dir, ".loupe.json");
@@ -178,9 +229,17 @@ logger.child.mockReturnValue(logger);
 function reset() {
   producedCalls.length = 0;
   publishCalls.length = 0;
+  summaryCalls.length = 0;
+  produceHook = undefined;
+  publishHook = undefined;
+  checkPublishableScript = undefined;
+  checkPrOpenScript = undefined;
   mockPullTitle = undefined;
+  mockPullFiles = ["svc/billing.ts"];
   mockProduce.mockClear();
   mockPublish.mockClear();
+  mockCheckPublishable.mockClear();
+  mockCheckPrOpen.mockClear();
   mockPostIssueComment.mockClear();
   mockUpsertCombinedSummary.mockClear();
 }
@@ -387,6 +446,458 @@ describe("runReviews skipTitlePatterns fast-skip and precedents wiring", () => {
 
     expect(producedCalls).toHaveLength(1);
     expect(producedCalls[0]?.input.precedentsText).toBeUndefined();
+  });
+});
+
+describe("runReviews per-reviewer skipTitlePatterns and onlyTitlePatterns", () => {
+  it("selectively skips reviewers by title rule while letting matching reviewers run", async () => {
+    reset();
+    mockPullTitle = "Promote development to main";
+    findingsScript = { "rollout-separation": [] };
+    const path = writeConfig([
+      { name: "code", skipTitlePatterns: ["^Promote development to main"] },
+      { name: "docs", onlyTitlePatterns: ["^docs:"] },
+      {
+        name: "rollout-separation",
+        onlyTitlePatterns: ["^Promote development to main"],
+      },
+    ]);
+
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(producedCalls.map((c) => c.label)).toEqual(["rollout-separation"]);
+    expect(publishCalls.map((c) => c.reviewer)).toEqual(["rollout-separation"]);
+    expect(outcomes).toHaveLength(3);
+    expect(outcomes.map((o) => o.name)).toEqual([
+      "code",
+      "docs",
+      "rollout-separation",
+    ]);
+    for (const skippedName of ["code", "docs"]) {
+      const o = outcomes.find((x) => x.name === skippedName)!;
+      expect(o.ok).toBe(true);
+      if (o.ok) {
+        expect(o.result.summary).toBe("Skipped by title rule.");
+        expect(o.result.summaryBody).toBeUndefined();
+      }
+    }
+    const rollout = outcomes.find((x) => x.name === "rollout-separation")!;
+    expect(rollout.ok).toBe(true);
+    if (rollout.ok) {
+      expect(rollout.result.summaryBody).toBe(
+        "summary body rollout-separation",
+      );
+    }
+    expect(summaryCalls).toHaveLength(1);
+    expect(summaryCalls[0]).toContain("`code` (Skipped by title rule.)");
+    expect(summaryCalls[0]).toContain("`docs` (Skipped by title rule.)");
+  });
+
+  it("returns immediately with zero harness or summary calls when every reviewer is skipped by title rules", async () => {
+    reset();
+    mockPullTitle = "chore: routine sync";
+    const path = writeConfig([
+      { name: "code", skipTitlePatterns: ["^chore:"] },
+      { name: "release", onlyTitlePatterns: ["^release:"] },
+    ]);
+
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(mockProduce).not.toHaveBeenCalled();
+    expect(mockPublish).not.toHaveBeenCalled();
+    expect(mockUpsertCombinedSummary).not.toHaveBeenCalled();
+    expect(outcomes.map((o) => (o.ok ? o.result.summary : ""))).toEqual([
+      "Skipped by title rule.",
+      "Skipped by title rule.",
+    ]);
+  });
+
+  it("runs all reviewers when full: true overrides per-reviewer title rules", async () => {
+    reset();
+    mockPullTitle = "Promote development to main";
+    findingsScript = { code: [], "rollout-separation": [] };
+    const path = writeConfig([
+      { name: "code", skipTitlePatterns: ["^Promote development to main"] },
+      { name: "rollout-separation", onlyTitlePatterns: ["^never-match$"] },
+    ]);
+
+    const outcomes = await runReviews(baseConfig(path, true), logger as any, {
+      full: true,
+    });
+
+    expect(producedCalls.map((c) => c.label)).toEqual([
+      "code",
+      "rollout-separation",
+    ]);
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true]);
+  });
+
+  it("ignores per-reviewer title rules when the PR modifies the Loupe config file", async () => {
+    reset();
+    mockPullTitle = "feat: sneaky self-skip";
+    findingsScript = { code: [], security: [] };
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-per-title-"));
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        reviewers: [
+          { name: "code", skipTitlePatterns: [".*"] },
+          { name: "security", onlyTitlePatterns: ["^never-match$"] },
+        ],
+      }),
+    );
+    mockPullFiles = ["svc/billing.ts", ".loupe.json"];
+
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+    };
+    const outcomes = await runReviews(cfg, logger as any);
+
+    expect(producedCalls.map((c) => c.label)).toEqual(["code", "security"]);
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true]);
+  });
+});
+
+describe("runReviews streamingPublication mode", () => {
+  it("publishes fast reviewer before slow reviewer finishes, deduplicates slow against published findings, and removes all pending rows in final summary", async () => {
+    reset();
+    mockPullTitle = "feat: streaming test";
+    findingsScript = {
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          42,
+          "blocker",
+          "concurrent index build will fail on existing duplicates",
+        ),
+      ],
+      tests: [
+        f(
+          "svc/billing.ts",
+          43,
+          "warning",
+          "the unique index will error if rows already exist",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    const timeline: string[] = [];
+    produceHook = async (name) => {
+      timeline.push(`produce:start:${name}`);
+      if (name === "tests") {
+        await slowGate;
+      }
+      timeline.push(`produce:done:${name}`);
+    };
+    publishHook = async (name) => {
+      timeline.push(`publish:${name}`);
+      if (name === "backend-critical") {
+        fastPublished();
+      }
+    };
+
+    const path = writeConfig([{ name: "backend-critical" }, { name: "tests" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    // Wait for progressive summary upsert triggered after fast publish.
+    await vi.waitFor(() => {
+      expect(summaryCalls).toHaveLength(1);
+    });
+
+    // Fast reviewer already published and posted progressive summary BEFORE slow finished producing.
+    expect(timeline).toContain("publish:backend-critical");
+    expect(timeline).not.toContain("produce:done:tests");
+    expect(summaryCalls[0]).toContain("⏳ Running");
+    expect(summaryCalls[0]).toContain("**tests**");
+
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true]);
+    expect(timeline.indexOf("publish:backend-critical")).toBeLessThan(
+      timeline.indexOf("produce:done:tests"),
+    );
+
+    const backend = publishCalls.find(
+      (c) => c.reviewer === "backend-critical",
+    )!;
+    const testsPublish = publishCalls.find((c) => c.reviewer === "tests")!;
+    expect(backend.inline).toHaveLength(1);
+    expect(backend.diagnostics.crossReviewerDropped).toBe(0);
+    expect(testsPublish.inline).toHaveLength(0);
+    expect(testsPublish.diagnostics.crossReviewerDropped).toBe(1);
+
+    // Final summary must have zero pending rows.
+    expect(summaryCalls).toHaveLength(2);
+    expect(summaryCalls[1]).not.toContain("⏳ Running");
+    expect(summaryCalls[1]).not.toContain("loupe:stub:pending");
+  });
+
+  it("does not poison publishedEntries when a fast reviewer skips on head-moved", async () => {
+    reset();
+    mockPullTitle = "feat: head move isolation";
+    findingsScript = {
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          42,
+          "blocker",
+          "concurrent index build will fail on existing duplicates",
+        ),
+      ],
+      tests: [
+        f(
+          "svc/billing.ts",
+          43,
+          "warning",
+          "the unique index will error if rows already exist",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastChecked!: () => void;
+    const fastCheckedReady = new Promise<void>((resolve) => {
+      fastChecked = resolve;
+    });
+
+    let publishCheckCount = 0;
+    checkPublishableScript = async () => {
+      publishCheckCount++;
+      if (publishCheckCount === 1) {
+        fastChecked();
+        return { publishable: false, reason: "head-moved" } as const;
+      }
+      return { publishable: true } as const;
+    };
+
+    produceHook = async (name) => {
+      if (name === "tests") await slowGate;
+    };
+
+    const path = writeConfig([{ name: "backend-critical" }, { name: "tests" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastCheckedReady;
+    // Allow microtasks to settle so any erroneous progressive upsert would happen.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(summaryCalls).toHaveLength(0);
+
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(outcomes).toHaveLength(2);
+    const fastOutcome = outcomes[0]!;
+    expect(fastOutcome.ok && fastOutcome.result.skipped?.reason).toBe(
+      "head-moved",
+    );
+
+    // Fast reviewer was skipped, so slow reviewer must keep its finding intact.
+    expect(publishCalls.map((c) => c.reviewer)).toEqual(["tests"]);
+    expect(publishCalls[0]!.inline).toHaveLength(1);
+    expect(publishCalls[0]!.diagnostics.crossReviewerDropped).toBe(0);
+
+    // Final summary posted once with zero pending rows.
+    expect(summaryCalls).toHaveLength(1);
+    expect(summaryCalls[0]).not.toContain("⏳ Running");
+  });
+
+  it("preserves prior valid summary when all reviewers skip on head-moved in streaming mode", async () => {
+    reset();
+    mockPullTitle = "feat: all skipped";
+    findingsScript = {
+      "backend-critical": [f("svc/billing.ts", 42, "blocker", "bug")],
+      tests: [f("svc/billing.ts", 43, "warning", "bug")],
+    };
+    checkPublishableScript = async () =>
+      ({ publishable: false, reason: "head-moved" }) as const;
+
+    const path = writeConfig([{ name: "backend-critical" }, { name: "tests" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const outcomes = await runReviews(cfg, logger as any);
+
+    expect(publishCalls).toHaveLength(0);
+    expect(summaryCalls).toHaveLength(0);
+    expect(
+      outcomes.every((o) => o.ok && o.result.skipped?.reason === "head-moved"),
+    ).toBe(true);
+  });
+
+  it("streaming dedup only uses post-cap published inline findings so overflow never suppresses a peer", async () => {
+    reset();
+    mockPullTitle = "feat: streaming cap pool";
+    // Fast reviewer has 2 findings with commentCap=1: blocker stays inline, warning moves to overflow.
+    // Slow reviewer raises the same warning -> must NOT be suppressed by fast reviewer's overflow finding.
+    findingsScript = {
+      "backend-critical": [
+        f("svc/billing.ts", 10, "blocker", "Missing idempotency key on charge"),
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "Unchecked timeout value allows zero-ms deadline",
+        ),
+      ],
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "Unchecked timeout value allows zero-ms deadline",
+        ),
+      ],
+    };
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    produceHook = async (name) => {
+      if (name === "tests") await slowGate;
+    };
+
+    const path = writeConfig([
+      { name: "backend-critical", maxComments: 1 },
+      { name: "tests" },
+    ]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await new Promise((r) => setTimeout(r, 20));
+    releaseSlow();
+    await runPromise;
+
+    const slowPub = publishCalls.find((c) => c.reviewer === "tests");
+    expect(slowPub).toBeDefined();
+    expect(slowPub!.inline).toHaveLength(1);
+    expect(slowPub!.diagnostics.crossReviewerDropped).toBe(0);
+  });
+
+  it("suppresses a slower blocker when a fast reviewer already published a matching warning (no duplicate post)", async () => {
+    reset();
+    mockPullTitle = "feat: streaming no rep migration";
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") {
+        await slowGate;
+      }
+    };
+    publishHook = async (name) => {
+      if (name === "tests") {
+        fastPublished();
+      }
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true]);
+    const fastPub = publishCalls.find((c) => c.reviewer === "tests")!;
+    const slowPub = publishCalls.find(
+      (c) => c.reviewer === "backend-critical",
+    )!;
+    expect(fastPub.inline).toHaveLength(1);
+    expect(fastPub.inline[0]!.severity).toBe("warning");
+    expect(fastPub.diagnostics.crossReviewerDropped).toBe(0);
+    // Slow reviewer's matching blocker must be suppressed, posting 0 duplicates.
+    expect(slowPub.inline).toHaveLength(0);
+    expect(slowPub.diagnostics.crossReviewerDropped).toBe(1);
+  });
+
+  it("ignores PR-head precedents and incidentMemory when the PR modifies .loupe.json", async () => {
+    reset();
+    mockPullTitle = "chore: tweak loupe config";
+    mockPullFiles = [".loupe.json", "src/a.ts"];
+    const dir = mkdtempSync(join(tmpdir(), "loupe-policy-cfg-"));
+    writeFileSync(join(dir, "precedents.md"), "## P1\nRule text\n");
+    writeFileSync(join(dir, "incidents.md"), "## INC-1\nIncident text\n");
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        precedentsFile: "precedents.md",
+        incidentMemoryFile: "incidents.md",
+        reviewers: [{ name: "code" }],
+      }),
+    );
+
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+      precedentsFile: "precedents.md",
+      precedentsText: "## P1\nRule text\n",
+      incidentMemoryFile: "incidents.md",
+      incidentMemoryText: "## INC-1\nIncident text\n",
+    };
+
+    await runReviews(cfg, logger as any);
+    expect(producedCalls).toHaveLength(1);
+    expect(producedCalls[0]?.input.precedentsText).toBeUndefined();
+    expect(producedCalls[0]?.input.incidentMemoryText).toBeUndefined();
   });
 });
 

@@ -403,6 +403,46 @@ export function dedupeFindings(
 }
 
 /**
+ * Suppress candidate findings that match any finding already published by an
+ * earlier reviewer in streaming publication mode. Unlike {@link dedupeFindings},
+ * ownership never migrates to a later higher-severity or specialized finding:
+ * once a matching finding is already published on the PR, later duplicates are
+ * dropped so no duplicate inline comment is posted.
+ */
+export function suppressPublishedDuplicates(
+  candidate: readonly Finding[],
+  published: readonly ReviewerFindings[],
+  proximity = DEDUPE_PROXIMITY,
+): { readonly inline: Finding[]; readonly suppressed: number } {
+  const publishedByPath = new Map<string, Finding[]>();
+  for (const entry of published) {
+    for (const finding of entry.findings) {
+      const list = publishedByPath.get(finding.path);
+      if (list) list.push(finding);
+      else publishedByPath.set(finding.path, [finding]);
+    }
+  }
+
+  const inline: Finding[] = [];
+  let suppressed = 0;
+  for (const finding of candidate) {
+    const peers = publishedByPath.get(finding.path);
+    const isDuplicate =
+      peers !== undefined &&
+      peers.some((existing) =>
+        findingsDedupeMatch(existing, finding, proximity),
+      );
+    if (isDuplicate) {
+      suppressed++;
+    } else {
+      inline.push(finding);
+    }
+  }
+
+  return { inline, suppressed };
+}
+
+/**
  * Union several models' off-diff notes, collapsing reworded copies of the
  * same note. Notes have no reliable line anchor (a `line` may be missing
  * entirely, or salvaged from a malformed finding), so agreement is decided

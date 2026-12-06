@@ -88,6 +88,16 @@ import { verifyCommandEnv } from "./env";
 import { renderDiff, type DiffFile } from "./diff";
 import { resolveWithin } from "./paths";
 import { loadPrecedentsFile, selectPrecedents } from "./precedents";
+import {
+  collectChurnHotspots,
+  formatHotspotsForPrompt,
+  loadIncidentMemory,
+} from "./hotspots";
+import {
+  runReplayEvalWithRunner,
+  type EvalReport,
+  type RunReplayEvalOptions,
+} from "./eval";
 import { validateFindings } from "./validate";
 
 const RATE_LIMIT_RETRIES = 2;
@@ -345,6 +355,7 @@ export type ReviewRunCache = {
   readonly callSites: Map<string, string>;
   readonly formalSpecs: Map<string, readonly FormalSpecHit[]>;
   readonly deltas: Map<string, Promise<Set<string>>>;
+  readonly hotspots: Map<string, Promise<string>>;
 };
 
 export function createReviewRunCache(): ReviewRunCache {
@@ -352,6 +363,7 @@ export function createReviewRunCache(): ReviewRunCache {
     callSites: new Map(),
     formalSpecs: new Map(),
     deltas: new Map(),
+    hotspots: new Map(),
   };
 }
 
@@ -370,6 +382,10 @@ export * from "./paths";
 export * from "./precedents";
 export * from "./local";
 export * from "./threads";
+export * from "./fix";
+export * from "./eval";
+export * from "./graduation";
+export * from "./hotspots";
 
 /** Options shared by GitHub PR review and local shift-left review. */
 export type CommonReviewRequest = {
@@ -441,6 +457,21 @@ export type CommonReviewRequest = {
    * `precedentsText` is omitted and `checkoutValid` is true.
    */
   readonly precedentsFile?: string;
+  /**
+   * Compute git churn/fix/revert hotspots for changed files and attach
+   * high/elevated risk files to the review prompt (default true when checkoutValid).
+   */
+  readonly hotspots?: boolean;
+  /**
+   * Raw incident/postmortem memory Markdown pre-loaded from the trusted base
+   * checkout. Filtered per run to `global`/`*` plus sections matching changed paths.
+   */
+  readonly incidentMemoryText?: string;
+  /**
+   * Optional incident memory file path relative to `workdir`, used only when
+   * `incidentMemoryText` is omitted and `checkoutValid` is true.
+   */
+  readonly incidentMemoryFile?: string;
   /** Second-opinion verification pass to drop false positives (default true). */
   readonly verify?: boolean;
   /** Optional model override for the verification pass (cross-model verification). */
@@ -1314,6 +1345,19 @@ export async function runLocalReview(
   return reviewResultFromProduced(await produceLocalReview(req));
 }
 
+/**
+ * Run a live closed-loop replay evaluation over a labeled dataset using
+ * isolated temporary git worktrees per `(pr, baseSha, headSha)` case.
+ */
+export async function runReplayEval(
+  opts: RunReplayEvalOptions,
+): Promise<EvalReport> {
+  return runReplayEvalWithRunner(opts, {
+    runLocalReview,
+    createReviewRunCache,
+  });
+}
+
 async function produceReviewCore(input: {
   readonly req: CommonReviewRequest;
   readonly pull: PullContext;
@@ -1447,15 +1491,34 @@ async function produceReviewCore(input: {
         specs: formalSpecHits.map((h) => h.dir),
       });
     }
-    // Opt-in type-check + static everystate run on modified .tla/.cfg specs run
-    // concurrently and non-blockingly (each memoized across reviewers).
-    const [typeCheck, everystateReport] = await Promise.all([
+    const changedPaths = files.map((f) => f.path);
+    // Opt-in type-check, static everystate run on modified .tla/.cfg specs,
+    // and git churn hotspots run concurrently and non-blockingly (each memoized
+    // across reviewers).
+    const hotspotsPromise = (() => {
+      if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
+        return Promise.resolve("");
+      }
+      const hotspotKey = `${req.workdir}\0${changedPaths.join("\0")}`;
+      const cached = req.runCache?.hotspots?.get(hotspotKey);
+      if (cached) return cached;
+      const promise = collectChurnHotspots({
+        workdir: req.workdir,
+        files: changedPaths,
+      })
+        .then((list) => formatHotspotsForPrompt(list))
+        .catch(() => "");
+      req.runCache?.hotspots?.set(hotspotKey, promise);
+      return promise;
+    })();
+    const [typeCheck, everystateReport, hotspotsText] = await Promise.all([
       treeMode && req.verifyCommand
         ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
         : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
       treeMode
         ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
         : Promise.resolve(undefined),
+      hotspotsPromise,
     ]);
     const priorDiscussions = prefetchedResolved?.length
       ? renderPriorDiscussions(
@@ -1463,12 +1526,21 @@ async function produceReviewCore(input: {
           new Set(scopedFiles.map((f) => f.path)),
         )
       : "";
-    const changedPaths = files.map((f) => f.path);
     const precedents =
       req.precedentsText !== undefined
         ? selectPrecedents(req.precedentsText, changedPaths)
         : req.precedentsFile && checkoutValid
           ? loadPrecedentsFile(req.workdir, req.precedentsFile, changedPaths)
+          : "";
+    const incidentMemory =
+      req.incidentMemoryText !== undefined
+        ? selectPrecedents(req.incidentMemoryText, changedPaths)
+        : req.incidentMemoryFile && checkoutValid
+          ? loadIncidentMemory(
+              req.workdir,
+              req.incidentMemoryFile,
+              changedPaths,
+            )
           : "";
     const commonPrompt = {
       title: pull.title,
@@ -1476,6 +1548,8 @@ async function produceReviewCore(input: {
       pathInstructions,
       timezone: req.timezone,
       precedents: precedents || undefined,
+      hotspots: hotspotsText || undefined,
+      incidentMemory: incidentMemory || undefined,
       priorDiscussions: priorDiscussions || undefined,
     };
     const headlessUserPrompt = buildUserPrompt({ ...commonPrompt, files });
@@ -1563,6 +1637,7 @@ async function produceReviewCore(input: {
           },
         ).then(parseReviewOutput);
       let parsed;
+      let ranAgentic = agentic;
       try {
         parsed = await run(agentic, model ? `${tag}:${model}` : tag);
       } catch (err) {
@@ -1582,6 +1657,7 @@ async function produceReviewCore(input: {
         // survivors' mode (otherwise a fully-agentic survivor review renders as
         // "headless fallback (agentic run failed)" in Run details).
         parsed = await run(false, model ? `fallback:${model}` : "fallback");
+        ranAgentic = false;
         counts.mode = "fallback";
       }
       counts.malformedFindings += parsed.malformedFindings;
@@ -1596,8 +1672,13 @@ async function produceReviewCore(input: {
       counts.salvagedFindings += salvaged.length;
       counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
       const validated = validateFindings(inScope, files);
-      const inline = validated.inline.filter((f) => keep.has(f.severity));
-      counts.profileDropped += validated.inline.length - inline.length;
+      // Headless runs cannot execute repro commands against the tree; never
+      // surface model-fabricated proof blocks from a diff-only pass.
+      const sanitizedInline = ranAgentic
+        ? validated.inline
+        : validated.inline.map(({ proof: _proof, ...rest }) => rest);
+      const inline = sanitizedInline.filter((f) => keep.has(f.severity));
+      counts.profileDropped += sanitizedInline.length - inline.length;
       return {
         inline,
         review: parsed.review,
@@ -1993,6 +2074,8 @@ async function verifyInline(
     }
     const kept: Finding[] = [];
     let calibrated = 0;
+    let synthesizedSuggestions = 0;
+    let attachedProofs = 0;
     findings.forEach((f, i) => {
       const v = result.verdicts.get(i);
       if (v?.real === false) {
@@ -2003,6 +2086,7 @@ async function verifyInline(
         });
       } else {
         const nextSeverity = calibrateSeverity(f.severity, v?.severity);
+        let updated: Finding = f;
         if (nextSeverity !== f.severity) {
           calibrated++;
           req.logger.info("Verification calibrated finding severity", {
@@ -2012,10 +2096,39 @@ async function verifyInline(
             to: nextSeverity,
             reason: v?.reason,
           });
-          kept.push({ ...f, severity: nextSeverity });
-        } else {
-          kept.push(f);
+          updated = { ...updated, severity: nextSeverity };
         }
+        if (verifyAgentic && v?.proof !== undefined) {
+          attachedProofs++;
+          updated = { ...updated, proof: v.proof };
+        }
+        if (updated.suggestion === undefined && v?.suggestion !== undefined) {
+          const { startLine: _priorStartLine, ...withoutStartLine } = updated;
+          const candidate: Finding = {
+            ...withoutStartLine,
+            ...(v.startLine !== undefined ? { startLine: v.startLine } : {}),
+            suggestion: v.suggestion,
+          };
+          const revalidated = validateFindings([candidate], files).inline[0];
+          if (
+            revalidated &&
+            revalidated.line === updated.line &&
+            revalidated.suggestion !== undefined
+          ) {
+            synthesizedSuggestions++;
+            updated = revalidated;
+          } else {
+            req.logger.debug(
+              "Dropped invalid verifier-synthesized suggestion",
+              {
+                path: updated.path,
+                line: updated.line,
+                startLine: v.startLine,
+              },
+            );
+          }
+        }
+        kept.push(updated);
       }
     });
     const keptConcerns: Concern[] = [];
@@ -2049,6 +2162,8 @@ async function verifyInline(
       after: kept.length + keptConcerns.length,
       dropped: totalCount - kept.length - keptConcerns.length,
       calibrated,
+      synthesizedSuggestions,
+      attachedProofs,
       agentic: verifyAgentic,
       model: verifyModel ?? "(harness default)",
     });

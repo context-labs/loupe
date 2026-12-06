@@ -12,6 +12,7 @@ import {
   majority,
   mergeEnsemble,
   SIMILARITY_THRESHOLD,
+  suppressPublishedDuplicates,
 } from "../src/ensemble";
 import { validateFindings } from "../src/validate";
 
@@ -728,6 +729,78 @@ describe("dedupeFindings", () => {
     expect(res[1]!.inline).toHaveLength(1);
     expect(res[1]!.inline[0]!.severity).toBe("blocker");
     expect(res[2]!.suppressed).toBe(1);
+  });
+});
+
+describe("suppressPublishedDuplicates", () => {
+  const f = (
+    path: string,
+    line: number,
+    severity: "blocker" | "warning" | "nit",
+    body: string,
+  ) => ({ path, line, severity, body });
+
+  it("suppresses a later higher-severity blocker when a matching warning was already published", () => {
+    const published = [
+      {
+        reviewer: "fast-reviewer",
+        findings: [
+          f(
+            "svc/billing.ts",
+            42,
+            "warning",
+            "concurrent index build will fail on existing duplicate rows",
+          ),
+        ],
+      },
+    ];
+    const candidate = [
+      f(
+        "svc/billing.ts",
+        43,
+        "blocker",
+        "concurrent index build will fail on existing duplicate rows in production",
+      ),
+      f(
+        "svc/billing.ts",
+        120,
+        "warning",
+        "missing idempotency key on payment retry path",
+      ),
+    ];
+
+    const res = suppressPublishedDuplicates(candidate, published);
+    expect(res.suppressed).toBe(1);
+    expect(res.inline).toHaveLength(1);
+    expect(res.inline[0]!.line).toBe(120);
+  });
+
+  it("keeps all candidate findings when published list is empty or non-matching", () => {
+    const candidate = [
+      f("svc/auth.ts", 10, "blocker", "missing tenant authorization check"),
+    ];
+    expect(suppressPublishedDuplicates(candidate, [])).toEqual({
+      inline: candidate,
+      suppressed: 0,
+    });
+    expect(
+      suppressPublishedDuplicates(candidate, [
+        {
+          reviewer: "other",
+          findings: [
+            f(
+              "svc/billing.ts",
+              10,
+              "blocker",
+              "missing tenant authorization check",
+            ),
+          ],
+        },
+      ]),
+    ).toEqual({
+      inline: candidate,
+      suppressed: 0,
+    });
   });
 });
 

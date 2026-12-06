@@ -17,16 +17,20 @@ import type { Finding } from "../src/types";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  assembleCombinedSummary,
   calibrateSeverity,
   createReviewRunCache,
   dedupeFindings,
+  encodeSummaryRow,
   isDegraded,
   isDismissedFinding,
+  parseSummaryRow,
   produceReview,
   publishReview,
   renderPriorDiscussions,
   reviewResultFromProduced,
   runReview,
+  summaryRowPriority,
   type ProducedReview,
   type ReviewDiagnostics,
   type ReviewRequest,
@@ -2252,5 +2256,106 @@ describe("dedupeFindings (upgraded cross-reviewer matching)", () => {
     ]);
     expect(res.find((r) => r.reviewer === "code")!.inline).toHaveLength(1);
     expect(res.find((r) => r.reviewer === "security")!.inline).toHaveLength(1);
+  });
+});
+
+describe("combined summary handling for in-progress Running rows", () => {
+  it("ranks Running rows below issues and above clean/skipped/not-run rows", () => {
+    expect(summaryRowPriority("🔴 1")).toBeLessThan(
+      summaryRowPriority("⏳ Running"),
+    );
+    expect(summaryRowPriority("🟡 1")).toBeLessThan(
+      summaryRowPriority("⏳ Running"),
+    );
+    expect(summaryRowPriority("🔵 1")).toBeLessThan(
+      summaryRowPriority("⏳ Running"),
+    );
+    expect(summaryRowPriority("⏳ Running")).toBeLessThan(
+      summaryRowPriority("✅ No issues"),
+    );
+    expect(summaryRowPriority("✅ No issues")).toBeLessThan(
+      summaryRowPriority("⏸️ Skipped"),
+    );
+    expect(summaryRowPriority("⏸️ Skipped")).toBeLessThan(
+      summaryRowPriority("➖ Not run"),
+    );
+  });
+
+  it("treats Running rows as in-progress in aggregateVerdict rather than clean No issues", () => {
+    const runningRow = {
+      verdict: "⏳ Running",
+      scope: "4 files",
+      running: true,
+    };
+    expect(parseSummaryRow(encodeSummaryRow(runningRow))).toEqual(runningRow);
+
+    const allRunning = assembleCombinedSummary([
+      {
+        reviewer: "code",
+        row: runningRow,
+        content: `### code · ⏳ Running\n\n${encodeSummaryRow(runningRow)}`,
+      },
+      {
+        reviewer: "security",
+        row: { verdict: "⏳ Running", scope: "2 files" },
+        content: "### security · ⏳ Running",
+      },
+    ]);
+    expect(allRunning).toContain("## 🔍 Loupe review · ⏳ Running");
+    expect(allRunning).not.toContain("✅ No issues");
+
+    const cleanPlusRunning = assembleCombinedSummary([
+      {
+        reviewer: "docs",
+        row: {
+          verdict: "✅ No issues",
+          scope: "1 file",
+          blockers: 0,
+          warnings: 0,
+          nits: 0,
+          clean: true,
+        },
+        content: "#### **docs** · 1 file\n\nAll good.",
+      },
+      {
+        reviewer: "code",
+        row: runningRow,
+        content: `### code · ⏳ Running\n\n${encodeSummaryRow(runningRow)}`,
+      },
+    ]);
+    expect(cleanPlusRunning).toContain("## 🔍 Loupe review · ⏳ 1 running");
+    expect(cleanPlusRunning).not.toContain("## 🔍 Loupe review · ✅ No issues");
+    // Running row stays expanded (not collapsed into Passed reviewer details) and ranks above clean in table.
+    expect(cleanPlusRunning).toContain(
+      "<summary>✅ Passed reviewer details (<code>docs</code>)</summary>",
+    );
+    expect(cleanPlusRunning.indexOf("| **code** |")).toBeLessThan(
+      cleanPlusRunning.indexOf("| **docs** |"),
+    );
+
+    const blockerPlusRunning = assembleCombinedSummary([
+      {
+        reviewer: "code",
+        row: runningRow,
+        content: `### code · ⏳ Running\n\n${encodeSummaryRow(runningRow)}`,
+      },
+      {
+        reviewer: "security",
+        row: {
+          verdict: "🔴 1",
+          scope: "2 files",
+          blockers: 1,
+          warnings: 0,
+          nits: 0,
+        },
+        content: "### security · 🔴 1 · 2 files\n\nAuth flaw.",
+      },
+    ]);
+    expect(blockerPlusRunning).toContain(
+      "## 🔍 Loupe review · 🔴 1 blocker · ⏳ 1 running",
+    );
+    expect(blockerPlusRunning.indexOf("| **security** |")).toBeLessThan(
+      blockerPlusRunning.indexOf("| **code** |"),
+    );
   });
 });
