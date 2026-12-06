@@ -80,6 +80,9 @@ const envSchema = z.object({
     .enum(["true", "false"])
     .default("true")
     .transform((v) => v === "true"),
+  LOUPE_STREAMING_PUBLICATION: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => (v === undefined ? undefined : v === "true")),
   // Unset input → undefined so a .loupe.json promptCache can win; resolves true
   // by default in loadConfig (input → file → builtin).
   LOUPE_PROMPT_CACHE: optionalInput.transform((v) =>
@@ -169,12 +172,20 @@ export type Config = {
   readonly procedure?: boolean;
   /** Deduplicate the same finding across reviewers before posting (default true). */
   readonly crossReviewerDedup: boolean;
+  /** Publish each reviewer as it finishes with post-publish dedup (default false). */
+  readonly streamingPublication?: boolean;
   /** Input -> file -> builtin true. false skips the prompt-cache key. */
   readonly promptCache?: boolean;
   /** Optional top-level precedents file path relative to `configPath`. */
   readonly precedentsFile?: string;
   /** Learned-precedents Markdown pre-loaded from the config checkout. */
   readonly precedentsText?: string;
+  /** Compute git churn hotspots for changed files (default true). */
+  readonly hotspots?: boolean;
+  /** Optional top-level incident memory file path relative to `configPath`. */
+  readonly incidentMemoryFile?: string;
+  /** Incident memory Markdown pre-loaded from the config checkout. */
+  readonly incidentMemoryText?: string;
   /** PR title regex patterns that fast-skip non-full runs. */
   readonly skipTitlePatterns?: readonly string[];
   readonly eventName?: string;
@@ -281,9 +292,14 @@ export function loadConfig(
     procedure: file.procedure,
     crossReviewerDedup:
       env.LOUPE_CROSS_REVIEWER_DEDUP ?? file.crossReviewerDedup ?? true,
+    streamingPublication:
+      env.LOUPE_STREAMING_PUBLICATION ?? file.streamingPublication ?? false,
     promptCache: env.LOUPE_PROMPT_CACHE ?? file.promptCache,
     precedentsFile: file.precedentsFile,
     precedentsText: file.precedentsText,
+    hotspots: file.hotspots,
+    incidentMemoryFile: file.incidentMemoryFile,
+    incidentMemoryText: file.incidentMemoryText,
     skipTitlePatterns: file.skipTitlePatterns,
     whipConfig: file.whip,
     eventName,

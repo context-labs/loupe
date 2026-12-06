@@ -91,6 +91,17 @@ describe("buildVerifySystemPrompt", () => {
     expect(p).toContain("repository access");
     expect(p).toContain("READ the surrounding code");
     expect(p).toContain("If the surrounding code REFUTES the claim");
+    expect(p).toContain('synthesize "suggestion"');
+    expect(p).toContain('"startLine"');
+    expect(p).toContain('"proof"');
+    expect(p).toContain("without mutating tracked files");
+  });
+
+  it("headless mode asks for suggestion synthesis but omits agentic repro proof", () => {
+    const p = buildVerifySystemPrompt({ agentic: false });
+    expect(p).toContain('synthesize "suggestion"');
+    expect(p).toContain('"startLine"');
+    expect(p).not.toContain('"proof"');
   });
 });
 
@@ -112,6 +123,31 @@ describe("buildVerifyUserPrompt", () => {
     const p = buildVerifyUserPrompt(findings, f, { cwdSubdir: "svc" });
     expect(p).toContain("Your working directory is `svc/`");
     expect(p).toContain("remove the leading `svc/`");
+  });
+
+  it("includes suggestion synthesis and agentic proof hints when relevant", () => {
+    const agenticNoSug = buildVerifyUserPrompt(findings, f, {
+      diffPath: "/tmp/x/pr.diff",
+    });
+    expect(agenticNoSug).toContain('synthesized "suggestion"');
+    expect(agenticNoSug).toContain('"proof": { "command", "output" }');
+
+    const withSugAndProof = buildVerifyUserPrompt(
+      [
+        {
+          path: "src/a.ts",
+          line: 2,
+          severity: "warning",
+          body: "x",
+          suggestion: "fixed",
+          proof: { command: "vitest run", output: "FAIL x" },
+        },
+      ],
+      f,
+    );
+    expect(withSugAndProof).not.toContain('synthesized "suggestion"');
+    expect(withSugAndProof).not.toContain('"proof": { "command", "output" }');
+    expect(withSugAndProof).toContain("Repro proof (`vitest run`):\nFAIL x");
   });
 });
 

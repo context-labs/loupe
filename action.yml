@@ -103,6 +103,10 @@ inputs:
     description: "false lets the same finding post from multiple reviewers (no dedup). Default true: dedupe the union before posting. Overrides .loupe.json."
     required: false
     default: "true"
+  streaming-publication:
+    description: "true publishes each reviewer as soon as it finishes with post-publish dedup and progressive combined summary updates. Overrides .loupe.json; default false (empty = use .loupe.json or false)."
+    required: false
+    default: ""
 outputs:
   status:
     description: "Review outcome a workflow can branch on: ok | quota | rate-limit | failed."
@@ -143,5 +147,6 @@ runs:
         LOUPE_MAX_COMMENTS: ${{ inputs.max-comments }}
         LOUPE_PRIOR_COMMENTS: ${{ inputs.prior-comments }}
         LOUPE_CROSS_REVIEWER_DEDUP: ${{ inputs.cross-reviewer-dedup }}
+        LOUPE_STREAMING_PUBLICATION: ${{ inputs.streaming-publication }}
         LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache }}
       run: bun run packages/action/src/main.ts

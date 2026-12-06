@@ -66,6 +66,8 @@ export type RunInput = {
   readonly runCache?: ReviewRunCache;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   readonly precedentsText?: string;
+  readonly hotspots?: boolean;
+  readonly incidentMemoryText?: string;
   readonly ensembleModels?: readonly string[];
   readonly skills?: readonly string[];
   readonly timezone?: string;
@@ -154,6 +156,8 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     runCache: input.runCache,
     pathInstructions: input.pathInstructions,
     precedentsText: input.precedentsText,
+    hotspots: input.hotspots,
+    incidentMemoryText: input.incidentMemoryText,
     ensembleModels: input.ensembleModels,
     skills: input.skills,
     timezone: input.timezone,

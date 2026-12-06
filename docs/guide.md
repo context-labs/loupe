@@ -72,7 +72,7 @@ Flags: `--unresolved-only`, `--reviewer <name>`, `--format <text|json>` (default
 
 ## Measure review outcomes (`scorecard`)
 
-Harvest recent pull requests and Loupe review threads to measure per-reviewer and per-severity precision, detect 7-day escaped-bug candidates, export replay eval datasets, and distill human pushbacks into a `precedentsFile`:
+Harvest recent pull requests and Loupe review threads to measure per-reviewer and per-severity precision, detect 7-day escaped-bug candidates, export replay eval datasets, distill human pushbacks into a `precedentsFile`, and identify recurring fixed-bug classes ready to graduate into deterministic lint/Semgrep/CI checks:
 
 ```bash
 # Markdown precision scorecard over the 50 most recently updated PRs
@@ -81,15 +81,72 @@ bun run packages/action/src/cli.ts scorecard owner/repo
 # Machine-readable JSON filtered to one reviewer across 100 PRs
 bun run packages/action/src/cli.ts scorecard owner/repo --limit 100 --reviewer code --format json
 
-# Export a labeled JSONL replay dataset and a glob-scoped precedents file
+# Export a labeled JSONL replay dataset, precedents file, and deterministic rule graduation proposals
 bun run packages/action/src/cli.ts scorecard owner/repo \
   --export-dataset eval-dataset.jsonl \
-  --export-precedents .loupe/precedents.md
+  --export-precedents .loupe/precedents.md \
+  --export-rules .loupe/rule-candidates.md
 ```
 
-Flags: `--limit <n>` (default `50`), `--format <md|json>` (default `md`), `--reviewer <name>`, `--export-dataset <path>`, `--export-precedents <path>`, `-t, --token <token>`.
+Flags: `--limit <n>` (default `50`), `--format <md|json>` (default `md`), `--reviewer <name>`, `--export-dataset <path>`, `--export-precedents <path>`, `--export-rules <path>`, `-t, --token <token>`.
 
 Review and curate the generated Markdown from `--export-precedents`, commit it alongside `.loupe.json`, and point `precedentsFile` at it so future reviews inherit accepted team patterns for matching paths.
+
+## Closed-loop replay evaluation (`eval`)
+
+Measure prompt, model, or verifier changes against real historical labeled outcomes exported by `scorecard --export-dataset`:
+
+```bash
+# Replay 10 historical PRs in isolated temporary git worktrees and save a JSON baseline
+bun run packages/action/src/cli.ts eval eval-dataset.jsonl \
+  --repo-dir . \
+  --config .loupe.json \
+  --limit 10 \
+  --out baseline.json
+
+# Compare a candidate model/prompt against baseline and fail CI on regression (>2pp recall drop or >2pp FP rise)
+bun run packages/action/src/cli.ts eval eval-dataset.jsonl \
+  --repo-dir . \
+  --config .loupe.json \
+  --model moonshotai/kimi-k3.1-pro \
+  --baseline baseline.json \
+  --fail-on-regression
+
+# Score offline saved predictions JSONL deterministically without invoking a model or git
+bun run packages/action/src/cli.ts eval eval-dataset.jsonl --predictions predictions.jsonl
+```
+
+Flags: `--predictions <path>`, `--baseline <path>`, `--repo-dir <dir>`, `--limit <n>`, `--concurrency <n>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--verify-model <name>`, `--verify-reasoning <level>`, `--config <path>`, `--reviewer <name>`, `--profile <name>`, `--no-verify`, `--no-agentic`, `--max-turns <n>`, `--label <name>`, `--format <md|json>`, `--out <path>`, `--fail-on-regression`.
+
+## Verified auto-fix (`fix`)
+
+Generate and verify a minimal patch for Loupe findings inside an isolated detached git worktree. The patch is atomically applied to `--workdir` only when `--apply` is passed and `--verify-command` exits 0:
+
+```bash
+# Dry-run verified fix from `loupe local --format json` output
+bun run packages/action/src/cli.ts local --format json > findings.json
+bun run packages/action/src/cli.ts fix --findings findings.json --verify-command "bun test"
+
+# Apply verified fixes directly for unresolved Loupe threads on a PR
+bun run packages/action/src/cli.ts fix owner/repo#123 --verify-command "bun run check" --apply
+```
+
+Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--max-turns <n>`, `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
+
+## Native coding-agent MCP server (`mcp`)
+
+Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigravity can invoke Loupe natively mid-session:
+
+```bash
+bun run packages/action/src/cli.ts mcp
+```
+
+Exposed tools:
+
+- `loupe_review_local`: run a shift-left local review and return structured findings and verdict.
+- `loupe_list_threads`: list Loupe review threads on a GitHub PR with resolution status and replies.
+- `loupe_scorecard`: harvest recent PR review outcomes and compute a precision scorecard.
+- `loupe_hotspots`: compute git churn, fix, and revert risk hotspots for changed or specified files.
 
 ## GitHub token
 
@@ -98,31 +155,31 @@ Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs
 
 ## CLI flags
 
-| Flag | Default | Purpose |
-|---|---|---|
-| `-H, --harness <name>` | `whip` | Agent CLI: `whip`, `claude`, `codex`. |
-| `-m, --model <name>` | `moonshotai/kimi-k3.1-pro` | Model id passed to the harness. |
-| `-r, --reasoning <level>` | harness default | `low` \| `medium` \| `high`, passed to the harness natively. |
-| `--prior-comments <policy>` | `resolve` | Prior inline comments on re-review: `resolve` \| `delete` \| `keep`. |
-| `--max-turns <n>` | `10` | Cap on the agentic tool loop. |
-| `--max-comments <n>` | `10` | Max inline comments per review; extras are ranked by severity into a collapsed summary section. |
-| `--no-agentic` | (agentic on) | Review one-shot from the diff, no tool use. |
-| `--profile <name>` | `chill` | Noise: `quiet` \| `chill` \| `assertive`. |
-| `--no-verify` | (verify on) | Skip the verification pass. |
-| `--no-prompt-cache` | (cache on) | Don't send a prompt-cache key (for models that reject `prompt_cache_key`). |
-| `--timezone <tz>` | `UTC` | Timezone label for the review environment line (e.g. `PST`). |
-| `--ensemble <models>` | — | Run several models; keep findings a majority agree on. |
-| `--full` | off | Whole-PR review instead of the incremental delta. |
-| `-d, --dir <dirs>` | — | Restrict to one or more directories, comma-separated (e.g. `inference,elixir_engine`). |
-| `--config <path>` | — | `.loupe.json` reviewer profiles; runs each match. |
-| `--reviewer <name>` | — | Run only one named reviewer from `--config`. |
-| `--prompt-file <path>` | — | Custom reviewer guidance (single-reviewer mode). |
-| `-c, --conventions <paths>` | `CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md` | Repo docs to enforce. |
-| `-p, --providers <spec>` | `env,dotenv` | Credential provider chain. |
-| `-w, --workdir <dir>` | cwd | Repo checkout the harness may explore. |
-| `--dry-run` | off | Compute + print, do not post. |
-| `-t, --token <token>` | — | GitHub token override. |
-| `--infisical-env`, `--infisical-project` | — | Infisical provider options. |
+| Flag                                     | Default                                         | Purpose                                                                                         |
+| ---------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `-H, --harness <name>`                   | `whip`                                          | Agent CLI: `whip`, `claude`, `codex`.                                                           |
+| `-m, --model <name>`                     | `moonshotai/kimi-k3.1-pro`                      | Model id passed to the harness.                                                                 |
+| `-r, --reasoning <level>`                | harness default                                 | `low` \| `medium` \| `high`, passed to the harness natively.                                    |
+| `--prior-comments <policy>`              | `resolve`                                       | Prior inline comments on re-review: `resolve` \| `delete` \| `keep`.                            |
+| `--max-turns <n>`                        | `10`                                            | Cap on the agentic tool loop.                                                                   |
+| `--max-comments <n>`                     | `10`                                            | Max inline comments per review; extras are ranked by severity into a collapsed summary section. |
+| `--no-agentic`                           | (agentic on)                                    | Review one-shot from the diff, no tool use.                                                     |
+| `--profile <name>`                       | `chill`                                         | Noise: `quiet` \| `chill` \| `assertive`.                                                       |
+| `--no-verify`                            | (verify on)                                     | Skip the verification pass.                                                                     |
+| `--no-prompt-cache`                      | (cache on)                                      | Don't send a prompt-cache key (for models that reject `prompt_cache_key`).                      |
+| `--timezone <tz>`                        | `UTC`                                           | Timezone label for the review environment line (e.g. `PST`).                                    |
+| `--ensemble <models>`                    | —                                               | Run several models; keep findings a majority agree on.                                          |
+| `--full`                                 | off                                             | Whole-PR review instead of the incremental delta.                                               |
+| `-d, --dir <dirs>`                       | —                                               | Restrict to one or more directories, comma-separated (e.g. `inference,elixir_engine`).          |
+| `--config <path>`                        | —                                               | `.loupe.json` reviewer profiles; runs each match.                                               |
+| `--reviewer <name>`                      | —                                               | Run only one named reviewer from `--config`.                                                    |
+| `--prompt-file <path>`                   | —                                               | Custom reviewer guidance (single-reviewer mode).                                                |
+| `-c, --conventions <paths>`              | `CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md` | Repo docs to enforce.                                                                           |
+| `-p, --providers <spec>`                 | `env,dotenv`                                    | Credential provider chain.                                                                      |
+| `-w, --workdir <dir>`                    | cwd                                             | Repo checkout the harness may explore.                                                          |
+| `--dry-run`                              | off                                             | Compute + print, do not post.                                                                   |
+| `-t, --token <token>`                    | —                                               | GitHub token override.                                                                          |
+| `--infisical-env`, `--infisical-project` | —                                               | Infisical provider options.                                                                     |
 
 ## Logging
 

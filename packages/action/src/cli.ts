@@ -5,21 +5,31 @@ import { dirname, join } from "node:path";
 
 import {
   anchorLabel,
+  analyzeRuleGraduationCandidates,
   buildReplayDatasetJsonl,
   buildScorecard,
   collectLocalDiff,
+  compareEvalReports,
   createReviewRunCache,
   dedupeFindings,
   formatThreadsText,
   harvestPullRequestOutcomes,
   listLoupeThreads,
   makeOctokit,
+  parseReplayDatasetJsonl,
   produceLocalReview,
+  renderEvalReportMarkdown,
   renderPrecedentsMarkdown,
+  renderRuleGraduationMarkdown,
   renderScorecardMarkdown,
   reviewResultFromProduced,
+  runReplayEval,
+  runVerifiedFix,
+  scorePredictionsJsonl,
   severityRank,
+  type EvalReport,
   type Finding,
+  type FixFindingInput,
   type PriorComments,
   type ProducedReview,
   type Profile,
@@ -30,8 +40,10 @@ import {
 } from "@loupe/core";
 import { createRootLogger, shutdownLogger, type Logger } from "@loupe/logger";
 import { Command } from "commander";
+import { z } from "zod";
 
 import { resolveProviders } from "./config";
+import { runLoupeMcpStdio } from "./mcp";
 import { asDirs, loadReviewers, loadSettings } from "./reviewers";
 import {
   formatResult,
@@ -178,7 +190,7 @@ const program = new Command();
 program
   .name("loupe")
   .description("AI PR reviewer that posts inline comments")
-  .version("0.1.0");
+  .version("0.21.0");
 
 program
   .command("review")
@@ -400,6 +412,9 @@ program
                 verify: r.verify ?? opts.verify,
                 pathInstructions: r.pathInstructions,
                 precedentsText: r.precedentsText ?? settings.precedentsText,
+                hotspots: r.hotspots ?? settings.hotspots,
+                incidentMemoryText:
+                  r.incidentMemoryText ?? settings.incidentMemoryText,
                 ensembleModels: r.ensemble ?? ensembleModels,
                 skills: r.skills ?? skills,
                 maxTurns: r.maxTurns ?? maxTurns,
@@ -433,6 +448,8 @@ program
             ? readFileSync(opts.promptFile, "utf8")
             : undefined,
           precedentsText: settings.precedentsText,
+          hotspots: settings.hotspots,
+          incidentMemoryText: settings.incidentMemoryText,
           logger,
         });
         logger.info(formatResult(result));
@@ -466,6 +483,10 @@ program
     "--export-precedents <path>",
     "write distilled dismissed-finding precedents Markdown (.loupe/precedents.md)",
   )
+  .option(
+    "--export-rules <path>",
+    "write recurring fixed-bug deterministic rule graduation candidates Markdown",
+  )
   .option("-t, --token <token>", "GitHub token (else GITHUB_TOKEN or gh)")
   .action(
     async (
@@ -476,6 +497,7 @@ program
         reviewer?: string;
         exportDataset?: string;
         exportPrecedents?: string;
+        exportRules?: string;
         token?: string;
       },
     ) => {
@@ -513,6 +535,16 @@ program
           writeFileSync(
             opts.exportPrecedents,
             renderPrecedentsMarkdown(report),
+            "utf8",
+          );
+        }
+
+        if (opts.exportRules) {
+          const candidates = analyzeRuleGraduationCandidates(prs);
+          mkdirSync(dirname(opts.exportRules), { recursive: true });
+          writeFileSync(
+            opts.exportRules,
+            renderRuleGraduationMarkdown(candidates, `${owner}/${repo}`),
             "utf8",
           );
         }
@@ -735,6 +767,9 @@ program
                   verifyCommand: opts.verifyCommand,
                   pathInstructions: r.pathInstructions,
                   precedentsText: r.precedentsText ?? settings.precedentsText,
+                  hotspots: r.hotspots ?? settings.hotspots,
+                  incidentMemoryText:
+                    r.incidentMemoryText ?? settings.incidentMemoryText,
                   ensembleModels: r.ensemble,
                   skills: r.skills,
                   timezone: settings.timezone ?? "UTC",
@@ -770,6 +805,8 @@ program
                 verify: opts.verify,
                 verifyCommand: opts.verifyCommand,
                 precedentsText: settings.precedentsText,
+                hotspots: settings.hotspots,
+                incidentMemoryText: settings.incidentMemoryText,
                 runCache,
                 logger,
               }),
@@ -1033,6 +1070,428 @@ program
       }
     },
   );
+
+const fixFindingSchema = z.object({
+  path: z.string().min(1),
+  line: z.number().int().positive().optional(),
+  startLine: z.number().int().positive().optional(),
+  severity: z.enum(["blocker", "warning", "nit"]).default("warning"),
+  title: z.string().optional(),
+  body: z.string().min(1),
+  suggestion: z.string().optional(),
+  reviewer: z.string().optional(),
+});
+
+const fixFindingsFileSchema = z.union([
+  z.array(fixFindingSchema),
+  z.object({ findings: z.array(fixFindingSchema) }),
+]);
+
+function parsePositiveInt(flagName: string, raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`Invalid ${flagName} "${raw}". Use a positive integer.`);
+  }
+  return n;
+}
+
+program
+  .command("eval")
+  .description(
+    "Replay a labeled scorecard JSONL dataset (or score offline predictions) to measure recall, FP rate, precision, and latency",
+  )
+  .argument(
+    "<dataset>",
+    "Path to JSONL replay dataset from scorecard --export-dataset",
+  )
+  .option(
+    "--predictions <path>",
+    "score a saved predictions JSONL file offline without invoking any harness or git",
+  )
+  .option(
+    "--baseline <path>",
+    "compare against a saved JSON EvalReport and show metric deltas",
+  )
+  .option(
+    "--repo-dir <dir>",
+    "local git repository checkout used for live worktree replay",
+    process.cwd(),
+  )
+  .option("--limit <n>", "max PR cases to evaluate", (v) =>
+    parsePositiveInt("--limit", v),
+  )
+  .option("--concurrency <n>", "concurrent replay cases (default 2)", (v) =>
+    parsePositiveInt("--concurrency", v),
+  )
+  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option("-m, --model <name>", "model id override for the eval run")
+  .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
+  .option(
+    "--verify-model <name>",
+    "model id override for the verification pass",
+  )
+  .option(
+    "--verify-reasoning <level>",
+    "reasoning effort override for the verification pass: low|medium|high",
+  )
+  .option("--config <path>", "reviewer-profiles config (.loupe.json)")
+  .option(
+    "--reviewer <name>",
+    "filter dataset and config to one named reviewer",
+  )
+  .option("--profile <name>", "noise profile override: quiet|chill|assertive")
+  .option("--no-verify", "skip the second-opinion verification pass")
+  .option("--no-agentic", "review one-shot from the diff only")
+  .option("--max-turns <n>", "cap the agentic tool loop", (v) =>
+    parsePositiveInt("--max-turns", v),
+  )
+  .option("--label <name>", "label stored in the eval report metadata")
+  .option("--format <fmt>", "output format: md|json", "md")
+  .option(
+    "--out <path>",
+    "write JSON EvalReport to file (for future --baseline)",
+  )
+  .option(
+    "--fail-on-regression",
+    "exit with code 1 when --baseline detects recall drop > 2pp or FP rate rise > 2pp",
+    false,
+  )
+  .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
+  .option("--infisical-env <env>", "Infisical environment slug")
+  .option("--infisical-project <id>", "Infisical project id")
+  .action(
+    async (
+      datasetPath: string,
+      opts: {
+        predictions?: string;
+        baseline?: string;
+        repoDir: string;
+        limit?: number;
+        concurrency?: number;
+        harness?: string;
+        model?: string;
+        reasoning?: string;
+        verifyModel?: string;
+        verifyReasoning?: string;
+        config?: string;
+        reviewer?: string;
+        profile?: string;
+        verify: boolean;
+        agentic: boolean;
+        maxTurns?: number;
+        label?: string;
+        format: string;
+        out?: string;
+        failOnRegression: boolean;
+        providers: string;
+        infisicalEnv?: string;
+        infisicalProject?: string;
+      },
+    ) => {
+      const format = parseScorecardFormat(opts.format);
+      const logger =
+        format === "json"
+          ? createStderrLogger()
+          : createRootLogger("loupe-eval");
+      try {
+        const rawDataset = readFileSync(datasetPath, "utf8");
+        const entries = parseReplayDatasetJsonl(rawDataset);
+        const filteredEntries = opts.reviewer
+          ? entries.filter((e) => e.reviewer === opts.reviewer)
+          : entries;
+
+        let report: EvalReport;
+        if (opts.predictions) {
+          const rawPredictions = readFileSync(opts.predictions, "utf8");
+          report = scorePredictionsJsonl(filteredEntries, rawPredictions, {
+            ...(opts.model ? { model: opts.model } : {}),
+            ...(opts.reasoning
+              ? { reasoning: parseReasoning(opts.reasoning) }
+              : {}),
+            ...(opts.reviewer ? { reviewerFilter: opts.reviewer } : {}),
+            ...(opts.label ? { label: opts.label } : {}),
+          });
+        } else {
+          const settings = opts.config ? loadSettings(opts.config) : {};
+          const harnessName = opts.harness ?? settings.harness ?? "whip";
+          const providers = resolveProviders(opts.providers, {
+            env: opts.infisicalEnv,
+            projectId: opts.infisicalProject,
+          });
+          const { harness, harnessEnv } = await resolveHarness({
+            harnessName,
+            providers,
+            logger,
+          });
+          report = await runReplayEval({
+            repoDir: opts.repoDir,
+            entries: filteredEntries,
+            limit: opts.limit,
+            concurrency: opts.concurrency,
+            harness,
+            harnessEnv,
+            whipConfig: settings.whip,
+            model: opts.model ?? settings.model,
+            reasoning: opts.reasoning
+              ? parseReasoning(opts.reasoning)
+              : settings.reasoning,
+            verify: opts.verify,
+            verifyModel: opts.verifyModel ?? settings.verifyModel,
+            verifyReasoning: opts.verifyReasoning
+              ? parseReasoning(opts.verifyReasoning)
+              : settings.verifyReasoning,
+            reviewerFilter: opts.reviewer,
+            configPath: opts.config,
+            profile: opts.profile ? parseProfile(opts.profile) : undefined,
+            agentic: opts.agentic,
+            maxTurns: opts.maxTurns,
+            label: opts.label,
+            logger,
+          });
+        }
+
+        const baseline = opts.baseline
+          ? (JSON.parse(readFileSync(opts.baseline, "utf8")) as EvalReport)
+          : undefined;
+        const comparison = baseline
+          ? compareEvalReports(report, baseline)
+          : undefined;
+
+        if (opts.out) {
+          mkdirSync(dirname(opts.out), { recursive: true });
+          writeFileSync(opts.out, JSON.stringify(report, null, 2), "utf8");
+        }
+
+        if (format === "json") {
+          console.log(
+            JSON.stringify(
+              comparison ? { report, comparison } : report,
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.log(renderEvalReportMarkdown(report, comparison));
+        }
+
+        if (
+          opts.failOnRegression &&
+          (comparison?.regressed ||
+            (report.totalCases > 0 && report.completedCases === 0))
+        ) {
+          process.exitCode = 1;
+        }
+      } finally {
+        if (format !== "json") await shutdownLogger();
+      }
+    },
+  );
+
+program
+  .command("fix")
+  .description(
+    "Generate and verify a minimal patch for Loupe findings inside an isolated git worktree",
+  )
+  .argument(
+    "[pr]",
+    "Optional PR URL or owner/repo#N to fetch unresolved Loupe threads from",
+  )
+  .option(
+    "--findings <path>",
+    "JSON file from `loupe local --format json` or an array of findings",
+  )
+  .option(
+    "-w, --workdir <dir>",
+    "git repository checkout to patch",
+    process.cwd(),
+  )
+  .option(
+    "--verify-command <cmd>",
+    "verification command that must exit 0 inside the isolated worktree before applying",
+  )
+  .option(
+    "--apply",
+    "atomically apply the verified patch to --workdir (default prints preview diff only)",
+    false,
+  )
+  .option("--reviewer <name>", "filter findings or PR threads to one reviewer")
+  .option("--severity <level>", "minimum severity to fix: blocker|warning|nit")
+  .option(
+    "--config <path>",
+    "optional .loupe.json for default harness/model/whip",
+  )
+  .option("-H, --harness <name>", "agent CLI to fix with (default whip)")
+  .option("-m, --model <name>", "model id for the fix harness")
+  .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
+  .option("--max-turns <n>", "cap the fixer tool loop (default 20)", (v) =>
+    parsePositiveInt("--max-turns", v),
+  )
+  .option("--timeout-ms <n>", "timeout for --verify-command in ms", (v) =>
+    parsePositiveInt("--timeout-ms", v),
+  )
+  .option("--format <format>", "output format: text|json", "text")
+  .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
+  .option("-t, --token <token>", "GitHub token when fetching PR threads")
+  .option("--infisical-env <env>", "Infisical environment slug")
+  .option("--infisical-project <id>", "Infisical project id")
+  .action(
+    async (
+      prArg: string | undefined,
+      opts: {
+        findings?: string;
+        workdir: string;
+        verifyCommand?: string;
+        apply: boolean;
+        reviewer?: string;
+        severity?: string;
+        config?: string;
+        harness?: string;
+        model?: string;
+        reasoning?: string;
+        maxTurns?: number;
+        timeoutMs?: number;
+        format: string;
+        providers: string;
+        token?: string;
+        infisicalEnv?: string;
+        infisicalProject?: string;
+      },
+    ) => {
+      const format = parseFormat(opts.format);
+      const minSeverity = parseFailOn(opts.severity);
+      const logger =
+        format === "json"
+          ? createStderrLogger()
+          : createRootLogger("loupe-fix");
+      try {
+        if (!prArg && !opts.findings) {
+          throw new Error(
+            "Provide either a PR target (owner/repo#123) or --findings <path>.",
+          );
+        }
+        if (prArg && opts.findings) {
+          throw new Error("Pass either a PR target or --findings, not both.");
+        }
+
+        let findings: FixFindingInput[];
+        if (opts.findings) {
+          const parsedJson: unknown = JSON.parse(
+            readFileSync(opts.findings, "utf8"),
+          );
+          const validated = fixFindingsFileSchema.parse(parsedJson);
+          findings = Array.isArray(validated) ? validated : validated.findings;
+        } else if (prArg) {
+          const { owner, repo, pullNumber } = parsePr(prArg);
+          const octokit = makeOctokit(resolveToken(opts.token), logger);
+          const threads = await listLoupeThreads(
+            octokit,
+            { owner, repo, pull_number: pullNumber },
+            { unresolvedOnly: true, reviewer: opts.reviewer },
+          );
+          findings = threads.map((t) => ({
+            path: t.path,
+            ...(t.line !== null ? { line: t.line } : {}),
+            severity: t.severity ?? "warning",
+            ...(t.title ? { title: t.title } : {}),
+            body: t.body,
+            reviewer: t.reviewer,
+          }));
+        } else {
+          throw new Error(
+            "Provide either a PR target (owner/repo#123) or --findings <path>.",
+          );
+        }
+
+        if (opts.reviewer) {
+          findings = findings.filter((f) => f.reviewer === opts.reviewer);
+        }
+        if (minSeverity) {
+          findings = findings.filter(
+            (f) => severityRank(f.severity) <= severityRank(minSeverity),
+          );
+        }
+
+        const autoConfig = join(opts.workdir, ".loupe.json");
+        const configPath =
+          opts.config ?? (existsSync(autoConfig) ? autoConfig : undefined);
+        const settings = configPath ? loadSettings(configPath) : {};
+        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const model =
+          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+        const reasoningRaw = opts.reasoning ?? settings.reasoning;
+        const reasoning = reasoningRaw
+          ? parseReasoning(reasoningRaw)
+          : undefined;
+
+        const providers = resolveProviders(opts.providers, {
+          env: opts.infisicalEnv,
+          projectId: opts.infisicalProject,
+        });
+        const { harness, harnessEnv } = await resolveHarness({
+          harnessName,
+          providers,
+          logger,
+        });
+
+        const result = await runVerifiedFix({
+          workdir: opts.workdir,
+          findings,
+          harness,
+          harnessEnv,
+          whipConfig: settings.whip,
+          model,
+          reasoning,
+          verifyCommand: opts.verifyCommand,
+          apply: opts.apply,
+          maxTurns: opts.maxTurns,
+          timeoutMs: opts.timeoutMs,
+          logger,
+        });
+
+        if (format === "json") {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          const status = result.ok
+            ? result.applied
+              ? "APPLIED"
+              : "VERIFIED (dry-run; pass --apply to write)"
+            : "FAILED";
+          console.log(`loupe fix: ${status}`);
+          if (result.summary) console.log(`Summary: ${result.summary}`);
+          if (result.filesChanged.length > 0) {
+            console.log(`Files: ${result.filesChanged.join(", ")}`);
+          }
+          if (result.verifyCommand) {
+            console.log(
+              `Verify (${result.verifyCommand}): ${result.verifyPassed === true ? "PASSED" : result.verifyPassed === false ? "FAILED" : "SKIPPED"}`,
+            );
+          }
+          if (result.error) console.log(`Error: ${result.error}`);
+          if (result.verifyPassed === false && result.verifyOutput) {
+            console.log(`\nVerification output:\n${result.verifyOutput}`);
+          }
+          if (!result.applied && result.diff) {
+            console.log(`\nDiff:\n${result.diff}`);
+          }
+        }
+
+        if (!result.ok) {
+          process.exitCode = 1;
+        }
+      } finally {
+        if (format !== "json") await shutdownLogger();
+      }
+    },
+  );
+
+program
+  .command("mcp")
+  .description(
+    "Start Loupe's native JSON-RPC 2.0 MCP server over stdio for coding agents",
+  )
+  .action(async () => {
+    await runLoupeMcpStdio();
+  });
 
 program.parseAsync().catch((err: unknown) => {
   console.error("loupe failed:", err instanceof Error ? err.message : err);

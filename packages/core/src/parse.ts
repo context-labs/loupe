@@ -7,6 +7,7 @@ import {
   salvagedFindingSchema,
   verificationSchema,
   type Finding,
+  type FindingProof,
   type Note,
   type ReviewOutput,
   type Severity,
@@ -25,6 +26,28 @@ import {
  */
 function neutralizeMarkers(s: string): string {
   return s.replace(/<!--(\s*)loupe:/gi, "<!--$1loupe​:");
+}
+
+function sanitizeSuggestion(
+  suggestion: string | undefined,
+): string | undefined {
+  if (suggestion === undefined) return undefined;
+  // Never inject invisible characters into committable code; drop any
+  // suggestion containing a reserved loupe HTML marker instead.
+  return neutralizeMarkers(suggestion) === suggestion ? suggestion : undefined;
+}
+
+function sanitizeProof(
+  proof: FindingProof | undefined,
+): FindingProof | undefined {
+  if (proof === undefined) return undefined;
+  if (
+    neutralizeMarkers(proof.command) !== proof.command ||
+    neutralizeMarkers(proof.output) !== proof.output
+  ) {
+    return undefined;
+  }
+  return proof;
 }
 
 /**
@@ -138,29 +161,21 @@ export function parseReviewOutput(stdout: string): ParsedReview {
       const r = schema.safeParse(i);
       return r.success && r.data !== undefined ? [r.data] : [];
     });
-  const sanitizeSuggestion = (
-    suggestion: string | undefined,
-  ): string | undefined => {
-    if (suggestion === undefined) return undefined;
-    // Never inject invisible characters into committable code; drop any
-    // suggestion containing a reserved loupe HTML marker instead.
-    return neutralizeMarkers(suggestion) === suggestion
-      ? suggestion
-      : undefined;
-  };
   const keptFindings: Finding[] = [];
   const salvagedFindings: Note[] = [];
   let malformedFindings = 0;
   for (const item of findings) {
     const kept = findingSchema.safeParse(item);
     if (kept.success) {
-      const { suggestion: rawSuggestion, ...rest } = kept.data;
+      const { suggestion: rawSuggestion, proof: rawProof, ...rest } = kept.data;
       const safeSuggestion = sanitizeSuggestion(rawSuggestion);
+      const safeProof = sanitizeProof(rawProof);
       keptFindings.push({
         ...rest,
         ...(rest.title ? { title: neutralizeMarkers(rest.title) } : {}),
         body: neutralizeMarkers(rest.body),
         ...(safeSuggestion !== undefined ? { suggestion: safeSuggestion } : {}),
+        ...(safeProof !== undefined ? { proof: safeProof } : {}),
       });
       continue;
     }
@@ -169,13 +184,19 @@ export function parseReviewOutput(stdout: string): ParsedReview {
     // with nothing but a count to show for it.
     const salvaged = salvagedFindingSchema.safeParse(item);
     if (salvaged.success) {
-      const { suggestion: rawSuggestion, ...rest } = salvaged.data;
+      const {
+        suggestion: rawSuggestion,
+        proof: rawProof,
+        ...rest
+      } = salvaged.data;
       const safeSuggestion = sanitizeSuggestion(rawSuggestion);
+      const safeProof = sanitizeProof(rawProof);
       salvagedFindings.push({
         ...rest,
         ...(rest.title ? { title: neutralizeMarkers(rest.title) } : {}),
         body: neutralizeMarkers(rest.body),
         ...(safeSuggestion !== undefined ? { suggestion: safeSuggestion } : {}),
+        ...(safeProof !== undefined ? { proof: safeProof } : {}),
       });
     } else malformedFindings++;
   }
@@ -205,6 +226,9 @@ export type Verdict = {
   readonly real: boolean;
   readonly reason?: string;
   readonly severity?: Severity;
+  readonly startLine?: number;
+  readonly suggestion?: string;
+  readonly proof?: FindingProof;
 };
 
 /**
@@ -242,10 +266,21 @@ export function parseVerification(
     if (v.index >= expectedCount) reasons.push(`index ${v.index} out of range`);
     else if (verdicts.has(v.index)) reasons.push(`duplicate index ${v.index}`);
     else {
+      const safeSuggestion = v.real
+        ? sanitizeSuggestion(v.suggestion)
+        : undefined;
+      const suggestionRejected =
+        v.suggestion !== undefined && safeSuggestion === undefined;
+      const safeStartLine =
+        v.real && !suggestionRejected ? v.startLine : undefined;
+      const safeProof = v.real ? sanitizeProof(v.proof) : undefined;
       verdicts.set(v.index, {
         real: v.real,
         reason: v.reason,
         ...(v.severity ? { severity: v.severity } : {}),
+        ...(safeStartLine !== undefined ? { startLine: safeStartLine } : {}),
+        ...(safeSuggestion !== undefined ? { suggestion: safeSuggestion } : {}),
+        ...(safeProof !== undefined ? { proof: safeProof } : {}),
       });
     }
   }

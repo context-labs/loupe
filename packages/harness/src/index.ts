@@ -57,6 +57,12 @@ export type HarnessContext = {
   readonly model?: string;
   /** Allow the agent to use tools and explore the checkout (vs diff-only). */
   readonly agentic?: boolean;
+  /**
+   * Keep the harness read-only (default `true` for reviews). Set to `false`
+   * only when the caller explicitly runs edits inside an isolated worktree
+   * (such as `runVerifiedFix`).
+   */
+  readonly readOnly?: boolean;
   readonly workdir: string;
   readonly env: Record<string, string>;
   /** whip provider/model catalog to materialize into a throwaway WHIP_HOME. */
@@ -399,12 +405,15 @@ export function runCli(
 
 /** Argument list for `claude -p`; exported so the flag mapping is testable. */
 export function buildClaudeArgs(
-  ctx: Pick<HarnessContext, "systemPrompt" | "model" | "reasoning">,
+  ctx: Pick<
+    HarnessContext,
+    "systemPrompt" | "model" | "reasoning" | "readOnly"
+  >,
 ): string[] {
   const args = [
     "-p",
     "--permission-mode",
-    "plan",
+    ctx.readOnly === false ? "acceptEdits" : "plan",
     "--append-system-prompt",
     ctx.systemPrompt,
   ];
@@ -426,9 +435,10 @@ export function claudeHarness(): Harness {
 
 /** Argument list for `codex exec`; exported so the flag mapping is testable. */
 export function buildCodexArgs(
-  ctx: Pick<HarnessContext, "model" | "reasoning">,
+  ctx: Pick<HarnessContext, "model" | "reasoning" | "readOnly">,
 ): string[] {
   const args = ["exec"];
+  if (ctx.readOnly === false) args.push("-s", "workspace-write");
   if (ctx.model) args.push("--model", ctx.model);
   if (ctx.reasoning) args.push("-c", `model_reasoning_effort=${ctx.reasoning}`);
   args.push("-");

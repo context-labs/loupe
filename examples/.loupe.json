@@ -6,7 +6,7 @@
   "timezone": "PST",
   "dir": "inference",
   "precedentsFile": "precedents.md",
-  "skipTitlePatterns": ["^Promote development to main"],
+  "streamingPublication": true,
   "whip": {
     "provider": {
       "name": "inference-net",
@@ -29,6 +29,7 @@
       "promptFile": "reviewers/bugs.md",
       "include": ["**/*.ts", "**/*.tsx"],
       "exclude": ["**/*.test.ts", "**/tests/**"],
+      "skipTitlePatterns": ["^Promote development to main"],
       "reasoning": "medium"
     },
     {
@@ -39,6 +40,7 @@
         "**/migrations/**/migration.ts",
         "**/migrations/**/*.up.sql"
       ],
+      "skipTitlePatterns": ["^Promote development to main"],
       "reasoning": "high"
     },
     {

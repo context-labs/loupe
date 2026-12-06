@@ -1,0 +1,1724 @@
+import { execFile } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+
+import type { Harness, WhipConfig } from "@loupe/harness";
+import type { Logger } from "@loupe/logger";
+import { z } from "zod";
+
+import type { LocalReviewRequest, ReviewResult, ReviewRunCache } from "./index";
+import { parseUnifiedDiff, type LocalDiffContext } from "./local";
+import { resolveWithin } from "./paths";
+import type { ReasoningEffort } from "./prompt";
+import type { FindingOutcomeKind, ReplayDatasetEntry } from "./scorecard";
+import type { Profile, Severity } from "./types";
+
+const DEFAULT_LINE_TOLERANCE = 15;
+const DEFAULT_MIN_SIMILARITY = 0.25;
+const DEFAULT_CONCURRENCY = 2;
+const REGRESSION_THRESHOLD = 0.02;
+const FLOAT_EPSILON = 1e-9;
+const GIT_TIMEOUT_MS = 60_000;
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+const DEFAULT_CONVENTION_PATHS: readonly string[] = [
+  "CLAUDE.md",
+  "AGENTS.md",
+  ".loupe.md",
+  "CONTRIBUTING.md",
+];
+
+const STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "that",
+  "this",
+  "with",
+  "from",
+  "are",
+  "was",
+  "were",
+  "but",
+  "can",
+  "will",
+  "has",
+  "have",
+  "had",
+  "its",
+  "into",
+  "onto",
+  "when",
+  "where",
+  "which",
+  "while",
+  "who",
+  "whom",
+  "why",
+  "how",
+  "all",
+  "any",
+  "both",
+  "each",
+  "few",
+  "more",
+  "most",
+  "other",
+  "some",
+  "such",
+  "only",
+  "own",
+  "same",
+  "than",
+  "too",
+  "very",
+  "just",
+  "also",
+  "been",
+  "being",
+  "does",
+  "did",
+  "about",
+  "above",
+  "after",
+  "again",
+  "against",
+  "because",
+  "before",
+  "below",
+  "between",
+  "during",
+  "further",
+  "here",
+  "there",
+  "these",
+  "those",
+  "they",
+  "them",
+  "their",
+  "through",
+  "under",
+  "until",
+  "would",
+  "could",
+  "should",
+  "might",
+  "our",
+  "out",
+  "over",
+  "then",
+  "once",
+  "your",
+  "you",
+]);
+
+const severityLiteralSchema = z.enum(["blocker", "warning", "nit"]);
+const outcomeLiteralSchema = z.enum(["fixed", "dismissed", "ignored", "open"]);
+
+const replayDatasetEntrySchema = z.object({
+  pr: z.number().int().positive(),
+  url: z.string(),
+  baseSha: z.string(),
+  headSha: z.string(),
+  reviewer: z.string().min(1),
+  severity: severityLiteralSchema,
+  path: z.string().min(1),
+  line: z.number().int().nullable(),
+  title: z.string(),
+  body: z.string(),
+  outcome: outcomeLiteralSchema,
+  humanReply: z.string().nullable(),
+});
+
+const predictedFindingSchema = z.object({
+  reviewer: z.string().min(1).optional(),
+  severity: severityLiteralSchema.default("warning"),
+  path: z.string().min(1),
+  line: z.number().int().nullable().optional(),
+  title: z.string().optional(),
+  body: z.string(),
+});
+
+const flatPredictionRowSchema = predictedFindingSchema.extend({
+  pr: z.number().int().positive(),
+  baseSha: z.string().optional(),
+  headSha: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
+});
+
+const casePredictionRowSchema = z.object({
+  pr: z.number().int().positive(),
+  baseSha: z.string().optional(),
+  headSha: z.string().optional(),
+  status: z.enum(["completed", "failed"]).optional(),
+  error: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
+  findings: z.array(predictedFindingSchema),
+});
+
+const evalReviewerConfigSchema = z.object({
+  name: z.string().min(1),
+  prompt: z.string().optional(),
+  promptFile: z.string().optional(),
+  include: z.array(z.string()).optional(),
+  exclude: z.array(z.string()).optional(),
+  whenChanged: z.array(z.string()).optional(),
+  model: z.string().optional(),
+  reasoning: z.enum(["low", "medium", "high"]).optional(),
+  agentic: z.boolean().optional(),
+  profile: z.enum(["quiet", "chill", "assertive"]).optional(),
+  verify: z.boolean().optional(),
+  verifyModel: z.string().optional(),
+  verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+  pathInstructions: z
+    .array(z.object({ glob: z.string(), instruction: z.string() }))
+    .optional(),
+  skills: z.array(z.string()).optional(),
+  maxTurns: z.number().int().positive().optional(),
+  maxComments: z.number().int().positive().optional(),
+  procedure: z.boolean().optional(),
+  promptCache: z.boolean().optional(),
+  dir: z.union([z.string(), z.array(z.string())]).optional(),
+  precedentsFile: z.string().min(1).optional(),
+});
+
+const evalConfigSchema = z.object({
+  reviewers: z.array(evalReviewerConfigSchema).min(1),
+  skills: z.array(z.string()).optional(),
+  precedentsFile: z.string().min(1).optional(),
+  model: z.string().optional(),
+  reasoning: z.enum(["low", "medium", "high"]).optional(),
+  verifyModel: z.string().optional(),
+  verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+  profile: z.enum(["quiet", "chill", "assertive"]).optional(),
+  timezone: z.string().optional(),
+  dir: z.union([z.string(), z.array(z.string())]).optional(),
+  maxTurns: z.number().int().positive().optional(),
+  maxComments: z.number().int().positive().optional(),
+  procedure: z.boolean().optional(),
+  promptCache: z.boolean().optional(),
+});
+
+export type ReplayCase = {
+  readonly key: string;
+  readonly pr: number;
+  readonly url: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly reviewers: readonly string[];
+  readonly entries: readonly ReplayDatasetEntry[];
+  readonly fixedFindings: readonly ReplayDatasetEntry[];
+  readonly dismissedFindings: readonly ReplayDatasetEntry[];
+  readonly otherFindings: readonly ReplayDatasetEntry[];
+};
+
+export type PredictedEvalFinding = {
+  readonly reviewer?: string;
+  readonly severity: Severity;
+  readonly path: string;
+  readonly line?: number | null;
+  readonly title?: string;
+  readonly body: string;
+};
+
+export type MatchFindingsOptions = {
+  readonly lineTolerance?: number;
+  readonly minSimilarity?: number;
+};
+
+export type MatchedFindingPair = {
+  readonly predicted: PredictedEvalFinding;
+  readonly groundTruth: ReplayDatasetEntry;
+  readonly similarity: number;
+  readonly lineDelta: number | null;
+};
+
+export type FindingMatchResult = {
+  readonly matchedFixed: readonly MatchedFindingPair[];
+  readonly missedFixed: readonly ReplayDatasetEntry[];
+  readonly matchedDismissed: readonly MatchedFindingPair[];
+  readonly avoidedDismissed: readonly ReplayDatasetEntry[];
+  readonly novelPredictions: readonly PredictedEvalFinding[];
+};
+
+export type ReplayCaseResult = {
+  readonly pr: number;
+  readonly url: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly status: "completed" | "failed";
+  readonly error?: string;
+  readonly durationMs: number;
+  readonly predicted: readonly PredictedEvalFinding[];
+  readonly match: FindingMatchResult;
+};
+
+export type EvalReportMeta = {
+  readonly generatedAt?: string;
+  readonly repo?: string;
+  readonly harness?: string;
+  readonly model?: string;
+  readonly reasoning?: ReasoningEffort;
+  readonly verify?: boolean;
+  readonly verifyModel?: string;
+  readonly verifyReasoning?: ReasoningEffort;
+  readonly reviewerFilter?: string;
+  readonly label?: string;
+};
+
+export type LatencySummary = {
+  readonly p50: number | null;
+  readonly p90: number | null;
+  readonly max: number | null;
+  readonly mean: number | null;
+  readonly sampleCount: number;
+};
+
+export type EvalReviewerMetrics = {
+  readonly reviewer: string;
+  readonly matchedFixed: number;
+  readonly totalFixed: number;
+  readonly fixedRecall: number | null;
+  readonly matchedDismissed: number;
+  readonly totalDismissed: number;
+  readonly dismissedFpRate: number | null;
+  readonly estimatedPrecision: number | null;
+  readonly precisionDenominator: number;
+  readonly novelCount: number;
+};
+
+export type EvalReport = {
+  readonly generatedAt: string;
+  readonly meta: EvalReportMeta;
+  readonly totalCases: number;
+  readonly completedCases: number;
+  readonly failedCases: number;
+  readonly matchedFixed: number;
+  readonly totalFixed: number;
+  readonly fixedRecall: number | null;
+  readonly matchedDismissed: number;
+  readonly totalDismissed: number;
+  readonly dismissedFpRate: number | null;
+  readonly estimatedPrecision: number | null;
+  readonly precisionDenominator: number;
+  readonly novelCount: number;
+  readonly latencyMs: LatencySummary;
+  readonly byReviewer: readonly EvalReviewerMetrics[];
+  readonly cases: readonly ReplayCaseResult[];
+};
+
+export type EvalComparison = {
+  readonly recallDelta: number | null;
+  readonly fpRateDelta: number | null;
+  readonly precisionDelta: number | null;
+  readonly p90LatencyDeltaMs: number | null;
+  readonly regressed: boolean;
+  readonly reasons: readonly string[];
+};
+
+export type RunReplayEvalOptions = {
+  readonly repoDir: string;
+  readonly entries: readonly ReplayDatasetEntry[];
+  readonly limit?: number;
+  readonly concurrency?: number;
+  readonly harness: Harness;
+  readonly harnessEnv?: Record<string, string>;
+  readonly whipConfig?: WhipConfig;
+  readonly model?: string;
+  readonly reasoning?: ReasoningEffort;
+  readonly verify?: boolean;
+  readonly verifyModel?: string;
+  readonly verifyReasoning?: ReasoningEffort;
+  readonly reviewerFilter?: string;
+  readonly configPath?: string;
+  readonly precedentsText?: string;
+  readonly conventionPaths?: readonly string[];
+  readonly profile?: Profile;
+  readonly agentic?: boolean;
+  readonly maxTurns?: number;
+  readonly matchOptions?: MatchFindingsOptions;
+  readonly label?: string;
+  readonly logger?: Logger;
+};
+
+type ResolvedEvalReviewer = {
+  readonly name: string;
+  readonly guidance?: string;
+  readonly include?: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly whenChanged?: readonly string[];
+  readonly model?: string;
+  readonly reasoning?: ReasoningEffort;
+  readonly agentic?: boolean;
+  readonly profile?: Profile;
+  readonly verify?: boolean;
+  readonly verifyModel?: string;
+  readonly verifyReasoning?: ReasoningEffort;
+  readonly pathInstructions?: readonly { glob: string; instruction: string }[];
+  readonly skills?: readonly string[];
+  readonly maxTurns?: number;
+  readonly maxComments?: number;
+  readonly procedure?: boolean;
+  readonly promptCache?: boolean;
+  readonly dirs?: readonly string[];
+  readonly timezone?: string;
+  readonly precedentsText?: string;
+};
+
+type GitExecResult = {
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr: string;
+};
+
+function makeNoopLogger(): Logger {
+  const logger: Logger = {
+    debug: () => undefined,
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+    child: () => logger,
+  };
+  return logger;
+}
+
+function caseKey(pr: number, baseSha: string, headSha: string): string {
+  return `${pr}:${baseSha}:${headSha}`;
+}
+
+function normalizeEvalPath(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/|\/)+/, "");
+}
+
+function tokenizeForMatch(text: string): ReadonlySet<string> {
+  const expanded = text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+  const matches = expanded.match(/[a-z0-9]{3,}/g);
+  if (!matches) return new Set();
+  const tokens = new Set<string>();
+  for (const token of matches) {
+    if (!STOPWORDS.has(token)) {
+      tokens.add(token);
+    }
+  }
+  return tokens;
+}
+
+function jaccardSimilarity(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const token of a) {
+    if (b.has(token)) intersection++;
+  }
+  const union = a.size + b.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+function formatZodIssues(err: z.ZodError): string {
+  return err.issues
+    .map((issue) => {
+      const path = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+      return `${path}${issue.message}`;
+    })
+    .join("; ");
+}
+
+/**
+ * Parse a replay dataset JSONL string into validated `ReplayDatasetEntry` items.
+ * Ignores blank lines and throws clear 1-based line-numbered errors on malformed JSON
+ * or missing/invalid required fields.
+ */
+export function parseReplayDatasetJsonl(jsonl: string): ReplayDatasetEntry[] {
+  const lines = jsonl.split(/\r?\n/);
+  const entries: ReplayDatasetEntry[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]?.trim() ?? "";
+    if (raw.length === 0) continue;
+    const lineNumber = i + 1;
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`Malformed JSON on line ${lineNumber}: ${detail}`);
+    }
+
+    const validated = replayDatasetEntrySchema.safeParse(parsedJson);
+    if (!validated.success) {
+      throw new Error(
+        `Invalid replay dataset entry on line ${lineNumber}: ${formatZodIssues(validated.error)}`,
+      );
+    }
+
+    const d = validated.data;
+    entries.push({
+      pr: d.pr,
+      url: d.url,
+      baseSha: d.baseSha,
+      headSha: d.headSha,
+      reviewer: d.reviewer,
+      severity: d.severity,
+      path: d.path,
+      line: d.line,
+      title: d.title,
+      body: d.body,
+      outcome: d.outcome as FindingOutcomeKind,
+      humanReply: d.humanReply,
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Group replay dataset entries by `(pr, baseSha, headSha)` in deterministic
+ * first-seen order, separating `fixed` and `dismissed` ground-truth findings.
+ */
+export function groupReplayCases(
+  entries: readonly ReplayDatasetEntry[],
+): ReplayCase[] {
+  const grouped = new Map<
+    string,
+    {
+      pr: number;
+      url: string;
+      baseSha: string;
+      headSha: string;
+      reviewers: Set<string>;
+      entries: ReplayDatasetEntry[];
+      fixedFindings: ReplayDatasetEntry[];
+      dismissedFindings: ReplayDatasetEntry[];
+      otherFindings: ReplayDatasetEntry[];
+    }
+  >();
+
+  for (const entry of entries) {
+    const key = caseKey(entry.pr, entry.baseSha, entry.headSha);
+    let bucket = grouped.get(key);
+    if (!bucket) {
+      bucket = {
+        pr: entry.pr,
+        url: entry.url,
+        baseSha: entry.baseSha,
+        headSha: entry.headSha,
+        reviewers: new Set<string>(),
+        entries: [],
+        fixedFindings: [],
+        dismissedFindings: [],
+        otherFindings: [],
+      };
+      grouped.set(key, bucket);
+    }
+    bucket.reviewers.add(entry.reviewer);
+    bucket.entries.push(entry);
+    if (entry.outcome === "fixed") {
+      bucket.fixedFindings.push(entry);
+    } else if (entry.outcome === "dismissed") {
+      bucket.dismissedFindings.push(entry);
+    } else {
+      bucket.otherFindings.push(entry);
+    }
+  }
+
+  return Array.from(grouped.entries()).map(([key, bucket]) => ({
+    key,
+    pr: bucket.pr,
+    url: bucket.url,
+    baseSha: bucket.baseSha,
+    headSha: bucket.headSha,
+    reviewers: Array.from(bucket.reviewers).sort((a, b) => a.localeCompare(b)),
+    entries: bucket.entries,
+    fixedFindings: bucket.fixedFindings,
+    dismissedFindings: bucket.dismissedFindings,
+    otherFindings: bucket.otherFindings,
+  }));
+}
+
+/**
+ * Greedily pair predicted findings 1-to-1 against ground-truth `fixed` and
+ * `dismissed` entries by normalized path, line proximity, and token Jaccard similarity.
+ */
+export function matchFindingsToGroundTruth(
+  predicted: readonly PredictedEvalFinding[],
+  groundTruth: readonly ReplayDatasetEntry[],
+  options?: MatchFindingsOptions,
+): FindingMatchResult {
+  const lineTolerance = options?.lineTolerance ?? DEFAULT_LINE_TOLERANCE;
+  const minSimilarity = options?.minSimilarity ?? DEFAULT_MIN_SIMILARITY;
+
+  const predPrep = predicted.map((finding, index) => ({
+    index,
+    finding,
+    normPath: normalizeEvalPath(finding.path),
+    line: finding.line ?? null,
+    tokens: tokenizeForMatch(`${finding.title ?? ""} ${finding.body}`),
+  }));
+
+  const labeledGt = groundTruth
+    .map((entry, index) => ({
+      index,
+      entry,
+      normPath: normalizeEvalPath(entry.path),
+      line: entry.line,
+      tokens: tokenizeForMatch(`${entry.title} ${entry.body}`),
+    }))
+    .filter(
+      (item) =>
+        item.entry.outcome === "fixed" || item.entry.outcome === "dismissed",
+    );
+
+  type CandidatePair = {
+    readonly predIdx: number;
+    readonly gtIdx: number;
+    readonly similarity: number;
+    readonly lineDelta: number | null;
+    readonly sortLineDistance: number;
+  };
+
+  const candidates: CandidatePair[] = [];
+  for (const p of predPrep) {
+    for (const g of labeledGt) {
+      if (p.normPath !== g.normPath) continue;
+      let lineDelta: number | null = null;
+      if (p.line !== null && g.line !== null) {
+        lineDelta = Math.abs(p.line - g.line);
+        if (lineDelta > lineTolerance) continue;
+      }
+      const similarity = jaccardSimilarity(p.tokens, g.tokens);
+      if (similarity + FLOAT_EPSILON < minSimilarity) continue;
+      candidates.push({
+        predIdx: p.index,
+        gtIdx: g.index,
+        similarity,
+        lineDelta,
+        sortLineDistance: lineDelta ?? lineTolerance + 1,
+      });
+    }
+  }
+
+  candidates.sort(
+    (a, b) =>
+      b.similarity - a.similarity ||
+      a.sortLineDistance - b.sortLineDistance ||
+      a.predIdx - b.predIdx ||
+      a.gtIdx - b.gtIdx,
+  );
+
+  const usedPred = new Set<number>();
+  const usedGt = new Set<number>();
+  const matchedFixed: MatchedFindingPair[] = [];
+  const matchedDismissed: MatchedFindingPair[] = [];
+
+  for (const pair of candidates) {
+    if (usedPred.has(pair.predIdx) || usedGt.has(pair.gtIdx)) continue;
+    const predFinding = predicted[pair.predIdx];
+    const gtEntry = groundTruth[pair.gtIdx];
+    if (!predFinding || !gtEntry) continue;
+    usedPred.add(pair.predIdx);
+    usedGt.add(pair.gtIdx);
+
+    const record: MatchedFindingPair = {
+      predicted: predFinding,
+      groundTruth: gtEntry,
+      similarity: pair.similarity,
+      lineDelta: pair.lineDelta,
+    };
+    if (gtEntry.outcome === "fixed") {
+      matchedFixed.push(record);
+    } else if (gtEntry.outcome === "dismissed") {
+      matchedDismissed.push(record);
+    }
+  }
+
+  const missedFixed: ReplayDatasetEntry[] = [];
+  const avoidedDismissed: ReplayDatasetEntry[] = [];
+  for (const g of labeledGt) {
+    if (usedGt.has(g.index)) continue;
+    if (g.entry.outcome === "fixed") {
+      missedFixed.push(g.entry);
+    } else if (g.entry.outcome === "dismissed") {
+      avoidedDismissed.push(g.entry);
+    }
+  }
+
+  const novelPredictions: PredictedEvalFinding[] = [];
+  for (const p of predPrep) {
+    if (!usedPred.has(p.index)) {
+      novelPredictions.push(p.finding);
+    }
+  }
+
+  return {
+    matchedFixed,
+    missedFixed,
+    matchedDismissed,
+    avoidedDismissed,
+    novelPredictions,
+  };
+}
+
+function emptyMatchForCase(replayCase: ReplayCase): FindingMatchResult {
+  return {
+    matchedFixed: [],
+    missedFixed: [...replayCase.fixedFindings],
+    matchedDismissed: [],
+    avoidedDismissed: [...replayCase.dismissedFindings],
+    novelPredictions: [],
+  };
+}
+
+function computePercentile(
+  sorted: readonly number[],
+  percentile: number,
+): number | null {
+  if (sorted.length === 0) return null;
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil(percentile * sorted.length) - 1),
+  );
+  return sorted[idx] ?? null;
+}
+
+function summarizeLatency(durations: readonly number[]): LatencySummary {
+  if (durations.length === 0) {
+    return {
+      p50: null,
+      p90: null,
+      max: null,
+      mean: null,
+      sampleCount: 0,
+    };
+  }
+  const sorted = [...durations].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  return {
+    p50: computePercentile(sorted, 0.5),
+    p90: computePercentile(sorted, 0.9),
+    max: sorted[sorted.length - 1] ?? null,
+    mean: sum / sorted.length,
+    sampleCount: sorted.length,
+  };
+}
+
+/**
+ * Aggregate per-case replay results into an `EvalReport` with explicit denominators,
+ * latency percentiles, and per-reviewer breakdown.
+ */
+export function buildEvalReport(
+  caseResults: readonly ReplayCaseResult[],
+  meta: EvalReportMeta = {},
+): EvalReport {
+  let completedCases = 0;
+  let failedCases = 0;
+  let matchedFixed = 0;
+  let totalFixed = 0;
+  let matchedDismissed = 0;
+  let totalDismissed = 0;
+  let novelCount = 0;
+  const completedDurations: number[] = [];
+
+  type MutableReviewerCounts = {
+    matchedFixed: number;
+    totalFixed: number;
+    matchedDismissed: number;
+    totalDismissed: number;
+    novelCount: number;
+  };
+  const reviewerMap = new Map<string, MutableReviewerCounts>();
+  const getReviewer = (name: string): MutableReviewerCounts => {
+    let bucket = reviewerMap.get(name);
+    if (!bucket) {
+      bucket = {
+        matchedFixed: 0,
+        totalFixed: 0,
+        matchedDismissed: 0,
+        totalDismissed: 0,
+        novelCount: 0,
+      };
+      reviewerMap.set(name, bucket);
+    }
+    return bucket;
+  };
+
+  for (const result of caseResults) {
+    if (result.status === "failed") {
+      failedCases++;
+      continue;
+    }
+    completedCases++;
+    completedDurations.push(result.durationMs);
+
+    const m = result.match;
+    matchedFixed += m.matchedFixed.length;
+    totalFixed += m.matchedFixed.length + m.missedFixed.length;
+    matchedDismissed += m.matchedDismissed.length;
+    totalDismissed += m.matchedDismissed.length + m.avoidedDismissed.length;
+    novelCount += m.novelPredictions.length;
+
+    for (const pair of m.matchedFixed) {
+      const r = getReviewer(pair.groundTruth.reviewer);
+      r.matchedFixed++;
+      r.totalFixed++;
+    }
+    for (const entry of m.missedFixed) {
+      const r = getReviewer(entry.reviewer);
+      r.totalFixed++;
+    }
+    for (const pair of m.matchedDismissed) {
+      const r = getReviewer(pair.groundTruth.reviewer);
+      r.matchedDismissed++;
+      r.totalDismissed++;
+    }
+    for (const entry of m.avoidedDismissed) {
+      const r = getReviewer(entry.reviewer);
+      r.totalDismissed++;
+    }
+    for (const pred of m.novelPredictions) {
+      const r = getReviewer(pred.reviewer ?? "default");
+      r.novelCount++;
+    }
+  }
+
+  const fixedRecall = totalFixed > 0 ? matchedFixed / totalFixed : null;
+  const dismissedFpRate =
+    totalDismissed > 0 ? matchedDismissed / totalDismissed : null;
+  const precisionDenominator = matchedFixed + matchedDismissed;
+  const estimatedPrecision =
+    precisionDenominator > 0 ? matchedFixed / precisionDenominator : null;
+
+  const byReviewer: EvalReviewerMetrics[] = Array.from(reviewerMap.entries())
+    .map(([reviewer, counts]) => {
+      const revPrecDenom = counts.matchedFixed + counts.matchedDismissed;
+      return {
+        reviewer,
+        matchedFixed: counts.matchedFixed,
+        totalFixed: counts.totalFixed,
+        fixedRecall:
+          counts.totalFixed > 0
+            ? counts.matchedFixed / counts.totalFixed
+            : null,
+        matchedDismissed: counts.matchedDismissed,
+        totalDismissed: counts.totalDismissed,
+        dismissedFpRate:
+          counts.totalDismissed > 0
+            ? counts.matchedDismissed / counts.totalDismissed
+            : null,
+        estimatedPrecision:
+          revPrecDenom > 0 ? counts.matchedFixed / revPrecDenom : null,
+        precisionDenominator: revPrecDenom,
+        novelCount: counts.novelCount,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.totalFixed + b.totalDismissed - (a.totalFixed + a.totalDismissed) ||
+        a.reviewer.localeCompare(b.reviewer),
+    );
+
+  return {
+    generatedAt: meta.generatedAt ?? new Date().toISOString(),
+    meta,
+    totalCases: caseResults.length,
+    completedCases,
+    failedCases,
+    matchedFixed,
+    totalFixed,
+    fixedRecall,
+    matchedDismissed,
+    totalDismissed,
+    dismissedFpRate,
+    estimatedPrecision,
+    precisionDenominator,
+    novelCount,
+    latencyMs: summarizeLatency(completedDurations),
+    byReviewer,
+    cases: [...caseResults],
+  };
+}
+
+/**
+ * Compare a current eval report against a baseline report and flag regression
+ * if fixed recall dropped by > 0.02 or dismissed FP rate increased by > 0.02.
+ */
+export function compareEvalReports(
+  current: EvalReport,
+  baseline: EvalReport,
+): EvalComparison {
+  const recallDelta =
+    current.fixedRecall !== null && baseline.fixedRecall !== null
+      ? current.fixedRecall - baseline.fixedRecall
+      : null;
+  const fpRateDelta =
+    current.dismissedFpRate !== null && baseline.dismissedFpRate !== null
+      ? current.dismissedFpRate - baseline.dismissedFpRate
+      : null;
+  const precisionDelta =
+    current.estimatedPrecision !== null && baseline.estimatedPrecision !== null
+      ? current.estimatedPrecision - baseline.estimatedPrecision
+      : null;
+  const p90LatencyDeltaMs =
+    current.latencyMs.p90 !== null && baseline.latencyMs.p90 !== null
+      ? current.latencyMs.p90 - baseline.latencyMs.p90
+      : null;
+
+  const reasons: string[] = [];
+  if (baseline.completedCases > 0 && current.completedCases === 0) {
+    reasons.push(
+      `All replay cases failed (0/${current.totalCases} completed vs ${baseline.completedCases}/${baseline.totalCases} in baseline)`,
+    );
+  }
+  if (current.failedCases > baseline.failedCases) {
+    reasons.push(
+      `Failed replay cases increased (${baseline.failedCases} -> ${current.failedCases})`,
+    );
+  }
+  if (baseline.fixedRecall !== null && current.fixedRecall === null) {
+    reasons.push(
+      "Fixed recall became unavailable (no fixed ground-truth cases completed)",
+    );
+  }
+  if (baseline.dismissedFpRate !== null && current.dismissedFpRate === null) {
+    reasons.push(
+      "Dismissed FP rate became unavailable (no dismissed ground-truth cases completed)",
+    );
+  }
+  if (
+    recallDelta !== null &&
+    recallDelta < -REGRESSION_THRESHOLD - FLOAT_EPSILON
+  ) {
+    reasons.push(
+      `Fixed recall dropped by ${(Math.abs(recallDelta) * 100).toFixed(1)}pp (${((baseline.fixedRecall ?? 0) * 100).toFixed(1)}% -> ${((current.fixedRecall ?? 0) * 100).toFixed(1)}%)`,
+    );
+  }
+  if (
+    fpRateDelta !== null &&
+    fpRateDelta > REGRESSION_THRESHOLD + FLOAT_EPSILON
+  ) {
+    reasons.push(
+      `Dismissed FP rate increased by ${(fpRateDelta * 100).toFixed(1)}pp (${((baseline.dismissedFpRate ?? 0) * 100).toFixed(1)}% -> ${((current.dismissedFpRate ?? 0) * 100).toFixed(1)}%)`,
+    );
+  }
+
+  return {
+    recallDelta,
+    fpRateDelta,
+    precisionDelta,
+    p90LatencyDeltaMs,
+    regressed: reasons.length > 0,
+    reasons,
+  };
+}
+
+function escapeCell(value: string): string {
+  return value.replace(/\r?\n/g, " ").replace(/\|/g, "\\|").trim();
+}
+
+function formatRatio(
+  rate: number | null,
+  numerator: number,
+  denominator: number,
+): string {
+  if (rate === null || denominator === 0) {
+    return `n/a (${numerator}/${denominator})`;
+  }
+  return `${(rate * 100).toFixed(1)}% (${numerator}/${denominator})`;
+}
+
+function formatMs(value: number | null): string {
+  if (value === null) return "n/a";
+  return `${Math.round(value)} ms`;
+}
+
+function formatPctDelta(delta: number | null): string {
+  if (delta === null) return "n/a";
+  const sign = delta > 0 ? "+" : "";
+  return `${sign}${(delta * 100).toFixed(1)}pp`;
+}
+
+function formatMsDelta(delta: number | null): string {
+  if (delta === null) return "n/a";
+  const rounded = Math.round(delta);
+  const sign = rounded > 0 ? "+" : "";
+  return `${sign}${rounded} ms`;
+}
+
+/**
+ * Render an `EvalReport` (and optional baseline comparison) into scannable
+ * Markdown tables with explicit denominators.
+ */
+export function renderEvalReportMarkdown(
+  report: EvalReport,
+  comparison?: EvalComparison,
+): string {
+  const lines: string[] = [];
+  const titleSuffix = report.meta.label
+    ? `: ${report.meta.label}`
+    : report.meta.repo
+      ? `: ${report.meta.repo}`
+      : "";
+  lines.push(`# Loupe Replay Eval Report${titleSuffix}`);
+  lines.push("");
+
+  const metaParts: string[] = [
+    `Cases: **${report.totalCases}** (${report.completedCases} completed, ${report.failedCases} failed)`,
+  ];
+  if (report.meta.harness)
+    metaParts.push(`Harness: \`${report.meta.harness}\``);
+  if (report.meta.model) metaParts.push(`Model: \`${report.meta.model}\``);
+  if (report.meta.reasoning) {
+    metaParts.push(`Reasoning: \`${report.meta.reasoning}\``);
+  }
+  if (report.meta.verify !== undefined) {
+    metaParts.push(`Verify: \`${report.meta.verify ? "on" : "off"}\``);
+  }
+  if (report.meta.reviewerFilter) {
+    metaParts.push(`Reviewer filter: \`${report.meta.reviewerFilter}\``);
+  }
+  lines.push(metaParts.join(" | "));
+  lines.push("");
+
+  lines.push("## Overall");
+  lines.push("");
+  lines.push(
+    "| Fixed Recall | Dismissed FP Rate | Estimated Precision | Novel Findings | Latency p50 | Latency p90 | Latency max | Latency mean |",
+  );
+  lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push(
+    `| ${formatRatio(report.fixedRecall, report.matchedFixed, report.totalFixed)} | ${formatRatio(report.dismissedFpRate, report.matchedDismissed, report.totalDismissed)} | ${formatRatio(report.estimatedPrecision, report.matchedFixed, report.precisionDenominator)} | ${report.novelCount} | ${formatMs(report.latencyMs.p50)} | ${formatMs(report.latencyMs.p90)} | ${formatMs(report.latencyMs.max)} | ${formatMs(report.latencyMs.mean)} |`,
+  );
+  lines.push("");
+
+  if (comparison) {
+    lines.push("## Baseline Comparison");
+    lines.push("");
+    lines.push(
+      "| Status | Recall Delta | FP Rate Delta | Precision Delta | p90 Latency Delta |",
+    );
+    lines.push("| --- | ---: | ---: | ---: | ---: |");
+    lines.push(
+      `| **${comparison.regressed ? "REGRESSED" : "PASS"}** | ${formatPctDelta(comparison.recallDelta)} | ${formatPctDelta(comparison.fpRateDelta)} | ${formatPctDelta(comparison.precisionDelta)} | ${formatMsDelta(comparison.p90LatencyDeltaMs)} |`,
+    );
+    if (comparison.reasons.length > 0) {
+      lines.push("");
+      for (const reason of comparison.reasons) {
+        lines.push(`- ${reason}`);
+      }
+    }
+    lines.push("");
+  }
+
+  lines.push("## By Reviewer");
+  lines.push("");
+  if (report.byReviewer.length === 0) {
+    lines.push("No reviewer metrics recorded.");
+  } else {
+    lines.push(
+      "| Reviewer | Fixed Recall | Dismissed FP Rate | Estimated Precision | Novel |",
+    );
+    lines.push("| --- | ---: | ---: | ---: | ---: |");
+    for (const r of report.byReviewer) {
+      lines.push(
+        `| \`${escapeCell(r.reviewer)}\` | ${formatRatio(r.fixedRecall, r.matchedFixed, r.totalFixed)} | ${formatRatio(r.dismissedFpRate, r.matchedDismissed, r.totalDismissed)} | ${formatRatio(r.estimatedPrecision, r.matchedFixed, r.precisionDenominator)} | ${r.novelCount} |`,
+      );
+    }
+  }
+  lines.push("");
+
+  lines.push("## Cases");
+  lines.push("");
+  if (report.cases.length === 0) {
+    lines.push("No replay cases evaluated.");
+  } else {
+    lines.push(
+      "| PR | Range | Status | Fixed Recall | Dismissed FP | Novel | Duration | Notes |",
+    );
+    lines.push("| --- | --- | --- | ---: | ---: | ---: | ---: | --- |");
+    for (const c of report.cases) {
+      const prCell = c.url ? `[#${c.pr}](${c.url})` : `#${c.pr}`;
+      const range = `\`${c.baseSha.slice(0, 7)}..${c.headSha.slice(0, 7)}\``;
+      const caseFixedTotal =
+        c.match.matchedFixed.length + c.match.missedFixed.length;
+      const caseDismissedTotal =
+        c.match.matchedDismissed.length + c.match.avoidedDismissed.length;
+      const fixedCell =
+        c.status === "failed"
+          ? "n/a"
+          : formatRatio(
+              caseFixedTotal > 0
+                ? c.match.matchedFixed.length / caseFixedTotal
+                : null,
+              c.match.matchedFixed.length,
+              caseFixedTotal,
+            );
+      const fpCell =
+        c.status === "failed"
+          ? "n/a"
+          : formatRatio(
+              caseDismissedTotal > 0
+                ? c.match.matchedDismissed.length / caseDismissedTotal
+                : null,
+              c.match.matchedDismissed.length,
+              caseDismissedTotal,
+            );
+      const notes = c.error ? escapeCell(c.error) : "";
+      lines.push(
+        `| ${prCell} | ${range} | ${c.status} | ${fixedCell} | ${fpCell} | ${c.match.novelPredictions.length} | ${formatMs(c.durationMs)} | ${notes} |`,
+      );
+    }
+  }
+  lines.push("");
+
+  return lines.join("\n");
+}
+
+/**
+ * Deterministically score a saved predictions JSONL file against a ground-truth
+ * replay dataset without invoking any LLM or git subprocess.
+ *
+ * Accepts either:
+ * - Per-finding JSONL rows: `{ pr, baseSha?, headSha?, reviewer?, severity, path, line?, title?, body, durationMs? }`
+ * - Per-case JSONL rows: `{ pr, baseSha?, headSha?, status?, error?, durationMs?, findings: [...] }`
+ */
+export function scorePredictionsJsonl(
+  datasetEntries: readonly ReplayDatasetEntry[],
+  predictionsJsonl: string,
+  meta: EvalReportMeta = {},
+  matchOptions?: MatchFindingsOptions,
+): EvalReport {
+  const cases = groupReplayCases(datasetEntries);
+  const caseByFullKey = new Map<string, ReplayCase>();
+  const casesByPr = new Map<number, ReplayCase[]>();
+  for (const c of cases) {
+    caseByFullKey.set(c.key, c);
+    const list = casesByPr.get(c.pr);
+    if (list) list.push(c);
+    else casesByPr.set(c.pr, [c]);
+  }
+
+  type CaseAccumulator = {
+    findings: PredictedEvalFinding[];
+    status: "completed" | "failed";
+    error?: string;
+    durationMs: number;
+  };
+  const accumulators = new Map<string, CaseAccumulator>();
+  for (const c of cases) {
+    accumulators.set(c.key, {
+      findings: [],
+      status: "completed",
+      durationMs: 0,
+    });
+  }
+
+  const resolveCaseKey = (
+    pr: number,
+    baseSha?: string,
+    headSha?: string,
+  ): string | undefined => {
+    if (baseSha !== undefined && headSha !== undefined) {
+      const exact = caseKey(pr, baseSha, headSha);
+      if (caseByFullKey.has(exact)) return exact;
+    }
+    const candidates = casesByPr.get(pr);
+    if (!candidates || candidates.length === 0) return undefined;
+    if (headSha !== undefined) {
+      const byHead = candidates.find(
+        (c) => c.headSha === headSha || c.headSha.startsWith(headSha),
+      );
+      if (byHead) return byHead.key;
+    }
+    return candidates[0]?.key;
+  };
+
+  const lines = predictionsJsonl.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]?.trim() ?? "";
+    if (raw.length === 0) continue;
+    const lineNumber = i + 1;
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Malformed predictions JSON on line ${lineNumber}: ${detail}`,
+      );
+    }
+
+    if (
+      typeof parsedJson === "object" &&
+      parsedJson !== null &&
+      "findings" in parsedJson
+    ) {
+      const parsedCase = casePredictionRowSchema.safeParse(parsedJson);
+      if (!parsedCase.success) {
+        throw new Error(
+          `Invalid prediction case entry on line ${lineNumber}: ${formatZodIssues(parsedCase.error)}`,
+        );
+      }
+      const row = parsedCase.data;
+      const targetKey = resolveCaseKey(row.pr, row.baseSha, row.headSha);
+      if (!targetKey) continue;
+      const acc = accumulators.get(targetKey);
+      if (!acc) continue;
+      if (row.status) acc.status = row.status;
+      if (row.error) acc.error = row.error;
+      if (row.durationMs !== undefined) acc.durationMs = row.durationMs;
+      for (const f of row.findings) {
+        acc.findings.push({
+          ...(f.reviewer ? { reviewer: f.reviewer } : {}),
+          severity: f.severity,
+          path: f.path,
+          line: f.line ?? null,
+          ...(f.title ? { title: f.title } : {}),
+          body: f.body,
+        });
+      }
+      continue;
+    }
+
+    const parsedFlat = flatPredictionRowSchema.safeParse(parsedJson);
+    if (!parsedFlat.success) {
+      throw new Error(
+        `Invalid prediction finding entry on line ${lineNumber}: ${formatZodIssues(parsedFlat.error)}`,
+      );
+    }
+    const row = parsedFlat.data;
+    const targetKey = resolveCaseKey(row.pr, row.baseSha, row.headSha);
+    if (!targetKey) continue;
+    const acc = accumulators.get(targetKey);
+    if (!acc) continue;
+    if (row.durationMs !== undefined && row.durationMs > acc.durationMs) {
+      acc.durationMs = row.durationMs;
+    }
+    acc.findings.push({
+      ...(row.reviewer ? { reviewer: row.reviewer } : {}),
+      severity: row.severity,
+      path: row.path,
+      line: row.line ?? null,
+      ...(row.title ? { title: row.title } : {}),
+      body: row.body,
+    });
+  }
+
+  const caseResults: ReplayCaseResult[] = cases.map((c) => {
+    const acc = accumulators.get(c.key) ?? {
+      findings: [],
+      status: "completed" as const,
+      durationMs: 0,
+    };
+    if (acc.status === "failed") {
+      return {
+        pr: c.pr,
+        url: c.url,
+        baseSha: c.baseSha,
+        headSha: c.headSha,
+        status: "failed",
+        ...(acc.error ? { error: acc.error } : {}),
+        durationMs: acc.durationMs,
+        predicted: [],
+        match: emptyMatchForCase(c),
+      };
+    }
+    const match = matchFindingsToGroundTruth(
+      acc.findings,
+      c.entries,
+      matchOptions,
+    );
+    return {
+      pr: c.pr,
+      url: c.url,
+      baseSha: c.baseSha,
+      headSha: c.headSha,
+      status: "completed",
+      durationMs: acc.durationMs,
+      predicted: acc.findings,
+      match,
+    };
+  });
+
+  return buildEvalReport(caseResults, meta);
+}
+
+function runGitAsync(
+  cwd: string,
+  args: readonly string[],
+): Promise<GitExecResult> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      "git",
+      [...args],
+      {
+        cwd,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        encoding: "utf8",
+        timeout: GIT_TIMEOUT_MS,
+        maxBuffer: GIT_MAX_BUFFER,
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolvePromise({ status: 0, stdout, stderr });
+          return;
+        }
+        const rawCode = (err as NodeJS.ErrnoException & { code?: unknown })
+          .code;
+        const status = typeof rawCode === "number" ? rawCode : 1;
+        resolvePromise({
+          status,
+          stdout: stdout ?? "",
+          stderr: stderr || err.message,
+        });
+      },
+    );
+  });
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      const item = items[idx];
+      if (item === undefined) return;
+      results[idx] = await worker(item, idx);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+}
+
+function normalizeDirs(
+  dir: string | readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (dir === undefined) return undefined;
+  const list = (typeof dir === "string" ? dir.split(",") : dir)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
+function readOptionalRelativeFile(baseDir: string, relPath: string): string {
+  const abs = resolveWithin(baseDir, relPath);
+  if (!existsSync(abs) || !statSync(abs).isFile()) return "";
+  return readFileSync(abs, "utf8");
+}
+
+function loadEvalReviewersFromConfig(
+  repoDir: string,
+  configPath: string,
+  reviewerFilter?: string,
+): ResolvedEvalReviewer[] {
+  const absConfig = isAbsolute(configPath)
+    ? configPath
+    : resolve(repoDir, configPath);
+  const configDir = dirname(absConfig);
+  const parsedJson: unknown = JSON.parse(readFileSync(absConfig, "utf8"));
+  const cfg = evalConfigSchema.parse(parsedJson);
+
+  const topDirs = normalizeDirs(cfg.dir);
+  const topPrecedents = cfg.precedentsFile
+    ? readOptionalRelativeFile(configDir, cfg.precedentsFile).trim()
+    : "";
+
+  const reviewers: ResolvedEvalReviewer[] = cfg.reviewers.map((r) => {
+    const guidance = r.promptFile
+      ? readFileSync(resolveWithin(configDir, r.promptFile), "utf8")
+      : r.prompt;
+    const revPrecedents = r.precedentsFile
+      ? readOptionalRelativeFile(configDir, r.precedentsFile).trim()
+      : "";
+    const mergedPrecedents = [topPrecedents, revPrecedents]
+      .filter(Boolean)
+      .join("\n\n");
+    const mergedSkills = [...(cfg.skills ?? []), ...(r.skills ?? [])];
+
+    return {
+      name: r.name,
+      ...(guidance !== undefined ? { guidance } : {}),
+      ...(r.include ? { include: r.include } : {}),
+      ...(r.exclude ? { exclude: r.exclude } : {}),
+      ...(r.whenChanged ? { whenChanged: r.whenChanged } : {}),
+      model: r.model ?? cfg.model,
+      reasoning: r.reasoning ?? cfg.reasoning,
+      agentic: r.agentic,
+      profile: r.profile ?? cfg.profile,
+      verify: r.verify,
+      verifyModel: r.verifyModel ?? cfg.verifyModel,
+      verifyReasoning: r.verifyReasoning ?? cfg.verifyReasoning,
+      pathInstructions: r.pathInstructions,
+      ...(mergedSkills.length > 0 ? { skills: mergedSkills } : {}),
+      maxTurns: r.maxTurns ?? cfg.maxTurns,
+      maxComments: r.maxComments ?? cfg.maxComments,
+      procedure: r.procedure ?? cfg.procedure,
+      promptCache: r.promptCache ?? cfg.promptCache,
+      dirs: normalizeDirs(r.dir) ?? topDirs,
+      timezone: cfg.timezone,
+      ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),
+    };
+  });
+
+  if (!reviewerFilter) return reviewers;
+  const matched = reviewers.filter((r) => r.name === reviewerFilter);
+  if (matched.length === 0) {
+    throw new Error(
+      `Reviewer "${reviewerFilter}" not found in config "${configPath}".`,
+    );
+  }
+  return matched;
+}
+
+async function resolveCommitInRepo(
+  repoDir: string,
+  ref: string,
+): Promise<string | null> {
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith("-")) return null;
+  const res = await runGitAsync(repoDir, [
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    `${trimmed}^{commit}`,
+  ]);
+  if (res.status !== 0) return null;
+  const sha = res.stdout.trim();
+  return sha.length > 0 ? sha : null;
+}
+
+export type ReplayReviewRunner = {
+  readonly runLocalReview: (req: LocalReviewRequest) => Promise<ReviewResult>;
+  readonly createReviewRunCache: () => ReviewRunCache;
+};
+
+async function runSingleReplayCase(
+  replayCase: ReplayCase,
+  opts: RunReplayEvalOptions,
+  reviewers: readonly ResolvedEvalReviewer[],
+  runner: ReplayReviewRunner,
+  logger: Logger,
+): Promise<ReplayCaseResult> {
+  const startedAt = Date.now();
+  const makeFailed = (error: string): ReplayCaseResult => ({
+    pr: replayCase.pr,
+    url: replayCase.url,
+    baseSha: replayCase.baseSha,
+    headSha: replayCase.headSha,
+    status: "failed",
+    error,
+    durationMs: Date.now() - startedAt,
+    predicted: [],
+    match: emptyMatchForCase(replayCase),
+  });
+
+  const resolvedBase = await resolveCommitInRepo(
+    opts.repoDir,
+    replayCase.baseSha,
+  );
+  if (!resolvedBase) {
+    logger.warn("Skipping replay case; baseSha missing locally", {
+      pr: replayCase.pr,
+      baseSha: replayCase.baseSha,
+    });
+    return makeFailed(
+      `baseSha "${replayCase.baseSha}" does not exist in local repository`,
+    );
+  }
+
+  const resolvedHead = await resolveCommitInRepo(
+    opts.repoDir,
+    replayCase.headSha,
+  );
+  if (!resolvedHead) {
+    logger.warn("Skipping replay case; headSha missing locally", {
+      pr: replayCase.pr,
+      headSha: replayCase.headSha,
+    });
+    return makeFailed(
+      `headSha "${replayCase.headSha}" does not exist in local repository`,
+    );
+  }
+
+  const tempParent = mkdtempSync(join(tmpdir(), "loupe-eval-wt-"));
+  const worktreeDir = join(tempParent, "checkout");
+  let worktreeAdded = false;
+
+  try {
+    const addRes = await runGitAsync(opts.repoDir, [
+      "worktree",
+      "add",
+      "--detach",
+      worktreeDir,
+      resolvedHead,
+    ]);
+    if (addRes.status !== 0) {
+      return makeFailed(
+        `Failed to create worktree at ${resolvedHead.slice(0, 12)}: ${addRes.stderr.trim()}`,
+      );
+    }
+    worktreeAdded = true;
+
+    const diffRes = await runGitAsync(worktreeDir, [
+      "diff",
+      "--no-ext-diff",
+      "-U3",
+      `${resolvedBase}..${resolvedHead}`,
+      "--",
+    ]);
+    if (diffRes.status !== 0) {
+      return makeFailed(
+        `Failed to compute diff ${resolvedBase.slice(0, 12)}..${resolvedHead.slice(0, 12)}: ${diffRes.stderr.trim()}`,
+      );
+    }
+
+    const files = parseUnifiedDiff(diffRes.stdout);
+    const subjectRes = await runGitAsync(worktreeDir, [
+      "log",
+      "-1",
+      "--pretty=%s",
+      resolvedHead,
+    ]);
+    const bodyRes = await runGitAsync(worktreeDir, [
+      "log",
+      "-1",
+      "--pretty=%b",
+      resolvedHead,
+    ]);
+    const diffContext: LocalDiffContext = {
+      baseRef: resolvedBase,
+      headSha: resolvedHead,
+      title:
+        subjectRes.status === 0 && subjectRes.stdout.trim()
+          ? subjectRes.stdout.trim()
+          : `PR #${replayCase.pr}`,
+      description: bodyRes.status === 0 ? bodyRes.stdout.trim() : "",
+      files,
+      headPaths: new Set(files.map((f) => f.path)),
+    };
+
+    const runCache = runner.createReviewRunCache();
+    const conventionPaths = opts.conventionPaths ?? DEFAULT_CONVENTION_PATHS;
+    const predicted: PredictedEvalFinding[] = [];
+
+    for (const reviewer of reviewers) {
+      const mergedPrecedents = [opts.precedentsText, reviewer.precedentsText]
+        .map((t) => t?.trim())
+        .filter((t): t is string => Boolean(t))
+        .join("\n\n");
+
+      const req: LocalReviewRequest = {
+        harness: opts.harness,
+        workdir: worktreeDir,
+        harnessEnv: opts.harnessEnv ?? {},
+        ...(opts.whipConfig ? { whipConfig: opts.whipConfig } : {}),
+        conventionPaths,
+        diff: diffContext,
+        base: resolvedBase,
+        reviewerName: reviewer.name,
+        ...(reviewer.guidance !== undefined
+          ? { guidance: reviewer.guidance }
+          : {}),
+        ...(reviewer.include ? { include: reviewer.include } : {}),
+        ...(reviewer.exclude ? { exclude: reviewer.exclude } : {}),
+        ...(reviewer.whenChanged ? { whenChanged: reviewer.whenChanged } : {}),
+        ...(reviewer.dirs ? { dirs: reviewer.dirs } : {}),
+        ...(reviewer.pathInstructions
+          ? { pathInstructions: reviewer.pathInstructions }
+          : {}),
+        ...(reviewer.skills ? { skills: reviewer.skills } : {}),
+        ...(opts.model !== undefined
+          ? { model: opts.model }
+          : reviewer.model !== undefined
+            ? { model: reviewer.model }
+            : {}),
+        ...(opts.reasoning !== undefined
+          ? { reasoning: opts.reasoning }
+          : reviewer.reasoning !== undefined
+            ? { reasoning: reviewer.reasoning }
+            : {}),
+        ...(opts.verify !== undefined
+          ? { verify: opts.verify }
+          : reviewer.verify !== undefined
+            ? { verify: reviewer.verify }
+            : {}),
+        ...(opts.verifyModel !== undefined
+          ? { verifyModel: opts.verifyModel }
+          : reviewer.verifyModel !== undefined
+            ? { verifyModel: reviewer.verifyModel }
+            : {}),
+        ...(opts.verifyReasoning !== undefined
+          ? { verifyReasoning: opts.verifyReasoning }
+          : reviewer.verifyReasoning !== undefined
+            ? { verifyReasoning: reviewer.verifyReasoning }
+            : {}),
+        ...(opts.profile !== undefined
+          ? { profile: opts.profile }
+          : reviewer.profile !== undefined
+            ? { profile: reviewer.profile }
+            : {}),
+        ...(opts.agentic !== undefined
+          ? { agentic: opts.agentic }
+          : reviewer.agentic !== undefined
+            ? { agentic: reviewer.agentic }
+            : {}),
+        ...(opts.maxTurns !== undefined
+          ? { maxTurns: opts.maxTurns }
+          : reviewer.maxTurns !== undefined
+            ? { maxTurns: reviewer.maxTurns }
+            : {}),
+        ...(reviewer.maxComments !== undefined
+          ? { maxComments: reviewer.maxComments }
+          : {}),
+        ...(reviewer.procedure !== undefined
+          ? { procedure: reviewer.procedure }
+          : {}),
+        ...(reviewer.promptCache !== undefined
+          ? { promptCache: reviewer.promptCache }
+          : {}),
+        ...(reviewer.timezone ? { timezone: reviewer.timezone } : {}),
+        ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),
+        runCache,
+        logger,
+      };
+
+      const reviewResult = await runner.runLocalReview(req);
+      for (const finding of [
+        ...reviewResult.inline,
+        ...reviewResult.overflow,
+      ]) {
+        predicted.push({
+          reviewer: reviewer.name,
+          severity: finding.severity,
+          path: finding.path,
+          line: finding.line,
+          ...(finding.title ? { title: finding.title } : {}),
+          body: finding.body,
+        });
+      }
+    }
+
+    const match = matchFindingsToGroundTruth(
+      predicted,
+      replayCase.entries,
+      opts.matchOptions,
+    );
+
+    return {
+      pr: replayCase.pr,
+      url: replayCase.url,
+      baseSha: replayCase.baseSha,
+      headSha: replayCase.headSha,
+      status: "completed",
+      durationMs: Date.now() - startedAt,
+      predicted,
+      match,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.warn("Replay eval case failed", {
+      pr: replayCase.pr,
+      error: message,
+    });
+    return makeFailed(message);
+  } finally {
+    if (worktreeAdded) {
+      await runGitAsync(opts.repoDir, [
+        "worktree",
+        "remove",
+        "--force",
+        worktreeDir,
+      ]);
+    }
+    try {
+      rmSync(tempParent, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of temporary worktree parent directory.
+    }
+  }
+}
+
+/**
+ * Run a live closed-loop replay evaluation over a labeled dataset using isolated
+ * temporary git worktrees per `(pr, baseSha, headSha)` case with an explicit
+ * review runner (keeping `eval.ts` strictly acyclic from `index.ts`).
+ */
+export async function runReplayEvalWithRunner(
+  opts: RunReplayEvalOptions,
+  runner: ReplayReviewRunner,
+): Promise<EvalReport> {
+  const logger = opts.logger ?? makeNoopLogger();
+  const filteredEntries = opts.reviewerFilter
+    ? opts.entries.filter((e) => e.reviewer === opts.reviewerFilter)
+    : opts.entries;
+
+  const allCases = groupReplayCases(filteredEntries);
+  const selectedCases =
+    opts.limit !== undefined
+      ? allCases.slice(0, Math.max(0, Math.floor(opts.limit)))
+      : allCases;
+
+  const reviewers: readonly ResolvedEvalReviewer[] = opts.configPath
+    ? loadEvalReviewersFromConfig(
+        opts.repoDir,
+        opts.configPath,
+        opts.reviewerFilter,
+      )
+    : [{ name: opts.reviewerFilter ?? "default" }];
+
+  const concurrency = Math.max(
+    1,
+    Math.floor(opts.concurrency ?? DEFAULT_CONCURRENCY),
+  );
+
+  logger.info("Starting replay eval", {
+    repoDir: opts.repoDir,
+    cases: selectedCases.length,
+    concurrency,
+    harness: opts.harness.name,
+    model: opts.model ?? "(harness default)",
+    reviewers: reviewers.map((r) => r.name),
+  });
+
+  const caseResults = await mapWithConcurrency(
+    selectedCases,
+    concurrency,
+    (replayCase) =>
+      runSingleReplayCase(replayCase, opts, reviewers, runner, logger),
+  );
+
+  const meta: EvalReportMeta = {
+    repo: basename(resolve(opts.repoDir)) || opts.repoDir,
+    harness: opts.harness.name,
+    ...(opts.model ? { model: opts.model } : {}),
+    ...(opts.reasoning ? { reasoning: opts.reasoning } : {}),
+    ...(opts.verify !== undefined ? { verify: opts.verify } : {}),
+    ...(opts.verifyModel ? { verifyModel: opts.verifyModel } : {}),
+    ...(opts.verifyReasoning ? { verifyReasoning: opts.verifyReasoning } : {}),
+    ...(opts.reviewerFilter ? { reviewerFilter: opts.reviewerFilter } : {}),
+    ...(opts.label ? { label: opts.label } : {}),
+  };
+
+  return buildEvalReport(caseResults, meta);
+}

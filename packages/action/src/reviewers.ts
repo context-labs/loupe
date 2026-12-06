@@ -10,6 +10,20 @@ import {
 import type { Logger } from "@loupe/logger";
 import { z } from "zod";
 
+const regexPatternSchema = z
+  .string()
+  .min(1)
+  .superRefine((pattern, ctx) => {
+    try {
+      new RegExp(pattern);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `invalid regex pattern "${pattern}": ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
 /**
  * A named reviewer profile from a repo's `.loupe.json`. Each reviewer is a
  * focused reviewer — its own guidance prompt, the file globs it applies to, and
@@ -28,6 +42,10 @@ const reviewerSchema = z
     exclude: z.array(z.string()).optional(),
     /** Only run this reviewer if at least one in-scope file matches these globs (still sees all in-scope files). */
     whenChanged: z.array(z.string()).optional(),
+    /** PR title regexes that fast-skip this reviewer on non-full runs. */
+    skipTitlePatterns: z.array(regexPatternSchema).optional(),
+    /** PR title regexes; if set, this reviewer runs on non-full runs only when the PR title matches at least one. */
+    onlyTitlePatterns: z.array(regexPatternSchema).optional(),
     model: z.string().optional(),
     reasoning: z.enum(["low", "medium", "high"]).optional(),
     /** Let this reviewer use tools to explore the checkout (needs a workdir). */
@@ -63,6 +81,10 @@ const reviewerSchema = z
     dir: z.union([z.string(), z.array(z.string())]).optional(),
     /** Optional path to a learned-precedents Markdown file, relative to the config file. */
     precedentsFile: z.string().min(1).optional(),
+    /** Compute git churn hotspots for changed files (default true). */
+    hotspots: z.boolean().optional(),
+    /** Optional path to an incident-memory Markdown file, relative to the config file. */
+    incidentMemoryFile: z.string().min(1).optional(),
   })
   .refine((r) => !(r.prompt && r.promptFile), {
     message: "reviewer has both prompt and promptFile; use one",
@@ -154,20 +176,6 @@ function enforceWhipGuard(
   }
 }
 
-const regexPatternSchema = z
-  .string()
-  .min(1)
-  .superRefine((pattern, ctx) => {
-    try {
-      new RegExp(pattern);
-    } catch (err) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `invalid regex pattern "${pattern}": ${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-  });
-
 /**
  * Resolve an optional precedents file relative to the config directory.
  * Rejects path escapes and outside symlinks via `resolveWithin`; returns an
@@ -195,6 +203,10 @@ const configSchema = z.object({
   skills: z.array(z.string()).optional(),
   /** Optional path to a learned-precedents Markdown file shared across reviewers. */
   precedentsFile: z.string().min(1).optional(),
+  /** Compute git churn hotspots for changed files (default true). */
+  hotspots: z.boolean().optional(),
+  /** Optional path to an incident-memory Markdown file shared across reviewers. */
+  incidentMemoryFile: z.string().min(1).optional(),
   /** PR title regexes that fast-skip non-full runs before invoking any harness. */
   skipTitlePatterns: z.array(regexPatternSchema).optional(),
   // Top-level review defaults. Action inputs / CLI flags override these; these
@@ -215,6 +227,8 @@ const configSchema = z.object({
   procedure: z.boolean().optional(),
   /** false = let the same finding post from multiple reviewers (no dedup). */
   crossReviewerDedup: z.boolean().optional(),
+  /** true = publish each reviewer as it finishes with post-publish dedup and progressive summary updates. */
+  streamingPublication: z.boolean().optional(),
   promptCache: z.boolean().optional(),
   whip: whipConfigSchema.optional(),
 });
@@ -235,9 +249,13 @@ export type LoupeSettings = {
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly crossReviewerDedup?: boolean;
+  readonly streamingPublication?: boolean;
   readonly promptCache?: boolean;
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
+  readonly hotspots?: boolean;
+  readonly incidentMemoryFile?: string;
+  readonly incidentMemoryText?: string;
   readonly skipTitlePatterns?: readonly string[];
   readonly whip?: z.infer<typeof whipConfigSchema>;
 };
@@ -258,6 +276,9 @@ export function loadSettings(
   const topPrecedents = c.precedentsFile
     ? readPrecedentsFromConfigDir(dirname(configPath), c.precedentsFile)
     : undefined;
+  const topIncidentMemory = c.incidentMemoryFile
+    ? readPrecedentsFromConfigDir(dirname(configPath), c.incidentMemoryFile)
+    : undefined;
   return {
     harness: c.harness,
     model: c.model,
@@ -272,10 +293,16 @@ export function loadSettings(
     priorComments: c.priorComments,
     procedure: c.procedure,
     crossReviewerDedup: c.crossReviewerDedup,
+    streamingPublication: c.streamingPublication,
     promptCache: c.promptCache,
     precedentsFile: c.precedentsFile,
     precedentsText: topPrecedents
       ? mergePrecedentsTexts([topPrecedents.text])
+      : undefined,
+    hotspots: c.hotspots,
+    incidentMemoryFile: c.incidentMemoryFile,
+    incidentMemoryText: topIncidentMemory
+      ? mergePrecedentsTexts([topIncidentMemory.text])
       : undefined,
     skipTitlePatterns: c.skipTitlePatterns,
     whip: c.whip,
@@ -288,6 +315,8 @@ export type Reviewer = {
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
   readonly whenChanged?: readonly string[];
+  readonly skipTitlePatterns?: readonly string[];
+  readonly onlyTitlePatterns?: readonly string[];
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
   readonly agentic?: boolean;
@@ -306,6 +335,9 @@ export type Reviewer = {
   readonly dirs?: readonly string[];
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
+  readonly hotspots?: boolean;
+  readonly incidentMemoryFile?: string;
+  readonly incidentMemoryText?: string;
 };
 
 /** Normalize the `dir` setting (string or list) into a list; undefined stays undefined. */
@@ -332,6 +364,9 @@ export function loadReviewers(configPath: string): Reviewer[] {
   const topPrecedents = config.precedentsFile
     ? readPrecedentsFromConfigDir(dir, config.precedentsFile)
     : undefined;
+  const topIncidentMemory = config.incidentMemoryFile
+    ? readPrecedentsFromConfigDir(dir, config.incidentMemoryFile)
+    : undefined;
   return config.reviewers.map((r) => {
     const reviewerPrecedents = r.precedentsFile
       ? readPrecedentsFromConfigDir(dir, r.precedentsFile)
@@ -343,6 +378,17 @@ export function loadReviewers(configPath: string): Reviewer[] {
       reviewerPrecedents.abs !== topPrecedents?.abs
     ) {
       precedentParts.push(reviewerPrecedents.text);
+    }
+    const reviewerIncidentMemory = r.incidentMemoryFile
+      ? readPrecedentsFromConfigDir(dir, r.incidentMemoryFile)
+      : undefined;
+    const incidentParts: string[] = [];
+    if (topIncidentMemory?.text) incidentParts.push(topIncidentMemory.text);
+    if (
+      reviewerIncidentMemory?.text &&
+      reviewerIncidentMemory.abs !== topIncidentMemory?.abs
+    ) {
+      incidentParts.push(reviewerIncidentMemory.text);
     }
     return {
       name: r.name,
@@ -356,6 +402,8 @@ export function loadReviewers(configPath: string): Reviewer[] {
       include: r.include,
       exclude: r.exclude,
       whenChanged: r.whenChanged,
+      skipTitlePatterns: r.skipTitlePatterns,
+      onlyTitlePatterns: r.onlyTitlePatterns,
       model: r.model,
       reasoning: r.reasoning,
       agentic: r.agentic,
@@ -375,6 +423,9 @@ export function loadReviewers(configPath: string): Reviewer[] {
       dirs: asDirs(r.dir),
       precedentsFile: r.precedentsFile ?? config.precedentsFile,
       precedentsText: mergePrecedentsTexts(precedentParts),
+      hotspots: r.hotspots ?? config.hotspots,
+      incidentMemoryFile: r.incidentMemoryFile ?? config.incidentMemoryFile,
+      incidentMemoryText: mergePrecedentsTexts(incidentParts),
     };
   });
 }

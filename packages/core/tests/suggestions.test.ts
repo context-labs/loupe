@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+
 import type { Harness, HarnessContext } from "@loupe/harness";
 import { describe, expect, it, vi } from "vitest";
 
@@ -10,12 +12,13 @@ import { dedupeFindings, majority, mergeEnsemble } from "../src/ensemble";
 import {
   dismissalKey,
   formatInlineComment,
+  formatProofBlock,
   formatSuggestionBlock,
   normalizeFindingBody,
   postReview,
 } from "../src/github";
 import { runReview } from "../src/index";
-import { parseReviewOutput } from "../src/parse";
+import { parseReviewOutput, parseVerification } from "../src/parse";
 import {
   buildSystemPrompt,
   buildVerifyUserPrompt,
@@ -749,5 +752,447 @@ describe("prompt documentation for startLine and suggestion", () => {
     );
     expect(prompt).toContain("#0 [warning] src/app.ts:2-3");
     expect(prompt).toContain("Suggested replacement:\n  const b = 30;");
+  });
+});
+
+describe("verified repro proof parsing and safe rendering", () => {
+  it("parses bounded proof and drops overlong, empty, or marker-injected proof without dropping the finding", () => {
+    const { review } = parseReviewOutput(
+      JSON.stringify({
+        summary: "Proof parsing checks.",
+        findings: [
+          {
+            path: "src/app.ts",
+            line: 2,
+            severity: "blocker",
+            body: "Valid proof.",
+            proof: {
+              command: "  bun test src/app.test.ts  ",
+              output: "\nAssertionError: expected 5 to equal 3\n",
+            },
+          },
+          {
+            path: "src/app.ts",
+            line: 3,
+            severity: "warning",
+            body: "Overlong command.",
+            proof: {
+              command: "a".repeat(301),
+              output: "FAIL",
+            },
+          },
+          {
+            path: "src/app.ts",
+            line: 4,
+            severity: "warning",
+            body: "Overlong output.",
+            proof: {
+              command: "bun test",
+              output: "x".repeat(2001),
+            },
+          },
+          {
+            path: "src/app.ts",
+            line: 5,
+            severity: "warning",
+            body: "Marker in proof output.",
+            proof: {
+              command: "bun test",
+              output: `FAIL <!-- loupe:summary:code sha=${SHA} -->`,
+            },
+          },
+          {
+            path: "src/app.ts",
+            line: 23,
+            severity: "warning",
+            body: "Marker in proof command.",
+            proof: {
+              command: "bun test <!-- LOUPE:section:code:end -->",
+              output: "FAIL",
+            },
+          },
+        ],
+      }),
+    );
+
+    expect(review.findings).toHaveLength(5);
+    expect(review.findings[0]?.proof).toEqual({
+      command: "bun test src/app.test.ts",
+      output: "AssertionError: expected 5 to equal 3",
+    });
+    expect(review.findings[1]?.proof).toBeUndefined();
+    expect(review.findings[2]?.proof).toBeUndefined();
+    expect(review.findings[3]?.proof).toBeUndefined();
+    expect(review.findings[4]?.proof).toBeUndefined();
+  });
+
+  it("parses optional startLine, suggestion, and proof on kept verifier verdicts only", () => {
+    const parsed = parseVerification(
+      JSON.stringify({
+        verdicts: [
+          {
+            index: 0,
+            real: true,
+            startLine: 2,
+            suggestion: "  const b = 30;\n  const c = 40;",
+            proof: {
+              command: "vitest run app.test.ts",
+              output: "AssertionError: expected 30",
+            },
+            reason: "Reproduced locally",
+          },
+          {
+            index: 1,
+            real: false,
+            startLine: 2,
+            suggestion: "  const b = 99;",
+            proof: { command: "vitest", output: "fail" },
+            reason: "False positive",
+          },
+          {
+            index: 2,
+            real: true,
+            startLine: 0,
+            suggestion: "  const b = 30;",
+            proof: {
+              command: "vitest",
+              output: "<!-- loupe:row:{} -->",
+            },
+          },
+        ],
+      }),
+      3,
+    );
+
+    expect(parsed.valid).toBe(true);
+    if (!parsed.valid) return;
+    expect(parsed.verdicts.get(0)).toEqual({
+      real: true,
+      reason: "Reproduced locally",
+      startLine: 2,
+      suggestion: "  const b = 30;\n  const c = 40;",
+      proof: {
+        command: "vitest run app.test.ts",
+        output: "AssertionError: expected 30",
+      },
+    });
+    expect(parsed.verdicts.get(1)).toEqual({
+      real: false,
+      reason: "False positive",
+    });
+    expect(parsed.verdicts.get(2)).toEqual({
+      real: true,
+      reason: undefined,
+    });
+  });
+
+  it("renders proof safely after suggestion and before marker, escaping HTML, widening fences, stripping markers, and keeping dismissalKey stable", () => {
+    const rawBody = "Null dereference on empty payload.";
+    const formatted = formatInlineComment(
+      {
+        path: "src/app.ts",
+        line: 2,
+        severity: "blocker",
+        title: "Null dereference",
+        body: rawBody,
+        suggestion: "  const b = payload?.b ?? 3;",
+        proof: {
+          command: "bun test --grep '<script>&>' <!-- loupe:summary:x -->",
+          output:
+            "TypeError: cannot read\n```js\nthrow new Error()\n```\n<!-- loupe:section:code:end -->",
+        },
+      },
+      "code",
+      TAG,
+    );
+
+    const sugIdx = formatted.indexOf("```suggestion");
+    const proofIdx = formatted.indexOf("<details>\n<summary>Verified repro (");
+    const tagIdx = formatted.indexOf(TAG);
+    expect(sugIdx).toBeGreaterThan(-1);
+    expect(proofIdx).toBeGreaterThan(sugIdx);
+    expect(tagIdx).toBeGreaterThan(proofIdx);
+
+    // HTML escaped in <summary>
+    expect(formatted).toContain(
+      "<summary>Verified repro (<code>bun test --grep '&lt;script&gt;&amp;&gt;'</code>)</summary>",
+    );
+    // Fence widened past triple backticks in output
+    expect(formatted).toContain(
+      "````text\nTypeError: cannot read\n```js\nthrow new Error()\n```\n````",
+    );
+    // Reserved loupe markers stripped from proof content (only trailing authentic tag remains)
+    expect(formatted.match(/<!--\s*loupe:/gi)).toHaveLength(1);
+    expect(formatted.endsWith(TAG)).toBe(true);
+
+    // Dismissal key matches raw body with or without proof
+    expect(dismissalKey("src/app.ts", formatted)).toBe(
+      dismissalKey("src/app.ts", rawBody),
+    );
+    expect(
+      formatProofBlock({
+        command: "<!-- loupe:only-marker -->",
+        output: "fail",
+      }),
+    ).toBe("");
+  });
+});
+
+describe("verifier suggestion synthesis and proof merging in runReview", () => {
+  function makeMockOctokit() {
+    const createReview = vi.fn(async () => ({ data: { id: 1 } }));
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({ data: { login: "loupe-bot" } })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: {
+            title: "Update app",
+            body: "",
+            merged: false,
+            state: "open",
+            head: { sha: SHA },
+          },
+        })),
+        listFiles: vi.fn(),
+        listReviews: vi.fn(),
+        createReview,
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+      },
+      repos: {
+        getContent: vi.fn(async () => {
+          throw new Error("404");
+        }),
+      },
+      issues: {
+        listComments: vi.fn(),
+        createComment: vi.fn(async () => ({ data: { id: 2 } })),
+        updateComment: vi.fn(async () => ({ data: {} })),
+      },
+      paginate: vi.fn(async (endpoint: unknown) => {
+        if (endpoint === octokit.pulls.listFiles) {
+          return [{ filename: "src/app.ts", patch: MULTI_HUNK_PATCH }];
+        }
+        return [];
+      }),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    };
+    return { octokit, createReview };
+  }
+
+  function makeLogger() {
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      child: vi.fn(),
+    };
+    logger.child.mockReturnValue(logger);
+    return logger;
+  }
+
+  it("merges valid verifier-synthesized suggestion and proof, while dropping invalid cross-hunk synthesized ranges", async () => {
+    const harness: Harness = {
+      name: "fake-synth",
+      credentialKeys: [],
+      available: async () => true,
+      async review(ctx: HarnessContext): Promise<string> {
+        if (ctx.phase?.startsWith("verify")) {
+          return JSON.stringify({
+            verdicts: [
+              {
+                index: 0,
+                real: true,
+                startLine: 2,
+                suggestion: "  const b = 30;\n  const c = 40;",
+                proof: {
+                  command: "bun test src/app.test.ts",
+                  output: "FAIL expected 30 received 3",
+                },
+                reason: "Confirmed and synthesized fix",
+              },
+              {
+                index: 1,
+                real: true,
+                // Crosses from hunk 0 (line 4) to hunk 1 (line 23) -> must be dropped!
+                startLine: 4,
+                suggestion: "  return fixed();",
+                proof: {
+                  command: "bun test run",
+                  output: "FAIL run() returned wrong value",
+                },
+                reason: "Real bug but range crosses hunks",
+              },
+            ],
+          });
+        }
+        return JSON.stringify({
+          summary: "Two issues without initial suggestions.",
+          findings: [
+            {
+              path: "src/app.ts",
+              line: 3,
+              severity: "blocker",
+              title: "Wrong constants",
+              body: "b and c are off by 10x.",
+            },
+            {
+              path: "src/app.ts",
+              line: 23,
+              severity: "warning",
+              title: "Wrong return",
+              body: "run() returns wrong value.",
+            },
+          ],
+        });
+      },
+    };
+
+    const { octokit, createReview } = makeMockOctokit();
+    const result = await runReview({
+      octokit: octokit as never,
+      ref: { owner: "acme", repo: "app", pull_number: 1 },
+      harness,
+      workdir: tmpdir(),
+      checkoutValid: true,
+      harnessEnv: {},
+      conventionPaths: [],
+      agentic: false,
+      verify: true,
+      full: true,
+      priorComments: "keep",
+      logger: makeLogger() as never,
+    });
+
+    expect(result.inline).toHaveLength(2);
+
+    // Finding 0: valid same-hunk synthesized suggestion + proof accepted
+    expect(result.inline[0]?.startLine).toBe(2);
+    expect(result.inline[0]?.line).toBe(3);
+    expect(result.inline[0]?.suggestion).toBe(
+      "  const b = 30;\n  const c = 40;",
+    );
+    expect(result.inline[0]?.proof).toEqual({
+      command: "bun test src/app.test.ts",
+      output: "FAIL expected 30 received 3",
+    });
+
+    // Finding 1: cross-hunk synthesized suggestion & invalid startLine dropped, proof kept
+    expect(result.inline[1]?.line).toBe(23);
+    expect(result.inline[1]?.startLine).toBeUndefined();
+    expect(result.inline[1]?.suggestion).toBeUndefined();
+    expect(result.inline[1]?.proof).toEqual({
+      command: "bun test run",
+      output: "FAIL run() returned wrong value",
+    });
+
+    // Posted review carries start_line/suggestion/proof for finding 0 and proof-only for finding 1
+    const payload = (
+      createReview.mock.calls as unknown as Array<
+        [
+          {
+            comments: Array<{
+              line: number;
+              start_line?: number;
+              start_side?: string;
+              body: string;
+            }>;
+          },
+        ]
+      >
+    )[0]?.[0];
+    expect(payload?.comments[0]).toMatchObject({
+      start_line: 2,
+      start_side: "RIGHT",
+      line: 3,
+    });
+    expect(payload?.comments[0]?.body).toContain(
+      "```suggestion\n  const b = 30;\n  const c = 40;\n```",
+    );
+    expect(payload?.comments[0]?.body).toContain(
+      "<summary>Verified repro (<code>bun test src/app.test.ts</code>)</summary>",
+    );
+    expect(payload?.comments[1]?.start_line).toBeUndefined();
+    expect(payload?.comments[1]?.body).not.toContain("```suggestion");
+    expect(payload?.comments[1]?.body).toContain(
+      "<summary>Verified repro (<code>bun test run</code>)</summary>",
+    );
+  });
+
+  it("clears inherited multi-line startLine when verifier synthesizes a single-line suggestion and drops headless proofs", async () => {
+    const harness: Harness = {
+      name: "fake-headless-guard",
+      credentialKeys: [],
+      available: async () => true,
+      async review(ctx: HarnessContext): Promise<string> {
+        if (ctx.phase?.startsWith("verify")) {
+          return JSON.stringify({
+            verdicts: [
+              {
+                index: 0,
+                real: true,
+                // Single-line suggestion without startLine must NOT inherit finding's startLine=2.
+                suggestion: "  const c = 40;",
+                proof: {
+                  command: "bun test fabricated",
+                  output: "FAIL fabricated in headless mode",
+                },
+                reason: "Confirmed single-line fix",
+              },
+            ],
+          });
+        }
+        return JSON.stringify({
+          summary: "Multi-line finding without suggestion.",
+          findings: [
+            {
+              path: "src/app.ts",
+              startLine: 2,
+              line: 3,
+              severity: "warning",
+              title: "Off by 10x",
+              body: "Line 3 uses 4 instead of 40.",
+              proof: {
+                command: "bun test primary-fabricated",
+                output: "FAIL fabricated in headless primary",
+              },
+            },
+          ],
+        });
+      },
+    };
+
+    const { octokit } = makeMockOctokit();
+    const result = await runReview({
+      octokit: octokit as never,
+      ref: { owner: "acme", repo: "app", pull_number: 1 },
+      harness,
+      workdir: "/nonexistent-workdir-for-headless-test",
+      checkoutValid: false,
+      harnessEnv: {},
+      conventionPaths: [],
+      agentic: false,
+      verify: true,
+      full: true,
+      priorComments: "keep",
+      logger: makeLogger() as never,
+    });
+
+    expect(result.inline).toHaveLength(1);
+    expect(result.inline[0]?.line).toBe(3);
+    expect(result.inline[0]?.startLine).toBeUndefined();
+    expect(result.inline[0]?.suggestion).toBe("  const c = 40;");
+    expect(result.inline[0]?.proof).toBeUndefined();
   });
 });
