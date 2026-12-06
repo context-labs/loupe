@@ -685,9 +685,17 @@ export function isHumanResolver(
   return true;
 }
 
-/** Normalize a finding body by stripping markers, severity/title header, and excess whitespace. */
+/** Strip rendered GitHub committable suggestion blocks (3+ backticks). */
+function stripSuggestionBlocks(body: string): string {
+  return body.replace(
+    /(^|\r?\n)(`{3,})suggestion[ \t]*\r?\n(?:[\s\S]*?\r?\n)?\2`*[ \t]*(?=\r?\n|$)/gi,
+    "$1",
+  );
+}
+
+/** Normalize a finding body by stripping suggestion blocks, markers, severity/title header, and excess whitespace. */
 export function normalizeFindingBody(body: string): string {
-  return body
+  return stripSuggestionBlocks(body)
     .replace(/<!--[^]*?-->/g, " ")
     .replace(
       /^\s*####\s+\S+\s+[^\n]+\r?\n<sub>\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?<\/sub>\s*/i,
@@ -946,7 +954,21 @@ const SEV_LABEL: Record<Finding["severity"], string> = {
   nit: "Nit",
 };
 
-/** Format an inline PR review comment with a scannable title, severity badge, and reviewer tag. */
+function suggestionFence(suggestion: string): string {
+  let maxRun = 0;
+  for (const match of suggestion.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+/** Format a GitHub committable suggestion block using a fence wider than any backtick run inside it. */
+export function formatSuggestionBlock(suggestion: string): string {
+  const fence = suggestionFence(suggestion);
+  return `${fence}suggestion\n${suggestion}\n${fence}`;
+}
+
+/** Format an inline PR review comment with a scannable title, severity badge, optional suggestion block, and reviewer tag. */
 export function formatInlineComment(
   finding: Finding,
   reviewerName: string | undefined,
@@ -956,11 +978,15 @@ export function formatInlineComment(
   const label = SEV_LABEL[finding.severity];
   const reviewerChip = reviewerName ? ` · \`${reviewerName}\`` : "";
   const body = finding.body.trim();
+  const suggestionBlock =
+    finding.suggestion !== undefined
+      ? `\n\n${formatSuggestionBlock(finding.suggestion)}`
+      : "";
   const cleanTitle = finding.title?.replace(/\r?\n/g, " ").trim();
   if (cleanTitle) {
-    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}\n\n${tag}`;
+    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}${suggestionBlock}\n\n${tag}`;
   }
-  return `${emoji} **${label}**${reviewerChip}\n\n${body}\n\n${tag}`;
+  return `${emoji} **${label}**${reviewerChip}\n\n${body}${suggestionBlock}\n\n${tag}`;
 }
 
 /**
@@ -2297,6 +2323,9 @@ export async function postReview(
       comments: inline.map((f) => ({
         path: f.path,
         line: f.line,
+        ...(f.startLine !== undefined && f.startLine < f.line
+          ? { start_line: f.startLine, start_side: "RIGHT" as const }
+          : {}),
         body: formatInlineComment(f, opts.reviewerName, tag),
       })),
     };

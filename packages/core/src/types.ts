@@ -38,6 +38,18 @@ const optionalTitleSchema = z
   .nullish()
   .transform((v) => v?.replace(/\s+/g, " ").trim() || undefined);
 
+const optionalStartLineSchema = z
+  .union([z.number(), z.string().trim().min(1)])
+  .pipe(z.coerce.number().int().positive())
+  .optional()
+  .catch(undefined);
+
+const optionalSuggestionSchema = z
+  .string()
+  .nullish()
+  .transform((v) => (v && v.trim().length > 0 ? v : undefined))
+  .catch(undefined);
+
 /**
  * A single review finding, anchored to a line in the new version of a file.
  * `line` is the line number in the file as it exists after the PR (RIGHT side
@@ -45,10 +57,12 @@ const optionalTitleSchema = z
  */
 export const findingSchema = z.object({
   path: z.string(),
+  startLine: optionalStartLineSchema,
   line: z.coerce.number().int().positive(),
   severity: severitySchema,
   title: optionalTitleSchema,
   body: z.string(),
+  suggestion: optionalSuggestionSchema,
 });
 export type Finding = z.infer<typeof findingSchema>;
 
@@ -71,12 +85,14 @@ export type Note = Omit<Finding, "line"> & { readonly line?: number };
  */
 export const salvagedFindingSchema = z.object({
   path: z.string().trim().min(1),
+  startLine: optionalStartLineSchema,
   line: z.coerce.number().int().positive().optional().catch(undefined),
   severity: severitySchema.transform(
     (s: Severity): Severity => (s === "blocker" ? "warning" : s),
   ),
   title: optionalTitleSchema,
   body: z.string().trim().min(1),
+  suggestion: optionalSuggestionSchema,
 });
 
 /** `path:line`, or just `path` for a note with no usable line. */

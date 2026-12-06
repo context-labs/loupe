@@ -58,6 +58,11 @@ Rules of engagement:
   "finding" with a real line number (it becomes an inline comment). Use
   "concerns" ONLY for issues that genuinely span the whole PR and cannot point
   to any single line. Default to findings; concerns are the exception.
+- Committable suggestions: emit the optional "suggestion" field ONLY when the
+  fix is an exact, self-contained localized replacement for "line" (or the
+  contiguous same-hunk range "startLine".."line") preserving exact indentation
+  and newlines. Never emit speculative fixes, placeholders, or multi-file
+  rewrites in "suggestion"; omit it when prose "**Fix:**" guidance is safer.
 
 Writing style:
 - Write for effortless human scanning: short sentences, active voice, concrete
@@ -132,10 +137,12 @@ Schema:
   "findings": [
     {
       "path": "<repo-relative file path, exactly as shown in the diff>",
+      "startLine": <optional positive integer: first line of a contiguous multi-line range in the SAME diff hunk (must be < line); omit for single-line findings>,
       "line": <line number in the NEW version of the file; must be a changed or context line shown in the diff>,
       "severity": "blocker" | "warning" | "nit",
       "title": "<short 5-12 word headline naming the defect, no trailing period>",
-      "body": "<scannable Markdown, never a single dense paragraph: 1-2 short sentences naming the trigger and wrong outcome, optional short evidence bullets or minimal snippet (use short file:line refs), then a clear '**Fix:** ...' line>"
+      "body": "<scannable Markdown, never a single dense paragraph: 1-2 short sentences naming the trigger and wrong outcome, optional short evidence bullets or minimal snippet (use short file:line refs), then a clear '**Fix:** ...' line>",
+      "suggestion": "<optional exact replacement code for line (or startLine..line), preserving exact indentation and newlines, with no Markdown fences; ONLY for exact, self-contained localized replacements, never speculative or multi-file rewrites; omit otherwise>"
     }
   ]
 }
@@ -578,9 +585,17 @@ export function buildVerifyUserPrompt(
         `Full unified diff path: \`${opts.diffPath}\``,
       ].join("\n\n")
     : ["Diff:", renderDiff(files, { maxChars: 180_000 })].join("\n\n");
-  const findingLines = findings.map(
-    (f, i) => `#${i} [${f.severity}] ${f.path}:${f.line}\n${f.body}`,
-  );
+  const findingLines = findings.map((f, i) => {
+    const loc =
+      f.startLine !== undefined
+        ? `${f.path}:${f.startLine}-${f.line}`
+        : `${f.path}:${f.line}`;
+    const suggestionNote =
+      f.suggestion !== undefined
+        ? `\nSuggested replacement:\n${f.suggestion}`
+        : "";
+    return `#${i} [${f.severity}] ${loc}\n${f.body}${suggestionNote}`;
+  });
   const concernLines = (opts?.concerns ?? []).map(
     (c, j) =>
       `#${findings.length + j} [${c.severity}] [PR-level concern] ${c.title}\n${c.detail}`,

@@ -150,6 +150,9 @@ export function parseReviewOutput(stdout: string): ParsedReview {
           ? { title: neutralizeMarkers(kept.data.title) }
           : {}),
         body: neutralizeMarkers(kept.data.body),
+        ...(kept.data.suggestion !== undefined
+          ? { suggestion: neutralizeMarkers(kept.data.suggestion) }
+          : {}),
       });
       continue;
     }
@@ -164,6 +167,9 @@ export function parseReviewOutput(stdout: string): ParsedReview {
           ? { title: neutralizeMarkers(salvaged.data.title) }
           : {}),
         body: neutralizeMarkers(salvaged.data.body),
+        ...(salvaged.data.suggestion !== undefined
+          ? { suggestion: neutralizeMarkers(salvaged.data.suggestion) }
+          : {}),
       });
     else malformedFindings++;
   }

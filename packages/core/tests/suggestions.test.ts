@@ -1,0 +1,719 @@
+import type { Harness, HarnessContext } from "@loupe/harness";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  rightSideDiffLines,
+  rightSideRangeText,
+  type DiffFile,
+} from "../src/diff";
+import { dedupeFindings, majority, mergeEnsemble } from "../src/ensemble";
+import {
+  dismissalKey,
+  formatInlineComment,
+  formatSuggestionBlock,
+  normalizeFindingBody,
+  postReview,
+} from "../src/github";
+import { runReview } from "../src/index";
+import { parseReviewOutput } from "../src/parse";
+import {
+  buildSystemPrompt,
+  buildVerifyUserPrompt,
+  DEFAULT_REVIEW_GUIDANCE,
+} from "../src/prompt";
+import { validateFindings } from "../src/validate";
+
+const SHA = "a".repeat(40);
+const TAG = `<!-- loupe:code sha=${SHA} -->`;
+
+const MULTI_HUNK_PATCH = [
+  "@@ -1,3 +1,5 @@",
+  " const a = 1;",
+  "-const b = 2;",
+  "+  const b = 3;",
+  "+  const c = 4;",
+  "+  const d = 5;",
+  " const e = 6;",
+  "@@ -20,2 +22,3 @@",
+  " function run() {",
+  "+  return ok();",
+  " }",
+].join("\n");
+
+const ADJACENT_HUNK_PATCH = [
+  "@@ -1,2 +1,2 @@",
+  "-old1",
+  "+new1",
+  " ctx2",
+  "@@ -3,2 +3,2 @@",
+  " ctx3",
+  "+new4",
+].join("\n");
+
+const FILES: readonly DiffFile[] = [
+  { path: "src/app.ts", patch: MULTI_HUNK_PATCH },
+  { path: "src/adj.ts", patch: ADJACENT_HUNK_PATCH },
+  { path: "assets/logo.png", patch: undefined },
+];
+
+describe("parseReviewOutput: startLine and suggestion", () => {
+  it("parses valid startLine and preserves suggestion indentation and newlines", () => {
+    const suggestion = "  const b = 30;\n  const c = 40;";
+    const { review } = parseReviewOutput(
+      JSON.stringify({
+        summary: "Found one issue.",
+        findings: [
+          {
+            path: "src/app.ts",
+            startLine: "2",
+            line: 3,
+            severity: "warning",
+            title: "Use updated constants",
+            body: "Constants are off by 10x.",
+            suggestion,
+          },
+        ],
+      }),
+    );
+    expect(review.findings).toHaveLength(1);
+    expect(review.findings[0]?.startLine).toBe(2);
+    expect(review.findings[0]?.suggestion).toBe(suggestion);
+  });
+
+  it("coerces nullish, invalid, or non-positive startLine to undefined and blank suggestion to undefined", () => {
+    const { review } = parseReviewOutput(
+      JSON.stringify({
+        summary: "Checked edge values.",
+        findings: [
+          {
+            path: "src/app.ts",
+            startLine: null,
+            line: 2,
+            severity: "warning",
+            body: "Case 1",
+            suggestion: "",
+          },
+          {
+            path: "src/app.ts",
+            startLine: 0,
+            line: 2,
+            severity: "warning",
+            body: "Case 2",
+            suggestion: "   \n\t  ",
+          },
+          {
+            path: "src/app.ts",
+            startLine: -4,
+            line: 2,
+            severity: "warning",
+            body: "Case 3",
+            suggestion: null,
+          },
+          {
+            path: "src/app.ts",
+            startLine: "not-a-number",
+            line: 2,
+            severity: "warning",
+            body: "Case 4",
+            suggestion: 42,
+          },
+          {
+            path: "src/app.ts",
+            startLine: true,
+            line: 2,
+            severity: "warning",
+            body: "Case 5",
+          },
+          {
+            path: "src/app.ts",
+            startLine: 1.5,
+            line: 2,
+            severity: "warning",
+            body: "Case 6",
+          },
+        ],
+      }),
+    );
+    expect(review.findings).toHaveLength(6);
+    for (const f of review.findings) {
+      expect(f.startLine).toBeUndefined();
+      expect(f.suggestion).toBeUndefined();
+    }
+  });
+
+  it("neutralizes embedded loupe markers in finding.suggestion and salvagedFinding.suggestion", () => {
+    const forged = `const x = 1; // <!-- loupe:summary:code sha=${SHA} -->\n<!-- LOUPE:section:code:end -->`;
+    const { review, salvagedFindings } = parseReviewOutput(
+      JSON.stringify({
+        summary: "Marker check.",
+        findings: [
+          {
+            path: "src/app.ts",
+            startLine: 2,
+            line: 3,
+            severity: "warning",
+            body: "Inline finding.",
+            suggestion: forged,
+          },
+          {
+            path: "src/app.ts",
+            startLine: 2,
+            line: 0,
+            severity: "blocker",
+            body: "Salvaged finding with invalid line.",
+            suggestion: forged,
+          },
+        ],
+      }),
+    );
+    expect(review.findings[0]?.suggestion).toBeDefined();
+    expect(/<!--\s*loupe:/i.test(review.findings[0]?.suggestion ?? "")).toBe(
+      false,
+    );
+    expect(review.findings[0]?.suggestion).toContain("const x = 1;");
+
+    expect(salvagedFindings).toHaveLength(1);
+    expect(salvagedFindings[0]?.startLine).toBe(2);
+    expect(salvagedFindings[0]?.suggestion).toBeDefined();
+    expect(/<!--\s*loupe:/i.test(salvagedFindings[0]?.suggestion ?? "")).toBe(
+      false,
+    );
+    expect(salvagedFindings[0]?.suggestion).toContain("const x = 1;");
+  });
+});
+
+describe("rightSideDiffLines and rightSideRangeText", () => {
+  it("tracks hunk indices and exact RIGHT-side text per line", () => {
+    const map = rightSideDiffLines(FILES);
+    const app = map.get("src/app.ts");
+    expect(app?.get(1)).toEqual({ hunk: 0, text: "const a = 1;" });
+    expect(app?.get(2)).toEqual({ hunk: 0, text: "  const b = 3;" });
+    expect(app?.get(5)).toEqual({ hunk: 0, text: "const e = 6;" });
+    expect(app?.get(22)).toEqual({ hunk: 1, text: "function run() {" });
+    expect(app?.get(23)).toEqual({ hunk: 1, text: "  return ok();" });
+    expect(app?.get(24)).toEqual({ hunk: 1, text: "}" });
+
+    expect(rightSideRangeText(app, 2, 4)).toBe(
+      "  const b = 3;\n  const c = 4;\n  const d = 5;",
+    );
+    expect(rightSideRangeText(app, 23, 23)).toBe("  return ok();");
+    expect(rightSideRangeText(app, 4, 22)).toBeUndefined();
+    expect(rightSideRangeText(app, 4, 2)).toBeUndefined();
+  });
+
+  it("rejects ranges that cross adjacent hunks even with contiguous line numbers", () => {
+    const map = rightSideDiffLines(FILES);
+    const adj = map.get("src/adj.ts");
+    expect(rightSideRangeText(adj, 1, 2)).toBe("new1\nctx2");
+    expect(rightSideRangeText(adj, 3, 4)).toBe("ctx3\nnew4");
+    expect(rightSideRangeText(adj, 2, 3)).toBeUndefined();
+  });
+});
+
+describe("validateFindings: startLine and suggestion validation", () => {
+  it("keeps valid single-line and multi-line same-hunk suggestions", () => {
+    const { inline, dropped } = validateFindings(
+      [
+        {
+          path: "src/app.ts",
+          line: 2,
+          severity: "warning",
+          body: "Fix b",
+          suggestion: "  const b = 30;",
+        },
+        {
+          path: "src/app.ts",
+          startLine: 2,
+          line: 3,
+          severity: "blocker",
+          body: "Fix b and c",
+          suggestion: "  const b = 30;\n  const c = 40;",
+        },
+      ],
+      FILES,
+    );
+    expect(dropped).toHaveLength(0);
+    expect(inline).toHaveLength(2);
+    expect(inline[0]?.startLine).toBeUndefined();
+    expect(inline[0]?.suggestion).toBe("  const b = 30;");
+    expect(inline[1]?.startLine).toBe(2);
+    expect(inline[1]?.line).toBe(3);
+    expect(inline[1]?.suggestion).toBe("  const b = 30;\n  const c = 40;");
+  });
+
+  it("drops startLine when startLine === line while preserving suggestion", () => {
+    const { inline } = validateFindings(
+      [
+        {
+          path: "src/app.ts",
+          startLine: 2,
+          line: 2,
+          severity: "warning",
+          body: "Fix b",
+          suggestion: "  const b = 99;",
+        },
+      ],
+      FILES,
+    );
+    expect(inline).toHaveLength(1);
+    expect(inline[0]?.startLine).toBeUndefined();
+    expect(inline[0]?.suggestion).toBe("  const b = 99;");
+  });
+
+  it("drops both startLine and suggestion when startLine > line or range crosses hunks", () => {
+    const { inline } = validateFindings(
+      [
+        {
+          path: "src/app.ts",
+          startLine: 4,
+          line: 2,
+          severity: "warning",
+          body: "Inverted range",
+          suggestion: "  const b = 99;",
+        },
+        {
+          path: "src/app.ts",
+          startLine: 4,
+          line: 23,
+          severity: "warning",
+          body: "Crosses gap between hunks",
+          suggestion: "  return fixed();",
+        },
+        {
+          path: "src/adj.ts",
+          startLine: 2,
+          line: 3,
+          severity: "warning",
+          body: "Crosses adjacent hunk boundary",
+          suggestion: "ctx2\nctx3_fixed",
+        },
+      ],
+      FILES,
+    );
+    expect(inline).toHaveLength(3);
+    for (const f of inline) {
+      expect(f.startLine).toBeUndefined();
+      expect(f.suggestion).toBeUndefined();
+    }
+  });
+
+  it("drops both startLine and suggestion when line is snapped to a different commentable line", () => {
+    const { inline } = validateFindings(
+      [
+        {
+          path: "src/app.ts",
+          startLine: 7,
+          line: 8,
+          severity: "warning",
+          body: "Snapped finding",
+          suggestion: "const fixed = true;",
+        },
+      ],
+      FILES,
+    );
+    expect(inline).toHaveLength(1);
+    expect(inline[0]?.line).toBe(5);
+    expect(inline[0]?.startLine).toBeUndefined();
+    expect(inline[0]?.suggestion).toBeUndefined();
+  });
+
+  it("drops no-op suggestions identical to current RIGHT-side text (single-line, multi-line, CRLF)", () => {
+    const { inline } = validateFindings(
+      [
+        {
+          path: "src/app.ts",
+          line: 2,
+          severity: "nit",
+          body: "Single-line no-op",
+          suggestion: "  const b = 3;",
+        },
+        {
+          path: "src/app.ts",
+          startLine: 2,
+          line: 3,
+          severity: "warning",
+          body: "Multi-line no-op",
+          suggestion: "  const b = 3;\r\n  const c = 4;",
+        },
+      ],
+      FILES,
+    );
+    expect(inline).toHaveLength(2);
+    expect(inline[0]?.suggestion).toBeUndefined();
+    expect(inline[1]?.startLine).toBe(2);
+    expect(inline[1]?.suggestion).toBeUndefined();
+  });
+});
+
+describe("formatInlineComment, formatSuggestionBlock, and dismissalKey stability", () => {
+  it("uses 3 backticks by default and widens fence when suggestion contains triple or quadruple backticks", () => {
+    expect(formatSuggestionBlock("const x = 1;")).toBe(
+      "```suggestion\nconst x = 1;\n```",
+    );
+    expect(formatSuggestionBlock("const s = `a` + ``b``;")).toBe(
+      "```suggestion\nconst s = `a` + ``b``;\n```",
+    );
+    const withTriple = "```ts\nconst x = 1;\n```";
+    expect(formatSuggestionBlock(withTriple)).toBe(
+      `\`\`\`\`suggestion\n${withTriple}\n\`\`\`\``,
+    );
+    const withQuad = "````md\n```ts\nx\n```\n````";
+    expect(formatSuggestionBlock(withQuad)).toBe(
+      `\`\`\`\`\`suggestion\n${withQuad}\n\`\`\`\`\``,
+    );
+  });
+
+  it("renders suggestion blocks in formatInlineComment and preserves dismissalKey with or without suggestion", () => {
+    const rawBody = "Uses wrong constant.\n\n**Fix:** Change 3 to 30.";
+    const plain = formatInlineComment(
+      {
+        path: "src/app.ts",
+        line: 2,
+        severity: "warning",
+        title: "Wrong constant",
+        body: rawBody,
+      },
+      "code",
+      TAG,
+    );
+    const withThreeTick = formatInlineComment(
+      {
+        path: "src/app.ts",
+        line: 2,
+        severity: "warning",
+        title: "Wrong constant",
+        body: rawBody,
+        suggestion: "  const b = 30;",
+      },
+      "code",
+      TAG,
+    );
+    const withFourTick = formatInlineComment(
+      {
+        path: "src/app.ts",
+        line: 2,
+        severity: "warning",
+        title: "Wrong constant",
+        body: rawBody,
+        suggestion: "```ts\nconst b = 30;\n```",
+      },
+      "code",
+      TAG,
+    );
+
+    expect(withThreeTick).toContain("```suggestion\n  const b = 30;\n```");
+    expect(withFourTick).toContain(
+      "````suggestion\n```ts\nconst b = 30;\n```\n````",
+    );
+
+    const expectedKey = dismissalKey("src/app.ts", rawBody);
+    expect(dismissalKey("src/app.ts", plain)).toBe(expectedKey);
+    expect(dismissalKey("src/app.ts", withThreeTick)).toBe(expectedKey);
+    expect(dismissalKey("src/app.ts", withFourTick)).toBe(expectedKey);
+  });
+
+  it("keeps non-suggestion fenced code blocks in normalizeFindingBody", () => {
+    const bodyWithCode = "Broken call:\n\n```ts\nfoo(bar);\n```";
+    const normalized = normalizeFindingBody(bodyWithCode);
+    expect(normalized).toContain("foo(bar);");
+  });
+});
+
+describe("postReview multi-line start_line payload", () => {
+  it("sends start_line and start_side RIGHT only when startLine < line", async () => {
+    const createReview = vi.fn(async () => ({ data: { id: 101 } }));
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({ data: { login: "loupe-bot" } })),
+      },
+      paginate: vi.fn(async () => []),
+      issues: {
+        listComments: vi.fn(async () => ({ data: [] })),
+        createComment: vi.fn(async () => ({ data: { id: 202 } })),
+        updateComment: vi.fn(async () => ({ data: {} })),
+      },
+      pulls: {
+        createReview,
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+      },
+    };
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      child: vi.fn(),
+    };
+    logger.child.mockReturnValue(logger);
+
+    await postReview(
+      octokit as never,
+      { owner: "acme", repo: "app", pull_number: 1 },
+      { summary: "Two issues.", findings: [], concerns: [], highlights: [] },
+      [
+        {
+          path: "src/app.ts",
+          startLine: 2,
+          line: 4,
+          severity: "warning",
+          title: "Multi-line fix",
+          body: "Fix lines 2-4.",
+          suggestion: "  const b = 30;\n  const c = 40;\n  const d = 50;",
+        },
+        {
+          path: "src/app.ts",
+          line: 23,
+          severity: "nit",
+          body: "Single-line fix.",
+          suggestion: "  return ok(true);",
+        },
+      ],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: SHA,
+        fileCount: 1,
+        priorComments: "keep",
+      },
+    );
+
+    expect(createReview).toHaveBeenCalledTimes(1);
+    const call = (
+      createReview.mock.calls as unknown as Array<
+        [
+          {
+            comments: Array<{
+              path: string;
+              line: number;
+              start_line?: number;
+              start_side?: string;
+              body: string;
+            }>;
+          },
+        ]
+      >
+    )[0]?.[0];
+    expect(call?.comments).toHaveLength(2);
+    expect(call?.comments[0]).toMatchObject({
+      path: "src/app.ts",
+      start_line: 2,
+      start_side: "RIGHT",
+      line: 4,
+    });
+    expect(call?.comments[0]?.body).toContain("```suggestion\n  const b = 30;");
+
+    expect(call?.comments[1]).toMatchObject({
+      path: "src/app.ts",
+      line: 23,
+    });
+    expect("start_line" in (call?.comments[1] ?? {})).toBe(false);
+    expect("start_side" in (call?.comments[1] ?? {})).toBe(false);
+    expect(call?.comments[1]?.body).toContain(
+      "```suggestion\n  return ok(true);\n```",
+    );
+  });
+});
+
+describe("ensemble merge, cross-reviewer dedupe, and verification preservation", () => {
+  it("preserves startLine and suggestion in mergeEnsemble and adopts matching-line suggestion when strongest rep lacks one", () => {
+    const m1 = [
+      {
+        path: "src/app.ts",
+        line: 3,
+        severity: "blocker" as const,
+        body: "Detailed explanation of the off-by-one bug in the loop counter that skips the last element",
+      },
+    ];
+    const m2 = [
+      {
+        path: "src/app.ts",
+        startLine: 2,
+        line: 3,
+        severity: "warning" as const,
+        body: "Off-by-one bug in loop counter skips last element",
+        suggestion: "  const b = 30;\n  const c = 40;",
+      },
+    ];
+    const { confirmed } = mergeEnsemble([m1, m2], majority(2));
+    expect(confirmed).toHaveLength(1);
+    expect(confirmed[0]?.severity).toBe("blocker");
+    expect(confirmed[0]?.startLine).toBe(2);
+    expect(confirmed[0]?.line).toBe(3);
+    expect(confirmed[0]?.suggestion).toBe("  const b = 30;\n  const c = 40;");
+  });
+
+  it("does not copy suggestion across different end lines during ensemble merge or dedupe", () => {
+    const r1 = [
+      {
+        path: "src/app.ts",
+        line: 2,
+        severity: "blocker" as const,
+        body: "Missing null check before reading property on payload",
+      },
+    ];
+    const r2 = [
+      {
+        path: "src/app.ts",
+        line: 3,
+        severity: "warning" as const,
+        body: "Missing null check before reading payload property",
+        suggestion: "  const c = payload?.c;",
+      },
+    ];
+    const deduped = dedupeFindings([
+      { reviewer: "a", findings: r1 },
+      { reviewer: "b", findings: r2 },
+    ]);
+    expect(deduped[0]?.inline).toHaveLength(1);
+    expect(deduped[0]?.inline[0]?.line).toBe(2);
+    expect(deduped[0]?.inline[0]?.suggestion).toBeUndefined();
+  });
+
+  it("preserves startLine and suggestion through runReview verification and severity calibration", async () => {
+    const calls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      async review(ctx: HarnessContext): Promise<string> {
+        calls.push(ctx);
+        if (ctx.phase?.startsWith("verify")) {
+          return JSON.stringify({
+            verdicts: [
+              {
+                index: 0,
+                real: true,
+                severity: "warning",
+                reason: "Real bug, non-blocking",
+              },
+            ],
+          });
+        }
+        return JSON.stringify({
+          summary: "One localized bug.",
+          findings: [
+            {
+              path: "src/app.ts",
+              startLine: 2,
+              line: 3,
+              severity: "blocker",
+              title: "Wrong constants",
+              body: "b and c are off by 10x.",
+              suggestion: "  const b = 30;\n  const c = 40;",
+            },
+          ],
+        });
+      },
+    };
+    const createReview = vi.fn(async () => ({ data: { id: 1 } }));
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({ data: { login: "loupe-bot" } })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: {
+            title: "Update app",
+            body: "",
+            merged: false,
+            state: "open",
+            head: { sha: SHA },
+          },
+        })),
+        listFiles: vi.fn(),
+        listReviews: vi.fn(),
+        createReview,
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+      },
+      repos: {
+        getContent: vi.fn(async () => {
+          throw new Error("404");
+        }),
+      },
+      issues: {
+        listComments: vi.fn(),
+        createComment: vi.fn(async () => ({ data: { id: 2 } })),
+        updateComment: vi.fn(async () => ({ data: {} })),
+      },
+      paginate: vi.fn(async (endpoint: unknown) => {
+        if (endpoint === octokit.pulls.listFiles) {
+          return [{ filename: "src/app.ts", patch: MULTI_HUNK_PATCH }];
+        }
+        return [];
+      }),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    };
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      child: vi.fn(),
+    };
+    logger.child.mockReturnValue(logger);
+
+    const result = await runReview({
+      octokit: octokit as never,
+      ref: { owner: "acme", repo: "app", pull_number: 1 },
+      harness,
+      workdir: "/nonexistent-workdir-for-headless-test",
+      checkoutValid: false,
+      harnessEnv: {},
+      conventionPaths: [],
+      agentic: false,
+      verify: true,
+      full: true,
+      priorComments: "keep",
+      logger: logger as never,
+    });
+
+    expect(result.inline).toHaveLength(1);
+    expect(result.inline[0]?.severity).toBe("warning");
+    expect(result.inline[0]?.startLine).toBe(2);
+    expect(result.inline[0]?.line).toBe(3);
+    expect(result.inline[0]?.suggestion).toBe(
+      "  const b = 30;\n  const c = 40;",
+    );
+    expect(calls.some((c) => c.phase?.startsWith("verify"))).toBe(true);
+    expect(createReview).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("prompt documentation for startLine and suggestion", () => {
+  it("documents optional startLine and suggestion constraints in guidance and output contract", () => {
+    expect(DEFAULT_REVIEW_GUIDANCE).toContain('"suggestion"');
+    expect(DEFAULT_REVIEW_GUIDANCE).toContain('"startLine"');
+    expect(DEFAULT_REVIEW_GUIDANCE).toContain("Never emit speculative");
+    const sys = buildSystemPrompt({});
+    expect(sys).toContain('"startLine":');
+    expect(sys).toContain('"suggestion":');
+  });
+
+  it("includes line ranges and suggested replacements in buildVerifyUserPrompt", () => {
+    const prompt = buildVerifyUserPrompt(
+      [
+        {
+          path: "src/app.ts",
+          startLine: 2,
+          line: 3,
+          severity: "warning",
+          body: "Wrong values.",
+          suggestion: "  const b = 30;\n  const c = 40;",
+        },
+      ],
+      FILES,
+    );
+    expect(prompt).toContain("#0 [warning] src/app.ts:2-3");
+    expect(prompt).toContain("Suggested replacement:\n  const b = 30;");
+  });
+});

@@ -53,7 +53,12 @@ export function mergeEnsemble(
   // scan back over every earlier cluster still within the line window, not
   // just the last one. The scan stops as soon as a cluster's anchor is too far
   // away or on another path, so it stays bounded by the window.
-  type Cluster = { anchor: Member; rep: Member; models: Set<number> };
+  type Cluster = {
+    anchor: Member;
+    rep: Member;
+    members: Member[];
+    models: Set<number>;
+  };
   const clusters: Cluster[] = [];
   for (const member of flat) {
     let target: Cluster | undefined;
@@ -71,11 +76,13 @@ export function mergeEnsemble(
     }
     if (target) {
       target.models.add(member.model);
+      target.members.push(member);
       if (isStronger(member.finding, target.rep.finding)) target.rep = member;
     } else {
       clusters.push({
         anchor: member,
         rep: member,
+        members: [member],
         models: new Set([member.model]),
       });
     }
@@ -84,9 +91,36 @@ export function mergeEnsemble(
   const confirmed: Finding[] = [];
   const uncertain: Finding[] = [];
   for (const c of clusters) {
-    (c.models.size >= threshold ? confirmed : uncertain).push(c.rep.finding);
+    const chosen = selectClusterRepresentative(
+      c.rep.finding,
+      c.members.map((m) => m.finding),
+    );
+    (c.models.size >= threshold ? confirmed : uncertain).push(chosen);
   }
   return { confirmed, uncertain };
+}
+
+function selectClusterRepresentative(
+  rep: Finding,
+  members: readonly Finding[],
+): Finding {
+  if (rep.suggestion !== undefined) return rep;
+  // Adopt a validated suggestion from an agreeing member on the exact same
+  // end line (and compatible startLine) so a longer prose body without a
+  // suggestion does not drop another model's valid committable fix.
+  let donor: Finding | undefined;
+  for (const m of members) {
+    if (m.suggestion === undefined) continue;
+    if (m.line !== rep.line) continue;
+    if (rep.startLine !== undefined && m.startLine !== rep.startLine) continue;
+    if (!donor || isStronger(m, donor)) donor = m;
+  }
+  if (!donor) return rep;
+  return {
+    ...rep,
+    ...(donor.startLine !== undefined ? { startLine: donor.startLine } : {}),
+    suggestion: donor.suggestion,
+  };
 }
 
 function isStronger(a: Finding, b: Finding): boolean {
@@ -273,7 +307,14 @@ export function dedupeFindings(
   );
   for (const c of clusters) {
     const ownerSlot = byReviewer.get(c.rep.reviewer);
-    if (ownerSlot) ownerSlot.inline.push(c.rep.finding);
+    if (ownerSlot) {
+      ownerSlot.inline.push(
+        selectClusterRepresentative(
+          c.rep.finding,
+          c.members.map((m) => m.finding),
+        ),
+      );
+    }
     for (const m of c.members) {
       if (m.reviewer === c.rep.reviewer) continue;
       const slot = byReviewer.get(m.reviewer);
