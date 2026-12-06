@@ -502,6 +502,8 @@ describe("buildScorecard, rendering, and exports", () => {
             severity: "blocker",
             path: "packages/core/src/a.ts",
             title: "Null deref",
+            sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            headSha: "2222222222222222222222222222222222222222",
             outcome: "fixed",
             humanReply: "Fixed in commit 1234",
           }),
@@ -645,7 +647,7 @@ describe("buildScorecard, rendering, and exports", () => {
       pr: 1,
       url: "https://github.com/acme/app/pull/10#discussion_r1",
       baseSha: "1111111111111111111111111111111111111111",
-      headSha: "2222222222222222222222222222222222222222",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       reviewer: "code-review",
       severity: "blocker",
       path: "packages/core/src/a.ts",
@@ -676,8 +678,9 @@ describe("buildScorecard, rendering, and exports", () => {
     expect(pathToGlobPattern("packages/core/src/scorecard.ts")).toBe(
       "packages/core/src/**",
     );
-    expect(pathToGlobPattern("./README.md")).toBe("*");
-    expect(pathToGlobPattern("Taskfile.yml")).toBe("*");
+    expect(pathToGlobPattern("./README.md")).toBe("README.md");
+    expect(pathToGlobPattern("Taskfile.yml")).toBe("Taskfile.yml");
+    expect(pathToGlobPattern("")).toBe("*");
   });
 });
 

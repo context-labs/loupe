@@ -43,7 +43,7 @@ LOG_LEVEL=debug bun run packages/action/src/cli.ts review owner/repo#123 --dry-r
 Review your branch, staged changes, or uncommitted edits before opening a PR using the full review pipeline (conventions, call sites, formal specs, verification, and `.loupe.json` reviewers):
 
 ```bash
-# Review current branch against auto-detected base (origin/development, origin/main, main, HEAD~1)
+# Review current branch against auto-detected base (origin/development, origin/main, development, main, HEAD~1)
 bun run packages/action/src/cli.ts local
 
 # Review only staged changes and fail CI/pre-commit on warnings or blockers

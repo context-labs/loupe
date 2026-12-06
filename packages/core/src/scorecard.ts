@@ -455,11 +455,11 @@ export function detectEscapedBugCandidates(
   );
 }
 
-/** Convert a repo file path to a directory glob pattern (`<dir>/**` or `*` for root files). */
+/** Convert a repo file path to a directory glob pattern (`<dir>/**` or the exact root filename). */
 export function pathToGlobPattern(filePath: string): string {
   const normalized = filePath.replace(/^\.?\//, "").trim();
   const slashIdx = normalized.lastIndexOf("/");
-  if (slashIdx <= 0) return "*";
+  if (slashIdx <= 0) return normalized || "*";
   return `${normalized.slice(0, slashIdx)}/**`;
 }
 
@@ -871,7 +871,7 @@ export function buildReplayDatasetJsonl(
         pr: finding.prNumber,
         url: finding.url || pr.url,
         baseSha: finding.baseSha || pr.baseSha,
-        headSha: finding.headSha || pr.headSha,
+        headSha: finding.sha || finding.headSha || pr.headSha,
         reviewer: finding.reviewer,
         severity: finding.severity,
         path: finding.path,
