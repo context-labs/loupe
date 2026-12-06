@@ -1,8 +1,19 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
-import type { PriorComments, Profile, ReasoningEffort } from "@loupe/core";
+import {
+  buildReplayDatasetJsonl,
+  buildScorecard,
+  harvestPullRequestOutcomes,
+  makeOctokit,
+  renderPrecedentsMarkdown,
+  renderScorecardMarkdown,
+  type PriorComments,
+  type Profile,
+  type ReasoningEffort,
+} from "@loupe/core";
 import { createRootLogger, shutdownLogger } from "@loupe/logger";
 import { Command } from "commander";
 
@@ -53,6 +64,36 @@ function parsePr(input: string): {
   }
   throw new Error(
     `Could not parse PR "${input}". Use a PR URL or owner/repo#123.`,
+  );
+}
+
+/** Parse owner/repo from a GitHub repo URL or an owner/repo shorthand. */
+function parseRepo(input: string): { owner: string; repo: string } {
+  const cleaned = input
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\.git$/, "");
+  const match =
+    /github\.com\/([^/]+)\/([^/]+)$/.exec(cleaned) ??
+    /^([^/]+)\/([^/]+)$/.exec(cleaned);
+  const [, owner, repo] = match ?? [];
+  if (owner && repo) {
+    return { owner, repo };
+  }
+  throw new Error(
+    `Could not parse repository "${input}". Use owner/repo or a GitHub repo URL.`,
+  );
+}
+
+type ScorecardFormat = "md" | "json";
+const SCORECARD_FORMATS: readonly ScorecardFormat[] = ["md", "json"];
+
+function parseScorecardFormat(raw: string): ScorecardFormat {
+  if ((SCORECARD_FORMATS as readonly string[]).includes(raw)) {
+    return raw as ScorecardFormat;
+  }
+  throw new Error(
+    `Invalid --format "${raw}". Use: ${SCORECARD_FORMATS.join(", ")}`,
   );
 }
 
@@ -332,6 +373,88 @@ program
         });
         logger.info(formatResult(result));
         if (opts.dryRun) console.log(renderReview(result));
+      } finally {
+        await shutdownLogger();
+      }
+    },
+  );
+
+program
+  .command("scorecard")
+  .description(
+    "Harvest recent PR review outcomes and render a reviewer precision scorecard",
+  )
+  .argument("<repo>", "Repository as owner/repo or GitHub URL")
+  .option("--limit <n>", "max recent PRs to harvest (default 50)", (v) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n <= 0) {
+      throw new Error(`Invalid --limit "${v}". Use a positive integer.`);
+    }
+    return n;
+  })
+  .option("--format <fmt>", "output format: md|json", "md")
+  .option("--reviewer <name>", "filter findings to a single named reviewer")
+  .option(
+    "--export-dataset <path>",
+    "write labeled findings as JSONL for replay benchmarking",
+  )
+  .option(
+    "--export-precedents <path>",
+    "write distilled dismissed-finding precedents Markdown (.loupe/precedents.md)",
+  )
+  .option("-t, --token <token>", "GitHub token (else GITHUB_TOKEN or gh)")
+  .action(
+    async (
+      repoArg: string,
+      opts: {
+        limit?: number;
+        format: string;
+        reviewer?: string;
+        exportDataset?: string;
+        exportPrecedents?: string;
+        token?: string;
+      },
+    ) => {
+      const logger = createRootLogger("loupe-cli");
+      try {
+        const { owner, repo } = parseRepo(repoArg);
+        const format = parseScorecardFormat(opts.format);
+        const octokit = makeOctokit(resolveToken(opts.token), logger);
+
+        const prs = await harvestPullRequestOutcomes(octokit, {
+          owner,
+          repo,
+          limit: opts.limit ?? 50,
+          reviewerFilter: opts.reviewer,
+        });
+
+        const report = buildScorecard(prs, {
+          repository: `${owner}/${repo}`,
+        });
+
+        if (opts.exportDataset) {
+          mkdirSync(dirname(opts.exportDataset), { recursive: true });
+          writeFileSync(
+            opts.exportDataset,
+            buildReplayDatasetJsonl(prs),
+            "utf8",
+          );
+        }
+
+        if (opts.exportPrecedents) {
+          mkdirSync(dirname(opts.exportPrecedents), { recursive: true });
+          writeFileSync(
+            opts.exportPrecedents,
+            renderPrecedentsMarkdown(report),
+            "utf8",
+          );
+        }
+
+        if (format === "json") {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(renderScorecardMarkdown(report));
+        }
       } finally {
         await shutdownLogger();
       }
