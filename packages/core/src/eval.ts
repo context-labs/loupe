@@ -179,6 +179,7 @@ const evalReviewerConfigSchema = z.object({
   pathInstructions: z
     .array(z.object({ glob: z.string(), instruction: z.string() }))
     .optional(),
+  ensemble: z.array(z.string().min(1)).optional(),
   skills: z.array(z.string()).optional(),
   maxTurns: z.number().int().positive().optional(),
   maxComments: z.number().int().positive().optional(),
@@ -361,6 +362,7 @@ type ResolvedEvalReviewer = {
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
+  readonly ensemble?: readonly string[];
   readonly skills?: readonly string[];
   readonly maxTurns?: number;
   readonly maxComments?: number;
@@ -1134,19 +1136,31 @@ export function scorePredictionsJsonl(
     baseSha?: string,
     headSha?: string,
   ): string | undefined => {
+    const candidates = casesByPr.get(pr);
+    if (!candidates || candidates.length === 0) return undefined;
     if (baseSha !== undefined && headSha !== undefined) {
       const exact = caseKey(pr, baseSha, headSha);
       if (caseByFullKey.has(exact)) return exact;
+      const prefixMatches = candidates.filter(
+        (c) =>
+          (c.baseSha === baseSha || c.baseSha.startsWith(baseSha)) &&
+          (c.headSha === headSha || c.headSha.startsWith(headSha)),
+      );
+      return prefixMatches.length === 1 ? prefixMatches[0]?.key : undefined;
     }
-    const candidates = casesByPr.get(pr);
-    if (!candidates || candidates.length === 0) return undefined;
     if (headSha !== undefined) {
-      const byHead = candidates.find(
+      const headMatches = candidates.filter(
         (c) => c.headSha === headSha || c.headSha.startsWith(headSha),
       );
-      if (byHead) return byHead.key;
+      return headMatches.length === 1 ? headMatches[0]?.key : undefined;
     }
-    return candidates[0]?.key;
+    if (baseSha !== undefined) {
+      const baseMatches = candidates.filter(
+        (c) => c.baseSha === baseSha || c.baseSha.startsWith(baseSha),
+      );
+      return baseMatches.length === 1 ? baseMatches[0]?.key : undefined;
+    }
+    return candidates.length === 1 ? candidates[0]?.key : undefined;
   };
 
   const lines = predictionsJsonl.split(/\r?\n/);
@@ -1391,6 +1405,7 @@ function loadEvalReviewersFromConfig(
       verifyModel: r.verifyModel ?? cfg.verifyModel,
       verifyReasoning: r.verifyReasoning ?? cfg.verifyReasoning,
       pathInstructions: r.pathInstructions,
+      ...(r.ensemble && r.ensemble.length > 0 ? { ensemble: r.ensemble } : {}),
       ...(mergedSkills.length > 0 ? { skills: mergedSkills } : {}),
       maxTurns: r.maxTurns ?? cfg.maxTurns,
       maxComments: r.maxComments ?? cfg.maxComments,
@@ -1618,6 +1633,11 @@ async function runSingleReplayCase(
           : reviewer.maxTurns !== undefined
             ? { maxTurns: reviewer.maxTurns }
             : {}),
+        ...(opts.model === undefined &&
+        reviewer.ensemble &&
+        reviewer.ensemble.length >= 2
+          ? { ensembleModels: reviewer.ensemble }
+          : {}),
         ...(reviewer.maxComments !== undefined
           ? { maxComments: reviewer.maxComments }
           : {}),

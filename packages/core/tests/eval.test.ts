@@ -858,6 +858,69 @@ describe("scorePredictionsJsonl", () => {
       cmp.reasons.some((r) => r.includes("Failed replay cases increased")),
     ).toBe(true);
   });
+
+  it("rejects stale or ambiguous prediction revisions instead of falling back to the first PR case", () => {
+    const dataset = [
+      makeEntry({
+        pr: 70,
+        baseSha: "base70a",
+        headSha: "head70a",
+        path: "src/a.ts",
+        line: 10,
+        title: "Missing null check in handler A",
+        body: "Handler A dereferences nullable payload.",
+        outcome: "fixed",
+      }),
+      makeEntry({
+        pr: 70,
+        baseSha: "base70b",
+        headSha: "head70b",
+        path: "src/b.ts",
+        line: 20,
+        title: "Missing null check in handler B",
+        body: "Handler B dereferences nullable payload.",
+        outcome: "fixed",
+      }),
+    ];
+
+    // Stale/misspelled revision + revision-free row on a multi-revision PR must NOT match case 0.
+    const predictions = [
+      JSON.stringify({
+        pr: 70,
+        baseSha: "base70a",
+        headSha: "typo-head",
+        findings: [
+          {
+            reviewer: "correctness",
+            severity: "blocker",
+            path: "src/a.ts",
+            line: 10,
+            title: "Missing null check in handler A",
+            body: "Handler A dereferences nullable payload.",
+          },
+        ],
+      }),
+      JSON.stringify({
+        pr: 70,
+        findings: [
+          {
+            reviewer: "correctness",
+            severity: "blocker",
+            path: "src/a.ts",
+            line: 10,
+            title: "Missing null check in handler A",
+            body: "Handler A dereferences nullable payload.",
+          },
+        ],
+      }),
+    ].join("\n");
+
+    const report = scorePredictionsJsonl(dataset, predictions);
+    expect(report.totalCases).toBe(2);
+    expect(report.completedCases).toBe(0);
+    expect(report.failedCases).toBe(2);
+    expect(report.matchedFixed).toBe(0);
+  });
 });
 
 describe("runReplayEval (live git worktree replay)", () => {
@@ -1129,5 +1192,72 @@ describe("runReplayEval (live git worktree replay)", () => {
     expect(seenPrompts).toHaveLength(1);
     expect(seenPrompts[0]).toContain("src/pr-change.ts");
     expect(seenPrompts[0]).not.toContain("src/main-only.ts");
+  });
+
+  it("forwards configured reviewer ensemble models during replay", async () => {
+    const repoDir = initGitRepo();
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(join(repoDir, "src", "calc.ts"), "export const x = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "base"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(repoDir, "src", "calc.ts"), "export const x = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "head"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const configPath = join(repoDir, ".loupe.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        reviewers: [
+          {
+            name: "code",
+            prompt: "Find bugs.",
+            ensemble: ["model-a", "model-b", "model-c"],
+            verify: false,
+            agentic: false,
+          },
+        ],
+      }),
+    );
+
+    const seenModels: string[] = [];
+    const harness: Harness = {
+      name: "mock-harness",
+      credentialKeys: [],
+      available: vi.fn(async () => true),
+      review: vi.fn(async (ctx: HarnessContext) => {
+        if (ctx.model) seenModels.push(ctx.model);
+        return JSON.stringify({
+          summary: "Clean",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        });
+      }),
+    };
+
+    const report = await runReplayEval({
+      repoDir,
+      entries: [
+        makeEntry({
+          pr: 105,
+          baseSha,
+          headSha,
+          reviewer: "code",
+          path: "src/calc.ts",
+          line: 1,
+          outcome: "fixed",
+        }),
+      ],
+      harness,
+      configPath,
+      logger: makeLogger(),
+    });
+
+    expect(report.completedCases).toBe(1);
+    expect(seenModels.sort()).toEqual(["model-a", "model-b", "model-c"]);
   });
 });

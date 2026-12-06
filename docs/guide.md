@@ -104,7 +104,8 @@ bun run packages/action/src/cli.ts eval eval-dataset.jsonl \
   --limit 10 \
   --out baseline.json
 
-# Compare a candidate model/prompt against baseline and fail CI on regression (>2pp recall drop or >2pp FP rise)
+# Compare a candidate model/prompt against baseline and fail CI on regression
+# (>2pp recall drop, >2pp FP rise, more failed cases, all replays failing, or unavailable recall/FP metrics)
 bun run packages/action/src/cli.ts eval eval-dataset.jsonl \
   --repo-dir . \
   --config .loupe.json \
@@ -131,7 +132,7 @@ bun run packages/action/src/cli.ts fix --findings findings.json --verify-command
 bun run packages/action/src/cli.ts fix owner/repo#123 --verify-command "bun run check" --apply
 ```
 
-Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--max-turns <n>`, `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
+Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--max-turns <n>` (default `20`), `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
 
 ## Native coding-agent MCP server (`mcp`)
 
@@ -161,7 +162,7 @@ Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs
 | `-m, --model <name>`                     | `moonshotai/kimi-k3.1-pro`                      | Model id passed to the harness.                                                                 |
 | `-r, --reasoning <level>`                | harness default                                 | `low` \| `medium` \| `high`, passed to the harness natively.                                    |
 | `--prior-comments <policy>`              | `resolve`                                       | Prior inline comments on re-review: `resolve` \| `delete` \| `keep`.                            |
-| `--max-turns <n>`                        | `10`                                            | Cap on the agentic tool loop.                                                                   |
+| `--max-turns <n>`                        | `10` (`20` for `fix`)                           | Cap on the agentic tool loop (`10` for review/eval, `20` for `fix`).                            |
 | `--max-comments <n>`                     | `10`                                            | Max inline comments per review; extras are ranked by severity into a collapsed summary section. |
 | `--no-agentic`                           | (agentic on)                                    | Review one-shot from the diff, no tool use.                                                     |
 | `--profile <name>`                       | `chill`                                         | Noise: `quiet` \| `chill` \| `assertive`.                                                       |

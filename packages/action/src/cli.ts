@@ -43,6 +43,7 @@ import { Command } from "commander";
 import { z } from "zod";
 
 import { resolveProviders } from "./config";
+import { assertLocalCheckoutMatchesPr } from "./fix-guard";
 import { runLoupeMcpStdio } from "./mcp";
 import { asDirs, loadReviewers, loadSettings } from "./reviewers";
 import {
@@ -1404,6 +1405,19 @@ program
         } else if (prArg) {
           const { owner, repo, pullNumber } = parsePr(prArg);
           const octokit = makeOctokit(resolveToken(opts.token), logger);
+          const { data: prData } = await octokit.pulls.get({
+            owner,
+            repo,
+            pull_number: pullNumber,
+          });
+          assertLocalCheckoutMatchesPr({
+            workdir: opts.workdir,
+            owner,
+            repo,
+            pullNumber,
+            expectedHeadSha: prData.head.sha,
+            expectedHeadRef: prData.head.ref,
+          });
           const threads = await listLoupeThreads(
             octokit,
             { owner, repo, pull_number: pullNumber },
