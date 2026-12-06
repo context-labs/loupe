@@ -199,6 +199,8 @@ describe("classifyFindingOutcome", () => {
       "Done in the latest push",
       "Updated with a null guard",
       "Resolved by checking length first",
+      "Fixed both CLI logout sections in https://github.com/context-labs/monorepo/pull/11571/commits/deadbeef1",
+      "Addressed all 3 review comments in abc1234",
     ]) {
       expect(
         classifyFindingOutcome({
@@ -394,6 +396,36 @@ describe("detectEscapedBugCandidates", () => {
 
     expect(
       detectEscapedBugCandidates([withFinding, unreviewed, fixPr]),
+    ).toEqual([]);
+  });
+
+  it("ignores noisy lockfiles, manifests, and branch promotion PRs", () => {
+    const lockfileOnly = makePr({
+      number: 300,
+      title: "feat: bump package",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["inference/bun.lock", "inference/manifest.json"],
+      findings: [],
+      loupeReviewed: true,
+    });
+    const promotionPr = makePr({
+      number: 301,
+      title: "Promote development to main",
+      mergedAt: "2026-04-01T00:00:00Z",
+      files: ["src/real.ts"],
+      findings: [],
+      loupeReviewed: true,
+    });
+    const fixPr = makePr({
+      number: 302,
+      title: "fix: repair real bug and update lockfile",
+      mergedAt: "2026-04-02T00:00:00Z",
+      files: ["inference/bun.lock", "inference/manifest.json", "src/real.ts"],
+      loupeReviewed: false,
+    });
+
+    expect(
+      detectEscapedBugCandidates([lockfileOnly, promotionPr, fixPr]),
     ).toEqual([]);
   });
 });

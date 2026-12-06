@@ -166,16 +166,19 @@ const FINDING_MARKER_RE =
   /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
 const FIX_CONFIRM_RE =
-  /\b(?:fixed|addressed|updated|applied|resolved)\s+(?:in|by|with)\b|\b(?:good catch|nice catch|done in)\b|\bfixed!/i;
+  /\b(?:fixed|addressed|updated|applied|resolved)(?:\s+\S+){0,6}\s+(?:in|by|with)\b|\b(?:fixed|addressed|updated|applied|resolved)\b[^\n]{0,60}\/commits?\/[0-9a-f]{7,40}\b|\b(?:good catch|nice catch|done in)\b|\bfixed!/i;
 
 const NEGATED_FIX_RE =
   /\b(?:not|no|never|isn'?t|wasn'?t|aren'?t|weren'?t|don'?t|doesn'?t|didn'?t|won'?t|haven'?t|hasn'?t|cannot|can'?t)\s+(?:actually\s+|really\s+|yet\s+)?(?:fixed|addressed|updated|applied|resolved|done)\b|\bnot\s+(?:a\s+)?(?:good|nice)\s+catch\b/i;
 
 const PUSHBACK_RE =
-  /\b(intentional|by design|exact parity|false positive|not needed|won'?t fix|expected behavior|verified against)\b/i;
+  /\b(intentional|by design|exact parity|false positive|not needed|won'?t fix|expected behavior|verified against|not a bug|works as intended)\b/i;
 
 const REVERT_PR_RE = /^revert\b/i;
 const FIX_PR_RE = /^fix(?:\(|!?:)/i;
+const PROMOTE_PR_RE = /^promote\s+\S+\s+to\s+\S+/i;
+const NOISY_OVERLAP_FILE_RE =
+  /(?:^|\/)(?:bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|poetry\.lock|uv\.lock|go\.sum|Gemfile\.lock|composer\.lock|manifest\.json|openapi\.json|schema\.json|snapshot\.json|migrations-head\.txt)$|\.(?:lock|snap|generated\.[^./]+)$/i;
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const SEVERITY_ORDER: readonly Severity[] = ["blocker", "warning", "nit"];
@@ -393,6 +396,7 @@ export function detectEscapedBugCandidates(
   for (const origin of prs) {
     if (origin.state !== "MERGED") continue;
     if (!origin.mergedAt) continue;
+    if (PROMOTE_PR_RE.test(origin.title.trim())) continue;
     if (origin.loupeReviewed === false) continue;
     if (origin.findings.length > 0) continue;
     if (origin.files.length === 0) continue;
@@ -406,7 +410,12 @@ export function detectEscapedBugCandidates(
       if (deltaMs <= 0 || deltaMs > SEVEN_DAYS_MS) continue;
 
       const overlappingFiles = Array.from(
-        new Set(origin.files.filter((file) => followUp.fileSet.has(file))),
+        new Set(
+          origin.files.filter(
+            (file) =>
+              followUp.fileSet.has(file) && !NOISY_OVERLAP_FILE_RE.test(file),
+          ),
+        ),
       ).sort((a, b) => a.localeCompare(b));
 
       if (overlappingFiles.length === 0) continue;
