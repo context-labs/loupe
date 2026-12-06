@@ -194,36 +194,88 @@ export function findingsAgree(a: Finding, b: Finding, proximity = 5): boolean {
   );
 }
 
+export const DEDUPE_PROXIMITY = 8;
+export const DEDUPE_TIGHT_PROXIMITY = 3;
+export const DEDUPE_BODY_SIMILARITY_THRESHOLD = 0.45;
+export const DEDUPE_TITLE_SIMILARITY_THRESHOLD = 0.5;
+
+const GENERIC_REVIEWERS = new Set(["code", "default"]);
+
+function isSpecializedReviewer(reviewer: string): boolean {
+  return !GENERIC_REVIEWERS.has(reviewer.trim().toLowerCase());
+}
+
+function titlesMatch(a: Finding, b: Finding): boolean {
+  const ta = a.title?.trim();
+  const tb = b.title?.trim();
+  if (!ta || !tb) return false;
+  if (ta.toLowerCase() === tb.toLowerCase()) return true;
+  if (isDegenerateBody(ta) || isDegenerateBody(tb)) return false;
+  return bodySimilarity(ta, tb) >= DEDUPE_TITLE_SIMILARITY_THRESHOLD;
+}
+
 /**
- * Deduplicate the union of several reviewers' inline findings before they're
+ * Cross-reviewer duplicate matching: two findings on the same file match when
+ * within `proximity` lines (default +-8) and either their bodies are strongly
+ * similar (`>= 0.45`) or both carry titles with `titleSimilarity >= 0.5`.
+ * Within the tight +-3 line window, also honors `findingsAgree` so closely
+ * anchored reworded copies continue to merge.
+ */
+export function findingsDedupeMatch(
+  a: Finding,
+  b: Finding,
+  proximity = DEDUPE_PROXIMITY,
+): boolean {
+  if (a.path !== b.path) return false;
+  const near = Math.abs(a.line - b.line);
+  if (near > proximity) return false;
+  if (titlesMatch(a, b)) return true;
+  if (
+    !isDegenerateBody(a.body) &&
+    !isDegenerateBody(b.body) &&
+    bodySimilarity(a.body, b.body) >= DEDUPE_BODY_SIMILARITY_THRESHOLD
+  ) {
+    return true;
+  }
+  const tight = Math.min(DEDUPE_TIGHT_PROXIMITY, proximity);
+  if (near <= tight) {
+    return findingsAgree(a, b, tight);
+  }
+  return false;
+}
+
+/**
+ * Deduplicate the union of several reviewers' inline findings before they are
  * published, so the same reworded claim raised by two reviewers posts once.
  *
- * Two findings are the same claim when they're on the same file within
- * `proximity` lines of each other AND their bodies are textually similar
- * (see {@link findingsAgree}). The union is sorted by (path, line) and
- * clustered in a single left-to-right pass: a finding joins the current cluster
- * only when it agrees with that cluster's **anchor** — its earliest member —
- * not with the previous finding. This prevents transitive chaining, where a
- * run of findings each within proximity of the next would collapse unrelated
- * issues that happen to sit a few lines apart into one survivor.
+ * Two findings from different reviewers match when they are on the same file
+ * within `proximity` lines (default +-8) and match by body similarity or title
+ * similarity (see {@link findingsDedupeMatch}). The union is sorted by
+ * (path, line) and clustered in a single left-to-right pass against each
+ * cluster's fixed anchor (earliest member) to prevent transitive chaining.
  *
- * Each cluster collapses to a single representative — the strongest
- * (highest-severity, then longest body) — attributed to the reviewer that
- * raised it. Other reviewers' copies are suppressed and counted. A reviewer
- * keeps a finding only when it owns the representative of that finding's
- * cluster; every other copy is dropped.
- *
- * Deterministic: sorting by (path, line) makes the result independent of
- * reviewer order. When two findings tie on severity and body length, the one
- * at the earlier line (then earlier in the flattened stream) is kept.
+ * Each cluster collapses to a single representative: higher severity wins
+ * (`blocker` > `warning` > `nit`); on equal severity, a specialized reviewer
+ * (non-`"code"`, non-`"default"`) wins over a generic one, then longer body.
  */
 export function dedupeFindings(
   perReviewer: readonly ReviewerFindings[],
-  proximity = 3,
+  proximity = DEDUPE_PROXIMITY,
 ): DedupeResult[] {
   // Flatten into one stream tagged with reviewer, then sort by (path, line) so
   // findings on the same file are contiguous and in line order.
   type Member = { reviewer: string; finding: Finding };
+  const isStrongerMember = (a: Member, b: Member): boolean => {
+    if (SEV_RANK[a.finding.severity] !== SEV_RANK[b.finding.severity]) {
+      return SEV_RANK[a.finding.severity] > SEV_RANK[b.finding.severity];
+    }
+    const aSpec = isSpecializedReviewer(a.reviewer);
+    const bSpec = isSpecializedReviewer(b.reviewer);
+    if (aSpec !== bSpec) {
+      return aSpec;
+    }
+    return a.finding.body.length > b.finding.body.length;
+  };
   const flat: Member[] = [];
   for (const { reviewer, findings } of perReviewer) {
     for (const finding of findings) flat.push({ reviewer, finding });
@@ -237,12 +289,8 @@ export function dedupeFindings(
   );
 
   // Cluster in a single left-to-right pass. Each cluster's anchor is its
-  // first (earliest-line) member; a finding joins only if it agrees with the
-  // anchor. Agreement has a textual term, so a dissimilar finding on the same
-  // lines can start a new cluster BETWEEN two agreeing findings — scan back
-  // over every earlier cluster still within `proximity`, not just the last
-  // one. The scan stops at the first anchor beyond the window (anchors are
-  // line-sorted) or on a different path.
+  // first (earliest-line) member; a finding from another reviewer joins only
+  // if it matches the anchor and that reviewer is not already in the cluster.
   type Cluster = { anchor: Member; rep: Member; members: Member[] };
   const clusters: Cluster[] = [];
   for (const member of flat) {
@@ -252,14 +300,15 @@ export function dedupeFindings(
       if (!c) break;
       if (c.anchor.finding.path !== member.finding.path) break;
       if (member.finding.line - c.anchor.finding.line > proximity) break;
-      if (findingsAgree(c.anchor.finding, member.finding, proximity)) {
+      if (c.members.some((m) => m.reviewer === member.reviewer)) continue;
+      if (findingsDedupeMatch(c.anchor.finding, member.finding, proximity)) {
         target = c;
         break;
       }
     }
     if (target) {
       target.members.push(member);
-      if (isStronger(member.finding, target.rep.finding)) target.rep = member;
+      if (isStrongerMember(member, target.rep)) target.rep = member;
     } else {
       clusters.push({ anchor: member, rep: member, members: [member] });
     }

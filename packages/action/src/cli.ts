@@ -296,6 +296,7 @@ program
                 profile: r.profile ?? profile,
                 verify: r.verify ?? opts.verify,
                 pathInstructions: r.pathInstructions,
+                precedentsText: r.precedentsText ?? settings.precedentsText,
                 ensembleModels: r.ensemble ?? ensembleModels,
                 skills: r.skills ?? skills,
                 maxTurns: r.maxTurns ?? maxTurns,
@@ -328,6 +329,7 @@ program
           guidance: opts.promptFile
             ? readFileSync(opts.promptFile, "utf8")
             : undefined,
+          precedentsText: settings.precedentsText,
           logger,
         });
         logger.info(formatResult(result));

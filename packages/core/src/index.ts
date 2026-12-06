@@ -2,14 +2,13 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 import {
   HarnessError,
@@ -81,6 +80,8 @@ import {
 } from "./callsites";
 import { verifyCommandEnv } from "./env";
 import { renderDiff, type DiffFile } from "./diff";
+import { resolveWithin } from "./paths";
+import { loadPrecedentsFile, selectPrecedents } from "./precedents";
 import { validateFindings } from "./validate";
 
 const RATE_LIMIT_RETRIES = 2;
@@ -358,6 +359,8 @@ export * from "./ensemble";
 export * from "./callsites";
 export * from "./env";
 export * from "./formal";
+export * from "./paths";
+export * from "./precedents";
 
 export type ReviewRequest = {
   /** Authenticated GitHub client; see makeOctokit. */
@@ -425,6 +428,16 @@ export type ReviewRequest = {
   readonly profile?: Profile;
   /** Per-glob extra review instructions applied to matching changed files. */
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
+  /**
+   * Raw learned-precedents Markdown pre-loaded from the trusted base checkout.
+   * Filtered per run to `global`/`*` plus sections matching the changed paths.
+   */
+  readonly precedentsText?: string;
+  /**
+   * Optional precedents file path relative to `workdir`, used only when
+   * `precedentsText` is omitted and `checkoutValid` is true.
+   */
+  readonly precedentsFile?: string;
   /** Second-opinion verification pass to drop false positives (default true). */
   readonly verify?: boolean;
   /** Optional model override for the verification pass (cross-model verification). */
@@ -1276,11 +1289,19 @@ export async function produceReview(
           new Set(scopedFiles.map((f) => f.path)),
         )
       : "";
+    const changedPaths = files.map((f) => f.path);
+    const precedents =
+      req.precedentsText !== undefined
+        ? selectPrecedents(req.precedentsText, changedPaths)
+        : req.precedentsFile && checkoutValid
+          ? loadPrecedentsFile(req.workdir, req.precedentsFile, changedPaths)
+          : "";
     const commonPrompt = {
       title: pull.title,
       description: pull.description,
       pathInstructions,
       timezone: req.timezone,
+      precedents: precedents || undefined,
       priorDiscussions: priorDiscussions || undefined,
     };
     const headlessUserPrompt = buildUserPrompt({ ...commonPrompt, files });
@@ -1549,7 +1570,9 @@ export async function produceReview(
         {
           cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
           diffPath,
-          typeCheckReport: typeCheck.report,
+          typeCheck: typeCheck.report,
+          formalVerification: everystateReport,
+          precedents: precedents || undefined,
           priorDiscussions: priorDiscussions || undefined,
           everystateAvailable,
         },
@@ -1729,7 +1752,9 @@ async function verifyInline(
   opts: {
     readonly cwdSubdir?: string;
     readonly diffPath?: string;
-    readonly typeCheckReport?: string;
+    readonly typeCheck?: string;
+    readonly formalVerification?: string;
+    readonly precedents?: string;
     readonly priorDiscussions?: string;
     readonly everystateAvailable?: boolean;
   } = {},
@@ -1758,7 +1783,9 @@ async function verifyInline(
           userPrompt: buildVerifyUserPrompt(findings, files, {
             cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
             diffPath: verifyAgentic ? opts.diffPath : undefined,
-            typeCheckReport: opts.typeCheckReport,
+            typeCheck: opts.typeCheck,
+            formalVerification: opts.formalVerification,
+            precedents: opts.precedents,
             priorDiscussions: opts.priorDiscussions,
             concerns,
           }),
@@ -1871,34 +1898,6 @@ async function verifyInline(
       status: "failed",
     };
   }
-}
-
-/**
- * Resolve a config-supplied path against a trusted root and reject anything
- * that escapes it. The path comes from the reviewed PR's `.loupe.json`, so an
- * absolute path or `../` traversal must not reach a file outside the checkout.
- */
-export function resolveWithin(root: string, relPath: string): string {
-  const base = resolve(root);
-  const abs = resolve(base, relPath);
-  const contains = (parent: string, child: string): boolean =>
-    child === parent || child.startsWith(parent + sep);
-  if (!contains(base, abs)) {
-    throw new Error(`Path "${relPath}" escapes the workspace root`);
-  }
-  // `resolve` is purely lexical, so the check above still passes a symlink that
-  // points out of the tree. A fork author controls `.loupe.json` and the
-  // checkout (actions/checkout materializes symlinks), so follow the links:
-  // compare the REAL path against the REAL root. A path that does not exist yet
-  // cannot be a symlink escape at read time, so the lexical check stands for it.
-  if (existsSync(abs)) {
-    const realBase = realpathSync(base);
-    const real = realpathSync(abs);
-    if (!contains(realBase, real)) {
-      throw new Error(`Path "${relPath}" escapes the workspace root`);
-    }
-  }
-  return abs;
 }
 
 /**
