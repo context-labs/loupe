@@ -253,4 +253,43 @@ describe("review procedure and call sites", () => {
     expect(p).toContain("#0 [warning] src/a.ts:2");
     expect(p).toContain("#1 [blocker] [PR-level concern] Missing rollback");
   });
+
+  it("includes learned precedents in buildUserPrompt when provided", () => {
+    const p = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/x/pr.diff",
+      precedents:
+        "## global\n- Accept explicit void on logged fire-and-forget.",
+    });
+    expect(p).toContain("## Learned precedents from past reviews");
+    expect(p).toContain("Accept explicit void on logged fire-and-forget.");
+    expect(p).toContain("violates the precedent's stated condition");
+  });
+
+  it("grounds buildVerifyUserPrompt with typeCheck, formalVerification, and precedents", () => {
+    const findings = [
+      {
+        path: "src/a.ts",
+        line: 2,
+        severity: "warning" as const,
+        title: "Race on lease",
+        body: "f1",
+      },
+    ];
+    const p = buildVerifyUserPrompt(findings, files, {
+      diffPath: "/tmp/x/pr.diff",
+      typeCheck: "src/a.ts(2,1): error TS2345 bad arg",
+      formalVerification:
+        "- `formal/lease/Spec.cfg (Lease.tla)`: exit 0 (120 distinct states found)",
+      precedents: "## src/**\n- Lease renewal uses monotonic clock.",
+    });
+    expect(p).toContain("Type-checker ground truth");
+    expect(p).toContain("error TS2345 bad arg");
+    expect(p).toContain("Formal model-checker (`everystate`) ground truth");
+    expect(p).toContain("120 distinct states found");
+    expect(p).toContain("## Learned precedents from past reviews");
+    expect(p).toContain("Lease renewal uses monotonic clock.");
+  });
 });

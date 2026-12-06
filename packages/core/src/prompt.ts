@@ -333,6 +333,8 @@ export type UserPromptInput = {
   readonly formalSpecs?: string;
   /** Ground-truth `everystate` output for `.tla`/`.cfg` specs modified by this PR. */
   readonly everystateReport?: string;
+  /** Path-scoped team precedents from past reviews. */
+  readonly precedents?: string;
   /** Prior resolved Loupe threads (with human replies) on this PR. */
   readonly priorDiscussions?: string;
 };
@@ -365,6 +367,13 @@ export function buildUserPrompt(input: UserPromptInput): string {
     : "";
   const everystateNote = input.everystateReport?.trim()
     ? `Formal model-checker (\`everystate\`) output on modified TLA+ specs in this checkout — GROUND TRUTH:\n\n${input.everystateReport.trim()}`
+    : "";
+  const precedentsNote = input.precedents?.trim()
+    ? [
+        "## Learned precedents from past reviews",
+        "Respect these team precedents from past reviews. Do not re-raise patterns explicitly accepted here unless the diff violates the precedent's stated condition:",
+        input.precedents.trim(),
+      ].join("\n\n")
     : "";
   const priorDiscussionsNote = input.priorDiscussions?.trim()
     ? fenceUntrusted(
@@ -400,6 +409,7 @@ export function buildUserPrompt(input: UserPromptInput): string {
     formalSpecsNote,
     everystateNote,
     typeCheckNote,
+    precedentsNote,
     priorDiscussionsNote,
     largePrNote,
     diffSection,
@@ -561,7 +571,10 @@ export function buildVerifyUserPrompt(
   opts?: {
     cwdSubdir?: string;
     diffPath?: string;
+    typeCheck?: string;
     typeCheckReport?: string;
+    formalVerification?: string;
+    precedents?: string;
     priorDiscussions?: string;
     concerns?: readonly Concern[];
   },
@@ -569,8 +582,20 @@ export function buildVerifyUserPrompt(
   const cwdNote = opts?.cwdSubdir
     ? `Your working directory is \`${opts.cwdSubdir}/\` inside the repository. Finding paths are repository-relative: when reading a file from this directory, remove the leading \`${opts.cwdSubdir}/\`.`
     : "";
-  const typeCheckNote = opts?.typeCheckReport?.trim()
-    ? `Type-checker ground truth (treat as authoritative for type errors):\n\n${opts.typeCheckReport.trim()}`
+  const effectiveTypeCheck =
+    opts?.typeCheck?.trim() || opts?.typeCheckReport?.trim() || "";
+  const typeCheckNote = effectiveTypeCheck
+    ? `Type-checker ground truth (treat as authoritative for type errors; reject type-error claims the compiler does not report and confirm claims it does):\n\n${effectiveTypeCheck}`
+    : "";
+  const formalVerificationNote = opts?.formalVerification?.trim()
+    ? `Formal model-checker (\`everystate\`) ground truth (treat as authoritative for TLA+ invariants and state-space checks):\n\n${opts.formalVerification.trim()}`
+    : "";
+  const precedentsNote = opts?.precedents?.trim()
+    ? [
+        "## Learned precedents from past reviews",
+        "Respect these team precedents from past reviews. Reject findings (real: false) that re-raise patterns explicitly accepted here unless the diff violates the precedent's stated condition:",
+        opts.precedents.trim(),
+      ].join("\n\n")
     : "";
   const priorNote = opts?.priorDiscussions?.trim()
     ? fenceUntrusted(
@@ -604,6 +629,8 @@ export function buildVerifyUserPrompt(
   return [
     cwdNote,
     typeCheckNote,
+    formalVerificationNote,
+    precedentsNote,
     priorNote,
     diffSection,
     "Findings to verify:",

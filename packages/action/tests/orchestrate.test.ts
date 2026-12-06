@@ -99,11 +99,24 @@ vi.mock("../src/run", () => ({
 // Mock @loupe/core: keep the real dedupeFindings (used for the union), stub the
 // GitHub-posting helpers so no network call escapes.
 const core = (await vi.importActual("@loupe/core")) as Record<string, unknown>;
+let mockPullTitle: string | undefined;
+const mockPostIssueComment = vi.fn(async () => {});
+const mockUpsertCombinedSummary = vi.fn(async () => {});
 vi.mock("@loupe/core", () => ({
   ...core,
   makeOctokit: () => ({}),
-  postIssueComment: vi.fn(async () => {}),
-  upsertCombinedSummary: vi.fn(async () => {}),
+  fetchPullContext: vi.fn(async () => {
+    if (mockPullTitle === undefined) throw new Error("no mock pull");
+    return {
+      title: mockPullTitle,
+      description: "",
+      headSha: "b".repeat(40),
+      headPaths: new Set(["svc/billing.ts"]),
+      files: [{ path: "svc/billing.ts", patch: "@@ -1 +1 @@\n+x" }],
+    };
+  }),
+  postIssueComment: mockPostIssueComment,
+  upsertCombinedSummary: mockUpsertCombinedSummary,
 }));
 
 // Imported after the mocks so runReviews calls our stubs.
@@ -164,8 +177,11 @@ logger.child.mockReturnValue(logger);
 function reset() {
   producedCalls.length = 0;
   publishCalls.length = 0;
+  mockPullTitle = undefined;
   mockProduce.mockClear();
   mockPublish.mockClear();
+  mockPostIssueComment.mockClear();
+  mockUpsertCombinedSummary.mockClear();
 }
 
 describe("runReviews cross-reviewer dedupe", () => {
@@ -243,6 +259,76 @@ describe("runReviews cross-reviewer dedupe", () => {
     const code = publishCalls.find((c) => c.reviewer === "code")!;
     expect(code.inline).toHaveLength(1);
     expect(code.diagnostics.crossReviewerDropped).toBe(0);
+  });
+});
+
+describe("runReviews skipTitlePatterns fast-skip and precedents wiring", () => {
+  it("fast-skips all reviewers before invoking any harness when !full and PR title matches", async () => {
+    reset();
+    mockPullTitle = "chore(deps): bump vitest from 4.1.9 to 4.1.10";
+    const path = writeConfig([{ name: "code" }, { name: "security" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      full: false,
+      skipTitlePatterns: ["^chore\\(deps\\):", "\\[skip loupe\\]"],
+    };
+
+    const outcomes = await runReviews(cfg, logger as any);
+
+    expect(mockProduce).not.toHaveBeenCalled();
+    expect(mockPublish).not.toHaveBeenCalled();
+    expect(mockPostIssueComment).not.toHaveBeenCalled();
+    expect(mockUpsertCombinedSummary).not.toHaveBeenCalled();
+    expect(outcomes).toHaveLength(2);
+    for (const outcome of outcomes) {
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) {
+        expect(outcome.result.inlineCount).toBe(0);
+        expect(outcome.result.summary).toBe(
+          "Skipped: PR title matches skipTitlePatterns",
+        );
+      }
+    }
+  });
+
+  it("runs reviewers normally when full: true even if PR title matches skipTitlePatterns", async () => {
+    reset();
+    mockPullTitle = "chore(deps): bump vitest";
+    findingsScript = { code: [], security: [] };
+    const path = writeConfig([{ name: "code" }, { name: "security" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      full: false,
+      skipTitlePatterns: ["^chore\\(deps\\):"],
+    };
+
+    const outcomes = await runReviews(cfg, logger as any, { full: true });
+
+    expect(mockProduce).toHaveBeenCalledTimes(2);
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true]);
+  });
+
+  it("forwards trusted precedentsText from config/reviewer into produce inputs", async () => {
+    reset();
+    mockPullTitle = "feat: add new endpoint";
+    findingsScript = { code: [] };
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-prec-"));
+    writeFileSync(join(dir, "precedents.md"), "## global\n- Trusted rule.");
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        precedentsFile: "precedents.md",
+        reviewers: [{ name: "code" }],
+      }),
+    );
+
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+
+    expect(producedCalls).toHaveLength(1);
+    expect(producedCalls[0]?.input.precedentsText).toBe(
+      "## global\n- Trusted rule.",
+    );
   });
 });
 

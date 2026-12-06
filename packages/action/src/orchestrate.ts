@@ -263,6 +263,38 @@ export type RunReviewsOptions = {
   readonly prefetchedReviewers?: readonly Reviewer[];
 };
 
+const TITLE_SKIP_REASON = "Skipped: PR title matches skipTitlePatterns";
+
+const SKIP_CLEAN_DIAGNOSTICS: ReviewDiagnostics = {
+  mode: "agentic",
+  verify: "skipped",
+  incremental: "full",
+  malformedDropped: { findings: 0, concerns: 0 },
+  outOfScopeDropped: 0,
+  profileDropped: 0,
+  verifyDropped: 0,
+  dismissedDropped: 0,
+  crossReviewerDropped: 0,
+  offDiff: 0,
+  cappedDropped: 0,
+  salvagedFindings: 0,
+  degradedLegs: [],
+};
+
+function findMatchingTitlePattern(
+  title: string,
+  patterns: readonly string[],
+): string | undefined {
+  for (const pattern of patterns) {
+    try {
+      if (new RegExp(pattern, "i").test(title)) return pattern;
+    } catch {
+      // Invalid regexes are rejected at config load time; skip safely here.
+    }
+  }
+  return undefined;
+}
+
 export async function runReviews(
   config: Config,
   logger: Logger,
@@ -333,6 +365,7 @@ export async function runReviews(
           verifyModel: r.verifyModel ?? config.verifyModel,
           verifyReasoning: r.verifyReasoning ?? config.verifyReasoning,
           pathInstructions: r.pathInstructions,
+          precedentsText: r.precedentsText ?? config.precedentsText,
           ensembleModels:
             r.ensemble ??
             (config.ensembleModels.length ? config.ensembleModels : undefined),
@@ -360,6 +393,7 @@ export async function runReviews(
         verifyReasoning: config.verifyReasoning,
         profile: config.profile,
         guidance: config.guidance,
+        precedentsText: config.precedentsText,
         ensembleModels: config.ensembleModels.length
           ? config.ensembleModels
           : undefined,
@@ -469,6 +503,44 @@ export async function runReviews(
     prefetchedHistory = historyResult;
     for (const [key, conv] of convEntries) {
       if (conv) prefetchedConventions.set(key, conv);
+    }
+  }
+
+  // Fast-skip all reviewers before invoking any harness when this is not a
+  // forced full review and the PR title matches a configured skipTitlePattern.
+  if (
+    !full &&
+    config.skipTitlePatterns &&
+    config.skipTitlePatterns.length > 0 &&
+    prefetchedPull?.title
+  ) {
+    const matchedPattern = findMatchingTitlePattern(
+      prefetchedPull.title,
+      config.skipTitlePatterns,
+    );
+    if (matchedPattern) {
+      logger.info(
+        "Skipping all reviewers: PR title matches skipTitlePatterns",
+        {
+          title: prefetchedPull.title,
+          pattern: matchedPattern,
+          reviewers: inputs.map((entry) => entry.label),
+        },
+      );
+      return inputs.map(({ label }) => ({
+        name: label,
+        ok: true as const,
+        result: {
+          inlineCount: 0,
+          droppedCount: 0,
+          requestedChanges: false,
+          summary: TITLE_SKIP_REASON,
+          inline: [],
+          overflow: [],
+          dropped: [],
+          diagnostics: SKIP_CLEAN_DIAGNOSTICS,
+        },
+      }));
     }
   }
 
