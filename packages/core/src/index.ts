@@ -33,6 +33,7 @@ import {
   listResolvedLoupeFindings,
   normalizeFindingBody,
   postReview,
+  type Conventions,
   type OpenLoupeFinding,
   type PriorComments,
   type PullContext,
@@ -41,6 +42,12 @@ import {
   type ReviewDiagnostics,
   type SkipReason,
 } from "./github";
+import {
+  collectLocalDiff,
+  loadLocalConventions,
+  resolveWithin,
+  type LocalDiffContext,
+} from "./local";
 import {
   discoverFormalSpecs,
   hasEverystate,
@@ -362,22 +369,20 @@ export * from "./formal";
 export * from "./scorecard";
 export * from "./paths";
 export * from "./precedents";
+export * from "./local";
+export * from "./threads";
 
-export type ReviewRequest = {
-  /** Authenticated GitHub client; see makeOctokit. */
-  readonly octokit: Octokit;
-  readonly ref: PullRef;
+/** Options shared by GitHub PR review and local shift-left review. */
+export type CommonReviewRequest = {
   readonly harness: Harness;
   readonly workdir: string;
   /**
-   * Whether `workdir` actually matches the PR head being reviewed (default true).
+   * Whether `workdir` actually matches the diff head being reviewed (default true).
    * Set false when PR-head checkout failed so neither the primary review nor the
    * verifier, call-site scanner, formal-spec scanner, or skill loader reads stale
    * base-branch files.
    */
   readonly checkoutValid?: boolean;
-  /** Optional GitHub token for ephemeral `git fetch` auth during local delta fallback. */
-  readonly gitToken?: string;
   /** Secrets to inject into the harness subprocess (e.g. ANTHROPIC_API_KEY). */
   readonly harnessEnv: Record<string, string>;
   /** whip provider/model catalog to materialize into a throwaway WHIP_HOME. */
@@ -391,8 +396,6 @@ export type ReviewRequest = {
    * it; with several it runs at the repo root so the agent sees every dir.
    */
   readonly dirs?: readonly string[];
-  /** Compute and log the review without posting it to the PR. */
-  readonly dryRun?: boolean;
   /** Model id passed to the harness (e.g. "moonshotai/kimi-k3.1-pro"). */
   readonly model?: string;
   /**
@@ -404,13 +407,13 @@ export type ReviewRequest = {
    * Opt-in: a shell command (e.g. `bunx tsc --noEmit`) run once in the checkout
    * before an agentic review, whose output is injected as ground truth so the
    * model can confirm/refute type-dependent findings against the real compiler.
-   * MUST originate from the base-controlled workflow env, never from PR-head
-   * config — it executes in the runner. Unset = no type-check context.
+   * MUST originate from the base-controlled workflow env or local CLI, never
+   * from PR-head config. Unset = no type-check context.
    */
   readonly verifyCommand?: string;
   /** Custom reviewer guidance replacing the default; contract is still appended. */
   readonly guidance?: string;
-  /** Named reviewer profile; labels the posted review (e.g. "migrations"). */
+  /** Named reviewer profile; labels the review (e.g. "migrations"). */
   readonly reviewerName?: string;
   /** Only review changed files matching these globs (in addition to dirs). */
   readonly include?: readonly string[];
@@ -445,21 +448,13 @@ export type ReviewRequest = {
   readonly verifyModel?: string;
   /** Optional reasoning override for the verification pass. */
   readonly verifyReasoning?: ReasoningEffort;
-  /** Optional pre-fetched PR context shared across concurrent reviewers. */
-  readonly prefetchedPull?: PullContext;
   /** Optional pre-fetched repo conventions shared across concurrent reviewers. */
   readonly prefetchedConventions?: {
     readonly text: string;
     readonly found: readonly string[];
   };
-  /** Optional pre-fetched resolved Loupe threads shared across concurrent reviewers. */
-  readonly prefetchedResolved?: readonly OpenLoupeFinding[];
-  /** Optional pre-fetched PR comment/review history for incremental lookups. */
-  readonly prefetchedHistory?: PullHistory;
   /** Optional per-run cache shared across concurrent reviewers for pre-flight work. */
   readonly runCache?: ReviewRunCache;
-  /** Force a full review instead of the incremental delta since last review. */
-  readonly full?: boolean;
   /**
    * Run the review with several models (on the harness) and keep only findings a
    * majority agree on; minority findings are surfaced as lower-confidence. The
@@ -469,7 +464,7 @@ export type ReviewRequest = {
    */
   readonly ensembleModels?: readonly string[];
   /**
-   * Skill docs to fold into the reviewer — paths (relative to the checkout) to a
+   * Skill docs to fold into the reviewer: paths (relative to the checkout) to a
    * SKILL.md or a skill directory (SKILL.md is appended). E.g.
    * ".agents/skills/i-have-adhd" to enforce that output style.
    */
@@ -479,26 +474,16 @@ export type ReviewRequest = {
   /** Cap on the agentic tool loop passed to the harness (default 10). */
   readonly maxTurns?: number;
   /**
-   * Max inline comments posted per review (default 10). When there are more
-   * findings, they are ranked by severity (blocker > warning > nit), the top
-   * ones go inline, and the rest are listed in a collapsed section of the
-   * summary. A demoted blocker still triggers a REQUEST_CHANGES verdict.
+   * Max inline comments per review (default 10). When there are more findings,
+   * they are ranked by severity (blocker > warning > nit), the top ones go
+   * inline, and the rest are listed in overflow.
    */
   readonly maxComments?: number;
-  /** What to do with this reviewer's prior inline comments (default resolve). */
-  readonly priorComments?: PriorComments;
   /** Append the always-on review procedure to the system prompt (default true). */
   readonly procedure?: boolean;
-  /** Post inline findings now, but let the caller aggregate the summary. */
-  readonly deferSummary?: boolean;
   /**
    * Send a stable prompt-cache key to the harness so the provider reuses the
-   * cached system prefix across runs. Default true (a real cost win for models
-   * whose endpoint honors it). Set false for a reviewer whose model rejects
-   * `prompt_cache_key` as an unrecognized argument; those models cache the
-   * stable prefix automatically by prefix match, so the key adds nothing and
-   * its presence can 400. The whip harness also self-heals a cache-key 400 by
-   * retrying without the key, so this flag only skips that wasted round-trip.
+   * cached system prefix across runs. Default true.
    */
   readonly promptCache?: boolean;
   /**
@@ -508,6 +493,39 @@ export type ReviewRequest = {
    */
   readonly trace?: (event: HarnessTraceEvent) => void;
   readonly logger: Logger;
+};
+
+export type ReviewRequest = CommonReviewRequest & {
+  /** Authenticated GitHub client; see makeOctokit. */
+  readonly octokit: Octokit;
+  readonly ref: PullRef;
+  /** Optional GitHub token for ephemeral `git fetch` auth during local delta fallback. */
+  readonly gitToken?: string;
+  /** Compute and log the review without posting it to the PR. */
+  readonly dryRun?: boolean;
+  /** Optional pre-fetched PR context shared across concurrent reviewers. */
+  readonly prefetchedPull?: PullContext;
+  /** Optional pre-fetched resolved Loupe threads shared across concurrent reviewers. */
+  readonly prefetchedResolved?: readonly OpenLoupeFinding[];
+  /** Optional pre-fetched PR comment/review history for incremental lookups. */
+  readonly prefetchedHistory?: PullHistory;
+  /** Force a full review instead of the incremental delta since last review. */
+  readonly full?: boolean;
+  /** What to do with this reviewer's prior inline comments (default resolve). */
+  readonly priorComments?: PriorComments;
+  /** Post inline findings now, but let the caller aggregate the summary. */
+  readonly deferSummary?: boolean;
+};
+
+export type LocalReviewRequest = CommonReviewRequest & {
+  /** Pre-collected local diff context (shared across concurrent reviewers). */
+  readonly diff?: LocalDiffContext;
+  /** Base ref for branch diff when `diff` is omitted. */
+  readonly base?: string;
+  /** Diff staged changes (`git diff --cached`) when `diff` is omitted. */
+  readonly staged?: boolean;
+  /** Diff all uncommitted changes (`git diff HEAD`) when `diff` is omitted. */
+  readonly uncommitted?: boolean;
 };
 
 export type ReviewResult = {
@@ -974,11 +992,15 @@ function mergeHighlights(lists: readonly (readonly string[])[]): string[] {
   return out;
 }
 
-/** Run the harness and produce a review without posting it. */
-export async function produceReview(
-  req: ReviewRequest,
-): Promise<ProducedReview> {
-  const { logger } = req;
+type ResolvedScope = {
+  readonly dirs: readonly string[];
+  readonly subdir: string | undefined;
+  readonly prefix: string;
+  readonly prefixes: readonly string[];
+  readonly conventionPaths: readonly string[];
+};
+
+function resolveScope(req: CommonReviewRequest): ResolvedScope {
   const dirs = (req.dirs ?? [])
     .map((d) => d.replace(/^\/+|\/+$/g, ""))
     .filter(Boolean);
@@ -991,6 +1013,74 @@ export async function produceReview(
     dirs.length > 0
       ? dirs.flatMap((d) => req.conventionPaths.map((p) => `${d}/${p}`))
       : [...req.conventionPaths];
+  return { dirs, subdir, prefix, prefixes, conventionPaths };
+}
+
+function filterScopedFiles(
+  req: CommonReviewRequest,
+  scope: ResolvedScope,
+  files: readonly DiffFile[],
+): DiffFile[] {
+  const include = req.include
+    ? picomatch([...req.include], { dot: true })
+    : undefined;
+  const exclude = req.exclude
+    ? picomatch([...req.exclude], { dot: true })
+    : undefined;
+  return files.filter((f) => {
+    if (
+      scope.prefixes.length > 0 &&
+      !scope.prefixes.some((p) => f.path.startsWith(p))
+    ) {
+      return false;
+    }
+    if (include && !include(f.path)) return false;
+    if (exclude && exclude(f.path)) return false;
+    return true;
+  });
+}
+
+function makeEmptyProduced(
+  req: CommonReviewRequest,
+  pull: PullContext,
+  summary: string,
+): ProducedReview {
+  const emptyDiagnostics: ReviewDiagnostics = {
+    ...CLEAN_DIAGNOSTICS,
+    mode: (req.agentic ?? true) ? "agentic" : "headless",
+  };
+  return {
+    reviewerName: req.reviewerName,
+    review: { summary, findings: [], concerns: [], highlights: [] },
+    inline: [],
+    uncertain: [],
+    overflow: [],
+    dropped: [],
+    diagnostics: emptyDiagnostics,
+    headSha: pull.headSha,
+    refreshPaths: new Set(),
+    headPaths: pull.headPaths,
+    fileCount: 0,
+    empty: { summary },
+  };
+}
+
+function matchesWhenChanged(
+  req: CommonReviewRequest,
+  scopedFiles: readonly DiffFile[],
+): boolean {
+  if (!req.whenChanged || req.whenChanged.length === 0) return true;
+  const trigger = picomatch([...req.whenChanged], { dot: true });
+  return scopedFiles.some((f) => trigger(f.path));
+}
+
+/** Run the harness and produce a review without posting it. */
+export async function produceReview(
+  req: ReviewRequest,
+): Promise<ProducedReview> {
+  const { logger } = req;
+  const scope = resolveScope(req);
+  const { dirs, conventionPaths } = scope;
 
   logger.info("Reviewing pull request", {
     repo: `${req.ref.owner}/${req.ref.repo}`,
@@ -1024,58 +1114,18 @@ export async function produceReview(
     });
   }
 
-  const include = req.include
-    ? picomatch([...req.include], { dot: true })
-    : undefined;
-  const exclude = req.exclude
-    ? picomatch([...req.exclude], { dot: true })
-    : undefined;
-  const scopedFiles = pull.files.filter((f) => {
-    if (prefixes.length > 0 && !prefixes.some((p) => f.path.startsWith(p))) {
-      return false;
-    }
-    if (include && !include(f.path)) return false;
-    if (exclude && exclude(f.path)) return false;
-    return true;
-  });
-
-  const emptyDiagnostics: ReviewDiagnostics = {
-    ...CLEAN_DIAGNOSTICS,
-    mode: (req.agentic ?? true) ? "agentic" : "headless",
-  };
-
-  // Nothing to post: no files in scope, or no delta since the last review.
-  // These still return a ProducedReview so a caller can build a ReviewResult,
-  // but `empty` marks that there is nothing to publish.
-  const emptyProduced = (summary: string): ProducedReview => ({
-    reviewerName: req.reviewerName,
-    review: { summary, findings: [], concerns: [], highlights: [] },
-    inline: [],
-    uncertain: [],
-    overflow: [],
-    dropped: [],
-    diagnostics: emptyDiagnostics,
-    headSha: pull.headSha,
-    refreshPaths: new Set(),
-    headPaths: pull.headPaths,
-    fileCount: 0,
-    empty: { summary },
-  });
-
+  const scopedFiles = filterScopedFiles(req, scope, pull.files);
   if (scopedFiles.length === 0) {
     logger.info("No changed files in scope; nothing to review", { dirs });
-    return emptyProduced("No changed files in scope.");
+    return makeEmptyProduced(req, pull, "No changed files in scope.");
   }
 
-  if (req.whenChanged && req.whenChanged.length > 0) {
-    const trigger = picomatch([...req.whenChanged], { dot: true });
-    if (!scopedFiles.some((f) => trigger(f.path))) {
-      logger.info("No trigger files changed in scope; skipping reviewer", {
-        reviewer: req.reviewerName ?? "default",
-        whenChanged: req.whenChanged,
-      });
-      return emptyProduced("No changed files in scope.");
-    }
+  if (!matchesWhenChanged(req, scopedFiles)) {
+    logger.info("No trigger files changed in scope; skipping reviewer", {
+      reviewer: req.reviewerName ?? "default",
+      whenChanged: req.whenChanged,
+    });
+    return makeEmptyProduced(req, pull, "No changed files in scope.");
   }
 
   // Incremental review: reassess only the in-scope files changed since this
@@ -1106,7 +1156,7 @@ export async function produceReview(
       last.sha &&
       // An abbreviation of the head SHA is the same commit, not a new one.
       // A plain `!==` would treat it as different, take the delta path, and
-      // compare head against itself (zero delta) — silently suppressing review.
+      // compare head against itself (zero delta), silently suppressing review.
       !pull.headSha.startsWith(last.sha) &&
       !last.sha.startsWith(pull.headSha)
     ) {
@@ -1152,7 +1202,11 @@ export async function produceReview(
               },
             );
           }
-          return emptyProduced("No in-scope changes since the last review.");
+          return makeEmptyProduced(
+            req,
+            pull,
+            "No in-scope changes since the last review.",
+          );
         }
       } catch (err) {
         logger.warn(
@@ -1167,6 +1221,126 @@ export async function produceReview(
       }
     }
   }
+
+  return produceReviewCore({
+    req,
+    pull,
+    conventions,
+    scope,
+    scopedFiles,
+    files,
+    refreshPaths,
+    incremental,
+    cacheKeyPrefix: `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}`,
+    prefetchedResolved: req.prefetchedResolved,
+  });
+}
+
+/**
+ * Produce a shift-left local review directly from the git working tree with
+ * zero GitHub API dependency. Reuses the exact same review pipeline (diff
+ * budgeting, call sites, formal specs/everystate, verifyCommand, skills,
+ * pathInstructions, harness, ensemble, verifier, validation, profile filter).
+ */
+export async function produceLocalReview(
+  req: LocalReviewRequest,
+): Promise<ProducedReview> {
+  const { logger } = req;
+  const scope = resolveScope(req);
+  const { dirs, conventionPaths } = scope;
+
+  const pull: LocalDiffContext =
+    req.diff ??
+    collectLocalDiff(req.workdir, {
+      base: req.base,
+      staged: req.staged,
+      uncommitted: req.uncommitted,
+    });
+
+  logger.info("Reviewing local changes", {
+    baseRef: pull.baseRef,
+    headSha: pull.headSha.slice(0, 12),
+    reviewer: req.reviewerName ?? "default",
+    harness: req.harness.name,
+    dirs,
+  });
+
+  const conventions: Conventions =
+    req.prefetchedConventions ??
+    loadLocalConventions(req.workdir, conventionPaths);
+
+  logger.info("Loaded local diff", {
+    title: pull.title,
+    changedFiles: pull.files.length,
+    conventionsFound: conventions.found,
+  });
+  if (conventions.found.length === 0) {
+    logger.warn("No convention docs resolved; reviewing with defaults", {
+      checked: conventionPaths,
+    });
+  }
+
+  const scopedFiles = filterScopedFiles(req, scope, pull.files);
+  if (scopedFiles.length === 0) {
+    logger.info("No changed files in scope; nothing to review", { dirs });
+    return makeEmptyProduced(req, pull, "No changed files in scope.");
+  }
+
+  if (!matchesWhenChanged(req, scopedFiles)) {
+    logger.info("No trigger files changed in scope; skipping reviewer", {
+      reviewer: req.reviewerName ?? "default",
+      whenChanged: req.whenChanged,
+    });
+    return makeEmptyProduced(req, pull, "No changed files in scope.");
+  }
+
+  const repoLabel = basename(resolve(req.workdir)) || "repo";
+  return produceReviewCore({
+    req,
+    pull,
+    conventions,
+    scope,
+    scopedFiles,
+    files: scopedFiles,
+    refreshPaths: new Set(scopedFiles.map((f) => f.path)),
+    incremental: "full",
+    cacheKeyPrefix: `loupe/local/${repoLabel}/${req.reviewerName ?? "default"}`,
+  });
+}
+
+/** Produce a local review and format it into a {@link ReviewResult}. */
+export async function runLocalReview(
+  req: LocalReviewRequest,
+): Promise<ReviewResult> {
+  return reviewResultFromProduced(await produceLocalReview(req));
+}
+
+async function produceReviewCore(input: {
+  readonly req: CommonReviewRequest;
+  readonly pull: PullContext;
+  readonly conventions: Conventions;
+  readonly scope: ResolvedScope;
+  readonly scopedFiles: readonly DiffFile[];
+  readonly files: readonly DiffFile[];
+  readonly refreshPaths: ReadonlySet<string>;
+  readonly incremental: ReviewDiagnostics["incremental"];
+  readonly cacheKeyPrefix: string;
+  readonly prefetchedResolved?: readonly OpenLoupeFinding[];
+}): Promise<ProducedReview> {
+  const {
+    req,
+    pull,
+    conventions,
+    scope,
+    scopedFiles,
+    files,
+    refreshPaths,
+    incremental,
+    cacheKeyPrefix,
+    prefetchedResolved,
+  } = input;
+  const { logger } = req;
+  const { subdir, prefix } = scope;
   const focus = new Set(files.map((f) => f.path));
 
   // Agentic (explore the checkout with tools) is the default; a reviewer opts
@@ -1284,9 +1458,9 @@ export async function produceReview(
         ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
         : Promise.resolve(undefined),
     ]);
-    const priorDiscussions = req.prefetchedResolved?.length
+    const priorDiscussions = prefetchedResolved?.length
       ? renderPriorDiscussions(
-          req.prefetchedResolved,
+          prefetchedResolved,
           new Set(scopedFiles.map((f) => f.path)),
         )
       : "";
@@ -1323,13 +1497,8 @@ export async function produceReview(
 
     // Stable prompt-cache key per repo+reviewer so whip reuses the cached system
     // prefix across runs (and its own turns within a run). Omitted when a
-    // reviewer opted out of prompt caching (promptCache:false) — a model whose
-    // endpoint rejects prompt_cache_key. whip then never sends -cache-key, so no
-    // 400 and no self-heal retry. Those models cache the prefix by match anyway.
-    const cacheKey =
-      req.promptCache !== false
-        ? `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}`
-        : undefined;
+    // reviewer opted out of prompt caching (promptCache:false).
+    const cacheKey = req.promptCache !== false ? cacheKeyPrefix : undefined;
 
     // Noise profile: hard-filter by severity (the prompt asks too, this enforces).
     const keep = new Set(severitiesForProfile(profile));
@@ -1530,7 +1699,6 @@ export async function produceReview(
     // Filter findings already resolved by a human BEFORE running the
     // verification pass so we never spend a second-opinion model call on a
     // finding that will immediately be dropped at publish time.
-    const prefetchedResolved = req.prefetchedResolved;
     if (
       prefetchedResolved &&
       prefetchedResolved.length > 0 &&
@@ -1553,16 +1721,14 @@ export async function produceReview(
 
     // Verification pass: a second opinion that drops false positives and
     // calibrates over-inflated severities. Runs after both a single-model
-    // review and an ensemble merge — majority agreement filters cross-model
-    // noise but not the outside-diff class (several models can agree on a
-    // claim the surrounding code refutes), so the verifier still reads the
-    // checkout and marks `real: false` when it does.
+    // review and an ensemble merge.
     if (
       req.verify !== false &&
       (inline.length > 0 || review.concerns.length > 0)
     ) {
       const v = await verifyInline(
         req,
+        cacheKeyPrefix,
         files,
         inline,
         review.concerns,
@@ -1744,7 +1910,8 @@ export function calibrateSeverity(
  * checkout exists; one-shot from the diff otherwise. Fail-open: an error or an
  * incomplete/invalid verdict set keeps every finding unchanged. */
 async function verifyInline(
-  req: ReviewRequest,
+  req: CommonReviewRequest,
+  cacheKeyPrefix: string,
   files: readonly { path: string; patch: string | undefined }[],
   findings: readonly Finding[],
   concerns: readonly Concern[],
@@ -1765,7 +1932,7 @@ async function verifyInline(
   calibratedConcerns: boolean;
   status: ReviewDiagnostics["verify"];
 }> {
-  // Verify agentically whenever a real checkout exists — even if the primary
+  // Verify agentically whenever a real checkout exists, even if the primary
   // ran headless. A reading verifier can confirm/refute cross-file claims; a
   // headless one can only guess and (per its directive) drops them, losing true
   // positives. The checkout is the only thing agentic verify actually needs.
@@ -1799,7 +1966,7 @@ async function verifyInline(
           reasoning: verifyReasoning,
           cacheKey:
             req.promptCache !== false
-              ? `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}/verify/${verifyModel ?? "default"}`
+              ? `${cacheKeyPrefix}/verify/${verifyModel ?? "default"}`
               : undefined,
           trace: req.trace,
           phase: verifyModel ? `verify:${verifyModel}` : "verify",

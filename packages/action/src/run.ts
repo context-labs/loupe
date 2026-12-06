@@ -25,6 +25,7 @@ import {
 } from "@loupe/credentials";
 import {
   getHarness,
+  type Harness,
   type HarnessTraceEvent,
   type WhipConfig,
 } from "@loupe/harness";
@@ -82,8 +83,12 @@ export type RunInput = {
 };
 
 /** Resolve the harness, verify it is installed, and forward its env. */
-async function resolveHarness(input: RunInput): Promise<{
-  harness: ReturnType<typeof getHarness>;
+export async function resolveHarness(input: {
+  readonly harnessName: string;
+  readonly providers: readonly CredentialProvider[];
+  readonly logger: Logger;
+}): Promise<{
+  harness: Harness;
   harnessEnv: Record<string, string>;
 }> {
   const { logger } = input;
