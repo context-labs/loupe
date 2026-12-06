@@ -67,7 +67,7 @@ jobs:
           sudo -k
       - name: Review
         continue-on-error: true
-        uses: context-labs/loupe@088eb0e49e6f5d99d42af9522d56a901e73eb295 # v0.19.4
+        uses: context-labs/loupe@19ed9f5ab8fb9d7fd88a748e5670c18bd8f8bd26 # v0.20.0
         with:
           config: .loupe/config.json
         env:
