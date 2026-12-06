@@ -358,6 +358,7 @@ export * from "./ensemble";
 export * from "./callsites";
 export * from "./env";
 export * from "./formal";
+export * from "./scorecard";
 
 export type ReviewRequest = {
   /** Authenticated GitHub client; see makeOctokit. */
