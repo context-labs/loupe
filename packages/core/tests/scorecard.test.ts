@@ -286,6 +286,29 @@ describe("classifyFindingOutcome", () => {
     ).toBe("dismissed");
   });
 
+  it("does not count bot auto-resolution as a human dismissal", () => {
+    expect(
+      classifyFindingOutcome({
+        prState: "MERGED",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        resolvedBy: "github-actions[bot]",
+        resolvedByIsBot: true,
+      }),
+    ).toBe("ignored");
+
+    expect(
+      classifyFindingOutcome({
+        prState: "OPEN",
+        isResolved: true,
+        isOutdated: false,
+        createdAt: "2026-04-01T10:00:00Z",
+        resolvedBy: "github-actions[bot]",
+      }),
+    ).toBe("open");
+  });
+
   it("classifies unresolved unfixed thread on MERGED PR as ignored", () => {
     expect(
       classifyFindingOutcome({
@@ -883,6 +906,96 @@ describe("harvestPullRequestOutcomes", () => {
       severity: "nit",
       outcome: "open",
     });
+  });
+
+  it("paginates review thread comments beyond the first page before classifying", async () => {
+    const sha = "d".repeat(40);
+    const graphql = vi.fn(
+      async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("LoupeScorecardThreadComments")) {
+          expect(vars?.threadId).toBe("t-long");
+          expect(vars?.after).toBe("c-cursor-1");
+          return {
+            node: {
+              comments: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    body: "Fixed in commit deadbeef",
+                    url: "https://github.com/acme/app/pull/77#r2",
+                    createdAt: "2026-04-02T01:00:00Z",
+                    author: { __typename: "User", login: "alice" },
+                    replyTo: { id: "root" },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          repository: {
+            pullRequests: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  number: 77,
+                  title: "feat: long discussion",
+                  url: "https://github.com/acme/app/pull/77",
+                  state: "MERGED",
+                  createdAt: "2026-04-01T00:00:00Z",
+                  mergedAt: "2026-04-02T02:00:00Z",
+                  closedAt: "2026-04-02T02:00:00Z",
+                  baseRefOid: sha,
+                  headRefOid: sha,
+                  files: { nodes: [{ path: "src/api.ts" }] },
+                  commits: { nodes: [] },
+                  comments: { nodes: [] },
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: "t-long",
+                        path: "src/api.ts",
+                        line: 10,
+                        originalLine: 10,
+                        isResolved: true,
+                        isOutdated: false,
+                        resolvedBy: { __typename: "User", login: "alice" },
+                        comments: {
+                          pageInfo: {
+                            hasNextPage: true,
+                            endCursor: "c-cursor-1",
+                          },
+                          nodes: [
+                            {
+                              body: `#### 🟡 Missing timeout\n<sub>**Warning** · \`code\`</sub>\n\nAdd timeout.\n\n<!-- loupe:code sha=${sha} -->`,
+                              url: "https://github.com/acme/app/pull/77#r1",
+                              createdAt: "2026-04-01T01:00:00Z",
+                              author: {
+                                __typename: "Bot",
+                                login: "github-actions",
+                              },
+                              replyTo: null,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      },
+    );
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql } as unknown as Octokit,
+      { owner: "acme", repo: "app", limit: 5 },
+    );
+    expect(prs[0]?.findings[0]?.outcome).toBe("fixed");
+    expect(prs[0]?.findings[0]?.humanReply).toBe("Fixed in commit deadbeef");
   });
 
   it("filters findings and status metrics by reviewerFilter", async () => {

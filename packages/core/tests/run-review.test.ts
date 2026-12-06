@@ -2013,7 +2013,8 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     const primaryPrompt = contexts[0]!.userPrompt;
     const verifyPrompt = contexts[1]!.userPrompt;
     for (const prompt of [primaryPrompt, verifyPrompt]) {
-      expect(prompt).toContain("## Learned precedents from past reviews");
+      expect(prompt).toContain("Learned precedents from past reviews");
+      expect(prompt).toContain("<untrusted-repo-docs>");
       expect(prompt).toContain("Global precedent applies everywhere.");
       expect(prompt).toContain("Service precedent matches svc/a.ts.");
       expect(prompt).not.toContain("Unrelated precedent must be excluded.");
@@ -2220,5 +2221,36 @@ describe("dedupeFindings (upgraded cross-reviewer matching)", () => {
     ]);
     expect(res[0]!.inline).toHaveLength(2);
     expect(res[0]!.suppressed).toBe(0);
+  });
+
+  it("does not collapse unrelated findings 6 lines apart sharing a short generic title", () => {
+    const res = dedupeFindings([
+      {
+        reviewer: "code",
+        findings: [
+          f(
+            "svc/api.ts",
+            10,
+            "warning",
+            "User email regex rejects plus-addressed corporate domains.",
+            "Missing validation",
+          ),
+        ],
+      },
+      {
+        reviewer: "security",
+        findings: [
+          f(
+            "svc/api.ts",
+            16,
+            "blocker",
+            "Webhook HMAC signature timestamp permits replay attacks after 24h.",
+            "Missing validation",
+          ),
+        ],
+      },
+    ]);
+    expect(res.find((r) => r.reviewer === "code")!.inline).toHaveLength(1);
+    expect(res.find((r) => r.reviewer === "security")!.inline).toHaveLength(1);
   });
 });

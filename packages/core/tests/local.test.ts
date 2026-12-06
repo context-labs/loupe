@@ -309,6 +309,15 @@ describe("detectDefaultBaseRef and collectLocalDiff", () => {
     expect(() =>
       collectLocalDiff(dir, { staged: true, uncommitted: true }),
     ).toThrow(/Cannot combine/);
+
+    // 5. Rejects filenames or option-like strings passed as --base instead of
+    // silently returning an empty diff.
+    expect(() => collectLocalDiff(dir, { base: "src/app.ts" })).toThrow(
+      /Invalid base ref/,
+    );
+    expect(() => collectLocalDiff(dir, { base: "--stat" })).toThrow(
+      /Invalid base ref/,
+    );
   });
 });
 

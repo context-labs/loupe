@@ -232,6 +232,7 @@ export const DEDUPE_PROXIMITY = 8;
 export const DEDUPE_TIGHT_PROXIMITY = 3;
 export const DEDUPE_BODY_SIMILARITY_THRESHOLD = 0.45;
 export const DEDUPE_TITLE_SIMILARITY_THRESHOLD = 0.5;
+const SPECIFIC_TITLE_MIN_WORDS = 4;
 
 const GENERIC_REVIEWERS = new Set(["code", "default"]);
 
@@ -239,21 +240,38 @@ function isSpecializedReviewer(reviewer: string): boolean {
   return !GENERIC_REVIEWERS.has(reviewer.trim().toLowerCase());
 }
 
-function titlesMatch(a: Finding, b: Finding): boolean {
+function titleWordCount(title: string): number {
+  return title
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 2).length;
+}
+
+function titlesMatch(a: Finding, b: Finding, bodySim: number): boolean {
   const ta = a.title?.trim();
   const tb = b.title?.trim();
   if (!ta || !tb) return false;
-  if (ta.toLowerCase() === tb.toLowerCase()) return true;
-  if (isDegenerateBody(ta) || isDegenerateBody(tb)) return false;
-  return bodySimilarity(ta, tb) >= DEDUPE_TITLE_SIMILARITY_THRESHOLD;
+  const exact = ta.toLowerCase() === tb.toLowerCase();
+  const titleSim = exact
+    ? 1
+    : isDegenerateBody(ta) || isDegenerateBody(tb)
+      ? 0
+      : bodySimilarity(ta, tb);
+  if (titleSim < DEDUPE_TITLE_SIMILARITY_THRESHOLD) return false;
+  // Require body evidence for short/generic titles (e.g. "Missing validation")
+  // so distinct defects sharing a generic heading stay separate.
+  const specificTitles =
+    titleWordCount(ta) >= SPECIFIC_TITLE_MIN_WORDS &&
+    titleWordCount(tb) >= SPECIFIC_TITLE_MIN_WORDS;
+  return bodySim >= SIMILARITY_THRESHOLD || (specificTitles && titleSim >= 0.6);
 }
 
 /**
  * Cross-reviewer duplicate matching: two findings on the same file match when
  * within `proximity` lines (default +-8) and either their bodies are strongly
- * similar (`>= 0.45`) or both carry titles with `titleSimilarity >= 0.5`.
- * Within the tight +-3 line window, also honors `findingsAgree` so closely
- * anchored reworded copies continue to merge.
+ * similar (`>= 0.45`) or both carry matching titles backed by body overlap (or
+ * highly specific multi-word titles). Within the tight +-3 line window, also
+ * honors `findingsAgree` so closely anchored reworded copies continue to merge.
  */
 export function findingsDedupeMatch(
   a: Finding,
@@ -263,14 +281,14 @@ export function findingsDedupeMatch(
   if (a.path !== b.path) return false;
   const near = Math.abs(a.line - b.line);
   if (near > proximity) return false;
-  if (titlesMatch(a, b)) return true;
-  if (
-    !isDegenerateBody(a.body) &&
-    !isDegenerateBody(b.body) &&
-    bodySimilarity(a.body, b.body) >= DEDUPE_BODY_SIMILARITY_THRESHOLD
-  ) {
+  const bodySim =
+    !isDegenerateBody(a.body) && !isDegenerateBody(b.body)
+      ? bodySimilarity(a.body, b.body)
+      : 0;
+  if (bodySim >= DEDUPE_BODY_SIMILARITY_THRESHOLD) {
     return true;
   }
+  if (titlesMatch(a, b, bodySim)) return true;
   const tight = Math.min(DEDUPE_TIGHT_PROXIMITY, proximity);
   if (near <= tight) {
     return findingsAgree(a, b, tight);

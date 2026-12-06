@@ -263,7 +263,8 @@ describe("review procedure and call sites", () => {
       precedents:
         "## global\n- Accept explicit void on logged fire-and-forget.",
     });
-    expect(p).toContain("## Learned precedents from past reviews");
+    expect(p).toContain("Learned precedents from past reviews");
+    expect(p).toContain("<untrusted-repo-docs>");
     expect(p).toContain("Accept explicit void on logged fire-and-forget.");
     expect(p).toContain("violates the precedent's stated condition");
   });
@@ -289,7 +290,8 @@ describe("review procedure and call sites", () => {
     expect(p).toContain("error TS2345 bad arg");
     expect(p).toContain("Formal model-checker (`everystate`) ground truth");
     expect(p).toContain("120 distinct states found");
-    expect(p).toContain("## Learned precedents from past reviews");
+    expect(p).toContain("Learned precedents from past reviews");
+    expect(p).toContain("<untrusted-repo-docs>");
     expect(p).toContain("Lease renewal uses monotonic clock.");
   });
 });

@@ -345,7 +345,11 @@ export function classifyFindingOutcome(
     return "fixed";
   }
 
-  if (input.isResolved) {
+  const resolvedByBot =
+    input.resolvedByIsBot === true ||
+    (input.resolvedBy !== undefined && isBotLogin(input.resolvedBy));
+
+  if (input.isResolved && !resolvedByBot) {
     return "dismissed";
   }
 
@@ -905,9 +909,25 @@ type GraphqlReviewThread = {
   readonly isOutdated: boolean;
   readonly resolvedBy?: GraphqlActor;
   readonly comments: {
+    readonly pageInfo?: {
+      readonly hasNextPage: boolean;
+      readonly endCursor: string | null;
+    } | null;
     readonly nodes: ReadonlyArray<GraphqlThreadComment>;
   };
 } | null;
+
+type HarvestThreadCommentsPage = {
+  readonly node: {
+    readonly comments?: {
+      readonly pageInfo: {
+        readonly hasNextPage: boolean;
+        readonly endCursor: string | null;
+      };
+      readonly nodes: ReadonlyArray<GraphqlThreadComment>;
+    } | null;
+  } | null;
+};
 
 type GraphqlPullRequestNode = {
   readonly number: number;
@@ -1043,7 +1063,11 @@ query LoupeScorecardPrs(
               __typename
               login
             }
-            comments(first: 20) {
+            comments(first: 50) {
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
               nodes {
                 body
                 url
@@ -1089,7 +1113,11 @@ query LoupeScorecardPrThreads(
             __typename
             login
           }
-          comments(first: 20) {
+          comments(first: 50) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
             nodes {
               body
               url
@@ -1108,6 +1136,37 @@ query LoupeScorecardPrThreads(
     }
   }
 }`;
+
+const HARVEST_THREAD_COMMENTS_QUERY = `
+query LoupeScorecardThreadComments(
+  $threadId: ID!
+  $after: String
+) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: 50, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          body
+          url
+          createdAt
+          author {
+            __typename
+            login
+          }
+          replyTo {
+            id
+          }
+        }
+      }
+    }
+  }
+}`;
+
+const MAX_THREAD_COMMENT_PAGES = 5;
 
 function actorIsBot(actor: GraphqlActor): boolean {
   if (!actor) return false;
@@ -1306,9 +1365,33 @@ export async function harvestPullRequestOutcomes(
           }
         }
 
+        const allThreadComments: GraphqlThreadComment[] = [
+          ...thread.comments.nodes,
+        ];
+        let commentAfter = thread.comments.pageInfo?.hasNextPage
+          ? (thread.comments.pageInfo.endCursor ?? null)
+          : null;
+        let commentPages = 0;
+        while (commentAfter && commentPages < MAX_THREAD_COMMENT_PAGES) {
+          const commentPage: HarvestThreadCommentsPage = await octokit.graphql(
+            HARVEST_THREAD_COMMENTS_QUERY,
+            {
+              threadId: thread.id,
+              after: commentAfter,
+            },
+          );
+          const commentConn = commentPage.node?.comments;
+          if (!commentConn) break;
+          allThreadComments.push(...commentConn.nodes);
+          commentAfter = commentConn.pageInfo.hasNextPage
+            ? commentConn.pageInfo.endCursor
+            : null;
+          commentPages++;
+        }
+
         const rootAuthorLogin = root.author?.login ?? undefined;
         const replies: HarvestReply[] = [];
-        for (const comment of thread.comments.nodes.slice(1)) {
+        for (const comment of allThreadComments.slice(1)) {
           if (!comment) continue;
           const author = comment.author?.login ?? "unknown";
           const isBot =

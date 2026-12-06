@@ -685,12 +685,62 @@ export function isHumanResolver(
   return true;
 }
 
-/** Strip rendered GitHub committable suggestion blocks (3+ backticks). */
+/**
+ * Strip top-level GitHub committable `suggestion` fenced blocks (3+ backticks)
+ * without touching nested example fences inside wider Markdown code blocks.
+ */
 function stripSuggestionBlocks(body: string): string {
-  return body.replace(
-    /(^|\r?\n)(`{3,})suggestion[ \t]*\r?\n(?:[\s\S]*?\r?\n)?\2`*[ \t]*(?=\r?\n|$)/gi,
-    "$1",
-  );
+  const lines = body.split(/\r?\n/);
+  const out: string[] = [];
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
+  let skippingSuggestion = false;
+
+  for (const line of lines) {
+    if (openFenceChar === null) {
+      const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+      if (open && open[1]) {
+        const fenceChar = open[1][0] as "`" | "~";
+        const fenceLen = open[1].length;
+        const info = (open[2] ?? "").trim().toLowerCase();
+        // CommonMark: backtick info strings cannot contain backticks.
+        if (fenceChar === "`" && info.includes("`")) {
+          out.push(line);
+          continue;
+        }
+        openFenceChar = fenceChar;
+        openFenceLen = fenceLen;
+        if (fenceChar === "`" && info === "suggestion") {
+          skippingSuggestion = true;
+          continue;
+        }
+        out.push(line);
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+
+    const closeRe =
+      openFenceChar === "`"
+        ? /^[ \t]{0,3}(`{3,})[ \t]*$/
+        : /^[ \t]{0,3}(~{3,})[ \t]*$/;
+    const close = closeRe.exec(line);
+    if (close && close[1] && close[1].length >= openFenceLen) {
+      const wasSkipping = skippingSuggestion;
+      openFenceChar = null;
+      openFenceLen = 0;
+      skippingSuggestion = false;
+      if (!wasSkipping) out.push(line);
+      continue;
+    }
+
+    if (!skippingSuggestion) {
+      out.push(line);
+    }
+  }
+
+  return out.join("\n");
 }
 
 /** Normalize a finding body by stripping suggestion blocks, markers, severity/title header, and excess whitespace. */
@@ -2317,6 +2367,7 @@ export async function postReview(
   if (inline.length > 0 || hasBlocker) {
     const reviewPayload = {
       ...ref,
+      commit_id: opts.headSha,
       // GitHub requires content when a review has no inline comments. Keep that
       // body visually empty while preserving PR-level blocker verdicts.
       body: inline.length > 0 ? "" : tag,

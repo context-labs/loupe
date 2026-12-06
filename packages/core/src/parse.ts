@@ -138,21 +138,29 @@ export function parseReviewOutput(stdout: string): ParsedReview {
       const r = schema.safeParse(i);
       return r.success && r.data !== undefined ? [r.data] : [];
     });
+  const sanitizeSuggestion = (
+    suggestion: string | undefined,
+  ): string | undefined => {
+    if (suggestion === undefined) return undefined;
+    // Never inject invisible characters into committable code; drop any
+    // suggestion containing a reserved loupe HTML marker instead.
+    return neutralizeMarkers(suggestion) === suggestion
+      ? suggestion
+      : undefined;
+  };
   const keptFindings: Finding[] = [];
   const salvagedFindings: Note[] = [];
   let malformedFindings = 0;
   for (const item of findings) {
     const kept = findingSchema.safeParse(item);
     if (kept.success) {
+      const { suggestion: rawSuggestion, ...rest } = kept.data;
+      const safeSuggestion = sanitizeSuggestion(rawSuggestion);
       keptFindings.push({
-        ...kept.data,
-        ...(kept.data.title
-          ? { title: neutralizeMarkers(kept.data.title) }
-          : {}),
-        body: neutralizeMarkers(kept.data.body),
-        ...(kept.data.suggestion !== undefined
-          ? { suggestion: neutralizeMarkers(kept.data.suggestion) }
-          : {}),
+        ...rest,
+        ...(rest.title ? { title: neutralizeMarkers(rest.title) } : {}),
+        body: neutralizeMarkers(rest.body),
+        ...(safeSuggestion !== undefined ? { suggestion: safeSuggestion } : {}),
       });
       continue;
     }
@@ -160,18 +168,16 @@ export function parseReviewOutput(stdout: string): ParsedReview {
     // when the path and body still read — the model's work is otherwise lost
     // with nothing but a count to show for it.
     const salvaged = salvagedFindingSchema.safeParse(item);
-    if (salvaged.success)
+    if (salvaged.success) {
+      const { suggestion: rawSuggestion, ...rest } = salvaged.data;
+      const safeSuggestion = sanitizeSuggestion(rawSuggestion);
       salvagedFindings.push({
-        ...salvaged.data,
-        ...(salvaged.data.title
-          ? { title: neutralizeMarkers(salvaged.data.title) }
-          : {}),
-        body: neutralizeMarkers(salvaged.data.body),
-        ...(salvaged.data.suggestion !== undefined
-          ? { suggestion: neutralizeMarkers(salvaged.data.suggestion) }
-          : {}),
+        ...rest,
+        ...(rest.title ? { title: neutralizeMarkers(rest.title) } : {}),
+        body: neutralizeMarkers(rest.body),
+        ...(safeSuggestion !== undefined ? { suggestion: safeSuggestion } : {}),
       });
-    else malformedFindings++;
+    } else malformedFindings++;
   }
   const keptConcerns = pick(concerns, concernSchema).map((c) => ({
     ...c,

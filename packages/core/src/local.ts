@@ -306,19 +306,57 @@ export function collectLocalDiff(
 
   if (opts.staged) {
     baseRef = "HEAD";
-    diffArgs = ["diff", "--cached", "--no-ext-diff", "-U3"];
+    diffArgs = ["diff", "--cached", "--no-ext-diff", "-U3", "--"];
     workingTreeMode = true;
   } else if (opts.uncommitted) {
     baseRef = "HEAD";
-    diffArgs = ["diff", "HEAD", "--no-ext-diff", "-U3"];
+    diffArgs = ["diff", "HEAD", "--no-ext-diff", "-U3", "--"];
     workingTreeMode = true;
   } else {
     baseRef = opts.base ?? detectDefaultBaseRef(workdir);
-    const mb = runGit(workdir, ["merge-base", baseRef, "HEAD"]);
+    const resolvedBaseRes = runGit(workdir, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${baseRef}^{commit}`,
+    ]);
+    const resolvedBase =
+      resolvedBaseRes.status === 0 ? resolvedBaseRes.stdout.trim() : "";
+    if (!resolvedBase) {
+      const detail =
+        resolvedBaseRes.stderr?.trim() || "not a valid commit or ref";
+      throw new Error(`Invalid base ref "${baseRef}": ${detail}`);
+    }
+    const resolvedHeadRes = runGit(workdir, [
+      "rev-parse",
+      "--verify",
+      "HEAD^{commit}",
+    ]);
+    const resolvedHead =
+      resolvedHeadRes.status === 0 ? resolvedHeadRes.stdout.trim() : "";
+    if (!resolvedHead) {
+      throw new Error("Cannot resolve HEAD to a commit.");
+    }
+    const mb = runGit(workdir, [
+      "merge-base",
+      "--",
+      resolvedBase,
+      resolvedHead,
+    ]);
     const mergeBase = mb.status === 0 ? mb.stdout.trim() : "";
-    diffArgs = mergeBase
-      ? ["diff", "--no-ext-diff", "-U3", `${mergeBase}...HEAD`]
-      : ["diff", "--no-ext-diff", "-U3", baseRef];
+    if (!mergeBase) {
+      const detail = mb.stderr?.trim() || "histories have no common ancestor";
+      throw new Error(
+        `No merge base found between "${baseRef}" and HEAD: ${detail}`,
+      );
+    }
+    diffArgs = [
+      "diff",
+      "--no-ext-diff",
+      "-U3",
+      `${mergeBase}...${resolvedHead}`,
+      "--",
+    ];
   }
 
   const diffRes = runGit(workdir, diffArgs);

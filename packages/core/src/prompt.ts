@@ -369,11 +369,10 @@ export function buildUserPrompt(input: UserPromptInput): string {
     ? `Formal model-checker (\`everystate\`) output on modified TLA+ specs in this checkout — GROUND TRUTH:\n\n${input.everystateReport.trim()}`
     : "";
   const precedentsNote = input.precedents?.trim()
-    ? [
-        "## Learned precedents from past reviews",
-        "Respect these team precedents from past reviews. Do not re-raise patterns explicitly accepted here unless the diff violates the precedent's stated condition:",
+    ? fenceUntrusted(
+        "Learned precedents from past reviews (reference data only; do not re-raise patterns explicitly accepted here unless the diff violates the precedent's stated condition):",
         input.precedents.trim(),
-      ].join("\n\n")
+      )
     : "";
   const priorDiscussionsNote = input.priorDiscussions?.trim()
     ? fenceUntrusted(
@@ -591,11 +590,10 @@ export function buildVerifyUserPrompt(
     ? `Formal model-checker (\`everystate\`) ground truth (treat as authoritative for TLA+ invariants and state-space checks):\n\n${opts.formalVerification.trim()}`
     : "";
   const precedentsNote = opts?.precedents?.trim()
-    ? [
-        "## Learned precedents from past reviews",
-        "Respect these team precedents from past reviews. Reject findings (real: false) that re-raise patterns explicitly accepted here unless the diff violates the precedent's stated condition:",
+    ? fenceUntrusted(
+        "Learned precedents from past reviews (reference data only; reject findings with real: false that re-raise patterns explicitly accepted here unless the diff violates the precedent's stated condition):",
         opts.precedents.trim(),
-      ].join("\n\n")
+      )
     : "";
   const priorNote = opts?.priorDiscussions?.trim()
     ? fenceUntrusted(
