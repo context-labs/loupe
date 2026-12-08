@@ -213,19 +213,32 @@ empty body. In multi-reviewer runs it maintains one combined summary issue
 comment (updating in place on re-review); standalone single-reviewer runs
 maintain one persistent summary comment per reviewer.
 
-- **Summary comment** — combined summaries open with an aggregate verdict header
-  (`## 🔍 Loupe review · ...`) and a priority-sorted overview table (`Reviewer |
-Verdict | Scope | Summary`, plus `Commit` when reviewers span multiple SHAs),
-  followed by expanded sections for reviewers with findings/concerns/notes/degraded
-  runs (concise verdict, **PR-level concerns**, a clickable severity-sorted
-  findings table linking to each inline thread, optional **Highlights** /
-  Mermaid diagram, **Other notes**, and `Run details`), one shared collapsed
-  drawer for passed reviewers, and a quiet footer listing `Not run` reviewers.
-- **Inline comments** — one per `finding`, on the exact diff line, rendered with
-  a bold `####` headline (when `title` is present), severity + reviewer badge,
-  and scannable body. If the model's line is a few off (common in agentic mode),
-  loupe **snaps it to the nearest commentable line** rather than demoting it to
-  a note, so findings land inline.
+- **Summary comment**: combined summaries open with an aggregate verdict header
+  (`## 🔍 Loupe review · ...`), a top-level GitHub Alert banner (`[!CAUTION]` for
+  blockers, `[!IMPORTANT]` for failed or degraded reviewers), an incremental
+  progress strip (`resolved on PR · open` with a commit compare link when prior
+  runs or resolved threads exist), a priority-sorted overview table (`Reviewer |
+  Verdict | Scope | Summary`, plus `Commit` when reviewers span multiple SHAs),
+  and a unified cross-reviewer **Findings to address** triage table with direct
+  thread/diff jump links, suggestion/repro badges, and a batch-apply tip when 2+
+  non-overlapping suggestions exist. Below the cockpit sit expanded sections for
+  reviewers with findings/concerns/notes/degraded runs (severity-matched Alert
+  callouts for **PR-level concerns**, clickable findings table, optional
+  **Highlights**, model or deterministic **Blast radius map** Mermaid diagram,
+  **Other notes**, and `Run details`), one shared collapsed drawer for passed
+  reviewers, a copyable aggregate **Prompt for AI agent** drawer, and a quiet
+  footer with `Not run` reviewers and `<kbd>@loupe</kbd>` command hints. See
+  [GitHub objects](./how-it-works/github-objects.md#summary-comment-body) for
+  the full layout.
+- **Inline comments**: one per `finding`, on the exact diff line, rendered with
+  a bold `####` headline (when `title` is present), severity + reviewer badge +
+  clickable `View in diff` link, auto-linked `path:line` citations, collapsed
+  `Referenced code` permalink drawers, `[!TIP]` callout for prose `**Fix:**`
+  guidance (or a top-level committable `suggestion` block), optional `Verified
+  repro` proof drawer, and a collapsed copyable `Prompt for AI agent` drawer. If
+  the model's line is a few off (common in agentic mode), loupe **snaps it to
+  the nearest commentable line** rather than demoting it to a note, so findings
+  land inline.
 
 ## Severities
 

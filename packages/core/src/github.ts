@@ -2661,6 +2661,9 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
 
   // In a combined summary, clean reviewers group into one shared `<details>`
   // drawer in `assembleCombinedSummary` so findings stand out immediately.
+  // Deterministic `blastRadius` drawers attach only to expanded sections to
+  // avoid duplicating blast-radius maps across clean reviewers or nesting
+  // `<details>` blocks inside `Passed reviewer details`.
   const isCleanCollapsible =
     combined &&
     inline.length === 0 &&
