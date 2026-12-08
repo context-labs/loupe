@@ -218,7 +218,8 @@ maintain one persistent summary comment per reviewer.
   blockers, `[!IMPORTANT]` for failed or degraded reviewers), a priority-sorted
   overview table (`Reviewer | Verdict | Scope | Summary`, plus `Commit` when
   reviewers span multiple SHAs), an incremental progress strip (`resolved on PR
-  · open` with a commit compare link when prior runs or resolved threads exist),
+  · open` with a commit compare link when the reviewed SHA advances or resolved
+  threads exist),
   and a unified cross-reviewer **Findings to address** triage table with direct
   thread/diff jump links, suggestion/repro badges, and a batch-apply tip when 2+
   non-overlapping suggestions exist. Below the cockpit sit expanded sections for
@@ -240,7 +241,8 @@ maintain one persistent summary comment per reviewer.
   PR files (plus finding/note paths), collapsed `Referenced code` permalink
   drawers, `[!TIP]` callout for prose `**Fix:**`
   guidance (or a top-level committable `suggestion` block), optional `Verified
-  repro` proof drawer, and a collapsed copyable `Prompt for AI agent` drawer. If
+  repro` proof drawer, and an optional collapsed copyable `Prompt for AI agent`
+  drawer (omitted if needed to stay under GitHub's comment size cap). If
   the model's line is a few off (common in agentic mode), loupe **snaps it to
   the nearest commentable line** rather than demoting it to a note, so findings
   land inline.

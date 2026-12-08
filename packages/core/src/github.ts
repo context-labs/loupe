@@ -754,15 +754,15 @@ function stripSuggestionBlocks(body: string): string {
   return out.join("\n");
 }
 
-/** Unwrap Markdown links (`[`label`](url)` or `[label](url "title")`) and normalize citation backticks so auto-linking never drifts dismissal keys. */
-function unwrapMarkdownLinks(text: string): string {
+/**
+ * Unwrap Loupe-generated citation blob links (`` [`path:line`](https://github.com/.../blob/...#L...) ``)
+ * and normalize citation backticks so auto-linking never drifts dismissal keys,
+ * while preserving arbitrary Markdown link destinations for distinct findings.
+ */
+function unwrapLoupeCitationLinks(text: string): string {
   return text
     .replace(
-      /\[`([^`]+)`\]\((?:https?:\/\/[^\s)]+|#[^\s)]+)(?:\s+"[^"]*")?\)/g,
-      "$1",
-    )
-    .replace(
-      /\[((?:\\.|[^\]])+)\]\((?:https?:\/\/[^\s)]+|#[^\s)]+)(?:\s+"[^"]*")?\)/g,
+      /\[`([A-Za-z0-9_.\-/@[\]()]+(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?))`\]\(https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/blob\/[^\s)]+#L\d+(?:-L?\d+)?(?:\s+"[^"]*")?\)/g,
       "$1",
     )
     .replace(
@@ -773,7 +773,7 @@ function unwrapMarkdownLinks(text: string): string {
 
 /** Normalize a finding body by stripping suggestion/drawer blocks, markers, alert wrappers, auto-links, severity/title header, and excess whitespace. */
 export function normalizeFindingBody(body: string): string {
-  return unwrapMarkdownLinks(
+  return unwrapLoupeCitationLinks(
     stripSuggestionBlocks(stripLoupeDrawers(body))
       .replace(/<!--[^]*?-->/g, " ")
       .replace(

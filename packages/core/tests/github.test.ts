@@ -3224,11 +3224,22 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
     expect(posted).not.toContain("<summary>Prompt for AI agent");
   });
 
-  it("keeps dismissalKey identical across #Lline citation enrichment", () => {
+  it("keeps dismissalKey identical across #Lline citation enrichment while distinguishing arbitrary Markdown link URLs", () => {
     const raw = "See `src/auth.ts#L5-L9` for the missing check.";
     const enriched = `See [\`src/auth.ts#L5-L9\`](https://github.com/context-labs/loupe/blob/${sha}/src/auth.ts#L5-L9) for the missing check.`;
     expect(dismissalKey("src/a.ts", raw)).toBe(
       dismissalKey("src/a.ts", enriched),
+    );
+    expect(
+      dismissalKey(
+        "src/a.ts",
+        "[handler](https://host/reset.ts) misses a guard",
+      ),
+    ).not.toBe(
+      dismissalKey(
+        "src/a.ts",
+        "[handler](https://host/forgot.ts) misses a guard",
+      ),
     );
   });
 });
