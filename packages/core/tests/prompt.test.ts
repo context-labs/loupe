@@ -182,6 +182,9 @@ describe("review procedure and call sites", () => {
       '"title": "<short 5-12 word headline naming the defect',
     );
     expect(def).toContain("**Fix:**");
+    expect(def).toContain("Illustrative diffs and cross-file citations");
+    expect(def).toContain("```diff");
+    expect(def).toContain("path:start-end");
   });
 
   it("renders pre-computed call sites in the user message", () => {

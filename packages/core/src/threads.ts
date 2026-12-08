@@ -1,6 +1,7 @@
 import type { Octokit } from "@octokit/rest";
 
 import { getSelfLogin, isBotLogin, isSameActor, type PullRef } from "./github";
+import { stripLoupeDrawers } from "./markdown-enrich";
 import { severityRank, type Severity } from "./types";
 
 const MAX_PAGES = 20;
@@ -158,6 +159,8 @@ const MAX_COMMENT_PAGES = 5;
 const FINDING_MARKER_RE =
   /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
+const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
+
 function parseFindingMarker(
   body: string,
 ): { readonly reviewer: string; readonly sha: string } | undefined {
@@ -172,9 +175,13 @@ function parseSeverityWord(raw: string | undefined): Severity | undefined {
   return SEVERITY_MAP[raw.toLowerCase().trim()];
 }
 
+function stripGeneratedDrawers(body: string): string {
+  return stripLoupeDrawers(body, ["referenced-code", "ai-prompt"]);
+}
+
 /**
- * Parse a Loupe inline comment body (both v0.19.4 titled/untitled headers and
- * legacy `🔴 **blocker** ...` headers) into `{ severity, title, body }`.
+ * Parse a Loupe inline comment body (v0.22.0, v0.19.4 titled/untitled headers,
+ * and legacy `🔴 **blocker** ...` headers) into `{ severity, title, body }`.
  */
 export function parseLoupeThreadComment(rawBody: string): {
   readonly severity: Severity | undefined;
@@ -186,15 +193,16 @@ export function parseLoupeThreadComment(rawBody: string): {
       /\n*\s*<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
       "",
     )
+    .replace(FINDING_FID_MARKER_RE, "\n")
     .trim();
 
-  // v0.19.4 titled format:
+  // v0.19.4+ / v0.22.0 titled format:
   // #### 🔴 Short finding title
-  // <sub>**Blocker** · `reviewer`</sub>
+  // <sub>**Blocker** · `reviewer` · [View in diff](...)</sub>
   //
   // Body...
   const titledMatch =
-    /^\s*####\s+(?:(🔴|🟡|🔵)\s+)?([^\r\n]+)\r?\n<sub>\*\*([a-z]+)\*\*(?:\s*·\s*`[^`]+`)?<\/sub>\s*/i.exec(
+    /^\s*####\s+(?:(🔴|🟡|🔵)\s+)?([^\r\n]+)\r?\n<sub>\*\*([a-z]+)\*\*(?:(?!<\/sub>)[^\r\n])*<\/sub>\s*/i.exec(
       withoutMarker,
     );
   if (titledMatch) {
@@ -203,15 +211,17 @@ export function parseLoupeThreadComment(rawBody: string): {
     const severity =
       parseSeverityWord(titledMatch[3]) ??
       (emoji ? EMOJI_SEVERITY[emoji] : undefined);
-    const body = withoutMarker.slice(titledMatch[0].length).trim();
+    const body = stripGeneratedDrawers(
+      withoutMarker.slice(titledMatch[0].length),
+    );
     return { severity, title, body };
   }
 
-  // v0.19.4 untitled (`🟡 **Warning** · \`reviewer\`\n\nBody`) or legacy
+  // v0.19.4+ untitled (`🟡 **Warning** · \`reviewer\`\n\nBody`) or legacy
   // (`🔴 **blocker** Body`). Keep `[:-]` separator strictly same-line so a
   // markdown bullet (`- item`) on the next line is never stripped.
   const headerMatch =
-    /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*(?:[ \t]*·[ \t]*`[^`]+`)?(?:[ \t]*[:-][ \t]+|[ \t]*\r?\n\s*|[ \t]+|$)/i.exec(
+    /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*(?:[ \t]*·[ \t]*`[^`]+`)?(?:[ \t]*·[ \t]*\[[^\]]+\]\([^)]+\))?(?:[ \t]*[:-][ \t]+|[ \t]*\r?\n\s*|[ \t]+|$)/i.exec(
       withoutMarker,
     );
   if (headerMatch) {
@@ -219,7 +229,9 @@ export function parseLoupeThreadComment(rawBody: string): {
     const severity =
       parseSeverityWord(headerMatch[2]) ??
       (emoji ? EMOJI_SEVERITY[emoji] : undefined);
-    const body = withoutMarker.slice(headerMatch[0].length).trim();
+    const body = stripGeneratedDrawers(
+      withoutMarker.slice(headerMatch[0].length),
+    );
     return { severity, title: undefined, body };
   }
 
@@ -229,11 +241,15 @@ export function parseLoupeThreadComment(rawBody: string): {
     return {
       severity: EMOJI_SEVERITY[emojiOnly[1]],
       title: undefined,
-      body: withoutMarker.slice(emojiOnly[0].length).trim(),
+      body: stripGeneratedDrawers(withoutMarker.slice(emojiOnly[0].length)),
     };
   }
 
-  return { severity: undefined, title: undefined, body: withoutMarker };
+  return {
+    severity: undefined,
+    title: undefined,
+    body: stripGeneratedDrawers(withoutMarker),
+  };
 }
 
 function isLoupeAuthor(

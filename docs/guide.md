@@ -72,7 +72,7 @@ Flags: `--unresolved-only`, `--reviewer <name>`, `--format <text|json>` (default
 
 ## Measure review outcomes (`scorecard`)
 
-Harvest recent pull requests and Loupe review threads to measure per-reviewer and per-severity precision, detect 7-day escaped-bug candidates, export replay eval datasets, distill human pushbacks into a `precedentsFile`, and identify recurring fixed-bug classes ready to graduate into deterministic lint/Semgrep/CI checks:
+Harvest recent pull requests and Loupe review threads to measure per-reviewer and per-severity precision (with a collapsible Mermaid `xychart-beta` precision chart in Markdown output), detect 7-day escaped-bug candidates, export replay eval datasets, distill human pushbacks into a `precedentsFile`, and identify recurring fixed-bug classes ready to graduate into deterministic lint/Semgrep/CI checks:
 
 ```bash
 # Markdown precision scorecard over the 50 most recently updated PRs

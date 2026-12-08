@@ -136,6 +136,52 @@ describe("parseLoupeThreadComment", () => {
       body: "Race condition on shared cache map.",
     });
   });
+
+  it("parses v0.22.0 inline comments with View in diff link, TIP callout, generated drawers, and fid marker", () => {
+    const raw = [
+      "#### 🔴 Unchecked null dereference in token refresh",
+      "<sub>**Blocker** · `security` · [View in diff](https://github.com/context-labs/loupe/pull/42/files#diff-abcR42)</sub>",
+      "",
+      "`payload.sub` throws when `refreshToken` expires.",
+      "",
+      "> [!TIP]",
+      "> Guard `if (!payload?.sub) return null;` before reading the subject.",
+      "",
+      "<details>",
+      "<summary>Referenced code: `src/auth.ts:40-44`</summary>",
+      "",
+      "```ts",
+      "const sub = payload.sub;",
+      "```",
+      "",
+      "</details>",
+      "",
+      "<details>",
+      "<summary>Prompt for AI agent</summary>",
+      "",
+      "Fix null dereference in src/auth.ts:42 by guarding payload.sub.",
+      "",
+      "</details>",
+      "",
+      "<!-- loupe:fid:0123456789abcdef -->",
+      `<!-- loupe:security sha=${SHA} -->`,
+    ].join("\n");
+
+    const parsed = parseLoupeThreadComment(raw);
+    expect(parsed.severity).toBe("blocker");
+    expect(parsed.title).toBe("Unchecked null dereference in token refresh");
+    expect(parsed.body).toBe(
+      [
+        "`payload.sub` throws when `refreshToken` expires.",
+        "",
+        "> [!TIP]",
+        "> Guard `if (!payload?.sub) return null;` before reading the subject.",
+      ].join("\n"),
+    );
+    expect(parsed.body).not.toContain("Prompt for AI agent");
+    expect(parsed.body).not.toContain("Referenced code");
+    expect(parsed.body).not.toContain("loupe:fid:");
+  });
 });
 
 describe("listLoupeThreads", () => {

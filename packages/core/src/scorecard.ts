@@ -1,12 +1,14 @@
 import type { Octokit } from "@octokit/rest";
 
+import type { Severity } from "./types";
+import { sanitizeMermaidLabel } from "./diagram";
+import { stripLoupeDrawers } from "./markdown-enrich";
 import {
   getSelfLogin,
   isBotLogin,
   isSameActor,
   parseSummaryRow,
 } from "./github";
-import type { Severity } from "./types";
 
 export type FindingOutcomeKind = "fixed" | "dismissed" | "ignored" | "open";
 
@@ -175,6 +177,16 @@ export type HarvestOptions = {
 const FINDING_MARKER_RE =
   /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
+const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
+
+const DETAILS_BLOCK_RE = /<details(?:\s[^>]*)?>[\s\S]*?<\/details>/gi;
+
+const ALERT_LINE_ONLY_RE =
+  /^>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i;
+
+const ALERT_LINE_INLINE_RE =
+  /^>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s+(.+)$/i;
+
 const FIX_CONFIRM_RE =
   /\b(?:fixed|addressed|updated|applied|resolved)(?:\s+\S+){0,6}\s+(?:in|by|with)\b|\b(?:fixed|addressed|updated|applied|resolved)\b[^\n]{0,60}\/commits?\/[0-9a-f]{7,40}\b|\b(?:good catch|nice catch|done in)\b|\bfixed!/i;
 
@@ -223,7 +235,7 @@ function stripLegacyBadgeLine(line: string): {
   readonly remainder: string;
 } {
   const match =
-    /^(?:(?:🔴|🟡|🔵)\s*)?(?:\*\*(?:blocker|warning|nit|critical|high|error|major|medium|minor|low|info)\*\*|\[(?:blocker|warning|nit|critical|high|error|major|medium|minor|low|info)\])(?:\s*·\s*`[^`]+`)?(?:\s*[:\-\u2013\u2014]\s*(.*))?$/i.exec(
+    /^(?:(?:🔴|🟡|🔵)\s*)?(?:\*\*(?:blocker|warning|nit|critical|high|error|major|medium|minor|low|info)\*\*|\[(?:blocker|warning|nit|critical|high|error|major|medium|minor|low|info)\])(?:\s*·\s*`[^`]+`)?(?:\s*·\s*\[[^\]]+\]\([^)]+\))?(?:\s*[:\-\u2013\u2014]\s*(.*))?$/i.exec(
       line.trim(),
     );
   if (!match) {
@@ -233,9 +245,34 @@ function stripLegacyBadgeLine(line: string): {
   return { isBadgeOnly: remainder.length === 0, remainder };
 }
 
+function stripAlertLines(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  let inAlert = false;
+  for (const line of lines) {
+    if (ALERT_LINE_ONLY_RE.test(line)) {
+      inAlert = true;
+      continue;
+    }
+    const inlineAlert = ALERT_LINE_INLINE_RE.exec(line);
+    if (inlineAlert?.[1]) {
+      inAlert = true;
+      out.push(inlineAlert[1].trim());
+      continue;
+    }
+    if (inAlert && line.startsWith(">")) {
+      const text = line.replace(/^>\s*/, "").trim();
+      if (text) out.push(text);
+      continue;
+    }
+    inAlert = false;
+    out.push(line);
+  }
+  return out;
+}
+
 /**
  * Parse reviewer, commit SHA, severity, title, and normalized body snippet
- * from a Loupe inline review comment (both v0.19.4 and legacy formats).
+ * from a Loupe inline review comment (v0.22.0, v0.19.4, and legacy formats).
  */
 export function parseLoupeThreadMeta(
   body: string,
@@ -245,7 +282,11 @@ export function parseLoupeThreadMeta(
   const sha = markerMatch?.[2];
   if (!reviewer || !sha || markerMatch === null) return undefined;
 
-  const withoutMarker = body.slice(0, markerMatch.index).trim();
+  const withoutMarker = stripLoupeDrawers(
+    body.slice(0, markerMatch.index).replace(FINDING_FID_MARKER_RE, "\n"),
+  )
+    .replace(DETAILS_BLOCK_RE, "\n")
+    .trim();
   const rawLines = withoutMarker
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -294,7 +335,9 @@ export function parseLoupeThreadMeta(
   }
 
   const normalizedBody = collapseWhitespace(
-    bodyLines.join(" ").replace(/<!--[^]*?-->/g, " "),
+    stripAlertLines(bodyLines)
+      .join(" ")
+      .replace(/<!--[^]*?-->/g, " "),
   );
   const finalTitle = truncate(
     title || normalizedBody || "(untitled)",
@@ -714,6 +757,52 @@ function formatRatio(
   return `${(rate * 100).toFixed(1)}% (${numerator}/${denominator})`;
 }
 
+function renderReviewerChartDrawer(
+  byReviewer: readonly ReviewerMetrics[],
+): string | undefined {
+  const active = byReviewer.filter((r) => r.totalFindings > 0);
+  if (active.length === 0) return undefined;
+
+  const resolved = active.filter((r) => r.precision !== null);
+  const chartLines: string[] = ["xychart-beta"];
+
+  if (resolved.length > 0) {
+    const rows = resolved.slice(0, 10);
+    const xLabels = rows
+      .map((r) => `"${sanitizeMermaidLabel(r.reviewer, 24) || "reviewer"}"`)
+      .join(", ");
+    const values = rows
+      .map((r) => Number(((r.precision ?? 0) * 100).toFixed(1)))
+      .join(", ");
+    chartLines.push('    title "Reviewer Precision (%)"');
+    chartLines.push(`    x-axis [${xLabels}]`);
+    chartLines.push('    y-axis "Precision (%)" 0 --> 100');
+    chartLines.push(`    bar [${values}]`);
+  } else {
+    const rows = active.slice(0, 10);
+    const xLabels = rows
+      .map((r) => `"${sanitizeMermaidLabel(r.reviewer, 24) || "reviewer"}"`)
+      .join(", ");
+    const values = rows.map((r) => r.totalFindings).join(", ");
+    const maxVal = Math.max(1, ...rows.map((r) => r.totalFindings));
+    chartLines.push('    title "Findings by Reviewer"');
+    chartLines.push(`    x-axis [${xLabels}]`);
+    chartLines.push(`    y-axis "Findings" 0 --> ${maxVal}`);
+    chartLines.push(`    bar [${values}]`);
+  }
+
+  return [
+    "<details>",
+    "<summary>Precision chart (Mermaid)</summary>",
+    "",
+    "```mermaid",
+    ...chartLines,
+    "```",
+    "",
+    "</details>",
+  ].join("\n");
+}
+
 /**
  * Render a ScorecardReport into scannable Markdown tables with explicit denominators.
  */
@@ -755,6 +844,11 @@ export function renderScorecardMarkdown(report: ScorecardReport): string {
       lines.push(
         `| \`${escapeCell(r.reviewer)}\` | ${r.totalFindings} | ${r.fixed} | ${r.dismissed} | ${r.ignored} | ${r.open} | ${formatRatio(r.precision, r.fixed, r.precisionDenominator)} | ${formatRatio(r.actionRate, r.fixed, r.actionRateDenominator)} | ${r.degradedRuns} | ${r.failedRuns} |`,
       );
+    }
+    const reviewerChart = renderReviewerChartDrawer(report.byReviewer);
+    if (reviewerChart) {
+      lines.push("");
+      lines.push(reviewerChart);
     }
   }
   lines.push("");
@@ -1545,7 +1639,10 @@ export async function harvestPullRequestOutcomes(
           resolvedByIsBot: actorIsBot(thread.resolvedBy ?? null),
         });
 
-        const cleanedBody = root.body.replace(FINDING_MARKER_RE, "").trim();
+        const cleanedBody = root.body
+          .replace(FINDING_MARKER_RE, "")
+          .replace(FINDING_FID_MARKER_RE, "\n")
+          .trim();
 
         findings.push({
           prNumber: pr.number,

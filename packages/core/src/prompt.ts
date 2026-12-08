@@ -63,6 +63,12 @@ Rules of engagement:
   contiguous same-hunk range "startLine".."line") preserving exact indentation
   and newlines. Never emit speculative fixes, placeholders, or multi-file
   rewrites in "suggestion"; omit it when prose "**Fix:**" guidance is safer.
+- Illustrative diffs and cross-file citations: when a fix spans multiple lines
+  or files or cannot safely be expressed as a single-hunk "suggestion", include
+  a short fenced \`diff\` block (\`\`\`diff) in "body" to show the illustrative
+  change with red/green highlighting. Cite cross-file references using exact
+  \`path:line\` or \`path:start-end\` format (Loupe auto-links them into clickable
+  permalinks).
 
 Writing style:
 - Write for effortless human scanning: short sentences, active voice, concrete
@@ -141,7 +147,7 @@ Schema:
       "line": <line number in the NEW version of the file; must be a changed or context line shown in the diff>,
       "severity": "blocker" | "warning" | "nit",
       "title": "<short 5-12 word headline naming the defect, no trailing period>",
-      "body": "<scannable Markdown, never a single dense paragraph: 1-2 short sentences naming the trigger and wrong outcome, optional short evidence bullets or minimal snippet (use short file:line refs), then a clear '**Fix:** ...' line>",
+      "body": "<scannable Markdown, never a single dense paragraph: 1-2 short sentences naming the trigger and wrong outcome, optional short evidence bullets or minimal snippet (cite cross-file refs using exact path:line or path:start-end so Loupe auto-links them; include a short fenced diff block when a fix spans multiple lines/files and cannot safely be a single-hunk suggestion), then a clear '**Fix:** ...' line>",
       "suggestion": "<optional exact replacement code for line (or startLine..line), preserving exact indentation and newlines, with no Markdown fences; ONLY for exact, self-contained localized replacements, never speculative or multi-file rewrites; omit otherwise>"
     }
   ]

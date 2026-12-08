@@ -7,7 +7,16 @@ import { z } from "zod";
 
 import type { Logger } from "@loupe/logger";
 
+import { renderBlastRadiusDrawer, type BlastRadiusDiagram } from "./diagram";
 import type { DiffFile } from "./diff";
+import {
+  enrichMarkdownCitations,
+  formatAggregateAiAgentPromptDrawer,
+  formatAiAgentPromptDrawer,
+  formatReferencedCodeDrawers,
+  stripLoupeDrawers,
+  type AggregatePromptFinding,
+} from "./markdown-enrich";
 import {
   anchorLabel,
   severityRank,
@@ -15,6 +24,7 @@ import {
   type FindingProof,
   type Note,
   type ReviewOutput,
+  type Severity,
 } from "./types";
 
 export type PullRef = {
@@ -744,23 +754,33 @@ function stripSuggestionBlocks(body: string): string {
   return out.join("\n");
 }
 
-/** Strip Loupe collapsible verified-repro proof blocks before body normalization. */
-function stripProofBlocks(body: string): string {
-  return body.replace(
-    /<details>\s*<summary>Verified repro \(<code>[\s\S]*?<\/code>\)<\/summary>[\s\S]*?<\/details>/gi,
-    "",
-  );
+/** Unwrap Markdown links (`[`label`](url)` or `[label](url "title")`) and normalize citation backticks so auto-linking never drifts dismissal keys. */
+function unwrapMarkdownLinks(text: string): string {
+  return text
+    .replace(
+      /\[`([^`]+)`\]\((?:https?:\/\/[^\s)]+|#[^\s)]+)(?:\s+"[^"]*")?\)/g,
+      "$1",
+    )
+    .replace(
+      /\[((?:\\.|[^\]])+)\]\((?:https?:\/\/[^\s)]+|#[^\s)]+)(?:\s+"[^"]*")?\)/g,
+      "$1",
+    )
+    .replace(/`([A-Za-z0-9_.\-/@[\]()]+:\d+(?:-\d+)?)`/g, "$1");
 }
 
-/** Normalize a finding body by stripping suggestion/proof blocks, markers, severity/title header, and excess whitespace. */
+/** Normalize a finding body by stripping suggestion/drawer blocks, markers, alert wrappers, auto-links, severity/title header, and excess whitespace. */
 export function normalizeFindingBody(body: string): string {
-  return stripSuggestionBlocks(stripProofBlocks(body))
-    .replace(/<!--[^]*?-->/g, " ")
-    .replace(
-      /^\s*####\s+\S+\s+[^\n]+\r?\n<sub>\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?<\/sub>\s*/i,
-      "",
-    )
-    .replace(/^\s*\S*\s*\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?\s*/i, "")
+  return unwrapMarkdownLinks(
+    stripSuggestionBlocks(stripLoupeDrawers(body))
+      .replace(/<!--[^]*?-->/g, " ")
+      .replace(
+        /^\s*####\s+\S+\s+[^\n]+\r?\n<sub>\*\*[a-z]+\*\*[^\r\n]*<\/sub>\s*/i,
+        "",
+      )
+      .replace(/^\s*\S*\s*\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?\s*/i, "")
+      .replace(/^\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/gim, "")
+      .replace(/^\s*>\s?/gm, ""),
+  )
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
@@ -1053,16 +1073,93 @@ export function formatProofBlock(proof: FindingProof): string {
   ].join("\n");
 }
 
-/** Format an inline PR review comment with a scannable title, severity badge, optional suggestion and proof blocks, and reviewer tag. */
+/** Options enabling rich v0.22.0 inline comment rendering (diff link, auto-linked citations, fix tip alert, AI prompt drawer, fid marker). */
+export type FormatInlineCommentOptions = {
+  readonly ref?: PullRef;
+  readonly headSha?: string;
+  readonly knownPaths?: readonly string[];
+  /** Hidden deterministic finding-id marker placed right before the final sha tag for collision-proof URL matching. */
+  readonly fid?: string;
+  readonly includeAiPrompt?: boolean;
+  readonly formatFixCallout?: boolean;
+};
+
+/** Deterministic hidden finding-id marker used to match posted review comments even when GitHub returns `line: null`. */
+export function findingIdMarker(
+  finding: Finding,
+  reviewerName: string | undefined,
+  index: number,
+): string {
+  const hash = createHash("sha256")
+    .update(
+      `${reviewerName ?? "default"}\0${finding.path}\0${finding.line}\0${finding.startLine ?? ""}\0${index}\0${finding.title ?? ""}\0${finding.body.slice(0, 200)}`,
+    )
+    .digest("hex")
+    .slice(0, 12);
+  return `<!-- loupe:fid:${hash} -->`;
+}
+
+/**
+ * Promote a clean trailing `**Fix:** ...` paragraph into a native GitHub `[!TIP]` alert
+ * so diagnosis and action separate visually. Skips paragraphs containing code fences or
+ * blockquotes so markdown structure is never corrupted.
+ */
+function promoteTrailingFixToTipAlert(body: string): string {
+  const paragraphs = body.split(/\r?\n\s*\r?\n/);
+  if (paragraphs.length < 2) return body;
+  const last = paragraphs[paragraphs.length - 1]?.trim();
+  if (!last) return body;
+  if (!/^\*\*Fix:\*\*/i.test(last)) return body;
+  if (/```|~~~|^>/m.test(last)) return body;
+  const quoted = last
+    .split(/\r?\n/)
+    .map((line) => (line.trim().length > 0 ? `> ${line}` : ">"))
+    .join("\n");
+  const updated = [...paragraphs.slice(0, -1), `> [!TIP]\n${quoted}`];
+  return updated.join("\n\n");
+}
+
+/** Format an inline PR review comment with a scannable title, severity badge, optional diff link, auto-linked citations, suggestion, proof, and AI prompt drawer. */
 export function formatInlineComment(
   finding: Finding,
   reviewerName: string | undefined,
   tag: string,
+  opts?: FormatInlineCommentOptions,
 ): string {
   const emoji = SEV_EMOJI[finding.severity];
   const label = SEV_LABEL[finding.severity];
   const reviewerChip = reviewerName ? ` · \`${reviewerName}\`` : "";
-  const body = finding.body.trim();
+  const rawBody = finding.body.trim();
+
+  let renderedBody = rawBody;
+  let referencedCodeBlock = "";
+  if (
+    opts?.ref &&
+    opts.headSha &&
+    opts.knownPaths &&
+    opts.knownPaths.length > 0
+  ) {
+    const enriched = enrichMarkdownCitations(rawBody, {
+      owner: opts.ref.owner,
+      repo: opts.ref.repo,
+      headSha: opts.headSha,
+      knownPaths: opts.knownPaths,
+      currentPath: finding.path,
+    });
+    renderedBody = enriched.markdown;
+    const drawers = formatReferencedCodeDrawers(enriched.crossFilePermalinks);
+    if (drawers) referencedCodeBlock = `\n\n${drawers}`;
+  }
+
+  // Never wrap committable suggestion blocks inside blockquotes/alerts (GitHub disables the Commit button inside quotes).
+  if (
+    opts &&
+    opts.formatFixCallout !== false &&
+    finding.suggestion === undefined
+  ) {
+    renderedBody = promoteTrailingFixToTipAlert(renderedBody);
+  }
+
   const suggestionBlock =
     finding.suggestion !== undefined
       ? `\n\n${formatSuggestionBlock(finding.suggestion)}`
@@ -1070,11 +1167,90 @@ export function formatInlineComment(
   const formattedProof =
     finding.proof !== undefined ? formatProofBlock(finding.proof) : "";
   const proofBlock = formattedProof ? `\n\n${formattedProof}` : "";
+  const aiPromptBlock =
+    opts?.includeAiPrompt === true
+      ? `\n\n${formatAiAgentPromptDrawer({
+          severity: finding.severity,
+          path: finding.path,
+          line: finding.line,
+          ...(finding.startLine !== undefined
+            ? { startLine: finding.startLine }
+            : {}),
+          ...(finding.title !== undefined ? { title: finding.title } : {}),
+          body: rawBody,
+          ...(finding.proof !== undefined ? { proof: finding.proof } : {}),
+          ...(reviewerName !== undefined ? { reviewerName } : {}),
+        })}`
+      : "";
+  const diffLink = opts?.ref
+    ? ` · [View in diff](${diffAnchorUrl(opts.ref, finding.path, finding.line)})`
+    : "";
+
   const cleanTitle = finding.title?.replace(/\r?\n/g, " ").trim();
-  if (cleanTitle) {
-    return `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}</sub>\n\n${body}${suggestionBlock}${proofBlock}\n\n${tag}`;
-  }
-  return `${emoji} **${label}**${reviewerChip}\n\n${body}${suggestionBlock}${proofBlock}\n\n${tag}`;
+  const header = cleanTitle
+    ? `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}${diffLink}</sub>`
+    : `${emoji} **${label}**${reviewerChip}`;
+  const footer = `\n\n${opts?.fid ? `${opts.fid}\n` : ""}${tag}`;
+
+  const assemble = (
+    bodyPart: string,
+    suggestionPart: string,
+    refCodePart: string,
+    proofPart: string,
+    aiPromptPart: string,
+  ): string =>
+    `${header}\n\n${bodyPart}${suggestionPart}${refCodePart}${proofPart}${aiPromptPart}${footer}`;
+
+  // Enforce GitHub's 65,536-char comment limit gracefully: shed optional drawers
+  // first, then citation expansion, then suggestion if it cannot fit intact, and
+  // finally truncate prose while keeping markers intact.
+  const MAX_INLINE_COMMENT_CHARS = 65_000;
+  let candidate = assemble(
+    renderedBody,
+    suggestionBlock,
+    referencedCodeBlock,
+    proofBlock,
+    aiPromptBlock,
+  );
+  if (candidate.length <= MAX_INLINE_COMMENT_CHARS) return candidate;
+
+  candidate = assemble(
+    renderedBody,
+    suggestionBlock,
+    referencedCodeBlock,
+    proofBlock,
+    "",
+  );
+  if (candidate.length <= MAX_INLINE_COMMENT_CHARS) return candidate;
+
+  candidate = assemble(renderedBody, suggestionBlock, "", proofBlock, "");
+  if (candidate.length <= MAX_INLINE_COMMENT_CHARS) return candidate;
+
+  candidate = assemble(renderedBody, suggestionBlock, "", "", "");
+  if (candidate.length <= MAX_INLINE_COMMENT_CHARS) return candidate;
+
+  // Revert citation enrichment in case a repetitive body expanded past the limit.
+  const plainBody =
+    opts && opts.formatFixCallout !== false && finding.suggestion === undefined
+      ? promoteTrailingFixToTipAlert(rawBody)
+      : rawBody;
+  candidate = assemble(plainBody, suggestionBlock, "", "", "");
+  if (candidate.length <= MAX_INLINE_COMMENT_CHARS) return candidate;
+
+  // Drop suggestion rather than cutting inside a suggestion fence.
+  candidate = assemble(plainBody, "", "", "", "");
+  if (candidate.length <= MAX_INLINE_COMMENT_CHARS) return candidate;
+
+  const suffix = "\n\n_(truncated to fit GitHub comment limit)_";
+  const overhead = header.length + 2 + suffix.length + footer.length;
+  const maxBodyLen = Math.max(0, MAX_INLINE_COMMENT_CHARS - overhead);
+  return assemble(
+    `${rawBody.slice(0, maxBodyLen).trimEnd()}${suffix}`,
+    "",
+    "",
+    "",
+    "",
+  );
 }
 
 /**
@@ -1362,6 +1538,51 @@ function blobLineUrl(
   return line === undefined ? base : `${base}#L${line}`;
 }
 
+/** GitHub PR Files Changed right-side diff anchor (`pull/<N>/files#diff-<sha256(path)>R<line>`). */
+export function diffAnchorUrl(
+  ref: PullRef,
+  path: string,
+  line: number,
+): string {
+  const digest = createHash("sha256").update(path).digest("hex");
+  return `https://github.com/${ref.owner}/${ref.repo}/pull/${ref.pull_number}/files#diff-${digest}R${line}`;
+}
+
+/** Count non-overlapping committable suggestions that GitHub allows applying in a single batch. */
+export function countBatchableSuggestions(
+  findings: readonly {
+    readonly path: string;
+    readonly line: number;
+    readonly startLine?: number;
+    readonly suggestion?: string;
+  }[],
+): number {
+  const byPath = new Map<
+    string,
+    Array<{ readonly start: number; readonly end: number }>
+  >();
+  for (const f of findings) {
+    if (f.suggestion === undefined) continue;
+    const start =
+      f.startLine !== undefined && f.startLine < f.line ? f.startLine : f.line;
+    const list = byPath.get(f.path) ?? [];
+    list.push({ start, end: f.line });
+    byPath.set(f.path, list);
+  }
+  let count = 0;
+  for (const ranges of byPath.values()) {
+    ranges.sort((a, b) => a.end - b.end || a.start - b.start);
+    let lastEnd = 0;
+    for (const r of ranges) {
+      if (r.start > lastEnd) {
+        count++;
+        lastEnd = r.end;
+      }
+    }
+  }
+  return count;
+}
+
 /**
  * Compute short, readable display paths (starting at `parent/file`, expanding
  * only when two distinct paths in the same table collide).
@@ -1410,8 +1631,9 @@ function formatLocationLink(
   fullLabel: string,
   url: string,
 ): string {
-  const safeTitle = fullLabel.replace(/"/g, "&quot;");
-  return `[\`${escapeTableCell(displayLabel)}\`](${url} "${safeTitle}")`;
+  const safeTitle = escapeTableCell(fullLabel).replace(/"/g, "&quot;");
+  const safeDisplay = escapeTableCell(displayLabel).replace(/\]/g, "\\]");
+  return `[\`${safeDisplay}\`](${url} "${safeTitle}")`;
 }
 
 function renderFindingsTable(
@@ -1439,8 +1661,12 @@ function renderFindingsTable(
       url,
     );
     const title = f.title?.trim() || findingLead(f.body);
+    const chips: string[] = [];
+    if (f.suggestion !== undefined) chips.push("`suggestion`");
+    if (f.proof !== undefined) chips.push("`verified repro`");
+    const chipSuffix = chips.length > 0 ? ` ${chips.join(" ")}` : "";
     lines.push(
-      `| ${SEV_EMOJI[f.severity]} ${SEV_LABEL[f.severity]} | ${location} | ${escapeTableCell(title)} |`,
+      `| ${SEV_EMOJI[f.severity]} ${SEV_LABEL[f.severity]} | ${location} | ${escapeTableCell(title)}${chipSuffix} |`,
     );
   }
   return lines.join("\n");
@@ -1453,6 +1679,20 @@ function escapeHtmlText(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
+/** Compact finding metadata persisted inside each reviewer's row marker for cross-reviewer triage tables. */
+export type SummaryFindingRow = {
+  readonly severity: Severity;
+  readonly path: string;
+  readonly line: number;
+  readonly startLine?: number;
+  readonly title: string;
+  readonly url?: string;
+  readonly diffUrl?: string;
+  readonly hasSuggestion?: boolean;
+  readonly hasProof?: boolean;
+  readonly bodyBrief?: string;
+};
+
 /** Structured row metadata stored inside each combined-summary section. */
 export type CombinedSummaryRow = {
   readonly verdict: string;
@@ -1460,6 +1700,9 @@ export type CombinedSummaryRow = {
   readonly takeaway?: string;
   readonly sha?: string;
   readonly commitUrl?: string;
+  readonly priorSha?: string;
+  readonly resolvedCount?: number;
+  readonly batchableSuggestions?: number;
   readonly blockers?: number;
   readonly warnings?: number;
   readonly nits?: number;
@@ -1469,7 +1712,21 @@ export type CombinedSummaryRow = {
   readonly notRun?: boolean;
   readonly running?: boolean;
   readonly clean?: boolean;
+  readonly findings?: readonly SummaryFindingRow[];
 };
+
+const summaryFindingRowSchema = z.object({
+  severity: z.enum(["blocker", "warning", "nit"]),
+  path: z.string(),
+  line: z.number().int().positive(),
+  startLine: z.number().int().positive().optional(),
+  title: z.string(),
+  url: z.string().optional(),
+  diffUrl: z.string().optional(),
+  hasSuggestion: z.boolean().optional(),
+  hasProof: z.boolean().optional(),
+  bodyBrief: z.string().optional(),
+});
 
 const summaryRowSchema = z.object({
   verdict: z.string(),
@@ -1477,6 +1734,9 @@ const summaryRowSchema = z.object({
   takeaway: z.string().optional(),
   sha: z.string().optional(),
   commitUrl: z.string().optional(),
+  priorSha: z.string().optional(),
+  resolvedCount: z.number().int().nonnegative().optional(),
+  batchableSuggestions: z.number().int().nonnegative().optional(),
   blockers: z.number().int().nonnegative().optional(),
   warnings: z.number().int().nonnegative().optional(),
   nits: z.number().int().nonnegative().optional(),
@@ -1486,7 +1746,12 @@ const summaryRowSchema = z.object({
   notRun: z.boolean().optional(),
   running: z.boolean().optional(),
   clean: z.boolean().optional(),
+  findings: z.array(summaryFindingRowSchema).optional(),
 });
+
+const MAX_PERSISTED_FINDINGS_PER_ROW = 25;
+const MAX_COMBINED_COMMENT_CHARS = 62_000;
+const FULL_SHA_HEX_RE = /^[0-9a-f]{40}$/i;
 
 /** Encode overview-table row metadata inside a hidden HTML comment. */
 export function encodeSummaryRow(row: CombinedSummaryRow): string {
@@ -1574,6 +1839,11 @@ function aggregateVerdict(entries: readonly OverviewEntry[]): {
   readonly label: string;
   readonly hasFindings: boolean;
   readonly ranCount: number;
+  readonly blockers: number;
+  readonly warnings: number;
+  readonly nits: number;
+  readonly failed: number;
+  readonly degraded: number;
 } {
   let blockers = 0;
   let warnings = 0;
@@ -1618,16 +1888,221 @@ function aggregateVerdict(entries: readonly OverviewEntry[]): {
     );
   }
   const hasFindings = blockers + warnings + nits > 0;
+  const counts = { blockers, warnings, nits, failed, degraded };
   if (bits.length > 0) {
-    return { label: bits.join(" · "), hasFindings, ranCount };
+    return { label: bits.join(" · "), hasFindings, ranCount, ...counts };
   }
   if (ranCount > 0) {
-    return { label: "✅ No issues", hasFindings: false, ranCount };
+    return { label: "✅ No issues", hasFindings: false, ranCount, ...counts };
   }
   if (skipped > 0) {
-    return { label: "⏸️ Skipped", hasFindings: false, ranCount: 0 };
+    return { label: "⏸️ Skipped", hasFindings: false, ranCount: 0, ...counts };
   }
-  return { label: "➖ Nothing in scope", hasFindings: false, ranCount: 0 };
+  return {
+    label: "➖ Nothing in scope",
+    hasFindings: false,
+    ranCount: 0,
+    ...counts,
+  };
+}
+
+/** Render a single top-level GitHub Alert banner when blockers or coverage gaps exist; silent on clean PRs. */
+function renderSummaryAlertBanner(counts: {
+  readonly blockers: number;
+  readonly failed: number;
+  readonly degraded: number;
+  readonly ranCount: number;
+}): string | undefined {
+  if (counts.blockers > 0) {
+    const scopeText =
+      counts.ranCount > 1
+        ? ` across ${pluralize(counts.ranCount, "reviewer")}`
+        : "";
+    return `> [!CAUTION]\n> **Merge blocked:** ${pluralize(counts.blockers, "blocker")} found${scopeText}. Address blockers before merging.`;
+  }
+  if (counts.failed > 0 || counts.degraded > 0) {
+    const parts: string[] = [];
+    if (counts.failed > 0) parts.push(`${counts.failed} reviewer failed`);
+    if (counts.degraded > 0) parts.push(`${counts.degraded} ran degraded`);
+    return `> [!IMPORTANT]\n> **Partial review coverage:** ${parts.join(", ")}. Check Run details below before merging.`;
+  }
+  return undefined;
+}
+
+/** Render a non-interactive re-review progress strip (never uses interactive task checkboxes that mutate bot comments). */
+function renderProgressStrip(
+  entries: readonly CombinedSectionEntry[],
+  totalOpenFindings: number,
+  ref?: PullRef,
+): string | undefined {
+  const currentRanges = new Set<string>();
+  let priorSha: string | undefined;
+  let headSha: string | undefined;
+  let resolvedCount = 0;
+
+  for (const entry of entries) {
+    const { row } = entry;
+    if (row.resolvedCount && row.resolvedCount > 0) {
+      resolvedCount = Math.max(resolvedCount, row.resolvedCount);
+    }
+    if (entry.unchanged) continue;
+    if (
+      row.priorSha &&
+      row.sha &&
+      FULL_SHA_HEX_RE.test(row.priorSha) &&
+      FULL_SHA_HEX_RE.test(row.sha) &&
+      row.priorSha !== row.sha
+    ) {
+      const rangeKey = `${row.priorSha}...${row.sha}`;
+      currentRanges.add(rangeKey);
+      priorSha = row.priorSha;
+      headSha = row.sha;
+    }
+  }
+
+  const hasSharedRange =
+    currentRanges.size === 1 &&
+    Boolean(priorSha && headSha && priorSha !== headSha);
+  if (!hasSharedRange && resolvedCount === 0) return undefined;
+
+  const bits: string[] = [];
+  if (resolvedCount > 0) bits.push(`✅ ${resolvedCount} resolved on PR`);
+  bits.push(
+    totalOpenFindings > 0 ? `⬜ ${totalOpenFindings} open` : "✅ 0 open",
+  );
+
+  if (hasSharedRange && priorSha && headSha) {
+    const shortPrev = priorSha.slice(0, 7);
+    const rangeLink = ref
+      ? ` ([\`compare\`](https://github.com/${ref.owner}/${ref.repo}/compare/${priorSha}...${headSha}))`
+      : "";
+    return `<sub>Incremental since \`${shortPrev}\`${rangeLink}: ${bits.join(" · ")}</sub>`;
+  }
+  return `<sub>Review progress: ${bits.join(" · ")}</sub>`;
+}
+
+type UnifiedFindingItem = SummaryFindingRow & {
+  readonly reviewer: string;
+  readonly sha?: string;
+  readonly unchanged?: boolean;
+};
+
+/** Collect all structured findings across active reviewer sections sorted by severity. */
+function collectUnifiedFindings(
+  entries: readonly CombinedSectionEntry[],
+): UnifiedFindingItem[] {
+  const items: UnifiedFindingItem[] = [];
+  for (const entry of entries) {
+    const list = entry.row.findings;
+    if (!list || list.length === 0) continue;
+    for (const f of list) {
+      items.push({
+        ...f,
+        reviewer: entry.reviewer,
+        ...(entry.row.sha ? { sha: entry.row.sha } : {}),
+        ...(entry.unchanged ? { unchanged: true } : {}),
+      });
+    }
+  }
+  return items
+    .map((item, idx) => ({ item, idx }))
+    .sort(
+      (a, b) =>
+        severityRank(a.item.severity) - severityRank(b.item.severity) ||
+        a.idx - b.idx,
+    )
+    .map(({ item }) => item);
+}
+
+/** Render the unified cross-reviewer Triage Cockpit table + optional batchable-suggestions note. */
+function renderTriageCockpit(
+  items: readonly UnifiedFindingItem[],
+  batchableSuggestions: number,
+  ref?: PullRef,
+  maxRows?: number,
+): string {
+  const shown = maxRows !== undefined ? items.slice(0, maxRows) : items;
+  const labels = compactPathLabels(shown.map((f) => f.path));
+  const lines = [
+    "#### Findings to address",
+    "",
+    "| Severity | Finding | Location | Reviewer |",
+    "| --- | --- | --- | --- |",
+  ];
+  for (const f of shown) {
+    const shortPath = labels.get(f.path) ?? f.path;
+    const locLabel = `${shortPath}:${f.line}`;
+    const fullLabel = `${f.path}:${f.line}`;
+    const locUrl = f.unchanged
+      ? f.sha && ref
+        ? blobLineUrl(ref, f.sha, f.path, f.line)
+        : (f.url ?? f.diffUrl)
+      : (f.diffUrl ??
+        (f.sha && ref ? blobLineUrl(ref, f.sha, f.path, f.line) : f.url));
+    const locCell = locUrl
+      ? formatLocationLink(locLabel, fullLabel, locUrl)
+      : `\`${escapeTableCell(locLabel)}\``;
+
+    const cleanTitle = escapeTableCell(f.title);
+    const titleLink = f.url ? `[${cleanTitle}](${f.url})` : cleanTitle;
+    const chips: string[] = [];
+    if (f.hasSuggestion) chips.push("`suggestion`");
+    if (f.hasProof) chips.push("`verified repro`");
+    const findingCell =
+      chips.length > 0 ? `${titleLink} ${chips.join(" ")}` : titleLink;
+
+    lines.push(
+      `| ${SEV_EMOJI[f.severity]} ${SEV_LABEL[f.severity]} | ${findingCell} | ${locCell} | \`${escapeTableCell(f.reviewer)}\` |`,
+    );
+  }
+  if (shown.length < items.length) {
+    lines.push(
+      "",
+      `<sub>... and ${items.length - shown.length} more finding(s) in the reviewer sections below.</sub>`,
+    );
+  }
+  if (batchableSuggestions >= 2) {
+    lines.push(
+      "",
+      `<sub>💡 ${batchableSuggestions} committable suggestions can be applied together via <strong>Add suggestion to batch</strong> in Files changed.</sub>`,
+    );
+  }
+  return lines.join("\n");
+}
+
+/** Render a PR-level concern as a native GitHub Alert matching severity. */
+function renderConcernAlert(
+  concern: {
+    readonly severity: Severity;
+    readonly title: string;
+    readonly detail: string;
+  },
+  opts?: {
+    readonly ref: PullRef;
+    readonly headSha: string;
+    readonly knownPaths: readonly string[];
+  },
+): string {
+  const alertType =
+    concern.severity === "blocker"
+      ? "CAUTION"
+      : concern.severity === "warning"
+        ? "WARNING"
+        : "NOTE";
+  let detail = concern.detail.trim();
+  if (opts && opts.knownPaths.length > 0) {
+    detail = enrichMarkdownCitations(detail, {
+      owner: opts.ref.owner,
+      repo: opts.ref.repo,
+      headSha: opts.headSha,
+      knownPaths: opts.knownPaths,
+    }).markdown;
+  }
+  const quotedDetail = detail
+    .split(/\r?\n/)
+    .map((line) => (line.trim().length > 0 ? `> ${line}` : ">"))
+    .join("\n");
+  return `> [!${alertType}]\n> ${SEV_EMOJI[concern.severity]} **${concern.title.trim()}**\n>\n${quotedDetail}`;
 }
 
 /** Render the top-level overview table for a combined summary comment. */
@@ -1788,7 +2263,7 @@ export function assembleCombinedSummary(
         ? `No changed files in scope for any configured reviewer (${names}).`
         : "No reviewers ran.",
       ...notRunEntries.map((e) => wrapSection(e.reviewer, e.content)),
-      "<sub>Mention `@loupe review` to run a full review.</sub>",
+      "<sub>Mention <kbd>@loupe review</kbd> to run a full review.</sub>",
     ];
     return blocks.join("\n\n");
   }
@@ -1798,47 +2273,42 @@ export function assembleCombinedSummary(
   );
   const cleanEntries = activeEntries.filter((e) => isCleanGroupableSection(e));
 
-  const parts: string[] = [heading, renderOverviewTable(activeEntries, ref)];
+  const alertBanner = renderSummaryAlertBanner(aggregate);
+  const unifiedFindings = collectUnifiedFindings(activeEntries);
+  const activeSuggestionItems = unifiedFindings
+    .filter((f) => !f.unchanged && f.hasSuggestion)
+    .map((f) => ({
+      path: f.path,
+      line: f.line,
+      ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
+      suggestion: "x",
+    }));
+  const fallbackBatchable = activeEntries
+    .filter(
+      (e) => !e.unchanged && (!e.row.findings || e.row.findings.length === 0),
+    )
+    .reduce((sum, e) => sum + (e.row.batchableSuggestions ?? 0), 0);
+  const totalBatchable =
+    countBatchableSuggestions(activeSuggestionItems) + fallbackBatchable;
+  const totalOpenCount =
+    aggregate.blockers + aggregate.warnings + aggregate.nits;
+  const progressStrip = renderProgressStrip(activeEntries, totalOpenCount, ref);
 
-  if (expandedEntries.length > 0) {
-    parts.push(
-      expandedEntries
-        .map((e) => wrapSection(e.reviewer, e.content))
-        .join("\n\n---\n\n"),
-    );
-  }
-
-  if (cleanEntries.length > 0) {
-    const labelNames = cleanEntries
-      .map((e) => `<code>${escapeHtmlText(e.reviewer)}</code>`)
-      .join(", ");
-    const allPassed = expandedEntries.length === 0;
-    const summaryLabel = allPassed
-      ? cleanEntries.length === 1
-        ? `Details &amp; checks (${labelNames})`
-        : `Details &amp; checks (${cleanEntries.length}): ${labelNames}`
-      : cleanEntries.length === 1
-        ? `✅ Passed reviewer details (${labelNames})`
-        : `✅ Passed reviewer details (${cleanEntries.length}): ${labelNames}`;
-    const cleanBody = cleanEntries
-      .map((e) =>
-        wrapSection(
-          e.reviewer,
-          normalizeCleanSectionContent(e.reviewer, e.row, e.content),
-        ),
-      )
-      .join("\n\n---\n\n");
-    parts.push(
-      `<details>\n<summary>${summaryLabel}</summary>\n\n${cleanBody}\n\n</details>`,
-    );
-  }
-
-  if (notRunEntries.length > 0) {
-    parts.push(
-      notRunEntries.map((e) => wrapSection(e.reviewer, e.content)).join("\n\n"),
-    );
-    parts.push(formatNotRunFooter(notRunEntries));
-  }
+  const aggregatePromptFindings: AggregatePromptFinding[] = unifiedFindings.map(
+    (f) => ({
+      severity: f.severity,
+      reviewer: f.reviewer,
+      path: f.path,
+      line: f.line,
+      ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
+      title: f.title,
+      ...(f.bodyBrief !== undefined ? { bodyBrief: f.bodyBrief } : {}),
+      ...(f.hasSuggestion !== undefined
+        ? { hasSuggestion: f.hasSuggestion }
+        : {}),
+      ...(f.hasProof !== undefined ? { hasProof: f.hasProof } : {}),
+    }),
+  );
 
   const shas = [
     ...new Set(
@@ -1867,12 +2337,171 @@ export function assembleCombinedSummary(
   }
   footerBits.push(
     aggregate.hasFindings
-      ? "Use `@loupe fix` to address open findings, or mention `@loupe` to ask about this PR."
-      : "Mention `@loupe` to ask about this PR, or `@loupe review` to re-run.",
+      ? "Use <kbd>@loupe fix</kbd> to address open findings, or mention <kbd>@loupe</kbd> to ask about this PR."
+      : "Mention <kbd>@loupe</kbd> to ask about this PR, or <kbd>@loupe review</kbd> to re-run.",
   );
-  parts.push(`<sub>${footerBits.join(" · ")}</sub>`);
+  const footer = `<sub>${footerBits.join(" · ")}</sub>`;
 
-  return parts.join("\n\n");
+  const buildBody = (opts: {
+    readonly includeAggregatePrompt: boolean;
+    readonly cockpitMaxRows?: number;
+  }): string => {
+    const parts: string[] = [heading];
+    if (alertBanner) parts.push(alertBanner);
+    parts.push(renderOverviewTable(activeEntries, ref));
+    if (progressStrip) parts.push(progressStrip);
+    if (unifiedFindings.length > 0) {
+      parts.push(
+        renderTriageCockpit(
+          unifiedFindings,
+          totalBatchable,
+          ref,
+          opts.cockpitMaxRows,
+        ),
+      );
+    }
+
+    if (expandedEntries.length > 0) {
+      parts.push(
+        expandedEntries
+          .map((e) => wrapSection(e.reviewer, e.content))
+          .join("\n\n---\n\n"),
+      );
+    }
+
+    if (cleanEntries.length > 0) {
+      const labelNames = cleanEntries
+        .map((e) => `<code>${escapeHtmlText(e.reviewer)}</code>`)
+        .join(", ");
+      const allPassed = expandedEntries.length === 0;
+      const summaryLabel = allPassed
+        ? cleanEntries.length === 1
+          ? `Details &amp; checks (${labelNames})`
+          : `Details &amp; checks (${cleanEntries.length}): ${labelNames}`
+        : cleanEntries.length === 1
+          ? `✅ Passed reviewer details (${labelNames})`
+          : `✅ Passed reviewer details (${cleanEntries.length}): ${labelNames}`;
+      const cleanBody = cleanEntries
+        .map((e) =>
+          wrapSection(
+            e.reviewer,
+            normalizeCleanSectionContent(e.reviewer, e.row, e.content),
+          ),
+        )
+        .join("\n\n---\n\n");
+      parts.push(
+        `<details>\n<summary>${summaryLabel}</summary>\n\n${cleanBody}\n\n</details>`,
+      );
+    }
+
+    if (opts.includeAggregatePrompt && aggregatePromptFindings.length > 0) {
+      const drawer = formatAggregateAiAgentPromptDrawer(
+        aggregatePromptFindings,
+      );
+      if (drawer) parts.push(drawer);
+    }
+
+    if (notRunEntries.length > 0) {
+      parts.push(
+        notRunEntries
+          .map((e) => wrapSection(e.reviewer, e.content))
+          .join("\n\n"),
+      );
+      parts.push(formatNotRunFooter(notRunEntries));
+    }
+
+    parts.push(footer);
+    return parts.join("\n\n");
+  };
+
+  // Enforce GitHub's 65,536-char comment limit gracefully: trim optional outer
+  // drawers first, then shrink cockpit rows, and if still oversized, trim prose
+  // inside sections while ALWAYS preserving `loupe:section:*:start/end`,
+  // `loupe:row:*`, and `loupe:summary:*` markers.
+  let assembled = buildBody({ includeAggregatePrompt: true });
+  if (assembled.length > MAX_COMBINED_COMMENT_CHARS) {
+    assembled = buildBody({ includeAggregatePrompt: false });
+  }
+  if (
+    assembled.length > MAX_COMBINED_COMMENT_CHARS &&
+    unifiedFindings.length > 15
+  ) {
+    assembled = buildBody({
+      includeAggregatePrompt: false,
+      cockpitMaxRows: 15,
+    });
+  }
+  if (
+    assembled.length > MAX_COMBINED_COMMENT_CHARS &&
+    unifiedFindings.length > 5
+  ) {
+    assembled = buildBody({
+      includeAggregatePrompt: false,
+      cockpitMaxRows: 5,
+    });
+  }
+  if (assembled.length > MAX_COMBINED_COMMENT_CHARS) {
+    assembled = compactOversizedSections(assembled, MAX_COMBINED_COMMENT_CHARS);
+  }
+  return assembled;
+}
+
+/**
+ * Trim verbose prose inside `<!-- loupe:section:*:start/end -->` blocks when a
+ * combined summary still exceeds GitHub's comment size limit, while strictly
+ * preserving every structural marker (`loupe:section`, `loupe:row`, `loupe:summary`).
+ */
+function compactOversizedSections(body: string, maxChars: number): string {
+  if (body.length <= maxChars) return body;
+  const sectionRe =
+    /(<!-- loupe:section:([^\s]+):start -->\n)([\s\S]*?)(\n<!-- loupe:section:\2:end -->)/g;
+  const sections: {
+    readonly full: string;
+    readonly start: string;
+    readonly content: string;
+    readonly end: string;
+  }[] = [];
+  for (const m of body.matchAll(sectionRe)) {
+    if (m[1] && m[3] !== undefined && m[4]) {
+      sections.push({ full: m[0], start: m[1], content: m[3], end: m[4] });
+    }
+  }
+  if (sections.length === 0) return body;
+
+  const overflow = body.length - maxChars;
+  const totalSectionChars = sections.reduce((s, x) => s + x.content.length, 0);
+  const perSectionMin = 400;
+
+  let result = body;
+  for (const sec of sections) {
+    if (result.length <= maxChars) break;
+    const share = Math.ceil(
+      (sec.content.length / Math.max(1, totalSectionChars)) * (overflow + 512),
+    );
+    const targetLen = Math.max(perSectionMin, sec.content.length - share);
+    if (sec.content.length <= targetLen) continue;
+
+    // Extract all hidden loupe markers inside this section so none are ever lost.
+    const preservedMarkers = [
+      ...sec.content.matchAll(/<!-- loupe:[^>]*-->/g),
+    ].map((m) => m[0]);
+    const markerTail =
+      preservedMarkers.length > 0 ? `\n\n${preservedMarkers.join("\n")}` : "";
+    const strippedProse = sec.content
+      .replace(/<!-- loupe:[^>]*-->/g, "")
+      .trim();
+    const note = "\n\n_(section trimmed to fit GitHub comment limit)_";
+    const allowedProse = Math.max(
+      120,
+      targetLen - markerTail.length - note.length,
+    );
+    const nextContent =
+      strippedProse.length > allowedProse
+        ? `${strippedProse.slice(0, allowedProse).trimEnd()}${note}${markerTail}`
+        : `${strippedProse}${markerTail}`;
+    result = result.replace(sec.full, `${sec.start}${nextContent}${sec.end}`);
+  }
+  return result;
 }
 
 function inferLegacySummaryRow(
@@ -1960,6 +2589,10 @@ type RenderReviewBodyInput = {
   readonly diagnostics: ReviewDiagnostics | undefined;
   readonly degraded: boolean;
   readonly headSha: string;
+  readonly priorSha?: string;
+  readonly resolvedCount?: number;
+  readonly knownPaths?: readonly string[];
+  readonly blastRadius?: BlastRadiusDiagram;
   readonly commitUrl: string;
   readonly summaryTag: string;
   /** True when rendered for the multi-reviewer combined summary comment. */
@@ -1983,6 +2616,10 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     diagnostics,
     degraded,
     headSha,
+    priorSha,
+    resolvedCount,
+    knownPaths = [],
+    blastRadius,
     commitUrl,
     summaryTag,
     combined,
@@ -1992,6 +2629,35 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const checked = review.checked ?? [];
   const counts = countSeverities(inline, review, overflow);
   const takeaway = summaryTakeaway(review.summary);
+
+  const sortedInline = inline
+    .map((finding, index) => ({ finding, index }))
+    .sort(
+      (a, b) =>
+        severityRank(a.finding.severity) - severityRank(b.finding.severity) ||
+        a.index - b.index,
+    )
+    .map(({ finding }) => finding);
+
+  const persistedFindings: SummaryFindingRow[] = sortedInline
+    .slice(0, MAX_PERSISTED_FINDINGS_PER_ROW)
+    .map((f) => {
+      const threadUrl = inlineUrls.get(f);
+      const brief = truncateCleanly(findingLead(f.body), 160);
+      return {
+        severity: f.severity,
+        path: f.path,
+        line: f.line,
+        ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
+        title: f.title?.trim() || findingLead(f.body),
+        ...(threadUrl ? { url: threadUrl } : {}),
+        diffUrl: diffAnchorUrl(ref, f.path, f.line),
+        ...(f.suggestion !== undefined ? { hasSuggestion: true } : {}),
+        ...(f.proof !== undefined ? { hasProof: true } : {}),
+        ...(brief ? { bodyBrief: brief } : {}),
+      };
+    });
+  const batchableSuggestions = countBatchableSuggestions(inline);
 
   // In a combined summary, clean reviewers group into one shared `<details>`
   // drawer in `assembleCombinedSummary` so findings stand out immediately.
@@ -2011,11 +2677,17 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     ...(takeaway ? { takeaway } : {}),
     sha: headSha,
     commitUrl,
+    ...(priorSha && priorSha !== headSha ? { priorSha } : {}),
+    ...(resolvedCount !== undefined && resolvedCount > 0
+      ? { resolvedCount }
+      : {}),
+    ...(batchableSuggestions > 0 ? { batchableSuggestions } : {}),
     blockers: counts.blockers,
     warnings: counts.warnings,
     nits: counts.nits,
     ...(degraded ? { degraded: true } : {}),
     clean: isCleanCollapsible,
+    ...(persistedFindings.length > 0 ? { findings: persistedFindings } : {}),
   });
 
   if (isCleanCollapsible) {
@@ -2043,22 +2715,69 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
       ? `### ${reviewerName} · ${stats}`
       : `## 🔍 ${title} · ${verdict}\n\n<sub>${scope}</sub>`,
   ];
-  if (review.summary.trim()) parts.push(review.summary.trim());
+  if (!combined) {
+    const singleBanner = renderSummaryAlertBanner({
+      blockers: counts.blockers,
+      failed: 0,
+      degraded: degraded ? 1 : 0,
+      ranCount: 1,
+    });
+    if (singleBanner) parts.push(singleBanner);
+    const singleProgress = renderProgressStrip(
+      [
+        {
+          reviewer: reviewerName,
+          row: {
+            verdict,
+            scope,
+            sha: headSha,
+            ...(priorSha && priorSha !== headSha ? { priorSha } : {}),
+            ...(resolvedCount !== undefined && resolvedCount > 0
+              ? { resolvedCount }
+              : {}),
+          },
+          content: "",
+        },
+      ],
+      inline.length + overflow.length + review.concerns.length,
+      ref,
+    );
+    if (singleProgress) parts.push(singleProgress);
+  }
+  if (review.summary.trim()) {
+    const summaryText =
+      knownPaths.length > 0
+        ? enrichMarkdownCitations(review.summary.trim(), {
+            owner: ref.owner,
+            repo: ref.repo,
+            headSha,
+            knownPaths,
+          }).markdown
+        : review.summary.trim();
+    parts.push(summaryText);
+  }
 
-  // Concern details and note bodies are Markdown and may span paragraphs or
-  // code fences, so each one is its own block rather than a bullet.
+  // Render PR-level concerns as native GitHub Alerts matching severity.
   if (review.concerns.length > 0) {
     parts.push(
       `#### PR-level concerns\n\n${review.concerns
-        .map(
-          (c) =>
-            `##### ${SEV_EMOJI[c.severity]} ${c.title}\n\n${c.detail.trim()}`,
+        .map((c) =>
+          renderConcernAlert(c, {
+            ref,
+            headSha,
+            knownPaths,
+          }),
         )
         .join("\n\n")}`,
     );
   }
   if (inline.length > 0) {
     parts.push(renderFindingsTable(inline, ref, headSha, inlineUrls));
+    if (!combined && batchableSuggestions >= 2) {
+      parts.push(
+        `<sub>💡 ${batchableSuggestions} committable suggestions can be applied together via <strong>Add suggestion to batch</strong> in Files changed.</sub>`,
+      );
+    }
   }
   if (review.highlights.length > 0) {
     parts.push(
@@ -2067,6 +2786,8 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   }
   if (review.diagram) {
     parts.push("```mermaid\n" + review.diagram + "\n```");
+  } else if (blastRadius) {
+    parts.push(renderBlastRadiusDrawer(blastRadius));
   }
   if (dropped.length > 0) {
     const noteLabels = compactPathLabels(dropped.map((f) => f.path));
@@ -2093,14 +2814,32 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   } else if (checked.length > 0) {
     parts.push(renderCheckedDetails(checked));
   }
+  if (!combined && persistedFindings.length > 0) {
+    const promptDrawer = formatAggregateAiAgentPromptDrawer(
+      persistedFindings.map((f) => ({
+        severity: f.severity,
+        reviewer: reviewerName,
+        path: f.path,
+        line: f.line,
+        ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
+        title: f.title,
+        ...(f.bodyBrief !== undefined ? { bodyBrief: f.bodyBrief } : {}),
+        ...(f.hasSuggestion !== undefined
+          ? { hasSuggestion: f.hasSuggestion }
+          : {}),
+        ...(f.hasProof !== undefined ? { hasProof: f.hasProof } : {}),
+      })),
+    );
+    if (promptDrawer) parts.push(promptDrawer);
+  }
   if (combined) {
     parts.push(`<sub>Commit: ${commitLink}</sub>`);
     parts.push(`${rowMarker}\n${summaryTag}`);
   } else {
     const hasFindings = counts.blockers + counts.warnings + counts.nits > 0;
     const actionHint = hasFindings
-      ? "Use `@loupe fix` to address open findings, or mention `@loupe` to ask about this PR."
-      : "Mention `@loupe` to ask about this PR, or `@loupe review` to re-run.";
+      ? "Use <kbd>@loupe fix</kbd> to address open findings, or mention <kbd>@loupe</kbd> to ask about this PR."
+      : "Mention <kbd>@loupe</kbd> to ask about this PR, or <kbd>@loupe review</kbd> to re-run.";
     parts.push(
       `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${summaryTag}`,
     );
@@ -2184,6 +2923,12 @@ export type PostReviewOptions = {
   readonly diagnostics?: ReviewDiagnostics;
   /** Let a higher-level orchestrator publish one summary for all reviewers. */
   readonly deferSummary?: boolean;
+  /** Prior reviewed SHA on incremental runs, used to render a re-review progress strip. */
+  readonly priorSha?: string;
+  /** Count of findings resolved by humans so far, for the re-review progress strip. */
+  readonly resolvedCount?: number;
+  /** Optional deterministic blast-radius Mermaid diagram when the reviewer did not emit one. */
+  readonly blastRadius?: BlastRadiusDiagram;
 };
 
 function priorReviewerSection(
@@ -2336,11 +3081,18 @@ export async function upsertCombinedSummary(
     ])
     .filter((match) => match[1] && !currentReviewers.has(match[1]))
     .map((match) => match[0]);
-  const markedBody = [
-    mergedBody.trim(),
-    ...new Set(retainedMarkers),
-    COMBINED_SUMMARY_MARKER,
-  ].join("\n\n");
+  const retainedUnique = [...new Set(retainedMarkers)];
+  const trailer = [...retainedUnique, COMBINED_SUMMARY_MARKER].join("\n\n");
+  const FINAL_COMBINED_CAP = 65_000;
+  const maxMergedChars = Math.max(
+    1_000,
+    FINAL_COMBINED_CAP - trailer.length - 2,
+  );
+  const boundedMerged =
+    mergedBody.trim().length > maxMergedChars
+      ? compactOversizedSections(mergedBody.trim(), maxMergedChars)
+      : mergedBody.trim();
+  const markedBody = [boundedMerged, trailer].join("\n\n");
   if (prior) {
     await octokit.issues.updateComment({
       owner: ref.owner,
@@ -2357,15 +3109,33 @@ export async function upsertCombinedSummary(
     });
   }
 
-  // Preserve legacy comments for history, but tag them as stale only after the
-  // replacement exists. Updating is best-effort and never invalidates a review.
+  const MINIMIZE_COMMENT_MUTATION = `
+mutation LoupeMinimizeStaleComment($subjectId: ID!) {
+  minimizeComment(input: { subjectId: $subjectId, classifier: OUTDATED }) {
+    minimizedComment { isMinimized }
+  }
+}`;
+
+  const isLegacySummaryComment = (commentBody: string): boolean => {
+    if (
+      commentBody.includes(COMBINED_SUMMARY_MARKER) ||
+      commentBody.includes("<!-- loupe:summary:stale -->")
+    ) {
+      return false;
+    }
+    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->\s*$/.test(
+      commentBody.trim(),
+    );
+  };
+
+  // Preserve legacy comments for history, tag them as stale, and best-effort
+  // minimize them as OUTDATED only after the replacement exists.
   for (const comment of comments) {
     if (
       comment.id !== prior?.id &&
       comment.user?.login === self &&
-      comment.body?.includes("<!-- loupe:summary:") &&
-      !comment.body.includes(COMBINED_SUMMARY_MARKER) &&
-      !comment.body.includes("<!-- loupe:summary:stale -->")
+      typeof comment.body === "string" &&
+      isLegacySummaryComment(comment.body)
     ) {
       try {
         await octokit.issues.updateComment({
@@ -2377,6 +3147,20 @@ export async function upsertCombinedSummary(
       } catch {
         // The combined summary is already live; a legacy-tagging failure must
         // not turn a completed review into a failed one.
+      }
+      const nodeId = (comment as { node_id?: unknown }).node_id;
+      if (
+        typeof nodeId === "string" &&
+        nodeId.length > 0 &&
+        typeof octokit.graphql === "function"
+      ) {
+        try {
+          await octokit.graphql(MINIMIZE_COMMENT_MUTATION, {
+            subjectId: nodeId,
+          });
+        } catch {
+          // Best-effort timeline cleanup; never fail a completed review.
+        }
       }
     }
   }
@@ -2434,22 +3218,48 @@ export async function postReview(
   const scope = scopeLabel(opts.fileCount);
   const stats = statLine(inline, review, opts.fileCount, degraded, overflow);
 
+  const knownPaths = [
+    ...new Set([
+      ...(opts.headPaths ?? []),
+      ...inline.map((f) => f.path),
+      ...overflow.map((f) => f.path),
+      ...dropped.map((f) => f.path),
+    ]),
+  ];
+
   const inlineUrls = new Map<Finding, string>();
   if (inline.length > 0 || hasBlocker) {
+    const submitted = inline.map((f, index) => {
+      const fid = findingIdMarker(f, opts.reviewerName, index);
+      const body = formatInlineComment(f, opts.reviewerName, tag, {
+        ref,
+        headSha: opts.headSha,
+        knownPaths,
+        fid,
+        includeAiPrompt: true,
+        formatFixCallout: true,
+      });
+      return {
+        finding: f,
+        fid,
+        body,
+        comment: {
+          path: f.path,
+          line: f.line,
+          ...(f.startLine !== undefined && f.startLine < f.line
+            ? { start_line: f.startLine, start_side: "RIGHT" as const }
+            : {}),
+          body,
+        },
+      };
+    });
     const reviewPayload = {
       ...ref,
       commit_id: opts.headSha,
       // GitHub requires content when a review has no inline comments. Keep that
       // body visually empty while preserving PR-level blocker verdicts.
       body: inline.length > 0 ? "" : tag,
-      comments: inline.map((f) => ({
-        path: f.path,
-        line: f.line,
-        ...(f.startLine !== undefined && f.startLine < f.line
-          ? { start_line: f.startLine, start_side: "RIGHT" as const }
-          : {}),
-        body: formatInlineComment(f, opts.reviewerName, tag),
-      })),
+      comments: submitted.map((s) => s.comment),
     };
     let createdReviewId: number | undefined;
     try {
@@ -2478,34 +3288,133 @@ export async function postReview(
     if (
       inline.length > 0 &&
       typeof createdReviewId === "number" &&
-      typeof octokit.paginate === "function" &&
-      typeof octokit.pulls.listCommentsForReview === "function"
+      typeof octokit.paginate === "function"
     ) {
-      try {
-        const posted = await octokit.paginate(
-          octokit.pulls.listCommentsForReview,
-          { ...ref, review_id: createdReviewId, per_page: 100 },
-          capPages(),
-        );
-        const remaining = [...posted];
-        for (const f of inline) {
+      type PostedReviewComment = {
+        readonly path?: string;
+        readonly body?: string | null;
+        readonly line?: number | null;
+        readonly original_line?: number | null;
+        readonly html_url?: string;
+        readonly pull_request_review_id?: number | null;
+        readonly in_reply_to_id?: number | null;
+      };
+      const claimedUrls = new Set<string>();
+      const matchPostedUrls = (
+        posted: readonly PostedReviewComment[],
+      ): void => {
+        const seenUrls = new Set<string>(claimedUrls);
+        const remaining: PostedReviewComment[] = [];
+        for (const c of posted) {
+          if (typeof c.html_url !== "string" || c.html_url.length === 0) {
+            continue;
+          }
+          if (seenUrls.has(c.html_url)) continue;
+          seenUrls.add(c.html_url);
+          remaining.push(c);
+        }
+        const claim = (idx: number, f: Finding): boolean => {
+          if (idx < 0) return false;
+          const [matched] = remaining.splice(idx, 1);
+          if (matched?.html_url) {
+            claimedUrls.add(matched.html_url);
+            inlineUrls.set(f, matched.html_url);
+            return true;
+          }
+          return false;
+        };
+
+        // Pass 1: exact hidden fid marker match in the comment footer (immune
+        // to GitHub's null-line bug and arbitrary fid text in finding bodies).
+        for (const item of submitted) {
+          if (inlineUrls.has(item.finding)) continue;
           const idx = remaining.findIndex(
             (c) =>
-              c.path === f.path &&
-              (c.line === f.line || c.original_line === f.line) &&
-              typeof c.html_url === "string" &&
-              c.html_url.length > 0,
+              c.path === item.finding.path &&
+              typeof c.body === "string" &&
+              c.body.slice(-240).includes(item.fid),
           );
-          if (idx >= 0) {
-            const [matched] = remaining.splice(idx, 1);
-            if (matched?.html_url) inlineUrls.set(f, matched.html_url);
+          claim(idx, item.finding);
+        }
+
+        // Pass 2: exact body match for comments without fid markers.
+        for (const item of submitted) {
+          if (inlineUrls.has(item.finding)) continue;
+          const idx = remaining.findIndex(
+            (c) =>
+              c.path === item.finding.path &&
+              typeof c.body === "string" &&
+              c.body.trim() === item.body.trim(),
+          );
+          claim(idx, item.finding);
+        }
+
+        // Pass 3: line/original_line fallback ONLY when (path, line) is
+        // unambiguous among remaining unmatched findings and comments.
+        const unmatchedByLoc = new Map<string, number>();
+        for (const item of submitted) {
+          if (inlineUrls.has(item.finding)) continue;
+          const k = `${item.finding.path}\0${item.finding.line}`;
+          unmatchedByLoc.set(k, (unmatchedByLoc.get(k) ?? 0) + 1);
+        }
+        for (const item of submitted) {
+          if (inlineUrls.has(item.finding)) continue;
+          const k = `${item.finding.path}\0${item.finding.line}`;
+          if ((unmatchedByLoc.get(k) ?? 0) !== 1) continue;
+          const matches = remaining
+            .map((c, idx) => ({ c, idx }))
+            .filter(
+              ({ c }) =>
+                c.path === item.finding.path &&
+                (c.line === item.finding.line ||
+                  c.original_line === item.finding.line),
+            );
+          if (matches.length === 1 && matches[0]) {
+            claim(matches[0].idx, item.finding);
           }
         }
-      } catch (err) {
-        logger.debug(
-          "Could not look up inline comment URLs; falling back to commit blob links",
-          { error: err instanceof Error ? err.message : String(err) },
-        );
+      };
+
+      if (typeof octokit.pulls.listCommentsForReview === "function") {
+        try {
+          const posted = (await octokit.paginate(
+            octokit.pulls.listCommentsForReview,
+            { ...ref, review_id: createdReviewId, per_page: 100 },
+            capPages(),
+          )) as readonly PostedReviewComment[];
+          matchPostedUrls(posted);
+        } catch (err) {
+          logger.debug(
+            "listCommentsForReview failed; will attempt listReviewComments fallback",
+            { error: err instanceof Error ? err.message : String(err) },
+          );
+        }
+      }
+
+      // Fallback to PR-wide review comments filtered by pull_request_review_id
+      // if listCommentsForReview threw, was unavailable, or returned partial results.
+      if (
+        inlineUrls.size < inline.length &&
+        typeof octokit.pulls.listReviewComments === "function"
+      ) {
+        try {
+          const allPrComments = (await octokit.paginate(
+            octokit.pulls.listReviewComments,
+            { ...ref, per_page: 100 },
+            capPages(),
+          )) as readonly PostedReviewComment[];
+          const scopedToReview = allPrComments.filter(
+            (c) =>
+              c.pull_request_review_id === createdReviewId &&
+              (c.in_reply_to_id === undefined || c.in_reply_to_id === null),
+          );
+          matchPostedUrls(scopedToReview);
+        } catch (err) {
+          logger.debug(
+            "Could not look up inline comment URLs; falling back to commit blob links",
+            { error: err instanceof Error ? err.message : String(err) },
+          );
+        }
       }
     }
   }
@@ -2525,6 +3434,14 @@ export async function postReview(
     diagnostics: opts.diagnostics,
     degraded,
     headSha: opts.headSha,
+    ...(opts.priorSha !== undefined ? { priorSha: opts.priorSha } : {}),
+    ...(opts.resolvedCount !== undefined
+      ? { resolvedCount: opts.resolvedCount }
+      : {}),
+    knownPaths,
+    ...(opts.blastRadius !== undefined
+      ? { blastRadius: opts.blastRadius }
+      : {}),
     commitUrl,
     summaryTag,
     combined: Boolean(opts.deferSummary),
