@@ -2908,10 +2908,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
       `#### Highlights\n${review.highlights.map((h) => `- ✅ ${h}`).join("\n")}`,
     );
   }
+  let blastRadiusDrawer: string | undefined;
   if (review.diagram) {
     parts.push("```mermaid\n" + review.diagram + "\n```");
   } else if (blastRadius) {
-    parts.push(renderBlastRadiusDrawer(blastRadius));
+    blastRadiusDrawer = renderBlastRadiusDrawer(blastRadius);
+    parts.push(blastRadiusDrawer);
   }
   if (dropped.length > 0) {
     const noteLabels = compactPathLabels(dropped.map((f) => f.path));
@@ -2938,6 +2940,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   } else if (checked.length > 0) {
     parts.push(renderCheckedDetails(checked));
   }
+  let standalonePromptDrawer: string | undefined;
   if (!combined && persistedFindings.length > 0) {
     const promptDrawer = formatAggregateAiAgentPromptDrawer(
       persistedFindings.map((f) => ({
@@ -2954,21 +2957,56 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         ...(f.hasProof !== undefined ? { hasProof: f.hasProof } : {}),
       })),
     );
-    if (promptDrawer) parts.push(promptDrawer);
+    if (promptDrawer) standalonePromptDrawer = promptDrawer;
   }
   if (combined) {
     parts.push(`<sub>Commit: ${commitLink}</sub>`);
     parts.push(`${rowMarker}\n${summaryTag}`);
-  } else {
-    const hasFindings = counts.blockers + counts.warnings + counts.nits > 0;
-    const actionHint = hasFindings
-      ? "Use <kbd>@loupe fix</kbd> to address open findings, or mention <kbd>@loupe</kbd> to ask about this PR."
-      : "Mention <kbd>@loupe</kbd> to ask about this PR, or <kbd>@loupe review</kbd> to re-run.";
-    parts.push(
-      `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${summaryTag}`,
-    );
+    return parts.join("\n\n");
   }
-  return parts.join("\n\n");
+
+  const MAX_STANDALONE_SUMMARY_CHARS = 65_000;
+  const hasFindings = counts.blockers + counts.warnings + counts.nits > 0;
+  const actionHint = hasFindings
+    ? "Use <kbd>@loupe fix</kbd> to address open findings, or mention <kbd>@loupe</kbd> to ask about this PR."
+    : "Mention <kbd>@loupe</kbd> to ask about this PR, or <kbd>@loupe review</kbd> to re-run.";
+  const standaloneFooter = `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${summaryTag}`;
+
+  const joinStandalone = (bodyParts: readonly string[]): string =>
+    [...bodyParts, standaloneFooter].join("\n\n");
+
+  const withPrompt = standalonePromptDrawer
+    ? [...parts, standalonePromptDrawer]
+    : parts;
+  let candidate = joinStandalone(withPrompt);
+  if (candidate.length <= MAX_STANDALONE_SUMMARY_CHARS) return candidate;
+
+  // Drop optional aggregate AI prompt drawer first.
+  candidate = joinStandalone(parts);
+  if (candidate.length <= MAX_STANDALONE_SUMMARY_CHARS) return candidate;
+
+  // Next drop optional deterministic blast-radius drawer if present.
+  let bodyParts = parts;
+  if (blastRadiusDrawer) {
+    bodyParts = parts.filter((p) => p !== blastRadiusDrawer);
+    candidate = joinStandalone(bodyParts);
+    if (candidate.length <= MAX_STANDALONE_SUMMARY_CHARS) return candidate;
+  }
+
+  // Final marker-safe truncation preserving the footer and summaryTag.
+  const trimNote = "\n\n_(summary trimmed to fit GitHub comment limit)_";
+  const bodyOnly = bodyParts.join("\n\n");
+  const footerBlock = `\n\n${standaloneFooter}`;
+  const maxBody = Math.max(
+    0,
+    MAX_STANDALONE_SUMMARY_CHARS - trimNote.length - footerBlock.length,
+  );
+  if (maxBody > 0) {
+    return `${bodyOnly.slice(0, maxBody).trimEnd()}${trimNote}${footerBlock}`;
+  }
+  return `${parts[0] ?? `## 🔍 ${title}`}\n\n${summaryTag}`.slice(
+    -MAX_STANDALONE_SUMMARY_CHARS,
+  );
 }
 
 /**

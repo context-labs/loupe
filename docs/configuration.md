@@ -235,8 +235,9 @@ maintain one persistent summary comment per reviewer.
   the full layout.
 - **Inline comments**: one per `finding`, on the exact diff line, rendered with
   a bold `####` headline (when `title` is present), severity + reviewer badge +
-  clickable `View in diff` link, auto-linked `path:line` citations, collapsed
-  `Referenced code` permalink drawers, `[!TIP]` callout for prose `**Fix:**`
+  clickable `View in diff` link, auto-linked `path:line` citations for changed
+  PR files (plus finding/note paths), collapsed `Referenced code` permalink
+  drawers, `[!TIP]` callout for prose `**Fix:**`
   guidance (or a top-level committable `suggestion` block), optional `Verified
   repro` proof drawer, and a collapsed copyable `Prompt for AI agent` drawer. If
   the model's line is a few off (common in agentic mode), loupe **snaps it to

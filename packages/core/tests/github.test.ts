@@ -3186,4 +3186,41 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
     expect(posted).toContain(`<!-- loupe:summary:code sha=${sha} -->`);
     expect(posted).toContain("<!-- loupe:summary:combined -->");
   });
+
+  it("enforces the 65,000-char cap on standalone summaries while preserving the summary marker", async () => {
+    const api = octokit();
+    const f1 = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "warning" as const,
+      title: "Large summary finding",
+      body: "Issue details.",
+    };
+    await postReview(
+      api as never,
+      ref,
+      {
+        summary: "S".repeat(66_000),
+        findings: [f1],
+        concerns: [],
+        highlights: [],
+      },
+      [f1],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: false,
+      },
+    );
+    expect(api.issues.createComment).toHaveBeenCalledTimes(1);
+    const posted = (
+      api.issues.createComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+    expect(posted.length).toBeLessThanOrEqual(65_000);
+    expect(posted).toContain(`<!-- loupe:summary:code sha=${sha} -->`);
+    expect(posted).not.toContain("<summary>Prompt for AI agent");
+  });
 });
