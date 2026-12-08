@@ -765,7 +765,10 @@ function unwrapMarkdownLinks(text: string): string {
       /\[((?:\\.|[^\]])+)\]\((?:https?:\/\/[^\s)]+|#[^\s)]+)(?:\s+"[^"]*")?\)/g,
       "$1",
     )
-    .replace(/`([A-Za-z0-9_.\-/@[\]()]+:\d+(?:-\d+)?)`/g, "$1");
+    .replace(
+      /`([A-Za-z0-9_.\-/@[\]()]+(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?))`/g,
+      "$1",
+    );
 }
 
 /** Normalize a finding body by stripping suggestion/drawer blocks, markers, alert wrappers, auto-links, severity/title header, and excess whitespace. */

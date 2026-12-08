@@ -226,8 +226,9 @@ maintain one persistent summary comment per reviewer.
   notes, failures, degraded runs, or model diagrams/details), with
   severity-matched Alert callouts for **PR-level concerns**, clickable findings
   table, optional **Highlights**, model Mermaid diagram or deterministic **Blast
-  radius map** (when external callers, churn hotspots, or 4+ changed files
-  exist; auto-opened for blocker+caller/hotspot maps), **Other notes**, and
+  radius map** (when external callers, `elevated`/`high` churn hotspots, or 4+
+  changed files exist; auto-opened for blocker+caller/`elevated`/`high`-hotspot
+  maps), **Other notes**, and
   `Run details`, followed by one shared collapsed drawer for passed reviewers, a
   copyable aggregate **Prompt for AI agent** drawer, and a quiet footer with
   `Not run` reviewers and `<kbd>@loupe</kbd>` command hints. See

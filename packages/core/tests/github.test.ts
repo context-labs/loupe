@@ -3223,4 +3223,12 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
     expect(posted).toContain(`<!-- loupe:summary:code sha=${sha} -->`);
     expect(posted).not.toContain("<summary>Prompt for AI agent");
   });
+
+  it("keeps dismissalKey identical across #Lline citation enrichment", () => {
+    const raw = "See `src/auth.ts#L5-L9` for the missing check.";
+    const enriched = `See [\`src/auth.ts#L5-L9\`](https://github.com/context-labs/loupe/blob/${sha}/src/auth.ts#L5-L9) for the missing check.`;
+    expect(dismissalKey("src/a.ts", raw)).toBe(
+      dismissalKey("src/a.ts", enriched),
+    );
+  });
 });
