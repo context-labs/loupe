@@ -137,7 +137,7 @@ In multi-reviewer runs, loupe publishes one combined summary comment with:
 4. A unified cross-reviewer **Findings to address** (`#### Findings to address`) triage table sorted by severity (`Severity | Finding | Location | Reviewer`), linking directly to `#discussion_r...` inline threads and `#diff-...` anchors, with `` `suggestion` `` and `` `verified repro` `` chips plus a compact `<sub>💡 ...</sub>` batch-apply tip when 2+ non-overlapping suggestions exist.
 5. Expanded sections for reviewers that are not clean-collapsible (any reviewer with inline findings, concerns, off-diff notes, dropped/capped notes, failures, degraded runs, model-emitted Mermaid diagrams, or `<details>` tags in its summary). Concerns render as severity-matched native GitHub Alerts (`[!CAUTION]`, `[!WARNING]`, `[!NOTE]`). When an expanded reviewer did not emit its own Mermaid diagram, Loupe attaches a deterministic **Blast radius map** (`flowchart LR`) built from changed files, external callers, churn hotspots, and findings whenever external callers exist, churn hotspots exist, or the diff spans at least 4 files (in both agentic and headless runs). High-risk maps (a blocker file paired with external callers or a churn hotspot) auto-open (`<details open>`); lower-risk maps stay collapsed (`<details>`). Clean-collapsible reviewers stay grouped inside `Passed reviewer details`.
 6. One grouped `<details>` drawer for all passed (clean) reviewers.
-7. An aggregate collapsed `Prompt for AI agent (N open findings)` copyable drawer when open findings exist.
+7. An aggregate collapsed `Prompt for AI agent (N open findings)` copyable drawer when persisted inline findings exist in the unified triage table (concern-only or overflow-only sections do not produce the drawer).
 8. A quiet footer listing `Not run` reviewers, the shared reviewed commit link, and a `<kbd>@loupe fix</kbd>` / `<kbd>@loupe</kbd>` hint (`<kbd>@loupe fix</kbd>` only when open findings exist). A 65,000-character comment budget guard drops optional outer drawers first, compacts oversized sections (and falls back to marker-safe minimal summaries if needed), and never truncates `<!-- loupe:summary:* -->` or `<!-- loupe:summary:combined -->` markers.
 
 On incremental runs, unchanged reviewers' prior sections are preserved and the layout + overview table are rebuilt so preserved rows show `_(unchanged)_` and mixed commit SHAs surface cleanly.
@@ -203,7 +203,7 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 </details>
 
 <details>
-<summary>Prompt for AI agent (3 open findings)</summary>
+<summary>Prompt for AI agent (2 open findings)</summary>
 
 ```text
 Address the open review findings below in severity order:
