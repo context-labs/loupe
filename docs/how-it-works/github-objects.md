@@ -132,13 +132,13 @@ When `title` is omitted:
 In multi-reviewer runs, loupe publishes one combined summary comment with:
 
 1. An aggregate verdict header (`## 🔍 Loupe review · ...`) plus a single top-level GitHub Alert banner (`[!CAUTION]` when blockers exist, `[!IMPORTANT]` when a reviewer failed or ran degraded, omitted on clean PRs).
-2. A non-interactive re-review progress strip (`✅ N resolved · ⬜ M open` with a `compare` link from the prior reviewed SHA to head) when prior runs or resolved threads exist. Never uses interactive task checkboxes.
-3. A priority-sorted overview table for reviewers that ran, failed, or were skipped (showing a 1-line `Summary` takeaway and adding a `Commit` column only when reviewers span multiple SHAs; if every reviewer is `Not run`, the table is omitted in favor of a single quiet line).
-4. A unified cross-reviewer **Findings to address** triage table sorted by severity (`Severity | Finding | Location | Reviewer`), linking directly to `#discussion_r...` inline threads and `#diff-...` anchors, with `` `suggestion` `` and `` `verified repro` `` chips plus a batch-apply tip when 2+ non-overlapping suggestions exist.
-5. Expanded sections only for reviewers with findings, concerns (rendered as severity-matched native GitHub Alerts: `[!CAUTION]`, `[!WARNING]`, `[!NOTE]`), notes, failures, model-emitted Mermaid diagrams, or degraded runs. When an expanded reviewer did not emit its own diagram and transitive call-site impact spans multiple files, Loupe attaches a collapsed deterministic **Blast radius map** (`flowchart LR`) drawer built from changed files, call sites, hotspots, and findings. Clean reviewers without findings/concerns/model diagrams stay grouped inside `Passed reviewer details`.
+2. A priority-sorted overview table for reviewers that ran, failed, or were skipped (showing a 1-line `Summary` takeaway and adding a `Commit` column only when reviewers span multiple SHAs; if every reviewer is `Not run`, the table is omitted in favor of a single quiet line).
+3. A non-interactive re-review progress strip (`Incremental since \`prev123\` (\`compare\`): ✅ N resolved on PR · ⬜ M open`, or `Review progress: ...`) when prior runs or resolved threads exist. Never uses interactive task checkboxes.
+4. A unified cross-reviewer **Findings to address** (`#### Findings to address`) triage table sorted by severity (`Severity | Finding | Location | Reviewer`), linking directly to `#discussion_r...` inline threads and `#diff-...` anchors, with `` `suggestion` `` and `` `verified repro` `` chips plus a compact `<sub>💡 ...</sub>` batch-apply tip when 2+ non-overlapping suggestions exist.
+5. Expanded sections for reviewers that are not clean-collapsible (any reviewer with inline findings, concerns, off-diff notes, dropped/capped notes, failures, degraded runs, model-emitted Mermaid diagrams, or `<details>` tags in its summary). Concerns render as severity-matched native GitHub Alerts (`[!CAUTION]`, `[!WARNING]`, `[!NOTE]`). When an expanded reviewer did not emit its own Mermaid diagram, Loupe attaches a deterministic **Blast radius map** (`flowchart LR`) built from changed files, external callers, churn hotspots, and findings whenever external callers exist, churn hotspots exist, or the diff spans at least 4 files (in both agentic and headless runs). High-risk maps (a blocker file paired with external callers or a churn hotspot) auto-open (`<details open>`); lower-risk maps stay collapsed (`<details>`). Clean-collapsible reviewers stay grouped inside `Passed reviewer details`.
 6. One grouped `<details>` drawer for all passed (clean) reviewers.
 7. An aggregate collapsed `Prompt for AI agent (N open findings)` copyable drawer when open findings exist.
-8. A quiet footer listing `Not run` reviewers, the shared reviewed commit link, and a `<kbd>@loupe fix</kbd>` / `<kbd>@loupe</kbd>` hint (`<kbd>@loupe fix</kbd>` only when open findings exist). A 65,000-character comment budget guard drops optional outer drawers first, compacts oversized sections if needed, and never truncates `<!-- loupe:section:*:end -->` or `<!-- loupe:summary:* -->` markers.
+8. A quiet footer listing `Not run` reviewers, the shared reviewed commit link, and a `<kbd>@loupe fix</kbd>` / `<kbd>@loupe</kbd>` hint (`<kbd>@loupe fix</kbd>` only when open findings exist). A 65,000-character comment budget guard drops optional outer drawers first, compacts oversized sections (and falls back to marker-safe minimal summaries if needed), and never truncates `<!-- loupe:summary:* -->` or `<!-- loupe:summary:combined -->` markers.
 
 On incremental runs, unchanged reviewers' prior sections are preserved and the layout + overview table are rebuilt so preserved rows show `_(unchanged)_` and mixed commit SHAs surface cleanly.
 
@@ -146,24 +146,23 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 ## 🔍 Loupe review · 🔴 1 blocker · 🟡 2 warnings
 
 > [!CAUTION]
-> **1 blocker** requires changes before merge.
-
-<sub>✅ 2 resolved on PR · ⬜ 3 open · [`prev123..abc1234`](compare-url)</sub>
+> **Merge blocked:** 1 blocker found across 2 reviewers. Address blockers before merging.
 
 | Reviewer | Verdict | Scope | Summary |
 | --- | --- | --- | --- |
 | **side-effects** | 🔴 1 · 🟡 2 | 4 files | Found one blocker in webhook handling. |
 | **code** | ✅ No issues | 4 files | No regressions across auth or billing. |
 
-### Findings to address
+<sub>Incremental since `prev123` ([`compare`](compare-url)): ✅ 2 resolved on PR · ⬜ 3 open</sub>
+
+#### Findings to address
 
 | Severity | Finding | Location | Reviewer |
 | --- | --- | --- | --- |
 | 🔴 Blocker | [Webhook write runs outside transaction](thread-url) `suggestion` `verified repro` | [`src/webhook.ts:84`](diff-url "packages/billing/src/webhook.ts:84") | `side-effects` |
 | 🟡 Warning | [Backoff delay is uncapped when Retry-After is absent](thread-url) `suggestion` | [`src/retry.ts:41`](diff-url "packages/billing/src/retry.ts:41") | `side-effects` |
 
-> [!TIP]
-> **2 committable suggestions** can be applied in one commit: open **Files changed** and click **Add suggestion to batch**.
+<sub>💡 2 committable suggestions can be applied together via <strong>Add suggestion to batch</strong> in Files changed.</sub>
 
 ### side-effects · 🔴 1 · 🟡 2 · 4 files
 
@@ -184,7 +183,7 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 #### Highlights
 - ✅ ...
 
-```mermaid   (if the agent returned a diagram; otherwise a collapsed <details><summary>Blast radius map</summary> flowchart when multi-file call-site impact exists)
+```mermaid   (if the agent returned a diagram; otherwise a deterministic Blast radius map <details> drawer when external callers, hotspots, or 4+ changed files exist, auto-opened for blocker+caller/hotspot maps)
 ...
 ```
 
@@ -207,7 +206,7 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 <summary>Prompt for AI agent (3 open findings)</summary>
 
 ```text
-Address these open Loupe review findings:
+Address the open review findings below in severity order:
 ...
 ```
 

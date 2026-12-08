@@ -3130,4 +3130,60 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
     expect(body).toContain("`src/a\\|b.ts:10`");
     expect(body).toContain('"src/a\\|b.ts:10"');
   });
+
+  it("caps inline comments even when the finding title alone exceeds 65,000 chars", () => {
+    const rendered = formatInlineComment(
+      {
+        path: "src/a.ts",
+        line: 1,
+        severity: "warning",
+        title: "T".repeat(70_000),
+        body: "Short body.",
+      },
+      "code",
+      `<!-- loupe:code sha=${sha} -->`,
+      {
+        ref,
+        headSha: sha,
+        fid: "<!-- loupe:fid:1234567890ab -->",
+      },
+    );
+    expect(rendered.length).toBeLessThanOrEqual(65_000);
+    expect(rendered).toContain("<!-- loupe:fid:1234567890ab -->");
+    expect(rendered).toContain(`<!-- loupe:code sha=${sha} -->`);
+  });
+
+  it("enforces the 65,000-char cap in upsertCombinedSummary even when persisted row metadata is huge", async () => {
+    const api = octokit();
+    const hugeFinding = {
+      severity: "warning" as const,
+      path: "src/a.ts",
+      line: 1,
+      title: "X".repeat(25_000),
+      bodyBrief: "Y".repeat(25_000),
+    };
+    const hugeRow = encodeSummaryRow({
+      verdict: "🟡 3",
+      scope: "1 file",
+      sha,
+      blockers: 0,
+      warnings: 3,
+      nits: 0,
+      clean: false,
+      findings: [hugeFinding, hugeFinding, hugeFinding],
+    });
+    const oversizedBody = [
+      "## 🔍 Loupe review · 🟡 3 warnings",
+      `<!-- loupe:section:code:start -->\n### code\n\n${"P".repeat(30_000)}\n\n${hugeRow}\n<!-- loupe:summary:code sha=${sha} -->\n<!-- loupe:section:code:end -->`,
+    ].join("\n\n");
+
+    await upsertCombinedSummary(api as never, ref, oversizedBody);
+    expect(api.issues.createComment).toHaveBeenCalledTimes(1);
+    const posted = (
+      api.issues.createComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+    expect(posted.length).toBeLessThanOrEqual(65_000);
+    expect(posted).toContain(`<!-- loupe:summary:code sha=${sha} -->`);
+    expect(posted).toContain("<!-- loupe:summary:combined -->");
+  });
 });

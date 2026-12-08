@@ -1186,11 +1186,24 @@ export function formatInlineComment(
     ? ` · [View in diff](${diffAnchorUrl(opts.ref, finding.path, finding.line)})`
     : "";
 
-  const cleanTitle = finding.title?.replace(/\r?\n/g, " ").trim();
-  const header = cleanTitle
+  const cleanTitle = finding.title
+    ? truncateCleanly(finding.title.replace(/\r?\n/g, " ").trim(), 500)
+    : undefined;
+  const fullHeader = cleanTitle
     ? `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}${diffLink}</sub>`
     : `${emoji} **${label}**${reviewerChip}`;
+  const minimalHeader = `${emoji} **${label}**`;
   const footer = `\n\n${opts?.fid ? `${opts.fid}\n` : ""}${tag}`;
+
+  const assembleWithHeader = (
+    headerPart: string,
+    bodyPart: string,
+    suggestionPart: string,
+    refCodePart: string,
+    proofPart: string,
+    aiPromptPart: string,
+  ): string =>
+    `${headerPart}\n\n${bodyPart}${suggestionPart}${refCodePart}${proofPart}${aiPromptPart}${footer}`;
 
   const assemble = (
     bodyPart: string,
@@ -1199,7 +1212,14 @@ export function formatInlineComment(
     proofPart: string,
     aiPromptPart: string,
   ): string =>
-    `${header}\n\n${bodyPart}${suggestionPart}${refCodePart}${proofPart}${aiPromptPart}${footer}`;
+    assembleWithHeader(
+      fullHeader,
+      bodyPart,
+      suggestionPart,
+      refCodePart,
+      proofPart,
+      aiPromptPart,
+    );
 
   // Enforce GitHub's 65,536-char comment limit gracefully: shed optional drawers
   // first, then citation expansion, then suggestion if it cannot fit intact, and
@@ -1242,14 +1262,26 @@ export function formatInlineComment(
   if (candidate.length <= MAX_INLINE_COMMENT_CHARS) return candidate;
 
   const suffix = "\n\n_(truncated to fit GitHub comment limit)_";
-  const overhead = header.length + 2 + suffix.length + footer.length;
+  const activeHeader =
+    fullHeader.length + 2 + suffix.length + footer.length <=
+    MAX_INLINE_COMMENT_CHARS
+      ? fullHeader
+      : minimalHeader;
+  const overhead = activeHeader.length + 2 + suffix.length + footer.length;
   const maxBodyLen = Math.max(0, MAX_INLINE_COMMENT_CHARS - overhead);
-  return assemble(
-    `${rawBody.slice(0, maxBodyLen).trimEnd()}${suffix}`,
+  const truncated = assembleWithHeader(
+    activeHeader,
+    maxBodyLen > 0
+      ? `${rawBody.slice(0, maxBodyLen).trimEnd()}${suffix}`
+      : suffix.trimStart(),
     "",
     "",
     "",
     "",
+  );
+  if (truncated.length <= MAX_INLINE_COMMENT_CHARS) return truncated;
+  return `${minimalHeader}\n\n_(truncated)_${footer}`.slice(
+    -MAX_INLINE_COMMENT_CHARS,
   );
 }
 
@@ -2455,53 +2487,142 @@ function compactOversizedSections(body: string, maxChars: number): string {
   if (body.length <= maxChars) return body;
   const sectionRe =
     /(<!-- loupe:section:([^\s]+):start -->\n)([\s\S]*?)(\n<!-- loupe:section:\2:end -->)/g;
-  const sections: {
-    readonly full: string;
-    readonly start: string;
-    readonly content: string;
-    readonly end: string;
-  }[] = [];
-  for (const m of body.matchAll(sectionRe)) {
-    if (m[1] && m[3] !== undefined && m[4]) {
-      sections.push({ full: m[0], start: m[1], content: m[3], end: m[4] });
+  const extractSections = (text: string) => {
+    const list: {
+      readonly full: string;
+      readonly reviewer: string;
+      readonly start: string;
+      readonly content: string;
+      readonly end: string;
+    }[] = [];
+    for (const m of text.matchAll(sectionRe)) {
+      if (m[1] && m[2] && m[3] !== undefined && m[4]) {
+        list.push({
+          full: m[0],
+          reviewer: m[2],
+          start: m[1],
+          content: m[3],
+          end: m[4],
+        });
+      }
     }
-  }
-  if (sections.length === 0) return body;
+    return list;
+  };
 
-  const overflow = body.length - maxChars;
-  const totalSectionChars = sections.reduce((s, x) => s + x.content.length, 0);
-  const perSectionMin = 400;
+  const stripFindingsFromRowMarker = (marker: string): string => {
+    const parsed = parseSummaryRow(marker);
+    if (!parsed || !parsed.findings || parsed.findings.length === 0) {
+      return marker;
+    }
+    const { findings: _dropped, ...rest } = parsed;
+    return encodeSummaryRow(rest);
+  };
 
-  let result = body;
-  for (const sec of sections) {
-    if (result.length <= maxChars) break;
-    const share = Math.ceil(
-      (sec.content.length / Math.max(1, totalSectionChars)) * (overflow + 512),
+  const trimSectionsPass = (
+    input: string,
+    perSectionMin: number,
+    proseMin: number,
+    stripRowFindings: boolean,
+  ): string => {
+    const sections = extractSections(input);
+    if (sections.length === 0) return input;
+    const overflow = input.length - maxChars;
+    if (overflow <= 0) return input;
+    const totalSectionChars = sections.reduce(
+      (s, x) => s + x.content.length,
+      0,
     );
-    const targetLen = Math.max(perSectionMin, sec.content.length - share);
-    if (sec.content.length <= targetLen) continue;
 
-    // Extract all hidden loupe markers inside this section so none are ever lost.
-    const preservedMarkers = [
-      ...sec.content.matchAll(/<!-- loupe:[^>]*-->/g),
+    let result = input;
+    for (const sec of sections) {
+      if (result.length <= maxChars) break;
+      const share = Math.ceil(
+        (sec.content.length / Math.max(1, totalSectionChars)) *
+          (overflow + 512),
+      );
+      const targetLen = Math.max(perSectionMin, sec.content.length - share);
+      const rawMarkers = [...sec.content.matchAll(/<!-- loupe:[^>]*-->/g)].map(
+        (m) => (stripRowFindings ? stripFindingsFromRowMarker(m[0]) : m[0]),
+      );
+      const markerTail =
+        rawMarkers.length > 0 ? `\n\n${rawMarkers.join("\n")}` : "";
+      const strippedProse = sec.content
+        .replace(/<!-- loupe:[^>]*-->/g, "")
+        .trim();
+      const note = "\n\n_(section trimmed to fit GitHub comment limit)_";
+      const allowedProse = Math.max(
+        proseMin,
+        targetLen - markerTail.length - note.length,
+      );
+      const nextProse =
+        proseMin === 0 && targetLen <= markerTail.length + note.length
+          ? "_(section trimmed to fit GitHub comment limit)_"
+          : strippedProse.length > allowedProse
+            ? `${strippedProse.slice(0, allowedProse).trimEnd()}${note}`
+            : strippedProse;
+      const nextContent = `${nextProse}${markerTail}`.trim();
+      if (nextContent.length < sec.content.length) {
+        result = result.replace(
+          sec.full,
+          `${sec.start}${nextContent}${sec.end}`,
+        );
+      }
+    }
+    return result;
+  };
+
+  // Pass 1: Gentle proportional trim keeping readable section snippets.
+  let result = trimSectionsPass(body, 400, 120, false);
+  if (result.length <= maxChars) return result;
+
+  // Pass 2: Aggressive trim + drop heavy `findings` arrays from `loupe:row` markers.
+  result = trimSectionsPass(result, 0, 0, true);
+  if (result.length <= maxChars) return result;
+
+  // Pass 3: Marker-safe minimal fallback so GitHub never rejects the comment with 422.
+  const firstHeading =
+    result
+      .split("\n")
+      .find((line) => line.startsWith("#"))
+      ?.trim() ?? "## 🔍 Loupe review";
+  const sections = extractSections(result);
+  const minimalSections = sections.map((sec) => {
+    const summaryMarkers = [
+      ...sec.content.matchAll(
+        /<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->/g,
+      ),
     ].map((m) => m[0]);
-    const markerTail =
-      preservedMarkers.length > 0 ? `\n\n${preservedMarkers.join("\n")}` : "";
-    const strippedProse = sec.content
-      .replace(/<!-- loupe:[^>]*-->/g, "")
-      .trim();
-    const note = "\n\n_(section trimmed to fit GitHub comment limit)_";
-    const allowedProse = Math.max(
-      120,
-      targetLen - markerTail.length - note.length,
-    );
-    const nextContent =
-      strippedProse.length > allowedProse
-        ? `${strippedProse.slice(0, allowedProse).trimEnd()}${note}${markerTail}`
-        : `${strippedProse}${markerTail}`;
-    result = result.replace(sec.full, `${sec.start}${nextContent}${sec.end}`);
-  }
-  return result;
+    const compactRows = [
+      ...sec.content.matchAll(/<!-- loupe:row:\{[\s\S]*?\} -->/g),
+    ].map((m) => stripFindingsFromRowMarker(m[0]));
+    const inner = [...compactRows, ...summaryMarkers].join("\n");
+    return `${sec.start}${inner || "_(trimmed)_"}${sec.end}`;
+  });
+  const minimalWithRows = [
+    firstHeading,
+    "_(Summary compacted to fit GitHub's 65,536-character comment limit. See inline review comments for full details.)_",
+    ...minimalSections,
+  ].join("\n\n");
+  if (minimalWithRows.length <= maxChars) return minimalWithRows;
+
+  // Extreme fallback: drop `loupe:row` metadata and keep only `loupe:summary:*` markers.
+  const summaryMarkersOnly = [
+    ...new Set(
+      [
+        ...result.matchAll(/<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->/g),
+      ].map((m) => m[0]),
+    ),
+  ];
+  const bareFallback = [
+    firstHeading,
+    "_(Summary compacted to fit GitHub's comment limit.)_",
+    ...summaryMarkersOnly,
+  ].join("\n\n");
+  if (bareFallback.length <= maxChars) return bareFallback;
+
+  const markerBlock = summaryMarkersOnly.join("\n");
+  if (markerBlock.length <= maxChars) return markerBlock;
+  return bareFallback.slice(0, maxChars);
 }
 
 function inferLegacySummaryRow(
@@ -2649,7 +2770,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         path: f.path,
         line: f.line,
         ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
-        title: f.title?.trim() || findingLead(f.body),
+        title: truncateCleanly(f.title?.trim() || findingLead(f.body), 200),
         ...(threadUrl ? { url: threadUrl } : {}),
         diffUrl: diffAnchorUrl(ref, f.path, f.line),
         ...(f.suggestion !== undefined ? { hasSuggestion: true } : {}),
@@ -3087,15 +3208,25 @@ export async function upsertCombinedSummary(
   const retainedUnique = [...new Set(retainedMarkers)];
   const trailer = [...retainedUnique, COMBINED_SUMMARY_MARKER].join("\n\n");
   const FINAL_COMBINED_CAP = 65_000;
-  const maxMergedChars = Math.max(
-    1_000,
-    FINAL_COMBINED_CAP - trailer.length - 2,
-  );
+  const maxMergedChars = Math.max(0, FINAL_COMBINED_CAP - trailer.length - 2);
+  const trimmedMerged = mergedBody.trim();
   const boundedMerged =
-    mergedBody.trim().length > maxMergedChars
-      ? compactOversizedSections(mergedBody.trim(), maxMergedChars)
-      : mergedBody.trim();
-  const markedBody = [boundedMerged, trailer].join("\n\n");
+    trimmedMerged.length > maxMergedChars
+      ? compactOversizedSections(trimmedMerged, maxMergedChars)
+      : trimmedMerged;
+  let markedBody = boundedMerged
+    ? [boundedMerged, trailer].join("\n\n")
+    : trailer;
+  if (markedBody.length > FINAL_COMBINED_CAP) {
+    const allowedMerged = Math.max(
+      0,
+      FINAL_COMBINED_CAP - COMBINED_SUMMARY_MARKER.length - 2,
+    );
+    const compactBody = compactOversizedSections(trimmedMerged, allowedMerged);
+    markedBody = [compactBody.slice(0, allowedMerged), COMBINED_SUMMARY_MARKER]
+      .filter(Boolean)
+      .join("\n\n");
+  }
   if (prior) {
     await octokit.issues.updateComment({
       owner: ref.owner,

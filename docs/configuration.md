@@ -215,19 +215,22 @@ maintain one persistent summary comment per reviewer.
 
 - **Summary comment**: combined summaries open with an aggregate verdict header
   (`## 🔍 Loupe review · ...`), a top-level GitHub Alert banner (`[!CAUTION]` for
-  blockers, `[!IMPORTANT]` for failed or degraded reviewers), an incremental
-  progress strip (`resolved on PR · open` with a commit compare link when prior
-  runs or resolved threads exist), a priority-sorted overview table (`Reviewer |
-  Verdict | Scope | Summary`, plus `Commit` when reviewers span multiple SHAs),
+  blockers, `[!IMPORTANT]` for failed or degraded reviewers), a priority-sorted
+  overview table (`Reviewer | Verdict | Scope | Summary`, plus `Commit` when
+  reviewers span multiple SHAs), an incremental progress strip (`resolved on PR
+  · open` with a commit compare link when prior runs or resolved threads exist),
   and a unified cross-reviewer **Findings to address** triage table with direct
   thread/diff jump links, suggestion/repro badges, and a batch-apply tip when 2+
   non-overlapping suggestions exist. Below the cockpit sit expanded sections for
-  reviewers with findings/concerns/notes/degraded runs (severity-matched Alert
-  callouts for **PR-level concerns**, clickable findings table, optional
-  **Highlights**, model or deterministic **Blast radius map** Mermaid diagram,
-  **Other notes**, and `Run details`), one shared collapsed drawer for passed
-  reviewers, a copyable aggregate **Prompt for AI agent** drawer, and a quiet
-  footer with `Not run` reviewers and `<kbd>@loupe</kbd>` command hints. See
+  any non-clean-collapsible reviewer (findings, concerns, off-diff or dropped
+  notes, failures, degraded runs, or model diagrams/details), with
+  severity-matched Alert callouts for **PR-level concerns**, clickable findings
+  table, optional **Highlights**, model Mermaid diagram or deterministic **Blast
+  radius map** (when external callers, churn hotspots, or 4+ changed files
+  exist; auto-opened for blocker+caller/hotspot maps), **Other notes**, and
+  `Run details`, followed by one shared collapsed drawer for passed reviewers, a
+  copyable aggregate **Prompt for AI agent** drawer, and a quiet footer with
+  `Not run` reviewers and `<kbd>@loupe</kbd>` command hints. See
   [GitHub objects](./how-it-works/github-objects.md#summary-comment-body) for
   the full layout.
 - **Inline comments**: one per `finding`, on the exact diff line, rendered with
