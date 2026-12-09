@@ -21,7 +21,16 @@
       "glm-5.2-fast",
       "deepseek-v4-pro-0813",
       "gpt-5.6-luna"
-    ]
+    ],
+    "fallbackModels": ["openai:gpt-5.4", "anthropic:claude-sonnet-4-6"],
+    "contextWindow": 262144,
+    "maxTokens": 16384,
+    "modelOverrides": {
+      "moonshotai/kimi-k3.1-pro": {
+        "contextWindow": 262144,
+        "maxTokens": 32768
+      }
+    }
   },
   "reviewers": [
     {

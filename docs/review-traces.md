@@ -17,14 +17,20 @@ all outcomes have completed.
 
 When more than one reviewer is traced, the summary opens with a compact overview
 table (`Reviewer | Status | Harness | Model | Inspections`) summarizing every
-reviewer at a glance.
+reviewer at a glance. When any traced reviewer emits `usage` events (such as
+`pi`), the table expands to include usage columns
+(`Reviewer | Status | Harness | Model | Inspections | Tokens | Cache | Cost | Duration`),
+and the summary header includes aggregated token, cache hit %, cost, and
+duration totals across the run. Harnesses that do not emit `usage` events keep
+the 5-column table unchanged.
 
 For every reviewer (or the single default review), the summary gets one section
 (`### \`<reviewer>\``) containing:
 
-- **metadata** — the harness (`whip`, `claude`, …), model, and phase labels
-  (`primary`, `fallback`, `ensemble:<model>`, `verify`) carried on the events,
-  when present;
+- **metadata**: the harness (`whip`, `pi`, `claude`, …), model, phase labels
+  (`primary`, `fallback`, `ensemble:<model>`, `verify`), and (when `usage`
+  events were recorded) inline token count, cache hit %, cost, and duration
+  totals;
 - **reasoning** — a collapsed `<details>` block with the total reasoning char
   count and the head of the aggregated reasoning text (bounded);
 - **reply** — a collapsed `<details>` block with the emitted assistant text

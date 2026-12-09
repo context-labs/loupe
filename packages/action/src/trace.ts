@@ -15,6 +15,127 @@ export type ReviewerTrace = {
   readonly events: readonly HarnessTraceEvent[];
 };
 
+/** Aggregated token, cache, cost, and duration metrics across trace events. */
+export type TraceSummary = {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+  /** Percentage (0-100) of prompt tokens served from cache, when prompt tokens > 0. */
+  readonly cacheHitRate?: number;
+  /** Total USD cost across usage events when any event reported costUsd. */
+  readonly costUsd?: number;
+  /** Total duration in ms across usage events when any event reported durationMs. */
+  readonly durationMs?: number;
+  /** Total turn count reported across usage events. */
+  readonly turns: number;
+  /** True when at least one `usage` trace event was observed. */
+  readonly hasUsage: boolean;
+};
+
+/**
+ * Aggregate token, prompt-cache hit rate, cost, and duration telemetry from a
+ * normalized sequence of harness trace events.
+ */
+export function summarizeTrace(
+  events: readonly HarnessTraceEvent[],
+): TraceSummary {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let reasoningTokens = 0;
+  let totalTokens = 0;
+  let costUsd = 0;
+  let hasCost = false;
+  let durationMs = 0;
+  let hasDuration = false;
+  let turns = 0;
+  let hasUsage = false;
+
+  for (const event of events) {
+    if (event.type !== "usage") continue;
+    hasUsage = true;
+    inputTokens += event.inputTokens;
+    outputTokens += event.outputTokens;
+    cacheReadTokens += event.cacheReadTokens;
+    cacheWriteTokens += event.cacheWriteTokens;
+    if (event.reasoningTokens !== undefined) {
+      reasoningTokens += event.reasoningTokens;
+    }
+    totalTokens += event.totalTokens;
+    if (event.costUsd !== undefined) {
+      costUsd += event.costUsd;
+      hasCost = true;
+    }
+    if (event.durationMs !== undefined) {
+      durationMs += event.durationMs;
+      hasDuration = true;
+    }
+    turns += event.turns ?? 1;
+  }
+
+  const promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+  const cacheHitRate =
+    hasUsage && promptTokens > 0
+      ? (cacheReadTokens / promptTokens) * 100
+      : undefined;
+
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
+    totalTokens,
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    ...(hasCost ? { costUsd } : {}),
+    ...(hasDuration ? { durationMs } : {}),
+    turns,
+    hasUsage,
+  };
+}
+
+function formatTokens(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(Math.round(count));
+}
+
+function formatCacheHitRate(rate: number): string {
+  return `${Math.round(rate)}%`;
+}
+
+function formatCostUsd(cost: number): string {
+  return `$${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2)}`;
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)}m`;
+  if (ms >= 1_000) return `${(ms / 1_000).toFixed(1)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+function formatUsageInlineStats(summary: TraceSummary): string[] {
+  if (!summary.hasUsage) return [];
+  const parts: string[] = [];
+  if (summary.totalTokens > 0) {
+    parts.push(`${formatTokens(summary.totalTokens)} tokens`);
+  }
+  if (summary.cacheHitRate !== undefined && summary.cacheReadTokens > 0) {
+    parts.push(`${formatCacheHitRate(summary.cacheHitRate)} cache`);
+  }
+  if (summary.costUsd !== undefined) {
+    parts.push(formatCostUsd(summary.costUsd));
+  }
+  if (summary.durationMs !== undefined) {
+    parts.push(formatDurationMs(summary.durationMs));
+  }
+  return parts;
+}
+
 export function createTraceCollector(
   reviewer: string,
   harness?: string,
@@ -150,6 +271,7 @@ function renderPhase(phase: PhaseTrace): string {
     }
   }
 
+  const phaseSummary = summarizeTrace(phase.events);
   const status = outcome?.status === "error" ? "⚠️" : outcome ? "✅" : "⏳";
   const stats = [
     phase.model ? `\`${inline(phase.model)}\`` : undefined,
@@ -159,6 +281,7 @@ function renderPhase(phase: PhaseTrace): string {
     tools.length
       ? `${tools.length} inspection${tools.length === 1 ? "" : "s"}`
       : undefined,
+    ...formatUsageInlineStats(phaseSummary),
   ].filter(Boolean);
   const out = [`#### ${status} ${phaseTitle(phase)}`, stats.join(" · ")];
   const terminal =
@@ -245,10 +368,12 @@ export function renderTraceSection(
   const failed = events.some((event) => event.type === "error");
   const completed = events.some((event) => event.type === "done");
 
+  const traceSummary = summarizeTrace(events);
   const meta = [
     `\`${inline(opts.harness ?? "unknown")}\``,
     model ? `\`${inline(model)}\`` : undefined,
     `${tools} inspection${tools === 1 ? "" : "s"}`,
+    ...formatUsageInlineStats(traceSummary),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -281,24 +406,57 @@ export function renderTraceSection(
 }
 
 export function renderReviewsTrace(traces: readonly ReviewerTrace[]): string {
-  const parts = [
-    `## 🔎 Loupe trace`,
-    `${traces.length} reviewer${traces.length === 1 ? "" : "s"} · Review → verify → post`,
-  ];
+  const summaries = traces.map((trace) => summarizeTrace(trace.events));
+  const anyUsage = summaries.some((s) => s.hasUsage);
+  const overallSummary = anyUsage
+    ? summarizeTrace(traces.flatMap((t) => t.events))
+    : undefined;
+  const headerMeta = [
+    `${traces.length} reviewer${traces.length === 1 ? "" : "s"}`,
+    "Review → verify → post",
+    ...(overallSummary ? formatUsageInlineStats(overallSummary) : []),
+  ].join(" · ");
+  const parts = [`## 🔎 Loupe trace`, headerMeta];
   if (traces.length > 1) {
-    const rows = [
-      "| Reviewer | Status | Harness | Model | Inspections |",
-      "| --- | --- | --- | --- | --- |",
-    ];
-    for (const trace of traces) {
+    const rows = anyUsage
+      ? [
+          "| Reviewer | Status | Harness | Model | Inspections | Tokens | Cache | Cost | Duration |",
+          "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+      : [
+          "| Reviewer | Status | Harness | Model | Inspections |",
+          "| --- | --- | --- | --- | --- |",
+        ];
+    for (const [index, trace] of traces.entries()) {
       const failed = trace.events.some((e) => e.type === "error");
       const completed = trace.events.some((e) => e.type === "done");
       const status = failed ? "⚠️ Failed" : completed ? "✅ Done" : "➖ Empty";
       const model = trace.events.find((e) => e.model)?.model;
       const tools = trace.events.filter((e) => e.type === "tool_start").length;
-      rows.push(
-        `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${model ? `\`${inline(model)}\`` : "—"} | ${tools} |`,
-      );
+      if (anyUsage) {
+        const s = summaries[index] ?? summarizeTrace(trace.events);
+        const tokensCell =
+          s.hasUsage && s.totalTokens > 0 ? formatTokens(s.totalTokens) : "-";
+        const cacheCell =
+          s.hasUsage && s.cacheHitRate !== undefined
+            ? formatCacheHitRate(s.cacheHitRate)
+            : "-";
+        const costCell =
+          s.hasUsage && s.costUsd !== undefined
+            ? formatCostUsd(s.costUsd)
+            : "-";
+        const durationCell =
+          s.hasUsage && s.durationMs !== undefined
+            ? formatDurationMs(s.durationMs)
+            : "-";
+        rows.push(
+          `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${model ? `\`${inline(model)}\`` : "-"} | ${tools} | ${tokensCell} | ${cacheCell} | ${costCell} | ${durationCell} |`,
+        );
+      } else {
+        rows.push(
+          `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${model ? `\`${inline(model)}\`` : "—"} | ${tools} |`,
+        );
+      }
     }
     parts.push("", rows.join("\n"));
   }

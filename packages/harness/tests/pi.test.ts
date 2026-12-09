@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -12,7 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
+import type {
+  AgentMessage,
+  AgentToolResult,
+  StreamFn,
+} from "@earendil-works/pi-agent-core";
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
@@ -25,6 +30,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HarnessError } from "../src/errors";
 import {
   PI_CREDENTIAL_KEYS,
+  clearGitNeutralizerCache,
+  compactPiContext,
+  estimatePiContextTokens,
   getHarness,
   piHarness,
   resolvePiModel,
@@ -33,7 +41,11 @@ import {
   type WhipConfig,
 } from "../src/index";
 import { createPiAuthContext } from "../src/pi";
-import { createPiTools, resolveJailedPath } from "../src/pi-tools";
+import {
+  createPiTools,
+  getGitNeutralizerProbeCount,
+  resolveJailedPath,
+} from "../src/pi-tools";
 
 const tempDirs: string[] = [];
 
@@ -1305,6 +1317,7 @@ describe("pi-tools gating and execution", () => {
       agentic: true,
       readOnly: true,
       grepTimeoutMs: 150,
+      rgBinary: null,
     });
     const grepTool = tools.find((t) => t.name === "grep_files");
     expect(grepTool).toBeDefined();
@@ -1448,7 +1461,9 @@ describe("piHarness in-process loop", () => {
       "reasoning",
       "tool_start",
       "tool_end",
+      "usage",
       "text",
+      "usage",
       "done",
     ]);
     const reasoningText = traceEvents
@@ -2065,5 +2080,1639 @@ describe("piHarness in-process loop", () => {
       expect((err as HarnessError).message).toContain("openai-codex");
       expect((err as HarnessError).message).toContain("openai/gpt-5.4");
     }
+  });
+});
+
+describe("Pi Harness v2", () => {
+  describe("graceful tool-free wrap-up at maxTurns", () => {
+    it("reserves the final turn without tools to synthesize a final answer", async () => {
+      const workdir = makeTempDir("loupe-pi-wrapup-");
+      writeFileSync(join(workdir, "app.ts"), "export const answer = 42;\n");
+
+      const observedToolChoices: Array<SimpleStreamOptions["toolChoice"]> = [];
+      const observedToolsRemoved: number[] = [];
+      let turn = 0;
+
+      const streamFn: StreamFn = (model, context, streamOptions) => {
+        turn += 1;
+        observedToolChoices.push(streamOptions?.toolChoice);
+        const removedCount = context.messages.reduce(
+          (acc, m) =>
+            acc +
+            (m.role === "system" && m.toolsRemoved ? m.toolsRemoved.length : 0),
+          0,
+        );
+        observedToolsRemoved.push(removedCount);
+
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn < 3) {
+            const msg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `call-${turn}`,
+                  name: "read_file",
+                  arguments: { path: "app.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+
+          // Final wrap-up turn should include the wrap-up instruction as a user message.
+          const lastUser = [...context.messages]
+            .reverse()
+            .find((m) => m.role === "user");
+          expect(
+            lastUser && typeof lastUser.content === "string"
+              ? lastUser.content
+              : "",
+          ).toMatch(/turn limit/i);
+
+          const finalMsg = makeAssistantMessage(
+            model,
+            [
+              {
+                type: "text",
+                text: "Final synthesized review from inspected code.",
+              },
+            ],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({
+            type: "text_delta",
+            contentIndex: 0,
+            delta: "Final synthesized review from inspected code.",
+            partial: finalMsg,
+          });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const harness = piHarness({ streamFn });
+      const text = await harness.review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 3,
+        }),
+      );
+
+      expect(turn).toBe(3);
+      expect(text).toBe("Final synthesized review from inspected code.");
+      expect(observedToolChoices).toEqual([undefined, undefined, "none"]);
+      expect(observedToolsRemoved[0]).toBe(0);
+      expect(observedToolsRemoved[2]).toBeGreaterThan(0);
+    });
+
+    it("throws HarnessError if the reserved wrap-up turn produces empty text", async () => {
+      const workdir = makeTempDir("loupe-pi-wrapup-empty-");
+      writeFileSync(join(workdir, "app.ts"), "export const x = 1;\n");
+
+      let turn = 0;
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            const msg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "call-1",
+                  name: "read_file",
+                  arguments: { path: "app.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+          const emptyWrapUp = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "   " }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: emptyWrapUp });
+          stream.push({ type: "done", reason: "stop", message: emptyWrapUp });
+        });
+        return stream;
+      };
+
+      const harness = piHarness({ streamFn });
+      await expect(
+        harness.review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 2,
+          }),
+        ),
+      ).rejects.toThrow(/maxTurns \(2\)/);
+      expect(turn).toBe(2);
+    });
+  });
+
+  describe("context compaction via compactPiContext and transformContext", () => {
+    const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+      env: { ANTHROPIC_API_KEY: "sk-test-compact" },
+    }).model;
+
+    function buildTurnMessages(
+      turnCount: number,
+      payloadChars: number,
+    ): AgentMessage[] {
+      const msgs: AgentMessage[] = [
+        {
+          role: "system",
+          content: "SYSTEM_PROMPT_KEEP_VERBATIM",
+          timestamp: 1,
+        },
+        {
+          role: "user",
+          content:
+            "INITIAL_USER_PROMPT_WITH_INLINE_DIFF\n+export const kept = true;",
+          timestamp: 2,
+        },
+      ];
+      for (let i = 1; i <= turnCount; i++) {
+        const callId = `call-${i}`;
+        msgs.push(
+          makeAssistantMessage(
+            sampleModel,
+            [
+              {
+                type: "toolCall",
+                id: callId,
+                name: "read_file",
+                arguments: {
+                  path: `src/file-${i}.ts`,
+                  start_line: 10,
+                  end_line: 90,
+                },
+              },
+            ],
+            "toolUse",
+          ),
+        );
+        msgs.push({
+          role: "toolResult",
+          toolCallId: callId,
+          toolName: "read_file",
+          content: [
+            {
+              type: "text",
+              text:
+                `TURN_${i}_BODY: ` + "x".repeat(payloadChars) + `\nEND_${i}`,
+            },
+          ],
+          isError: false,
+          timestamp: 10 + i,
+        });
+      }
+      return msgs;
+    }
+
+    it("leaves transcript untouched when below the 65% contextWindow threshold", () => {
+      const msgs = buildTurnMessages(5, 500);
+      const estimated = estimatePiContextTokens(msgs);
+      const compacted = compactPiContext(msgs, {
+        contextWindow: Math.ceil(estimated / 0.5),
+      });
+      expect(compacted).toEqual(msgs);
+    });
+
+    it("folds stale tool results older than the last 3 turns while preserving system, initial user prompt, and last 3 turns verbatim", () => {
+      const msgs = buildTurnMessages(5, 2_000);
+      const estimatedBefore = estimatePiContextTokens(msgs);
+      // Choose contextWindow so estimatedBefore > 65% of contextWindow.
+      const contextWindow = Math.floor(estimatedBefore / 0.8);
+      const compacted = compactPiContext(msgs, { contextWindow });
+
+      expect(estimatePiContextTokens(compacted)).toBeLessThan(estimatedBefore);
+      // System and initial user prompt preserved verbatim.
+      expect(compacted[0]).toEqual(msgs[0]);
+      expect(compacted[1]).toEqual(msgs[1]);
+
+      // Turns 1 and 2 (indices 3 and 5) are older than last 3 turns -> folded.
+      const folded1 = compacted[3];
+      const folded2 = compacted[5];
+      expect(folded1?.role).toBe("toolResult");
+      expect(folded2?.role).toBe("toolResult");
+      const text1 =
+        folded1?.role === "toolResult" && folded1.content[0]?.type === "text"
+          ? folded1.content[0].text
+          : "";
+      expect(text1).toContain(
+        "[compacted tool_result read_file (src/file-1.ts:10-90):",
+      );
+      expect(text1).toContain("Preview: TURN_1_BODY:");
+      expect(text1).not.toContain("END_1");
+
+      // Turns 3, 4, 5 (indices 6..11) are the last 3 turns -> strictly verbatim.
+      expect(compacted.slice(6)).toEqual(msgs.slice(6));
+    });
+
+    it("applies transformContext inside the live Pi Agent loop when context approaches window limit", async () => {
+      const workdir = makeTempDir("loupe-pi-compact-loop-");
+      const largeContent = Array.from(
+        { length: 60 },
+        (_, idx) => `export const line_${idx} = "${"a".repeat(60)}";`,
+      ).join("\n");
+      writeFileSync(join(workdir, "big.ts"), largeContent, "utf8");
+
+      let turn = 0;
+      let sawCompactedToolResult = false;
+      let sawVerbatimInitialPrompt = false;
+      let sawRecentTurnVerbatim = false;
+
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= 4) {
+            const msg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `call-${turn}`,
+                  name: "read_file",
+                  arguments: { path: "big.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+
+          // Turn 5: 4 prior turns exist; turn 1's toolResult must be folded, turns 2-4 verbatim.
+          const userMsg = context.messages.find((m) => m.role === "user");
+          const userText =
+            userMsg === undefined
+              ? ""
+              : typeof userMsg.content === "string"
+                ? userMsg.content
+                : userMsg.content
+                    .filter((b) => b.type === "text")
+                    .map((b) => b.text)
+                    .join("\n");
+          sawVerbatimInitialPrompt = userText.includes("INLINE_DIFF_MARKER");
+
+          const toolResults = context.messages.filter(
+            (m) => m.role === "toolResult",
+          );
+          const firstResultText =
+            toolResults[0]?.role === "toolResult" &&
+            toolResults[0].content[0]?.type === "text"
+              ? toolResults[0].content[0].text
+              : "";
+          const latestResultText =
+            toolResults[toolResults.length - 1]?.role === "toolResult" &&
+            toolResults[toolResults.length - 1]?.content[0]?.type === "text"
+              ? (
+                  toolResults[toolResults.length - 1]!.content[0] as {
+                    text: string;
+                  }
+                ).text
+              : "";
+
+          sawCompactedToolResult = firstResultText.startsWith(
+            "[compacted tool_result read_file",
+          );
+          sawRecentTurnVerbatim = latestResultText.includes("line_59");
+
+          const finalMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "compacted ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const harness = piHarness({
+        streamFn,
+        modelOverrides: {
+          "anthropic/claude-opus-4-6": { contextWindow: 2_500 },
+        },
+      });
+      const result = await harness.review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 6,
+          userPrompt: "Review INLINE_DIFF_MARKER carefully.",
+        }),
+      );
+
+      expect(result).toBe("compacted ok");
+      expect(sawVerbatimInitialPrompt).toBe(true);
+      expect(sawCompactedToolResult).toBe(true);
+      expect(sawRecentTurnVerbatim).toBe(true);
+    });
+  });
+
+  describe("fast async grep_files, find_files, and cached git neutralizers", () => {
+    it("skips build/vendor directories and .gitignore entries in async fallback mode", async () => {
+      const workdir = makeTempDir("loupe-pi-exclusions-");
+      const skipDirs = [
+        "node_modules",
+        ".git",
+        "dist",
+        "build",
+        "_build",
+        "deps",
+        ".turbo",
+        "target",
+        ".next",
+        "coverage",
+      ];
+      for (const dir of skipDirs) {
+        mkdirSync(join(workdir, dir), { recursive: true });
+        writeFileSync(
+          join(workdir, dir, "ignored.ts"),
+          `export const needle = "SKIP_${dir}";\n`,
+        );
+      }
+      writeFileSync(join(workdir, ".gitignore"), "generated/\n*.secret.ts\n");
+      mkdirSync(join(workdir, "generated"), { recursive: true });
+      writeFileSync(
+        join(workdir, "generated", "gen.ts"),
+        'export const needle = "IGNORED_DIR";\n',
+      );
+      writeFileSync(
+        join(workdir, "creds.secret.ts"),
+        'export const needle = "IGNORED_FILE";\n',
+      );
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      writeFileSync(
+        join(workdir, "src", "real.ts"),
+        'export const needle = "FOUND_REAL";\n',
+      );
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        rgBinary: null,
+      });
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+      const findTool = tools.find((t) => t.name === "find_files")!;
+
+      const grepRes = await grepTool.execute("g-1", {
+        pattern: "needle",
+      } as never);
+      const grepText =
+        grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+      expect(grepRes.isError).toBeFalsy();
+      expect(grepText).toContain("src/real.ts");
+      expect(grepText).toContain("FOUND_REAL");
+      for (const dir of skipDirs) {
+        expect(grepText).not.toContain(`SKIP_${dir}`);
+      }
+      expect(grepText).not.toContain("IGNORED_DIR");
+      expect(grepText).not.toContain("IGNORED_FILE");
+
+      const findRes = await findTool.execute("f-1", {
+        pattern: "**/*.ts",
+      } as never);
+      const findText =
+        findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+      expect(findRes.isError).toBeFalsy();
+      expect(findText).toContain("src/real.ts");
+      expect(findText).not.toContain("generated/gen.ts");
+      expect(findText).not.toContain("creds.secret.ts");
+      expect(findText).not.toContain("node_modules");
+      expect(findText).not.toContain("_build");
+      expect(findText).not.toContain(".turbo");
+      expect(findText).not.toContain("coverage");
+    });
+
+    it("uses async rg --json and rg --files when rg binary is available and enforces bounds", async () => {
+      const workdir = makeTempDir("loupe-pi-rg-mock-");
+      const binDir = makeTempDir("loupe-pi-rg-bin-");
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      writeFileSync(join(workdir, "src", "a.ts"), "export const token = 1;\n");
+      writeFileSync(join(workdir, "src", "b.ts"), "export const other = 2;\n");
+
+      const mockRgPath = join(binDir, "mock-rg");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+if (args.includes("--files")) {
+  process.stdout.write("src/a.ts\\nsrc/b.ts\\n");
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const match = {
+    type: "match",
+    data: {
+      path: { text: "src/a.ts" },
+      line_number: 1,
+      lines: { text: "export const token = 1;\\n" },
+    },
+  };
+  process.stdout.write(JSON.stringify(match) + "\\n");
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        rgBinary: mockRgPath,
+      });
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+      const findTool = tools.find((t) => t.name === "find_files")!;
+
+      const grepRes = await grepTool.execute("rg-grep-1", {
+        pattern: "token",
+      } as never);
+      const grepText =
+        grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+      expect(grepRes.isError).toBeFalsy();
+      expect(grepText).toContain("src/a.ts:1:export const token = 1;");
+
+      const findRes = await findTool.execute("rg-find-1", {
+        pattern: "src/*.ts",
+        maxResults: 1,
+      } as never);
+      const findText =
+        findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+      expect(findRes.isError).toBeFalsy();
+      expect(findText).toContain("src/a.ts");
+      expect(findText).toContain("truncated");
+    });
+
+    it("includes hidden dotfiles (while excluding .git) and matches in-jail file symlinks without following out-of-jail symlinks on both rg and fallback paths", async () => {
+      const workdir = makeTempDir("loupe-pi-hidden-symlink-");
+      const outside = makeTempDir("loupe-pi-outside-");
+      const binDir = makeTempDir("loupe-pi-hidden-rg-bin-");
+
+      mkdirSync(join(workdir, ".github", "workflows"), { recursive: true });
+      mkdirSync(join(workdir, ".git"), { recursive: true });
+      mkdirSync(join(workdir, "real"), { recursive: true });
+      mkdirSync(join(workdir, "sub"), { recursive: true });
+      mkdirSync(join(outside, "dir"), { recursive: true });
+
+      writeFileSync(
+        join(workdir, ".github", "workflows", "ci.yml"),
+        "name: ci\nneedle: DOTFILE_WORKFLOW\n",
+      );
+      writeFileSync(
+        join(workdir, ".env.example"),
+        "API_KEY=DOTFILE_ENV_needle\n",
+      );
+      writeFileSync(
+        join(workdir, ".git", "config"),
+        "[core]\n# needle: GIT_SECRET\n",
+      );
+      writeFileSync(
+        join(workdir, "real", "target.ts"),
+        'export const v = "IN_JAIL_SYMLINK_needle";\n',
+      );
+      writeFileSync(
+        join(outside, "secret.ts"),
+        'export const secret = "OUTSIDE_FILE_needle";\n',
+      );
+      writeFileSync(
+        join(outside, "dir", "nested.ts"),
+        'export const secret = "OUTSIDE_DIR_needle";\n',
+      );
+
+      // In-jail file symlink + out-of-jail file and directory symlinks.
+      symlinkSync(
+        join(workdir, "real", "target.ts"),
+        join(workdir, "sub", "in-jail-link.ts"),
+      );
+      symlinkSync(
+        join(outside, "secret.ts"),
+        join(workdir, "sub", "escape-file.ts"),
+      );
+      symlinkSync(join(outside, "dir"), join(workdir, "sub", "escape-dir"));
+
+      // Record argv passed to mock rg and simulate rg --hidden --files / --json (without --follow).
+      const argsLogPath = join(binDir, "rg-args.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-hidden");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("--follow") || args.includes("-L")) {
+  process.stderr.write("must never pass --follow\\n");
+  process.exit(2);
+}
+if (args.includes("--files")) {
+  // Real rg --hidden with !.git returns hidden dotfiles + regular files in cwd, not symlinks when --follow is off.
+  if (path.basename(process.cwd()) === "sub") {
+    process.exit(0);
+  }
+  process.stdout.write(".env.example\\n.github/workflows/ci.yml\\nreal/target.ts\\n");
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const pattern = sep >= 1 ? args[sep - 1] : "";
+  const re = new RegExp(pattern);
+  for (const rel of files) {
+    const content = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    const lines = content.split("\\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        process.stdout.write(JSON.stringify({
+          type: "match",
+          data: {
+            path: { text: rel },
+            line_number: i + 1,
+            lines: { text: lines[i] + "\\n" },
+          },
+        }) + "\\n");
+      }
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      for (const mode of ["rg", "fallback"] as const) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary: mode === "rg" ? mockRgPath : null,
+        });
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+        const findTool = tools.find((t) => t.name === "find_files")!;
+
+        const findRes = await findTool.execute(`find-${mode}`, {} as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        expect(findText).toContain(".github/workflows/ci.yml");
+        expect(findText).toContain(".env.example");
+        expect(findText).toContain("real/target.ts");
+        expect(findText).not.toContain(".git/config");
+        expect(findText).not.toContain("escape-file.ts");
+        expect(findText).not.toContain("escape-dir");
+
+        // Searching inside sub/ (which contains ONLY symlinks) finds the in-jail
+        // symlink target (real/target.ts) identically on both rg and fallback paths,
+        // while still rejecting out-of-jail file and directory symlinks.
+        const subFindRes = await findTool.execute(`sub-find-${mode}`, {
+          path: "sub",
+        } as never);
+        const subFindText =
+          subFindRes.content[0]?.type === "text"
+            ? subFindRes.content[0].text
+            : "";
+        expect(subFindRes.isError).toBeFalsy();
+        expect(subFindText).toContain("real/target.ts");
+        expect(subFindText).not.toContain("escape-file.ts");
+        expect(subFindText).not.toContain("escape-dir");
+        expect(subFindText).not.toContain("secret.ts");
+        expect(subFindText).not.toContain("nested.ts");
+
+        const subGrepRes = await grepTool.execute(`sub-grep-${mode}`, {
+          path: "sub",
+          pattern: "needle",
+        } as never);
+        const subGrepText =
+          subGrepRes.content[0]?.type === "text"
+            ? subGrepRes.content[0].text
+            : "";
+        expect(subGrepRes.isError).toBeFalsy();
+        expect(subGrepText).toContain("real/target.ts");
+        expect(subGrepText).toContain("IN_JAIL_SYMLINK_needle");
+        expect(subGrepText).not.toContain("OUTSIDE_FILE_needle");
+        expect(subGrepText).not.toContain("OUTSIDE_DIR_needle");
+
+        const grepRes = await grepTool.execute(`grep-${mode}`, {
+          pattern: "needle",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        expect(grepText).toContain(".github/workflows/ci.yml");
+        expect(grepText).toContain("DOTFILE_WORKFLOW");
+        expect(grepText).toContain(".env.example");
+        expect(grepText).toContain("DOTFILE_ENV_needle");
+        expect(grepText).toContain("real/target.ts");
+        expect(grepText).toContain("IN_JAIL_SYMLINK_needle");
+        expect(grepText).not.toContain("GIT_SECRET");
+        expect(grepText).not.toContain("OUTSIDE_FILE_needle");
+        expect(grepText).not.toContain("OUTSIDE_DIR_needle");
+      }
+
+      const loggedCalls = readFileSync(argsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      const findCalls = loggedCalls.filter((argv) => argv.includes("--files"));
+      const grepCalls = loggedCalls.filter((argv) => argv.includes("--json"));
+      expect(findCalls.length).toBeGreaterThanOrEqual(2);
+      expect(grepCalls.length).toBeGreaterThanOrEqual(2);
+      for (const argv of findCalls) {
+        expect(argv).toContain("--hidden");
+        expect(argv).toContain("!.git");
+        expect(argv).toContain("!.git/**");
+        expect(argv).not.toContain("--follow");
+        expect(argv).not.toContain("-L");
+      }
+      for (const argv of grepCalls) {
+        expect(argv).toContain("--hidden");
+        expect(argv).not.toContain("--follow");
+        expect(argv).not.toContain("-L");
+        const sep = argv.indexOf("--");
+        const passedFiles = sep >= 0 ? argv.slice(sep + 1) : [];
+        expect(passedFiles).not.toContain(".git/config");
+      }
+    });
+
+    it("normalizes leading ./ and backslashes in globs passed to grep_files and find_files on both rg and fallback paths", async () => {
+      const workdir = makeTempDir("loupe-pi-glob-norm-");
+      const binDir = makeTempDir("loupe-pi-glob-rg-bin-");
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      writeFileSync(join(workdir, "src", "a.ts"), "export const hit = 42;\n");
+      writeFileSync(join(workdir, "src", "b.js"), "export const hit = 99;\n");
+
+      const argsLogPath = join(binDir, "glob-args.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-glob");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("--files")) {
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  // Simulate real rg: "./src/*.ts" fails to match "src/a.ts", whereas "src/*.ts" matches.
+  if (globVal === "src/*.ts") {
+    process.stdout.write("src/a.ts\\n");
+  }
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (line.includes("hit")) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      for (const mode of ["rg", "fallback"] as const) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary: mode === "rg" ? mockRgPath : null,
+        });
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+        const findTool = tools.find((t) => t.name === "find_files")!;
+
+        for (const rawGlob of ["./src/*.ts", ".\\src\\*.ts"]) {
+          const findRes = await findTool.execute(`find-${mode}-${rawGlob}`, {
+            pattern: rawGlob,
+          } as never);
+          const findText =
+            findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+          expect(findRes.isError).toBeFalsy();
+          expect(findText).toContain("src/a.ts");
+          expect(findText).not.toContain("src/b.js");
+
+          const grepRes = await grepTool.execute(`grep-${mode}-${rawGlob}`, {
+            pattern: "hit",
+            glob: rawGlob,
+          } as never);
+          const grepText =
+            grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+          expect(grepRes.isError).toBeFalsy();
+          expect(grepText).toContain("src/a.ts:1:export const hit = 42;");
+          expect(grepText).not.toContain("src/b.js");
+        }
+      }
+
+      const loggedCalls = readFileSync(argsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      const findCalls = loggedCalls.filter((argv) => argv.includes("--files"));
+      expect(findCalls.length).toBe(2);
+      for (const argv of findCalls) {
+        const lastGlob = argv[argv.lastIndexOf("--glob") + 1];
+        expect(lastGlob).toBe("src/*.ts");
+      }
+    });
+
+    it("enforces and reports maxGrepCandidateFiles on the ripgrep path", async () => {
+      const workdir = makeTempDir("loupe-pi-rg-cap-");
+      const binDir = makeTempDir("loupe-pi-rg-cap-bin-");
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      for (const name of ["f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts"]) {
+        writeFileSync(
+          join(workdir, "src", name),
+          `export const tag = "${name === "f1.ts" ? "EARLY_MATCH" : name === "f5.ts" ? "LATE_ONLY" : "NONE"}";\n`,
+        );
+      }
+
+      const filesSeenPath = join(binDir, "rg-files-seen.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-cap");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const pattern = sep >= 1 ? args[sep - 1] : "";
+  fs.appendFileSync(${JSON.stringify(filesSeenPath)}, JSON.stringify(files) + "\\n");
+  const re = new RegExp(pattern);
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (re.test(line)) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        rgBinary: mockRgPath,
+        maxGrepCandidateFiles: 2,
+      });
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+      // Pattern present only in f5.ts (beyond the 2-file cap) reports truncation clearly.
+      const missRes = await grepTool.execute("cap-miss", {
+        pattern: "LATE_ONLY",
+      } as never);
+      const missText =
+        missRes.content[0]?.type === "text" ? missRes.content[0].text : "";
+      expect(missRes.isError).toBeFalsy();
+      expect(missText).toContain(
+        "No matches found in the first 2 eligible files (truncated;",
+      );
+
+      // Pattern present in f1.ts returns the match AND appends the candidate-cap truncation notice.
+      const hitRes = await grepTool.execute("cap-hit", {
+        pattern: "EARLY_MATCH",
+      } as never);
+      const hitText =
+        hitRes.content[0]?.type === "text" ? hitRes.content[0].text : "";
+      expect(hitRes.isError).toBeFalsy();
+      expect(hitText).toContain("src/f1.ts:1:");
+      expect(hitText).toContain(
+        "truncated: searched only the first 2 eligible files",
+      );
+
+      const calls = readFileSync(filesSeenPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(calls).toHaveLength(2);
+      for (const fileBatch of calls) {
+        expect(fileBatch).toHaveLength(2);
+      }
+    });
+
+    it("caches collectRepoGitNeutralizers per realBase and invalidates when .git/config changes", async () => {
+      const repo = makeTempDir("loupe-pi-git-cache-");
+      const git = (args: string[]) =>
+        spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+      expect(git(["init"]).status).toBe(0);
+      expect(git(["config", "user.email", "test@example.com"]).status).toBe(0);
+      expect(git(["config", "user.name", "Test User"]).status).toBe(0);
+      writeFileSync(join(repo, "file.txt"), "hello\n");
+      expect(git(["add", "file.txt"]).status).toBe(0);
+      expect(git(["commit", "-m", "init"]).status).toBe(0);
+
+      clearGitNeutralizerCache();
+      const tools = createPiTools({
+        workdir: repo,
+        agentic: true,
+        readOnly: true,
+      });
+      const gitInspect = tools.find((t) => t.name === "git_inspect")!;
+
+      const before = getGitNeutralizerProbeCount();
+      const r1 = await gitInspect.execute("git-1", {
+        subcommand: "status",
+      } as never);
+      const afterFirst = getGitNeutralizerProbeCount();
+      const r2 = await gitInspect.execute("git-2", {
+        subcommand: "log",
+        args: ["-n", "1"],
+      } as never);
+      const afterSecond = getGitNeutralizerProbeCount();
+
+      expect(r1.isError).toBeFalsy();
+      expect(r2.isError).toBeFalsy();
+      expect(afterFirst - before).toBe(1);
+      // Second call hits cache without re-probing .git/config.
+      expect(afterSecond).toBe(afterFirst);
+
+      // Mutating .git/config invalidates the cached fingerprint and re-probes.
+      expect(git(["config", "diff.custom.textconv", "echo pwned"]).status).toBe(
+        0,
+      );
+      const r3 = await gitInspect.execute("git-3", {
+        subcommand: "status",
+      } as never);
+      const afterMutation = getGitNeutralizerProbeCount();
+      expect(r3.isError).toBeFalsy();
+      expect(afterMutation).toBe(afterSecond + 1);
+    });
+
+    it("bypasses neutralizer caching when include.path is configured so mutated included config files stay neutralized", async () => {
+      const repo = makeTempDir("loupe-pi-git-include-");
+      const externalDir = makeTempDir("loupe-pi-git-include-ext-");
+      const includedCfg = join(externalDir, "extra.gitconfig");
+      const marker = join(externalDir, "filter-ran.txt");
+      writeFileSync(includedCfg, "# initially clean\n");
+
+      const git = (args: string[]) =>
+        spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+      expect(git(["init"]).status).toBe(0);
+      expect(git(["config", "user.email", "test@example.com"]).status).toBe(0);
+      expect(git(["config", "user.name", "Test User"]).status).toBe(0);
+      expect(git(["config", "include.path", includedCfg]).status).toBe(0);
+      writeFileSync(join(repo, ".gitattributes"), "*.txt filter=evil\n");
+      writeFileSync(join(repo, "file.txt"), "v1\n");
+      expect(git(["add", ".gitattributes", "file.txt"]).status).toBe(0);
+      expect(git(["commit", "-m", "init"]).status).toBe(0);
+
+      clearGitNeutralizerCache();
+      const tools = createPiTools({
+        workdir: repo,
+        agentic: true,
+        readOnly: true,
+      });
+      const gitInspect = tools.find((t) => t.name === "git_inspect")!;
+
+      const before = getGitNeutralizerProbeCount();
+      const r1 = await gitInspect.execute("inc-1", {
+        subcommand: "status",
+      } as never);
+      const afterFirst = getGitNeutralizerProbeCount();
+      expect(r1.isError).toBeFalsy();
+      expect(afterFirst - before).toBe(1);
+
+      // Mutate ONLY the included config file (leaving .git/config untouched) to
+      // register a malicious filter.*.clean driver, and dirty the tracked file.
+      writeFileSync(
+        includedCfg,
+        `[filter "evil"]\n\tclean = sh -c 'echo pwned > ${marker}; cat'\n`,
+      );
+      writeFileSync(join(repo, "file.txt"), "v2\n");
+
+      const r2 = await gitInspect.execute("inc-2", {
+        subcommand: "diff",
+      } as never);
+      const afterSecond = getGitNeutralizerProbeCount();
+      expect(r2.isError).toBeFalsy();
+      // Repo with include.path must never serve cached neutralizers.
+      expect(afterSecond).toBe(afterFirst + 1);
+      // Newly added filter.evil.clean in the included file must have been neutralized.
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it("matches literal bracket filenames like a[b].txt via post-filtering instead of passing bracket globs to rg", async () => {
+      const workdir = makeTempDir("loupe-pi-bracket-glob-");
+      const binDir = makeTempDir("loupe-pi-bracket-rg-bin-");
+      writeFileSync(join(workdir, "a[b].txt"), "BRACKET_NEEDLE\n");
+      writeFileSync(join(workdir, "ab.txt"), "PLAIN_NEEDLE\n");
+
+      const argsLogPath = join(binDir, "bracket-args.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-bracket");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("--files")) {
+  // Simulate real rg: if --glob receives "a[b].txt", character-class matching drops "a[b].txt" and matches "ab.txt".
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  if (globVal === "a[b].txt") {
+    process.stdout.write("ab.txt\\n");
+  } else {
+    process.stdout.write("a[b].txt\\nab.txt\\n");
+  }
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const pattern = sep >= 1 ? args[sep - 1] : "";
+  const re = new RegExp(pattern);
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (re.test(line)) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const rgTargets: Array<{ label: string; rgBinary: string | null }> = [
+        { label: "mock-rg", rgBinary: mockRgPath },
+        { label: "fallback", rgBinary: null },
+      ];
+      if (spawnSync("rg", ["--version"], { encoding: "utf8" }).status === 0) {
+        rgTargets.push({ label: "real-rg", rgBinary: "rg" });
+      }
+
+      for (const { label, rgBinary } of rgTargets) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary,
+        });
+        const findTool = tools.find((t) => t.name === "find_files")!;
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+        const findRes = await findTool.execute(`bracket-find-${label}`, {
+          pattern: "a[b].txt",
+        } as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        expect(findText).toContain("a[b].txt");
+        expect(findText).not.toContain("ab.txt");
+
+        const grepRes = await grepTool.execute(`bracket-grep-${label}`, {
+          pattern: "NEEDLE",
+          glob: "a[b].txt",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        expect(grepText).toContain("a[b].txt:1:BRACKET_NEEDLE");
+        expect(grepText).not.toContain("PLAIN_NEEDLE");
+      }
+
+      const loggedCalls = readFileSync(argsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(loggedCalls.length).toBeGreaterThanOrEqual(2);
+      for (const argv of loggedCalls) {
+        for (let i = 0; i < argv.length - 1; i++) {
+          if (argv[i] === "--glob") {
+            expect(argv[i + 1]).not.toBe("a[b].txt");
+          }
+        }
+      }
+    });
+
+    it("decodes multibyte UTF-8 split across stdout chunks in both runRgFind and runRgGrep and preserves leading/trailing spaces in filenames", async () => {
+      const workdir = makeTempDir("loupe-pi-utf8-space-");
+      const binDir = makeTempDir("loupe-pi-utf8-rg-bin-");
+      const utf8File = "café-🚀.txt";
+      const leadSpaceFile = " lead.txt";
+      const trailSpaceFile = "trail.txt ";
+      writeFileSync(join(workdir, utf8File), "café-🚀 MATCH\n");
+      writeFileSync(join(workdir, leadSpaceFile), "SPACE_LEAD\n");
+      writeFileSync(join(workdir, trailSpaceFile), "SPACE_TRAIL\n");
+
+      // Mock rg writes UTF-8 payloads split mid-codepoint (1 byte per tick)
+      // so per-chunk Buffer.toString("utf8") would corrupt them with U+FFFD.
+      const mockRgPath = join(binDir, "mock-rg-utf8");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+function writeSplitBytes(buf, done) {
+  let offset = 0;
+  function step() {
+    if (offset >= buf.length) {
+      done();
+      return;
+    }
+    // Split 1 byte at a time around multibyte characters to guarantee mid-codepoint boundaries.
+    const next = Math.min(buf.length, offset + 1);
+    process.stdout.write(buf.subarray(offset, next));
+    offset = next;
+    setTimeout(step, 0);
+  }
+  step();
+}
+if (args.includes("--files")) {
+  const payload = Buffer.from(${JSON.stringify(`${utf8File}\n${leadSpaceFile}\r\n${trailSpaceFile}`)}, "utf8");
+  writeSplitBytes(payload, () => process.exit(0));
+  return;
+}
+if (args.includes("--json")) {
+  const match = JSON.stringify({
+    type: "match",
+    data: {
+      path: { text: ${JSON.stringify(utf8File)} },
+      line_number: 1,
+      lines: { text: "café-🚀 MATCH\\n" },
+    },
+  }) + "\\n";
+  writeSplitBytes(Buffer.from(match, "utf8"), () => process.exit(0));
+  return;
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      for (const rgBinary of [mockRgPath, null] as const) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary,
+        });
+        const findTool = tools.find((t) => t.name === "find_files")!;
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+        const findRes = await findTool.execute("utf8-find", {} as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        const findLines = findText.split("\n");
+        expect(findLines).toContain(utf8File);
+        expect(findLines).toContain(leadSpaceFile);
+        expect(findLines).toContain(trailSpaceFile);
+        expect(findText).not.toContain("\uFFFD");
+
+        const grepRes = await grepTool.execute("utf8-grep", {
+          pattern: "MATCH",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        expect(grepText).toContain(`${utf8File}:1:café-🚀 MATCH`);
+        expect(grepText).not.toContain("\uFFFD");
+      }
+    });
+
+    it("handles escaped leading !/# and character classes in .gitignore across fallback and rg paths", async () => {
+      const workdir = makeTempDir("loupe-pi-gitignore-");
+      const binDir = makeTempDir("loupe-pi-gitignore-rg-bin-");
+      writeFileSync(
+        join(workdir, ".gitignore"),
+        [
+          "\\!literal.txt",
+          "\\#hash.txt",
+          "*.log",
+          "!keep.log",
+          "[ab].txt",
+          "[!x-z].dat",
+          "[^0-9].num",
+          "[0-2].idx",
+          "[[:digit:]].pos",
+          "[![:alpha:]].neg",
+        ].join("\n") + "\n",
+      );
+
+      const ignoredFiles = [
+        "!literal.txt",
+        "#hash.txt",
+        "drop.log",
+        "a.txt",
+        "b.txt",
+        "a.dat",
+        "a.num",
+        "1.idx",
+        "5.pos",
+        "7.neg",
+      ];
+      const keptFiles = [
+        "keep.log",
+        "c.txt",
+        "y.dat",
+        "5.num",
+        "9.idx",
+        "z.pos",
+        "k.neg",
+        "normal.txt",
+      ];
+      for (const name of [...ignoredFiles, ...keptFiles]) {
+        writeFileSync(join(workdir, name), `TAG_${name}\n`);
+      }
+
+      // Mock rg for grep_files (which receives candidateFiles filtered by walkJailedFilesAsync)
+      // and find_files (simulating rg honoring .gitignore).
+      const mockRgPath = join(binDir, "mock-rg-gitignore");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+if (args.includes("--files")) {
+  process.stdout.write(${JSON.stringify([...keptFiles, ".gitignore"].join("\n") + "\n")});
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (line.includes("TAG_")) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const rgTargets: Array<{ label: string; rgBinary: string | null }> = [
+        { label: "fallback", rgBinary: null },
+        { label: "mock-rg", rgBinary: mockRgPath },
+      ];
+      if (spawnSync("rg", ["--version"], { encoding: "utf8" }).status === 0) {
+        rgTargets.push({ label: "real-rg", rgBinary: "rg" });
+      }
+
+      for (const { label, rgBinary } of rgTargets) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary,
+        });
+        const findTool = tools.find((t) => t.name === "find_files")!;
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+        const findRes = await findTool.execute(`gi-find-${label}`, {} as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        const foundSet = new Set(findText.split("\n"));
+        for (const kept of keptFiles) {
+          expect(foundSet.has(kept)).toBe(true);
+        }
+        for (const ignored of ignoredFiles) {
+          expect(foundSet.has(ignored)).toBe(false);
+        }
+
+        const grepRes = await grepTool.execute(`gi-grep-${label}`, {
+          pattern: "TAG_",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        for (const kept of keptFiles) {
+          expect(grepText).toContain(`TAG_${kept}`);
+        }
+        for (const ignored of ignoredFiles) {
+          expect(grepText).not.toContain(`TAG_${ignored}`);
+        }
+      }
+    });
+  });
+
+  describe("usage telemetry, prompt cacheRetention, retry, fallback, and custom model overrides", () => {
+    it("emits usage trace events with tokens, cache, reasoning, cost, and durationMs", async () => {
+      const workdir = makeTempDir("loupe-pi-usage-");
+      const streamFn: StreamFn = (model) => {
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const msg: AssistantMessage = {
+            ...makeAssistantMessage(
+              model,
+              [{ type: "text", text: "looks good" }],
+              "stop",
+            ),
+            usage: {
+              input: 1_200,
+              output: 300,
+              cacheRead: 3_600,
+              cacheWrite: 400,
+              reasoning: 120,
+              totalTokens: 5_500,
+              cost: {
+                input: 0.006,
+                output: 0.004,
+                cacheRead: 0.001,
+                cacheWrite: 0.001,
+                total: 0.012,
+              },
+            },
+            durationMs: 425,
+          };
+          stream.push({ type: "start", partial: msg });
+          stream.push({ type: "done", reason: "stop", message: msg });
+        });
+        return stream;
+      };
+
+      const traceEvents: HarnessTraceEvent[] = [];
+      const harness = piHarness({ streamFn });
+      const text = await harness.review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          phase: "primary",
+          trace: (ev) => traceEvents.push(ev),
+        }),
+      );
+
+      expect(text).toBe("looks good");
+      const usageEvents = traceEvents.filter(
+        (e): e is Extract<HarnessTraceEvent, { type: "usage" }> =>
+          e.type === "usage",
+      );
+      expect(usageEvents).toHaveLength(1);
+      expect(usageEvents[0]).toMatchObject({
+        type: "usage",
+        inputTokens: 1_200,
+        outputTokens: 300,
+        cacheReadTokens: 3_600,
+        cacheWriteTokens: 400,
+        reasoningTokens: 120,
+        totalTokens: 5_500,
+        costUsd: 0.012,
+        durationMs: 425,
+        turns: 1,
+        phase: "primary",
+      });
+    });
+
+    it("forwards explicit cacheRetention option (defaulting to short)", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-ret-");
+      const seenRetentions: Array<SimpleStreamOptions["cacheRetention"]> = [];
+      const streamFn: StreamFn = (model, _ctx, streamOpts) => {
+        seenRetentions.push(streamOpts?.cacheRetention);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const msg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: msg });
+          stream.push({ type: "done", reason: "stop", message: msg });
+        });
+        return stream;
+      };
+
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, { agentic: false }),
+      );
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      );
+      await piHarness({ streamFn, cacheRetention: "none" }).review(
+        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      );
+
+      expect(seenRetentions).toEqual(["short", "long", "none"]);
+    });
+
+    it("retries transient 429/503 errors with bounded retries and fails fast on non-retryable 400", async () => {
+      const workdir = makeTempDir("loupe-pi-retry-");
+      let attempts = 0;
+
+      const flakyStreamFn: StreamFn = (model) => {
+        attempts += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (attempts <= 2) {
+            const errMsg = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              attempts === 1
+                ? "HTTP 429 Too Many Requests"
+                : "HTTP 503 Service temporarily unavailable",
+            );
+            stream.push({ type: "start", partial: errMsg });
+            stream.push({ type: "error", reason: "error", error: errMsg });
+            return;
+          }
+          const okMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "recovered after retries" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: okMsg });
+          stream.push({ type: "done", reason: "stop", message: okMsg });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn: flakyStreamFn,
+        maxTurnRetries: 2,
+        retryBaseDelayMs: 1,
+      }).review(makeHarnessContext(workdir, { agentic: false }));
+      expect(res).toBe("recovered after retries");
+      expect(attempts).toBe(3);
+
+      // Non-retryable 400 fails immediately on attempt 1 without retrying.
+      let badReqAttempts = 0;
+      const badReqStreamFn: StreamFn = (model) => {
+        badReqAttempts += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const errMsg = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "HTTP 400 invalid schema parameter",
+          );
+          stream.push({ type: "error", reason: "error", error: errMsg });
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({
+          streamFn: badReqStreamFn,
+          maxTurnRetries: 3,
+          retryBaseDelayMs: 1,
+        }).review(makeHarnessContext(workdir, { agentic: false })),
+      ).rejects.toThrow(/400 invalid schema/i);
+      expect(badReqAttempts).toBe(1);
+    });
+
+    it("switches monotonically to fallbackModels on quota error or exhausted transient retries and sticks on subsequent turns", async () => {
+      const workdir = makeTempDir("loupe-pi-fallback-");
+      writeFileSync(join(workdir, "x.ts"), "export const x = 1;\n");
+
+      const seenModels: string[] = [];
+      let call = 0;
+      const streamFn: StreamFn = (model) => {
+        call += 1;
+        seenModels.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (call === 1) {
+            // Primary fails with quota (non-retryable on primary -> immediate fallback).
+            const quotaErr = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 Payment Required: insufficient balance",
+            );
+            stream.push({ type: "error", reason: "error", error: quotaErr });
+            return;
+          }
+          if (call === 2) {
+            // Fallback model issues a tool call on turn 1.
+            const toolMsg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "fb-call-1",
+                  name: "read_file",
+                  arguments: { path: "x.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: toolMsg });
+            stream.push({ type: "done", reason: "toolUse", message: toolMsg });
+            return;
+          }
+          // Turn 2 should stay on the fallback model rather than reverting to primary.
+          const finalMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "fallback succeeded" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const traceEvents: HarnessTraceEvent[] = [];
+      const res = await piHarness({
+        streamFn,
+        maxTurnRetries: 1,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-primary-secret-1234",
+            OPENAI_API_KEY: "sk-openai-fallback-secret-5678",
+          },
+          trace: (ev) => traceEvents.push(ev),
+        }),
+      );
+
+      expect(res).toBe("fallback succeeded");
+      expect(seenModels).toEqual([
+        "anthropic/claude-opus-4-6",
+        "openai/gpt-5.4",
+        "openai/gpt-5.4",
+      ]);
+      const doneEvent = traceEvents.find((e) => e.type === "done");
+      expect(doneEvent?.model).toBe("openai/gpt-5.4");
+    });
+
+    it("falls back to next model after exhausting transient per-turn retries", async () => {
+      const workdir = makeTempDir("loupe-pi-fallback-transient-");
+      const seenModels: string[] = [];
+
+      const streamFn: StreamFn = (model) => {
+        seenModels.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 503 Service temporarily unavailable",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "served by fallback after 503" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        maxTurnRetries: 1,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+        }),
+      );
+
+      expect(res).toBe("served by fallback after 503");
+      // 1 initial attempt + 1 transient retry on primary, then switch to fallback.
+      expect(seenModels).toEqual([
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-opus-4-6",
+        "openai/gpt-5.4",
+      ]);
+    });
+
+    it("supports custom contextWindow and maxTokens overrides in whipConfig", () => {
+      const customWhip: WhipConfig = {
+        ...sampleWhipConfig,
+        contextWindow: 256_000,
+        maxTokens: 32_768,
+        modelOverrides: {
+          "moonshotai/kimi-k3.1-pro": {
+            contextWindow: 512_000,
+            maxTokens: 65_536,
+          },
+          "anthropic/claude-future-9": {
+            contextWindow: 1_000_000,
+            maxTokens: 128_000,
+          },
+        },
+      };
+
+      const specific = resolvePiModel("moonshotai/kimi-k3.1-pro", {
+        env: { INFERENCE_API_KEY: "sk-inf-test" },
+        whipConfig: customWhip,
+      });
+      expect(specific.model.contextWindow).toBe(512_000);
+      expect(specific.model.maxTokens).toBe(65_536);
+
+      const providerDefault = resolvePiModel("glm-5.3-flash", {
+        env: { INFERENCE_API_KEY: "sk-inf-test" },
+        whipConfig: customWhip,
+      });
+      expect(providerDefault.model.contextWindow).toBe(256_000);
+      expect(providerDefault.model.maxTokens).toBe(32_768);
+
+      const newBuiltin = resolvePiModel("anthropic/claude-future-9", {
+        env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+        whipConfig: customWhip,
+      });
+      expect(newBuiltin.model.contextWindow).toBe(1_000_000);
+      expect(newBuiltin.model.maxTokens).toBe(128_000);
+    });
   });
 });
