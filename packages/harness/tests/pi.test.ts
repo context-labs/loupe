@@ -635,6 +635,16 @@ describe("pi-tools gating and execution", () => {
     expect(readFileSync(join(workdir, "src", "new.ts"), "utf8")).toBe(
       "export const value = 42;\n",
     );
+
+    // Replacement tokens ($&, $', $$, $`) must be inserted literally.
+    await byName.get("edit_file")?.execute("t9", {
+      path: "src/new.ts",
+      oldText: "value = 42",
+      newText: "pattern = '$& $$ $`' + \"$'\"",
+    } as never);
+    expect(readFileSync(join(workdir, "src", "new.ts"), "utf8")).toBe(
+      "export const pattern = '$& $$ $`' + \"$'\";\n",
+    );
   });
 
   it("blocks repository diff drivers and textconv filters in git_inspect", async () => {
