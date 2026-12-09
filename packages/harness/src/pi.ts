@@ -1,4 +1,6 @@
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import {
   Agent,
@@ -341,10 +343,21 @@ export function resolvePiModel(
   );
 }
 
-function createAuthContext(ctxEnv: Record<string, string>): AuthContext {
+function expandHomePath(filePath: string): string {
+  if (filePath === "~") return homedir();
+  if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
+    return join(homedir(), filePath.slice(2));
+  }
+  return filePath;
+}
+
+export function createPiAuthContext(
+  ctxEnv: Record<string, string>,
+): AuthContext {
   return {
     env: (name) => Promise.resolve(lookupEnvValue(name, ctxEnv)),
-    fileExists: (path) => Promise.resolve(existsSync(path)),
+    fileExists: (filePath) =>
+      Promise.resolve(existsSync(expandHomePath(filePath))),
   };
 }
 
@@ -352,7 +365,7 @@ function createDefaultStreamFn(
   resolved: ResolvedPiModel,
   ctxEnv: Record<string, string>,
 ): StreamFn {
-  const models = builtinModels({ authContext: createAuthContext(ctxEnv) });
+  const models = builtinModels({ authContext: createPiAuthContext(ctxEnv) });
   if (resolved.customProvider) {
     const cp = resolved.customProvider;
     models.setProvider(

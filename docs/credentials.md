@@ -1,8 +1,9 @@
 # Credentials
 
 loupe resolves the secrets a harness needs through an ordered **provider chain**;
-the first provider to return a value for a key wins. Resolved values are injected
-into the harness subprocess env.
+the first provider to return a value for a key wins. Resolved values are
+supplied to the harness runtime (injected into the subprocess env for `whip`,
+`claude`, and `codex`, or passed directly in-process to `pi`).
 
 ## Providers
 
