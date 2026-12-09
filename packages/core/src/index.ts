@@ -1780,11 +1780,13 @@ async function produceReviewCore(input: {
       counts.salvagedFindings += salvaged.length;
       counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
       const validated = validateFindings(inScope, files);
-      // Headless runs cannot execute repro commands against the tree; never
-      // surface model-fabricated proof blocks from a diff-only pass.
-      const sanitizedInline = ranAgentic
-        ? validated.inline
-        : validated.inline.map(({ proof: _proof, ...rest }) => rest);
+      const hasShell = req.harness.capabilities?.shell !== false;
+      // Headless or no-shell runs cannot execute repro commands against the tree;
+      // never surface model-fabricated proof blocks from those passes.
+      const sanitizedInline =
+        ranAgentic && hasShell
+          ? validated.inline
+          : validated.inline.map(({ proof: _proof, ...rest }) => rest);
       const inline = sanitizedInline.filter((f) => keep.has(f.severity));
       counts.profileDropped += sanitizedInline.length - inline.length;
       return {
@@ -2158,6 +2160,7 @@ async function verifyInline(
           userPrompt: buildVerifyUserPrompt(findings, files, {
             cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
             diffPath: verifyAgentic ? opts.diffPath : undefined,
+            shell: hasShell,
             typeCheck: opts.typeCheck,
             formalVerification: opts.formalVerification,
             precedents: opts.precedents,

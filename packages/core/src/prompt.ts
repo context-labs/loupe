@@ -633,6 +633,7 @@ export function buildVerifyUserPrompt(
   opts?: {
     cwdSubdir?: string;
     diffPath?: string;
+    shell?: boolean;
     typeCheck?: string;
     typeCheckReport?: string;
     formalVerification?: string;
@@ -694,6 +695,7 @@ export function buildVerifyUserPrompt(
     ? 'For kept findings without a Suggested replacement, include a synthesized "suggestion" (and "startLine" for multi-line same-hunk replacements) if there is an exact, self-contained single-file fix within the diff hunk.'
     : "";
   const proofHint =
+    opts?.shell !== false &&
     opts?.diffPath &&
     findings.some((f) => f.severity === "blocker" || f.severity === "warning")
       ? 'For kept blockers or warnings confirmed with a fast read-only/ephemeral command or targeted test (without mutating tracked files), attach "proof": { "command", "output" }.'
