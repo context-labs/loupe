@@ -33,11 +33,10 @@ import {
 } from "./trace";
 
 const PROVIDER_ENV_KEYS: Record<string, readonly string[]> = {
-  anthropic: [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_OAUTH_TOKEN",
-  ],
+  // ANTHROPIC_AUTH_TOKEN is intentionally excluded from apiKey lookup: pi-ai
+  // maps it to `Authorization: Bearer` via native provider auth rather than
+  // `x-api-key`. It stays forwarded via EXTRA_CREDENTIAL_KEYS.
+  anthropic: ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
   openai: ["OPENAI_API_KEY"],
   google: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
   openrouter: ["OPENROUTER_API_KEY"],
@@ -57,6 +56,7 @@ const PROVIDER_ENV_KEYS: Record<string, readonly string[]> = {
 };
 
 const EXTRA_CREDENTIAL_KEYS = [
+  "ANTHROPIC_AUTH_TOKEN",
   "AWS_ACCESS_KEY_ID",
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN",
@@ -138,6 +138,15 @@ function resolveProviderApiKey(
   providerId: string,
   ctxEnv: Record<string, string>,
 ): string | undefined {
+  // pi-ai maps ANTHROPIC_AUTH_TOKEN to `Authorization: Bearer` with higher
+  // priority than API keys; returning undefined lets pi-ai's auth context
+  // construct the bearer header instead of sending an x-api-key header.
+  if (
+    providerId === "anthropic" &&
+    lookupEnvValue("ANTHROPIC_AUTH_TOKEN", ctxEnv)
+  ) {
+    return undefined;
+  }
   const keys = PROVIDER_ENV_KEYS[providerId];
   if (!keys) return undefined;
   for (const key of keys) {
@@ -234,7 +243,10 @@ function pickDefaultBuiltinSpec(ctxEnv: Record<string, string>): {
   readonly provider: string;
   readonly modelId: string;
 } {
-  if (resolveProviderApiKey("anthropic", ctxEnv)) {
+  if (
+    resolveProviderApiKey("anthropic", ctxEnv) ||
+    lookupEnvValue("ANTHROPIC_AUTH_TOKEN", ctxEnv)
+  ) {
     return { provider: "anthropic", modelId: "claude-opus-4-6" };
   }
   if (resolveProviderApiKey("openai", ctxEnv)) {
@@ -424,6 +436,43 @@ function extractToolResultText(result: unknown): string | undefined {
     }
   }
   return serializeBounded(result);
+}
+
+function createStreamingRedactor(secrets: readonly string[]): {
+  push(chunk: string): string;
+  flush(): string;
+} {
+  const active = secrets
+    .filter((s) => s.length >= MIN_SECRET_LENGTH)
+    .sort((a, b) => b.length - a.length);
+  const maxLen = active[0]?.length ?? 0;
+  const tailKeep = maxLen > 1 ? maxLen - 1 : 0;
+  let pending = "";
+
+  return {
+    push(chunk: string): string {
+      if (!chunk) return "";
+      if (tailKeep === 0) return chunk;
+      pending += chunk;
+      if (pending.length <= tailKeep) {
+        return "";
+      }
+      pending = redactSecrets(pending, active);
+      if (pending.length <= tailKeep) {
+        return "";
+      }
+      const emitLen = pending.length - tailKeep;
+      const safe = pending.slice(0, emitLen);
+      pending = pending.slice(emitLen);
+      return safe;
+    },
+    flush(): string {
+      if (!pending) return "";
+      const final = redactSecrets(pending, active);
+      pending = "";
+      return final;
+    },
+  };
 }
 
 function extractAssistantText(message: AssistantMessage): string {
@@ -617,19 +666,42 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       wallTimer.unref?.();
       resetIdleTimer();
 
+      const thinkingRedactor = createStreamingRedactor(secrets);
+      const textRedactor = createStreamingRedactor(secrets);
+
+      const flushStreamingRedactors = (): void => {
+        const trailingThinking = thinkingRedactor.flush();
+        if (trailingThinking) {
+          emit({ type: "reasoning", delta: trailingThinking });
+        }
+        const trailingText = textRedactor.flush();
+        if (trailingText) {
+          emit({ type: "text", delta: trailingText });
+        }
+      };
+
       const unsubscribe = agent.subscribe((event: AgentEvent) => {
         resetIdleTimer();
         switch (event.type) {
           case "message_update": {
             const sub = event.assistantMessageEvent;
             if (sub.type === "thinking_delta" && sub.delta) {
-              emit({ type: "reasoning", delta: sub.delta });
+              const safe = thinkingRedactor.push(sub.delta);
+              if (safe) emit({ type: "reasoning", delta: safe });
+            } else if (sub.type === "thinking_end") {
+              const tail = thinkingRedactor.flush();
+              if (tail) emit({ type: "reasoning", delta: tail });
             } else if (sub.type === "text_delta" && sub.delta) {
-              emit({ type: "text", delta: sub.delta });
+              const safe = textRedactor.push(sub.delta);
+              if (safe) emit({ type: "text", delta: safe });
+            } else if (sub.type === "text_end") {
+              const tail = textRedactor.flush();
+              if (tail) emit({ type: "text", delta: tail });
             }
             break;
           }
           case "tool_execution_start": {
+            flushStreamingRedactors();
             const serializedArgs = serializeBounded(event.args);
             log.info("tool call", {
               name: event.toolName,
@@ -657,6 +729,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             break;
           }
           case "turn_end": {
+            flushStreamingRedactors();
             if (event.message.role === "assistant") {
               finalAssistant = event.message;
             }
@@ -698,6 +771,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         emitErrorOnce(scrubbed);
         throw new HarnessError(scrubbed, classifyHarnessError(scrubbed));
       } finally {
+        flushStreamingRedactors();
         clearTimers();
         unsubscribe();
       }
@@ -733,6 +807,13 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         const scrubbed = redactSecrets(rawErr, secrets);
         emitErrorOnce(scrubbed);
         throw new HarnessError(scrubbed, "unknown");
+      }
+
+      if (finalAssistant.stopReason === "length") {
+        const msg =
+          "pi response was truncated at the model output token limit (stopReason=length)";
+        emitErrorOnce(msg);
+        throw new HarnessError(msg, "unknown");
       }
 
       if (maxTurnsExceeded) {

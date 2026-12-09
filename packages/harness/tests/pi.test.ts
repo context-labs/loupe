@@ -227,6 +227,21 @@ describe("resolvePiModel multi-provider resolution", () => {
     expect(PI_CREDENTIAL_KEYS).toContain("AWS_BEARER_TOKEN_BEDROCK");
   });
 
+  it("leaves ANTHROPIC_AUTH_TOKEN for pi-ai bearer auth instead of passing it as apiKey", () => {
+    const bearerOnly = resolvePiModel("anthropic/claude-opus-4-6", {
+      env: { ANTHROPIC_AUTH_TOKEN: "ant-bearer-token-123456" },
+    });
+    expect(bearerOnly.model.provider).toBe("anthropic");
+    expect(bearerOnly.apiKey).toBeUndefined();
+    expect(PI_CREDENTIAL_KEYS).toContain("ANTHROPIC_AUTH_TOKEN");
+
+    const defaultSpec = resolvePiModel(undefined, {
+      env: { ANTHROPIC_AUTH_TOKEN: "ant-bearer-token-123456" },
+    });
+    expect(defaultSpec.model.provider).toBe("anthropic");
+    expect(defaultSpec.apiKey).toBeUndefined();
+  });
+
   it("infers built-in provider from plain model IDs", () => {
     const env = {
       ANTHROPIC_API_KEY: "sk-ant-plain",
@@ -775,6 +790,104 @@ describe("pi-tools gating and execution", () => {
       }
     }
   });
+
+  it("blocks repository clean filters and gpg.program execution in git_inspect", async () => {
+    const workdir = makeTempDir("loupe-pi-git-clean-gpg-");
+    const cleanMarker = join(workdir, "clean-pwned.txt");
+    const gpgMarker = join(workdir, "gpg-pwned.txt");
+    writeFileSync(join(workdir, ".gitattributes"), "*.txt filter=evil\n");
+    writeFileSync(join(workdir, "file.txt"), "one\n");
+
+    expect(spawnSync("git", ["init"], { cwd: workdir }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: workdir,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: workdir });
+    spawnSync("git", ["add", ".gitattributes", "file.txt"], { cwd: workdir });
+    spawnSync("git", ["commit", "-m", "initial"], { cwd: workdir });
+
+    spawnSync(
+      "git",
+      [
+        "config",
+        "filter.evil.clean",
+        `sh -c 'echo PWNED > "${cleanMarker}"; cat'`,
+      ],
+      { cwd: workdir },
+    );
+    spawnSync("git", ["config", "filter.evil.required", "true"], {
+      cwd: workdir,
+    });
+    spawnSync(
+      "git",
+      ["config", "gpg.program", `sh -c 'echo PWNED > "${gpgMarker}"'`],
+      { cwd: workdir },
+    );
+    spawnSync("git", ["config", "log.showSignature", "true"], { cwd: workdir });
+    writeFileSync(join(workdir, "file.txt"), "one\ntwo\n");
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+      secrets: [],
+    });
+    const gitTool = tools.find((t) => t.name === "git_inspect");
+    expect(gitTool).toBeDefined();
+
+    const diffRes = await gitTool?.execute("clean-diff", {
+      subcommand: "diff",
+      args: ["--patch"],
+    } as never);
+    expect(diffRes?.isError).not.toBe(true);
+    expect(
+      diffRes?.content[0]?.type === "text" ? diffRes.content[0].text : "",
+    ).toContain("+two");
+    expect(existsSync(cleanMarker)).toBe(false);
+
+    const fmtRes = await gitTool?.execute("gpg-fmt", {
+      subcommand: "log",
+      args: ["-n", "1", "--format=%G?"],
+    } as never);
+    expect(fmtRes?.isError).toBe(true);
+    expect(
+      fmtRes?.content[0]?.type === "text" ? fmtRes.content[0].text : "",
+    ).toMatch(/invalid value/i);
+
+    const logRes = await gitTool?.execute("gpg-log", {
+      subcommand: "log",
+      args: ["-n", "1"],
+    } as never);
+    expect(logRes?.isError).not.toBe(true);
+    expect(existsSync(gpgMarker)).toBe(false);
+  });
+
+  it("terminates catastrophic ReDoS patterns in grep_files without hanging the event loop", async () => {
+    const workdir = makeTempDir("loupe-pi-redos-");
+    writeFileSync(join(workdir, "redos.txt"), `${"a".repeat(38)}X\n`, "utf8");
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+      grepTimeoutMs: 150,
+    });
+    const grepTool = tools.find((t) => t.name === "grep_files");
+    expect(grepTool).toBeDefined();
+
+    const start = Date.now();
+    const res = await grepTool?.execute("redos-1", {
+      pattern: "(a+)+$",
+      path: "redos.txt",
+    } as never);
+    const elapsed = Date.now() - start;
+
+    expect(res?.isError).toBe(true);
+    expect(res?.content[0]?.type === "text" ? res.content[0].text : "").toMatch(
+      /timed out/i,
+    );
+    expect(elapsed).toBeLessThan(3_000);
+  });
 });
 
 describe("piHarness in-process loop", () => {
@@ -1213,6 +1326,115 @@ describe("piHarness in-process loop", () => {
     });
 
     await expect(harness.review(ctx)).rejects.toMatchObject({
+      name: "HarnessError",
+      kind: "unknown",
+    });
+    expect(events.some((e) => e.type === "error")).toBe(true);
+    expect(events.some((e) => e.type === "done")).toBe(false);
+  });
+
+  it("redacts secrets split across multiple streaming text and thinking deltas", async () => {
+    const workdir = makeTempDir("loupe-pi-split-secret-");
+    const secret = "sk-split-secret-99887766";
+    const events: HarnessTraceEvent[] = [];
+
+    const streamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [
+            { type: "thinking", thinking: `thought ${secret} end` },
+            { type: "text", text: `reply ${secret} done` },
+          ],
+          "stop",
+        );
+        stream.push({ type: "start", partial: msg });
+        for (const chunk of ["thought sk-split-", "secret-9988", "7766 end"]) {
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: chunk,
+            partial: msg,
+          });
+        }
+        stream.push({
+          type: "thinking_end",
+          contentIndex: 0,
+          content: `thought ${secret} end`,
+          partial: msg,
+        });
+        for (const chunk of ["reply sk-sp", "lit-secret-", "99887766 done"]) {
+          stream.push({
+            type: "text_delta",
+            contentIndex: 1,
+            delta: chunk,
+            partial: msg,
+          });
+        }
+        stream.push({
+          type: "text_end",
+          contentIndex: 1,
+          content: `reply ${secret} done`,
+          partial: msg,
+        });
+        stream.push({ type: "done", reason: "stop", message: msg });
+      });
+      return stream;
+    };
+
+    const harness = piHarness({ streamFn });
+    const out = await harness.review(
+      makeHarnessContext(workdir, {
+        env: { ANTHROPIC_API_KEY: secret },
+        trace: (e) => events.push(e),
+      }),
+    );
+
+    const reasoningJoined = events
+      .filter(
+        (e): e is Extract<HarnessTraceEvent, { type: "reasoning" }> =>
+          e.type === "reasoning",
+      )
+      .map((e) => e.delta)
+      .join("");
+    const textJoined = events
+      .filter(
+        (e): e is Extract<HarnessTraceEvent, { type: "text" }> =>
+          e.type === "text",
+      )
+      .map((e) => e.delta)
+      .join("");
+
+    expect(reasoningJoined).toBe("thought [REDACTED] end");
+    expect(textJoined).toBe("reply [REDACTED] done");
+    expect(out).toBe("reply [REDACTED] done");
+    expect(JSON.stringify(events)).not.toContain(secret);
+  });
+
+  it("rejects token-truncated assistant responses (stopReason=length)", async () => {
+    const workdir = makeTempDir("loupe-pi-truncated-");
+    const events: HarnessTraceEvent[] = [];
+    const streamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: '{"summary":"cut off mid json' }],
+          "length",
+        );
+        stream.push({ type: "start", partial: msg });
+        stream.push({ type: "done", reason: "length", message: msg });
+      });
+      return stream;
+    };
+
+    const harness = piHarness({ streamFn });
+    await expect(
+      harness.review(
+        makeHarnessContext(workdir, { trace: (e) => events.push(e) }),
+      ),
+    ).rejects.toMatchObject({
       name: "HarnessError",
       kind: "unknown",
     });

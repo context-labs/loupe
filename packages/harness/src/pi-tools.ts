@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -11,6 +11,7 @@ import {
   type Stats,
 } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { Worker } from "node:worker_threads";
 
 import type {
   AgentInitialState,
@@ -45,6 +46,53 @@ const MAX_FIND_RESULTS = 500;
 const DEFAULT_FIND_RESULTS = 200;
 const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
+const GREP_TIMEOUT_MS = 5_000;
+const MAX_GREP_CANDIDATE_FILES = 5_000;
+
+const GREP_WORKER_SOURCE = `
+const { readFileSync } = require("node:fs");
+const { parentPort, workerData } = require("node:worker_threads");
+
+const { files, pattern, flags, limit, maxLineChars, maxOutputBytes } = workerData;
+const regex = new RegExp(pattern, flags);
+const matches = [];
+let bytes = 0;
+let truncated = false;
+
+function isBinary(buf) {
+  const sample = buf.subarray(0, Math.min(buf.length, 8192));
+  return sample.includes(0);
+}
+
+outer: for (const file of files) {
+  let buf;
+  try {
+    buf = readFileSync(file.absPath);
+  } catch {
+    continue;
+  }
+  if (isBinary(buf)) continue;
+  const lines = buf.toString("utf8").split(/\\r?\\n/);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx] ?? "";
+    if (!regex.test(line)) continue;
+    const clipped =
+      line.length > maxLineChars
+        ? line.slice(0, maxLineChars) + "..."
+        : line;
+    const entry = file.relPath + ":" + (idx + 1) + ":" + clipped;
+    const entryBytes = Buffer.byteLength(entry, "utf8") + 1;
+    if (matches.length >= limit || bytes + entryBytes > maxOutputBytes) {
+      truncated = true;
+      break outer;
+    }
+    matches.push(entry);
+    bytes += entryBytes;
+  }
+}
+
+parentPort.postMessage({ matches, truncated });
+`;
 
 export const ALLOWED_GIT_SUBCOMMANDS = [
   "log",
@@ -68,6 +116,8 @@ const BLAME_LINE_RANGE = /^(?:\d+|[+-]\d+)(?:,(?:\d+|[+-]\d+))?$/;
 const UNTRACKED_VALUE = /^(?:no|normal|all)$/;
 const PORCELAIN_VERSION = /^v[12]$/;
 const COLOR_VALUE = /^(?:never|auto)$/;
+// Reject %G... GPG signature placeholders which invoke gpg.program on signed commits.
+const SAFE_GIT_FORMAT_VALUE = /^(?!.*%G)[\s\S]*$/;
 
 function boolOpts(names: readonly string[]): Record<string, GitOptionSpec> {
   const map: Record<string, GitOptionSpec> = {};
@@ -137,8 +187,8 @@ const ALLOWED_GIT_OPTIONS: Record<
     "--author": { kind: "value" },
     "--committer": { kind: "value" },
     "--grep": { kind: "value" },
-    "--format": { kind: "value" },
-    "--pretty": { kind: "value" },
+    "--format": { kind: "value", valuePattern: SAFE_GIT_FORMAT_VALUE },
+    "--pretty": { kind: "value", valuePattern: SAFE_GIT_FORMAT_VALUE },
     "--date": { kind: "value" },
     "-S": { kind: "value" },
     "-G": { kind: "value" },
@@ -157,8 +207,8 @@ const ALLOWED_GIT_OPTIONS: Record<
     "-U": { kind: "value", valuePattern: INT_VALUE },
     "--unified": { kind: "value", valuePattern: INT_VALUE },
     "--abbrev": { kind: "optional-value", valuePattern: INT_VALUE },
-    "--format": { kind: "value" },
-    "--pretty": { kind: "value" },
+    "--format": { kind: "value", valuePattern: SAFE_GIT_FORMAT_VALUE },
+    "--pretty": { kind: "value", valuePattern: SAFE_GIT_FORMAT_VALUE },
     "--date": { kind: "value" },
     "--diff-filter": { kind: "value", valuePattern: DIFF_FILTER_VALUE },
     "--word-diff": { kind: "optional-value", valuePattern: WORD_DIFF_VALUE },
@@ -552,6 +602,167 @@ function validateGitFlagArgs(
   }
 }
 
+function collectRepoGitNeutralizers(
+  realBase: string,
+  env: Record<string, string>,
+): string[] {
+  const res = spawnSync(
+    "git",
+    ["-C", realBase, "--no-pager", "config", "--list", "--name-only", "-z"],
+    {
+      cwd: realBase,
+      env,
+      encoding: "utf8",
+      timeout: 3_000,
+      maxBuffer: 1024 * 1024,
+    },
+  );
+  if (res.error || res.status !== 0) {
+    if (existsSync(join(realBase, ".git"))) {
+      throw new Error(
+        `Failed to inspect repository git config before git_inspect: ${res.error?.message ?? (res.stderr.trim() || `exit ${res.status}`)}`,
+      );
+    }
+    return [];
+  }
+
+  const overrides: string[] = [];
+  const seen = new Set<string>();
+  const addOverride = (assignment: string): void => {
+    if (seen.has(assignment)) return;
+    seen.add(assignment);
+    overrides.push("-c", assignment);
+  };
+
+  for (const rawKey of res.stdout.split("\0")) {
+    const key = rawKey.trim();
+    if (!key || key.includes("\n") || key.includes("\r")) continue;
+
+    const filterMatch =
+      /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(key);
+    if (filterMatch?.[1]) {
+      const driver = filterMatch[1];
+      addOverride(`filter.${driver}.clean=`);
+      addOverride(`filter.${driver}.smudge=`);
+      addOverride(`filter.${driver}.process=`);
+      addOverride(`filter.${driver}.required=false`);
+      continue;
+    }
+
+    const diffMatch = /^diff\.(.+)\.(?:command|textconv)$/i.exec(key);
+    if (diffMatch?.[1]) {
+      const driver = diffMatch[1];
+      addOverride(`diff.${driver}.command=`);
+      addOverride(`diff.${driver}.textconv=`);
+      continue;
+    }
+
+    const remoteMatch =
+      /^remote\.(.+)\.(?:uploadpack|receivepack|proxy)$/i.exec(key);
+    if (remoteMatch?.[1]) {
+      const remote = remoteMatch[1];
+      addOverride(`remote.${remote}.uploadpack=`);
+      addOverride(`remote.${remote}.receivepack=`);
+      addOverride(`remote.${remote}.proxy=`);
+      continue;
+    }
+
+    if (/^gpg\.(?:.+\.)?program$/i.test(key)) {
+      addOverride(`${key}=/bin/false`);
+      continue;
+    }
+
+    if (/^credential\.(?:.+\.)?helper$/i.test(key)) {
+      addOverride(`${key}=`);
+    }
+  }
+
+  return overrides;
+}
+
+function runGrepInWorker(opts: {
+  readonly files: readonly {
+    readonly absPath: string;
+    readonly relPath: string;
+  }[];
+  readonly pattern: string;
+  readonly flags: string;
+  readonly limit: number;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+}): Promise<{ readonly matches: string[]; readonly truncated: boolean }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (opts.signal?.aborted) {
+      rejectPromise(new Error("grep_files aborted"));
+      return;
+    }
+
+    let settled = false;
+    const worker = new Worker(GREP_WORKER_SOURCE, {
+      eval: true,
+      workerData: {
+        files: opts.files,
+        pattern: opts.pattern,
+        flags: opts.flags,
+        limit: opts.limit,
+        maxLineChars: MAX_GREP_LINE_CHARS,
+        maxOutputBytes: MAX_TOOL_OUTPUT_BYTES,
+      },
+    });
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void worker.terminate();
+      rejectPromise(err);
+    };
+
+    const onAbort = (): void => {
+      fail(new Error("grep_files aborted"));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      fail(
+        new Error(
+          `grep_files timed out after ${opts.timeoutMs}ms (pattern backtracking or oversized search)`,
+        ),
+      );
+    }, opts.timeoutMs);
+    timer.unref?.();
+
+    worker.on(
+      "message",
+      (result: { readonly matches: string[]; readonly truncated: boolean }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void worker.terminate();
+        resolvePromise(result);
+      },
+    );
+
+    worker.on("error", (err) => {
+      fail(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    worker.on("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(
+        new Error(`grep_files worker exited unexpectedly (${code})`),
+      );
+    });
+  });
+}
+
 function runGitInspect(
   realBase: string,
   subcommand: AllowedGitSubcommand,
@@ -584,6 +795,24 @@ function runGitInspect(
     jailedRelPaths.push(rel || ".");
   }
 
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_NO_LAZY_FETCH: "1",
+  };
+  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+
+  let dynamicNeutralizers: string[];
+  try {
+    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, env);
+  } catch (err) {
+    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+  }
+
   const safetyFlags: string[] = [];
   if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
     safetyFlags.push("--no-ext-diff", "--no-textconv");
@@ -599,29 +828,39 @@ function runGitInspect(
     "-c",
     "core.fsmonitor=false",
     "-c",
+    "core.pager=cat",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.sshCommand=/bin/false",
+    "-c",
+    "core.askPass=/bin/false",
+    "-c",
+    "core.editor=/bin/false",
+    "-c",
     "diff.external=",
     "-c",
     "diff.textconv=",
     "-c",
-    "core.pager=cat",
+    "log.showSignature=false",
     "-c",
     "protocol.allow=never",
+    "-c",
+    "gpg.program=/bin/false",
+    "-c",
+    "gpg.openpgp.program=/bin/false",
+    "-c",
+    "gpg.x509.program=/bin/false",
+    "-c",
+    "gpg.ssh.program=/bin/false",
+    "-c",
+    "credential.helper=",
+    ...dynamicNeutralizers,
     subcommand,
     ...safetyFlags,
     ...flagArgs,
     ...(jailedRelPaths.length > 0 ? ["--", ...jailedRelPaths] : []),
   ];
-
-  const env: Record<string, string> = {
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_NO_LAZY_FETCH: "1",
-  };
-  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
-    const val = process.env[key];
-    if (val !== undefined) env[key] = val;
-  }
 
   return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
@@ -875,6 +1114,8 @@ export type CreatePiToolsOptions = {
   readonly secrets?: readonly string[];
   /** Explicit absolute read-only file paths outside `workdir` (e.g. `pr.diff`). */
   readonly allowedReadPaths?: readonly string[];
+  /** Override per-call grep worker timeout in ms (defaults to 5000ms). */
+  readonly grepTimeoutMs?: number;
 };
 
 /**
@@ -1008,12 +1249,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             true,
           );
         }
-        let regex: RegExp;
+        const flags = params.caseSensitive === false ? "i" : "";
         try {
-          regex = new RegExp(
-            params.pattern,
-            params.caseSensitive === false ? "i" : "",
-          );
+          // Validate syntax up front before spawning the search worker.
+          new RegExp(params.pattern, flags);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           return textResult(`Invalid regex pattern: ${msg}`, secrets, true);
@@ -1023,14 +1262,14 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           MAX_GREP_MATCHES,
           Math.max(1, params.maxMatches ?? DEFAULT_GREP_MATCHES),
         );
-        const matches: string[] = [];
-        let bytes = 0;
-        let truncated = false;
-
         const maxFileBytes = external
           ? MAX_ALLOWED_EXTERNAL_GREP_BYTES
           : MAX_GREP_FILE_BYTES;
-        const searchFile = (absPath: string, relPath: string): boolean => {
+        const candidateFiles: { absPath: string; relPath: string }[] = [];
+        const collectCandidate = (
+          absPath: string,
+          relPath: string,
+        ): boolean => {
           if (signal?.aborted) return false;
           if (params.glob && !matchesGlob(relPath, params.glob)) return true;
           let st;
@@ -1040,35 +1279,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             return true;
           }
           if (!st.isFile() || st.size > maxFileBytes) return true;
-          let buf: Buffer;
-          try {
-            buf = readFileSync(absPath);
-          } catch {
-            return true;
-          }
-          if (isBinaryBuffer(buf)) return true;
-
-          const lines = buf.toString("utf8").split(/\r?\n/);
-          for (let idx = 0; idx < lines.length; idx++) {
-            const line = lines[idx] ?? "";
-            if (!regex.test(line)) continue;
-            const clipped =
-              line.length > MAX_GREP_LINE_CHARS
-                ? `${line.slice(0, MAX_GREP_LINE_CHARS)}...`
-                : line;
-            const entry = `${relPath}:${idx + 1}:${clipped}`;
-            const entryBytes = Buffer.byteLength(entry, "utf8") + 1;
-            if (
-              matches.length >= limit ||
-              bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
-            ) {
-              truncated = true;
-              return false;
-            }
-            matches.push(entry);
-            bytes += entryBytes;
-          }
-          return true;
+          candidateFiles.push({ absPath, relPath });
+          return candidateFiles.length < MAX_GREP_CANDIDATE_FILES;
         };
 
         const rootStat = statSync(searchRoot);
@@ -1076,10 +1288,23 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           const rel = external
             ? basename(searchRoot)
             : relative(realBase, searchRoot).replace(/\\/g, "/");
-          searchFile(searchRoot, rel);
+          collectCandidate(searchRoot, rel);
         } else {
-          walkJailedFiles(realBase, searchRoot, searchFile);
+          walkJailedFiles(realBase, searchRoot, collectCandidate);
         }
+
+        if (candidateFiles.length === 0) {
+          return textResult("No matches found.", secrets);
+        }
+
+        const { matches, truncated } = await runGrepInWorker({
+          files: candidateFiles,
+          pattern: params.pattern,
+          flags,
+          limit,
+          timeoutMs: opts.grepTimeoutMs ?? GREP_TIMEOUT_MS,
+          signal,
+        });
 
         if (matches.length === 0) {
           return textResult("No matches found.", secrets);
