@@ -1006,6 +1006,34 @@ export async function runReviews(
                 });
               }
 
+              const keptInlineSet = new Set(inline);
+              const suppressedFindings = producedReview.inline.filter(
+                (f) => !keptInlineSet.has(f),
+              );
+
+              const isResolvedMidRun = (
+                entry: PublishedFindingRecord,
+              ): boolean => {
+                if (!publishResolved || publishResolved.length === 0) {
+                  return false;
+                }
+                if (
+                  entry.url &&
+                  publishResolved.some((r) => r.url === entry.url)
+                ) {
+                  return true;
+                }
+                return isDismissedFinding(
+                  {
+                    ...entry.finding,
+                    ...(entry.fingerprint
+                      ? { fingerprint: entry.fingerprint }
+                      : {}),
+                  },
+                  publishResolved,
+                );
+              };
+
               let anyUpgradedToBlocker = false;
               const knownPaths = [...producedReview.headPaths];
               for (const upgrade of upgrades) {
@@ -1013,6 +1041,17 @@ export async function runReviews(
                   upgrade.existing.commentId === undefined ||
                   typeof sharedOctokit.pulls?.updateReviewComment !== "function"
                 ) {
+                  continue;
+                }
+                if (isResolvedMidRun(upgrade.existing)) {
+                  logger.info(
+                    "Skipping streaming upgrade for thread resolved mid-run",
+                    {
+                      reviewer: label,
+                      commentId: upgrade.existing.commentId,
+                      path: upgrade.upgraded.path,
+                    },
+                  );
                   continue;
                 }
                 const upgradedBody = formatInlineComment(
@@ -1076,6 +1115,39 @@ export async function runReviews(
                 }
               }
 
+              const ensureUpgradeRequestChanges =
+                async (): Promise<boolean> => {
+                  if (
+                    !anyUpgradedToBlocker ||
+                    dedupState.requestedChangesSubmitted ||
+                    typeof sharedOctokit.pulls?.createReview !== "function"
+                  ) {
+                    return false;
+                  }
+                  try {
+                    const sent = await submitRequestChangesReview(
+                      sharedOctokit,
+                      ref,
+                      producedReview.headSha,
+                      makeMarker(label, producedReview.headSha),
+                      logger,
+                    );
+                    if (sent) {
+                      dedupState.requestedChangesSubmitted = true;
+                    }
+                    return sent;
+                  } catch (err: unknown) {
+                    logger.warn(
+                      "Could not submit REQUEST_CHANGES after in-place blocker upgrade",
+                      {
+                        reviewer: label,
+                        error: err instanceof Error ? err.message : String(err),
+                      },
+                    );
+                    return false;
+                  }
+                };
+
               const diagnostics: ReviewDiagnostics = {
                 ...producedReview.diagnostics,
                 crossReviewerDropped: suppressed,
@@ -1089,6 +1161,9 @@ export async function runReviews(
               const publishInput: RunInput = {
                 ...input,
                 prefetchedResolved: publishResolved,
+                ...(suppressedFindings.length > 0
+                  ? { suppressedFindings }
+                  : {}),
                 onPublishMeta: (meta) => {
                   publishMeta = meta;
                 },
@@ -1150,34 +1225,8 @@ export async function runReviews(
                 // GitHub review event to REQUEST_CHANGES. Submit a body-only
                 // REQUEST_CHANGES review if an in-place upgrade raised severity
                 // to blocker and no REQUEST_CHANGES was submitted yet for this head.
-                let upgradedRequestedChanges = false;
-                if (
-                  anyUpgradedToBlocker &&
-                  !dedupState.requestedChangesSubmitted &&
-                  typeof sharedOctokit.pulls?.createReview === "function"
-                ) {
-                  try {
-                    const sent = await submitRequestChangesReview(
-                      sharedOctokit,
-                      ref,
-                      producedReview.headSha,
-                      makeMarker(label, producedReview.headSha),
-                      logger,
-                    );
-                    if (sent) {
-                      dedupState.requestedChangesSubmitted = true;
-                      upgradedRequestedChanges = true;
-                    }
-                  } catch (err: unknown) {
-                    logger.warn(
-                      "Could not submit REQUEST_CHANGES after in-place blocker upgrade",
-                      {
-                        reviewer: label,
-                        error: err instanceof Error ? err.message : String(err),
-                      },
-                    );
-                  }
-                }
+                const requestChangesFromUpgrade =
+                  await ensureUpgradeRequestChanges();
 
                 logger.info(`[${label}] ${formatResult(result)}`);
                 finalOutcome = {
@@ -1186,14 +1235,18 @@ export async function runReviews(
                   result: {
                     ...result,
                     requestedChanges:
-                      result.requestedChanges ||
-                      anyUpgradedToBlocker ||
-                      upgradedRequestedChanges,
+                      (publishMeta
+                        ? publishMeta.requestedChanges
+                        : result.requestedChanges) || requestChangesFromUpgrade,
                     summaryBody,
                     reviewedHeadSha: producedReview.headSha,
                   },
                 };
               } catch (err: unknown) {
+                // If an earlier in-place comment edit already upgraded a peer
+                // thread to blocker, still submit REQUEST_CHANGES even though
+                // this reviewer's own publish threw.
+                await ensureUpgradeRequestChanges();
                 const reason = err instanceof Error ? err.message : String(err);
                 logger.error(`[${label}] review post failed`, {
                   error: reason,
@@ -1456,6 +1509,10 @@ export async function runReviews(
             ? (deduped.find((d) => d.reviewer === p.label)?.inline ??
               producedReview.inline)
             : producedReview.inline;
+          const keptInlineSet = new Set(inline);
+          const suppressedFindings = producedReview.inline.filter(
+            (f) => !keptInlineSet.has(f),
+          );
           const suppressed = suppressedBy.get(p.label) ?? 0;
           const diagnostics: ReviewDiagnostics = {
             ...producedReview.diagnostics,
@@ -1489,6 +1546,7 @@ export async function runReviews(
           const publishInput: RunInput = {
             ...p.input,
             prefetchedResolved: publishResolved,
+            ...(suppressedFindings.length > 0 ? { suppressedFindings } : {}),
           };
           return publishReviewPullRequest(
             publishInput,

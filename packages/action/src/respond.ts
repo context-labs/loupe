@@ -947,6 +947,28 @@ async function resolveInlineThreadContext(
 }
 
 /**
+ * Strip hidden Loupe control markers (`<!-- loupe:... -->` / `<!-- loupe-review... -->`)
+ * and reserved lifecycle confirmation prefixes (`✅ Dismissed by @...`,
+ * `✅ Verified fixed in ...`) from model-generated chat output so prompt
+ * injection in PR comments cannot forge dismissal or verification records.
+ */
+export function sanitizeChatOutput(text: string): string {
+  let out = text;
+  let prev: string;
+  do {
+    prev = out;
+    out = out.replace(/<!--\s*loupe\b[\s\S]*?-->/gi, "");
+  } while (out !== prev);
+  return out
+    .replace(
+      /^[ \t>*-]*(?:[#*_`]+[ \t]*)*✅[ \t]*(?:Dismissed by @|Verified fixed in\b).*$/gim,
+      "",
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
  * Handle an `@loupe` mention on a PR comment or inline review thread reply:
  * dispatch a command (`review` / `fix` / `dismiss` / `help`) or answer a
  * free-form question grounded in the diff (and thread context when invoked
@@ -1375,7 +1397,8 @@ export async function handleComment(
           : undefined,
       logger,
     });
-    const answer = stdout.trim() || "I couldn't produce an answer for that.";
+    const sanitized = sanitizeChatOutput(stdout);
+    const answer = sanitized || "I couldn't produce an answer for that.";
     await reply.post(answer);
   } catch (err) {
     await postFailure(reply, "answer", err, logger);

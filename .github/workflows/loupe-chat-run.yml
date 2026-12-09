@@ -306,6 +306,7 @@ jobs:
           sudo -k
       - name: Respond
         continue-on-error: true
+        # Inline review-comment payload fields above take effect once pinned to v0.24.0.
         uses: context-labs/loupe@5eb28740f76255a51965bbb04285b87d447cce34 # v0.23.0
         with:
           config: .loupe/config.json

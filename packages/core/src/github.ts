@@ -29,6 +29,7 @@ import {
 import {
   anchorLabel,
   severityRank,
+  type Concern,
   type Finding,
   type FindingProof,
   type Note,
@@ -446,6 +447,93 @@ export function changedFilesBetweenViaGit(
 }
 
 /**
+ * Parse `git diff -U0 --no-renames <base> <head>` output into a map of
+ * file path -> touched RIGHT-side line numbers. For pure deletions
+ * (`newCount === 0`), records `newStart` as the anchor line so deleting a
+ * buggy line still counts as touching that location.
+ */
+export function parseChangedLinesFromDiff(
+  diffOutput: string,
+): Map<string, Set<number>> {
+  const result = new Map<string, Set<number>>();
+  let currentPath: string | undefined;
+  for (const raw of diffOutput.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.startsWith("+++ b/")) {
+      currentPath = line.slice("+++ b/".length);
+      if (!result.has(currentPath)) result.set(currentPath, new Set());
+      continue;
+    }
+    if (line.startsWith("+++ /dev/null")) {
+      currentPath = undefined;
+      continue;
+    }
+    if (!currentPath) continue;
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (!hunk) continue;
+    const start = Number(hunk[1]);
+    const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
+    const set = result.get(currentPath);
+    if (!set) continue;
+    if (count === 0) {
+      if (start > 0) set.add(start);
+    } else {
+      for (let ln = start; ln < start + count; ln++) {
+        set.add(ln);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Compute per-file touched RIGHT-side line numbers between `base` and `head`
+ * via local git (`git diff -U0 --no-renames`). Returns `undefined` when `cwd`
+ * is not a git repo or either commit is unavailable.
+ */
+export function changedLinesBetweenViaGit(
+  cwd: string,
+  base: string,
+  head: string,
+): Map<string, Set<number>> | undefined {
+  if (!existsSync(cwd) || !GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) {
+    return undefined;
+  }
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  const runGit = (args: readonly string[]) =>
+    spawnSync("git", args, {
+      cwd,
+      env: gitEnv,
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  if (runGit(["rev-parse", "--git-dir"]).status !== 0) return undefined;
+  if (
+    runGit(["cat-file", "-e", `${base}^{commit}`]).status !== 0 ||
+    runGit(["cat-file", "-e", `${head}^{commit}`]).status !== 0
+  ) {
+    return undefined;
+  }
+  const diff = runGit(["diff", "-U0", "--no-renames", base, head]);
+  if (diff.status !== 0 || diff.error) return undefined;
+  return parseChangedLinesFromDiff(diff.stdout);
+}
+
+/** True when `line` is within `radius` lines of any line in `touchedLines`. */
+export function isLineNearTouched(
+  touchedLines: ReadonlySet<number> | undefined,
+  line: number | null | undefined,
+  radius = 3,
+): boolean {
+  if (!touchedLines || touchedLines.size === 0 || line == null) return false;
+  for (let delta = -radius; delta <= radius; delta++) {
+    if (touchedLines.has(line + delta)) return true;
+  }
+  return false;
+}
+
+/**
  * Files changed between two commits (the incremental-review delta). When
  * GitHub's REST compare hits its 300-file cap (common after merging a busy
  * base branch into a PR), falls back to local `git diff --name-only` when a
@@ -649,8 +737,10 @@ export type PriorThreadSnapshot = {
   readonly title?: string;
   readonly fingerprint?: string;
   readonly sha?: string;
+  readonly isOutdated: boolean;
   readonly viewerCanResolve: boolean;
-  readonly hasHumanReplies: boolean;
+  /** True when this open thread still carries a prior `@loupe dismiss` reply (human reopened it). */
+  readonly hasPriorDismissalMarker: boolean;
   readonly verifiedFixedShas: readonly string[];
 };
 
@@ -676,6 +766,7 @@ export type OpenLoupeFinding = {
   readonly reviewer: string;
   readonly path: string;
   readonly line?: number;
+  readonly title?: string;
   readonly body: string;
   readonly sha: string;
   readonly url?: string;
@@ -698,6 +789,7 @@ type ReviewThreadsPage = {
           line: number | null;
           originalLine?: number | null;
           isResolved: boolean;
+          isOutdated?: boolean;
           resolvedBy?: { login: string } | null;
           viewerCanResolve: boolean;
           comments: {
@@ -727,6 +819,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           line
           originalLine
           isResolved
+          isOutdated
           resolvedBy { login }
           viewerCanResolve
           comments(first: 50) {
@@ -889,7 +982,10 @@ export type DismissalMarker = {
 const DISMISSAL_MARKER_RE =
   /<!--\s*loupe:dismissed-by:([A-Za-z0-9_.-]+)(?:\s+reason:([^\r\n]*?))?\s*-->/i;
 
-const VERIFIED_FIXED_RE = /Verified fixed in `([0-9a-f]{7,40})`/gi;
+const TRUSTED_DISMISSAL_PREFIX_RE =
+  /^\s*✅ Dismissed by @([A-Za-z0-9_.-]+)(?:\s|\.)/;
+
+const VERIFIED_FIXED_RE = /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/gim;
 
 /** Format a structured dismissal marker embedded in Loupe's `@loupe dismiss` confirmation reply. */
 export function formatDismissalMarker(actor: string, reason?: string): string {
@@ -913,6 +1009,25 @@ export function parseDismissalMarker(
   if (!actor) return undefined;
   const reason = match?.[2]?.trim() || undefined;
   return { actor, ...(reason ? { reason } : {}) };
+}
+
+/**
+ * Strict parser for Loupe's own `@loupe dismiss` confirmation reply: requires
+ * BOTH the exact leading `✅ Dismissed by @<actor>` prefix AND a matching
+ * `<!-- loupe:dismissed-by:<actor> ... -->` marker with the same actor.
+ */
+export function parseTrustedDismissalReply(
+  body: string,
+): DismissalMarker | undefined {
+  const prefix = TRUSTED_DISMISSAL_PREFIX_RE.exec(body);
+  const prefixActor = prefix?.[1]?.trim();
+  if (!prefixActor) return undefined;
+  const marker = parseDismissalMarker(body);
+  if (!marker) return undefined;
+  if (marker.actor.toLowerCase() !== prefixActor.toLowerCase()) {
+    return undefined;
+  }
+  return marker;
 }
 
 /** Parse severity and title from a Loupe root comment body for reconciliation upgrades. */
@@ -991,10 +1106,13 @@ async function listLoupeFindingsByResolution(
       if (!root || root.replyTo || !authoredBySelf) continue;
 
       // Only human-resolved threads OR threads resolved via an authorized
-      // `@loupe dismiss` command count as dismissals. An authorized dismissal
-      // is verified strictly by requiring Loupe's own actor login on the reply
-      // carrying `<!-- loupe:dismissed-by:<actor> -->` so an untrusted user
-      // cannot spoof the marker in a plain comment.
+      // `@loupe dismiss` command count as dismissals. For bot-resolved threads,
+      // require the FINAL reply in the thread to be authored by Loupe itself
+      // and to pass strict `parseTrustedDismissalReply` (exact `✅ Dismissed by @`
+      // prefix matching the marker actor). Any subsequent reply (e.g., human
+      // discussion after reopen, `Verified fixed`, or `dismissal-superseded`)
+      // invalidates an older dismissal marker so reopened threads never
+      // silently re-dismiss.
       const directResolver = thread.resolvedBy?.login;
       let effectiveResolvedBy: string | undefined;
       let commandDismissReason: string | undefined;
@@ -1002,13 +1120,18 @@ async function listLoupeFindingsByResolution(
         if (isHumanResolver(directResolver, self)) {
           effectiveResolvedBy = directResolver ?? undefined;
         } else {
-          for (const c of thread.comments.nodes.slice(1)) {
-            if (!c || !isSameActor(c.author?.login, self)) continue;
-            const parsed = parseDismissalMarker(c.body);
+          const nonNullReplies = thread.comments.nodes
+            .slice(1)
+            .filter(
+              (c): c is NonNullable<(typeof thread.comments.nodes)[number]> =>
+                c !== null,
+            );
+          const lastReply = nonNullReplies[nonNullReplies.length - 1];
+          if (lastReply && isSameActor(lastReply.author?.login, self)) {
+            const parsed = parseTrustedDismissalReply(lastReply.body);
             if (parsed && isHumanResolver(parsed.actor, self)) {
               effectiveResolvedBy = parsed.actor;
               commandDismissReason = parsed.reason;
-              break;
             }
           }
         }
@@ -1019,6 +1142,7 @@ async function listLoupeFindingsByResolution(
       if (!marker) continue;
       if (reviewers && !reviewers.has(marker.reviewer)) continue;
       const fingerprint = parseFindingFingerprint(root.body);
+      const parsedHeader = parseRootSeverityAndTitle(root.body);
       const body = root.body
         .replace(
           /\n\n<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
@@ -1050,6 +1174,7 @@ async function listLoupeFindingsByResolution(
         reviewer: marker.reviewer,
         path: thread.path,
         ...(threadLine === null ? {} : { line: threadLine }),
+        ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
         body,
         sha: marker.sha,
         ...(root.url ? { url: root.url } : {}),
@@ -1236,7 +1361,7 @@ async function snapshotPriorComments(
         const parsedHeader = parseRootSeverityAndTitle(root.body);
         const fingerprint = parseFindingFingerprint(root.body);
         const marker = parseFindingMarker(root.body);
-        let hasHumanReplies = false;
+        let hasPriorDismissalMarker = false;
         const verifiedFixedShas: string[] = [];
         for (const reply of t.comments.nodes.slice(1)) {
           if (!reply) continue;
@@ -1244,8 +1369,9 @@ async function snapshotPriorComments(
             for (const m of reply.body.matchAll(VERIFIED_FIXED_RE)) {
               if (m[1]) verifiedFixedShas.push(m[1].toLowerCase());
             }
-          } else if (reply.body.trim().length > 0) {
-            hasHumanReplies = true;
+            if (parseTrustedDismissalReply(reply.body)) {
+              hasPriorDismissalMarker = true;
+            }
           }
         }
         const snap: PriorThreadSnapshot = {
@@ -1261,8 +1387,9 @@ async function snapshotPriorComments(
           ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
           ...(fingerprint ? { fingerprint } : {}),
           ...(marker?.sha ? { sha: marker.sha } : {}),
+          isOutdated: Boolean(t.isOutdated),
           viewerCanResolve: t.viewerCanResolve,
-          hasHumanReplies,
+          hasPriorDismissalMarker,
           verifiedFixedShas,
         };
         threads.push(snap);
@@ -1299,14 +1426,18 @@ export type KeptPriorThread = {
 export type VerifiedFixedThread = {
   readonly prior: PriorThreadSnapshot;
   readonly shouldReplyVerifiedFixed: boolean;
+  /** True when silently resolving a reopened thread that carries an older `@loupe dismiss` reply. */
+  readonly needsReopenSupersede: boolean;
 };
 
 export type ReconciliationPlan = {
-  /** New findings with no matching open prior thread (post as new inline review comments). */
+  /** New findings with no matching live open prior thread (post as new inline review comments). */
   readonly toPost: readonly Finding[];
-  /** Existing open prior threads matched by a still-unfixed finding (keep open; optionally edit in place). */
+  /** Existing live open prior threads matched by a still-unfixed finding (keep open; optionally edit in place). */
   readonly kept: readonly KeptPriorThread[];
-  /** Unmatched prior open threads on reassessed files that still exist at HEAD (reply verified-fixed + resolve). */
+  /** Matched prior threads that GitHub marked Outdated while the finding still exists on a live diff line (resolve silently and re-anchor). */
+  readonly toResolveOutdated: readonly PriorThreadSnapshot[];
+  /** Unmatched prior open threads on reassessed files that still exist at HEAD (reply verified-fixed when touched + resolve). */
   readonly toVerifyFixedAndResolve: readonly VerifiedFixedThread[];
   /** Unmatched prior open threads whose files vanished from HEAD (resolve without verified-fixed reply). */
   readonly toResolveStranded: readonly PriorThreadSnapshot[];
@@ -1316,7 +1447,67 @@ export type ReconciliationPlan = {
 
 const RECONCILE_LINE_PROXIMITY = 15;
 const RECONCILE_BODY_SIMILARITY = 0.45;
-const RECONCILE_MEANINGFUL_CHANGE_SIMILARITY = 0.9;
+const FINGERPRINT_BODY_SIMILARITY = 0.25;
+const FINGERPRINT_TITLE_SIMILARITY = 0.45;
+const FINGERPRINT_MIN_TITLE_LEN = 6;
+const PROXIMITY_TITLE_SIMILARITY = 0.65;
+const PROXIMITY_TITLE_BODY_FLOOR = 0.2;
+const PROXIMITY_MIN_TITLE_LEN = 12;
+
+/**
+ * Semantic similarity gate shared by dismissal matching and stateful thread
+ * reconciliation so a code-context fingerprint collision on the same line
+ * (e.g. a nit and a SQL injection blocker on line 2) never cross-matches,
+ * and short generic titles never hijack unrelated bugs within 15 lines.
+ */
+export function isSemanticallyMatchingFinding(
+  candidate: { readonly body: string; readonly title?: string },
+  prior: { readonly body: string; readonly title?: string },
+  mode: "fingerprint" | "proximity",
+): { readonly matched: boolean; readonly score: number } {
+  const newNorm = normalizeFindingBody(candidate.body);
+  const oldNorm = normalizeFindingBody(prior.body);
+  if (newNorm.length > 0 && newNorm === oldNorm) {
+    return { matched: true, score: 1 };
+  }
+  const bodySim =
+    newNorm.length >= 3 && oldNorm.length >= 3
+      ? bodySimilarity(newNorm, oldNorm)
+      : 0;
+  const newTitle = candidate.title?.trim().toLowerCase() ?? "";
+  const oldTitle = (
+    prior.title ??
+    parseRootSeverityAndTitle(prior.body).title ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const titleSim =
+    newTitle.length >= 3 && oldTitle.length >= 3
+      ? bodySimilarity(newTitle, oldTitle)
+      : 0;
+
+  if (mode === "fingerprint") {
+    const matched =
+      bodySim >= FINGERPRINT_BODY_SIMILARITY ||
+      (newTitle.length >= FINGERPRINT_MIN_TITLE_LEN &&
+        oldTitle.length >= FINGERPRINT_MIN_TITLE_LEN &&
+        titleSim >= FINGERPRINT_TITLE_SIMILARITY);
+    return { matched, score: Math.max(bodySim, titleSim) };
+  }
+
+  const matched =
+    bodySim >= RECONCILE_BODY_SIMILARITY ||
+    (newTitle.length >= PROXIMITY_MIN_TITLE_LEN &&
+      oldTitle.length >= PROXIMITY_MIN_TITLE_LEN &&
+      titleSim >= PROXIMITY_TITLE_SIMILARITY &&
+      bodySim >= PROXIMITY_TITLE_BODY_FLOOR);
+  return { matched, score: Math.max(bodySim, titleSim) };
+}
+
+function priorHasSuggestionBlock(body: string): boolean {
+  return /^[ \t]{0,3}`{3,}suggestion\b/m.test(body);
+}
 
 function shouldUpdateMatchedThread(
   finding: Finding,
@@ -1331,12 +1522,16 @@ function shouldUpdateMatchedThread(
   if (prior.rootCommentId === undefined) {
     return { shouldUpdate: false, upgradedToBlocker };
   }
+  // Only edit a live kept thread in place on genuine upgrades (severity
+  // escalation, newly added committable suggestion, or newly attached verified
+  // repro proof). Never rewrite untouched root comments on mere wording
+  // paraphrases, which breaks human discussion context.
   if (severityUpgraded) {
     return { shouldUpdate: true, upgradedToBlocker };
   }
   if (
     finding.suggestion !== undefined &&
-    !prior.body.includes(finding.suggestion.trim())
+    !priorHasSuggestionBlock(prior.body)
   ) {
     return { shouldUpdate: true, upgradedToBlocker };
   }
@@ -1346,23 +1541,35 @@ function shouldUpdateMatchedThread(
   ) {
     return { shouldUpdate: true, upgradedToBlocker };
   }
-  const newNorm = normalizeFindingBody(finding.body);
-  const oldNorm = normalizeFindingBody(prior.body);
-  if (
-    newNorm.length > 0 &&
-    oldNorm.length > 0 &&
-    bodySimilarity(newNorm, oldNorm) < RECONCILE_MEANINGFUL_CHANGE_SIMILARITY
-  ) {
-    return { shouldUpdate: true, upgradedToBlocker };
-  }
-  if (
-    finding.title &&
-    prior.title &&
-    finding.title.trim() !== prior.title.trim()
-  ) {
-    return { shouldUpdate: true, upgradedToBlocker };
-  }
   return { shouldUpdate: false, upgradedToBlocker };
+}
+
+function concernMatchesPriorThread(
+  concern: Concern,
+  prior: PriorThreadSnapshot,
+): boolean {
+  const concernText = `${concern.title} ${concern.detail}`.trim();
+  const sim = isSemanticallyMatchingFinding(
+    { body: concernText, title: concern.title },
+    prior,
+    "proximity",
+  );
+  if (sim.matched) return true;
+  if (
+    concernText.includes(prior.path) ||
+    concernText.includes(prior.path.split("/").pop() ?? prior.path)
+  ) {
+    const newNorm = normalizeFindingBody(concernText);
+    const oldNorm = normalizeFindingBody(prior.body);
+    if (
+      newNorm.length >= 3 &&
+      oldNorm.length >= 3 &&
+      bodySimilarity(newNorm, oldNorm) >= FINGERPRINT_BODY_SIMILARITY
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1375,8 +1582,26 @@ export function reconcilePriorThreads(input: {
   readonly priorThreads: readonly PriorThreadSnapshot[];
   readonly headSha: string;
   readonly headPaths?: ReadonlySet<string>;
+  /** Active findings not posted inline (overflow + cross-reviewer deduped) so their prior threads are never falsely marked fixed. */
+  readonly retainedFindings?: readonly Finding[];
+  /** Active PR-level concerns so prior threads moved off-diff into concerns are never falsely marked fixed. */
+  readonly concerns?: readonly Concern[];
+  /** True when the review run degraded; never resolve unmatched live prior threads or claim Verified fixed. */
+  readonly degraded?: boolean;
+  /** Per-file touched RIGHT-side lines in the incremental commit range (gates Verified fixed replies). */
+  readonly touchedLinesByPath?: ReadonlyMap<string, ReadonlySet<number>>;
 }): ReconciliationPlan {
-  const { inline, fingerprints, priorThreads, headSha, headPaths } = input;
+  const {
+    inline,
+    fingerprints,
+    priorThreads,
+    headSha,
+    headPaths,
+    retainedFindings = [],
+    concerns = [],
+    degraded = false,
+    touchedLinesByPath,
+  } = input;
   const shortSha = headSha.slice(0, 7).toLowerCase();
   const claimedThreadIds = new Set<string>();
   const matchedByFinding = new Map<Finding, PriorThreadSnapshot>();
@@ -1386,36 +1611,37 @@ export function reconcilePriorThreads(input: {
     matchedByFinding.set(finding, prior);
   };
 
-  // Pass 1: exact stable code-context fingerprint match (survives >15-line shifts and severity/wording changes).
-  for (const finding of inline) {
-    const fp = fingerprints.get(finding);
-    if (!fp) continue;
-    const match = priorThreads.find(
-      (t) =>
-        !claimedThreadIds.has(t.threadId) &&
-        t.path === finding.path &&
-        t.fingerprint === fp,
-    );
-    if (match) claimThread(finding, match);
-  }
-
-  // Pass 2: exact normalized body match on the same path.
-  for (const finding of inline) {
-    if (matchedByFinding.has(finding)) continue;
-    const key = dismissalKey(finding.path, finding.body);
-    const match = priorThreads.find(
-      (t) =>
-        !claimedThreadIds.has(t.threadId) &&
-        dismissalKey(t.path, t.body) === key,
-    );
-    if (match) claimThread(finding, match);
-  }
-
-  // Pass 3: same path + line proximity (<= 15) + body/title trigram similarity (>= 0.45).
-  for (const finding of inline) {
-    if (matchedByFinding.has(finding)) continue;
-    const newNorm = normalizeFindingBody(finding.body);
-    const newTitle = finding.title?.trim().toLowerCase() ?? "";
+  const findBestMatch = (
+    finding: Finding,
+    pass: 1 | 2 | 3,
+  ): PriorThreadSnapshot | undefined => {
+    if (pass === 1) {
+      const fp = fingerprints.get(finding);
+      if (!fp) return undefined;
+      let best: { prior: PriorThreadSnapshot; score: number } | undefined;
+      for (const t of priorThreads) {
+        if (
+          claimedThreadIds.has(t.threadId) ||
+          t.path !== finding.path ||
+          t.fingerprint !== fp
+        ) {
+          continue;
+        }
+        const sem = isSemanticallyMatchingFinding(finding, t, "fingerprint");
+        if (sem.matched && (!best || sem.score > best.score)) {
+          best = { prior: t, score: sem.score };
+        }
+      }
+      return best?.prior;
+    }
+    if (pass === 2) {
+      const key = dismissalKey(finding.path, finding.body);
+      return priorThreads.find(
+        (t) =>
+          !claimedThreadIds.has(t.threadId) &&
+          dismissalKey(t.path, t.body) === key,
+      );
+    }
     let best: { prior: PriorThreadSnapshot; score: number } | undefined;
     for (const t of priorThreads) {
       if (claimedThreadIds.has(t.threadId) || t.path !== finding.path) continue;
@@ -1425,30 +1651,67 @@ export function reconcilePriorThreads(input: {
       ) {
         continue;
       }
-      const oldNorm = normalizeFindingBody(t.body);
-      const bodySim =
-        newNorm.length >= 3 && oldNorm.length >= 3
-          ? bodySimilarity(newNorm, oldNorm)
-          : 0;
-      const oldTitle = t.title?.trim().toLowerCase() ?? "";
-      const titleSim =
-        newTitle.length >= 3 && oldTitle.length >= 3
-          ? bodySimilarity(newTitle, oldTitle)
-          : 0;
-      const score = Math.max(bodySim, titleSim);
-      if (score >= RECONCILE_BODY_SIMILARITY && (!best || score > best.score)) {
-        best = { prior: t, score };
+      const sem = isSemanticallyMatchingFinding(finding, t, "proximity");
+      if (sem.matched && (!best || sem.score > best.score)) {
+        best = { prior: t, score: sem.score };
       }
     }
-    if (best) claimThread(finding, best.prior);
+    return best?.prior;
+  };
+
+  // Pass 1: stable code-context fingerprint + semantic similarity check.
+  for (const finding of inline) {
+    const match = findBestMatch(finding, 1);
+    if (match) claimThread(finding, match);
+  }
+
+  // Pass 2: exact normalized body match on the same path.
+  for (const finding of inline) {
+    if (matchedByFinding.has(finding)) continue;
+    const match = findBestMatch(finding, 2);
+    if (match) claimThread(finding, match);
+  }
+
+  // Pass 3: same path + line proximity (<= 15) + tightened body/title similarity.
+  for (const finding of inline) {
+    if (matchedByFinding.has(finding)) continue;
+    const match = findBestMatch(finding, 3);
+    if (match) claimThread(finding, match);
+  }
+
+  // Protect prior threads whose findings remain active via overflow, cross-reviewer
+  // dedup, or PR-level concerns so they are never falsely marked Verified fixed.
+  for (const finding of retainedFindings) {
+    const match =
+      findBestMatch(finding, 1) ??
+      findBestMatch(finding, 2) ??
+      findBestMatch(finding, 3);
+    if (match) claimedThreadIds.add(match.threadId);
+  }
+  if (concerns.length > 0) {
+    for (const t of priorThreads) {
+      if (claimedThreadIds.has(t.threadId)) continue;
+      if (concerns.some((c) => concernMatchesPriorThread(c, t))) {
+        claimedThreadIds.add(t.threadId);
+      }
+    }
   }
 
   const toPost: Finding[] = [];
   const kept: KeptPriorThread[] = [];
+  const toResolveOutdated: PriorThreadSnapshot[] = [];
   let upgradedToBlocker = false;
   for (const finding of inline) {
     const prior = matchedByFinding.get(finding);
     if (!prior) {
+      toPost.push(finding);
+      continue;
+    }
+    // If GitHub collapsed the old thread as Outdated while the finding still
+    // exists on a live diff line, resolve the outdated thread cleanly and post
+    // the active finding on the live line so blockers never hide under Outdated.
+    if (prior.isOutdated && prior.viewerCanResolve) {
+      toResolveOutdated.push(prior);
       toPost.push(finding);
       continue;
     }
@@ -1469,13 +1732,29 @@ export function reconcilePriorThreads(input: {
     if (!t.viewerCanResolve) continue;
     const fileStillAtHead = !headPaths || headPaths.has(t.path);
     if (fileStillAtHead) {
+      // Never resolve unmatched live prior threads or claim Verified fixed on
+      // a degraded/partial run.
+      if (degraded) continue;
       const alreadyReplied = t.verifiedFixedShas.some(
         (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
       );
+      const sameHeadRerun =
+        t.sha !== undefined && t.sha.toLowerCase() === headSha.toLowerCase();
+      const linesTouched = sameHeadRerun
+        ? false
+        : touchedLinesByPath !== undefined
+          ? t.isOutdated ||
+            isLineNearTouched(touchedLinesByPath.get(t.path), t.line)
+          : true;
+      const shouldReplyVerifiedFixed =
+        linesTouched && t.rootCommentId !== undefined && !alreadyReplied;
       toVerifyFixedAndResolve.push({
         prior: t,
-        shouldReplyVerifiedFixed:
-          t.rootCommentId !== undefined && !alreadyReplied,
+        shouldReplyVerifiedFixed,
+        needsReopenSupersede:
+          !shouldReplyVerifiedFixed &&
+          t.hasPriorDismissalMarker &&
+          t.rootCommentId !== undefined,
       });
     } else {
       toResolveStranded.push(t);
@@ -1485,6 +1764,7 @@ export function reconcilePriorThreads(input: {
   return {
     toPost,
     kept,
+    toResolveOutdated,
     toVerifyFixedAndResolve,
     toResolveStranded,
     upgradedToBlocker,
@@ -3689,6 +3969,10 @@ export type PostReviewOptions = {
   readonly workdir?: string;
   /** PR diff files (fallback code context for fingerprints when workdir is absent). */
   readonly files?: readonly DiffFile[];
+  /** Findings suppressed by cross-reviewer dedup so prior threads for them are not falsely marked fixed. */
+  readonly suppressedFindings?: readonly Finding[];
+  /** Per-file touched RIGHT-side lines in the incremental commit range (gates Verified fixed replies). */
+  readonly touchedLinesByPath?: ReadonlyMap<string, ReadonlySet<number>>;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
 };
@@ -3970,6 +4254,44 @@ function readHeadFileSafely(
   }
 }
 
+async function hasActiveRequestChangesForHead(
+  octokit: Octokit,
+  ref: PullRef,
+  headSha: string,
+): Promise<boolean> {
+  if (
+    typeof octokit.paginate !== "function" ||
+    typeof octokit.pulls?.listReviews !== "function"
+  ) {
+    return false;
+  }
+  try {
+    const self = await getSelfLogin(octokit);
+    const reviews = (await octokit.paginate(
+      octokit.pulls.listReviews,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        per_page: 100,
+      },
+      capPages(),
+    )) as ReadonlyArray<{
+      readonly user?: { readonly login?: string | null } | null;
+      readonly state?: string;
+      readonly commit_id?: string | null;
+    }>;
+    return reviews.some(
+      (r) =>
+        isSameActor(r.user?.login, self) &&
+        r.state === "CHANGES_REQUESTED" &&
+        r.commit_id === headSha,
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function postReview(
   octokit: Octokit,
   ref: PullRef,
@@ -3980,6 +4302,7 @@ export async function postReview(
   opts: PostReviewOptions,
 ): Promise<string> {
   const policy = opts.priorComments ?? "resolve";
+  const degraded = opts.diagnostics ? isDegraded(opts.diagnostics) : false;
 
   // Snapshot first, reconcile/post second, clean up fixed/stale threads last:
   // a failed post must never leave the PR with its old comments gone and no
@@ -3997,13 +4320,19 @@ export async function postReview(
           scopeFor(opts.refreshPaths, opts.headPaths),
         );
 
+  const overflow = opts.overflow ?? [];
+  const retainedFindings: readonly Finding[] = [
+    ...overflow,
+    ...(opts.suppressedFindings ?? []),
+  ];
   const patchByPath = new Map<string, string>();
   for (const file of opts.files ?? []) {
     if (file.patch) patchByPath.set(file.path, file.patch);
   }
   const fileContentCache = new Map<string, string | undefined>();
   const fingerprints = new Map<Finding, string>();
-  for (const f of inline) {
+  for (const f of [...inline, ...retainedFindings]) {
+    if (fingerprints.has(f)) continue;
     const fileContent = opts.workdir
       ? readHeadFileSafely(opts.workdir, f.path, fileContentCache)
       : undefined;
@@ -4019,6 +4348,12 @@ export async function postReview(
     if (fp) fingerprints.set(f, fp);
   }
 
+  const touchedLinesByPath =
+    opts.touchedLinesByPath ??
+    (opts.workdir && opts.priorSha && opts.priorSha !== opts.headSha
+      ? changedLinesBetweenViaGit(opts.workdir, opts.priorSha, opts.headSha)
+      : undefined);
+
   const reconciliation =
     policy === "resolve"
       ? reconcilePriorThreads({
@@ -4027,11 +4362,14 @@ export async function postReview(
           priorThreads: prior.threads,
           headSha: opts.headSha,
           ...(opts.headPaths ? { headPaths: opts.headPaths } : {}),
+          retainedFindings,
+          concerns: review.concerns,
+          degraded,
+          ...(touchedLinesByPath ? { touchedLinesByPath } : {}),
         })
       : undefined;
 
   const toPost = reconciliation ? reconciliation.toPost : inline;
-  const overflow = opts.overflow ?? [];
   const hasBlocker = [...inline, ...overflow, ...review.concerns].some(
     (f) => f.severity === "blocker",
   );
@@ -4044,7 +4382,6 @@ export async function postReview(
   const tag = makeMarker(opts.reviewerName, opts.headSha);
   const summaryTag = makeSummaryMarker(opts.reviewerName, opts.headSha);
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
-  const degraded = opts.diagnostics ? isDegraded(opts.diagnostics) : false;
   const verdict = verdictLabel(inline, review, degraded, overflow);
   const scope = scopeLabel(opts.fileCount);
   const stats = statLine(inline, review, opts.fileCount, degraded, overflow);
@@ -4064,7 +4401,8 @@ export async function postReview(
   const keptFindings = new Set<Finding>();
   let requestedChanges = false;
 
-  // Apply in-place updates for kept open threads whose severity/body/suggestion improved.
+  // Apply in-place updates for kept open threads on genuine upgrades (severity
+  // escalation, new committable suggestion, or new verified repro proof).
   if (reconciliation) {
     for (const [i, entry] of reconciliation.kept.entries()) {
       keptFindings.add(entry.finding);
@@ -4080,8 +4418,13 @@ export async function postReview(
         const fp = fingerprints.get(entry.finding) ?? entry.prior.fingerprint;
         const fid = findingIdMarker(entry.finding, opts.reviewerName, i);
         inlineFids.set(entry.finding, fid);
+        // Preserve the thread's GitHub diff anchor line in the View-in-diff link.
+        const anchoredFinding =
+          entry.prior.line !== null
+            ? { ...entry.finding, line: entry.prior.line }
+            : entry.finding;
         const updatedBody = formatInlineComment(
-          entry.finding,
+          anchoredFinding,
           opts.reviewerName,
           tag,
           {
@@ -4112,10 +4455,22 @@ export async function postReview(
     }
   }
 
+  // Re-assert REQUEST_CHANGES on a new head commit when kept blockers persist
+  // and Loupe has no active CHANGES_REQUESTED review on this head (e.g., an
+  // earlier REQUEST_CHANGES review was dismissed or belongs to a prior commit).
+  const needsKeptBlockerReassertion =
+    Boolean(reconciliation) &&
+    hasBlocker &&
+    toPost.length === 0 &&
+    !hasUnanchoredBlocker &&
+    !reconciliation?.upgradedToBlocker &&
+    !(await hasActiveRequestChangesForHead(octokit, ref, opts.headSha));
+
   const shouldCreateReview =
     toPost.length > 0 ||
     hasUnanchoredBlocker ||
     Boolean(reconciliation?.upgradedToBlocker) ||
+    needsKeptBlockerReassertion ||
     (!reconciliation && hasBlocker);
 
   if (shouldCreateReview) {
@@ -4412,9 +4767,41 @@ export async function postReview(
         item,
       ]),
     );
+    const outdatedIds = new Set(
+      reconciliation.toResolveOutdated.map((t) => t.threadId),
+    );
     const strandedIds = new Set(
       reconciliation.toResolveStranded.map((t) => t.threadId),
     );
+    const postReopenSupersede = async (
+      t: PriorThreadSnapshot,
+    ): Promise<void> => {
+      if (
+        !t.hasPriorDismissalMarker ||
+        t.rootCommentId === undefined ||
+        typeof octokit.pulls?.createReplyForReviewComment !== "function"
+      ) {
+        return;
+      }
+      try {
+        await replyToReviewComment(
+          octokit,
+          ref,
+          t.rootCommentId,
+          "ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded -->",
+        );
+      } catch (err) {
+        logger.warn(
+          "Could not post dismissal-superseded note on reopened thread",
+          {
+            thread: t.threadId,
+            comment: t.rootCommentId,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+      }
+    };
+
     for (const priorThread of prior.threads) {
       const verified = verifiedById.get(priorThread.threadId);
       if (verified) {
@@ -4440,6 +4827,8 @@ export async function postReview(
               },
             );
           }
+        } else if (verified.needsReopenSupersede) {
+          await postReopenSupersede(verified.prior);
         }
         try {
           await resolveReviewThread(octokit, verified.prior.threadId);
@@ -4449,7 +4838,21 @@ export async function postReview(
             error: err instanceof Error ? err.message : String(err),
           });
         }
+      } else if (outdatedIds.has(priorThread.threadId)) {
+        await postReopenSupersede(priorThread);
+        try {
+          await resolveReviewThread(octokit, priorThread.threadId);
+        } catch (err) {
+          logger.warn(
+            "Could not resolve an outdated re-anchored loupe thread",
+            {
+              thread: priorThread.threadId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
       } else if (strandedIds.has(priorThread.threadId)) {
+        await postReopenSupersede(priorThread);
         try {
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {

@@ -31,6 +31,7 @@ import {
   fetchPullContext,
   getLastReviewed,
   isBotLogin,
+  isSemanticallyMatchingFinding,
   listResolvedLoupeFindings,
   normalizeFindingBody,
   postReview,
@@ -857,6 +858,8 @@ export type PublishOptions = {
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
   /** Override checkout directory for computing stable code-context fingerprints. */
   readonly workdir?: string;
+  /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
+  readonly suppressedFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
 };
@@ -887,6 +890,7 @@ export function isDismissedFinding(
     readonly path: string;
     readonly line: number;
     readonly body: string;
+    readonly title?: string;
     readonly fingerprint?: string;
   },
   resolved: readonly OpenLoupeFinding[],
@@ -899,7 +903,8 @@ export function isDismissedFinding(
     if (
       finding.fingerprint &&
       r.fingerprint &&
-      finding.fingerprint === r.fingerprint
+      finding.fingerprint === r.fingerprint &&
+      isSemanticallyMatchingFinding(finding, r, "fingerprint").matched
     ) {
       return true;
     }
@@ -1117,6 +1122,9 @@ export async function publishReview(
       deferSummary: opts?.deferSummary,
       ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
       ...(produced.files ? { files: produced.files } : {}),
+      ...(opts?.suppressedFindings
+        ? { suppressedFindings: opts.suppressedFindings }
+        : {}),
       ...(opts?.onPublishMeta ? { onPublishMeta: opts.onPublishMeta } : {}),
     },
   );

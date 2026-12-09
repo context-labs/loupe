@@ -81,6 +81,8 @@ export type RunInput = {
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
   readonly deferSummary?: boolean;
+  /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
+  readonly suppressedFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /** Optional trace sink forwarded to every harness call this review makes. */
@@ -227,6 +229,9 @@ export async function publishReviewPullRequest(
       priorComments: input.priorComments,
       deferSummary: input.deferSummary,
       prefetchedResolved: input.prefetchedResolved,
+      ...(input.suppressedFindings
+        ? { suppressedFindings: input.suppressedFindings }
+        : {}),
       ...(input.onPublishMeta ? { onPublishMeta: input.onPublishMeta } : {}),
     },
   );

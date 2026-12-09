@@ -19,6 +19,7 @@ const producedCalls: { label: string; input: RunInput }[] = [];
 const publishCalls: {
   reviewer: string;
   inline: readonly Finding[];
+  suppressedFindings?: readonly Finding[];
   diagnostics: ReviewDiagnostics;
 }[] = [];
 const summaryCalls: string[] = [];
@@ -94,6 +95,9 @@ const mockPublish = vi.fn(
     publishCalls.push({
       reviewer,
       inline,
+      ...(input.suppressedFindings
+        ? { suppressedFindings: input.suppressedFindings }
+        : {}),
       diagnostics,
     });
     if (input.onPublishMeta) {
@@ -147,7 +151,16 @@ let mockPullTitle: string | undefined;
 let mockPullFiles: string[] = ["svc/billing.ts"];
 const mockPostIssueComment = vi.fn(async () => {});
 const mockUpdateReviewComment = vi.fn(async () => {});
-const mockSubmitRequestChangesReview = vi.fn(async () => {});
+const mockSubmitRequestChangesReview = vi.fn(async () => true);
+let mockResolvedFindings: Array<{
+  path: string;
+  line?: number;
+  reviewer: string;
+  body: string;
+  url?: string;
+  resolvedBy?: string;
+}> = [];
+const mockListResolvedLoupeFindings = vi.fn(async () => mockResolvedFindings);
 const mockUpsertCombinedSummary = vi.fn(
   async (_octokit: unknown, _ref: unknown, body: string) => {
     summaryCalls.push(body);
@@ -184,6 +197,7 @@ vi.mock("@loupe/core", () => ({
   postIssueComment: mockPostIssueComment,
   updateReviewComment: mockUpdateReviewComment,
   submitRequestChangesReview: mockSubmitRequestChangesReview,
+  listResolvedLoupeFindings: mockListResolvedLoupeFindings,
   upsertCombinedSummary: mockUpsertCombinedSummary,
 }));
 
@@ -266,6 +280,9 @@ function reset() {
   mockPostIssueComment.mockClear();
   mockUpdateReviewComment.mockClear();
   mockSubmitRequestChangesReview.mockClear();
+  mockSubmitRequestChangesReview.mockResolvedValue(true);
+  mockResolvedFindings = [];
+  mockListResolvedLoupeFindings.mockClear();
   mockUpsertCombinedSummary.mockClear();
 }
 
@@ -957,6 +974,195 @@ describe("runReviews streamingPublication mode", () => {
     await runPromise;
 
     expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    expect(mockSubmitRequestChangesReview).not.toHaveBeenCalled();
+  });
+
+  it("still submits REQUEST_CHANGES after upgrading a peer warning to blocker even when the second reviewer publish throws, and forwards suppressedFindings", async () => {
+    reset();
+    mockPullTitle = "feat: streaming upgrade publish throw";
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") {
+        fastPublished();
+      }
+      if (name === "backend-critical") {
+        throw new Error("GitHub 502 during second reviewer publish");
+      }
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true, false]);
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    // Even though backend-critical's publish threw, REQUEST_CHANGES MUST still have fired.
+    expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports requestedChanges=false when submitRequestChangesReview returns false (own-PR rejection) and forwards suppressedFindings", async () => {
+    reset();
+    mockPullTitle = "feat: streaming upgrade own-PR 422";
+    mockSubmitRequestChangesReview.mockResolvedValueOnce(false);
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") fastPublished();
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+    const second = outcomes[1]!;
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.result.requestedChanges).toBe(false);
+    }
+    const slowPub = publishCalls.find(
+      (c) => c.reviewer === "backend-critical",
+    )!;
+    expect(slowPub.suppressedFindings).toHaveLength(1);
+  });
+
+  it("skips editing and does not request changes when a peer streaming thread was resolved mid-run", async () => {
+    reset();
+    mockPullTitle = "feat: streaming upgrade mid-run resolved";
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") {
+        // Simulate human resolving the peer thread right after reviewer A published it.
+        mockResolvedFindings = [
+          {
+            path: "svc/billing.ts",
+            line: 42,
+            reviewer: "tests",
+            body: "concurrent index build will fail on existing duplicate rows",
+            url: "https://github.com/acme/app/pull/7#discussion_r1100",
+            resolvedBy: "maintainer-alice",
+          },
+        ];
+        fastPublished();
+      }
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    await runPromise;
+
+    expect(mockUpdateReviewComment).not.toHaveBeenCalled();
     expect(mockSubmitRequestChangesReview).not.toHaveBeenCalled();
   });
 
