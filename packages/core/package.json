@@ -17,6 +17,7 @@
     "@octokit/plugin-throttling": "11.0.5",
     "@octokit/rest": "22.0.1",
     "jsonrepair": "3.15.0",
+    "oxc-parser": "0.162.0",
     "picomatch": "4.0.7",
     "zod": "4.6.7"
   },

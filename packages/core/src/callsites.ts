@@ -2,6 +2,20 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import {
+  parseSync,
+  visitorKeys,
+  type BindingPattern,
+  type BindingRestElement,
+  type ExportAllDeclaration,
+  type ExportDefaultDeclaration,
+  type ExportNamedDeclaration,
+  type Function as OxcFunction,
+  type ImportDeclaration,
+  type Program,
+  type VariableDeclarator,
+} from "oxc-parser";
+
 import type { DiffFile } from "./diff";
 import { minimalToolEnv } from "./env";
 
@@ -25,6 +39,437 @@ const SKIP_EXPORTS = new Set([
   "tearDownClass",
 ]);
 
+const TS_JS_EXT = /\.(?:[cm]?[jt]sx?)$/i;
+
+function isTsJsFile(filePath: string): boolean {
+  return TS_JS_EXT.test(filePath);
+}
+
+type AstNode = {
+  readonly type: string;
+  readonly start?: number;
+  readonly end?: number;
+  readonly [key: string]: unknown;
+};
+
+function isAstNode(value: unknown): value is AstNode {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { type?: unknown }).type === "string"
+  );
+}
+
+function buildLineStarts(source: string): number[] {
+  const starts: number[] = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source.charCodeAt(i) === 0x0a) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+/** Convert a 0-based UTF-16 offset into a 1-based line number. */
+function offsetToLine(lineStarts: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if ((lineStarts[mid] ?? 0) <= offset) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo + 1;
+}
+
+function collectPatternNames(
+  pattern: BindingPattern | BindingRestElement,
+  out: string[],
+): void {
+  switch (pattern.type) {
+    case "Identifier":
+      out.push(pattern.name);
+      break;
+    case "ObjectPattern":
+      for (const prop of pattern.properties) {
+        if (prop.type === "RestElement") {
+          collectPatternNames(prop.argument, out);
+        } else {
+          collectPatternNames(prop.value, out);
+        }
+      }
+      break;
+    case "ArrayPattern":
+      for (const elem of pattern.elements) {
+        if (elem) collectPatternNames(elem, out);
+      }
+      break;
+    case "AssignmentPattern":
+      collectPatternNames(pattern.left, out);
+      break;
+    case "RestElement":
+      collectPatternNames(pattern.argument, out);
+      break;
+  }
+}
+
+function moduleExportName(node: {
+  readonly type: string;
+  readonly name?: string;
+  readonly value?: unknown;
+}): string | undefined {
+  if (node.type === "Identifier" && typeof node.name === "string") {
+    return node.name;
+  }
+  if (node.type === "Literal" && typeof node.value === "string") {
+    return node.value;
+  }
+  return undefined;
+}
+
+function collectExportsFromProgram(
+  program: Program,
+  includeTypes: boolean,
+): string[] {
+  const names: string[] = [];
+  for (const stmt of program.body) {
+    if (stmt.type === "ExportNamedDeclaration") {
+      collectNamedExport(stmt, includeTypes, names);
+    } else if (stmt.type === "ExportDefaultDeclaration") {
+      collectDefaultExport(stmt, names);
+    } else if (stmt.type === "ExportAllDeclaration") {
+      collectAllExport(stmt, includeTypes, names);
+    }
+  }
+  return names;
+}
+
+function collectNamedExport(
+  node: ExportNamedDeclaration,
+  includeTypes: boolean,
+  out: string[],
+): void {
+  if (node.exportKind === "type" && !includeTypes) return;
+  const decl = node.declaration;
+  if (decl) {
+    switch (decl.type) {
+      case "FunctionDeclaration":
+      case "ClassDeclaration":
+      case "TSEnumDeclaration":
+        if (decl.id?.name) out.push(decl.id.name);
+        break;
+      case "TSTypeAliasDeclaration":
+      case "TSInterfaceDeclaration":
+        if (includeTypes && decl.id.name) out.push(decl.id.name);
+        break;
+      case "VariableDeclaration":
+        for (const declarator of decl.declarations) {
+          collectPatternNames(declarator.id, out);
+        }
+        break;
+      default:
+        break;
+    }
+    return;
+  }
+  for (const spec of node.specifiers) {
+    if (spec.exportKind === "type" && !includeTypes) continue;
+    const exported = moduleExportName(spec.exported);
+    if (exported && !SKIP_REEXPORT.has(exported)) {
+      out.push(exported);
+    }
+  }
+}
+
+function collectDefaultExport(
+  node: ExportDefaultDeclaration,
+  out: string[],
+): void {
+  const decl = node.declaration;
+  if (
+    (decl.type === "FunctionDeclaration" || decl.type === "ClassDeclaration") &&
+    decl.id?.name
+  ) {
+    out.push(decl.id.name);
+  } else if (decl.type === "Identifier") {
+    out.push(decl.name);
+  }
+}
+
+function collectAllExport(
+  node: ExportAllDeclaration,
+  includeTypes: boolean,
+  out: string[],
+): void {
+  if (node.exportKind === "type" && !includeTypes) return;
+  if (node.exported) {
+    const exported = moduleExportName(node.exported);
+    if (exported && !SKIP_REEXPORT.has(exported)) {
+      out.push(exported);
+    }
+  }
+}
+
+/**
+ * Append closing delimiters for any unclosed `()`, `[]`, or `{}` in a diff
+ * fragment while skipping string literals and comments.
+ */
+function closeOpenDelimiters(code: string): string {
+  const stack: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "\\") i += 1;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === "\\") i += 1;
+      else if (ch === "`") inTemplate = false;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "`") {
+      inTemplate = true;
+      continue;
+    }
+    if (ch === "{") stack.push("}");
+    else if (ch === "(") stack.push(")");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "}" || ch === ")" || ch === "]") {
+      if (stack[stack.length - 1] === ch) {
+        stack.pop();
+      }
+    }
+  }
+
+  if (stack.length === 0) return code;
+  return `${code}\n${stack.reverse().join("")}`;
+}
+
+/**
+ * Split a diff fragment into candidate `export ...` chunks starting at lines
+ * that begin with `export` outside of block comments and template literals.
+ */
+function splitExportChunks(code: string): string[] {
+  const lines = code.split("\n");
+  const startIndices: number[] = [];
+  let inBlockComment = false;
+  let inTemplate = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (!inBlockComment && !inTemplate && /^\s*export\b/.test(line)) {
+      startIndices.push(i);
+    }
+    let inSingle = false;
+    let inDouble = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      const next = line[j + 1];
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") {
+          inBlockComment = false;
+          j += 1;
+        }
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "\\") j += 1;
+        else if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\") j += 1;
+        else if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (inTemplate) {
+        if (ch === "\\") j += 1;
+        else if (ch === "`") inTemplate = false;
+        continue;
+      }
+      if (ch === "/" && next === "/") break;
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        j += 1;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === "`") inTemplate = true;
+    }
+  }
+
+  if (startIndices.length === 0) return [];
+  const chunks: string[] = [];
+  for (let idx = 0; idx < startIndices.length; idx++) {
+    const start = startIndices[idx] ?? 0;
+    const end = startIndices[idx + 1] ?? lines.length;
+    chunks.push(lines.slice(start, end).join("\n"));
+  }
+  return chunks;
+}
+
+function tryParseTsJsExports(
+  filePath: string,
+  code: string,
+  includeTypes: boolean,
+): string[] | null {
+  const direct = parseSync(filePath, code, { sourceType: "unambiguous" });
+  if (direct.errors.length === 0) {
+    return collectExportsFromProgram(direct.program, includeTypes);
+  }
+  const balanced = closeOpenDelimiters(code);
+  if (balanced !== code) {
+    const closed = parseSync(filePath, balanced, { sourceType: "unambiguous" });
+    if (closed.errors.length === 0) {
+      return collectExportsFromProgram(closed.program, includeTypes);
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract exported declaration names from a TS/JS/JSX/TSX source string using
+ * `oxc-parser`. Returns `null` when the source cannot be parsed cleanly.
+ */
+export function extractTsJsExports(
+  filePath: string,
+  source: string,
+  options?: { readonly includeTypes?: boolean },
+): string[] | null {
+  return tryParseTsJsExports(filePath, source, options?.includeTypes ?? false);
+}
+
+function extractRegexExportsFromLine(text: string): string[] {
+  const m = VALUE_DECL.exec(text);
+  const name = m ? (m[1] ?? m[2] ?? m[3] ?? m[4]) : undefined;
+  if (name) return [name];
+  const reexport = REEXPORT_DECL.exec(text);
+  if (!reexport?.[1]) return [];
+  const out: string[] = [];
+  for (const item of reexport[1].split(",")) {
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.startsWith("type ")) continue;
+    const parts = trimmed.split(/\s+as\s+/);
+    const exported = (parts[1] ?? parts[0] ?? "").trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(exported) && !SKIP_REEXPORT.has(exported)) {
+      out.push(exported);
+    }
+  }
+  return out;
+}
+
+function extractTsJsExportsFromSnippet(
+  filePath: string,
+  snippet: string,
+  includeTypes: boolean,
+): string[] {
+  if (!snippet.trim()) return [];
+  const whole = tryParseTsJsExports(filePath, snippet, includeTypes);
+  if (whole !== null) return whole;
+
+  const out: string[] = [];
+  for (const chunk of splitExportChunks(snippet)) {
+    const parsed = tryParseTsJsExports(filePath, chunk, includeTypes);
+    if (parsed !== null) {
+      out.push(...parsed);
+      continue;
+    }
+    // Fall back to line-based regex only for genuinely unparseable syntax fragments.
+    for (const line of chunk.split("\n")) {
+      out.push(...extractRegexExportsFromLine(line));
+    }
+  }
+  return out;
+}
+
+type DiffHunk = {
+  readonly headerText: string;
+  readonly leftLines: string[];
+  readonly rightLines: string[];
+};
+
+function splitPatchHunks(patch: string): DiffHunk[] {
+  const hunks: DiffHunk[] = [];
+  let current: DiffHunk | undefined;
+
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("@@")) {
+      current = {
+        headerText: line.replace(/^@@[^@]*@@\s*/, ""),
+        leftLines: [],
+        rightLines: [],
+      };
+      hunks.push(current);
+      continue;
+    }
+    if (!current) {
+      if (/^[+\- ]/.test(line)) {
+        current = { headerText: "", leftLines: [], rightLines: [] };
+        hunks.push(current);
+      } else {
+        continue;
+      }
+    }
+    if (line.startsWith("+")) {
+      current.rightLines.push(line.slice(1));
+    } else if (line.startsWith("-")) {
+      current.leftLines.push(line.slice(1));
+    } else if (line.startsWith(" ")) {
+      const content = line.slice(1);
+      current.leftLines.push(content);
+      current.rightLines.push(content);
+    }
+  }
+
+  return hunks;
+}
+
 /**
  * Exported values (not types) the diff touches: a declaration line it adds or
  * rewrites, a declaration named in a hunk header (git prints the enclosing
@@ -43,33 +488,46 @@ export function changedExports(files: readonly DiffFile[]): ChangedExport[] {
     seen.add(key);
     out.push({ name, file });
   };
+
   for (const f of files) {
-    if (TEST_PATH.test(f.path)) continue;
-    for (const line of f.patch?.split("\n") ?? []) {
+    if (TEST_PATH.test(f.path) || !f.patch) continue;
+
+    if (isTsJsFile(f.path)) {
+      for (const hunk of splitPatchHunks(f.patch)) {
+        if (hunk.headerText) {
+          for (const name of extractTsJsExportsFromSnippet(
+            f.path,
+            hunk.headerText,
+            false,
+          )) {
+            push(f.path, name);
+          }
+        }
+        for (const name of extractTsJsExportsFromSnippet(
+          f.path,
+          hunk.rightLines.join("\n"),
+          false,
+        )) {
+          push(f.path, name);
+        }
+        for (const name of extractTsJsExportsFromSnippet(
+          f.path,
+          hunk.leftLines.join("\n"),
+          false,
+        )) {
+          push(f.path, name);
+        }
+      }
+      continue;
+    }
+
+    for (const line of f.patch.split("\n")) {
       let text: string | undefined;
       if (line.startsWith("@@")) text = line.replace(/^@@[^@]*@@\s*/, "");
       else if (/^[+\- ]/.test(line)) text = line.slice(1);
       if (!text) continue;
-      const m = VALUE_DECL.exec(text);
-      const name = m ? (m[1] ?? m[2] ?? m[3] ?? m[4]) : undefined;
-      if (name) {
+      for (const name of extractRegexExportsFromLine(text)) {
         push(f.path, name);
-        continue;
-      }
-      const reexport = REEXPORT_DECL.exec(text);
-      if (reexport?.[1]) {
-        for (const item of reexport[1].split(",")) {
-          const trimmed = item.trim();
-          if (!trimmed || trimmed.startsWith("type ")) continue;
-          const parts = trimmed.split(/\s+as\s+/);
-          const exported = (parts[1] ?? parts[0] ?? "").trim();
-          if (
-            /^[A-Za-z_$][\w$]*$/.test(exported) &&
-            !SKIP_REEXPORT.has(exported)
-          ) {
-            push(f.path, exported);
-          }
-        }
       }
     }
   }
@@ -87,6 +545,8 @@ export type CallSite = {
 const SOURCE_GLOBS = [
   "*.ts",
   "*.tsx",
+  "*.mts",
+  "*.cts",
   "*.js",
   "*.jsx",
   "*.mjs",
@@ -152,6 +612,413 @@ function inStringOrComment(text: string, name: string): boolean {
   return !symbolRe(name).test(stripped);
 }
 
+type EnclosingSpan = {
+  readonly name: string;
+  readonly startLine: number;
+  readonly endLine: number;
+};
+
+type ParsedTsJsFile = {
+  readonly program: Program;
+  readonly lines: readonly string[];
+  readonly lineStarts: readonly number[];
+  readonly importLines: ReadonlySet<number>;
+  readonly importedNames: ReadonlySet<string>;
+  readonly enclosingFns: readonly EnclosingSpan[];
+};
+
+function isRequireExpression(node: unknown): boolean {
+  if (!isAstNode(node)) return false;
+  if (node.type === "CallExpression") {
+    const callee = node["callee"];
+    return (
+      isAstNode(callee) &&
+      callee.type === "Identifier" &&
+      callee["name"] === "require"
+    );
+  }
+  if (node.type === "MemberExpression") {
+    return isRequireExpression(node["object"]);
+  }
+  return false;
+}
+
+function addLineSpan(
+  set: Set<number>,
+  lineStarts: readonly number[],
+  start: number | undefined,
+  end: number | undefined,
+): void {
+  if (start === undefined || end === undefined) return;
+  const first = offsetToLine(lineStarts, start);
+  const last = offsetToLine(lineStarts, Math.max(start, end - 1));
+  for (let line = first; line <= last; line++) {
+    set.add(line);
+  }
+}
+
+function collectImportInfo(
+  program: Program,
+  lineStarts: readonly number[],
+): {
+  readonly importLines: Set<number>;
+  readonly importedNames: Set<string>;
+} {
+  const importLines = new Set<number>();
+  const importedNames = new Set<string>();
+
+  for (const stmt of program.body) {
+    if (stmt.type === "ImportDeclaration") {
+      addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
+      collectImportDeclNames(stmt, importedNames);
+    } else if (stmt.type === "ExportNamedDeclaration" && !stmt.declaration) {
+      addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
+      if (stmt.source) {
+        for (const spec of stmt.specifiers) {
+          const local = moduleExportName(spec.local);
+          const exported = moduleExportName(spec.exported);
+          if (local) importedNames.add(local);
+          if (exported) importedNames.add(exported);
+        }
+      }
+    } else if (stmt.type === "ExportAllDeclaration") {
+      addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
+      if (stmt.exported) {
+        const exported = moduleExportName(stmt.exported);
+        if (exported) importedNames.add(exported);
+      }
+    } else if (stmt.type === "VariableDeclaration") {
+      let hasRequire = false;
+      for (const decl of stmt.declarations) {
+        if (decl.init && isRequireExpression(decl.init)) {
+          hasRequire = true;
+          const bound: string[] = [];
+          collectPatternNames(decl.id, bound);
+          for (const n of bound) importedNames.add(n);
+        }
+      }
+      if (hasRequire) {
+        addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
+      }
+    } else if (
+      stmt.type === "ExpressionStatement" &&
+      isRequireExpression(stmt.expression)
+    ) {
+      addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
+    }
+  }
+
+  return { importLines, importedNames };
+}
+
+function collectImportDeclNames(
+  stmt: ImportDeclaration,
+  out: Set<string>,
+): void {
+  for (const spec of stmt.specifiers) {
+    if (spec.type === "ImportSpecifier") {
+      const imported = moduleExportName(spec.imported);
+      if (imported) out.add(imported);
+      out.add(spec.local.name);
+    } else if (
+      spec.type === "ImportDefaultSpecifier" ||
+      spec.type === "ImportNamespaceSpecifier"
+    ) {
+      out.add(spec.local.name);
+    }
+  }
+}
+
+function collectEnclosingFunctions(
+  program: Program,
+  lineStarts: readonly number[],
+): EnclosingSpan[] {
+  const spans: EnclosingSpan[] = [];
+
+  const visit = (node: AstNode): void => {
+    if (
+      node.type === "FunctionDeclaration" &&
+      node.start !== undefined &&
+      node.end !== undefined
+    ) {
+      const fn = node as unknown as OxcFunction;
+      if (fn.id?.name) {
+        spans.push({
+          name: fn.id.name,
+          startLine: offsetToLine(lineStarts, node.start),
+          endLine: offsetToLine(lineStarts, Math.max(node.start, node.end - 1)),
+        });
+      }
+    } else if (
+      node.type === "VariableDeclarator" &&
+      node.start !== undefined &&
+      node.end !== undefined
+    ) {
+      const decl = node as unknown as VariableDeclarator;
+      if (
+        decl.id.type === "Identifier" &&
+        decl.init &&
+        (decl.init.type === "ArrowFunctionExpression" ||
+          decl.init.type === "FunctionExpression")
+      ) {
+        spans.push({
+          name: decl.id.name,
+          startLine: offsetToLine(lineStarts, node.start),
+          endLine: offsetToLine(lineStarts, Math.max(node.start, node.end - 1)),
+        });
+      }
+    } else if (
+      node.type === "MethodDefinition" &&
+      node.start !== undefined &&
+      node.end !== undefined &&
+      !node["computed"]
+    ) {
+      const key = node["key"];
+      if (
+        isAstNode(key) &&
+        key.type === "Identifier" &&
+        typeof key["name"] === "string" &&
+        key["name"] !== "constructor"
+      ) {
+        spans.push({
+          name: key["name"],
+          startLine: offsetToLine(lineStarts, node.start),
+          endLine: offsetToLine(lineStarts, Math.max(node.start, node.end - 1)),
+        });
+      }
+    }
+
+    const keys = visitorKeys[node.type];
+    if (!keys) return;
+    for (const key of keys) {
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (const elem of child) {
+          if (isAstNode(elem)) visit(elem);
+        }
+      } else if (isAstNode(child)) {
+        visit(child);
+      }
+    }
+  };
+
+  visit(program as unknown as AstNode);
+  return spans;
+}
+
+function parseTsJsSource(
+  filePath: string,
+  source: string,
+): ParsedTsJsFile | null {
+  const result = parseSync(filePath, source, { sourceType: "unambiguous" });
+  if (result.errors.length > 0) return null;
+  const lines = source.split("\n");
+  const lineStarts = buildLineStarts(source);
+  const { importLines, importedNames } = collectImportInfo(
+    result.program,
+    lineStarts,
+  );
+  const enclosingFns = collectEnclosingFunctions(result.program, lineStarts);
+  return {
+    program: result.program,
+    lines,
+    lineStarts,
+    importLines,
+    importedNames,
+    enclosingFns,
+  };
+}
+
+const NON_REFERENCE_ID_PARENTS = new Set([
+  "FunctionDeclaration",
+  "FunctionExpression",
+  "ClassDeclaration",
+  "ClassExpression",
+  "TSEnumDeclaration",
+  "TSInterfaceDeclaration",
+  "TSTypeAliasDeclaration",
+  "TSEnumMember",
+  "TSModuleDeclaration",
+]);
+
+const NON_REFERENCE_KEY_PARENTS = new Set([
+  "PropertyDefinition",
+  "MethodDefinition",
+  "TSPropertySignature",
+  "TSMethodSignature",
+  "AccessorProperty",
+]);
+
+const LABEL_PARENTS = new Set([
+  "LabeledStatement",
+  "BreakStatement",
+  "ContinueStatement",
+]);
+
+/**
+ * Walk a parsed TS/JS/JSX/TSX AST and return exact 1-based line numbers of
+ * symbol references/calls for every requested name in `targetNames`.
+ * Ignores comments, string/template literals, property declarations, labels,
+ * JSX prop names, and local parameter/declaration identifiers.
+ */
+function findAstReferences(
+  parsed: ParsedTsJsFile,
+  targetNames: ReadonlySet<string>,
+): Map<string, number[]> {
+  const byName = new Map<string, Set<number>>();
+
+  const record = (name: string, start: number | undefined): void => {
+    if (start === undefined || !targetNames.has(name)) return;
+    const line = offsetToLine(parsed.lineStarts, start);
+    let set = byName.get(name);
+    if (!set) {
+      set = new Set<number>();
+      byName.set(name, set);
+    }
+    set.add(line);
+  };
+
+  const visit = (
+    node: AstNode,
+    parent: AstNode | undefined,
+    parentKey: string | undefined,
+    inBinding: boolean,
+  ): void => {
+    if (node.type === "JSXClosingElement") return;
+
+    if (node.type === "Identifier" && typeof node["name"] === "string") {
+      if (inBinding) return;
+      if (parent && parentKey) {
+        if (parentKey === "id" && NON_REFERENCE_ID_PARENTS.has(parent.type)) {
+          return;
+        }
+        if (
+          parentKey === "key" &&
+          NON_REFERENCE_KEY_PARENTS.has(parent.type) &&
+          !parent["computed"]
+        ) {
+          return;
+        }
+        if (parentKey === "label" && LABEL_PARENTS.has(parent.type)) {
+          return;
+        }
+        if (
+          parent.type === "Property" &&
+          parentKey === "key" &&
+          !parent["computed"]
+        ) {
+          return;
+        }
+        if (
+          parent.type === "MemberExpression" &&
+          parentKey === "property" &&
+          !parent["computed"] &&
+          isAstNode(parent["object"]) &&
+          parent["object"].type === "ThisExpression"
+        ) {
+          return;
+        }
+      }
+      record(node["name"], node.start);
+      return;
+    }
+
+    if (node.type === "JSXIdentifier" && typeof node["name"] === "string") {
+      if (parent?.type === "JSXAttribute" && parentKey === "name") return;
+      record(node["name"], node.start);
+      return;
+    }
+
+    if (node.type === "VariableDeclarator") {
+      const id = node["id"];
+      const init = node["init"];
+      const isCjsRequire = init !== undefined && isRequireExpression(init);
+      if (isAstNode(id)) {
+        visit(id, node, "id", !isCjsRequire);
+      }
+      if (isAstNode(init)) {
+        visit(init, node, "init", false);
+      }
+      return;
+    }
+
+    if (
+      node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression"
+    ) {
+      const keys = visitorKeys[node.type] ?? [];
+      for (const key of keys) {
+        const child = node[key];
+        const childBinding = key === "params" || key === "id";
+        if (Array.isArray(child)) {
+          for (const elem of child) {
+            if (isAstNode(elem)) visit(elem, node, key, childBinding);
+          }
+        } else if (isAstNode(child)) {
+          visit(child, node, key, childBinding);
+        }
+      }
+      return;
+    }
+
+    if (node.type === "CatchClause") {
+      if (isAstNode(node["param"])) {
+        visit(node["param"], node, "param", true);
+      }
+      if (isAstNode(node["body"])) {
+        visit(node["body"], node, "body", false);
+      }
+      return;
+    }
+
+    if (node.type === "AssignmentPattern") {
+      if (isAstNode(node["left"])) {
+        visit(node["left"], node, "left", inBinding);
+      }
+      if (isAstNode(node["right"])) {
+        // Default values are evaluated expressions, never bindings.
+        visit(node["right"], node, "right", false);
+      }
+      return;
+    }
+
+    if (node.type === "Property" && inBinding) {
+      if (node["computed"] && isAstNode(node["key"])) {
+        visit(node["key"], node, "key", false);
+      }
+      if (isAstNode(node["value"])) {
+        visit(node["value"], node, "value", true);
+      }
+      return;
+    }
+
+    const keys = visitorKeys[node.type];
+    if (!keys) return;
+    for (const key of keys) {
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (const elem of child) {
+          if (isAstNode(elem)) visit(elem, node, key, inBinding);
+        }
+      } else if (isAstNode(child)) {
+        visit(child, node, key, inBinding);
+      }
+    }
+  };
+
+  visit(parsed.program as unknown as AstNode, undefined, undefined, false);
+
+  const out = new Map<string, number[]>();
+  for (const [name, lines] of byName) {
+    out.set(
+      name,
+      [...lines].sort((a, b) => a - b),
+    );
+  }
+  return out;
+}
+
 let rgAvailable: boolean | undefined;
 
 function hasRg(): boolean {
@@ -167,7 +1034,9 @@ function hasRg(): boolean {
 /**
  * Whole-word references to `names` under `cwd/searchDir`, excluding the files
  * already in the diff, generated/vendored directories, and matches that occur
- * only inside strings or comments. Paths come back relative to `cwd`.
+ * only inside strings, comments, or property declarations. Uses `oxc-parser`
+ * AST traversal for TS/JS/JSX/TSX candidate files and regex fallback for other
+ * languages or unparseable syntax fragments. Paths come back relative to `cwd`.
  * Best-effort: no search binary, or a search error, yields an empty map. Capped
  * so a hot identifier cannot flood the prompt.
  */
@@ -223,20 +1092,67 @@ export function findCallSites(
         },
       );
   if (res.error || (res.status !== 0 && res.status !== 1)) return out;
-  const wordRe = new Map(names.map((n) => [n, symbolRe(n)]));
+
+  const candidatesByPath = new Map<
+    string,
+    Array<{ readonly line: number; readonly text: string }>
+  >();
   for (const raw of res.stdout.split("\n")) {
     const m = /^(?:\.\/)?(.+?):(\d+):(.*)$/.exec(raw);
     const [, path, lineNo, rest] = m ?? [];
     if (!path || !lineNo || rest === undefined) continue;
     if (excludePaths.has(path) || TEST_PATH.test(path)) continue;
-    const text = rest.trim();
-    for (const [name, re] of wordRe) {
-      if (!re.test(text) || inStringOrComment(text, name)) continue;
-      const list = out.get(name) ?? [];
-      if (list.length < perNameCap) {
-        list.push({ path, line: Number(lineNo), text: text.slice(0, 160) });
+    let list = candidatesByPath.get(path);
+    if (!list) {
+      list = [];
+      candidatesByPath.set(path, list);
+    }
+    list.push({ line: Number(lineNo), text: rest.trim() });
+  }
+
+  const targetNameSet = new Set(names);
+  const wordRe = new Map(names.map((n) => [n, symbolRe(n)]));
+
+  const pushSite = (name: string, site: CallSite): void => {
+    const list = out.get(name) ?? [];
+    if (list.length < perNameCap) {
+      list.push(site);
+    }
+    out.set(name, list);
+  };
+
+  for (const [path, rawHits] of candidatesByPath) {
+    if (isTsJsFile(path)) {
+      let parsed: ParsedTsJsFile | null = null;
+      try {
+        const source = readFileSync(join(cwd, path), "utf8");
+        parsed = parseTsJsSource(path, source);
+      } catch {
+        parsed = null;
       }
-      out.set(name, list);
+      if (parsed) {
+        const refs = findAstReferences(parsed, targetNameSet);
+        for (const name of names) {
+          const hitLines = refs.get(name);
+          if (!hitLines) continue;
+          for (const line of hitLines) {
+            const text = (parsed.lines[line - 1] ?? "").trim().slice(0, 160);
+            pushSite(name, { path, line, text });
+          }
+        }
+        continue;
+      }
+    }
+
+    for (const hit of rawHits) {
+      for (const [name, re] of wordRe) {
+        if (!re.test(hit.text) || inStringOrComment(hit.text, name)) continue;
+        pushSite(name, {
+          path,
+          line: hit.line,
+          text: hit.text.slice(0, 160),
+        });
+      }
     }
   }
   return out;
@@ -245,29 +1161,54 @@ export function findCallSites(
 const FN_DECL =
   /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)/;
 
-/** Source lines of `path` under `cwd`, or [] when unreadable. Cached per call tree. */
-function linesOf(
-  cache: Map<string, string[]>,
+type CachedFile = {
+  readonly lines: readonly string[];
+  readonly parsed: ParsedTsJsFile | null;
+};
+
+/** Source lines and optional parsed AST of `path` under `cwd`. Cached per call tree. */
+function fileEntryOf(
+  cache: Map<string, CachedFile>,
   cwd: string,
   path: string,
-): string[] {
-  let lines = cache.get(path);
-  if (!lines) {
+): CachedFile {
+  let entry = cache.get(path);
+  if (!entry) {
     try {
-      lines = readFileSync(join(cwd, path), "utf8").split("\n");
+      const source = readFileSync(join(cwd, path), "utf8");
+      const parsed = isTsJsFile(path) ? parseTsJsSource(path, source) : null;
+      entry = {
+        lines: parsed ? parsed.lines : source.split("\n"),
+        parsed,
+      };
     } catch {
-      lines = [];
+      entry = { lines: [], parsed: null };
     }
-    cache.set(path, lines);
+    cache.set(path, entry);
   }
-  return lines;
+  return entry;
 }
 
-/** Name of the nearest function declaration above `line` (1-based), exported or not. */
+/** Name of the nearest enclosing function declaration for `line` (1-based), exported or not. */
 function enclosingFunction(
-  lines: readonly string[],
+  entry: CachedFile,
   line: number,
 ): string | undefined {
+  if (entry.parsed) {
+    let best: EnclosingSpan | undefined;
+    let bestSize = Number.POSITIVE_INFINITY;
+    for (const fn of entry.parsed.enclosingFns) {
+      if (fn.startLine <= line && line <= fn.endLine) {
+        const size = fn.endLine - fn.startLine;
+        if (size <= bestSize) {
+          best = fn;
+          bestSize = size;
+        }
+      }
+    }
+    return best?.name;
+  }
+  const { lines } = entry;
   for (let i = Math.min(line, lines.length) - 1; i >= 0; i--) {
     const m = FN_DECL.exec(lines[i] ?? "");
     if (m) return m[1] ?? m[2];
@@ -279,7 +1220,7 @@ function enclosingFunction(
  * Set of 1-based line numbers belonging to import/re-export/require statements
  * in `lines`, including multi-line `import {\n  foo,\n} from "..."` blocks.
  */
-function importLineNumbers(lines: readonly string[]): Set<number> {
+function importLineNumbersRegex(lines: readonly string[]): Set<number> {
   const set = new Set<number>();
   let inBlock: false | "import" | "export" | "paren" = false;
   for (let i = 0; i < lines.length; i++) {
@@ -321,6 +1262,12 @@ function importLineNumbers(lines: readonly string[]): Set<number> {
   return set;
 }
 
+function importLinesOf(entry: CachedFile): ReadonlySet<number> {
+  return entry.parsed
+    ? entry.parsed.importLines
+    : importLineNumbersRegex(entry.lines);
+}
+
 /**
  * True when `lines` contains a single- or multi-line import/require/re-export
  * statement that pulls in `name`. A sibling package that imports a symbol of
@@ -328,9 +1275,23 @@ function importLineNumbers(lines: readonly string[]): Set<number> {
  * an unrelated same-named function defined locally has no such import.
  */
 export function importsSymbol(lines: readonly string[], name: string): boolean {
+  const parsed = parseTsJsSource("module.tsx", lines.join("\n"));
+  if (parsed) {
+    return parsed.importedNames.has(name);
+  }
   const re = symbolRe(name);
-  for (const lineNo of importLineNumbers(lines)) {
+  for (const lineNo of importLineNumbersRegex(lines)) {
     const l = lines[lineNo - 1] ?? "";
+    if (re.test(l) && !inStringOrComment(l, name)) return true;
+  }
+  return false;
+}
+
+function entryImportsSymbol(entry: CachedFile, name: string): boolean {
+  if (entry.parsed) return entry.parsed.importedNames.has(name);
+  const re = symbolRe(name);
+  for (const lineNo of importLineNumbersRegex(entry.lines)) {
+    const l = entry.lines[lineNo - 1] ?? "";
     if (re.test(l) && !inStringOrComment(l, name)) return true;
   }
   return false;
@@ -371,7 +1332,7 @@ export function transitiveCallSites(
   excludePaths: ReadonlySet<string>,
 ): CallSiteGroup[] {
   const groups: CallSiteGroup[] = [];
-  const cache = new Map<string, string[]>();
+  const cache = new Map<string, CachedFile>();
   const seen = new Set(changed.map((c) => c.name));
   // Functions to look up next: name -> where it is defined and what it calls.
   let frontier = changed.map((c) => ({ name: c.name, file: c.file, uses: "" }));
@@ -398,9 +1359,10 @@ export function transitiveCallSites(
         const sites = (found.get(fn.name) ?? [])
           .filter((s) => {
             if (FN_DECL.test(s.text) || /^import\b/.test(s.text)) return false;
-            return !importLineNumbers(linesOf(cache, cwd, s.path)).has(s.line);
+            const entry = fileEntryOf(cache, cwd, s.path);
+            return !importLinesOf(entry).has(s.line);
           })
-          .map((s) => withContext(linesOf(cache, cwd, s.path), s));
+          .map((s) => withContext(fileEntryOf(cache, cwd, s.path).lines, s));
         if (sites.length === 0) continue;
         groups.push({
           name: fn.name,
@@ -409,7 +1371,7 @@ export function transitiveCallSites(
         });
         for (const s of sites) {
           const enclosing = enclosingFunction(
-            linesOf(cache, cwd, s.path),
+            fileEntryOf(cache, cwd, s.path),
             s.line,
           );
           if (!enclosing || seen.has(enclosing)) continue;
@@ -426,7 +1388,7 @@ export function transitiveCallSites(
   // packages, but that hides the one caller a monorepo change most often
   // breaks: a sibling package that imports the changed export. Search the whole
   // checkout for the changed exports and keep a site only when its file is in a
-  // different package AND imports the symbol — the import gate separates a real
+  // different package AND imports the symbol: the import gate separates a real
   // consumer from an unrelated same-named definition.
   const declRoot = new Map(
     changed.map((c) => [c.name, packageRoot(cwd, c.file)]),
@@ -448,13 +1410,12 @@ export function transitiveCallSites(
         ) {
           return false;
         }
-        const fileLines = linesOf(cache, cwd, s.path);
+        const entry = fileEntryOf(cache, cwd, s.path);
         return (
-          !importLineNumbers(fileLines).has(s.line) &&
-          importsSymbol(fileLines, c.name)
+          !importLinesOf(entry).has(s.line) && entryImportsSymbol(entry, c.name)
         );
       })
-      .map((s) => withContext(linesOf(cache, cwd, s.path), s));
+      .map((s) => withContext(fileEntryOf(cache, cwd, s.path).lines, s));
     if (extra.length > 0) crossByName.set(c.name, extra);
   }
   if (crossByName.size === 0) return groups;
