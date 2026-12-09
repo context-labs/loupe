@@ -56,40 +56,188 @@ export const ALLOWED_GIT_SUBCOMMANDS = [
 
 type AllowedGitSubcommand = (typeof ALLOWED_GIT_SUBCOMMANDS)[number];
 
-const BLOCKED_GIT_FLAGS = new Set([
-  "-c",
-  "-o",
-  "-O",
-  "--config",
-  "--config-env",
-  "--contents",
-  "--exclude-from",
-  "--exec",
-  "--exec-path",
-  "--ext-diff",
-  "--git-dir",
-  "--namespace",
-  "--no-index",
-  "--output",
-  "--stdin",
-  "--textconv",
-  "--upload-pack",
-  "--work-tree",
-]);
+type GitOptionSpec = {
+  readonly kind: "bool" | "value" | "optional-value";
+  readonly valuePattern?: RegExp;
+};
 
-const BLOCKED_GIT_FLAG_PREFIXES = [
-  "--config=",
-  "--config-env=",
-  "--contents=",
-  "--exclude-from=",
-  "--exec=",
-  "--exec-path=",
-  "--git-dir=",
-  "--namespace=",
-  "--output=",
-  "--upload-pack=",
-  "--work-tree=",
-];
+const INT_VALUE = /^\d+$/;
+const DIFF_FILTER_VALUE = /^[ACDMRTUXB*]+$/i;
+const WORD_DIFF_VALUE = /^(?:color|plain|porcelain|none)$/;
+const BLAME_LINE_RANGE = /^(?:\d+|[+-]\d+)(?:,(?:\d+|[+-]\d+))?$/;
+const UNTRACKED_VALUE = /^(?:no|normal|all)$/;
+const PORCELAIN_VERSION = /^v[12]$/;
+const COLOR_VALUE = /^(?:never|auto)$/;
+
+function boolOpts(names: readonly string[]): Record<string, GitOptionSpec> {
+  const map: Record<string, GitOptionSpec> = {};
+  for (const name of names) {
+    map[name] = { kind: "bool" };
+  }
+  return map;
+}
+
+const COMMON_DIFF_BOOL_OPTS = [
+  "--stat",
+  "--numstat",
+  "--shortstat",
+  "--name-only",
+  "--name-status",
+  "--summary",
+  "-p",
+  "--patch",
+  "-s",
+  "--no-patch",
+  "-w",
+  "--ignore-all-space",
+  "-b",
+  "--ignore-space-change",
+  "--ignore-blank-lines",
+  "-M",
+  "-C",
+  "--raw",
+  "--no-color",
+  "--no-ext-diff",
+  "--no-textconv",
+] as const;
+
+const ALLOWED_GIT_OPTIONS: Record<
+  AllowedGitSubcommand,
+  Record<string, GitOptionSpec>
+> = {
+  log: {
+    ...boolOpts([
+      ...COMMON_DIFF_BOOL_OPTS,
+      "--oneline",
+      "--first-parent",
+      "--no-merges",
+      "--merges",
+      "--follow",
+      "--graph",
+      "--decorate",
+      "--no-decorate",
+      "--all",
+      "--reverse",
+      "--date-order",
+      "--topo-order",
+      "--author-date-order",
+      "--abbrev-commit",
+      "--no-abbrev-commit",
+    ]),
+    "-n": { kind: "value", valuePattern: INT_VALUE },
+    "--max-count": { kind: "value", valuePattern: INT_VALUE },
+    "--skip": { kind: "value", valuePattern: INT_VALUE },
+    "-U": { kind: "value", valuePattern: INT_VALUE },
+    "--unified": { kind: "value", valuePattern: INT_VALUE },
+    "--abbrev": { kind: "optional-value", valuePattern: INT_VALUE },
+    "--since": { kind: "value" },
+    "--after": { kind: "value" },
+    "--until": { kind: "value" },
+    "--before": { kind: "value" },
+    "--author": { kind: "value" },
+    "--committer": { kind: "value" },
+    "--grep": { kind: "value" },
+    "--format": { kind: "value" },
+    "--pretty": { kind: "value" },
+    "--date": { kind: "value" },
+    "-S": { kind: "value" },
+    "-G": { kind: "value" },
+    "--diff-filter": { kind: "value", valuePattern: DIFF_FILTER_VALUE },
+    "--color": { kind: "optional-value", valuePattern: COLOR_VALUE },
+  },
+  show: {
+    ...boolOpts([
+      ...COMMON_DIFF_BOOL_OPTS,
+      "--oneline",
+      "-q",
+      "--quiet",
+      "--abbrev-commit",
+      "--no-abbrev-commit",
+    ]),
+    "-U": { kind: "value", valuePattern: INT_VALUE },
+    "--unified": { kind: "value", valuePattern: INT_VALUE },
+    "--abbrev": { kind: "optional-value", valuePattern: INT_VALUE },
+    "--format": { kind: "value" },
+    "--pretty": { kind: "value" },
+    "--date": { kind: "value" },
+    "--diff-filter": { kind: "value", valuePattern: DIFF_FILTER_VALUE },
+    "--word-diff": { kind: "optional-value", valuePattern: WORD_DIFF_VALUE },
+    "--color": { kind: "optional-value", valuePattern: COLOR_VALUE },
+  },
+  diff: {
+    ...boolOpts([
+      ...COMMON_DIFF_BOOL_OPTS,
+      "--cached",
+      "--staged",
+      "--check",
+      "-W",
+      "--function-context",
+    ]),
+    "-U": { kind: "value", valuePattern: INT_VALUE },
+    "--unified": { kind: "value", valuePattern: INT_VALUE },
+    "--abbrev": { kind: "optional-value", valuePattern: INT_VALUE },
+    "--diff-filter": { kind: "value", valuePattern: DIFF_FILTER_VALUE },
+    "-S": { kind: "value" },
+    "-G": { kind: "value" },
+    "--word-diff": { kind: "optional-value", valuePattern: WORD_DIFF_VALUE },
+    "--word-diff-regex": { kind: "value" },
+    "--color": { kind: "optional-value", valuePattern: COLOR_VALUE },
+  },
+  blame: {
+    ...boolOpts([
+      "--porcelain",
+      "--line-porcelain",
+      "--incremental",
+      "-e",
+      "--show-email",
+      "-f",
+      "--show-name",
+      "-n",
+      "--show-number",
+      "-s",
+      "-l",
+      "-t",
+      "-w",
+      "-M",
+      "-C",
+      "--first-parent",
+      "--no-progress",
+    ]),
+    "-L": { kind: "value", valuePattern: BLAME_LINE_RANGE },
+    "--since": { kind: "value" },
+    "--date": { kind: "value" },
+    "--abbrev": { kind: "optional-value", valuePattern: INT_VALUE },
+  },
+  status: {
+    ...boolOpts([
+      "-s",
+      "--short",
+      "-b",
+      "--branch",
+      "--ignored",
+      "--no-renames",
+      "--renames",
+    ]),
+    "--porcelain": {
+      kind: "optional-value",
+      valuePattern: PORCELAIN_VERSION,
+    },
+    "-u": { kind: "optional-value", valuePattern: UNTRACKED_VALUE },
+    "--untracked-files": {
+      kind: "optional-value",
+      valuePattern: UNTRACKED_VALUE,
+    },
+  },
+};
+
+const ALLOWED_GIT_SHORTHANDS: Record<AllowedGitSubcommand, readonly RegExp[]> =
+  {
+    log: [/^-\d+$/, /^-n\d+$/, /^-U\d+$/, /^-[MC]\d*%?$/],
+    show: [/^-U\d+$/, /^-[MC]\d*%?$/],
+    diff: [/^-U\d+$/, /^-[MC]\d*%?$/],
+    blame: [/^-L(?:\d+|[+-]\d+)(?:,(?:\d+|[+-]\d+))?$/, /^-[MC]\d*$/],
+    status: [/^-u(?:no|normal|all)$/],
+  };
 
 function containsPath(parent: string, child: string): boolean {
   if (child === parent) return true;
@@ -300,26 +448,107 @@ function textResult(
   };
 }
 
-function validateGitArg(arg: string): void {
-  if (arg.includes("\0")) {
+function validateGitOptionValue(
+  subcommand: AllowedGitSubcommand,
+  flagName: string,
+  value: string,
+  spec: GitOptionSpec,
+): void {
+  if (value.includes("\0")) {
     throw new Error("Invalid NUL byte in git argument");
   }
-  if (BLOCKED_GIT_FLAGS.has(arg)) {
-    throw new Error(`Disallowed git flag "${arg}"`);
+  if (spec.valuePattern && !spec.valuePattern.test(value)) {
+    throw new Error(
+      `Invalid value "${value}" for git ${subcommand} option "${flagName}"`,
+    );
   }
-  for (const prefix of BLOCKED_GIT_FLAG_PREFIXES) {
-    if (arg.startsWith(prefix)) {
-      throw new Error(`Disallowed git flag "${arg}"`);
+}
+
+function validateGitPositionalArg(
+  realBase: string,
+  subcommand: AllowedGitSubcommand,
+  arg: string,
+): void {
+  if (subcommand === "status") {
+    throw new Error(
+      `Positional argument "${arg}" is not allowed for "git status"; pass paths via "paths"`,
+    );
+  }
+  if (
+    arg.startsWith("/") ||
+    arg.startsWith("\\") ||
+    arg.startsWith("~") ||
+    /(?:^|[\\/])\.\.(?:$|[\\/])/.test(arg)
+  ) {
+    throw new Error(`Disallowed path-like git argument "${arg}"`);
+  }
+  // If a positional token resolves to a filesystem entry in workdir (including
+  // a symlink), ensure it stays strictly inside the workdir jail.
+  const candidate = resolve(realBase, arg);
+  let exists = false;
+  try {
+    lstatSync(candidate);
+    exists = true;
+  } catch {
+    exists = false;
+  }
+  if (exists) {
+    resolveJailedPath(realBase, arg);
+  }
+}
+
+/**
+ * Validate `git_inspect` arguments against an explicit per-subcommand allowlist
+ * of read-only flags and value shapes so unknown flags or git option
+ * abbreviations (e.g. `--cont=...` for `--contents=...`) cannot bypass the jail.
+ */
+function validateGitFlagArgs(
+  realBase: string,
+  subcommand: AllowedGitSubcommand,
+  flagArgs: readonly string[],
+): void {
+  const allowed = ALLOWED_GIT_OPTIONS[subcommand];
+  const shorthands = ALLOWED_GIT_SHORTHANDS[subcommand];
+
+  for (let i = 0; i < flagArgs.length; i++) {
+    const arg = flagArgs[i];
+    if (arg === undefined) continue;
+    if (arg.includes("\0")) {
+      throw new Error("Invalid NUL byte in git argument");
     }
-  }
-  if (arg.startsWith("-c") && arg.length > 2) {
-    throw new Error(`Disallowed git flag "${arg}"`);
-  }
-  if (arg.startsWith("-o") && arg.length > 2) {
-    throw new Error(`Disallowed git flag "${arg}"`);
-  }
-  if (arg.startsWith("-O") && arg.length > 2) {
-    throw new Error(`Disallowed git flag "${arg}"`);
+    if (!arg.startsWith("-")) {
+      validateGitPositionalArg(realBase, subcommand, arg);
+      continue;
+    }
+
+    if (shorthands.some((re) => re.test(arg))) {
+      continue;
+    }
+
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0) {
+      const flagName = arg.slice(0, eqIdx);
+      const value = arg.slice(eqIdx + 1);
+      const spec = allowed[flagName];
+      if (!spec || spec.kind === "bool") {
+        throw new Error(`Disallowed git flag "${arg}" for "git ${subcommand}"`);
+      }
+      validateGitOptionValue(subcommand, flagName, value, spec);
+      continue;
+    }
+
+    const spec = allowed[arg];
+    if (!spec) {
+      throw new Error(`Disallowed git flag "${arg}" for "git ${subcommand}"`);
+    }
+    if (spec.kind === "value") {
+      const next = flagArgs[i + 1];
+      if (next === undefined) {
+        throw new Error(`Missing value for git ${subcommand} option "${arg}"`);
+      }
+      validateGitOptionValue(subcommand, arg, next, spec);
+      i += 1;
+    }
   }
 }
 
@@ -345,9 +574,7 @@ function runGitInspect(
   const flagArgs = sepIdx === -1 ? rawArgs : rawArgs.slice(0, sepIdx);
   const trailingPaths = sepIdx === -1 ? [] : rawArgs.slice(sepIdx + 1);
 
-  for (const arg of flagArgs) {
-    validateGitArg(arg);
-  }
+  validateGitFlagArgs(realBase, subcommand, flagArgs);
 
   const combinedPaths = [...trailingPaths, ...rawPaths];
   const jailedRelPaths: string[] = [];
@@ -365,6 +592,8 @@ function runGitInspect(
     "core.fsmonitor=false",
     "-c",
     "diff.external=",
+    "-c",
+    "diff.textconv=",
     "-c",
     "core.pager=cat",
     subcommand,

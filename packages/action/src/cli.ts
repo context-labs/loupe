@@ -323,7 +323,11 @@ program
         const settings = opts.config ? loadSettings(opts.config) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
-          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+          opts.model ??
+          settings.model ??
+          settings.whip?.defaultModel ??
+          settings.whip?.models[0] ??
+          "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
@@ -668,7 +672,11 @@ program
 
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
-          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+          opts.model ??
+          settings.model ??
+          settings.whip?.defaultModel ??
+          settings.whip?.models[0] ??
+          "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
@@ -1470,7 +1478,11 @@ program
         const settings = configPath ? loadSettings(configPath) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
-          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+          opts.model ??
+          settings.model ??
+          settings.whip?.defaultModel ??
+          settings.whip?.models[0] ??
+          "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
