@@ -775,4 +775,79 @@ describe("runLoupeMcpStdio", () => {
 
     await expect(done).rejects.toThrow(/EPIPE: broken pipe/);
   });
+
+  it("does not prematurely drain an in-flight request with id 0 when cancelled", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stderr = new PassThrough();
+
+    const received: Array<Record<string, unknown>> = [];
+    let pendingLine = "";
+    output.on("data", (chunk) => {
+      pendingLine += chunk.toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          received.push(JSON.parse(trimmed) as Record<string, unknown>);
+        }
+      }
+    });
+
+    const delayedThreads = vi.fn(
+      () =>
+        new Promise<LoupeThread[]>((resolve) => {
+          setTimeout(() => resolve([]), 40);
+        }),
+    );
+
+    const done = runLoupeMcpStdio({
+      input,
+      output,
+      stderr,
+      resolveToken: () => "ghp_test",
+      makeOctokit: () => ({}) as Octokit,
+      listLoupeThreads: delayedThreads,
+    });
+
+    input.write(
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "cancel-zero-test", version: "1.0.0" },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 0,
+          method: "tools/call",
+          params: {
+            name: "loupe_list_threads",
+            arguments: { pr: "acme/app#42" },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 0, reason: "test" },
+        }),
+        "",
+      ].join("\n"),
+    );
+    input.end();
+
+    await done;
+
+    expect(received.map((m) => m["id"])).toEqual([1, 0]);
+  });
 });

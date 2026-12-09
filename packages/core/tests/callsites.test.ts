@@ -914,4 +914,54 @@ describe("oxc-parser AST export and call-site extraction", () => {
       "Mode",
     ]);
   });
+
+  it("registers destructured and namespace awaited dynamic import() bindings for cross-package call sites", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-dynamic-import-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/destructured.ts"),
+      [
+        "export async function runDestructured() {",
+        '  const { target } = await import("@acme/core");',
+        "  return target();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/namespace.ts"),
+      [
+        "export async function runNamespace() {",
+        '  const core = await import("@acme/core");',
+        "  return core.target();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    const locations = (groups[0]?.sites ?? [])
+      .map((s) => `${s.path}:${s.line}`)
+      .sort();
+    expect(locations).toEqual([
+      "packages/app/src/destructured.ts:3",
+      "packages/app/src/namespace.ts:3",
+    ]);
+  });
 });

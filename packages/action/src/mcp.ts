@@ -733,7 +733,12 @@ class DrainableTransport implements Transport {
       "requestId" in message.params
     ) {
       const requestId = (message.params as { requestId?: unknown }).requestId;
-      if (typeof requestId === "string" || typeof requestId === "number") {
+      // MCP SDK's _oncancel ignores requestId === 0 via a falsy check, so only
+      // release non-zero IDs here to avoid prematurely draining an active call.
+      if (
+        (typeof requestId === "string" || typeof requestId === "number") &&
+        requestId !== 0
+      ) {
         this.releaseRequestId(requestId);
       }
     }

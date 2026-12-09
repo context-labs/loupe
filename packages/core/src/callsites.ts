@@ -707,6 +707,52 @@ function isRequireExpression(node: unknown): boolean {
   return false;
 }
 
+function isDynamicImportExpression(node: unknown): boolean {
+  if (!isAstNode(node)) return false;
+  if (node.type === "ImportExpression") return true;
+  if (node.type === "AwaitExpression") {
+    return isDynamicImportExpression(node["argument"]);
+  }
+  if (node.type === "ParenthesizedExpression") {
+    return isDynamicImportExpression(node["expression"]);
+  }
+  if (node.type === "MemberExpression") {
+    return isDynamicImportExpression(node["object"]);
+  }
+  return false;
+}
+
+function collectNamespaceMembers(
+  node: AstNode,
+  namespace: string,
+  out: Set<string>,
+): void {
+  if (
+    node.type === "MemberExpression" &&
+    !node["computed"] &&
+    isAstNode(node["object"]) &&
+    node["object"].type === "Identifier" &&
+    node["object"]["name"] === namespace &&
+    isAstNode(node["property"]) &&
+    node["property"].type === "Identifier" &&
+    typeof node["property"]["name"] === "string"
+  ) {
+    out.add(node["property"]["name"]);
+  }
+  const keys = visitorKeys[node.type];
+  if (!keys) return;
+  for (const key of keys) {
+    const child = node[key];
+    if (Array.isArray(child)) {
+      for (const elem of child) {
+        if (isAstNode(elem)) collectNamespaceMembers(elem, namespace, out);
+      }
+    } else if (isAstNode(child)) {
+      collectNamespaceMembers(child, namespace, out);
+    }
+  }
+}
+
 function addLineSpan(
   set: Set<number>,
   lineStarts: readonly number[],
@@ -791,30 +837,45 @@ function collectImportInfo(
     }
   }
 
-  // Walk the entire AST so nested CommonJS `require(...)` statements inside
-  // functions, conditionals, or try/catch blocks record imported names and
-  // spans identically to top-level requires.
-  const visitRequires = (node: AstNode): void => {
+  // Walk the entire AST so nested CommonJS `require(...)` statements and
+  // awaited dynamic `import(...)` bindings record imported names and spans.
+  const visitDynamicOrRequireImports = (node: AstNode): void => {
     if (node.type === "VariableDeclaration") {
       const declarations = node["declarations"];
       if (Array.isArray(declarations)) {
-        let requireCount = 0;
+        let importCount = 0;
         for (const elem of declarations) {
           if (!isAstNode(elem) || elem.type !== "VariableDeclarator") continue;
           const decl = elem as unknown as VariableDeclarator;
-          if (decl.init && isRequireExpression(decl.init)) {
-            requireCount += 1;
+          const isDynamic =
+            decl.init !== null &&
+            decl.init !== undefined &&
+            isDynamicImportExpression(decl.init);
+          const isReq =
+            decl.init !== null &&
+            decl.init !== undefined &&
+            isRequireExpression(decl.init);
+          if (isReq || isDynamic) {
+            importCount += 1;
             collectRequireBindingNames(decl, importedNames);
+            if (isDynamic && decl.id.type === "Identifier") {
+              collectNamespaceMembers(
+                program as unknown as AstNode,
+                decl.id.name,
+                importedNames,
+              );
+            }
             addLineSpan(importLines, lineStarts, decl.start, decl.end);
           }
         }
-        if (requireCount > 0 && requireCount === declarations.length) {
+        if (importCount > 0 && importCount === declarations.length) {
           addLineSpan(importLines, lineStarts, node.start, node.end);
         }
       }
     } else if (
       node.type === "ExpressionStatement" &&
-      isRequireExpression(node["expression"])
+      (isRequireExpression(node["expression"]) ||
+        isDynamicImportExpression(node["expression"]))
     ) {
       addLineSpan(importLines, lineStarts, node.start, node.end);
     }
@@ -825,15 +886,15 @@ function collectImportInfo(
       const child = node[key];
       if (Array.isArray(child)) {
         for (const elem of child) {
-          if (isAstNode(elem)) visitRequires(elem);
+          if (isAstNode(elem)) visitDynamicOrRequireImports(elem);
         }
       } else if (isAstNode(child)) {
-        visitRequires(child);
+        visitDynamicOrRequireImports(child);
       }
     }
   };
 
-  visitRequires(program as unknown as AstNode);
+  visitDynamicOrRequireImports(program as unknown as AstNode);
 
   return { importLines, importedNames };
 }
