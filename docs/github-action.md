@@ -174,6 +174,14 @@ an explicit non-secret environment safelist (`VERIFY_ENV_SAFELIST` in
 toolchain/XDG/proxy vars) — workflow secrets, `GITHUB_TOKEN`, `GITHUB_ENV`, and
 OIDC request tokens are stripped.
 
+The command is gated per reviewer: a reviewer only awaits `verify-command` when
+at least one of its scoped changed files matches TS/JS extensions (`.ts`, `.tsx`,
+`.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), `tsconfig*.json`, or
+`package.json`. Reviewers scoped only to non-matching files (such as docs or SQL
+migrations) skip `verify-command` and start immediately. Override the default
+file globs with comma-separated `LOUPE_VERIFY_COMMAND_GLOBS` (e.g.
+`**/*.sql,**/*.ts`).
+
 The command is capped at 3 minutes by default. A large monorepo whose cold
 type-check runs longer needs `LOUPE_TYPE_CHECK_TIMEOUT_MS` raised (ms), or the
 command is killed and the review proceeds without type-check context.
@@ -195,6 +203,8 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness run in ms, covering both CLI subprocesses and in-process `pi` runs; default 15 minutes),
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),
+`LOUPE_VERIFY_COMMAND` (base-controlled command for type-check ground truth),
+`LOUPE_VERIFY_COMMAND_GLOBS` (comma-separated globs gating which reviewers run `verify-command`; defaults to TS/JS files, `tsconfig*.json`, and `package.json`),
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes).
 Comment/chat mode is auto-detected from `GITHUB_EVENT_NAME` (`issue_comment` /
 `pull_request_review_comment`), which the runner sets. Under `workflow_dispatch`

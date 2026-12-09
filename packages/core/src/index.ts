@@ -87,6 +87,7 @@ import {
   buildUserPrompt,
   buildVerifySystemPrompt,
   buildVerifyUserPrompt,
+  exportCallSiteKey,
   type ReasoningEffort,
 } from "./prompt";
 import {
@@ -1636,19 +1637,23 @@ async function produceReviewCore(input: {
         req.runCache?.callSitesCache,
       );
       const text = renderCallSites(groups, prefix);
-      const rootExportNames = new Set(rawExports.map((e) => e.name));
+      const rootByName = new Map<string, ChangedExport>();
+      const ambiguousNames = new Set<string>();
+      for (const exp of rawExports) {
+        if (rootByName.has(exp.name)) {
+          ambiguousNames.add(exp.name);
+        } else {
+          rootByName.set(exp.name, exp);
+        }
+      }
       const parentOf = new Map<string, string>();
       for (const g of groups) {
         if (g.via) parentOf.set(g.name, g.via.uses);
       }
-      const resolveRootExport = (name: string): string => {
+      const resolveRootName = (name: string): string => {
         let cur = name;
         const visited = new Set<string>();
-        while (
-          !rootExportNames.has(cur) &&
-          parentOf.has(cur) &&
-          !visited.has(cur)
-        ) {
+        while (!rootByName.has(cur) && parentOf.has(cur) && !visited.has(cur)) {
           visited.add(cur);
           cur = parentOf.get(cur) ?? cur;
         }
@@ -1656,7 +1661,18 @@ async function produceReviewCore(input: {
       };
       const sitesByExport = new Map<string, CallSite[]>();
       for (const g of groups) {
-        const key = resolveRootExport(g.name);
+        let key: string;
+        if (g.root) {
+          key = exportCallSiteKey(`${prefix}${g.root.file}`, g.root.name);
+        } else {
+          const rootName = resolveRootName(g.name);
+          const uniqueRoot = !ambiguousNames.has(rootName)
+            ? rootByName.get(rootName)
+            : undefined;
+          key = uniqueRoot
+            ? exportCallSiteKey(uniqueRoot.file, uniqueRoot.name)
+            : rootName;
+        }
         const list = sitesByExport.get(key) ?? [];
         for (const s of g.sites) {
           list.push(prefix ? { ...s, path: `${prefix}${s.path}` } : s);

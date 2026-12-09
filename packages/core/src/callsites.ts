@@ -1972,6 +1972,8 @@ function withContext(lines: readonly string[], site: CallSite): CallSite {
 
 export type CallSiteGroup = {
   readonly name: string;
+  /** The changed export this call-site group originates from (preserves file attribution when two files export the same symbol name). */
+  readonly root?: ChangedExport;
   /** For a later hop: the file that defines this function and the changed-or-derived function it calls. */
   readonly via?: { readonly file: string; readonly uses: string };
   readonly sites: readonly CallSite[];
@@ -1998,9 +2000,15 @@ export async function transitiveCallSites(
 ): Promise<CallSiteGroup[]> {
   const groups: CallSiteGroup[] = [];
   const fileCache = sharedCache?.parsedFiles ?? new Map<string, CachedFile>();
-  const seen = new Set(changed.map((c) => c.name));
-  // Functions to look up next: name -> where it is defined and what it calls.
-  let frontier = changed.map((c) => ({ name: c.name, file: c.file, uses: "" }));
+  const rootKey = (exp: ChangedExport): string => `${exp.file}\0${exp.name}`;
+  const seen = new Set(changed.map((c) => rootKey(c)));
+  // Functions to look up next: name -> where it is defined, what it calls, and which changed export it belongs to.
+  let frontier = changed.map((c) => ({
+    name: c.name,
+    file: c.file,
+    uses: "",
+    root: c,
+  }));
 
   for (let hop = 1; hop <= MAX_HOPS && frontier.length > 0; hop++) {
     const next: typeof frontier = [];
@@ -2039,6 +2047,7 @@ export async function transitiveCallSites(
         if (sites.length === 0) continue;
         groups.push({
           name: fn.name,
+          root: fn.root,
           via: fn.uses ? { file: fn.file, uses: fn.uses } : undefined,
           sites,
         });
@@ -2047,9 +2056,15 @@ export async function transitiveCallSites(
             fileEntryOf(fileCache, cwd, s.path),
             s.line,
           );
-          if (!enclosing || seen.has(enclosing)) continue;
-          seen.add(enclosing);
-          next.push({ name: enclosing, file: s.path, uses: fn.name });
+          const enclosingKey = `${fn.root.file}\0${enclosing ?? ""}`;
+          if (!enclosing || seen.has(enclosingKey)) continue;
+          seen.add(enclosingKey);
+          next.push({
+            name: enclosing,
+            file: s.path,
+            uses: fn.name,
+            root: fn.root,
+          });
         }
       }
     }
@@ -2063,9 +2078,6 @@ export async function transitiveCallSites(
   // checkout for the changed exports and keep a site only when its file is in a
   // different package AND imports the symbol: the import gate separates a real
   // consumer from an unrelated same-named definition.
-  const declRoot = new Map(
-    changed.map((c) => [c.name, packageRoot(cwd, c.file)]),
-  );
   const wide = await findCallSites(
     cwd,
     changed.map((c) => c.name),
@@ -2074,13 +2086,21 @@ export async function transitiveCallSites(
     12,
     sharedCache,
   );
-  const crossByName = new Map<string, CallSite[]>();
+  const declRootsByName = new Map<string, Set<string>>();
   for (const c of changed) {
-    if (crossByName.has(c.name)) continue;
+    const roots = declRootsByName.get(c.name) ?? new Set<string>();
+    roots.add(packageRoot(cwd, c.file));
+    declRootsByName.set(c.name, roots);
+  }
+  const crossByExport = new Map<string, CallSite[]>();
+  for (const c of changed) {
+    const key = rootKey(c);
+    if (crossByExport.has(key)) continue;
+    const ownedRoots = declRootsByName.get(c.name);
     const extra = (wide.get(c.name) ?? [])
       .filter((s) => {
         if (
-          packageRoot(cwd, s.path) === declRoot.get(c.name) ||
+          ownedRoots?.has(packageRoot(cwd, s.path)) ||
           FN_DECL.test(s.text) ||
           /^import\b/.test(s.text)
         ) {
@@ -2092,30 +2112,32 @@ export async function transitiveCallSites(
         );
       })
       .map((s) => withContext(fileEntryOf(fileCache, cwd, s.path).lines, s));
-    if (extra.length > 0) crossByName.set(c.name, extra);
+    if (extra.length > 0) crossByExport.set(key, extra);
   }
-  if (crossByName.size === 0) return groups;
+  if (crossByExport.size === 0) return groups;
 
   // Merge cross-package sites into each changed export's existing group (or add
   // a group when its only callers are cross-package), deduped by path:line.
   const merged: CallSiteGroup[] = [];
   const done = new Set<string>();
   for (const g of groups) {
-    const extra = g.via ? undefined : crossByName.get(g.name);
-    if (!extra) {
+    const gKey = !g.via && g.root ? rootKey(g.root) : undefined;
+    const extra = gKey ? crossByExport.get(gKey) : undefined;
+    if (!extra || !gKey) {
       merged.push(g);
       continue;
     }
     const seenSite = new Set(g.sites.map((s) => `${s.path}:${s.line}`));
     const add = extra.filter((s) => !seenSite.has(`${s.path}:${s.line}`));
     merged.push(add.length ? { ...g, sites: [...g.sites, ...add] } : g);
-    done.add(g.name);
+    done.add(gKey);
   }
   for (const c of changed) {
-    const extra = crossByName.get(c.name);
-    if (!extra || done.has(c.name)) continue;
-    merged.push({ name: c.name, sites: extra });
-    done.add(c.name);
+    const key = rootKey(c);
+    const extra = crossByExport.get(key);
+    if (!extra || done.has(key)) continue;
+    merged.push({ name: c.name, root: c, sites: extra });
+    done.add(key);
   }
   return merged;
 }

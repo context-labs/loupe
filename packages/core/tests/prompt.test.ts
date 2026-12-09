@@ -13,6 +13,7 @@ import {
   buildVerifySystemPrompt,
   buildVerifyUserPrompt,
   DEFAULT_INLINE_DIFF_MAX_CHARS,
+  exportCallSiteKey,
 } from "../src/prompt";
 
 const files: DiffFile[] = [
@@ -384,6 +385,81 @@ describe("review procedure and call sites", () => {
     expect(p).toContain("Prior resolved review threads");
     expect(p).toContain("#0 [warning] src/a.ts:2");
     expect(p).toContain("#2 [blocker] [PR-level concern] Missing rollback");
+  });
+
+  it("keeps warm call sites isolated per defining file when two changed files export the same symbol", () => {
+    const twoPkgFiles: DiffFile[] = [
+      {
+        path: "packages/a/src/config.ts",
+        patch:
+          "@@ -1,1 +1,2 @@\n export function parseConfig() {\n+  return 1;\n }",
+      },
+      {
+        path: "packages/b/src/config.ts",
+        patch:
+          "@@ -1,1 +1,2 @@\n export function parseConfig() {\n+  return 2;\n }",
+      },
+    ];
+    const p = buildVerifyUserPrompt(
+      [
+        {
+          path: "packages/a/src/config.ts",
+          line: 2,
+          severity: "warning",
+          body: "parseConfig in package A can throw on empty input",
+        },
+        {
+          path: "packages/b/src/config.ts",
+          line: 2,
+          severity: "warning",
+          body: "parseConfig in package B ignores timeout",
+        },
+      ],
+      twoPkgFiles,
+      {
+        diffPath: "/tmp/x/pr.diff",
+        changedExports: [
+          { name: "parseConfig", file: "packages/a/src/config.ts" },
+          { name: "parseConfig", file: "packages/b/src/config.ts" },
+        ],
+        callSitesByExport: new Map([
+          [
+            exportCallSiteKey("packages/a/src/config.ts", "parseConfig"),
+            [
+              {
+                path: "packages/a/src/callerA.ts",
+                line: 10,
+                text: "parseConfig()",
+              },
+            ],
+          ],
+          [
+            exportCallSiteKey("packages/b/src/config.ts", "parseConfig"),
+            [
+              {
+                path: "packages/b/src/callerB.ts",
+                line: 20,
+                text: "parseConfig()",
+              },
+            ],
+          ],
+        ]),
+      },
+    );
+
+    const idx0 = p.indexOf("#0 [warning] packages/a/src/config.ts:2");
+    const idx1 = p.indexOf("#1 [warning] packages/b/src/config.ts:2");
+    expect(idx0).toBeGreaterThan(-1);
+    expect(idx1).toBeGreaterThan(idx0);
+
+    const section0 = p.slice(idx0, idx1);
+    const section1 = p.slice(idx1);
+
+    expect(section0).toContain("packages/a/src/callerA.ts:10");
+    expect(section0).not.toContain("packages/b/src/callerB.ts:20");
+
+    expect(section1).toContain("packages/b/src/callerB.ts:20");
+    expect(section1).not.toContain("packages/a/src/callerA.ts:10");
   });
 
   it("supports explicit global findingIndices and concernIndices for sharded verification", () => {

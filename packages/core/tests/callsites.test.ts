@@ -1241,4 +1241,68 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
       else process.env["PATH"] = savedPath;
     }
   });
+
+  it("preserves distinct root file attribution in transitiveCallSites when two packages export the same symbol name", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-same-name-"));
+    mkdirSync(join(cwd, "packages/a/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/b/src"), { recursive: true });
+    writeFileSync(join(cwd, "packages/a/package.json"), '{"name":"@acme/a"}\n');
+    writeFileSync(join(cwd, "packages/b/package.json"), '{"name":"@acme/b"}\n');
+    writeFileSync(
+      join(cwd, "packages/a/src/config.ts"),
+      "export function parseConfig() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/callerA.ts"),
+      [
+        'import { parseConfig } from "./config";',
+        "export function runA() {",
+        "  return parseConfig();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/b/src/config.ts"),
+      "export function parseConfig() { return 2; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/b/src/callerB.ts"),
+      [
+        'import { parseConfig } from "./config";',
+        "export function runB() {",
+        "  return parseConfig();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = await transitiveCallSites(
+      cwd,
+      [
+        { name: "parseConfig", file: "packages/a/src/config.ts" },
+        { name: "parseConfig", file: "packages/b/src/config.ts" },
+      ],
+      new Set(["packages/a/src/config.ts", "packages/b/src/config.ts"]),
+    );
+
+    const groupA = groups.find(
+      (g) => !g.via && g.root?.file === "packages/a/src/config.ts",
+    );
+    const groupB = groups.find(
+      (g) => !g.via && g.root?.file === "packages/b/src/config.ts",
+    );
+    expect(groupA?.root).toEqual({
+      name: "parseConfig",
+      file: "packages/a/src/config.ts",
+    });
+    expect(groupA?.sites.map((s) => s.path)).toEqual([
+      "packages/a/src/callerA.ts",
+    ]);
+    expect(groupB?.root).toEqual({
+      name: "parseConfig",
+      file: "packages/b/src/config.ts",
+    });
+    expect(groupB?.sites.map((s) => s.path)).toEqual([
+      "packages/b/src/callerB.ts",
+    ]);
+  });
 });

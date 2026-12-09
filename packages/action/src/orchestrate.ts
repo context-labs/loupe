@@ -384,6 +384,7 @@ export async function runReviews(
       opts.agentic === false || opts.checkoutValid === false
         ? undefined
         : config.verifyCommand,
+    verifyCommandGlobs: config.verifyCommandGlobs,
     maxComments: config.maxComments,
     full,
   };

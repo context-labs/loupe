@@ -74,6 +74,7 @@ export type RunInput = {
   readonly whipConfig?: WhipConfig;
   readonly maxTurns?: number;
   readonly verifyCommand?: string;
+  readonly verifyCommandGlobs?: readonly string[];
   readonly maxComments?: number;
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
@@ -167,6 +168,7 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     timezone: input.timezone,
     maxTurns: input.maxTurns,
     verifyCommand: input.verifyCommand,
+    verifyCommandGlobs: input.verifyCommandGlobs,
     maxComments: input.maxComments,
     priorComments: input.priorComments,
     procedure: input.procedure,

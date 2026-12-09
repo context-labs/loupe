@@ -785,6 +785,25 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/**
+ * Composite key for `callSitesByExport` maps (`${definingFile}\0${exportName}`)
+ * so two changed files exporting the same symbol name never collide.
+ */
+export function exportCallSiteKey(file: string, name: string): string {
+  return file ? `${file}\0${name}` : name;
+}
+
+function parseExportCallSiteKey(rawKey: string): {
+  readonly file: string | undefined;
+  readonly name: string;
+} {
+  const sep = rawKey.indexOf("\0");
+  if (sep < 0) return { file: undefined, name: rawKey };
+  const file = rawKey.slice(0, sep);
+  const name = rawKey.slice(sep + 1);
+  return { file: file || undefined, name };
+}
+
 function extractMatchingCallSites(
   finding: Finding,
   hunk: string | undefined,
@@ -798,6 +817,14 @@ function extractMatchingCallSites(
         .filter((e) => e.file === finding.path)
         .map((e) => e.name),
     );
+    const definingCountByName = new Map<string, number>();
+    for (const rawKey of callSitesByExport.keys()) {
+      const { file, name } = parseExportCallSiteKey(rawKey);
+      if (file) {
+        definingCountByName.set(name, (definingCountByName.get(name) ?? 0) + 1);
+      }
+      if (file === finding.path) exportsInFile.add(name);
+    }
     const haystack = [
       finding.title ?? "",
       finding.body,
@@ -809,14 +836,33 @@ function extractMatchingCallSites(
     const seen = new Set<string>();
     let chars = 0;
 
-    for (const [name, sites] of callSitesByExport) {
+    for (const [rawKey, sites] of callSitesByExport) {
       if (sites.length === 0) continue;
-      const exportRelevant =
-        exportsInFile.has(name) ||
-        new RegExp(`\\b${escapeRegExp(name)}\\b`).test(haystack);
+      const { file: definingFile, name } = parseExportCallSiteKey(rawKey);
+      let exportRelevant: boolean;
+      if (definingFile !== undefined) {
+        if (definingFile === finding.path) {
+          exportRelevant = true;
+        } else if (exportsInFile.has(name)) {
+          // The finding's own file defines an export with the same name; never
+          // pull in another file's callers for that symbol.
+          exportRelevant = false;
+        } else {
+          const mentionsName = new RegExp(`\\b${escapeRegExp(name)}\\b`).test(
+            haystack,
+          );
+          const uniqueDefiner = (definingCountByName.get(name) ?? 0) <= 1;
+          exportRelevant =
+            mentionsName && (uniqueDefiner || haystack.includes(definingFile));
+        }
+      } else {
+        exportRelevant =
+          exportsInFile.has(name) ||
+          new RegExp(`\\b${escapeRegExp(name)}\\b`).test(haystack);
+      }
       for (const site of sites) {
         if (!exportRelevant && site.path !== finding.path) continue;
-        const key = `${name}\0${site.path}:${site.line}`;
+        const key = `${definingFile ?? ""}\0${name}\0${site.path}:${site.line}`;
         if (seen.has(key)) continue;
         seen.add(key);
         const line = `- \`${name}\` -> ${site.path}:${site.line}  ${site.text}`;

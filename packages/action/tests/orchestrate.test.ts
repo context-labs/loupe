@@ -981,9 +981,16 @@ describe("runReviews streamingPublication mode", () => {
     const customVc = new Map(
       producedCalls.map((c) => [c.input.reviewerName, c.input.verifyCommand]),
     );
+    const customGlobs = new Map(
+      producedCalls.map((c) => [
+        c.input.reviewerName,
+        c.input.verifyCommandGlobs,
+      ]),
+    );
     expect(customVc.get("docs")).toBeUndefined();
     expect(customVc.get("code")).toBeUndefined();
     expect(customVc.get("migrations")).toBe("bunx tsc --noEmit");
+    expect(customGlobs.get("migrations")).toEqual(["**/*.sql"]);
   });
 });
 
