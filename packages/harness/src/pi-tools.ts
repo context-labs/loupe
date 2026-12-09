@@ -1499,7 +1499,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         }
         const updated = params.replaceAll
           ? original.split(params.oldText).join(params.newText)
-          : original.replace(params.oldText, params.newText);
+          : original.replace(params.oldText, () => params.newText);
         writeFileSync(resolved, updated, "utf8");
         const rel = relative(realBase, resolved).replace(/\\/g, "/");
         const replaced = params.replaceAll ? occurrences : 1;
