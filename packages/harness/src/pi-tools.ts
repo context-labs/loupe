@@ -58,8 +58,11 @@ type AllowedGitSubcommand = (typeof ALLOWED_GIT_SUBCOMMANDS)[number];
 const BLOCKED_GIT_FLAGS = new Set([
   "-c",
   "-o",
+  "-O",
   "--config",
   "--config-env",
+  "--contents",
+  "--exclude-from",
   "--exec",
   "--exec-path",
   "--ext-diff",
@@ -67,6 +70,7 @@ const BLOCKED_GIT_FLAGS = new Set([
   "--namespace",
   "--no-index",
   "--output",
+  "--stdin",
   "--textconv",
   "--upload-pack",
   "--work-tree",
@@ -75,6 +79,8 @@ const BLOCKED_GIT_FLAGS = new Set([
 const BLOCKED_GIT_FLAG_PREFIXES = [
   "--config=",
   "--config-env=",
+  "--contents=",
+  "--exclude-from=",
   "--exec=",
   "--exec-path=",
   "--git-dir=",
@@ -311,6 +317,9 @@ function validateGitArg(arg: string): void {
   if (arg.startsWith("-o") && arg.length > 2) {
     throw new Error(`Disallowed git flag "${arg}"`);
   }
+  if (arg.startsWith("-O") && arg.length > 2) {
+    throw new Error(`Disallowed git flag "${arg}"`);
+  }
 }
 
 function runGitInspect(
@@ -364,6 +373,8 @@ function runGitInspect(
 
   const env: Record<string, string> = {
     GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
   };
   for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
     const val = process.env[key];
