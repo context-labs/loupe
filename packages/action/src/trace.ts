@@ -257,9 +257,9 @@ export function renderTraceSection(
     meta,
   ];
 
-  if (opts.harness && opts.harness !== "whip") {
+  if (opts.harness && opts.harness !== "whip" && opts.harness !== "pi") {
     out.push(
-      `> [!NOTE]\n> Detailed reasoning and tool traces are currently available only for Whip. This reviewer used \`${inline(opts.harness)}\`.`,
+      `> [!NOTE]\n> Detailed reasoning and tool traces are currently available only for Whip and Pi. This reviewer used \`${inline(opts.harness)}\`.`,
     );
   }
 
