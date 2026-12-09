@@ -1316,6 +1316,8 @@ export type CreatePiToolsOptions = {
   readonly allowedReadPaths?: readonly string[];
   /** Override per-call grep worker timeout in ms (defaults to 5000ms). */
   readonly grepTimeoutMs?: number;
+  /** Override maximum eligible files scanned per grep_files call (defaults to 5000). */
+  readonly maxGrepCandidateFiles?: number;
 };
 
 /**
@@ -1480,7 +1482,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         const globMatcher = params.glob
           ? compileGlobMatcher(params.glob)
           : undefined;
+        const maxCandidateFiles = Math.max(
+          1,
+          opts.maxGrepCandidateFiles ?? MAX_GREP_CANDIDATE_FILES,
+        );
         const candidateFiles: { absPath: string; relPath: string }[] = [];
+        let candidateCapReached = false;
         const collectCandidate = (
           absPath: string,
           relPath: string,
@@ -1494,8 +1501,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             return true;
           }
           if (!st.isFile() || st.size > maxFileBytes) return true;
+          if (candidateFiles.length >= maxCandidateFiles) {
+            candidateCapReached = true;
+            return false;
+          }
           candidateFiles.push({ absPath, relPath });
-          return candidateFiles.length < MAX_GREP_CANDIDATE_FILES;
+          return true;
         };
 
         const rootStat = statSync(searchRoot);
@@ -1522,11 +1533,22 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         });
 
         if (matches.length === 0) {
+          if (candidateCapReached) {
+            return textResult(
+              `No matches found in the first ${candidateFiles.length} eligible files (truncated; narrow path or glob to search remaining files).`,
+              secrets,
+            );
+          }
           return textResult("No matches found.", secrets);
         }
-        const suffix = truncated
-          ? `\n... [truncated at ${matches.length} match(es)]`
-          : "";
+        let suffix = "";
+        if (truncated && candidateCapReached) {
+          suffix = `\n... [truncated at ${matches.length} match(es); search also stopped after ${candidateFiles.length} eligible files]`;
+        } else if (truncated) {
+          suffix = `\n... [truncated at ${matches.length} match(es)]`;
+        } else if (candidateCapReached) {
+          suffix = `\n... [truncated: searched only the first ${candidateFiles.length} eligible files; narrow path or glob to search remaining files]`;
+        }
         return textResult(`${matches.join("\n")}${suffix}`, secrets);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
