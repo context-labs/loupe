@@ -369,7 +369,7 @@ function assertNotGitDir(
   targetPath: string,
 ): void {
   const rel = relative(realBase, resolvedPath).replace(/\\/g, "/");
-  if (rel === ".git" || rel.startsWith(".git/")) {
+  if (rel.split("/").some((segment) => segment.toLowerCase() === ".git")) {
     throw new Error(`Refusing to modify .git path "${targetPath}"`);
   }
 }
@@ -538,7 +538,7 @@ function validateGitPositionalArg(
     arg.startsWith("/") ||
     arg.startsWith("\\") ||
     arg.startsWith("~") ||
-    /(?:^|[\\/])\.\.(?:$|[\\/])/.test(arg)
+    /(?:^|[\\/:])\.\.(?:$|[\\/])/.test(arg)
   ) {
     throw new Error(`Disallowed path-like git argument "${arg}"`);
   }
@@ -615,7 +615,6 @@ function validateGitFlagArgs(
 function collectRepoGitNeutralizers(
   realBase: string,
   env: Record<string, string>,
-  hasDotGit: boolean,
 ): string[] {
   const res = spawnSync(
     "git",
@@ -629,12 +628,9 @@ function collectRepoGitNeutralizers(
     },
   );
   if (res.error || res.status !== 0) {
-    if (hasDotGit) {
-      throw new Error(
-        `Failed to inspect repository git config before git_inspect: ${res.error?.message ?? (res.stderr.trim() || `exit ${res.status}`)}`,
-      );
-    }
-    return [];
+    throw new Error(
+      `Failed to inspect repository git config before git_inspect: ${res.error?.message ?? (res.stderr.trim() || `exit ${res.status}`)}`,
+    );
   }
 
   const overrides: string[] = [];
@@ -648,12 +644,6 @@ function collectRepoGitNeutralizers(
   for (const rawKey of res.stdout.split("\0")) {
     const key = rawKey.trim();
     if (!key || key.includes("\n") || key.includes("\r")) continue;
-
-    if (!hasDotGit && key.toLowerCase() === "core.worktree") {
-      throw new Error(
-        'Disallowed repository "core.worktree" configuration for git_inspect',
-      );
-    }
 
     const filterMatch =
       /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(key);
@@ -812,21 +802,27 @@ function runGitInspect(
     jailedRelPaths.push(rel || ".");
   }
 
+  if (!existsSync(join(realBase, ".git"))) {
+    return Promise.reject(
+      new Error("git_inspect requires workdir to be a repository root"),
+    );
+  }
+
   const env: Record<string, string> = {
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_NO_LAZY_FETCH: "1",
+    GIT_CEILING_DIRECTORIES: dirname(realBase),
   };
   for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
     const val = process.env[key];
     if (val !== undefined) env[key] = val;
   }
 
-  const hasDotGit = existsSync(join(realBase, ".git"));
   let dynamicNeutralizers: string[];
   try {
-    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, env, hasDotGit);
+    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, env);
   } catch (err) {
     return Promise.reject(err instanceof Error ? err : new Error(String(err)));
   }
@@ -841,7 +837,8 @@ function runGitInspect(
   const gitArgs = [
     "-C",
     realBase,
-    ...(hasDotGit ? ["--work-tree", realBase] : []),
+    "--work-tree",
+    realBase,
     "--no-pager",
     "--no-lazy-fetch",
     "-c",
