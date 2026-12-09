@@ -9,6 +9,9 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0",
     "@loupe/logger": "workspace:*"
   },
   "devDependencies": {

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { Logger } from "@loupe/logger";
 
 import { HarnessError, classifyHarnessError } from "./errors";
+import { piHarness } from "./pi";
 import type { HarnessTraceEvent } from "./trace";
 import { envSecretValues, forwardedSecretValues, redactSecrets } from "./trace";
 import { resolveWhipBinary } from "./whip-binary";
@@ -16,6 +17,20 @@ export {
   isNonRetryableHarnessError,
   type HarnessErrorKind,
 } from "./errors";
+export {
+  PI_CREDENTIAL_KEYS,
+  piHarness,
+  resolvePiModel,
+  type PiHarnessOptions,
+  type ResolvedPiModel,
+} from "./pi";
+export {
+  ALLOWED_GIT_SUBCOMMANDS,
+  createPiTools,
+  resolveJailedPath,
+  type CreatePiToolsOptions,
+  type PiToolList,
+} from "./pi-tools";
 export * from "./trace";
 
 /**
@@ -935,7 +950,12 @@ export function whipHarness(): Harness {
 }
 
 export function registry(): Map<string, Harness> {
-  const harnesses = [claudeHarness(), codexHarness(), whipHarness()];
+  const harnesses = [
+    claudeHarness(),
+    codexHarness(),
+    piHarness(),
+    whipHarness(),
+  ];
   return new Map(harnesses.map((h) => [h.name, h]));
 }
 

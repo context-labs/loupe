@@ -2,9 +2,11 @@ import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import type { CredentialProvider } from "@loupe/credentials";
 import { describe, expect, it, vi } from "vitest";
 
 import { asDirs, loadReviewers, loadSettings } from "../src/reviewers";
+import { resolveHarness } from "../src/run";
 
 function config(json: object): string {
   const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-"));
@@ -377,5 +379,67 @@ describe("precedentsFile and skipTitlePatterns", () => {
       ],
     });
     expect(() => loadReviewers(invalidOnly)).toThrow(/invalid regex pattern/i);
+  });
+});
+
+describe("per-reviewer harness and pi credential forwarding", () => {
+  it("parses valid per-reviewer harness values and rejects unknown ones", () => {
+    const valid = config({
+      harness: "whip",
+      reviewers: [
+        { name: "default-inherited", prompt: "a" },
+        { name: "pi-reviewer", prompt: "b", harness: "pi" },
+        { name: "claude-reviewer", prompt: "c", harness: "claude" },
+        { name: "codex-reviewer", prompt: "d", harness: "codex" },
+        { name: "whip-reviewer", prompt: "e", harness: "whip" },
+      ],
+    });
+    const reviewers = loadReviewers(valid);
+    expect(reviewers.map((r) => [r.name, r.harness])).toEqual([
+      ["default-inherited", undefined],
+      ["pi-reviewer", "pi"],
+      ["claude-reviewer", "claude"],
+      ["codex-reviewer", "codex"],
+      ["whip-reviewer", "whip"],
+    ]);
+
+    const invalid = config({
+      reviewers: [{ name: "bad", prompt: "x", harness: "unknown-harness" }],
+    });
+    expect(() => loadReviewers(invalid)).toThrow();
+  });
+
+  it("forwards whipConfig.provider.apiKeyEnv when resolving pi harness", async () => {
+    const provider: CredentialProvider = {
+      name: "test-memory",
+      get: (key: string) =>
+        Promise.resolve(
+          key === "CUSTOM_GATEWAY_KEY"
+            ? "custom-secret-1234567890"
+            : key === "ANTHROPIC_API_KEY"
+              ? "sk-ant-1234567890"
+              : undefined,
+        ),
+    };
+    const whipConfig = {
+      provider: {
+        name: "custom-gw",
+        baseUrl: "https://gateway.example.com/v1",
+        apiKeyEnv: "CUSTOM_GATEWAY_KEY",
+      },
+      models: ["custom/model-a"],
+    };
+
+    const resolved = await resolveHarness({
+      harnessName: "pi",
+      providers: [provider],
+      whipConfig,
+      logger,
+    });
+    expect(resolved.harness.name).toBe("pi");
+    expect(resolved.harnessEnv["CUSTOM_GATEWAY_KEY"]).toBe(
+      "custom-secret-1234567890",
+    );
+    expect(resolved.harnessEnv["ANTHROPIC_API_KEY"]).toBe("sk-ant-1234567890");
   });
 });
