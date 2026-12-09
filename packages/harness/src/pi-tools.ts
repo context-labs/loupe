@@ -424,6 +424,62 @@ type TokenizeGlobOptions = {
   readonly supportCharClass?: boolean;
 };
 
+const POSIX_CHAR_CLASSES: Readonly<
+  Record<
+    string,
+    {
+      readonly ranges?: readonly (readonly [number, number])[];
+      readonly chars?: string;
+    }
+  >
+> = {
+  alnum: {
+    ranges: [
+      [0x30, 0x39],
+      [0x41, 0x5a],
+      [0x61, 0x7a],
+    ],
+  },
+  alpha: {
+    ranges: [
+      [0x41, 0x5a],
+      [0x61, 0x7a],
+    ],
+  },
+  ascii: { ranges: [[0x00, 0x7f]] },
+  blank: { chars: " \t" },
+  cntrl: { ranges: [[0x00, 0x1f]], chars: "\x7f" },
+  digit: { ranges: [[0x30, 0x39]] },
+  graph: { ranges: [[0x21, 0x7e]] },
+  lower: { ranges: [[0x61, 0x7a]] },
+  print: { ranges: [[0x20, 0x7e]] },
+  punct: {
+    ranges: [
+      [0x21, 0x2f],
+      [0x3a, 0x40],
+      [0x5b, 0x60],
+      [0x7b, 0x7e],
+    ],
+  },
+  space: { chars: " \t\n\r\v\f" },
+  upper: { ranges: [[0x41, 0x5a]] },
+  word: {
+    ranges: [
+      [0x30, 0x39],
+      [0x41, 0x5a],
+      [0x61, 0x7a],
+    ],
+    chars: "_",
+  },
+  xdigit: {
+    ranges: [
+      [0x30, 0x39],
+      [0x41, 0x46],
+      [0x61, 0x66],
+    ],
+  },
+};
+
 function parseCharClassToken(
   pattern: string,
   startIndex: number,
@@ -448,6 +504,23 @@ function parseCharClassToken(
       };
     }
     first = false;
+    if (ch === "[" && pattern[j + 1] === ":") {
+      const closeColon = pattern.indexOf(":]", j + 2);
+      if (closeColon !== -1) {
+        const className = pattern.slice(j + 2, closeColon);
+        const posixClass = POSIX_CHAR_CLASSES[className];
+        if (posixClass) {
+          if (posixClass.ranges) {
+            for (const range of posixClass.ranges) ranges.push(range);
+          }
+          if (posixClass.chars) {
+            for (const c of posixClass.chars) chars.add(c);
+          }
+          j = closeColon + 2;
+          continue;
+        }
+      }
+    }
     if (ch === "\\" && j + 1 < pattern.length) {
       j += 1;
       const escaped = pattern[j];

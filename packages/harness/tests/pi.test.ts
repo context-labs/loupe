@@ -3264,6 +3264,8 @@ process.exit(2);
           "[!x-z].dat",
           "[^0-9].num",
           "[0-2].idx",
+          "[[:digit:]].pos",
+          "[![:alpha:]].neg",
         ].join("\n") + "\n",
       );
 
@@ -3276,6 +3278,8 @@ process.exit(2);
         "a.dat",
         "a.num",
         "1.idx",
+        "5.pos",
+        "7.neg",
       ];
       const keptFiles = [
         "keep.log",
@@ -3283,6 +3287,8 @@ process.exit(2);
         "y.dat",
         "5.num",
         "9.idx",
+        "z.pos",
+        "k.neg",
         "normal.txt",
       ];
       for (const name of [...ignoredFiles, ...keptFiles]) {
