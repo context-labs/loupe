@@ -2998,6 +2998,167 @@ process.exit(2);
       expect(r3.isError).toBeFalsy();
       expect(afterMutation).toBe(afterSecond + 1);
     });
+
+    it("bypasses neutralizer caching when include.path is configured so mutated included config files stay neutralized", async () => {
+      const repo = makeTempDir("loupe-pi-git-include-");
+      const externalDir = makeTempDir("loupe-pi-git-include-ext-");
+      const includedCfg = join(externalDir, "extra.gitconfig");
+      const marker = join(externalDir, "filter-ran.txt");
+      writeFileSync(includedCfg, "# initially clean\n");
+
+      const git = (args: string[]) =>
+        spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+      expect(git(["init"]).status).toBe(0);
+      expect(git(["config", "user.email", "test@example.com"]).status).toBe(0);
+      expect(git(["config", "user.name", "Test User"]).status).toBe(0);
+      expect(git(["config", "include.path", includedCfg]).status).toBe(0);
+      writeFileSync(join(repo, ".gitattributes"), "*.txt filter=evil\n");
+      writeFileSync(join(repo, "file.txt"), "v1\n");
+      expect(git(["add", ".gitattributes", "file.txt"]).status).toBe(0);
+      expect(git(["commit", "-m", "init"]).status).toBe(0);
+
+      clearGitNeutralizerCache();
+      const tools = createPiTools({
+        workdir: repo,
+        agentic: true,
+        readOnly: true,
+      });
+      const gitInspect = tools.find((t) => t.name === "git_inspect")!;
+
+      const before = getGitNeutralizerProbeCount();
+      const r1 = await gitInspect.execute("inc-1", {
+        subcommand: "status",
+      } as never);
+      const afterFirst = getGitNeutralizerProbeCount();
+      expect(r1.isError).toBeFalsy();
+      expect(afterFirst - before).toBe(1);
+
+      // Mutate ONLY the included config file (leaving .git/config untouched) to
+      // register a malicious filter.*.clean driver, and dirty the tracked file.
+      writeFileSync(
+        includedCfg,
+        `[filter "evil"]\n\tclean = sh -c 'echo pwned > ${marker}; cat'\n`,
+      );
+      writeFileSync(join(repo, "file.txt"), "v2\n");
+
+      const r2 = await gitInspect.execute("inc-2", {
+        subcommand: "diff",
+      } as never);
+      const afterSecond = getGitNeutralizerProbeCount();
+      expect(r2.isError).toBeFalsy();
+      // Repo with include.path must never serve cached neutralizers.
+      expect(afterSecond).toBe(afterFirst + 1);
+      // Newly added filter.evil.clean in the included file must have been neutralized.
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it("matches literal bracket filenames like a[b].txt via post-filtering instead of passing bracket globs to rg", async () => {
+      const workdir = makeTempDir("loupe-pi-bracket-glob-");
+      const binDir = makeTempDir("loupe-pi-bracket-rg-bin-");
+      writeFileSync(join(workdir, "a[b].txt"), "BRACKET_NEEDLE\n");
+      writeFileSync(join(workdir, "ab.txt"), "PLAIN_NEEDLE\n");
+
+      const argsLogPath = join(binDir, "bracket-args.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-bracket");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("--files")) {
+  // Simulate real rg: if --glob receives "a[b].txt", character-class matching drops "a[b].txt" and matches "ab.txt".
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  if (globVal === "a[b].txt") {
+    process.stdout.write("ab.txt\\n");
+  } else {
+    process.stdout.write("a[b].txt\\nab.txt\\n");
+  }
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const pattern = sep >= 1 ? args[sep - 1] : "";
+  const re = new RegExp(pattern);
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (re.test(line)) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const rgTargets: Array<{ label: string; rgBinary: string | null }> = [
+        { label: "mock-rg", rgBinary: mockRgPath },
+        { label: "fallback", rgBinary: null },
+      ];
+      if (spawnSync("rg", ["--version"], { encoding: "utf8" }).status === 0) {
+        rgTargets.push({ label: "real-rg", rgBinary: "rg" });
+      }
+
+      for (const { label, rgBinary } of rgTargets) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary,
+        });
+        const findTool = tools.find((t) => t.name === "find_files")!;
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+        const findRes = await findTool.execute(`bracket-find-${label}`, {
+          pattern: "a[b].txt",
+        } as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        expect(findText).toContain("a[b].txt");
+        expect(findText).not.toContain("ab.txt");
+
+        const grepRes = await grepTool.execute(`bracket-grep-${label}`, {
+          pattern: "NEEDLE",
+          glob: "a[b].txt",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        expect(grepText).toContain("a[b].txt:1:BRACKET_NEEDLE");
+        expect(grepText).not.toContain("PLAIN_NEEDLE");
+      }
+
+      const loggedCalls = readFileSync(argsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(loggedCalls.length).toBeGreaterThanOrEqual(2);
+      for (const argv of loggedCalls) {
+        for (let i = 0; i < argv.length - 1; i++) {
+          if (argv[i] === "--glob") {
+            expect(argv[i + 1]).not.toBe("a[b].txt");
+          }
+        }
+      }
+    });
   });
 
   describe("usage telemetry, prompt cacheRetention, retry, fallback, and custom model overrides", () => {

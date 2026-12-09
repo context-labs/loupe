@@ -1,6 +1,7 @@
 import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { CredentialProvider } from "@loupe/credentials";
 import { resolvePiModel } from "@loupe/harness";
@@ -542,5 +543,28 @@ describe("per-reviewer harness and pi credential forwarding", () => {
       });
       expect(() => loadSettings(p)).toThrow();
     }
+  });
+
+  it("validates examples/.loupe.json against whipConfigSchema and preserves whip Pi v2 fields", () => {
+    const exampleConfigPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../examples/.loupe.json",
+    );
+    const settings = loadSettings(exampleConfigPath, {
+      allowedProviderHosts: ["api.inference.net"],
+      logger,
+    });
+    expect(settings.whip?.fallbackModels).toEqual([
+      "openai:gpt-5.4",
+      "anthropic:claude-sonnet-4-6",
+    ]);
+    expect(settings.whip?.contextWindow).toBe(262_144);
+    expect(settings.whip?.maxTokens).toBe(16_384);
+    expect(settings.whip?.modelOverrides).toEqual({
+      "moonshotai/kimi-k3.1-pro": {
+        contextWindow: 262_144,
+        maxTokens: 32_768,
+      },
+    });
   });
 });

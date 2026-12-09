@@ -963,6 +963,8 @@ function canPassGlobToRg(glob: string): boolean {
     glob.length <= MAX_GLOB_LENGTH &&
     !glob.includes("{") &&
     !glob.includes("}") &&
+    !glob.includes("[") &&
+    !glob.includes("]") &&
     !glob.includes("\0") &&
     !glob.startsWith("!")
   );
@@ -1496,37 +1498,57 @@ function statFingerprint(filePath: string): string {
   }
 }
 
-function computeGitConfigFingerprint(realBase: string): string {
+function canonicalConfigPath(baseDir: string, filePath: string): string {
+  const resolved = resolve(baseDir, filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+type GitConfigFingerprint = {
+  readonly fingerprint: string;
+  readonly fingerprintedFiles: ReadonlySet<string>;
+};
+
+function computeGitConfigFingerprint(realBase: string): GitConfigFingerprint {
   const dotGit = join(realBase, ".git");
+  const fingerprintedFiles = new Set<string>();
+  const addTrackedFile = (filePath: string): string => {
+    fingerprintedFiles.add(canonicalConfigPath(realBase, filePath));
+    return statFingerprint(filePath);
+  };
   try {
     const st = statSync(dotGit);
     if (st.isDirectory()) {
-      return `dir|${statFingerprint(join(dotGit, "config"))}|${statFingerprint(join(dotGit, "config.worktree"))}`;
+      const fingerprint = `dir|${addTrackedFile(join(dotGit, "config"))}|${addTrackedFile(join(dotGit, "config.worktree"))}`;
+      return { fingerprint, fingerprintedFiles };
     }
     if (st.isFile()) {
       const text = readFileSync(dotGit, "utf8");
       const match = /^gitdir:\s*(.+)$/m.exec(text);
-      if (!match?.[1]) return "";
+      if (!match?.[1]) return { fingerprint: "", fingerprintedFiles };
       const gitDir = resolve(realBase, match[1].trim());
       const parts = [
         `file|${statFingerprint(dotGit)}`,
-        statFingerprint(join(gitDir, "config")),
-        statFingerprint(join(gitDir, "config.worktree")),
+        addTrackedFile(join(gitDir, "config")),
+        addTrackedFile(join(gitDir, "config.worktree")),
       ];
       const commonDirFile = join(gitDir, "commondir");
       if (existsSync(commonDirFile)) {
         const commonRel = readFileSync(commonDirFile, "utf8").trim();
         if (commonRel) {
           const commonDir = resolve(gitDir, commonRel);
-          parts.push(statFingerprint(join(commonDir, "config")));
+          parts.push(addTrackedFile(join(commonDir, "config")));
         }
       }
-      return parts.join("|");
+      return { fingerprint: parts.join("|"), fingerprintedFiles };
     }
   } catch {
-    return "";
+    return { fingerprint: "", fingerprintedFiles };
   }
-  return "";
+  return { fingerprint: "", fingerprintedFiles };
 }
 
 function validateBlameIgnoreRevsFiles(
@@ -1555,7 +1577,8 @@ function collectRepoGitNeutralizers(
   subcommand: AllowedGitSubcommand,
   env: Record<string, string>,
 ): readonly GitConfigOverride[] {
-  const fingerprint = computeGitConfigFingerprint(realBase);
+  const { fingerprint, fingerprintedFiles } =
+    computeGitConfigFingerprint(realBase);
   let cached = fingerprint ? gitNeutralizerCache.get(realBase) : undefined;
 
   if (!cached || cached.fingerprint !== fingerprint) {
@@ -1570,6 +1593,8 @@ function collectRepoGitNeutralizers(
         "--no-pager",
         "config",
         "--list",
+        "--show-origin",
+        "--includes",
         "-z",
       ],
       {
@@ -1596,8 +1621,38 @@ function collectRepoGitNeutralizers(
       overrides.push([key, value]);
     };
 
-    for (const entry of res.stdout.split("\0")) {
+    // Only cache when every observed config entry originates strictly from
+    // fingerprinted repo/worktree config files and no include.path / includeIf
+    // directives are present (otherwise external included files could be
+    // created or mutated without changing the fingerprinted files).
+    let cacheable = Boolean(fingerprint);
+    const tokens = res.stdout.split("\0");
+    // Trailing NUL produces a final empty string element.
+    const usableCount =
+      tokens.length > 0 && tokens[tokens.length - 1] === ""
+        ? tokens.length - 1
+        : tokens.length;
+    if (usableCount % 2 !== 0) {
+      cacheable = false;
+    }
+
+    for (let i = 0; i + 1 < usableCount; i += 2) {
+      const origin = tokens[i] ?? "";
+      const entry = tokens[i + 1] ?? "";
       if (!entry) continue;
+
+      if (!origin.startsWith("file:")) {
+        cacheable = false;
+      } else {
+        const originPath = canonicalConfigPath(
+          realBase,
+          origin.slice("file:".length),
+        );
+        if (!fingerprintedFiles.has(originPath)) {
+          cacheable = false;
+        }
+      }
+
       const nl = entry.indexOf("\n");
       const rawKey = nl === -1 ? entry : entry.slice(0, nl);
       const value = nl === -1 ? "" : entry.slice(nl + 1);
@@ -1608,7 +1663,15 @@ function collectRepoGitNeutralizers(
         );
       }
 
-      if (rawKey.toLowerCase() === "blame.ignorerevsfile" && value.length > 0) {
+      const lowerKey = rawKey.toLowerCase();
+      if (
+        lowerKey === "include.path" ||
+        /^includeif\..+\.path$/.test(lowerKey)
+      ) {
+        cacheable = false;
+      }
+
+      if (lowerKey === "blame.ignorerevsfile" && value.length > 0) {
         blameIgnoreRevsFiles.push(value);
         continue;
       }
@@ -1659,8 +1722,10 @@ function collectRepoGitNeutralizers(
     }
 
     cached = { fingerprint, overrides, blameIgnoreRevsFiles };
-    if (fingerprint) {
+    if (cacheable) {
       gitNeutralizerCache.set(realBase, cached);
+    } else {
+      gitNeutralizerCache.delete(realBase);
     }
   }
 
