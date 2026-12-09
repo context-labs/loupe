@@ -72,6 +72,7 @@ const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
 const GREP_TIMEOUT_MS = 5_000;
 const MAX_GREP_CANDIDATE_FILES = 5_000;
+const RG_FILE_BATCH_SIZE = 500;
 
 const GREP_WORKER_SOURCE = `
 const { readFileSync } = require("node:fs");
@@ -562,8 +563,12 @@ function matchGlobTokens(tokens: readonly GlobToken[], input: string): boolean {
   return prev[n] === 1;
 }
 
+function normalizeGlobPattern(glob: string): string {
+  return glob.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+}
+
 function compileGlobMatcher(glob: string): (relPath: string) => boolean {
-  const normalized = glob.replace(/\\/g, "/").replace(/^\.\//, "");
+  const normalized = normalizeGlobPattern(glob);
   const tokens = tokenizeGlob(normalized);
   if (normalized.includes("/")) {
     return (relPath) => matchGlobTokens(tokens, relPath);
@@ -698,6 +703,7 @@ async function walkJailedFilesAsync(
   onFile: (absPath: string, relPath: string, st: Stats) => boolean,
 ): Promise<void> {
   const visitedDirs = new Set<string>();
+  const emittedFiles = new Set<string>();
   let realStart: string;
   try {
     realStart = await realpathAsync(startDir);
@@ -709,16 +715,10 @@ async function walkJailedFilesAsync(
   const initialRules = await collectAncestorGitignoreRules(realBase, realStart);
 
   const visit = async (
-    dir: string,
+    realDir: string,
     inheritedRules: readonly GitignoreRule[],
   ): Promise<boolean> => {
     if (signal?.aborted) return false;
-    let realDir: string;
-    try {
-      realDir = await realpathAsync(dir);
-    } catch {
-      return true;
-    }
     if (!containsPath(realBase, realDir) || visitedDirs.has(realDir)) {
       return true;
     }
@@ -746,32 +746,174 @@ async function walkJailedFilesAsync(
       if (signal?.aborted) return false;
       if (SKIP_DIRS.has(entry.name)) continue;
       const fullPath = join(realDir, entry.name);
-      let realEntry: string;
-      let st: Stats;
-      try {
-        realEntry = await realpathAsync(fullPath);
-        if (!containsPath(realBase, realEntry)) continue;
-        st = await statAsync(realEntry);
-      } catch {
-        continue;
-      }
-      const rel = relative(realBase, realEntry).replace(/\\/g, "/");
-      if (st.isDirectory()) {
+
+      if (entry.isDirectory()) {
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
         if (rules.length > 0 && isGitignored(rel, true, rules)) {
           continue;
         }
-        if (!(await visit(realEntry, rules))) return false;
-      } else if (st.isFile()) {
+        if (!(await visit(fullPath, rules))) return false;
+        continue;
+      }
+
+      if (entry.isFile()) {
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
         if (rules.length > 0 && isGitignored(rel, false, rules)) {
           continue;
         }
-        if (!onFile(realEntry, rel, st)) return false;
+        if (emittedFiles.has(fullPath)) continue;
+        let st: Stats;
+        try {
+          st = await statAsync(fullPath);
+        } catch {
+          continue;
+        }
+        emittedFiles.add(fullPath);
+        if (!onFile(fullPath, rel, st)) return false;
+        continue;
+      }
+
+      if (entry.isSymbolicLink()) {
+        let realEntry: string;
+        let st: Stats;
+        try {
+          realEntry = await realpathAsync(fullPath);
+          if (!containsPath(realBase, realEntry)) continue;
+          st = await statAsync(realEntry);
+        } catch {
+          continue;
+        }
+        const rel = relative(realBase, realEntry).replace(/\\/g, "/");
+        if (st.isDirectory()) {
+          if (rules.length > 0 && isGitignored(rel, true, rules)) {
+            continue;
+          }
+          if (!(await visit(realEntry, rules))) return false;
+        } else if (st.isFile()) {
+          if (rules.length > 0 && isGitignored(rel, false, rules)) {
+            continue;
+          }
+          if (emittedFiles.has(realEntry)) continue;
+          emittedFiles.add(realEntry);
+          if (!onFile(realEntry, rel, st)) return false;
+        }
       }
     }
     return true;
   };
 
   await visit(realStart, initialRules);
+}
+
+/**
+ * Scan for symlink entries inside `startDir` whose resolved realpath stays
+ * inside `realBase` (without using unrestricted `rg --follow`, which could
+ * follow directory symlinks outside the workspace). Emits resolved in-jail
+ * relative file paths via `onFile`.
+ */
+async function collectInJailSymlinkFilesAsync(
+  realBase: string,
+  startDir: string,
+  signal: AbortSignal | undefined,
+  onFile: (relPath: string) => boolean,
+): Promise<void> {
+  const visitedDirs = new Set<string>();
+  const emittedFiles = new Set<string>();
+  let realStart: string;
+  try {
+    realStart = await realpathAsync(startDir);
+  } catch {
+    return;
+  }
+  if (!containsPath(realBase, realStart)) return;
+
+  const initialRules = await collectAncestorGitignoreRules(realBase, realStart);
+
+  const visit = async (
+    realDir: string,
+    inheritedRules: readonly GitignoreRule[],
+    insideSymlinkDir: boolean,
+  ): Promise<boolean> => {
+    if (signal?.aborted) return false;
+    if (!containsPath(realBase, realDir) || visitedDirs.has(realDir)) {
+      return true;
+    }
+    visitedDirs.add(realDir);
+
+    const relDir = relative(realBase, realDir).replace(/\\/g, "/");
+    const localRules =
+      relDir === ""
+        ? []
+        : await readGitignoreRulesForDir(realDir, relDir === "." ? "" : relDir);
+    const rules =
+      localRules.length > 0
+        ? [...inheritedRules, ...localRules]
+        : inheritedRules;
+
+    let entries: Dirent[];
+    try {
+      entries = await readdirAsync(realDir, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (signal?.aborted) return false;
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const fullPath = join(realDir, entry.name);
+
+      if (entry.isDirectory()) {
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        if (rules.length > 0 && isGitignored(rel, true, rules)) {
+          continue;
+        }
+        if (!(await visit(fullPath, rules, insideSymlinkDir))) return false;
+        continue;
+      }
+
+      if (entry.isFile()) {
+        if (!insideSymlinkDir) continue;
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        if (rules.length > 0 && isGitignored(rel, false, rules)) {
+          continue;
+        }
+        if (emittedFiles.has(fullPath)) continue;
+        emittedFiles.add(fullPath);
+        if (!onFile(rel)) return false;
+        continue;
+      }
+
+      if (entry.isSymbolicLink()) {
+        let realEntry: string;
+        let st: Stats;
+        try {
+          realEntry = await realpathAsync(fullPath);
+          if (!containsPath(realBase, realEntry)) continue;
+          st = await statAsync(realEntry);
+        } catch {
+          continue;
+        }
+        const rel = relative(realBase, realEntry).replace(/\\/g, "/");
+        if (st.isDirectory()) {
+          if (rules.length > 0 && isGitignored(rel, true, rules)) {
+            continue;
+          }
+          if (!(await visit(realEntry, rules, true))) return false;
+        } else if (st.isFile()) {
+          if (rules.length > 0 && isGitignored(rel, false, rules)) {
+            continue;
+          }
+          if (emittedFiles.has(realEntry)) continue;
+          emittedFiles.add(realEntry);
+          if (!onFile(rel)) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  await visit(realStart, initialRules, false);
 }
 
 const rgAvailabilityCache = new Map<string, Promise<boolean>>();
@@ -830,6 +972,7 @@ type RgGrepOutcome =
   | {
       readonly kind: "ok";
       readonly matches: string[];
+      readonly bytes: number;
       readonly truncated: boolean;
     }
   | { readonly kind: "fallback" };
@@ -839,12 +982,14 @@ function runRgGrep(opts: {
   readonly realBase: string;
   readonly searchRoot: string;
   readonly external: boolean;
+  readonly files?: readonly string[];
   readonly pattern: string;
   readonly caseSensitive: boolean;
   readonly glob?: string;
   readonly globMatcher?: (relPath: string) => boolean;
   readonly maxFileBytes: number;
   readonly limit: number;
+  readonly maxBytes?: number;
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
 }): Promise<RgGrepOutcome> {
@@ -858,9 +1003,15 @@ function runRgGrep(opts: {
     const target = opts.external
       ? opts.searchRoot
       : relative(opts.realBase, opts.searchRoot).replace(/\\/g, "/") || ".";
+    const normalizedGlob = opts.glob
+      ? normalizeGlobPattern(opts.glob)
+      : undefined;
+    const maxBytes = opts.maxBytes ?? MAX_TOOL_OUTPUT_BYTES;
 
     const args = [
       "--json",
+      "--hidden",
+      "--with-filename",
       "--no-heading",
       "--no-messages",
       "--color",
@@ -869,14 +1020,17 @@ function runRgGrep(opts: {
       "--max-filesize",
       String(opts.maxFileBytes),
       opts.caseSensitive ? "--case-sensitive" : "--ignore-case",
-      ...(!opts.external ? SKIP_DIR_RG_GLOBS : []),
-      ...(!opts.external && opts.glob && canPassGlobToRg(opts.glob)
-        ? ["--glob", opts.glob]
+      ...(!opts.external && !opts.files ? SKIP_DIR_RG_GLOBS : []),
+      ...(!opts.external &&
+      !opts.files &&
+      normalizedGlob &&
+      canPassGlobToRg(normalizedGlob)
+        ? ["--glob", normalizedGlob]
         : []),
       "--regexp",
       opts.pattern,
       "--",
-      target,
+      ...(opts.files ?? [target]),
     ];
 
     const child = spawn(opts.rgBinary, args, {
@@ -979,10 +1133,7 @@ function runRgGrep(opts: {
           : trimmedLine;
       const entry = `${relPath}:${lineNum}:${clipped}`;
       const entryBytes = Buffer.byteLength(entry, "utf8") + 1;
-      if (
-        matches.length >= opts.limit ||
-        bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
-      ) {
+      if (matches.length >= opts.limit || bytes + entryBytes > maxBytes) {
         truncated = true;
         killChild();
         return;
@@ -1006,11 +1157,11 @@ function runRgGrep(opts: {
       if (settled) return;
       if (!truncated && buffer.trim()) handleLine(buffer);
       if (truncated) {
-        finish({ kind: "ok", matches, truncated: true });
+        finish({ kind: "ok", matches, bytes, truncated: true });
         return;
       }
       if (code === 0 || code === 1) {
-        finish({ kind: "ok", matches, truncated: false });
+        finish({ kind: "ok", matches, bytes, truncated: false });
         return;
       }
       finish({ kind: "fallback" });
@@ -1022,6 +1173,7 @@ type RgFindOutcome =
   | {
       readonly kind: "ok";
       readonly found: string[];
+      readonly bytes: number;
       readonly truncated: boolean;
     }
   | { readonly kind: "fallback" };
@@ -1030,6 +1182,7 @@ function runRgFind(opts: {
   readonly rgBinary: string;
   readonly realBase: string;
   readonly searchRoot: string;
+  readonly glob?: string;
   readonly globMatcher?: (relPath: string) => boolean;
   readonly limit: number;
   readonly timeoutMs: number;
@@ -1043,13 +1196,20 @@ function runRgFind(opts: {
 
     const relRoot =
       relative(opts.realBase, opts.searchRoot).replace(/\\/g, "/") || ".";
+    const normalizedGlob = opts.glob
+      ? normalizeGlobPattern(opts.glob)
+      : undefined;
     const args = [
       "--files",
+      "--hidden",
       "--no-messages",
       "--color",
       "never",
       "--no-require-git",
       ...SKIP_DIR_RG_GLOBS,
+      ...(normalizedGlob && canPassGlobToRg(normalizedGlob)
+        ? ["--glob", normalizedGlob]
+        : []),
       "--",
       relRoot,
     ];
@@ -1140,11 +1300,11 @@ function runRgFind(opts: {
       if (settled) return;
       if (!truncated && buffer.trim()) handleLine(buffer);
       if (truncated) {
-        finish({ kind: "ok", found, truncated: true });
+        finish({ kind: "ok", found, bytes, truncated: true });
         return;
       }
       if (code === 0 || code === 1) {
-        finish({ kind: "ok", found, truncated: false });
+        finish({ kind: "ok", found, bytes, truncated: false });
         return;
       }
       finish({ kind: "fallback" });
@@ -2121,44 +2281,11 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           : undefined;
         const grepTimeoutMs = opts.grepTimeoutMs ?? GREP_TIMEOUT_MS;
         const rgBinary = opts.rgBinary === undefined ? "rg" : opts.rgBinary;
-
-        if (
-          rgBinary !== null &&
-          opts.maxGrepCandidateFiles === undefined &&
-          (await isRgAvailable(rgBinary))
-        ) {
-          const rgOutcome = await runRgGrep({
-            rgBinary,
-            realBase,
-            searchRoot,
-            external,
-            pattern: params.pattern,
-            caseSensitive: params.caseSensitive !== false,
-            glob: params.glob,
-            globMatcher,
-            maxFileBytes,
-            limit,
-            timeoutMs: grepTimeoutMs,
-            signal,
-          });
-          if (rgOutcome.kind === "ok") {
-            if (rgOutcome.matches.length === 0) {
-              return textResult("No matches found.", secrets);
-            }
-            const suffix = rgOutcome.truncated
-              ? `\n... [truncated at ${rgOutcome.matches.length} match(es)]`
-              : "";
-            return textResult(
-              `${rgOutcome.matches.join("\n")}${suffix}`,
-              secrets,
-            );
-          }
-        }
-
         const maxCandidateFiles = Math.max(
           1,
           opts.maxGrepCandidateFiles ?? MAX_GREP_CANDIDATE_FILES,
         );
+
         const candidateFiles: { absPath: string; relPath: string }[] = [];
         let candidateCapReached = false;
         const collectCandidate = (
@@ -2196,14 +2323,102 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           return textResult("No matches found.", secrets);
         }
 
-        const { matches, truncated } = await runGrepInWorker({
-          files: candidateFiles,
-          pattern: params.pattern,
-          flags,
-          limit,
-          timeoutMs: grepTimeoutMs,
-          signal,
-        });
+        let matches: string[] | undefined;
+        let truncated = false;
+
+        if (rgBinary !== null && (await isRgAvailable(rgBinary))) {
+          if (external) {
+            const rgOutcome = await runRgGrep({
+              rgBinary,
+              realBase,
+              searchRoot,
+              external: true,
+              pattern: params.pattern,
+              caseSensitive: params.caseSensitive !== false,
+              maxFileBytes,
+              limit,
+              timeoutMs: grepTimeoutMs,
+              signal,
+            });
+            if (rgOutcome.kind === "ok") {
+              matches = rgOutcome.matches;
+              truncated = rgOutcome.truncated;
+            }
+          } else {
+            const collectedMatches: string[] = [];
+            let collectedBytes = 0;
+            let rgTruncated = false;
+            let rgSucceeded = true;
+            const startedAt = Date.now();
+
+            for (
+              let offset = 0;
+              offset < candidateFiles.length;
+              offset += RG_FILE_BATCH_SIZE
+            ) {
+              const remainingLimit = limit - collectedMatches.length;
+              const remainingBytes = MAX_TOOL_OUTPUT_BYTES - collectedBytes;
+              if (remainingLimit <= 0 || remainingBytes <= 0) {
+                rgTruncated = true;
+                break;
+              }
+              const elapsed = Date.now() - startedAt;
+              const remainingTimeoutMs = Math.max(1, grepTimeoutMs - elapsed);
+              if (elapsed >= grepTimeoutMs) {
+                throw new Error(
+                  `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
+                );
+              }
+              const chunk = candidateFiles
+                .slice(offset, offset + RG_FILE_BATCH_SIZE)
+                .map((f) => f.relPath);
+              const rgOutcome = await runRgGrep({
+                rgBinary,
+                realBase,
+                searchRoot,
+                external: false,
+                files: chunk,
+                pattern: params.pattern,
+                caseSensitive: params.caseSensitive !== false,
+                glob: params.glob,
+                globMatcher,
+                maxFileBytes,
+                limit: remainingLimit,
+                maxBytes: remainingBytes,
+                timeoutMs: remainingTimeoutMs,
+                signal,
+              });
+              if (rgOutcome.kind !== "ok") {
+                rgSucceeded = false;
+                break;
+              }
+              collectedMatches.push(...rgOutcome.matches);
+              collectedBytes += rgOutcome.bytes;
+              if (rgOutcome.truncated) {
+                rgTruncated = true;
+                break;
+              }
+            }
+
+            if (rgSucceeded) {
+              matches = collectedMatches;
+              truncated = rgTruncated;
+            }
+          }
+        }
+
+        if (matches === undefined) {
+          const workerOutcome = await runGrepInWorker({
+            files: candidateFiles,
+            pattern: params.pattern,
+            flags,
+            limit,
+            timeoutMs: grepTimeoutMs,
+            signal,
+          });
+          matches = workerOutcome.matches;
+          truncated = workerOutcome.truncated;
+        }
 
         if (matches.length === 0) {
           if (candidateCapReached) {
@@ -2272,6 +2487,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               rgBinary,
               realBase,
               searchRoot,
+              glob: params.pattern,
               globMatcher,
               limit,
               timeoutMs: opts.grepTimeoutMs ?? GREP_TIMEOUT_MS,
@@ -2279,8 +2495,34 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             });
             if (rgOutcome.kind === "ok") {
               found.push(...rgOutcome.found);
+              bytes = rgOutcome.bytes;
               truncated = rgOutcome.truncated;
               usedRg = true;
+              if (!truncated) {
+                const seen = new Set(found);
+                await collectInJailSymlinkFilesAsync(
+                  realBase,
+                  searchRoot,
+                  signal,
+                  (relPath) => {
+                    if (signal?.aborted) return false;
+                    if (seen.has(relPath)) return true;
+                    if (globMatcher && !globMatcher(relPath)) return true;
+                    const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
+                    if (
+                      found.length >= limit ||
+                      bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                    ) {
+                      truncated = true;
+                      return false;
+                    }
+                    seen.add(relPath);
+                    found.push(relPath);
+                    bytes += entryBytes;
+                    return true;
+                  },
+                );
+              }
             }
           }
           if (!usedRg) {

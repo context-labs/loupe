@@ -2486,7 +2486,7 @@ describe("Pi Harness v2", () => {
       expect(grepText).not.toContain("IGNORED_FILE");
 
       const findRes = await findTool.execute("f-1", {
-        glob: "**/*.ts",
+        pattern: "**/*.ts",
       } as never);
       const findText =
         findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
@@ -2556,7 +2556,7 @@ process.exit(2);
       expect(grepText).toContain("src/a.ts:1:export const token = 1;");
 
       const findRes = await findTool.execute("rg-find-1", {
-        glob: "src/*.ts",
+        pattern: "src/*.ts",
         maxResults: 1,
       } as never);
       const findText =
@@ -2564,6 +2564,391 @@ process.exit(2);
       expect(findRes.isError).toBeFalsy();
       expect(findText).toContain("src/a.ts");
       expect(findText).toContain("truncated");
+    });
+
+    it("includes hidden dotfiles (while excluding .git) and matches in-jail file symlinks without following out-of-jail symlinks on both rg and fallback paths", async () => {
+      const workdir = makeTempDir("loupe-pi-hidden-symlink-");
+      const outside = makeTempDir("loupe-pi-outside-");
+      const binDir = makeTempDir("loupe-pi-hidden-rg-bin-");
+
+      mkdirSync(join(workdir, ".github", "workflows"), { recursive: true });
+      mkdirSync(join(workdir, ".git"), { recursive: true });
+      mkdirSync(join(workdir, "real"), { recursive: true });
+      mkdirSync(join(workdir, "sub"), { recursive: true });
+      mkdirSync(join(outside, "dir"), { recursive: true });
+
+      writeFileSync(
+        join(workdir, ".github", "workflows", "ci.yml"),
+        "name: ci\nneedle: DOTFILE_WORKFLOW\n",
+      );
+      writeFileSync(
+        join(workdir, ".env.example"),
+        "API_KEY=DOTFILE_ENV_needle\n",
+      );
+      writeFileSync(
+        join(workdir, ".git", "config"),
+        "[core]\n# needle: GIT_SECRET\n",
+      );
+      writeFileSync(
+        join(workdir, "real", "target.ts"),
+        'export const v = "IN_JAIL_SYMLINK_needle";\n',
+      );
+      writeFileSync(
+        join(outside, "secret.ts"),
+        'export const secret = "OUTSIDE_FILE_needle";\n',
+      );
+      writeFileSync(
+        join(outside, "dir", "nested.ts"),
+        'export const secret = "OUTSIDE_DIR_needle";\n',
+      );
+
+      // In-jail file symlink + out-of-jail file and directory symlinks.
+      symlinkSync(
+        join(workdir, "real", "target.ts"),
+        join(workdir, "sub", "in-jail-link.ts"),
+      );
+      symlinkSync(
+        join(outside, "secret.ts"),
+        join(workdir, "sub", "escape-file.ts"),
+      );
+      symlinkSync(join(outside, "dir"), join(workdir, "sub", "escape-dir"));
+
+      // Record argv passed to mock rg and simulate rg --hidden --files / --json (without --follow).
+      const argsLogPath = join(binDir, "rg-args.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-hidden");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("--follow") || args.includes("-L")) {
+  process.stderr.write("must never pass --follow\\n");
+  process.exit(2);
+}
+if (args.includes("--files")) {
+  // Real rg --hidden with !.git returns hidden dotfiles + regular files in cwd, not symlinks when --follow is off.
+  if (path.basename(process.cwd()) === "sub") {
+    process.exit(0);
+  }
+  process.stdout.write(".env.example\\n.github/workflows/ci.yml\\nreal/target.ts\\n");
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const pattern = sep >= 1 ? args[sep - 1] : "";
+  const re = new RegExp(pattern);
+  for (const rel of files) {
+    const content = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    const lines = content.split("\\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        process.stdout.write(JSON.stringify({
+          type: "match",
+          data: {
+            path: { text: rel },
+            line_number: i + 1,
+            lines: { text: lines[i] + "\\n" },
+          },
+        }) + "\\n");
+      }
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      for (const mode of ["rg", "fallback"] as const) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary: mode === "rg" ? mockRgPath : null,
+        });
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+        const findTool = tools.find((t) => t.name === "find_files")!;
+
+        const findRes = await findTool.execute(`find-${mode}`, {} as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        expect(findText).toContain(".github/workflows/ci.yml");
+        expect(findText).toContain(".env.example");
+        expect(findText).toContain("real/target.ts");
+        expect(findText).not.toContain(".git/config");
+        expect(findText).not.toContain("escape-file.ts");
+        expect(findText).not.toContain("escape-dir");
+
+        // Searching inside sub/ (which contains ONLY symlinks) finds the in-jail
+        // symlink target (real/target.ts) identically on both rg and fallback paths,
+        // while still rejecting out-of-jail file and directory symlinks.
+        const subFindRes = await findTool.execute(`sub-find-${mode}`, {
+          path: "sub",
+        } as never);
+        const subFindText =
+          subFindRes.content[0]?.type === "text"
+            ? subFindRes.content[0].text
+            : "";
+        expect(subFindRes.isError).toBeFalsy();
+        expect(subFindText).toContain("real/target.ts");
+        expect(subFindText).not.toContain("escape-file.ts");
+        expect(subFindText).not.toContain("escape-dir");
+        expect(subFindText).not.toContain("secret.ts");
+        expect(subFindText).not.toContain("nested.ts");
+
+        const subGrepRes = await grepTool.execute(`sub-grep-${mode}`, {
+          path: "sub",
+          pattern: "needle",
+        } as never);
+        const subGrepText =
+          subGrepRes.content[0]?.type === "text"
+            ? subGrepRes.content[0].text
+            : "";
+        expect(subGrepRes.isError).toBeFalsy();
+        expect(subGrepText).toContain("real/target.ts");
+        expect(subGrepText).toContain("IN_JAIL_SYMLINK_needle");
+        expect(subGrepText).not.toContain("OUTSIDE_FILE_needle");
+        expect(subGrepText).not.toContain("OUTSIDE_DIR_needle");
+
+        const grepRes = await grepTool.execute(`grep-${mode}`, {
+          pattern: "needle",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        expect(grepText).toContain(".github/workflows/ci.yml");
+        expect(grepText).toContain("DOTFILE_WORKFLOW");
+        expect(grepText).toContain(".env.example");
+        expect(grepText).toContain("DOTFILE_ENV_needle");
+        expect(grepText).toContain("real/target.ts");
+        expect(grepText).toContain("IN_JAIL_SYMLINK_needle");
+        expect(grepText).not.toContain("GIT_SECRET");
+        expect(grepText).not.toContain("OUTSIDE_FILE_needle");
+        expect(grepText).not.toContain("OUTSIDE_DIR_needle");
+      }
+
+      const loggedCalls = readFileSync(argsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      const findCalls = loggedCalls.filter((argv) => argv.includes("--files"));
+      const grepCalls = loggedCalls.filter((argv) => argv.includes("--json"));
+      expect(findCalls.length).toBeGreaterThanOrEqual(2);
+      expect(grepCalls.length).toBeGreaterThanOrEqual(2);
+      for (const argv of findCalls) {
+        expect(argv).toContain("--hidden");
+        expect(argv).toContain("!.git");
+        expect(argv).toContain("!.git/**");
+        expect(argv).not.toContain("--follow");
+        expect(argv).not.toContain("-L");
+      }
+      for (const argv of grepCalls) {
+        expect(argv).toContain("--hidden");
+        expect(argv).not.toContain("--follow");
+        expect(argv).not.toContain("-L");
+        const sep = argv.indexOf("--");
+        const passedFiles = sep >= 0 ? argv.slice(sep + 1) : [];
+        expect(passedFiles).not.toContain(".git/config");
+      }
+    });
+
+    it("normalizes leading ./ and backslashes in globs passed to grep_files and find_files on both rg and fallback paths", async () => {
+      const workdir = makeTempDir("loupe-pi-glob-norm-");
+      const binDir = makeTempDir("loupe-pi-glob-rg-bin-");
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      writeFileSync(join(workdir, "src", "a.ts"), "export const hit = 42;\n");
+      writeFileSync(join(workdir, "src", "b.js"), "export const hit = 99;\n");
+
+      const argsLogPath = join(binDir, "glob-args.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-glob");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("--files")) {
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  // Simulate real rg: "./src/*.ts" fails to match "src/a.ts", whereas "src/*.ts" matches.
+  if (globVal === "src/*.ts") {
+    process.stdout.write("src/a.ts\\n");
+  }
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (line.includes("hit")) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      for (const mode of ["rg", "fallback"] as const) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary: mode === "rg" ? mockRgPath : null,
+        });
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+        const findTool = tools.find((t) => t.name === "find_files")!;
+
+        for (const rawGlob of ["./src/*.ts", ".\\src\\*.ts"]) {
+          const findRes = await findTool.execute(`find-${mode}-${rawGlob}`, {
+            pattern: rawGlob,
+          } as never);
+          const findText =
+            findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+          expect(findRes.isError).toBeFalsy();
+          expect(findText).toContain("src/a.ts");
+          expect(findText).not.toContain("src/b.js");
+
+          const grepRes = await grepTool.execute(`grep-${mode}-${rawGlob}`, {
+            pattern: "hit",
+            glob: rawGlob,
+          } as never);
+          const grepText =
+            grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+          expect(grepRes.isError).toBeFalsy();
+          expect(grepText).toContain("src/a.ts:1:export const hit = 42;");
+          expect(grepText).not.toContain("src/b.js");
+        }
+      }
+
+      const loggedCalls = readFileSync(argsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      const findCalls = loggedCalls.filter((argv) => argv.includes("--files"));
+      expect(findCalls.length).toBe(2);
+      for (const argv of findCalls) {
+        const lastGlob = argv[argv.lastIndexOf("--glob") + 1];
+        expect(lastGlob).toBe("src/*.ts");
+      }
+    });
+
+    it("enforces and reports maxGrepCandidateFiles on the ripgrep path", async () => {
+      const workdir = makeTempDir("loupe-pi-rg-cap-");
+      const binDir = makeTempDir("loupe-pi-rg-cap-bin-");
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      for (const name of ["f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts"]) {
+        writeFileSync(
+          join(workdir, "src", name),
+          `export const tag = "${name === "f1.ts" ? "EARLY_MATCH" : name === "f5.ts" ? "LATE_ONLY" : "NONE"}";\n`,
+        );
+      }
+
+      const filesSeenPath = join(binDir, "rg-files-seen.jsonl");
+      const mockRgPath = join(binDir, "mock-rg-cap");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const pattern = sep >= 1 ? args[sep - 1] : "";
+  fs.appendFileSync(${JSON.stringify(filesSeenPath)}, JSON.stringify(files) + "\\n");
+  const re = new RegExp(pattern);
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (re.test(line)) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        rgBinary: mockRgPath,
+        maxGrepCandidateFiles: 2,
+      });
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+      // Pattern present only in f5.ts (beyond the 2-file cap) reports truncation clearly.
+      const missRes = await grepTool.execute("cap-miss", {
+        pattern: "LATE_ONLY",
+      } as never);
+      const missText =
+        missRes.content[0]?.type === "text" ? missRes.content[0].text : "";
+      expect(missRes.isError).toBeFalsy();
+      expect(missText).toContain(
+        "No matches found in the first 2 eligible files (truncated;",
+      );
+
+      // Pattern present in f1.ts returns the match AND appends the candidate-cap truncation notice.
+      const hitRes = await grepTool.execute("cap-hit", {
+        pattern: "EARLY_MATCH",
+      } as never);
+      const hitText =
+        hitRes.content[0]?.type === "text" ? hitRes.content[0].text : "";
+      expect(hitRes.isError).toBeFalsy();
+      expect(hitText).toContain("src/f1.ts:1:");
+      expect(hitText).toContain(
+        "truncated: searched only the first 2 eligible files",
+      );
+
+      const calls = readFileSync(filesSeenPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(calls).toHaveLength(2);
+      for (const fileBatch of calls) {
+        expect(fileBatch).toHaveLength(2);
+      }
     });
 
     it("caches collectRepoGitNeutralizers per realBase and invalidates when .git/config changes", async () => {

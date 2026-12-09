@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import type { CredentialProvider } from "@loupe/credentials";
+import { resolvePiModel } from "@loupe/harness";
 import { describe, expect, it, vi } from "vitest";
 
 import { asDirs, loadReviewers, loadSettings } from "../src/reviewers";
@@ -441,5 +442,105 @@ describe("per-reviewer harness and pi credential forwarding", () => {
       "custom-secret-1234567890",
     );
     expect(resolved.harnessEnv["ANTHROPIC_API_KEY"]).toBe("sk-ant-1234567890");
+  });
+
+  it("parses optional whip Pi v2 fields (fallbackModels, modelOverrides, contextWindow, maxTokens) and passes them to resolvePiModel", () => {
+    const p = config({
+      reviewers: [{ name: "code", prompt: "x" }],
+      whip: {
+        provider: {
+          name: "inference-net",
+          baseUrl: "https://api.inference.net/v1",
+          apiKeyEnv: "INFERENCE_API_KEY",
+        },
+        models: ["moonshotai/kimi-k3.1-pro", "custom/next-gen-model"],
+        fallbackModels: ["openai:gpt-5.4", "anthropic:claude-sonnet-4-6"],
+        contextWindow: 196_608,
+        maxTokens: 12_288,
+        modelOverrides: {
+          "custom/next-gen-model": {
+            contextWindow: 524_288,
+            maxTokens: 32_768,
+          },
+        },
+      },
+    });
+
+    const settings = loadSettings(p, {
+      allowedProviderHosts: ["api.inference.net"],
+      logger,
+    });
+    expect(settings.whip?.fallbackModels).toEqual([
+      "openai:gpt-5.4",
+      "anthropic:claude-sonnet-4-6",
+    ]);
+    expect(settings.whip?.contextWindow).toBe(196_608);
+    expect(settings.whip?.maxTokens).toBe(12_288);
+    expect(settings.whip?.modelOverrides).toEqual({
+      "custom/next-gen-model": {
+        contextWindow: 524_288,
+        maxTokens: 32_768,
+      },
+    });
+
+    // Verify settings.whip flows directly into resolvePiModel with both provider-wide and per-model overrides.
+    const defaultModel = resolvePiModel("moonshotai/kimi-k3.1-pro", {
+      env: { INFERENCE_API_KEY: "test-key" },
+      whipConfig: settings.whip,
+    });
+    expect(defaultModel.model.contextWindow).toBe(196_608);
+    expect(defaultModel.model.maxTokens).toBe(12_288);
+
+    const overriddenModel = resolvePiModel("custom/next-gen-model", {
+      env: { INFERENCE_API_KEY: "test-key" },
+      whipConfig: settings.whip,
+    });
+    expect(overriddenModel.model.contextWindow).toBe(524_288);
+    expect(overriddenModel.model.maxTokens).toBe(32_768);
+  });
+
+  it("rejects invalid whip Pi v2 field values", () => {
+    const baseWhip = {
+      provider: {
+        name: "inference-net",
+        baseUrl: "https://api.inference.net/v1",
+        apiKeyEnv: "INFERENCE_API_KEY",
+      },
+      models: ["moonshotai/kimi-k3.1-pro"],
+    };
+
+    const invalidCases = [
+      { ...baseWhip, fallbackModels: [""] },
+      { ...baseWhip, contextWindow: 0 },
+      { ...baseWhip, contextWindow: -100 },
+      { ...baseWhip, contextWindow: 128.5 },
+      { ...baseWhip, maxTokens: 0 },
+      { ...baseWhip, maxTokens: -10 },
+      { ...baseWhip, maxTokens: 4.2 },
+      {
+        ...baseWhip,
+        modelOverrides: { "custom/model": { contextWindow: 0 } },
+      },
+      {
+        ...baseWhip,
+        modelOverrides: { "custom/model": { maxTokens: -1 } },
+      },
+      {
+        ...baseWhip,
+        modelOverrides: { "custom/model": { maxTokens: 16.5 } },
+      },
+      {
+        ...baseWhip,
+        modelOverrides: { "": { contextWindow: 65_536 } },
+      },
+    ];
+
+    for (const badWhip of invalidCases) {
+      const p = config({
+        reviewers: [{ name: "code", prompt: "x" }],
+        whip: badWhip,
+      });
+      expect(() => loadSettings(p)).toThrow();
+    }
   });
 });
