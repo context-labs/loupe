@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 
+import { retry } from "@octokit/plugin-retry";
+import { throttling } from "@octokit/plugin-throttling";
 import { Octokit } from "@octokit/rest";
 import { z } from "zod";
 
@@ -59,19 +61,62 @@ export type PullContext = {
   readonly headPaths: ReadonlySet<string>;
 };
 
+const ResilientOctokit = Octokit.plugin(retry, throttling);
+
+const MAX_THROTTLE_RETRIES = 3;
+const MAX_THROTTLE_WAIT_SECONDS = 60;
+
 /**
  * Octokit's default logger prints request warnings (like the expected 404s from
  * probing for optional convention docs) straight to the console. Route them all
  * through our logger at debug so they don't clutter info-level output.
+ *
+ * Includes `@octokit/plugin-retry` (transient 5xx/network errors) and
+ * `@octokit/plugin-throttling` (primary + secondary rate limits with bounded
+ * wait) so multi-reviewer bursts stay resilient under GitHub API limits.
  */
 export function makeOctokit(token: string, logger: Logger): Octokit {
-  return new Octokit({
+  return new ResilientOctokit({
     auth: token,
     log: {
       debug: (m) => logger.debug(m),
       info: (m) => logger.debug(m),
       warn: (m) => logger.debug(m),
       error: (m) => logger.debug(m),
+    },
+    retry: {
+      // Let plugin-throttling exclusively handle 429 rate-limit responses so a
+      // declined rate limit (retryAfter > 60s or exhausted budget) is never
+      // re-issued by plugin-retry.
+      doNotRetry: [400, 401, 403, 404, 422, 429],
+    },
+    throttle: {
+      onRateLimit: (retryAfter, options, _octokit, retryCount) => {
+        const shouldRetry =
+          retryCount < MAX_THROTTLE_RETRIES &&
+          retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
+        logger.warn("GitHub primary rate limit hit", {
+          method: options.method,
+          url: options.url,
+          retryAfter,
+          retryCount,
+          retrying: shouldRetry,
+        });
+        return shouldRetry;
+      },
+      onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
+        const shouldRetry =
+          retryCount < MAX_THROTTLE_RETRIES &&
+          retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
+        logger.warn("GitHub secondary rate limit hit", {
+          method: options.method,
+          url: options.url,
+          retryAfter,
+          retryCount,
+          retrying: shouldRetry,
+        });
+        return shouldRetry;
+      },
     },
   });
 }

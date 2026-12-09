@@ -1,22 +1,32 @@
-import { logs } from "@opentelemetry/api-logs";
-import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http";
-import { resourceFromAttributes } from "@opentelemetry/resources";
-import {
-  BatchLogRecordProcessor,
-  LoggerProvider,
-} from "@opentelemetry/sdk-logs";
-import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
-import { OpenTelemetryTransportV3 } from "@opentelemetry/winston-transport";
-import {
-  createLogger,
-  format,
-  transports,
-  type Logger as Winston,
-  type transport as WinstonTransport,
-} from "winston";
-
 export type LogLevel = "debug" | "info" | "warn" | "error";
+
 const LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
+const LEVEL_RANK: Record<LogLevel, number> = {
+  debug: 0,
+  info: 1,
+  warn: 2,
+  error: 3,
+};
+
+// OpenTelemetry SeverityNumber values per OTLP specification.
+const OTEL_SEVERITY: Record<LogLevel, { number: number; text: string }> = {
+  debug: { number: 5, text: "DEBUG" },
+  info: { number: 9, text: "INFO" },
+  warn: { number: 13, text: "WARN" },
+  error: { number: 17, text: "ERROR" },
+};
+
+const ANSI_LEVEL: Record<LogLevel, string> = {
+  debug: "\x1b[34mdebug\x1b[0m",
+  info: "\x1b[32minfo\x1b[0m",
+  warn: "\x1b[33mwarn\x1b[0m",
+  error: "\x1b[31merror\x1b[0m",
+};
+
+const MAX_OTLP_QUEUE = 1024;
+const OTLP_BATCH_SIZE = 64;
+const OTLP_FLUSH_INTERVAL_MS = 5_000;
+const OTLP_TIMEOUT_MS = 5_000;
 
 export type LogProps = Record<string, unknown>;
 
@@ -29,6 +39,25 @@ export type Logger = {
   child(name: string, props?: LogProps): Logger;
 };
 
+type OtlpAnyValue =
+  | { stringValue: string }
+  | { intValue: string }
+  | { doubleValue: number }
+  | { boolValue: boolean };
+
+type OtlpKeyValue = {
+  key: string;
+  value: OtlpAnyValue;
+};
+
+type OtlpLogRecord = {
+  timeUnixNano: string;
+  severityNumber: number;
+  severityText: string;
+  body: { stringValue: string };
+  attributes: OtlpKeyValue[];
+};
+
 function parseLevel(raw: string | undefined): LogLevel {
   if (!raw) return "info";
   const lower = raw.toLowerCase();
@@ -36,68 +65,221 @@ function parseLevel(raw: string | undefined): LogLevel {
   throw new Error(`Invalid LOG_LEVEL "${raw}". Use: ${LEVELS.join(", ")}`);
 }
 
-const isDeployed =
-  process.env.CI === "true" || process.env.IS_DEPLOYED === "true";
+function safeJsonStringify(value: unknown): string {
+  const seen = new WeakSet<object>();
+  return JSON.stringify(value, (_key, v: unknown) => {
+    if (typeof v === "bigint") return v.toString();
+    if (v instanceof Error) {
+      return { name: v.name, message: v.message, stack: v.stack };
+    }
+    if (typeof v === "object" && v !== null) {
+      if (seen.has(v)) return "[Circular]";
+      seen.add(v);
+    }
+    return v;
+  });
+}
 
-let provider: LoggerProvider | undefined;
+function formatLocalTime(now: Date): string {
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
 
-/**
- * Build the winston pipeline. Pretty output locally, JSON in CI. When
- * OTEL_EXPORTER_OTLP_ENDPOINT is set, also bridge every record to OTLP logs
- * via the official winston→OTel transport (attaches trace context if a span is
- * active) — otherwise stays stdout-only so the tool runs with no collector.
- */
-function buildWinston(serviceName: string): Winston {
-  const level = parseLevel(process.env.LOG_LEVEL);
-  const sinks: WinstonTransport[] = [
-    new transports.Console({
-      format: isDeployed
-        ? format.combine(format.timestamp(), format.json())
-        : format.combine(
-            format.colorize(),
-            format.timestamp({ format: "HH:mm:ss" }),
-            format.printf((info) => {
-              const { timestamp, level: lvl, message, ...rest } = info;
-              const extra = Object.keys(rest).length
-                ? ` ${JSON.stringify(rest)}`
-                : "";
-              return `${timestamp as string} ${lvl} ${message as string}${extra}`;
-            }),
-          ),
-    }),
-  ];
+function toOtlpValue(value: unknown): OtlpAnyValue {
+  if (typeof value === "boolean") return { boolValue: value };
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Number.isInteger(value)
+      ? { intValue: String(value) }
+      : { doubleValue: value };
+  }
+  if (typeof value === "string") return { stringValue: value };
+  return { stringValue: safeJsonStringify(value) };
+}
 
-  const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
-  if (endpoint) {
-    provider = new LoggerProvider({
-      resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: serviceName }),
-      processors: [
-        new BatchLogRecordProcessor(new OTLPLogExporter({ url: endpoint })),
-      ],
-    });
-    logs.setGlobalLoggerProvider(provider);
-    sinks.push(new OpenTelemetryTransportV3());
+function parseOtlpHeaders(raw: string | undefined): Record<string, string> {
+  if (!raw) return {};
+  const headers: Record<string, string> = {};
+  for (const part of raw.split(",")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key && val) headers[key] = decodeURIComponent(val);
+  }
+  return headers;
+}
+
+class OtlpJsonExporter {
+  private readonly queue: OtlpLogRecord[] = [];
+  private readonly timer: ReturnType<typeof setInterval>;
+  private inflight: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly endpoint: string,
+    private readonly serviceName: string,
+    private readonly headers: Record<string, string>,
+  ) {
+    this.timer = setInterval(() => {
+      void this.flush();
+    }, OTLP_FLUSH_INTERVAL_MS);
+    this.timer.unref();
   }
 
-  return createLogger({ level, transports: sinks });
+  enqueue(level: LogLevel, message: string, fields: LogProps, now: Date): void {
+    if (this.queue.length >= MAX_OTLP_QUEUE) {
+      this.queue.shift();
+    }
+    const sev = OTEL_SEVERITY[level];
+    const attributes: OtlpKeyValue[] = [];
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined) continue;
+      attributes.push({ key, value: toOtlpValue(value) });
+    }
+    this.queue.push({
+      timeUnixNano: `${BigInt(now.getTime()) * 1_000_000n}`,
+      severityNumber: sev.number,
+      severityText: sev.text,
+      body: { stringValue: message },
+      attributes,
+    });
+    if (this.queue.length >= OTLP_BATCH_SIZE) {
+      void this.flush();
+    }
+  }
+
+  flush(): Promise<void> {
+    if (this.queue.length === 0) return this.inflight;
+    const batch = this.queue.splice(0, this.queue.length);
+    const payload = {
+      resourceLogs: [
+        {
+          resource: {
+            attributes: [
+              {
+                key: "service.name",
+                value: { stringValue: this.serviceName },
+              },
+            ],
+          },
+          scopeLogs: [
+            {
+              scope: { name: "@loupe/logger" },
+              logRecords: batch,
+            },
+          ],
+        },
+      ],
+    };
+    const next = this.inflight.then(async () => {
+      try {
+        await fetch(this.endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...this.headers,
+          },
+          body: safeJsonStringify(payload),
+          signal: AbortSignal.timeout(OTLP_TIMEOUT_MS),
+        });
+      } catch {
+        // OTLP telemetry export is best-effort and must never crash the caller.
+      }
+    });
+    this.inflight = next;
+    return next;
+  }
+
+  async shutdown(): Promise<void> {
+    clearInterval(this.timer);
+    await this.flush();
+  }
 }
 
-function wrap(winston: Winston): Logger {
-  return {
-    debug: (m, p) => void winston.debug(m, p),
-    info: (m, p) => void winston.info(m, p),
-    warn: (m, p) => void winston.warn(m, p),
-    error: (m, p) => void winston.error(m, p),
-    child: (name, p) => wrap(winston.child({ component: name, ...p })),
+let activeExporter: OtlpJsonExporter | undefined;
+
+export type LoggerOptions = {
+  readonly level?: LogLevel;
+  readonly json?: boolean;
+  readonly writeLine?: (line: string) => void;
+  readonly otlpEndpoint?: string;
+  readonly otlpHeaders?: string;
+};
+
+/**
+ * Create a structured logger. Pretty ANSI output locally, JSON lines in CI.
+ * When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, also batches records to OTLP/HTTP
+ * JSON over native `fetch` with no third-party logging or OTel dependencies.
+ */
+export function createRootLogger(
+  serviceName: string,
+  options: LoggerOptions = {},
+): Logger {
+  const minRank =
+    LEVEL_RANK[options.level ?? parseLevel(process.env.LOG_LEVEL)];
+  const useJson =
+    options.json ??
+    (process.env.CI === "true" || process.env.IS_DEPLOYED === "true");
+  const writeLine =
+    options.writeLine ??
+    ((line: string) => void process.stdout.write(`${line}\n`));
+
+  const endpoint =
+    options.otlpEndpoint ?? process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  let exporter: OtlpJsonExporter | undefined;
+  if (endpoint) {
+    exporter = new OtlpJsonExporter(
+      endpoint,
+      serviceName,
+      parseOtlpHeaders(
+        options.otlpHeaders ?? process.env.OTEL_EXPORTER_OTLP_HEADERS,
+      ),
+    );
+    activeExporter = exporter;
+  }
+
+  const build = (baseFields: LogProps): Logger => {
+    const emit = (level: LogLevel, message: string, props?: LogProps): void => {
+      if (LEVEL_RANK[level] < minRank) return;
+      const now = new Date();
+      const merged: LogProps = props
+        ? { ...baseFields, ...props }
+        : { ...baseFields };
+      if (useJson) {
+        writeLine(
+          safeJsonStringify({
+            level,
+            message,
+            ...merged,
+            timestamp: now.toISOString(),
+          }),
+        );
+      } else {
+        const extra =
+          Object.keys(merged).length > 0 ? ` ${safeJsonStringify(merged)}` : "";
+        writeLine(
+          `${formatLocalTime(now)} ${ANSI_LEVEL[level]} ${message}${extra}`,
+        );
+      }
+      exporter?.enqueue(level, message, merged, now);
+    };
+
+    return {
+      debug: (m, p) => emit("debug", m, p),
+      info: (m, p) => emit("info", m, p),
+      warn: (m, p) => emit("warn", m, p),
+      error: (m, p) => emit("error", m, p),
+      child: (name, p) => build({ ...baseFields, component: name, ...p }),
+    };
   };
-}
 
-/** Create the root logger for a service/tool. Call once at startup. */
-export function createRootLogger(serviceName: string): Logger {
-  return wrap(buildWinston(serviceName));
+  return build({});
 }
 
 /** Flush and close the OTLP exporter, if one was configured. Call at exit. */
 export async function shutdownLogger(): Promise<void> {
-  if (provider) await provider.shutdown();
+  const exporter = activeExporter;
+  activeExporter = undefined;
+  if (exporter) await exporter.shutdown();
 }

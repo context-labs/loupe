@@ -510,7 +510,7 @@ function summarizeFindingsCounts(findings: readonly Finding[]): {
 
 const toolCallParamsSchema = z.object({
   name: z.string().min(1),
-  arguments: z.record(z.unknown()).optional(),
+  arguments: z.record(z.string(), z.unknown()).optional(),
 });
 
 /**

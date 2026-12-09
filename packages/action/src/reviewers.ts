@@ -18,7 +18,7 @@ const regexPatternSchema = z
       new RegExp(pattern);
     } catch (err) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: `invalid regex pattern "${pattern}": ${err instanceof Error ? err.message : String(err)}`,
       });
     }

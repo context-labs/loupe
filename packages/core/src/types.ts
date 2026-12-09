@@ -28,9 +28,8 @@ const SEVERITY_ALIASES: Record<string, Severity> = {
 const severitySchema = z
   .string()
   .nullish()
-  .transform(
-    (s): Severity =>
-      s ? (SEVERITY_ALIASES[s.toLowerCase().trim()] ?? "warning") : "warning",
+  .transform((s): Severity =>
+    s ? (SEVERITY_ALIASES[s.toLowerCase().trim()] ?? "warning") : "warning",
   );
 
 const optionalTitleSchema = z
@@ -40,7 +39,8 @@ const optionalTitleSchema = z
 
 const positiveIntSchema = z
   .union([z.number(), z.string().trim().min(1)])
-  .pipe(z.coerce.number().int().positive());
+  .transform((v) => Number(v))
+  .pipe(z.number().int().positive());
 
 function parseOptionalStartLine(raw: unknown): {
   readonly value: number | undefined;
@@ -166,8 +166,8 @@ export const salvagedFindingSchema = z
     path: z.string().trim().min(1),
     startLine: z.unknown().optional(),
     line: z.coerce.number().int().positive().optional().catch(undefined),
-    severity: severitySchema.transform(
-      (s: Severity): Severity => (s === "blocker" ? "warning" : s),
+    severity: severitySchema.transform((s: Severity): Severity =>
+      s === "blocker" ? "warning" : s,
     ),
     title: optionalTitleSchema,
     body: z.string().trim().min(1),

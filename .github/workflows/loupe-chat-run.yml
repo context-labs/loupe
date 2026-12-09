@@ -54,7 +54,7 @@ jobs:
     steps:
       - name: Re-verify commenter permission, comment binding, and same-repo PR
         id: authz
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           INPUT_PULL_NUMBER: ${{ inputs.pull_number }}
           INPUT_COMMENT_ID: ${{ inputs.comment_id }}
@@ -187,7 +187,7 @@ jobs:
     steps:
       - name: Materialize verified comment event payload
         id: event
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           VERIFIED_PULL_NUMBER: ${{ needs.verify.outputs.pull_number }}
           VERIFIED_COMMENT_ID: ${{ needs.verify.outputs.comment_id }}
@@ -261,7 +261,7 @@ jobs:
               mode: 0o600,
             });
             core.setOutput("path", outPath);
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install everystate (v0.4.6)

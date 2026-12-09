@@ -1,8 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { HarnessError } from "@loupe/harness";
+import type { Logger } from "@loupe/logger";
 
-import { withRateLimitRetry } from "../src/index";
+import { makeOctokit, withRateLimitRetry } from "../src/index";
+
+const silentLogger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  child: () => silentLogger,
+};
 
 const noSleep = () => Promise.resolve();
 
@@ -77,5 +86,38 @@ describe("withRateLimitRetry", () => {
       "boom",
     );
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("makeOctokit throttling + retry", () => {
+  it("does not re-issue a 429 declined by plugin-throttling", async () => {
+    let calls = 0;
+    const octokit = makeOctokit("tok", silentLogger);
+    await expect(
+      octokit.request("GET /repos/{owner}/{repo}", {
+        owner: "context-labs",
+        repo: "loupe",
+        request: {
+          fetch: async () => {
+            calls++;
+            return new Response(
+              JSON.stringify({ message: "API rate limit exceeded" }),
+              {
+                status: 429,
+                headers: {
+                  "content-type": "application/json",
+                  "retry-after": "120",
+                  "x-ratelimit-remaining": "0",
+                  "x-ratelimit-reset": String(
+                    Math.floor(Date.now() / 1000) + 120,
+                  ),
+                },
+              },
+            );
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 429 });
+    expect(calls).toBe(1);
   });
 });

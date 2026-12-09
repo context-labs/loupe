@@ -849,12 +849,10 @@ program
           settings.crossReviewerDedup !== false && active.length >= 2;
         const deduped = shouldDedup
           ? dedupeFindings(
-              active.map(
-                (s): ReviewerFindings => ({
-                  reviewer: s.name,
-                  findings: [...s.produced.inline],
-                }),
-              ),
+              active.map((s): ReviewerFindings => ({
+                reviewer: s.name,
+                findings: [...s.produced.inline],
+              })),
             )
           : undefined;
         const dedupedMap = new Map(deduped?.map((d) => [d.reviewer, d]) ?? []);
