@@ -422,6 +422,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
   return {
     name: "pi",
     credentialKeys: PI_CREDENTIAL_KEYS,
+    capabilities: { shell: false, subagents: false },
     available: () => Promise.resolve(true),
     review: async (ctx: HarnessContext): Promise<string> => {
       const log = ctx.logger.child("pi");
@@ -476,6 +477,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         agentic,
         readOnly,
         secrets,
+        allowedReadPaths: ctx.allowedReadPaths,
       });
 
       const baseStreamFn =

@@ -28,6 +28,7 @@ export {
   ALLOWED_GIT_SUBCOMMANDS,
   createPiTools,
   resolveJailedPath,
+  resolveReadablePath,
   type CreatePiToolsOptions,
   type PiToolList,
 } from "./pi-tools";
@@ -78,6 +79,12 @@ export type HarnessContext = {
    * (such as `runVerifiedFix`).
    */
   readonly readOnly?: boolean;
+  /**
+   * Optional explicit absolute file paths outside `workdir` that read-only
+   * inspection tools may read (for example, the temporary `pr.diff` file
+   * written for agentic reviews). Never writable.
+   */
+  readonly allowedReadPaths?: readonly string[];
   readonly workdir: string;
   readonly env: Record<string, string>;
   /** whip provider/model catalog to materialize into a throwaway WHIP_HOME. */
@@ -108,16 +115,26 @@ export type HarnessContext = {
   readonly logger: Logger;
 };
 
+/** Optional capability flags declared by a harness for prompt tailoring. */
+export type HarnessCapabilities = {
+  /** Whether the harness exposes shell execution (defaults to `true`). */
+  readonly shell?: boolean;
+  /** Whether the harness can spawn subagents (defaults to `true`). */
+  readonly subagents?: boolean;
+};
+
 /**
- * A coding-agent CLI wrapped as a reviewer. `review` runs the CLI to completion
- * and returns its raw stdout; parsing findings out of that text is the core's
- * job, not the harness's — keeps adapters dumb and swappable.
+ * A coding-agent CLI or in-process loop wrapped as a reviewer. `review` runs
+ * to completion and returns raw text; parsing findings out of that text is the
+ * core's job, not the harness's — keeps adapters dumb and swappable.
  */
 export type Harness = {
   readonly name: string;
   /** Which secret keys this harness expects to find in `ctx.env`. */
   readonly credentialKeys: readonly string[];
-  /** Is the CLI actually installed and runnable? */
+  /** Optional runtime capability flags; omitted fields default to `true`. */
+  readonly capabilities?: HarnessCapabilities;
+  /** Is the harness installed and runnable? */
   available(): Promise<boolean>;
   review(ctx: HarnessContext): Promise<string>;
 };

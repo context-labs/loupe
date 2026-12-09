@@ -173,7 +173,7 @@ You are running headless with NO repository access. Do NOT call tools or attempt
 to read files — you cannot, and any tool call wastes the run. Base the entire
 review on the diff in the user message.`.trim();
 
-const AGENTIC_DIRECTIVE = `
+const AGENTIC_DIRECTIVE_WITH_SUBAGENTS = `
 You HAVE repository access: the full checkout is your working directory and you
 may use your tools to read files. The user message gives you the LIST of changed
 files (not the full diff) and the path to a file holding the complete diff —
@@ -189,6 +189,24 @@ first. Use subagents when several independent investigations would otherwise run
 serially; do not spawn them for a single grep. If you suspect a blocker and have
 budget left, get one independent confirmation before reporting it. When you have
 what you need, STOP and respond with ONLY the final JSON object.`.trim();
+
+const AGENTIC_DIRECTIVE_NO_SUBAGENTS = `
+You HAVE repository access: the full checkout is your working directory and you
+may use your read-only tools (read_file, grep_files, find_files, git_inspect) to
+inspect files. The user message gives you the LIST of changed files (not the
+full diff) and the path to a read-only file holding the complete diff; read each
+changed file's hunks from that file on demand, then inspect the surrounding
+code. Investigate only what the change touches; do not slurp the whole diff or
+unrelated files into context. Use your tools deliberately to assess real-world
+impact (actual schema/table definitions, related migrations, model and query
+code, and existing indexes/constraints the diff interacts with). Ground each
+finding in what you actually found, not a guess.
+
+Your tool budget is limited. Spend it on the change's callers and contracts
+first. Call independent read-only tools in parallel when investigating multiple
+files or callers. If you suspect a blocker and have budget left, get one
+independent confirmation before reporting it. When you have what you need, STOP
+and respond with ONLY the final JSON object.`.trim();
 
 const REASONING_NOTE: Record<ReasoningEffort, string> = {
   low: "Reasoning effort: low. Do a quick pass; flag only obvious, high-confidence issues.",
@@ -223,6 +241,8 @@ export function buildSystemPrompt(opts: {
   /** Omitted: no reasoning note; the harness's native default applies. */
   reasoning?: ReasoningEffort;
   agentic?: boolean;
+  /** Whether the harness supports spawning subagents (defaults to `true`). */
+  subagents?: boolean;
   /** True when the `everystate` TLA+ model checker is available in PATH. */
   everystateAvailable?: boolean;
   profile?: Profile;
@@ -253,6 +273,10 @@ export function buildSystemPrompt(opts: {
     : "";
   const everystateBlock =
     opts.agentic && opts.everystateAvailable ? EVERYSTATE_REVIEW_GUIDANCE : "";
+  const agenticDirective =
+    opts.subagents === false
+      ? AGENTIC_DIRECTIVE_NO_SUBAGENTS
+      : AGENTIC_DIRECTIVE_WITH_SUBAGENTS;
   // Order matters for prompt caching: everything here is stable per reviewer/
   // repo, so the whole system message is a cacheable prefix. Per-PR content (the
   // diff, path notes, current date) lives in the user message instead.
@@ -263,7 +287,7 @@ export function buildSystemPrompt(opts: {
     conventionsBlock,
     opts.reasoning ? REASONING_NOTE[opts.reasoning] : "",
     PROFILE_DIRECTIVE[opts.profile ?? "chill"],
-    opts.agentic ? AGENTIC_DIRECTIVE : HEADLESS_DIRECTIVE,
+    opts.agentic ? agenticDirective : HEADLESS_DIRECTIVE,
     everystateBlock,
     OUTPUT_CONTRACT,
   ]
@@ -313,6 +337,8 @@ export type UserPromptInput = {
    * reviews, where the full diff must be inlined.
    */
   readonly diffPath?: string;
+  /** Whether the harness exposes shell tools (defaults to `true`). */
+  readonly shell?: boolean;
   /**
    * Set only when the harness actually runs inside this repo subdirectory.
    * Tells the agent how listed repo-relative paths map onto its cwd.
@@ -406,11 +432,15 @@ export function buildUserPrompt(input: UserPromptInput): string {
     input.diffPath && input.files.length > 40
       ? `Large PR (${input.files.length} files in scope): triage by risk first — inspect runtime logic, data/schema migrations, concurrency/state transitions, security/auth, and config/topology before boilerplate or tests, and finish well within your turn budget.`
       : "";
+  const diffReadHint =
+    input.shell === false
+      ? "using grep_files and read_file by the `### <path>` header"
+      : "e.g. with grep/sed by the `### <path>` header";
   const diffSection = input.diffPath
     ? [
         "Changed files (the full diff is NOT inlined — explore it yourself):",
         renderFileTree(input.files),
-        `The complete unified diff is written to \`${input.diffPath}\`. For each file you review, read its hunks from that file (e.g. with grep/sed by the \`### <path>\` header) and inspect the surrounding code in the checkout. Read only what the change touches — do not read the whole diff up front.`,
+        `The complete unified diff is written to \`${input.diffPath}\`. For each file you review, read its hunks from that file (${diffReadHint}) and inspect the surrounding code in the checkout. Read only what the change touches — do not read the whole diff up front.`,
       ].join("\n\n")
     : [
         "Diff under review:",
@@ -472,19 +502,20 @@ findings that are real and correct.`.trim();
 
 export function buildVerifySystemPrompt(opts?: {
   agentic?: boolean;
+  /** Whether the harness exposes shell command execution (defaults to `true`). */
+  shell?: boolean;
   everystateAvailable?: boolean;
 }): string {
+  const canRunShell = Boolean(opts?.agentic) && opts?.shell !== false;
   const directive = opts?.agentic
     ? AGENTIC_VERIFY_DIRECTIVE
     : HEADLESS_VERIFY_DIRECTIVE;
   const everystateBlock =
-    opts?.agentic && opts?.everystateAvailable
-      ? EVERYSTATE_VERIFY_GUIDANCE
-      : "";
-  const proofGuidance = opts?.agentic
+    canRunShell && opts?.everystateAvailable ? EVERYSTATE_VERIFY_GUIDANCE : "";
+  const proofGuidance = canRunShell
     ? 'When verifying a kept blocker or warning that can be confirmed with a fast read-only or ephemeral command (for example, running an existing targeted test or reproducing an error without mutating tracked files), optionally attach "proof": { "command": "<command <=300 chars>", "output": "<exact concise failing output <=2000 chars>" }. Omit "proof" when no command was run or no reproduction applies.'
     : "";
-  const schemaLine = opts?.agentic
+  const schemaLine = canRunShell
     ? '{ "verdicts": [ { "index": <finding index>, "real": true|false, "severity": "<optional: warning|nit>", "startLine": <optional positive int>, "suggestion": "<optional exact replacement code>", "proof": { "command": "<optional>", "output": "<optional>" }, "reason": "<short>" } ] }'
     : '{ "verdicts": [ { "index": <finding index>, "real": true|false, "severity": "<optional: warning|nit>", "startLine": <optional positive int>, "suggestion": "<optional exact replacement code>", "reason": "<short>" } ] }';
   return [

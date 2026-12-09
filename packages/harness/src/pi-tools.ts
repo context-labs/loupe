@@ -40,6 +40,7 @@ const MAX_GREP_MATCHES = 200;
 const DEFAULT_GREP_MATCHES = 50;
 const MAX_GREP_LINE_CHARS = 300;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_ALLOWED_EXTERNAL_GREP_BYTES = 16 * 1024 * 1024;
 const MAX_FIND_RESULTS = 500;
 const DEFAULT_FIND_RESULTS = 200;
 const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
@@ -567,11 +568,72 @@ function asPiTool<TParams extends object>(
   return tool as unknown as PiTool;
 }
 
+function canonicalizeAllowedReadFiles(
+  paths: readonly string[] | undefined,
+): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  if (!paths || paths.length === 0) return allowed;
+  for (const raw of paths) {
+    if (!raw || raw.includes("\0")) continue;
+    const abs = resolve(raw);
+    try {
+      const real = realpathSync(abs);
+      if (statSync(real).isFile()) {
+        allowed.add(real);
+      }
+    } catch {
+      // Ignore missing or unreadable allowlist entries.
+    }
+  }
+  return allowed;
+}
+
+/**
+ * Resolve a path for read-only inspection: permits either a jailed path inside
+ * `workdir` or an exact canonical file listed in `allowedReadPaths` (such as
+ * Loupe's temporary `pr.diff` file). Never allows directories or unlisted
+ * external paths.
+ */
+export function resolveReadablePath(
+  workdir: string,
+  targetPath: string,
+  allowedReadPaths?: readonly string[] | ReadonlySet<string>,
+): { readonly resolved: string; readonly external: boolean } {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new Error(`Invalid path "${targetPath}"`);
+  }
+  const allowedSet =
+    allowedReadPaths === undefined
+      ? new Set<string>()
+      : Array.isArray(allowedReadPaths)
+        ? canonicalizeAllowedReadFiles(allowedReadPaths)
+        : (allowedReadPaths as ReadonlySet<string>);
+
+  if (allowedSet.size > 0) {
+    const abs = resolve(workdir, targetPath);
+    try {
+      const real = realpathSync(abs);
+      if (allowedSet.has(real) && statSync(real).isFile()) {
+        return { resolved: real, external: true };
+      }
+    } catch {
+      // Fall through to standard workdir jail resolution and error reporting.
+    }
+  }
+
+  return {
+    resolved: resolveJailedPath(workdir, targetPath),
+    external: false,
+  };
+}
+
 export type CreatePiToolsOptions = {
   readonly workdir: string;
   readonly agentic: boolean;
   readonly readOnly: boolean;
   readonly secrets?: readonly string[];
+  /** Explicit absolute read-only file paths outside `workdir` (e.g. `pr.diff`). */
+  readonly allowedReadPaths?: readonly string[];
 };
 
 /**
@@ -586,17 +648,22 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   const base = resolve(opts.workdir);
   const realBase = existsSync(base) ? realpathSync(base) : base;
   const secrets = opts.secrets ?? [];
+  const allowedReadSet = canonicalizeAllowedReadFiles(opts.allowedReadPaths);
 
   const readFileTool: AgentTool<typeof readFileSchema, undefined> = {
     name: "read_file",
     label: "Read file",
     description:
-      "Read a line-numbered slice of a file inside the repository workdir.",
+      "Read a line-numbered slice of a file inside the repository workdir or an explicitly allowed read-only diff file.",
     parameters: readFileSchema,
     executionMode: "parallel",
     execute: async (_id, params) => {
       try {
-        const resolved = resolveJailedPath(realBase, params.path);
+        const { resolved, external } = resolveReadablePath(
+          realBase,
+          params.path,
+          allowedReadSet,
+        );
         if (!existsSync(resolved)) {
           return textResult(`File not found: ${params.path}`, secrets, true);
         }
@@ -653,7 +720,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           lastLine = lineNum;
         }
 
-        const header = `File: ${relative(realBase, resolved).replace(/\\/g, "/")} (lines ${start}-${lastLine} of ${totalLines})`;
+        const displayPath = external
+          ? basename(resolved)
+          : relative(realBase, resolved).replace(/\\/g, "/");
+        const header = `File: ${displayPath} (lines ${start}-${lastLine} of ${totalLines})`;
         const footer =
           clippedByBytes || lastLine < totalLines
             ? `\n... [truncated; ${totalLines - lastLine} line(s) remaining]`
@@ -670,12 +740,16 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     name: "grep_files",
     label: "Grep files",
     description:
-      "Search files inside the repository workdir with a bounded regular expression.",
+      "Search files inside the repository workdir (or an explicitly allowed read-only diff file) with a bounded regular expression.",
     parameters: grepFilesSchema,
     executionMode: "parallel",
     execute: async (_id, params, signal) => {
       try {
-        const searchRoot = resolveJailedPath(realBase, params.path ?? ".");
+        const { resolved: searchRoot, external } = resolveReadablePath(
+          realBase,
+          params.path ?? ".",
+          allowedReadSet,
+        );
         if (!existsSync(searchRoot)) {
           return textResult(
             `Search path not found: ${params.path ?? "."}`,
@@ -702,6 +776,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         let bytes = 0;
         let truncated = false;
 
+        const maxFileBytes = external
+          ? MAX_ALLOWED_EXTERNAL_GREP_BYTES
+          : MAX_GREP_FILE_BYTES;
         const searchFile = (absPath: string, relPath: string): boolean => {
           if (signal?.aborted) return false;
           if (params.glob && !matchesGlob(relPath, params.glob)) return true;
@@ -711,7 +788,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           } catch {
             return true;
           }
-          if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return true;
+          if (!st.isFile() || st.size > maxFileBytes) return true;
           let buf: Buffer;
           try {
             buf = readFileSync(absPath);
@@ -745,7 +822,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
 
         const rootStat = statSync(searchRoot);
         if (rootStat.isFile()) {
-          const rel = relative(realBase, searchRoot).replace(/\\/g, "/");
+          const rel = external
+            ? basename(searchRoot)
+            : relative(realBase, searchRoot).replace(/\\/g, "/");
           searchFile(searchRoot, rel);
         } else {
           walkJailedFiles(realBase, searchRoot, searchFile);
