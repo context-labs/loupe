@@ -19,6 +19,7 @@ import {
   fetchPullContext,
   fetchPullHistory,
   findingIdMarker,
+  formatConsensusBadge,
   formatInlineComment,
   getLastReviewed,
   isSameActor,
@@ -3241,5 +3242,143 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
         "[handler](https://host/forgot.ts) misses a guard",
       ),
     );
+  });
+
+  it("renders distinct consensus badges in inline comments, findings tables, and Triage Cockpit while keeping dismissalKey stable", async () => {
+    expect(
+      formatConsensusBadge({
+        agreedModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        agreement: 1,
+      }),
+    ).toBe("🤝 2/2");
+    expect(
+      formatConsensusBadge({
+        agreedModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        panelModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+        agreement: 2 / 3,
+      }),
+    ).toBe("🤝 2/3");
+    expect(
+      formatConsensusBadge({
+        agreedModels: ["openai/gpt-5.4"],
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        agreement: 0.5,
+        verifiedMinority: true,
+      }),
+    ).toBe("🔎 1/2 · verified");
+    expect(
+      formatConsensusBadge({
+        agreedModels: ["openai/gpt-5.4"],
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        agreement: 0.5,
+      }),
+    ).toBeUndefined();
+
+    const tag = `<!-- loupe:code sha=${sha} -->`;
+    const agreedFinding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Missing signature check",
+      body: "Webhook payload is parsed before verifying HMAC.",
+      consensus: {
+        agreedModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        agreement: 1,
+      },
+    };
+    const minorityFinding = {
+      path: "src/billing.ts",
+      line: 20,
+      severity: "warning" as const,
+      title: "Missing idempotency key",
+      body: "Retry can double-charge the card.",
+      consensus: {
+        agreedModels: ["openai/gpt-5.4"],
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        agreement: 0.5,
+        verifiedMinority: true,
+      },
+    };
+
+    const agreedComment = formatInlineComment(agreedFinding, "code", tag, {
+      ref,
+    });
+    expect(agreedComment).toContain("<sub>**Blocker** · `code` · 🤝 2/2 · ");
+    expect(agreedComment).not.toContain("🔎");
+
+    const minorityComment = formatInlineComment(minorityFinding, "code", tag, {
+      ref,
+    });
+    expect(minorityComment).toContain(
+      "<sub>**Warning** · `code` · 🔎 1/2 · verified · ",
+    );
+    expect(minorityComment).not.toContain("🤝");
+
+    // Untitled comments also carry badges and normalize to identical dismissal keys.
+    const untitledAgreed = formatInlineComment(
+      { ...agreedFinding, title: undefined },
+      "code",
+      tag,
+    );
+    const untitledMinority = formatInlineComment(
+      { ...minorityFinding, title: undefined },
+      "code",
+      tag,
+    );
+    expect(untitledAgreed).toContain("🔴 **Blocker** · `code` · 🤝 2/2");
+    expect(untitledMinority).toContain(
+      "🟡 **Warning** · `code` · 🔎 1/2 · verified",
+    );
+    expect(dismissalKey(agreedFinding.path, agreedFinding.body)).toBe(
+      dismissalKey(agreedFinding.path, untitledAgreed),
+    );
+    expect(dismissalKey(minorityFinding.path, minorityFinding.body)).toBe(
+      dismissalKey(minorityFinding.path, untitledMinority),
+    );
+
+    // Persisted SummaryFindingRow carries consensus into Triage Cockpit and findings table.
+    const api = octokit();
+    const section = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found two issues.",
+        findings: [agreedFinding, minorityFinding],
+        concerns: [],
+        highlights: [],
+      },
+      [agreedFinding, minorityFinding],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 2,
+        deferSummary: true,
+      },
+    );
+    expect(section).toContain("`🤝 2/2`");
+    expect(section).toContain("`🔎 1/2 · verified`");
+    const parsedRow = parseSummaryRow(section);
+    expect(parsedRow?.findings?.[0]?.consensus).toEqual(
+      agreedFinding.consensus,
+    );
+    expect(parsedRow?.findings?.[1]?.consensus).toEqual(
+      minorityFinding.consensus,
+    );
+
+    const combined = assembleCombinedSummary(
+      [{ reviewer: "code", row: parsedRow!, content: section }],
+      ref,
+    );
+    expect(combined).toContain("#### Findings to address");
+    expect(combined).toContain("`🤝 2/2`");
+    expect(combined).toContain("`🔎 1/2 · verified`");
   });
 });

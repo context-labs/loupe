@@ -11,6 +11,8 @@ import {
   findingsAgree,
   majority,
   mergeEnsemble,
+  modelFamily,
+  normalizeModelId,
   SIMILARITY_THRESHOLD,
   suppressPublishedDuplicates,
 } from "../src/ensemble";
@@ -848,5 +850,390 @@ describe("validateFindings snapping", () => {
     );
     expect(inline).toHaveLength(0);
     expect(dropped).toHaveLength(1);
+  });
+});
+
+describe("ensemble v2: canonical model vote dedup, fixed denominator, clustering, consensus merge", () => {
+  it("normalizes canonical provider/model strings and model families", () => {
+    expect(normalizeModelId("OpenAI:GPT-5.4")).toBe("openai/gpt-5.4");
+    expect(normalizeModelId("gpt-5.4")).toBe("openai/gpt-5.4");
+    expect(normalizeModelId("openrouter/openai/gpt-5.4")).toBe(
+      "openai/gpt-5.4",
+    );
+    expect(normalizeModelId("claude-opus-4-6")).toBe(
+      "anthropic/claude-opus-4-6",
+    );
+    expect(normalizeModelId("gemini/gemini-2.5-pro")).toBe(
+      "google/gemini-2.5-pro",
+    );
+    expect(modelFamily("openai:gpt-5.4")).toBe("openai");
+    expect(modelFamily("claude-opus-4-6")).toBe("anthropic");
+    expect(modelFamily("model-a")).toBe("model-a");
+  });
+
+  it("prevents duplicate model entries from manufacturing a 2/2 or 2/3 majority", () => {
+    const bug = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker" as const,
+      body: "SQL injection: unsanitized user input concatenated into query",
+    };
+
+    // Same model listed twice via alias forms must NOT confirm 2/2.
+    const dupTwo = mergeEnsemble(
+      [
+        { model: "openai/gpt-5.4", findings: [bug] },
+        { model: "OpenAI:GPT-5.4", findings: [bug] },
+      ],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "OpenAI:GPT-5.4"] },
+    );
+    expect(dupTwo.confirmed).toEqual([]);
+    expect(dupTwo.uncertain).toHaveLength(1);
+    expect(dupTwo.uncertain[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4"],
+      panelModels: ["openai/gpt-5.4"],
+      agreement: 1,
+    });
+
+    // Two copies of gpt-5.4 + one silent claude must NOT confirm 2/3.
+    const dupThree = mergeEnsemble(
+      [
+        { model: "openai/gpt-5.4", findings: [bug] },
+        { model: "gpt-5.4", findings: [bug] },
+        { model: "anthropic/claude-opus-4-6", findings: [] },
+      ],
+      undefined,
+      {
+        panelModels: ["openai/gpt-5.4", "gpt-5.4", "anthropic/claude-opus-4-6"],
+      },
+    );
+    expect(dupThree.confirmed).toEqual([]);
+    expect(dupThree.uncertain).toHaveLength(1);
+    expect(dupThree.uncertain[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4"],
+      panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      agreement: 0.5,
+    });
+  });
+
+  it("retains the configured panel denominator when a leg fails", () => {
+    const bug = {
+      path: "src/billing.ts",
+      line: 25,
+      severity: "warning" as const,
+      body: "Retry loop lacks an idempotency key and can double-charge customers",
+    };
+    const merged = mergeEnsemble(
+      [{ model: "openai/gpt-5.4", findings: [bug] }],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"] },
+    );
+    expect(merged.confirmed).toEqual([]);
+    expect(merged.uncertain).toHaveLength(1);
+    expect(merged.uncertain[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4"],
+      panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      agreement: 0.5,
+    });
+  });
+
+  it("clusters findings up to 12 lines apart on strong title match or >=2 shared backticked code identifiers while keeping general body matching at <=5 and non-transitive", () => {
+    const byTitleA = {
+      path: "src/webhook.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Missing signature check on webhook payload",
+      body: "The handler parses JSON before authenticating the incoming request.",
+    };
+    const byTitleB = {
+      path: "src/webhook.ts",
+      line: 22,
+      severity: "blocker" as const,
+      title: "Missing signature check on webhook payload",
+      body: "Forged HTTP requests can trigger billing events without HMAC verification.",
+    };
+    expect(findingsAgree(byTitleA, byTitleB)).toBe(true);
+
+    // 13 lines apart exceeds the extended 12-line window.
+    expect(findingsAgree(byTitleA, { ...byTitleB, line: 23 })).toBe(false);
+
+    // >= 2 distinctive backticked code identifiers within 12 lines cluster even when prose differs.
+    const bySymA = {
+      path: "src/session.ts",
+      line: 40,
+      severity: "warning" as const,
+      body: "`verifySessionCookie` trusts `sessionCacheKey` without checking expiry.",
+    };
+    const bySymB = {
+      path: "src/session.ts",
+      line: 51,
+      severity: "warning" as const,
+      body: "Stale entries in `sessionCacheKey` bypass revocation inside `verifySessionCookie`.",
+    };
+    expect(findingsAgree(bySymA, bySymB)).toBe(true);
+    expect(findingsAgree(bySymA, { ...bySymB, line: 53 })).toBe(false);
+
+    // Generic stopword backticks (`null`, `undefined`) must NOT falsely cluster 8 lines apart.
+    const genericA = {
+      path: "src/session.ts",
+      line: 40,
+      severity: "warning" as const,
+      body: "Branch returns `null` instead of `undefined` when missing.",
+    };
+    const genericB = {
+      path: "src/session.ts",
+      line: 48,
+      severity: "warning" as const,
+      body: "Caller checks `undefined` while timeout handler sets `null`.",
+    };
+    expect(findingsAgree(genericA, genericB)).toBe(false);
+
+    // Non-transitivity: line 10 anchors line 20 (delta 10 <= 12), but line 30 (delta 20 from anchor) starts a new cluster.
+    const chain = mergeEnsemble(
+      [
+        { model: "openai/gpt-5.4", findings: [{ ...byTitleA, line: 10 }] },
+        {
+          model: "anthropic/claude-opus-4-6",
+          findings: [{ ...byTitleB, line: 20 }],
+        },
+        {
+          model: "google/gemini-2.5-pro",
+          findings: [{ ...byTitleB, line: 30 }],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+      },
+    );
+    expect(chain.confirmed).toHaveLength(1);
+    expect(chain.confirmed[0]?.consensus?.agreedModels).toEqual([
+      "openai/gpt-5.4",
+      "anthropic/claude-opus-4-6",
+    ]);
+    expect(chain.uncertain).toHaveLength(1);
+    expect(chain.uncertain[0]?.line).toBe(30);
+  });
+
+  it("merges consensus metadata cleanly in dedupeFindings", () => {
+    const f1 = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Unchecked signature in webhook handler",
+      body: "Webhook handler skips HMAC signature verification before processing events.",
+      consensus: {
+        agreedModels: ["openai/gpt-5.4"],
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        agreement: 0.5,
+        verifiedMinority: true,
+      },
+    };
+    const f2 = {
+      path: "src/auth.ts",
+      line: 12,
+      severity: "blocker" as const,
+      title: "Unchecked signature in webhook handler",
+      body: "Webhook handler skips HMAC signature verification before processing events.",
+      consensus: {
+        agreedModels: ["anthropic/claude-opus-4-6"],
+        panelModels: ["anthropic/claude-opus-4-6", "google/gemini-2.5-pro"],
+        agreement: 0.5,
+        verifiedMinority: true,
+      },
+    };
+    const [rCode, rSec] = dedupeFindings([
+      { reviewer: "code", findings: [f1] },
+      { reviewer: "security", findings: [f2] },
+    ]);
+    // Specialized reviewer wins representative and merges consensus across both models.
+    expect(rCode?.suppressed).toBe(1);
+    expect(rSec?.inline).toHaveLength(1);
+    expect(rSec?.inline[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      panelModels: [
+        "openai/gpt-5.4",
+        "anthropic/claude-opus-4-6",
+        "google/gemini-2.5-pro",
+      ],
+      agreement: 2 / 3,
+    });
+    // verifiedMinority is cleared once >= 2 distinct models agreed.
+    expect(rSec?.inline[0]?.consensus?.verifiedMinority).toBeUndefined();
+  });
+
+  it("does not merge unrelated findings citing `leg.harness` 10 lines apart from the same model or across two models", () => {
+    const bugA = {
+      path: "packages/core/src/index.ts",
+      line: 100,
+      severity: "warning" as const,
+      title: "Missing null check before provider lookup",
+      body: "Dereferencing `leg.harness` before verifying resolution throws when credentials are absent.",
+    };
+    const bugB = {
+      path: "packages/core/src/index.ts",
+      line: 110,
+      severity: "warning" as const,
+      title: "Telemetry logs raw object reference",
+      body: "Passing `leg.harness` directly to structured logs prints an unserialized instance instead of its string label.",
+    };
+
+    expect(findingsAgree(bugA, bugB)).toBe(false);
+
+    // Same model raising two distinct bugs 10 lines apart: neither is dropped.
+    const sameModel = mergeEnsemble(
+      [
+        { model: "openai/gpt-5.4", findings: [bugA, bugB] },
+        { model: "anthropic/claude-opus-4-6", findings: [] },
+      ],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"] },
+    );
+    expect(sameModel.confirmed).toEqual([]);
+    expect(sameModel.uncertain).toHaveLength(2);
+
+    // Two different models raising unrelated bugs citing `leg.harness` 10 lines apart: no false 2/2 confirmation.
+    const twoModels = mergeEnsemble(
+      [
+        { model: "openai/gpt-5.4", findings: [bugA] },
+        { model: "anthropic/claude-opus-4-6", findings: [bugB] },
+      ],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"] },
+    );
+    expect(twoModels.confirmed).toEqual([]);
+    expect(twoModels.uncertain).toHaveLength(2);
+
+    // Same model raising two findings 10 lines apart even with matching titles never collapses beyond the 5-line window.
+    const sameModelMatchingTitle = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          findings: [
+            {
+              path: "src/webhook.ts",
+              line: 10,
+              severity: "blocker" as const,
+              title: "Missing signature check on webhook payload",
+              body: "First endpoint parses JSON before checking signature.",
+            },
+            {
+              path: "src/webhook.ts",
+              line: 20,
+              severity: "blocker" as const,
+              title: "Missing signature check on webhook payload",
+              body: "Second endpoint parses JSON before checking signature.",
+            },
+          ],
+        },
+        { model: "anthropic/claude-opus-4-6", findings: [] },
+      ],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"] },
+    );
+    expect(sameModelMatchingTitle.confirmed).toEqual([]);
+    expect(sameModelMatchingTitle.uncertain).toHaveLength(2);
+  });
+
+  it("distinguishes same-model legs by differing harness or reasoning while collapsing exact duplicates", () => {
+    const bug = {
+      path: "src/auth.ts",
+      line: 14,
+      severity: "blocker" as const,
+      title: "Unchecked token expiry",
+      body: "Session verification accepts expired tokens without checking `exp`.",
+    };
+
+    // Mixed-harness panel on the same canonical model reaches 2/2 consensus.
+    const mixedHarness = mergeEnsemble(
+      [
+        { model: "claude-sonnet-4-6", harness: "claude", findings: [bug] },
+        {
+          model: "anthropic/claude-sonnet-4-6",
+          harness: "pi",
+          findings: [bug],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          { model: "claude-sonnet-4-6", harness: "claude" },
+          { model: "anthropic/claude-sonnet-4-6", harness: "pi" },
+        ],
+      },
+    );
+    expect(mixedHarness.confirmed).toHaveLength(1);
+    expect(mixedHarness.uncertain).toEqual([]);
+    expect(mixedHarness.confirmed[0]?.consensus).toEqual({
+      agreedModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      panelModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      agreement: 1,
+    });
+
+    // Mixed-reasoning panel on the same canonical model and harness reaches 2/2 consensus.
+    const mixedReasoning = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          harness: "whip",
+          reasoning: "low",
+          findings: [bug],
+        },
+        {
+          model: "gpt-5.4",
+          harness: "whip",
+          reasoning: "high",
+          findings: [bug],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          { model: "openai/gpt-5.4", harness: "whip", reasoning: "low" },
+          { model: "gpt-5.4", harness: "whip", reasoning: "high" },
+        ],
+      },
+    );
+    expect(mixedReasoning.confirmed).toHaveLength(1);
+    expect(mixedReasoning.confirmed[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4@low", "openai/gpt-5.4@high"],
+      panelModels: ["openai/gpt-5.4@low", "openai/gpt-5.4@high"],
+      agreement: 1,
+    });
+
+    // Identical (model, harness, reasoning) tuple still collapses to 1 voter and cannot confirm.
+    const exactDup = mergeEnsemble(
+      [
+        { model: "claude-sonnet-4-6", harness: "claude", findings: [bug] },
+        {
+          model: "anthropic/claude-sonnet-4-6",
+          harness: "claude",
+          findings: [bug],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          { model: "claude-sonnet-4-6", harness: "claude" },
+          { model: "anthropic/claude-sonnet-4-6", harness: "claude" },
+        ],
+      },
+    );
+    expect(exactDup.confirmed).toEqual([]);
+    expect(exactDup.uncertain).toHaveLength(1);
+    expect(exactDup.uncertain[0]?.consensus?.panelModels).toEqual([
+      "anthropic/claude-sonnet-4-6",
+    ]);
   });
 });

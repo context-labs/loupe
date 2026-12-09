@@ -8,7 +8,7 @@ import { resolvePiModel } from "@loupe/harness";
 import { describe, expect, it, vi } from "vitest";
 
 import { asDirs, loadReviewers, loadSettings } from "../src/reviewers";
-import { resolveHarness } from "../src/run";
+import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "../src/run";
 
 function config(json: object): string {
   const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-"));
@@ -566,5 +566,309 @@ describe("per-reviewer harness and pi credential forwarding", () => {
         maxTokens: 32_768,
       },
     });
+  });
+});
+
+describe("heterogeneous ensemble v2 schema and verifyHarness", () => {
+  it("parses mixed string and object ensemble legs plus top-level and per-reviewer verifyHarness", () => {
+    const file = config({
+      harness: "whip",
+      verifyHarness: "claude",
+      ensemble: [
+        "openai/gpt-5.4",
+        {
+          model: "anthropic/claude-opus-4-6",
+          harness: "pi",
+          reasoning: "high",
+          maxTurns: 15,
+        },
+      ],
+      reviewers: [
+        { name: "inherited", prompt: "a" },
+        {
+          name: "override",
+          prompt: "b",
+          verifyHarness: "pi",
+          ensemble: [
+            { model: "openai/gpt-5.4", harness: "codex", reasoning: "medium" },
+            { model: "google/gemini-2.5-pro", harness: "pi", maxTurns: 12 },
+          ],
+        },
+      ],
+    });
+
+    const settings = loadSettings(file);
+    expect(settings.verifyHarness).toBe("claude");
+    expect(settings.ensemble).toEqual([
+      "openai/gpt-5.4",
+      {
+        model: "anthropic/claude-opus-4-6",
+        harness: "pi",
+        reasoning: "high",
+        maxTurns: 15,
+      },
+    ]);
+
+    const [inherited, override] = loadReviewers(file);
+    expect(inherited?.verifyHarness).toBeUndefined();
+    expect(inherited?.ensemble).toBeUndefined();
+    expect(override?.verifyHarness).toBe("pi");
+    expect(override?.ensemble).toEqual([
+      { model: "openai/gpt-5.4", harness: "codex", reasoning: "medium" },
+      { model: "google/gemini-2.5-pro", harness: "pi", maxTurns: 12 },
+    ]);
+  });
+
+  it("rejects invalid ensemble legs and verifyHarness strictly", () => {
+    const badCases: object[] = [
+      // Fewer than 2 legs
+      {
+        reviewers: [{ name: "a", prompt: "x", ensemble: ["openai/gpt-5.4"] }],
+      },
+      // Empty model string
+      {
+        reviewers: [
+          { name: "a", prompt: "x", ensemble: ["   ", "openai/gpt-5.4"] },
+        ],
+      },
+      // Empty model in leg object
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: [{ model: "" }, "openai/gpt-5.4"],
+          },
+        ],
+      },
+      // Unknown harness on leg
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: [
+              { model: "openai/gpt-5.4", harness: "bogus" },
+              "anthropic/claude-opus-4-6",
+            ],
+          },
+        ],
+      },
+      // Invalid reasoning on leg
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: [
+              { model: "openai/gpt-5.4", reasoning: "ultra" },
+              "anthropic/claude-opus-4-6",
+            ],
+          },
+        ],
+      },
+      // Non-positive or float maxTurns on leg
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: [
+              { model: "openai/gpt-5.4", maxTurns: 0 },
+              "anthropic/claude-opus-4-6",
+            ],
+          },
+        ],
+      },
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: [
+              { model: "openai/gpt-5.4", maxTurns: 3.5 },
+              "anthropic/claude-opus-4-6",
+            ],
+          },
+        ],
+      },
+      // Unknown extra key on leg object (.strict())
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: [
+              { model: "openai/gpt-5.4", maxTurn: 10 },
+              "anthropic/claude-opus-4-6",
+            ],
+          },
+        ],
+      },
+      // Invalid verifyHarness
+      {
+        verifyHarness: "invalid",
+        reviewers: [{ name: "a", prompt: "x" }],
+      },
+      {
+        reviewers: [{ name: "a", prompt: "x", verifyHarness: "invalid" }],
+      },
+    ];
+
+    for (const c of badCases) {
+      const path = config(c);
+      expect(() => loadReviewers(path)).toThrow();
+    }
+  });
+
+  it("caches per-harness resolution and attaches per-leg credentials and verifyHarness", async () => {
+    const calls: string[] = [];
+    const resolveOne = vi.fn(async (harnessName: string) => {
+      calls.push(harnessName);
+      return {
+        harness: {
+          name: harnessName,
+          credentialKeys: [],
+          available: async () => true,
+          review: async () => "",
+        },
+        harnessEnv: { KEY_FOR: harnessName },
+      };
+    });
+
+    const resolved = await resolveEnsembleAndVerifyHarnesses({
+      defaultHarnessName: "whip",
+      verifyHarnessName: "pi",
+      ensembleModels: [
+        "openai/gpt-5.4",
+        {
+          model: "anthropic/claude-opus-4-6",
+          harness: "pi",
+          reasoning: "high",
+        },
+        { model: "google/gemini-2.5-pro", harness: "pi", maxTurns: 12 },
+        { model: "openai/o3", harness: "codex" },
+      ],
+      resolveOne,
+    });
+
+    // Distinct harnesses resolved once each: whip, pi, codex.
+    expect(calls).toEqual(["whip", "pi", "codex"]);
+    expect(resolved.harness.name).toBe("whip");
+    expect(resolved.harnessEnv).toEqual({ KEY_FOR: "whip" });
+    expect(resolved.verifyHarness?.name).toBe("pi");
+    expect(resolved.verifyHarnessEnv).toEqual({ KEY_FOR: "pi" });
+    expect(resolved.ensembleModels).toHaveLength(4);
+    expect(resolved.ensembleModels?.[0]).toBe("openai/gpt-5.4");
+    const leg1 = resolved.ensembleModels?.[1];
+    expect(typeof leg1 === "object" && leg1.harness?.name).toBe("pi");
+    expect(typeof leg1 === "object" && leg1.harnessEnv).toEqual({
+      KEY_FOR: "pi",
+    });
+    expect(typeof leg1 === "object" && leg1.reasoning).toBe("high");
+    const leg2 = resolved.ensembleModels?.[2];
+    expect(typeof leg2 === "object" && leg2.maxTurns).toBe(12);
+    const leg3 = resolved.ensembleModels?.[3];
+    expect(typeof leg3 === "object" && leg3.harness?.name).toBe("codex");
+    expect(typeof leg3 === "object" && leg3.harnessEnv).toEqual({
+      KEY_FOR: "codex",
+    });
+  });
+
+  it("skips resolving verifyHarnessName when verify is false", async () => {
+    const calls: string[] = [];
+    const resolveOne = vi.fn(async (harnessName: string) => {
+      calls.push(harnessName);
+      return {
+        harness: {
+          name: harnessName,
+          credentialKeys: [],
+          available: async () => true,
+          review: async () => "",
+        },
+        harnessEnv: { KEY_FOR: harnessName },
+      };
+    });
+
+    const resolved = await resolveEnsembleAndVerifyHarnesses({
+      defaultHarnessName: "whip",
+      verify: false,
+      verifyHarnessName: "claude",
+      resolveOne,
+    });
+
+    expect(calls).toEqual(["whip"]);
+    expect(resolved.verifyHarness).toBeUndefined();
+    expect(resolved.verifyHarnessEnv).toBeUndefined();
+  });
+
+  it("allows same-model legs with distinct harness or reasoning and rejects identical duplicate legs", () => {
+    const validMixedHarness = config({
+      ensemble: [
+        { model: "claude-sonnet-4-6", harness: "claude" },
+        { model: "anthropic/claude-sonnet-4-6", harness: "pi" },
+      ],
+      reviewers: [
+        {
+          name: "a",
+          prompt: "x",
+          ensemble: [
+            { model: "openai/gpt-5.4", reasoning: "low" },
+            { model: "gpt-5.4", reasoning: "high" },
+          ],
+        },
+      ],
+    });
+    expect(loadSettings(validMixedHarness).ensemble).toHaveLength(2);
+    expect(loadReviewers(validMixedHarness)[0]?.ensemble).toHaveLength(2);
+
+    const duplicateCases: object[] = [
+      // Duplicate canonical model aliases with identical implicit harness/reasoning.
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: ["openai/gpt-5.4", "OpenAI:GPT-5.4"],
+          },
+        ],
+      },
+      // Duplicate canonical model + identical explicit harness.
+      {
+        ensemble: [
+          { model: "claude-sonnet-4-6", harness: "claude" },
+          { model: "anthropic/claude-sonnet-4-6", harness: "claude" },
+        ],
+        reviewers: [{ name: "a", prompt: "x" }],
+      },
+      // Duplicate after inheriting top-level harness.
+      {
+        harness: "claude",
+        ensemble: [
+          "claude-sonnet-4-6",
+          { model: "anthropic/claude-sonnet-4-6", harness: "claude" },
+        ],
+        reviewers: [{ name: "a", prompt: "x" }],
+      },
+      // Duplicate after inheriting reviewer reasoning.
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            reasoning: "high",
+            ensemble: [
+              "openai/gpt-5.4",
+              { model: "gpt-5.4", reasoning: "high" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    for (const c of duplicateCases) {
+      const path = config(c);
+      expect(() => loadReviewers(path)).toThrow(/duplicate ensemble leg/i);
+    }
   });
 });

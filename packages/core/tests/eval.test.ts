@@ -1458,4 +1458,163 @@ describe("runReplayEval (live git worktree replay)", () => {
     expect(seenPrompts[0]).toContain("INC-404");
     expect(seenPrompts[0]).not.toContain("Git churn hotspots");
   });
+
+  it("forwards verifyHarness and per-leg ensemble harness through replay eval", async () => {
+    const repoDir = initGitRepo();
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(join(repoDir, "src", "calc.ts"), "export const v = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "base"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(repoDir, "src", "calc.ts"), "export const v = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "head"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const configPath = join(repoDir, ".loupe.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        verifyHarness: "claude",
+        verifyModel: "anthropic/claude-sonnet-4-6",
+        reviewers: [
+          {
+            name: "code",
+            prompt: "Find bugs.",
+            agentic: false,
+            verify: true,
+            ensemble: [
+              "openai/gpt-5.4",
+              {
+                model: "google/gemini-2.5-pro",
+                harness: "pi",
+                reasoning: "high",
+                maxTurns: 9,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const bug = {
+      path: "src/calc.ts",
+      line: 1,
+      severity: "blocker" as const,
+      title: "Wrong constant value",
+      body: "Changed v from 1 to 2 breaks invariant.",
+    };
+    const defaultCalls: HarnessContext[] = [];
+    const piCalls: HarnessContext[] = [];
+    const claudeVerifyCalls: HarnessContext[] = [];
+
+    const makeStubHarness = (
+      name: string,
+      calls: HarnessContext[],
+      response: string,
+    ): Harness => ({
+      name,
+      credentialKeys: [],
+      available: vi.fn(async () => true),
+      review: vi.fn(async (ctx: HarnessContext) => {
+        calls.push(ctx);
+        return response;
+      }),
+    });
+
+    const defaultHarness = makeStubHarness(
+      "whip",
+      defaultCalls,
+      JSON.stringify({
+        summary: "Found bug",
+        findings: [bug],
+        concerns: [],
+        highlights: [],
+      }),
+    );
+    const piHarness = makeStubHarness(
+      "pi",
+      piCalls,
+      JSON.stringify({
+        summary: "Found bug",
+        findings: [bug],
+        concerns: [],
+        highlights: [],
+      }),
+    );
+    const claudeHarness = makeStubHarness(
+      "claude",
+      claudeVerifyCalls,
+      JSON.stringify({
+        verdicts: [{ index: 0, real: true, reason: "confirmed" }],
+      }),
+    );
+
+    const resolveHarness = vi.fn(
+      async (
+        name: string,
+      ): Promise<{ harness: Harness; harnessEnv: Record<string, string> }> => {
+        if (name === "pi") {
+          return { harness: piHarness, harnessEnv: { LEG_KEY: "pi-secret" } };
+        }
+        if (name === "claude") {
+          return {
+            harness: claudeHarness,
+            harnessEnv: { VERIFY_KEY: "claude-secret" },
+          };
+        }
+        throw new Error(`Unexpected harness ${name}`);
+      },
+    );
+
+    const entries = [
+      makeEntry({
+        pr: 107,
+        baseSha,
+        headSha,
+        reviewer: "code",
+        path: "src/calc.ts",
+        line: 1,
+        outcome: "fixed",
+      }),
+    ];
+
+    const report = await runReplayEval({
+      repoDir,
+      entries,
+      harness: defaultHarness,
+      harnessEnv: { DEFAULT_KEY: "whip-secret" },
+      resolveHarness,
+      configPath,
+      logger: makeLogger(),
+    });
+
+    expect(report.completedCases).toBe(1);
+    expect(resolveHarness).toHaveBeenCalledTimes(2);
+    expect(defaultCalls).toHaveLength(1);
+    expect(defaultCalls[0]?.model).toBe("openai/gpt-5.4");
+    expect(defaultCalls[0]?.env).toEqual({ DEFAULT_KEY: "whip-secret" });
+
+    expect(piCalls).toHaveLength(1);
+    expect(piCalls[0]?.model).toBe("google/gemini-2.5-pro");
+    expect(piCalls[0]?.env).toEqual({ LEG_KEY: "pi-secret" });
+    expect(piCalls[0]?.reasoning).toBe("high");
+    expect(piCalls[0]?.maxTurns).toBe(9);
+
+    expect(claudeVerifyCalls).toHaveLength(1);
+    expect(claudeVerifyCalls[0]?.model).toBe("anthropic/claude-sonnet-4-6");
+    expect(claudeVerifyCalls[0]?.env).toEqual({ VERIFY_KEY: "claude-secret" });
+
+    // Without resolveHarness, non-default verifyHarness/leg harness fails fast instead of being silently ignored.
+    await expect(
+      runReplayEval({
+        repoDir,
+        entries,
+        harness: defaultHarness,
+        configPath,
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow(/no resolveHarness callback was supplied/i);
+  });
 });

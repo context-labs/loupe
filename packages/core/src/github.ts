@@ -23,6 +23,7 @@ import {
   anchorLabel,
   severityRank,
   type Finding,
+  type FindingConsensus,
   type FindingProof,
   type Note,
   type ReviewOutput,
@@ -825,7 +826,10 @@ export function normalizeFindingBody(body: string): string {
         /^\s*####\s+\S+\s+[^\n]+\r?\n<sub>\*\*[a-z]+\*\*[^\r\n]*<\/sub>\s*/i,
         "",
       )
-      .replace(/^\s*\S*\s*\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?\s*/i, "")
+      .replace(
+        /^\s*\S*\s*\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?(?:[ \t]*·[ \t]*(?:🤝[ \t]*\d+\/\d+|🔎(?:[ \t]*\d+\/\d+[ \t]*·)?[ \t]*verified))?\s*/i,
+        "",
+      )
       .replace(/^\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/gim, "")
       .replace(/^\s*>\s?/gm, ""),
   )
@@ -1167,6 +1171,24 @@ function promoteTrailingFixToTipAlert(body: string): string {
   return updated.join("\n\n");
 }
 
+/** Format an ensemble consensus badge for inline subtitles and summary tables. */
+export function formatConsensusBadge(
+  consensus: FindingConsensus | undefined,
+): string | undefined {
+  if (!consensus) return undefined;
+  const agreed = consensus.agreedModels.length;
+  const total = consensus.panelModels.length;
+  if (consensus.verifiedMinority === true) {
+    return total >= 2 && agreed > 0
+      ? `🔎 ${agreed}/${total} · verified`
+      : "🔎 verified";
+  }
+  if (agreed >= 2 && total >= 2) {
+    return `🤝 ${agreed}/${total}`;
+  }
+  return undefined;
+}
+
 /** Format an inline PR review comment with a scannable title, severity badge, optional diff link, auto-linked citations, suggestion, proof, and AI prompt drawer. */
 export function formatInlineComment(
   finding: Finding,
@@ -1177,6 +1199,8 @@ export function formatInlineComment(
   const emoji = SEV_EMOJI[finding.severity];
   const label = SEV_LABEL[finding.severity];
   const reviewerChip = reviewerName ? ` · \`${reviewerName}\`` : "";
+  const consensusBadge = formatConsensusBadge(finding.consensus);
+  const consensusChip = consensusBadge ? ` · ${consensusBadge}` : "";
   const rawBody = finding.body.trim();
 
   let renderedBody = rawBody;
@@ -1238,8 +1262,8 @@ export function formatInlineComment(
     ? truncateCleanly(finding.title.replace(/\r?\n/g, " ").trim(), 500)
     : undefined;
   const fullHeader = cleanTitle
-    ? `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}${diffLink}</sub>`
-    : `${emoji} **${label}**${reviewerChip}`;
+    ? `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}${consensusChip}${diffLink}</sub>`
+    : `${emoji} **${label}**${reviewerChip}${consensusChip}`;
   const minimalHeader = `${emoji} **${label}**`;
   const footer = `\n\n${opts?.fid ? `${opts.fid}\n` : ""}${tag}`;
 
@@ -1742,6 +1766,8 @@ function renderFindingsTable(
     );
     const title = f.title?.trim() || findingLead(f.body);
     const chips: string[] = [];
+    const consensusBadge = formatConsensusBadge(f.consensus);
+    if (consensusBadge) chips.push(`\`${consensusBadge}\``);
     if (f.suggestion !== undefined) chips.push("`suggestion`");
     if (f.proof !== undefined) chips.push("`verified repro`");
     const chipSuffix = chips.length > 0 ? ` ${chips.join(" ")}` : "";
@@ -1771,6 +1797,7 @@ export type SummaryFindingRow = {
   readonly hasSuggestion?: boolean;
   readonly hasProof?: boolean;
   readonly bodyBrief?: string;
+  readonly consensus?: FindingConsensus;
 };
 
 /** Structured row metadata stored inside each combined-summary section. */
@@ -1795,6 +1822,13 @@ export type CombinedSummaryRow = {
   readonly findings?: readonly SummaryFindingRow[];
 };
 
+const findingConsensusSchema = z.object({
+  agreedModels: z.array(z.string()),
+  panelModels: z.array(z.string()),
+  agreement: z.number(),
+  verifiedMinority: z.boolean().optional(),
+});
+
 const summaryFindingRowSchema = z.object({
   severity: z.enum(["blocker", "warning", "nit"]),
   path: z.string(),
@@ -1806,6 +1840,7 @@ const summaryFindingRowSchema = z.object({
   hasSuggestion: z.boolean().optional(),
   hasProof: z.boolean().optional(),
   bodyBrief: z.string().optional(),
+  consensus: findingConsensusSchema.optional(),
 });
 
 const summaryRowSchema = z.object({
@@ -2126,6 +2161,8 @@ function renderTriageCockpit(
     const cleanTitle = escapeTableCell(f.title);
     const titleLink = f.url ? `[${cleanTitle}](${f.url})` : cleanTitle;
     const chips: string[] = [];
+    const consensusBadge = formatConsensusBadge(f.consensus);
+    if (consensusBadge) chips.push(`\`${consensusBadge}\``);
     if (f.hasSuggestion) chips.push("`suggestion`");
     if (f.hasProof) chips.push("`verified repro`");
     const findingCell =
@@ -2824,6 +2861,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         ...(f.suggestion !== undefined ? { hasSuggestion: true } : {}),
         ...(f.proof !== undefined ? { hasProof: true } : {}),
         ...(brief ? { bodyBrief: brief } : {}),
+        ...(f.consensus !== undefined ? { consensus: f.consensus } : {}),
       };
     });
   const batchableSuggestions = countBatchableSuggestions(inline);

@@ -50,6 +50,7 @@ import { asDirs, loadReviewers, loadSettings } from "./reviewers";
 import {
   formatResult,
   renderReview,
+  resolveEnsembleAndVerifyHarnesses,
   resolveHarness,
   reviewPullRequest,
 } from "./run";
@@ -346,12 +347,15 @@ program
         // to the file so a top-level .loupe.json promptCache:false still wins.
         const promptCache =
           opts.promptCache === false ? false : settings.promptCache;
-        const ensembleModels = opts.ensemble
+        const explicitEnsemble = opts.ensemble
           ? opts.ensemble
               .split(",")
               .map((m) => m.trim())
               .filter(Boolean)
           : undefined;
+        const ensembleModels =
+          explicitEnsemble ??
+          (opts.model === undefined ? settings.ensemble : undefined);
         const skills = opts.skills
           ? opts.skills
               .split(",")
@@ -376,6 +380,9 @@ program
           dirs,
           dryRun: opts.dryRun,
           verify: opts.verify,
+          verifyHarnessName: settings.verifyHarness,
+          verifyModel: settings.verifyModel,
+          verifyReasoning: settings.verifyReasoning,
           full: opts.full,
           promptCache,
           ensembleModels,
@@ -411,18 +418,25 @@ program
                 include: r.include,
                 exclude: r.exclude,
                 agentic: r.agentic ?? opts.agentic,
-                model: r.model ?? model,
+                model: opts.model ?? r.model ?? model,
                 reasoning: r.reasoning
                   ? parseReasoning(r.reasoning)
                   : reasoning,
                 profile: r.profile ?? profile,
                 verify: r.verify ?? opts.verify,
+                verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
+                verifyModel: r.verifyModel ?? settings.verifyModel,
+                verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
                 pathInstructions: r.pathInstructions,
                 precedentsText: r.precedentsText ?? settings.precedentsText,
                 hotspots: r.hotspots ?? settings.hotspots,
                 incidentMemoryText:
                   r.incidentMemoryText ?? settings.incidentMemoryText,
-                ensembleModels: r.ensemble ?? ensembleModels,
+                ensembleModels:
+                  explicitEnsemble ??
+                  (opts.model === undefined
+                    ? (r.ensemble ?? ensembleModels)
+                    : undefined),
                 skills: r.skills ?? skills,
                 maxTurns: r.maxTurns ?? maxTurns,
                 maxComments: r.maxComments ?? maxComments,
@@ -760,15 +774,24 @@ program
           for (const r of reviewers) {
             const reviewerHarnessName =
               opts.harness ?? r.harness ?? harnessName;
-            const { harness: rHarness, harnessEnv: rHarnessEnv } =
-              await getResolvedHarness(reviewerHarnessName);
+            const verify = opts.verify === false ? false : (r.verify ?? true);
+            const resolved = await resolveEnsembleAndVerifyHarnesses({
+              defaultHarnessName: reviewerHarnessName,
+              verify,
+              verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
+              ensembleModels:
+                opts.model === undefined
+                  ? (r.ensemble ?? settings.ensemble)
+                  : undefined,
+              resolveOne: getResolvedHarness,
+            });
             specs.push({
               label: r.name,
               run: () =>
                 produceLocalReview({
                   diff,
-                  harness: rHarness,
-                  harnessEnv: rHarnessEnv,
+                  harness: resolved.harness,
+                  harnessEnv: resolved.harnessEnv,
                   workdir: opts.workdir,
                   whipConfig: settings.whip,
                   conventionPaths,
@@ -786,7 +809,9 @@ program
                       ? parseReasoning(r.reasoning)
                       : reasoning,
                   profile: opts.profile ? profile : (r.profile ?? profile),
-                  verify: opts.verify === false ? false : (r.verify ?? true),
+                  verify,
+                  verifyHarness: resolved.verifyHarness,
+                  verifyHarnessEnv: resolved.verifyHarnessEnv,
                   verifyModel: r.verifyModel ?? settings.verifyModel,
                   verifyReasoning:
                     r.verifyReasoning ?? settings.verifyReasoning,
@@ -796,7 +821,7 @@ program
                   hotspots: r.hotspots ?? settings.hotspots,
                   incidentMemoryText:
                     r.incidentMemoryText ?? settings.incidentMemoryText,
-                  ensembleModels: r.ensemble,
+                  ensembleModels: resolved.ensembleModels,
                   skills: r.skills,
                   timezone: settings.timezone ?? "UTC",
                   maxTurns: r.maxTurns ?? settings.maxTurns,
@@ -1282,6 +1307,13 @@ program
             concurrency: opts.concurrency,
             harness,
             harnessEnv,
+            resolveHarness: (name) =>
+              resolveHarness({
+                harnessName: name,
+                providers,
+                whipConfig: settings.whip,
+                logger,
+              }),
             whipConfig: settings.whip,
             model: modelOverride,
             reasoning: reasoningOverride,

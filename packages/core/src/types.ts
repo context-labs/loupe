@@ -1,4 +1,33 @@
+import type { Harness, ReasoningEffort } from "@loupe/harness";
 import { z } from "zod";
+
+export type HarnessName = "whip" | "pi" | "claude" | "codex";
+
+export type EnsembleLegConfig = {
+  readonly model: string;
+  readonly harness?: HarnessName;
+  readonly reasoning?: ReasoningEffort;
+  readonly maxTurns?: number;
+};
+
+export type EnsembleLegSpec = string | EnsembleLegConfig;
+
+export type EnsembleLeg = {
+  readonly model: string;
+  readonly harness?: Harness;
+  readonly harnessEnv?: Record<string, string>;
+  readonly reasoning?: ReasoningEffort;
+  readonly maxTurns?: number;
+};
+
+export type EnsembleModelInput = string | EnsembleLeg;
+
+export type FindingConsensus = {
+  readonly agreedModels: readonly string[];
+  readonly panelModels: readonly string[];
+  readonly agreement: number;
+  readonly verifiedMinority?: boolean;
+};
 
 export type Severity = "blocker" | "warning" | "nit";
 
@@ -142,7 +171,9 @@ export const findingSchema = z
       };
     },
   );
-export type Finding = z.infer<typeof findingSchema>;
+export type Finding = z.infer<typeof findingSchema> & {
+  readonly consensus?: FindingConsensus;
+};
 
 /**
  * A finding published as an off-diff note instead of an inline comment. `line`
