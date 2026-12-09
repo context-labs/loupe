@@ -34,7 +34,7 @@ flowchart TD
     Q -->|throws| ERR
 ```
 
-When triggered from a `pull_request_review_comment` event (an inline review thread), loupe loads the thread's full metadata (`path`, `line`, `diff_hunk`, root comment, and discussion replies) and posts replies **in-thread** via `pulls.createReplyForReviewComment` (editing its own inline reply in place for ack updates). Top-level `issue_comment` mentions keep replying as top-level PR issue comments. Note that this repo's `.github/workflows/loupe-chat-run.yml` already forwards the extra inline review-comment payload fields (`in_reply_to_id`, `path`, `line`, `original_line`, `diff_hunk`, `html_url`), which take effect once the workflow action reference is updated to `v0.24.0`. The review pipeline reconciles prior inline threads statefully according to `priorComments`.
+When triggered from a `pull_request_review_comment` event (an inline review thread), loupe loads the thread's full metadata (`path`, `line`, `diff_hunk`, root comment, and discussion replies) and posts replies **in-thread** via `pulls.createReplyForReviewComment` (editing its own inline reply in place for ack updates). Top-level `issue_comment` mentions keep replying as top-level PR issue comments. Consumer workflows that dispatch chat via `LOUPE_EVENT_PATH` should include the inline review-comment payload fields (`in_reply_to_id`, `path`, `line`, `original_line`, `diff_hunk`, `html_url`) in the materialized payload for thread-aware replies (`v0.24.0+`). The review pipeline reconciles prior inline threads statefully according to `priorComments`.
 
 ## `@loupe review`
 
