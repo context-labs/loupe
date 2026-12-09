@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   changedExports,
+  createCallSitesCache,
   extractTsJsExports,
   findCallSites,
   importsSymbol,
@@ -91,10 +92,10 @@ function repo(): string {
 }
 
 describe("findCallSites", () => {
-  it("finds identifier references in the package only, skipping strings, comments, tests, vendored dirs", () => {
+  it("finds identifier references in the package only, skipping strings, comments, tests, vendored dirs", async () => {
     const cwd = repo();
     expect(packageRoot(cwd, "apps/fast/lib/auth.ts")).toBe("apps/fast");
-    const sites = findCallSites(
+    const sites = await findCallSites(
       cwd,
       ["selectProject"],
       new Set(["apps/fast/lib/auth.ts"]),
@@ -105,13 +106,13 @@ describe("findCallSites", () => {
     ).toEqual(["apps/fast/commands/auth.ts:1", "apps/fast/commands/auth.ts:5"]);
   });
 
-  it("returns nothing for no names", () => {
-    expect(findCallSites("/", [], new Set()).size).toBe(0);
+  it("returns nothing for no names", async () => {
+    expect((await findCallSites("/", [], new Set())).size).toBe(0);
   });
 });
 
 describe("transitiveCallSites", () => {
-  it("follows callers through enclosing functions, exported or not, with preceding context", () => {
+  it("follows callers through enclosing functions, exported or not, with preceding context", async () => {
     const cwd = repo();
     // Add a private helper in harness.ts that a spinner wraps: the 3-hop chain
     // selectProject <- login <- ensureSession <- withProgress(() => ensureSession()).
@@ -128,7 +129,7 @@ describe("transitiveCallSites", () => {
         ");",
       ].join("\n"),
     );
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "selectProject", file: "apps/fast/lib/auth.ts" }],
       new Set(["apps/fast/lib/auth.ts"]),
@@ -166,7 +167,7 @@ describe("transitiveCallSites", () => {
 });
 
 describe("transitiveCallSites cross-package", () => {
-  it("finds a sibling package that imports the changed export, but not an unrelated same-named function", () => {
+  it("finds a sibling package that imports the changed export, but not an unrelated same-named function", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-"));
     for (const d of ["pkg/core/src", "pkg/consumer/src", "pkg/other/src"]) {
       mkdirSync(join(cwd, d), { recursive: true });
@@ -200,7 +201,7 @@ describe("transitiveCallSites cross-package", () => {
       "export function applyPlan() {}\napplyPlan();\n",
     );
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "applyPlan", file: "pkg/core/src/plan.ts" }],
       new Set(["pkg/core/src/plan.ts"]),
@@ -210,7 +211,7 @@ describe("transitiveCallSites cross-package", () => {
     expect(sitePaths.some((p) => p.startsWith("pkg/other/"))).toBe(false);
   });
 
-  it("finds cross-package callers that use multi-line import blocks and omits the import lines themselves", () => {
+  it("finds cross-package callers that use multi-line import blocks and omits the import lines themselves", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-multiline-"));
     for (const d of ["pkg/core/src", "pkg/consumer/src"]) {
       mkdirSync(join(cwd, d), { recursive: true });
@@ -237,7 +238,7 @@ describe("transitiveCallSites cross-package", () => {
       ].join("\n"),
     );
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "computeQuote", file: "pkg/core/src/plan.ts" }],
       new Set(["pkg/core/src/plan.ts"]),
@@ -283,7 +284,7 @@ describe("multi-language exports", () => {
 });
 
 describe("elixir", () => {
-  it("treats def/defmacro as changed exports and mix.exs as the package root", () => {
+  it("treats def/defmacro as changed exports and mix.exs as the package root", async () => {
     const names = changedExports([
       {
         path: "engine/lib/router.ex",
@@ -309,7 +310,7 @@ describe("elixir", () => {
       "def call(conn) do\n  Router.resolve(conn.deployment)\nend\n",
     );
     expect(packageRoot(cwd, "engine/lib/router.ex")).toBe("engine");
-    const sites = findCallSites(
+    const sites = await findCallSites(
       cwd,
       ["resolve"],
       new Set(["engine/lib/router.ex"]),
@@ -320,7 +321,7 @@ describe("elixir", () => {
     ]);
   });
 
-  it("finds call sites for Elixir ?/! functions even after single-line `import Foo`", () => {
+  it("finds call sites for Elixir ?/! functions even after single-line `import Foo`", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-ex-bang-"));
     mkdirSync(join(cwd, "engine/lib"), { recursive: true });
     writeFileSync(join(cwd, "engine/mix.exs"), "");
@@ -340,7 +341,7 @@ describe("elixir", () => {
       ].join("\n"),
     );
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [
         { name: "valid?", file: "engine/lib/check.ex" },
@@ -359,7 +360,7 @@ describe("elixir", () => {
 });
 
 describe("multi-line export blocks without from or semicolon", () => {
-  it("closes the block at `}` so subsequent call sites are still found and not treated as imports", () => {
+  it("closes the block at `}` so subsequent call sites are still found and not treated as imports", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-export-block-"));
     mkdirSync(join(cwd, "pkg/src"), { recursive: true });
     writeFileSync(join(cwd, "pkg/package.json"), '{"name":"@acme/pkg"}');
@@ -391,7 +392,7 @@ describe("multi-line export blocks without from or semicolon", () => {
     ];
     expect(importsSymbol(bLines, "targetFn")).toBe(false);
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "targetFn", file: "pkg/src/a.ts" }],
       new Set(["pkg/src/a.ts"]),
@@ -440,7 +441,7 @@ describe("callsites subprocess env sanitization", () => {
 
       vi.resetModules();
       const rgMod = await import("../src/callsites");
-      rgMod.findCallSites(cwd, ["targetFn"], new Set());
+      await rgMod.findCallSites(cwd, ["targetFn"], new Set());
       const rgLines = readFileSync(rgLog, "utf8").trim().split("\n");
       expect(rgLines).toHaveLength(2);
       expect(rgLines[0]).toBe(
@@ -470,7 +471,7 @@ describe("callsites subprocess env sanitization", () => {
 
       vi.resetModules();
       const grepMod = await import("../src/callsites");
-      grepMod.findCallSites(cwd, ["targetFn"], new Set());
+      await grepMod.findCallSites(cwd, ["targetFn"], new Set());
       const grepLines = readFileSync(grepLog, "utf8").trim().split("\n");
       expect(grepLines).toHaveLength(1);
       expect(grepLines[0]).toBe(
@@ -606,7 +607,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("handles multi-line function signatures in changedExports and transitiveCallSites", () => {
+  it("handles multi-line function signatures in changedExports and transitiveCallSites", async () => {
     const names = changedExports([
       {
         path: "pkg/src/billing.ts",
@@ -657,7 +658,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
       ].join("\n"),
     );
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "computeInvoiceTotal", file: "pkg/src/billing.ts" }],
       new Set(["pkg/src/billing.ts"]),
@@ -674,7 +675,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("ignores comments, multi-line template strings, property declarations, and JSX prop names", () => {
+  it("ignores comments, multi-line template strings, property declarations, and JSX prop names", async () => {
     const exported = changedExports([
       {
         path: "src/exports.ts",
@@ -727,7 +728,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
       ].join("\n"),
     );
 
-    const sites = findCallSites(
+    const sites = await findCallSites(
       cwd,
       ["targetSymbol"],
       new Set(["pkg/src/target.ts"]),
@@ -740,7 +741,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
       sites.get("targetSymbol")?.map((s) => `${s.path}:${s.line}`),
     ).toEqual(["pkg/src/consumer.tsx:1", "pkg/src/consumer.tsx:19"]);
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "targetSymbol", file: "pkg/src/target.ts" }],
       new Set(["pkg/src/target.ts"]),
@@ -750,7 +751,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("falls back to regex when a TS file contains unparseable syntax", () => {
+  it("falls back to regex when a TS file contains unparseable syntax", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-fallback-"));
     mkdirSync(join(cwd, "pkg/src"), { recursive: true });
     writeFileSync(join(cwd, "pkg/package.json"), '{"name":"@acme/broken"}');
@@ -763,7 +764,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
       "export function {{{ invalid syntax\nrecoverMe();\n",
     );
 
-    const sites = findCallSites(
+    const sites = await findCallSites(
       cwd,
       ["recoverMe"],
       new Set(["pkg/src/def.ts"]),
@@ -774,7 +775,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("tracks nested CommonJS require bindings across sibling packages and filters require lines", () => {
+  it("tracks nested CommonJS require bindings across sibling packages and filters require lines", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-nested-cjs-"));
     mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
     mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
@@ -803,7 +804,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
 
     expect(importsSymbol(appLines, "target")).toBe(true);
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "target", file: "packages/core/src/index.ts" }],
       new Set(["packages/core/src/index.ts"]),
@@ -845,7 +846,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("tracks TSImportEqualsDeclaration bindings across sibling packages and filters import lines", () => {
+  it("tracks TSImportEqualsDeclaration bindings across sibling packages and filters import lines", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-import-equals-"));
     mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
     mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
@@ -874,7 +875,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
 
     expect(importsSymbol(appLines, "readCache")).toBe(true);
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "readCache", file: "packages/core/src/index.ts" }],
       new Set(["packages/core/src/index.ts"]),
@@ -915,7 +916,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("registers destructured and namespace awaited dynamic import() bindings for cross-package call sites", () => {
+  it("registers destructured and namespace awaited dynamic import() bindings for cross-package call sites", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-dynamic-import-"));
     mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
     mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
@@ -950,7 +951,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
       ].join("\n"),
     );
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "target", file: "packages/core/src/index.ts" }],
       new Set(["packages/core/src/index.ts"]),
@@ -965,7 +966,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("tracks aliased ESM imports, namespace ESM imports, and aliased dynamic/require bindings across packages", () => {
+  it("tracks aliased ESM imports, namespace ESM imports, and aliased dynamic/require bindings across packages", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-aliased-esm-"));
     mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
     mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
@@ -1022,7 +1023,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
       ].join("\n"),
     );
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "target", file: "packages/core/src/index.ts" }],
       new Set(["packages/core/src/index.ts"]),
@@ -1061,7 +1062,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
     ]);
   });
 
-  it("skips aliased references when shadowed by local parameters, declarations, catch bindings, or loops, and scopes dynamic aliases lexically", () => {
+  it("skips aliased references when shadowed by local parameters, declarations, catch bindings, or loops, and scopes dynamic aliases lexically", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-shadowed-alias-"));
     mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
     mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
@@ -1122,7 +1123,7 @@ describe("oxc-parser AST export and call-site extraction", () => {
       ].join("\n"),
     );
 
-    const groups = transitiveCallSites(
+    const groups = await transitiveCallSites(
       cwd,
       [{ name: "target", file: "packages/core/src/index.ts" }],
       new Set(["packages/core/src/index.ts"]),
@@ -1134,6 +1135,174 @@ describe("oxc-parser AST export and call-site extraction", () => {
     expect(locations).toEqual([
       "packages/app/src/scoped-dynamic.ts:3",
       "packages/app/src/shadowed.ts:26",
+    ]);
+  });
+});
+
+describe("CallSitesCache per-file and per-symbol coalescing", () => {
+  it("caches changedExports per file+patch across calls", () => {
+    const cache = createCallSitesCache();
+    const files = [
+      {
+        path: "lib/auth.ts",
+        patch: "@@ -1,1 +1,1 @@\n+export function selectProject() {}\n",
+      },
+    ];
+    const first = changedExports(files, cache);
+    const second = changedExports(files, cache);
+    expect(first).toEqual([{ name: "selectProject", file: "lib/auth.ts" }]);
+    expect(second).toEqual(first);
+    expect(cache.changedExportsByFile.size).toBe(1);
+  });
+
+  it("coalesces concurrent findCallSites and reuses symbol scans across overlapping reviewers with different excludePaths", async () => {
+    const cwd = repo();
+    writeFileSync(
+      join(cwd, "apps/fast/commands/other.ts"),
+      'import { selectProject } from "../lib/auth";\nexport async function runOther() { await selectProject(); }\n',
+    );
+    const savedPath = process.env["PATH"];
+    const rgBinDir = mkdtempSync(join(tmpdir(), "loupe-rg-coalesce-"));
+    const rgCallsLog = join(rgBinDir, "calls.log");
+    const fakeRg = join(rgBinDir, "rg");
+    writeFileSync(
+      fakeRg,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "ripgrep 14.0.0"; exit 0; fi',
+        `printf 'search\\n' >> "${rgCallsLog}"`,
+        `printf '%s/commands/auth.ts:5:  await selectProject();\\n' "${join(cwd, "apps/fast")}"`,
+        `printf '%s/commands/other.ts:2:export async function runOther() { await selectProject(); }\\n' "${join(cwd, "apps/fast")}"`,
+        "exit 0",
+      ].join("\n"),
+    );
+    chmodSync(fakeRg, 0o755);
+    process.env["PATH"] = `${rgBinDir}${delimiter}${savedPath ?? ""}`;
+
+    try {
+      vi.resetModules();
+      const mod = await import("../src/callsites");
+      const cache = mod.createCallSitesCache();
+
+      const [revA, revB] = await Promise.all([
+        mod.findCallSites(
+          cwd,
+          ["selectProject"],
+          new Set(["apps/fast/lib/auth.ts", "apps/fast/commands/other.ts"]),
+          "apps/fast",
+          8,
+          cache,
+        ),
+        mod.findCallSites(
+          cwd,
+          ["selectProject"],
+          new Set(["apps/fast/lib/auth.ts", "apps/fast/commands/auth.ts"]),
+          "apps/fast",
+          8,
+          cache,
+        ),
+      ]);
+
+      const revC = await mod.findCallSites(
+        cwd,
+        ["selectProject"],
+        new Set(["apps/fast/lib/auth.ts", "apps/fast/commands/other.ts"]),
+        "apps/fast",
+        8,
+        cache,
+      );
+
+      const searchLines = readFileSync(rgCallsLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      expect(searchLines).toHaveLength(1);
+
+      expect(
+        revA.get("selectProject")?.map((s) => `${s.path}:${s.line}`),
+      ).toEqual([
+        "apps/fast/commands/auth.ts:1",
+        "apps/fast/commands/auth.ts:5",
+      ]);
+      expect(
+        revB.get("selectProject")?.map((s) => `${s.path}:${s.line}`),
+      ).toEqual([
+        "apps/fast/commands/other.ts:1",
+        "apps/fast/commands/other.ts:2",
+      ]);
+      expect(
+        revC.get("selectProject")?.map((s) => `${s.path}:${s.line}`),
+      ).toEqual([
+        "apps/fast/commands/auth.ts:1",
+        "apps/fast/commands/auth.ts:5",
+      ]);
+    } finally {
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
+  it("preserves distinct root file attribution in transitiveCallSites when two packages export the same symbol name", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-same-name-"));
+    mkdirSync(join(cwd, "packages/a/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/b/src"), { recursive: true });
+    writeFileSync(join(cwd, "packages/a/package.json"), '{"name":"@acme/a"}\n');
+    writeFileSync(join(cwd, "packages/b/package.json"), '{"name":"@acme/b"}\n');
+    writeFileSync(
+      join(cwd, "packages/a/src/config.ts"),
+      "export function parseConfig() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/callerA.ts"),
+      [
+        'import { parseConfig } from "./config";',
+        "export function runA() {",
+        "  return parseConfig();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/b/src/config.ts"),
+      "export function parseConfig() { return 2; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/b/src/callerB.ts"),
+      [
+        'import { parseConfig } from "./config";',
+        "export function runB() {",
+        "  return parseConfig();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = await transitiveCallSites(
+      cwd,
+      [
+        { name: "parseConfig", file: "packages/a/src/config.ts" },
+        { name: "parseConfig", file: "packages/b/src/config.ts" },
+      ],
+      new Set(["packages/a/src/config.ts", "packages/b/src/config.ts"]),
+    );
+
+    const groupA = groups.find(
+      (g) => !g.via && g.root?.file === "packages/a/src/config.ts",
+    );
+    const groupB = groups.find(
+      (g) => !g.via && g.root?.file === "packages/b/src/config.ts",
+    );
+    expect(groupA?.root).toEqual({
+      name: "parseConfig",
+      file: "packages/a/src/config.ts",
+    });
+    expect(groupA?.sites.map((s) => s.path)).toEqual([
+      "packages/a/src/callerA.ts",
+    ]);
+    expect(groupB?.root).toEqual({
+      name: "parseConfig",
+      file: "packages/b/src/config.ts",
+    });
+    expect(groupB?.sites.map((s) => s.path)).toEqual([
+      "packages/b/src/callerB.ts",
     ]);
   });
 });

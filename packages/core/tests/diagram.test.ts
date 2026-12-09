@@ -4,6 +4,7 @@ import type { CallSite, ChangedExport } from "../src/callsites";
 import type { DiffFile } from "../src/diff";
 import type { FileHotspot } from "../src/hotspots";
 import type { Finding } from "../src/types";
+import { exportCallSiteKey } from "../src/prompt";
 import {
   buildBlastRadiusDiagram,
   renderBlastRadiusDrawer,
@@ -330,6 +331,64 @@ describe("buildBlastRadiusDiagram", () => {
     });
     expect(escaped).toContain(
       "<details>\n<summary>Map &lt;a &amp; &quot;b&quot;&gt;</summary>",
+    );
+  });
+
+  it("renders separate caller edges when callSites uses composite exportCallSiteKey(file, name) entries", () => {
+    const diagram = buildBlastRadiusDiagram({
+      files: [
+        makeFile("packages/a/src/config.ts"),
+        makeFile("packages/b/src/config.ts"),
+      ],
+      changedExports: [
+        { name: "parseConfig", file: "packages/a/src/config.ts" },
+        { name: "parseConfig", file: "packages/b/src/config.ts" },
+      ],
+      callSites: new Map<string, readonly CallSite[]>([
+        [
+          exportCallSiteKey("packages/a/src/config.ts", "parseConfig"),
+          [
+            {
+              path: "packages/a/src/callerA.ts",
+              line: 10,
+              text: "parseConfig()",
+            },
+          ],
+        ],
+        [
+          exportCallSiteKey("packages/b/src/config.ts", "parseConfig"),
+          [
+            {
+              path: "packages/b/src/callerB.ts",
+              line: 20,
+              text: "parseConfig()",
+            },
+          ],
+        ],
+      ]),
+    });
+
+    expect(diagram).toBeDefined();
+    expect(diagram?.stats.callerFiles).toBe(2);
+    expect(diagram?.mermaid).toContain(
+      'subgraph callers["Downstream callers"]',
+    );
+    expect(diagram?.mermaid).toContain('f0 -->|"parseConfig"| c0');
+    expect(diagram?.mermaid).toContain('f1 -->|"parseConfig"| c1');
+    expect(diagram?.mermaid).not.toContain('f0 -->|"parseConfig"| c1');
+    expect(diagram?.mermaid).not.toContain('f1 -->|"parseConfig"| c0');
+    const fallbackText = (diagram?.fallbackLines ?? []).join("\n");
+    expect(fallbackText).toContain(
+      "`packages/a/src/config.ts` -> `packages/a/src/callerA.ts` (`parseConfig`)",
+    );
+    expect(fallbackText).toContain(
+      "`packages/b/src/config.ts` -> `packages/b/src/callerB.ts` (`parseConfig`)",
+    );
+    expect(fallbackText).not.toContain(
+      "`packages/a/src/config.ts` -> `packages/b/src/callerB.ts`",
+    );
+    expect(fallbackText).not.toContain(
+      "`packages/b/src/config.ts` -> `packages/a/src/callerA.ts`",
     );
   });
 });

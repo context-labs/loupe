@@ -1,6 +1,9 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import type { Harness, HarnessContext } from "@loupe/harness";
+import type { Logger } from "@loupe/logger";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -24,7 +27,7 @@ import {
   buildVerifyUserPrompt,
   DEFAULT_REVIEW_GUIDANCE,
 } from "../src/prompt";
-import { validateFindings } from "../src/validate";
+import { validateFindings, validateSuggestionAst } from "../src/validate";
 
 const SHA = "a".repeat(40);
 const TAG = `<!-- loupe:code sha=${SHA} -->`;
@@ -357,6 +360,199 @@ describe("validateFindings: startLine and suggestion validation", () => {
     expect(inline[0]?.suggestion).toBeUndefined();
     expect(inline[1]?.startLine).toBe(2);
     expect(inline[1]?.suggestion).toBeUndefined();
+  });
+});
+
+describe("AST-validated committable suggestions (oxc-parser)", () => {
+  const makeLogger = () => {
+    const warns: { msg: string; ctx?: Record<string, unknown> }[] = [];
+    const logger: Logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn((msg: string, ctx?: Record<string, unknown>) => {
+        warns.push({ msg, ctx });
+      }),
+      error: vi.fn(),
+      child: () => logger,
+    };
+    return { logger, warns };
+  };
+
+  it("keeps syntactically valid single-line and multi-line TS/JS splices", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-ast-valid-"));
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src/calc.ts"),
+      [
+        "export function sum(a: number, b: number): number {",
+        "  const total = a - b;",
+        "  return total;",
+        "}",
+      ].join("\n") + "\n",
+    );
+    const diff: DiffFile[] = [
+      {
+        path: "src/calc.ts",
+        patch: [
+          "@@ -1,4 +1,4 @@",
+          " export function sum(a: number, b: number): number {",
+          "-  const total = a + b;",
+          "+  const total = a - b;",
+          "   return total;",
+          " }",
+        ].join("\n"),
+      },
+    ];
+    const { logger, warns } = makeLogger();
+    const res = validateFindings(
+      [
+        {
+          path: "src/calc.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Subtracts instead of adding.\n\n**Fix:** Use `+`.",
+          suggestion: "  const total = a + b;",
+        },
+        {
+          path: "src/calc.ts",
+          startLine: 2,
+          line: 3,
+          severity: "warning",
+          body: "Inline addition.",
+          suggestion: "  return a + b;",
+        },
+      ],
+      diff,
+      { workdir, logger },
+    );
+    expect(res.astRejectedSuggestions).toBe(0);
+    expect(warns).toHaveLength(0);
+    expect(res.inline).toHaveLength(2);
+    expect(res.inline[0]?.suggestion).toBe("  const total = a + b;");
+    expect(res.inline[1]?.suggestion).toBe("  return a + b;");
+    expect(res.inline[1]?.startLine).toBe(2);
+  });
+
+  it("strips syntax-breaking TS suggestion while preserving the finding and prose fix", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-ast-invalid-"));
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src/calc.ts"),
+      [
+        "export function sum(a: number, b: number): number {",
+        "  const total = a - b;",
+        "  return total;",
+        "}",
+      ].join("\n") + "\n",
+    );
+    const diff: DiffFile[] = [
+      {
+        path: "src/calc.ts",
+        patch: [
+          "@@ -1,4 +1,4 @@",
+          " export function sum(a: number, b: number): number {",
+          "-  const total = a + b;",
+          "+  const total = a - b;",
+          "   return total;",
+          " }",
+        ].join("\n"),
+      },
+    ];
+    const { logger, warns } = makeLogger();
+    const res = validateFindings(
+      [
+        {
+          path: "src/calc.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Subtracts instead of adding.\n\n**Fix:** Use `+`.",
+          suggestion: "  const total = (a + b;",
+        },
+      ],
+      diff,
+      { workdir, logger },
+    );
+    expect(res.astRejectedSuggestions).toBe(1);
+    expect(res.inline).toHaveLength(1);
+    expect(res.inline[0]?.suggestion).toBeUndefined();
+    expect(res.inline[0]?.body).toContain("**Fix:** Use `+`.");
+    expect(res.inline[0]?.severity).toBe("blocker");
+    expect(warns).toHaveLength(1);
+    expect(warns[0]?.msg).toContain("AST validation");
+  });
+
+  it("handles pre-existing syntax errors via error-count delta (same count kept, more errors dropped)", () => {
+    const brokenHead = [
+      "const preExisting;",
+      "export function okFn() {",
+      "  const x = 1;",
+      "  return x;",
+      "}",
+    ].join("\n");
+
+    // Replacing line 3 with valid statement does NOT increase error count -> kept.
+    const sameErrors = validateSuggestionAst(
+      "src/broken.ts",
+      brokenHead,
+      3,
+      3,
+      "  const x = 2;",
+    );
+    expect(sameErrors.originalErrors).toBeGreaterThan(0);
+    expect(sameErrors.patchedErrors).toBeLessThanOrEqual(
+      sameErrors.originalErrors,
+    );
+    expect(sameErrors.ok).toBe(true);
+
+    // Replacing line 3 with extra broken syntax increases error count -> rejected.
+    const moreErrors = validateSuggestionAst(
+      "src/broken.ts",
+      brokenHead,
+      3,
+      3,
+      "  const x = ((1 + ;",
+    );
+    expect(moreErrors.patchedErrors).toBeGreaterThan(moreErrors.originalErrors);
+    expect(moreErrors.ok).toBe(false);
+  });
+
+  it("skips AST checks for non-TS/JS files and fails open when head file is absent on disk", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-ast-skip-"));
+    mkdirSync(join(workdir, "docs"), { recursive: true });
+    writeFileSync(join(workdir, "docs/guide.md"), "# Title\nold\n");
+    const diff: DiffFile[] = [
+      {
+        path: "docs/guide.md",
+        patch: "@@ -1,2 +1,2 @@\n # Title\n-old\n+new",
+      },
+      {
+        path: "src/missing.ts",
+        patch: "@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;",
+      },
+    ];
+    const res = validateFindings(
+      [
+        {
+          path: "docs/guide.md",
+          line: 2,
+          severity: "nit",
+          body: "typo",
+          suggestion: "fixed (((",
+        },
+        {
+          path: "src/missing.ts",
+          line: 1,
+          severity: "warning",
+          body: "bad",
+          suggestion: "const a = (((",
+        },
+      ],
+      diff,
+      { workdir },
+    );
+    expect(res.astRejectedSuggestions).toBe(0);
+    expect(res.inline[0]?.suggestion).toBe("fixed (((");
+    expect(res.inline[1]?.suggestion).toBe("const a = (((");
   });
 });
 

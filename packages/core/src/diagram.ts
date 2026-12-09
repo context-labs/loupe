@@ -1,6 +1,7 @@
 import type { CallSite, ChangedExport } from "./callsites";
 import type { DiffFile } from "./diff";
 import type { FileHotspot } from "./hotspots";
+import { exportCallSiteKey } from "./prompt";
 import type { Finding } from "./types";
 
 export type BlastRadiusInput = {
@@ -183,7 +184,9 @@ export function buildBlastRadiusDiagram(
   if (input.changedExports && input.callSites) {
     for (const exp of input.changedExports) {
       if (!seenPaths.has(exp.file)) continue;
-      const sites = input.callSites.get(exp.name);
+      const sites =
+        input.callSites.get(exportCallSiteKey(exp.file, exp.name)) ??
+        input.callSites.get(exp.name);
       if (!sites || sites.length === 0) continue;
 
       let targetMap = edgesBySource.get(exp.file);

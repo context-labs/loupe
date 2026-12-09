@@ -139,6 +139,32 @@ describe("loadConfig default model with whip provider", () => {
       const cfg = loadConfig();
       expect(cfg.harnessName).toBe("pi");
       expect(cfg.model).toBe("zai/glm-5.3");
+      expect(cfg.verifyCommandGlobs).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses comma-separated LOUPE_VERIFY_COMMAND_GLOBS", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-vcg-"));
+    try {
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_VERIFY_COMMAND", "bun run typecheck");
+      vi.stubEnv(
+        "LOUPE_VERIFY_COMMAND_GLOBS",
+        " **/*.ts , **/*.tsx , package.json ",
+      );
+
+      const cfg = loadConfig();
+      expect(cfg.verifyCommand).toBe("bun run typecheck");
+      expect(cfg.verifyCommandGlobs).toEqual([
+        "**/*.ts",
+        "**/*.tsx",
+        "package.json",
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
