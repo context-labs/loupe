@@ -1,3 +1,7 @@
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm } from "micromark-extension-gfm";
+
 import { severityRank, type FindingProof, type Severity } from "./types";
 
 export type CrossFilePermalink = {
@@ -38,6 +42,35 @@ export type AggregatePromptFinding = {
   readonly bodyBrief?: string;
   readonly hasSuggestion?: boolean;
   readonly hasProof?: boolean;
+};
+
+export type LoupeDrawerKind =
+  | "verified-repro"
+  | "referenced-code"
+  | "ai-prompt";
+
+type MdastPosition = {
+  readonly start: { readonly offset?: number };
+  readonly end: { readonly offset?: number };
+};
+
+type MdastNode = {
+  readonly type: string;
+  readonly value?: string;
+  readonly lang?: string | null;
+  readonly position?: MdastPosition;
+  readonly children?: readonly MdastNode[];
+};
+
+type OffsetRange = {
+  readonly start: number;
+  readonly end: number;
+};
+
+type TextEdit = {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
 };
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
@@ -95,14 +128,90 @@ const KNOWN_EXTENSIONS: ReadonlySet<string> = new Set([
 ]);
 
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s<>()[\]"'`]+/;
-const HTML_TAG_RE = /^<(\/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*?)?(\/?)>/;
-const HTML_AUTOLINK_RE = /^<[a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]+>/;
 const BACKTICK_CITATION_RE =
   /^([^\s`]+?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L(\d+))?)$/;
 const PROSE_CITATION_RE =
   /^((?:\.\/|\/)?[A-Za-z0-9_@][A-Za-z0-9_./@+-]*?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L(\d+))?)(?=$|[\s),.;!?\]'"`>]|:(?![\d/]))/;
+const BLOCKQUOTE_CONT_RE = /^(?:[ ]{0,3}>[ ]?)+/;
+
+const HTML_TOKEN_RE =
+  /<!--(?:[\s\S]*?-->|[\s\S]*$)|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*?)?(\/?)>/g;
+const DETAILS_HTML_TOKEN_RE =
+  /<!--(?:[\s\S]*?-->|[\s\S]*$)|<(\/?)details(?:\s[^>]*)?>/gi;
+const SUMMARY_TAG_RE = /^<summary>[\s\S]*?<\/summary>/i;
 
 const SKIP_HTML_TAGS: ReadonlySet<string> = new Set(["a", "code", "pre"]);
+const PROTECTED_NODE_TYPES: ReadonlySet<string> = new Set([
+  "code",
+  "link",
+  "linkReference",
+  "image",
+  "imageReference",
+  "definition",
+  "footnoteReference",
+]);
+
+function parseGfmAst(markdown: string): MdastNode {
+  return fromMarkdown(markdown, {
+    extensions: [gfm()],
+    mdastExtensions: [gfmFromMarkdown()],
+  });
+}
+
+function nodeOffsets(node: MdastNode): OffsetRange | null {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined || end < start) return null;
+  return { start, end };
+}
+
+function applyEdits(source: string, edits: readonly TextEdit[]): string {
+  if (edits.length === 0) return source;
+  const sorted = [...edits].sort((a, b) => a.start - b.start);
+  let out = "";
+  let cursor = 0;
+  for (const edit of sorted) {
+    if (edit.start < cursor || edit.end < edit.start) continue;
+    out += source.slice(cursor, edit.start);
+    out += edit.replacement;
+    cursor = edit.end;
+  }
+  out += source.slice(cursor);
+  return out;
+}
+
+function expandBlockRemovalRange(
+  markdown: string,
+  range: OffsetRange,
+): OffsetRange {
+  let start = range.start;
+  let end = range.end;
+
+  let lineStart = start;
+  while (lineStart > 0 && markdown[lineStart - 1] !== "\n") {
+    lineStart--;
+  }
+  const linePrefix = markdown.slice(lineStart, start);
+  const atLineStart = /^[ \t]*(?:>[ \t]*)*$/.test(linePrefix);
+
+  let lineEnd = end;
+  while (
+    lineEnd < markdown.length &&
+    (markdown[lineEnd] === " " || markdown[lineEnd] === "\t")
+  ) {
+    lineEnd++;
+  }
+  const hasCrlf = markdown.slice(lineEnd, lineEnd + 2) === "\r\n";
+  const hasLf = !hasCrlf && markdown[lineEnd] === "\n";
+  const atLineEnd = lineEnd === markdown.length || hasCrlf || hasLf;
+
+  if (atLineStart && atLineEnd) {
+    start = lineStart;
+    end = hasCrlf ? lineEnd + 2 : hasLf ? lineEnd + 1 : lineEnd;
+  }
+
+  return { start, end };
+}
 
 function normalizeRepoPath(raw: string): string {
   return raw.replace(/^(?:\.\/|\/)+/, "");
@@ -213,209 +322,6 @@ function formatLocation(
     : `${path}:${line}`;
 }
 
-function findClosingBackticks(
-  text: string,
-  from: number,
-  tickCount: number,
-): number {
-  let i = from;
-  while (i < text.length) {
-    if (text[i] === "`") {
-      let run = 0;
-      while (i + run < text.length && text[i + run] === "`") run++;
-      if (run === tickCount) return i;
-      i += run;
-    } else {
-      i++;
-    }
-  }
-  return -1;
-}
-
-function matchMarkdownLink(text: string, start: number): number {
-  let i = start;
-  if (text[i] === "!") i++;
-  if (text[i] !== "[") return -1;
-  i++;
-
-  let bracketDepth = 1;
-  while (i < text.length && bracketDepth > 0) {
-    const ch = text[i];
-    if (ch === "\\" && i + 1 < text.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === "`") {
-      let ticks = 0;
-      while (i + ticks < text.length && text[i + ticks] === "`") ticks++;
-      const close = findClosingBackticks(text, i + ticks, ticks);
-      if (close !== -1) {
-        i = close + ticks;
-        continue;
-      }
-      i += ticks;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth++;
-    } else if (ch === "]") {
-      bracketDepth--;
-    }
-    i++;
-  }
-  if (bracketDepth !== 0) return -1;
-
-  if (text[i] === "(") {
-    i++;
-    let parenDepth = 1;
-    while (i < text.length && parenDepth > 0) {
-      const ch = text[i];
-      if (ch === "\\" && i + 1 < text.length) {
-        i += 2;
-        continue;
-      }
-      if (ch === "\n" && text[i + 1] === "\n") return -1;
-      if (ch === "(") {
-        parenDepth++;
-      } else if (ch === ")") {
-        parenDepth--;
-      }
-      i++;
-    }
-    return parenDepth === 0 ? i : -1;
-  }
-
-  if (text[i] === "[") {
-    i++;
-    while (i < text.length) {
-      const ch = text[i];
-      if (ch === "\\" && i + 1 < text.length) {
-        i += 2;
-        continue;
-      }
-      if (ch === "\n") return -1;
-      if (ch === "]") return i + 1;
-      i++;
-    }
-    return -1;
-  }
-
-  return -1;
-}
-
-type Segment = {
-  readonly fenced: boolean;
-  readonly text: string;
-};
-
-function splitFencedCodeBlocks(markdown: string): readonly Segment[] {
-  const segments: Segment[] = [];
-  let inFence: {
-    readonly char: "`" | "~";
-    readonly length: number;
-    readonly quoteDepth: number;
-  } | null = null;
-  let inIndentedCode = false;
-  let prevBlankOrStart = true;
-  let buffer = "";
-  let bufferFenced = false;
-
-  const flush = (): void => {
-    if (buffer.length > 0) {
-      segments.push({ fenced: bufferFenced, text: buffer });
-      buffer = "";
-    }
-  };
-
-  let pos = 0;
-  while (pos < markdown.length) {
-    const nlIdx = markdown.indexOf("\n", pos);
-    const lineEnd = nlIdx === -1 ? markdown.length : nlIdx + 1;
-    const rawLine = markdown.slice(pos, lineEnd);
-    const lineBody = rawLine.replace(/\r?\n$/, "");
-    pos = lineEnd;
-
-    // Strip optional blockquote prefix(es) when checking for fences inside quotes/alerts.
-    const quoteMatch = /^((?:[ ]{0,3}>[ ]?)*)(.*)$/.exec(lineBody);
-    const quotePrefix = quoteMatch?.[1] ?? "";
-    const quoteDepth = (quotePrefix.match(/>/g) ?? []).length;
-    const innerLine = quoteMatch?.[2] ?? lineBody;
-
-    if (inFence === null) {
-      const isBlank = innerLine.trim().length === 0;
-      const isIndented =
-        quoteDepth === 0 && !isBlank && /^(?: {4}|\t)/.test(lineBody);
-
-      if (inIndentedCode) {
-        if (isIndented || isBlank) {
-          buffer += rawLine;
-          continue;
-        }
-        flush();
-        inIndentedCode = false;
-      }
-
-      if (prevBlankOrStart && isIndented) {
-        flush();
-        inIndentedCode = true;
-        bufferFenced = true;
-        buffer += rawLine;
-        prevBlankOrStart = false;
-        continue;
-      }
-
-      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(innerLine);
-      const marker = openMatch?.[1];
-      const info = openMatch?.[2] ?? "";
-      const isBacktick = marker?.startsWith("`") ?? false;
-      if (marker !== undefined && (!isBacktick || !info.includes("`"))) {
-        flush();
-        inFence = {
-          char: isBacktick ? "`" : "~",
-          length: marker.length,
-          quoteDepth,
-        };
-        bufferFenced = true;
-        buffer += rawLine;
-        prevBlankOrStart = false;
-        continue;
-      }
-      if (buffer.length === 0) bufferFenced = false;
-      buffer += rawLine;
-      prevBlankOrStart = isBlank;
-    } else {
-      // A blockquoted fence ends immediately if the blockquote depth drops.
-      if (quoteDepth < inFence.quoteDepth) {
-        flush();
-        inFence = null;
-        bufferFenced = false;
-        buffer += rawLine;
-        prevBlankOrStart = innerLine.trim().length === 0;
-        continue;
-      }
-      buffer += rawLine;
-      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(innerLine);
-      const closeMarker = closeMatch?.[1];
-      if (
-        closeMarker !== undefined &&
-        closeMarker[0] === inFence.char &&
-        closeMarker.length >= inFence.length
-      ) {
-        flush();
-        inFence = null;
-        prevBlankOrStart = false;
-      }
-    }
-  }
-  flush();
-  return segments;
-}
-
-export type LoupeDrawerKind =
-  | "verified-repro"
-  | "referenced-code"
-  | "ai-prompt";
-
 function matchesLoupeDrawerSummary(
   summaryLine: string,
   kinds: ReadonlySet<LoupeDrawerKind>,
@@ -443,10 +349,91 @@ function matchesLoupeDrawerSummary(
   return false;
 }
 
+function stripLeadingQuotePrefixes(text: string): string {
+  return text.replace(/^[ \t]*(?:>[ \t]?)+/gm, "").trimStart();
+}
+
+function extractImmediateSummary(
+  siblings: readonly MdastNode[],
+  nodeIdx: number,
+  markdown: string,
+  afterOpenOffset: number,
+  currentNodeEnd: number,
+): string | null {
+  const restInCurrent = stripLeadingQuotePrefixes(
+    markdown.slice(afterOpenOffset, currentNodeEnd),
+  );
+  if (restInCurrent.length > 0) {
+    const m = SUMMARY_TAG_RE.exec(restInCurrent);
+    return m !== null ? m[0].trim() : null;
+  }
+  const next = siblings[nodeIdx + 1];
+  if (next === undefined || next.type !== "html") return null;
+  const nextPos = nodeOffsets(next);
+  if (nextPos === null) return null;
+  const nextTrimmed = stripLeadingQuotePrefixes(
+    markdown.slice(nextPos.start, nextPos.end),
+  );
+  const m = SUMMARY_TAG_RE.exec(nextTrimmed);
+  return m !== null ? m[0].trim() : null;
+}
+
+function findDetailsRangesInSiblings(
+  siblings: readonly MdastNode[],
+  markdown: string,
+  matchSummary: ((summaryTag: string) => boolean) | null,
+  ranges: OffsetRange[],
+): void {
+  let openStart: number | null = null;
+  let depth = 0;
+
+  for (let idx = 0; idx < siblings.length; idx++) {
+    const node = siblings[idx];
+    if (node === undefined || node.type !== "html") continue;
+    const pos = nodeOffsets(node);
+    if (pos === null) continue;
+    const raw = markdown.slice(pos.start, pos.end);
+
+    DETAILS_HTML_TOKEN_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = DETAILS_HTML_TOKEN_RE.exec(raw)) !== null) {
+      const closingSlash = match[1];
+      if (closingSlash === undefined) continue;
+      const isClosing = closingSlash === "/";
+      const tokenStart = pos.start + match.index;
+      const tokenEnd = tokenStart + match[0].length;
+
+      if (openStart === null) {
+        if (isClosing) continue;
+        if (matchSummary !== null) {
+          const summary = extractImmediateSummary(
+            siblings,
+            idx,
+            markdown,
+            tokenEnd,
+            pos.end,
+          );
+          if (summary === null || !matchSummary(summary)) continue;
+        }
+        openStart = tokenStart;
+        depth = 1;
+      } else if (!isClosing) {
+        depth++;
+      } else {
+        depth--;
+        if (depth === 0) {
+          ranges.push({ start: openStart, end: tokenEnd });
+          openStart = null;
+        }
+      }
+    }
+  }
+}
+
 /**
  * Strip Loupe-generated `<details>` drawers (Verified repro, Referenced code,
- * Prompt for AI agent) with fence-awareness so a literal `</details>` inside
- * fenced proof/code output cannot terminate the drawer early.
+ * Prompt for AI agent) using GFM AST HTML nodes so literal `<details>` or
+ * `</details>` inside fenced/indented code blocks are ignored.
  */
 export function stripLoupeDrawers(
   markdown: string,
@@ -457,81 +444,67 @@ export function stripLoupeDrawers(
   ],
 ): string {
   const kindSet = new Set<LoupeDrawerKind>(kinds);
-  const lines = markdown.split(/\r?\n/);
-  const out: string[] = [];
+  const tree = parseGfmAst(markdown);
+  const ranges: OffsetRange[] = [];
 
-  let i = 0;
-  while (i < lines.length) {
-    const trimmed = (lines[i] ?? "").trim();
-    const inlineDetailsMatch =
-      /^<details(?:\s[^>]*)?>\s*(<summary>[\s\S]*<\/summary>)\s*$/i.exec(
-        trimmed,
+  if (kindSet.size > 0) {
+    const matchSummary = (summary: string): boolean =>
+      matchesLoupeDrawerSummary(summary, kindSet);
+    const collect = (node: MdastNode): void => {
+      if (node.type === "code" || node.type === "inlineCode") return;
+      if (node.children === undefined) return;
+      findDetailsRangesInSiblings(
+        node.children,
+        markdown,
+        matchSummary,
+        ranges,
       );
-    const isStandaloneDetails = /^<details(?:\s[^>]*)?>$/i.test(trimmed);
-    if (isStandaloneDetails || inlineDetailsMatch) {
-      let summaryIdx = i;
-      let summaryLine = inlineDetailsMatch?.[1]?.trim() ?? "";
-      if (isStandaloneDetails) {
-        summaryIdx = i + 1;
-        while (summaryIdx < lines.length && !(lines[summaryIdx] ?? "").trim()) {
-          summaryIdx++;
-        }
-        summaryLine = (lines[summaryIdx] ?? "").trim();
+      for (const child of node.children) {
+        collect(child);
       }
-      if (matchesLoupeDrawerSummary(summaryLine, kindSet)) {
-        // Scan forward tracking fenced code blocks until the matching `</details>`.
-        let j = summaryIdx + 1;
-        let openFence: { char: "`" | "~"; len: number } | null = null;
-        let closed = false;
-        while (j < lines.length) {
-          const cur = lines[j] ?? "";
-          if (openFence === null) {
-            const fenceOpen = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(cur);
-            if (fenceOpen?.[1]) {
-              const ch = fenceOpen[1][0] as "`" | "~";
-              const info = fenceOpen[2] ?? "";
-              if (ch !== "`" || !info.includes("`")) {
-                openFence = { char: ch, len: fenceOpen[1].length };
-                j++;
-                continue;
-              }
-            }
-            if (/^<\/details>\s*$/i.test(cur.trim())) {
-              closed = true;
-              j++;
-              break;
-            }
-          } else {
-            const fenceClose = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(cur);
-            if (
-              fenceClose?.[1] &&
-              fenceClose[1][0] === openFence.char &&
-              fenceClose[1].length >= openFence.len
-            ) {
-              openFence = null;
-            }
-          }
-          j++;
-        }
-        if (closed) {
-          i = j;
-          continue;
-        }
-      }
-    }
-    out.push(lines[i] ?? "");
-    i++;
+    };
+    collect(tree);
   }
 
-  return out
-    .join("\n")
+  const edits: TextEdit[] = ranges.map((range) => {
+    const expanded = expandBlockRemovalRange(markdown, range);
+    return { start: expanded.start, end: expanded.end, replacement: "" };
+  });
+
+  return applyEdits(markdown, edits)
+    .replace(/\r?\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-function isProseBoundaryBefore(text: string, index: number): boolean {
-  if (index === 0) return true;
-  const prev = text[index - 1];
+function updateSkippedHtmlTagDepth(
+  htmlValue: string,
+  tagDepth: Record<string, number>,
+): void {
+  HTML_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = HTML_TOKEN_RE.exec(htmlValue)) !== null) {
+    const tagName = match[2]?.toLowerCase();
+    if (tagName === undefined || !SKIP_HTML_TAGS.has(tagName)) continue;
+    if (match[3] === "/") continue;
+    const isClosing = match[1] === "/";
+    const cur = tagDepth[tagName] ?? 0;
+    tagDepth[tagName] = isClosing ? Math.max(0, cur - 1) : cur + 1;
+  }
+}
+
+function isProseBoundaryBefore(
+  markdown: string,
+  raw: string,
+  localIndex: number,
+  baseOffset: number,
+): boolean {
+  if (localIndex === 0) {
+    if (baseOffset === 0) return true;
+    const prevInDoc = markdown[baseOffset - 1];
+    return prevInDoc !== undefined && /[\s*_~>|([,]/.test(prevInDoc);
+  }
+  const prev = raw[localIndex - 1];
   return (
     prev !== undefined &&
     (prev === "(" || prev === "," || prev === "[" || /\s/.test(prev))
@@ -540,8 +513,8 @@ function isProseBoundaryBefore(text: string, index: number): boolean {
 
 /**
  * Deterministically links file:line citations in Markdown against known repo
- * paths while leaving fenced code blocks, existing links, raw URLs, HTML tags,
- * and ambiguous basenames untouched.
+ * paths while leaving code blocks, existing links, autolinks, reference links,
+ * images, raw URLs, HTML tags, and ambiguous basenames untouched.
  */
 export function enrichMarkdownCitations(
   markdown: string,
@@ -609,105 +582,53 @@ export function enrichMarkdownCitations(
     return permalinkUrl;
   };
 
-  const enrichSegment = (text: string): string => {
-    let out = "";
+  const tagDepth: Record<string, number> = { a: 0, code: 0, pre: 0 };
+  const insideSkippedTag = (): boolean =>
+    (tagDepth.a ?? 0) > 0 ||
+    (tagDepth.code ?? 0) > 0 ||
+    (tagDepth.pre ?? 0) > 0;
+
+  const edits: TextEdit[] = [];
+
+  const scanProseNode = (pos: OffsetRange): void => {
+    const raw = markdown.slice(pos.start, pos.end);
     let i = 0;
-    const tagDepth: Record<string, number> = { a: 0, code: 0, pre: 0 };
+    let atQuoteLineStart = false;
 
-    const insideSkippedTag = (): boolean =>
-      (tagDepth.a ?? 0) > 0 ||
-      (tagDepth.code ?? 0) > 0 ||
-      (tagDepth.pre ?? 0) > 0;
+    while (i < raw.length) {
+      const ch = raw[i];
 
-    while (i < text.length) {
-      const ch = text[i];
-
-      if (ch === "<") {
-        if (text.startsWith("<!--", i)) {
-          const endComment = text.indexOf("-->", i + 4);
-          const next = endComment === -1 ? text.length : endComment + 3;
-          out += text.slice(i, next);
-          i = next;
-          continue;
+      if (ch === "\n") {
+        i++;
+        const quoteCont = BLOCKQUOTE_CONT_RE.exec(raw.slice(i));
+        if (quoteCont !== null) {
+          i += quoteCont[0].length;
+          atQuoteLineStart = true;
+        } else {
+          atQuoteLineStart = false;
         }
-        const rest = text.slice(i);
-        const autolink = HTML_AUTOLINK_RE.exec(rest);
-        if (autolink !== null) {
-          out += autolink[0];
-          i += autolink[0].length;
-          continue;
-        }
-        const tagMatch = HTML_TAG_RE.exec(rest);
-        if (tagMatch !== null) {
-          const isClosing = tagMatch[1] === "/";
-          const tagName = (tagMatch[2] ?? "").toLowerCase();
-          const isSelfClosing = tagMatch[3] === "/";
-          if (SKIP_HTML_TAGS.has(tagName) && !isSelfClosing) {
-            const cur = tagDepth[tagName] ?? 0;
-            tagDepth[tagName] = isClosing ? Math.max(0, cur - 1) : cur + 1;
-          }
-          out += tagMatch[0];
-          i += tagMatch[0].length;
-          continue;
-        }
-      }
-
-      if (ch === "[" || (ch === "!" && text[i + 1] === "[")) {
-        const linkEnd = matchMarkdownLink(text, i);
-        if (linkEnd !== -1) {
-          out += text.slice(i, linkEnd);
-          i = linkEnd;
-          continue;
-        }
-      }
-
-      if (ch === "`") {
-        let ticks = 0;
-        while (i + ticks < text.length && text[i + ticks] === "`") ticks++;
-        const close = findClosingBackticks(text, i + ticks, ticks);
-        if (close === -1) {
-          out += text.slice(i, i + ticks);
-          i += ticks;
-          continue;
-        }
-        const spanEnd = close + ticks;
-        const inner = text.slice(i + ticks, close);
-        if (ticks === 1 && !insideSkippedTag() && !inner.includes("\n")) {
-          const m = BACKTICK_CITATION_RE.exec(inner);
-          if (m !== null) {
-            const rawPath = m[1];
-            const range = parseLineRange(m[2] ?? m[4], m[3] ?? m[5]);
-            if (rawPath !== undefined && range !== null) {
-              const resolved = resolveKnownPath(rawPath, index, false);
-              if (resolved !== null) {
-                const url = recordCitation(resolved, range);
-                out += `[\`${inner}\`](${url})`;
-                i = spanEnd;
-                continue;
-              }
-            }
-          }
-        }
-        out += text.slice(i, spanEnd);
-        i = spanEnd;
         continue;
       }
 
       if (
         ch !== undefined &&
         /[a-zA-Z]/.test(ch) &&
-        (i === 0 || !/[A-Za-z0-9+.-]/.test(text[i - 1] ?? ""))
+        (i === 0 || !/[A-Za-z0-9+.-]/.test(raw[i - 1] ?? ""))
       ) {
-        const urlMatch = URL_SCHEME_RE.exec(text.slice(i));
+        const urlMatch = URL_SCHEME_RE.exec(raw.slice(i));
         if (urlMatch !== null) {
-          out += urlMatch[0];
           i += urlMatch[0].length;
+          atQuoteLineStart = false;
           continue;
         }
       }
 
-      if (!insideSkippedTag() && isProseBoundaryBefore(text, i)) {
-        const proseMatch = PROSE_CITATION_RE.exec(text.slice(i));
+      const boundary =
+        atQuoteLineStart || isProseBoundaryBefore(markdown, raw, i, pos.start);
+      atQuoteLineStart = false;
+
+      if (boundary) {
+        const proseMatch = PROSE_CITATION_RE.exec(raw.slice(i));
         if (proseMatch !== null) {
           const matchedText = proseMatch[0];
           const rawPath = proseMatch[1];
@@ -719,7 +640,11 @@ export function enrichMarkdownCitations(
             const resolved = resolveKnownPath(rawPath, index, true);
             if (resolved !== null) {
               const url = recordCitation(resolved, range);
-              out += `[\`${matchedText}\`](${url})`;
+              edits.push({
+                start: pos.start + i,
+                end: pos.start + i + matchedText.length,
+                replacement: `[\`${matchedText}\`](${url})`,
+              });
               i += matchedText.length;
               continue;
             }
@@ -727,19 +652,72 @@ export function enrichMarkdownCitations(
         }
       }
 
-      out += ch ?? "";
       i++;
     }
-
-    return out;
   };
 
-  const segments = splitFencedCodeBlocks(markdown);
-  const enriched = segments
-    .map((seg) => (seg.fenced ? seg.text : enrichSegment(seg.text)))
-    .join("");
+  const visit = (node: MdastNode): void => {
+    if (PROTECTED_NODE_TYPES.has(node.type)) return;
 
-  return { markdown: enriched, crossFilePermalinks };
+    if (node.type === "html") {
+      if (node.value !== undefined) {
+        updateSkippedHtmlTagDepth(node.value, tagDepth);
+      }
+      return;
+    }
+
+    if (node.type === "inlineCode") {
+      if (insideSkippedTag()) return;
+      const pos = nodeOffsets(node);
+      if (pos === null) return;
+      const raw = markdown.slice(pos.start, pos.end);
+      if (
+        raw.length < 2 ||
+        !raw.startsWith("`") ||
+        raw.startsWith("``") ||
+        !raw.endsWith("`") ||
+        raw.endsWith("``")
+      ) {
+        return;
+      }
+      const inner = raw.slice(1, -1);
+      if (inner.includes("\n")) return;
+      const m = BACKTICK_CITATION_RE.exec(inner);
+      if (m === null) return;
+      const rawPath = m[1];
+      const range = parseLineRange(m[2] ?? m[4], m[3] ?? m[5]);
+      if (rawPath === undefined || range === null) return;
+      const resolved = resolveKnownPath(rawPath, index, false);
+      if (resolved === null) return;
+      const url = recordCitation(resolved, range);
+      edits.push({
+        start: pos.start,
+        end: pos.end,
+        replacement: `[\`${inner}\`](${url})`,
+      });
+      return;
+    }
+
+    if (node.type === "text") {
+      if (insideSkippedTag()) return;
+      const pos = nodeOffsets(node);
+      if (pos !== null) scanProseNode(pos);
+      return;
+    }
+
+    if (node.children !== undefined) {
+      for (const child of node.children) {
+        visit(child);
+      }
+    }
+  };
+
+  visit(parseGfmAst(markdown));
+
+  return {
+    markdown: applyEdits(markdown, edits),
+    crossFilePermalinks,
+  };
 }
 
 /**
@@ -780,20 +758,38 @@ function chooseBacktickFence(content: string): string {
 }
 
 function stripEmbeddedBlocksFromBody(body: string): string {
-  const withoutDetails = body.replace(/<details>[\s\S]*?<\/details>/gi, "");
-  const segments = splitFencedCodeBlocks(withoutDetails);
-  const kept: string[] = [];
-  for (const seg of segments) {
-    if (seg.fenced) {
-      const firstLine = seg.text.split(/\r?\n/, 1)[0] ?? "";
-      if (/^[ ]{0,3}(?:`{3,}|~{3,})\s*suggestion\b/i.test(firstLine)) {
-        continue;
+  const tree = parseGfmAst(body);
+  const ranges: OffsetRange[] = [];
+
+  const collect = (node: MdastNode): void => {
+    if (node.type === "code") {
+      if (node.lang?.toLowerCase() === "suggestion") {
+        const pos = nodeOffsets(node);
+        if (pos !== null) ranges.push(expandBlockRemovalRange(body, pos));
       }
+      return;
     }
-    kept.push(seg.text);
-  }
-  return kept
-    .join("")
+    if (node.type === "inlineCode" || node.children === undefined) return;
+
+    const detailsRanges: OffsetRange[] = [];
+    findDetailsRangesInSiblings(node.children, body, null, detailsRanges);
+    for (const range of detailsRanges) {
+      ranges.push(expandBlockRemovalRange(body, range));
+    }
+    for (const child of node.children) {
+      collect(child);
+    }
+  };
+
+  collect(tree);
+  const edits: TextEdit[] = ranges.map((range) => ({
+    start: range.start,
+    end: range.end,
+    replacement: "",
+  }));
+
+  return applyEdits(body, edits)
+    .replace(/\r?\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -828,7 +824,9 @@ export function formatAiAgentPromptDrawer(input: AiAgentPromptInput): string {
   if (title.length > 0) headerLines.push(`Issue: ${title}`);
 
   const cleanedBody = truncateText(
-    stripLoupeMarkers(stripEmbeddedBlocksFromBody(input.body))
+    stripLoupeMarkers(
+      stripEmbeddedBlocksFromBody(stripLoupeMarkers(input.body)),
+    )
       .replace(/[ \t]+$/gm, "")
       .replace(/\n{3,}/g, "\n\n")
       .trim(),
