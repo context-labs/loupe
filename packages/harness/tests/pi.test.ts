@@ -348,6 +348,22 @@ describe("pi-tools path jail security", () => {
     } as never);
     expect(editGit?.isError).toBe(true);
     expect(toolText(editGit)).toMatch(/\.git/i);
+
+    const gitTool = tools.find((t) => t.name === "git_inspect");
+    const blameContents = await gitTool?.execute("c5", {
+      subcommand: "blame",
+      args: ["--contents=/etc/passwd", "HEAD"],
+      paths: ["README.md"],
+    } as never);
+    expect(blameContents?.isError).toBe(true);
+    expect(toolText(blameContents)).toMatch(/disallowed git flag/i);
+
+    const diffOrderFile = await gitTool?.execute("c6", {
+      subcommand: "diff",
+      args: ["-O/etc/passwd"],
+    } as never);
+    expect(diffOrderFile?.isError).toBe(true);
+    expect(toolText(diffOrderFile)).toMatch(/disallowed git flag/i);
   });
 });
 
