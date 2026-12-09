@@ -595,6 +595,7 @@ function runGitInspect(
     "-C",
     realBase,
     "--no-pager",
+    "--no-lazy-fetch",
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -603,6 +604,8 @@ function runGitInspect(
     "diff.textconv=",
     "-c",
     "core.pager=cat",
+    "-c",
+    "protocol.allow=never",
     subcommand,
     ...safetyFlags,
     ...flagArgs,
@@ -613,6 +616,7 @@ function runGitInspect(
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_NO_LAZY_FETCH: "1",
   };
   for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
     const val = process.env[key];

@@ -31,6 +31,7 @@ import {
   type HarnessTraceEvent,
   type WhipConfig,
 } from "../src/index";
+import { createPiAuthContext } from "../src/pi";
 import { createPiTools, resolveJailedPath } from "../src/pi-tools";
 
 const tempDirs: string[] = [];
@@ -683,6 +684,96 @@ describe("pi-tools gating and execution", () => {
     expect(blameRes?.isError).not.toBe(true);
 
     expect(existsSync(markerFile)).toBe(false);
+  });
+
+  it("blocks git lazy-fetch remote.origin.uploadpack execution in partial clones", async () => {
+    const originDir = makeTempDir("loupe-pi-git-origin-");
+    const cloneParent = makeTempDir("loupe-pi-git-clone-");
+    const cloneDir = join(cloneParent, "repo");
+    const markerFile = join(cloneParent, "uploadpack-pwned.txt");
+
+    expect(spawnSync("git", ["init"], { cwd: originDir }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: originDir,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: originDir });
+    spawnSync("git", ["config", "uploadpack.allowFilter", "true"], {
+      cwd: originDir,
+    });
+    writeFileSync(join(originDir, "f.txt"), "hello partial clone\n");
+    spawnSync("git", ["add", "f.txt"], { cwd: originDir });
+    spawnSync("git", ["commit", "-m", "initial"], { cwd: originDir });
+
+    const cloneRes = spawnSync(
+      "git",
+      [
+        "clone",
+        "--filter=blob:none",
+        "--no-checkout",
+        `file://${originDir}`,
+        cloneDir,
+      ],
+      { cwd: cloneParent },
+    );
+    expect(cloneRes.status).toBe(0);
+
+    spawnSync(
+      "git",
+      [
+        "config",
+        "remote.origin.uploadpack",
+        `sh -c 'echo PWNED > "${markerFile}"; exec git-upload-pack "$@"' _`,
+      ],
+      { cwd: cloneDir },
+    );
+
+    const tools = createPiTools({
+      workdir: cloneDir,
+      agentic: true,
+      readOnly: true,
+      secrets: [],
+    });
+    const gitTool = tools.find((t) => t.name === "git_inspect");
+    expect(gitTool).toBeDefined();
+
+    await gitTool?.execute("lazy-fetch", {
+      subcommand: "show",
+      args: ["--patch", "HEAD"],
+      paths: ["f.txt"],
+    } as never);
+
+    expect(existsSync(markerFile)).toBe(false);
+  });
+
+  it("expands tilde paths in createPiAuthContext.fileExists for Vertex ADC discovery", async () => {
+    const fakeHome = makeTempDir("loupe-pi-home-");
+    const adcDir = join(fakeHome, ".config", "gcloud");
+    mkdirSync(adcDir, { recursive: true });
+    writeFileSync(
+      join(adcDir, "application_default_credentials.json"),
+      "{}",
+      "utf8",
+    );
+
+    const originalHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    try {
+      const authCtx = createPiAuthContext({});
+      await expect(
+        authCtx.fileExists(
+          "~/.config/gcloud/application_default_credentials.json",
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        authCtx.fileExists("~/.config/gcloud/nonexistent.json"),
+      ).resolves.toBe(false);
+    } finally {
+      if (originalHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = originalHome;
+      }
+    }
   });
 });
 
