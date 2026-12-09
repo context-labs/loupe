@@ -12,7 +12,7 @@ inputs:
   # .loupe.json wins; set an input here only to override the file. Built-in
   # fallbacks (whip / moonshotai/kimi-k3.1-pro / harness-default effort / chill / UTC) apply when neither is set.
   harness:
-    description: "Which agent CLI to review with (whip, claude, codex). Overrides .loupe.json; default whip."
+    description: "Which agent harness to review with (whip, pi, claude, codex). Overrides .loupe.json; default whip."
     required: false
     default: ""
   model:

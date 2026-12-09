@@ -30,9 +30,15 @@ const regexPatternSchema = z
  * optional model/reasoning overrides — so a repo can run, say, a bug-hunting
  * reviewer over source and a migration-risk reviewer over SQL in one pass.
  */
+export type ReviewerHarness = "whip" | "pi" | "claude" | "codex";
+
+const reviewerHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
+
 const reviewerSchema = z
   .object({
     name: z.string().min(1),
+    /** Optional harness override for this reviewer (falls back to top-level harness). */
+    harness: reviewerHarnessSchema.optional(),
     /** Inline reviewer guidance, or... */
     prompt: z.string().optional(),
     /** ...a path to a guidance file, relative to the config file. */
@@ -311,6 +317,7 @@ export function loadSettings(
 
 export type Reviewer = {
   readonly name: string;
+  readonly harness?: ReviewerHarness;
   readonly guidance?: string;
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
@@ -392,6 +399,7 @@ export function loadReviewers(configPath: string): Reviewer[] {
     }
     return {
       name: r.name,
+      harness: r.harness,
       guidance:
         r.prompt ??
         // promptFile comes from the reviewed PR's config, so contain it to the

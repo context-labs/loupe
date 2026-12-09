@@ -899,6 +899,35 @@ describe("runReviews streamingPublication mode", () => {
     expect(producedCalls[0]?.input.precedentsText).toBeUndefined();
     expect(producedCalls[0]?.input.incidentMemoryText).toBeUndefined();
   });
+
+  it("threads per-reviewer harness overrides and falls back to top-level harnessName", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-harness-"));
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        reviewers: [
+          { name: "default-r", prompt: "a" },
+          { name: "pi-r", prompt: "b", harness: "pi" },
+        ],
+      }),
+    );
+
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      harnessName: "whip",
+      workdir: dir,
+    };
+
+    await runReviews(cfg, logger as any);
+    expect(producedCalls).toHaveLength(2);
+    const byName = new Map(
+      producedCalls.map((c) => [c.input.reviewerName, c.input.harnessName]),
+    );
+    expect(byName.get("default-r")).toBe("whip");
+    expect(byName.get("pi-r")).toBe("pi");
+  });
 });
 
 const diagnostics = {

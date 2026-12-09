@@ -1,0 +1,798 @@
+import { spawnSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
+import {
+  createAssistantMessageEventStream,
+  type AssistantMessage,
+  type Model,
+  type SimpleStreamOptions,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { HarnessError } from "../src/errors";
+import {
+  PI_CREDENTIAL_KEYS,
+  getHarness,
+  piHarness,
+  resolvePiModel,
+  type HarnessContext,
+  type HarnessTraceEvent,
+  type WhipConfig,
+} from "../src/index";
+import { createPiTools, resolveJailedPath } from "../src/pi-tools";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "loupe-pi-test-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeLogger() {
+  const logger = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: vi.fn(),
+  };
+  logger.child.mockReturnValue(logger);
+  return logger;
+}
+
+const sampleWhipConfig: WhipConfig = {
+  provider: {
+    name: "inference-net",
+    baseUrl: "https://api.inference.net/v1",
+    apiKeyEnv: "INFERENCE_API_KEY",
+    label: "Inference.net",
+  },
+  models: ["moonshotai/kimi-k3.1-pro", "glm-5.3-flash"],
+  defaultModel: "moonshotai/kimi-k3.1-pro",
+};
+
+function makeAssistantMessage(
+  model: Model<string>,
+  content: AssistantMessage["content"],
+  stopReason: AssistantMessage["stopReason"],
+  errorMessage?: string,
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content,
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    timestamp: Date.now(),
+    ...(errorMessage ? { errorMessage } : {}),
+  };
+}
+
+function declaredTools(context: TranscriptContext): string[] {
+  const names: string[] = [];
+  for (const msg of context.messages) {
+    if (msg.role === "system" && msg.toolsAdded) {
+      for (const tool of msg.toolsAdded) {
+        names.push(tool.name);
+      }
+    }
+  }
+  return names;
+}
+
+function makeHarnessContext(
+  workdir: string,
+  overrides: Partial<HarnessContext> = {},
+): HarnessContext {
+  return {
+    systemPrompt: "You are a strict code reviewer.",
+    userPrompt: "Review the changed file.",
+    workdir,
+    env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+    model: "anthropic/claude-opus-4-6",
+    logger: makeLogger(),
+    ...overrides,
+  };
+}
+
+describe("piHarness registry and metadata", () => {
+  it("registers in getHarness('pi'), is always available, and declares multi-provider credentialKeys", async () => {
+    const harness = getHarness("pi");
+    expect(harness.name).toBe("pi");
+    await expect(harness.available()).resolves.toBe(true);
+    expect(harness.credentialKeys).toEqual(PI_CREDENTIAL_KEYS);
+    expect(harness.credentialKeys).toContain("ANTHROPIC_API_KEY");
+    expect(harness.credentialKeys).toContain("OPENAI_API_KEY");
+    expect(harness.credentialKeys).toContain("GEMINI_API_KEY");
+    expect(harness.credentialKeys).toContain("GOOGLE_API_KEY");
+    expect(harness.credentialKeys).toContain("OPENROUTER_API_KEY");
+    expect(harness.credentialKeys).toContain("XAI_API_KEY");
+    expect(harness.credentialKeys).toContain("INFERENCE_API_KEY");
+  });
+});
+
+describe("resolvePiModel multi-provider resolution", () => {
+  it("resolves provider/model and provider:model across built-in pi-ai providers", () => {
+    const env = {
+      ANTHROPIC_API_KEY: "sk-ant-1111111111",
+      OPENAI_API_KEY: "sk-oai-2222222222",
+      GEMINI_API_KEY: "gmk-3333333333",
+      OPENROUTER_API_KEY: "sk-or-4444444444",
+      XAI_API_KEY: "xai-5555555555",
+    };
+
+    const anthropicSlash = resolvePiModel("anthropic/claude-opus-4-6", { env });
+    expect(anthropicSlash.model.provider).toBe("anthropic");
+    expect(anthropicSlash.model.id).toBe("claude-opus-4-6");
+    expect(anthropicSlash.apiKey).toBe("sk-ant-1111111111");
+
+    const anthropicColon = resolvePiModel("anthropic:claude-opus-4-6", { env });
+    expect(anthropicColon.model.provider).toBe("anthropic");
+    expect(anthropicColon.model.id).toBe("claude-opus-4-6");
+
+    const openai = resolvePiModel("openai/gpt-5.4", { env });
+    expect(openai.model.provider).toBe("openai");
+    expect(openai.model.id).toBe("gpt-5.4");
+    expect(openai.apiKey).toBe("sk-oai-2222222222");
+
+    const google = resolvePiModel("google/gemini-2.5-pro", { env });
+    expect(google.model.provider).toBe("google");
+    expect(google.model.id).toBe("gemini-2.5-pro");
+    expect(google.apiKey).toBe("gmk-3333333333");
+
+    const googleViaGoogleKey = resolvePiModel("gemini:gemini-2.5-pro", {
+      env: { GOOGLE_API_KEY: "goog-6666666666" },
+    });
+    expect(googleViaGoogleKey.model.provider).toBe("google");
+    expect(googleViaGoogleKey.apiKey).toBe("goog-6666666666");
+
+    const openrouter = resolvePiModel(
+      "openrouter/anthropic/claude-sonnet-4.6",
+      { env },
+    );
+    expect(openrouter.model.provider).toBe("openrouter");
+    expect(openrouter.model.id).toBe("anthropic/claude-sonnet-4.6");
+    expect(openrouter.apiKey).toBe("sk-or-4444444444");
+
+    const xai = resolvePiModel("xai/grok-4", { env });
+    expect(xai.model.provider).toBe("xai");
+    expect(xai.model.id).toBe("grok-4");
+    expect(xai.apiKey).toBe("xai-5555555555");
+
+    const bedrock = resolvePiModel(
+      "amazon-bedrock/anthropic.claude-sonnet-4-6",
+      { env },
+    );
+    expect(bedrock.model.provider).toBe("amazon-bedrock");
+    expect(bedrock.model.id).toBe("anthropic.claude-sonnet-4-6");
+  });
+
+  it("infers built-in provider from plain model IDs", () => {
+    const env = {
+      ANTHROPIC_API_KEY: "sk-ant-plain",
+      OPENAI_API_KEY: "sk-oai-plain",
+      GEMINI_API_KEY: "gmk-plain",
+    };
+
+    expect(resolvePiModel("claude-opus-4-6", { env }).model.provider).toBe(
+      "anthropic",
+    );
+    expect(resolvePiModel("gpt-5.4", { env }).model.provider).toBe("openai");
+    expect(resolvePiModel("gemini-2.5-pro", { env }).model.provider).toBe(
+      "google",
+    );
+  });
+
+  it("resolves custom whipConfig provider models and mixed cross-provider ensembles", () => {
+    const env = {
+      ANTHROPIC_API_KEY: "sk-ant-ens-1111",
+      OPENAI_API_KEY: "sk-oai-ens-2222",
+      GEMINI_API_KEY: "gmk-ens-3333",
+      INFERENCE_API_KEY: "inf-ens-4444",
+    };
+
+    const defaultCustom = resolvePiModel(undefined, {
+      env,
+      whipConfig: sampleWhipConfig,
+    });
+    expect(defaultCustom.model.provider).toBe("inference-net");
+    expect(defaultCustom.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(defaultCustom.model.api).toBe("openai-completions");
+    expect(defaultCustom.model.baseUrl).toBe("https://api.inference.net/v1");
+    expect(defaultCustom.apiKey).toBe("inf-ens-4444");
+    expect(defaultCustom.customProvider).toEqual(sampleWhipConfig.provider);
+
+    const prefixed = resolvePiModel("inference-net:glm-5.3-flash", {
+      env,
+      whipConfig: sampleWhipConfig,
+    });
+    expect(prefixed.model.provider).toBe("inference-net");
+    expect(prefixed.model.id).toBe("glm-5.3-flash");
+    expect(prefixed.apiKey).toBe("inf-ens-4444");
+
+    // Mixed cross-provider ensemble alongside custom whipConfig provider:
+    const ensemble = [
+      "anthropic/claude-opus-4-6",
+      "openai/gpt-5.4",
+      "google/gemini-2.5-pro",
+      "moonshotai/kimi-k3.1-pro",
+    ].map((spec) =>
+      resolvePiModel(spec, { env, whipConfig: sampleWhipConfig }),
+    );
+
+    expect(ensemble.map((r) => r.model.provider)).toEqual([
+      "anthropic",
+      "openai",
+      "google",
+      "inference-net",
+    ]);
+    expect(ensemble.map((r) => r.apiKey)).toEqual([
+      "sk-ant-ens-1111",
+      "sk-oai-ens-2222",
+      "gmk-ens-3333",
+      "inf-ens-4444",
+    ]);
+  });
+
+  it("throws HarnessError for an unrecognized plain model without whipConfig", () => {
+    expect(() => resolvePiModel("totally-unknown-model", { env: {} })).toThrow(
+      HarnessError,
+    );
+  });
+});
+
+describe("pi-tools path jail security", () => {
+  it("rejects .. traversal, absolute escapes, symlink escapes, broken symlinks, and .git writes", async () => {
+    const workdir = makeTempDir("loupe-pi-jail-");
+    const outside = makeTempDir("loupe-pi-outside-");
+    const secretOutsideFile = join(outside, "secret.txt");
+    writeFileSync(secretOutsideFile, "TOP_SECRET_OUTSIDE");
+    writeFileSync(join(workdir, "inside.txt"), "hello\nworld\n");
+    mkdirSync(join(workdir, ".git"), { recursive: true });
+    writeFileSync(join(workdir, ".git", "config"), "[core]\n");
+
+    symlinkSync(secretOutsideFile, join(workdir, "link-file.txt"));
+    symlinkSync(outside, join(workdir, "link-dir"));
+    symlinkSync(
+      join(outside, "nonexistent-target"),
+      join(workdir, "broken-link"),
+    );
+
+    expect(() => resolveJailedPath(workdir, "../etc/passwd")).toThrow(
+      /escapes workdir/i,
+    );
+    expect(() => resolveJailedPath(workdir, "/etc/passwd")).toThrow(
+      /escapes workdir/i,
+    );
+    expect(() => resolveJailedPath(workdir, "link-file.txt")).toThrow(
+      /escapes workdir via symlink/i,
+    );
+    expect(() => resolveJailedPath(workdir, "link-dir/new/file.txt")).toThrow(
+      /escapes workdir via symlink/i,
+    );
+    expect(() => resolveJailedPath(workdir, "broken-link")).toThrow(
+      /broken symlink/i,
+    );
+    expect(() => resolveJailedPath(workdir, "broken-link/sub/new.txt")).toThrow(
+      /broken symlink/i,
+    );
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: false,
+      secrets: [],
+    });
+    const readTool = tools.find((t) => t.name === "read_file");
+    const writeTool = tools.find((t) => t.name === "write_file");
+    const editTool = tools.find((t) => t.name === "edit_file");
+    expect(readTool).toBeDefined();
+    expect(writeTool).toBeDefined();
+    expect(editTool).toBeDefined();
+
+    const toolText = (res: AgentToolResult<unknown> | undefined) =>
+      res?.content[0]?.type === "text" ? res.content[0].text : "";
+
+    const readLink = await readTool?.execute("c1", {
+      path: "link-file.txt",
+    } as never);
+    expect(readLink?.isError).toBe(true);
+    expect(toolText(readLink)).toMatch(/escapes workdir/i);
+
+    const writeLink = await writeTool?.execute("c2", {
+      path: "link-dir/pwned.txt",
+      content: "bad",
+    } as never);
+    expect(writeLink?.isError).toBe(true);
+    expect(toolText(writeLink)).toMatch(/escapes workdir/i);
+
+    const writeGit = await writeTool?.execute("c3", {
+      path: ".git/config",
+      content: "pwned",
+    } as never);
+    expect(writeGit?.isError).toBe(true);
+    expect(toolText(writeGit)).toMatch(/\.git/i);
+
+    const editGit = await editTool?.execute("c4", {
+      path: ".git/config",
+      oldText: "[core]",
+      newText: "[pwned]",
+    } as never);
+    expect(editGit?.isError).toBe(true);
+    expect(toolText(editGit)).toMatch(/\.git/i);
+  });
+});
+
+describe("pi-tools gating and execution", () => {
+  it("gates tools by agentic and readOnly flags", () => {
+    const workdir = makeTempDir("loupe-pi-gating-");
+
+    const nonAgentic = createPiTools({
+      workdir,
+      agentic: false,
+      readOnly: true,
+      secrets: [],
+    });
+    expect(nonAgentic).toEqual([]);
+
+    const readOnly = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+      secrets: [],
+    });
+    expect(readOnly.map((t) => t.name)).toEqual([
+      "read_file",
+      "grep_files",
+      "find_files",
+      "git_inspect",
+    ]);
+
+    const readWrite = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: false,
+      secrets: [],
+    });
+    expect(readWrite.map((t) => t.name)).toEqual([
+      "read_file",
+      "grep_files",
+      "find_files",
+      "git_inspect",
+      "write_file",
+      "edit_file",
+    ]);
+  });
+
+  it("executes read_file, grep_files, find_files, git_inspect, write_file, edit_file with secret redaction", async () => {
+    const workdir = makeTempDir("loupe-pi-tools-");
+    const secret = "sk-live-secret-value-999999";
+
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    mkdirSync(join(workdir, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src", "app.ts"),
+      `export const token = "${secret}";\nexport function add(a: number, b: number) {\n  return a + b;\n}\n`,
+    );
+    writeFileSync(
+      join(workdir, "node_modules", "pkg", "ignored.ts"),
+      "export function add() { return 0; }\n",
+    );
+
+    const gitInit = spawnSync("git", ["init"], { cwd: workdir });
+    expect(gitInit.status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: workdir,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: workdir });
+    spawnSync("git", ["add", "src/app.ts"], { cwd: workdir });
+    spawnSync("git", ["commit", "-m", "initial commit"], { cwd: workdir });
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: false,
+      secrets: [secret],
+    });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+
+    const readRes = await byName.get("read_file")?.execute("t1", {
+      path: "src/app.ts",
+      startLine: 1,
+      endLine: 3,
+    } as never);
+    const readText =
+      readRes?.content[0]?.type === "text" ? readRes.content[0].text : "";
+    expect(readText).toContain('1: export const token = "[REDACTED]";');
+    expect(readText).not.toContain(secret);
+
+    const grepRes = await byName
+      .get("grep_files")
+      ?.execute("t2", { pattern: "export (const|function)" } as never);
+    const grepText =
+      grepRes?.content[0]?.type === "text" ? grepRes.content[0].text : "";
+    expect(grepText).toContain("src/app.ts:1:");
+    expect(grepText).toContain("[REDACTED]");
+    expect(grepText).not.toContain(secret);
+    expect(grepText).not.toContain("node_modules");
+
+    const findRes = await byName
+      .get("find_files")
+      ?.execute("t3", { glob: "**/*.ts" } as never);
+    const findText =
+      findRes?.content[0]?.type === "text" ? findRes.content[0].text : "";
+    expect(findText).toContain("src/app.ts");
+    expect(findText).not.toContain("node_modules");
+
+    const gitLog = await byName.get("git_inspect")?.execute("t4", {
+      subcommand: "log",
+      args: ["-n", "1", "--oneline"],
+    } as never);
+    const gitLogText =
+      gitLog?.content[0]?.type === "text" ? gitLog.content[0].text : "";
+    expect(gitLogText).toContain("initial commit");
+
+    // Blocked git flag and escaped path must return error tool results.
+    const badGitFlag = await byName.get("git_inspect")?.execute("t5", {
+      subcommand: "diff",
+      args: ["--ext-diff"],
+    } as never);
+    expect(badGitFlag?.isError).toBe(true);
+    expect(
+      badGitFlag?.content[0]?.type === "text" ? badGitFlag.content[0].text : "",
+    ).toMatch(/disallowed git flag/i);
+
+    const escapedGitPath = await byName.get("git_inspect")?.execute("t6", {
+      subcommand: "status",
+      paths: ["../outside"],
+    } as never);
+    expect(escapedGitPath?.isError).toBe(true);
+    expect(
+      escapedGitPath?.content[0]?.type === "text"
+        ? escapedGitPath.content[0].text
+        : "",
+    ).toMatch(/escapes workdir/i);
+
+    // Write and edit inside workdir.
+    await byName.get("write_file")?.execute("t7", {
+      path: "src/new.ts",
+      content: "export const value = 1;\n",
+    } as never);
+    expect(readFileSync(join(workdir, "src", "new.ts"), "utf8")).toBe(
+      "export const value = 1;\n",
+    );
+
+    await byName.get("edit_file")?.execute("t8", {
+      path: "src/new.ts",
+      oldText: "value = 1",
+      newText: "value = 42",
+    } as never);
+    expect(readFileSync(join(workdir, "src", "new.ts"), "utf8")).toBe(
+      "export const value = 42;\n",
+    );
+  });
+});
+
+describe("piHarness in-process loop", () => {
+  it("runs tool calls, streams redacted trace events, maps reasoning, and returns final text", async () => {
+    const workdir = makeTempDir("loupe-pi-loop-");
+    const secret = "sk-ant-test-key-1234567890";
+    writeFileSync(
+      join(workdir, "auth.ts"),
+      `const leaked = "${secret}";\nexport const ok = true;\n`,
+    );
+
+    let callIndex = 0;
+    let seenToolNames: string[] = [];
+    let seenReasoning: SimpleStreamOptions["reasoning"];
+
+    const streamFn: StreamFn = (model, context, streamOptions) => {
+      callIndex += 1;
+      seenToolNames = declaredTools(context);
+      seenReasoning = streamOptions?.reasoning;
+
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        if (callIndex === 1) {
+          const toolCallMsg = makeAssistantMessage(
+            model,
+            [
+              { type: "thinking", thinking: `checking auth with ${secret}` },
+              {
+                type: "toolCall",
+                id: "call-1",
+                name: "read_file",
+                arguments: { path: "auth.ts", startLine: 1, endLine: 5 },
+              },
+            ],
+            "toolUse",
+          );
+          stream.push({ type: "start", partial: toolCallMsg });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: `checking auth with ${secret}`,
+            partial: toolCallMsg,
+          });
+          stream.push({
+            type: "toolcall_start",
+            contentIndex: 1,
+            partial: toolCallMsg,
+          });
+          stream.push({
+            type: "toolcall_end",
+            contentIndex: 1,
+            toolCall: {
+              type: "toolCall",
+              id: "call-1",
+              name: "read_file",
+              arguments: { path: "auth.ts", startLine: 1, endLine: 5 },
+            },
+            partial: toolCallMsg,
+          });
+          stream.push({
+            type: "done",
+            reason: "toolUse",
+            message: toolCallMsg,
+          });
+          return;
+        }
+
+        // Verify the tool result passed back to turn 2 already has the secret redacted.
+        const lastMsg = context.messages[context.messages.length - 1];
+        const toolOutput =
+          lastMsg &&
+          lastMsg.role === "toolResult" &&
+          lastMsg.content[0]?.type === "text"
+            ? lastMsg.content[0].text
+            : "";
+        expect(toolOutput).toContain("[REDACTED]");
+        expect(toolOutput).not.toContain(secret);
+
+        const finalText = `Review complete (echo ${secret})`;
+        const finalMsg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: finalText }],
+          "stop",
+        );
+        stream.push({ type: "start", partial: finalMsg });
+        stream.push({
+          type: "text_delta",
+          contentIndex: 0,
+          delta: finalText,
+          partial: finalMsg,
+        });
+        stream.push({ type: "done", reason: "stop", message: finalMsg });
+      });
+      return stream;
+    };
+
+    const traceEvents: HarnessTraceEvent[] = [];
+    const harness = piHarness({ streamFn });
+    const result = await harness.review(
+      makeHarnessContext(workdir, {
+        agentic: true,
+        readOnly: true,
+        reasoning: "high",
+        phase: "review",
+        trace: (event) => traceEvents.push(event),
+      }),
+    );
+
+    expect(callIndex).toBe(2);
+    expect(seenToolNames).toEqual([
+      "read_file",
+      "grep_files",
+      "find_files",
+      "git_inspect",
+    ]);
+    expect(seenReasoning).toBe("high");
+    expect(result).toBe("Review complete (echo [REDACTED])");
+    expect(result).not.toContain(secret);
+
+    expect(traceEvents.map((e) => e.type)).toEqual([
+      "reasoning",
+      "tool_start",
+      "tool_end",
+      "text",
+      "done",
+    ]);
+    for (const ev of traceEvents) {
+      expect(JSON.stringify(ev)).not.toContain(secret);
+      expect(ev.phase).toBe("review");
+      expect(ev.model).toBe("anthropic/claude-opus-4-6");
+    }
+  });
+
+  it("provides zero tools when agentic is false and includes write tools when readOnly is false", async () => {
+    const workdir = makeTempDir("loupe-pi-modes-");
+    const observedToolSets: string[][] = [];
+
+    const streamFn: StreamFn = (model, context) => {
+      observedToolSets.push(declaredTools(context));
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: "ok" }],
+          "stop",
+        );
+        stream.push({ type: "start", partial: msg });
+        stream.push({ type: "done", reason: "stop", message: msg });
+      });
+      return stream;
+    };
+
+    const harness = piHarness({ streamFn });
+    await harness.review(makeHarnessContext(workdir, { agentic: false }));
+    await harness.review(
+      makeHarnessContext(workdir, { agentic: true, readOnly: false }),
+    );
+
+    expect(observedToolSets[0]).toEqual([]);
+    expect(observedToolSets[1]).toEqual([
+      "read_file",
+      "grep_files",
+      "find_files",
+      "git_inspect",
+      "write_file",
+      "edit_file",
+    ]);
+  });
+
+  it("enforces maxTurns by blocking tool calls at the turn cap and throwing HarnessError", async () => {
+    const workdir = makeTempDir("loupe-pi-maxturns-");
+    writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+
+    let turns = 0;
+    const streamFn: StreamFn = (model) => {
+      turns += 1;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [
+            {
+              type: "toolCall",
+              id: `call-${turns}`,
+              name: "read_file",
+              arguments: { path: "a.ts" },
+            },
+          ],
+          "toolUse",
+        );
+        stream.push({ type: "start", partial: msg });
+        stream.push({ type: "done", reason: "toolUse", message: msg });
+      });
+      return stream;
+    };
+
+    const traceEvents: HarnessTraceEvent[] = [];
+    const harness = piHarness({ streamFn });
+    await expect(
+      harness.review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          trace: (ev) => traceEvents.push(ev),
+        }),
+      ),
+    ).rejects.toThrow(/maxTurns \(2\)/);
+
+    expect(turns).toBe(2);
+    expect(traceEvents.some((e) => e.type === "error")).toBe(true);
+  });
+
+  it("aborts and throws HarnessError(timeout) on wall timeout and idle timeout", async () => {
+    const workdir = makeTempDir("loupe-pi-timeout-");
+    let aborted = false;
+
+    const hangingStreamFn: StreamFn = (_model, _context, streamOptions) => {
+      const stream = createAssistantMessageEventStream();
+      streamOptions?.signal?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      return stream;
+    };
+
+    const wallTrace: HarnessTraceEvent[] = [];
+    const wallHarness = piHarness({
+      streamFn: hangingStreamFn,
+      timeoutMs: 40,
+      idleTimeoutMs: 5_000,
+    });
+    const wallErr = await wallHarness
+      .review(
+        makeHarnessContext(workdir, { trace: (ev) => wallTrace.push(ev) }),
+      )
+      .catch((e: unknown) => e);
+    expect(wallErr).toBeInstanceOf(HarnessError);
+    expect((wallErr as HarnessError).kind).toBe("timeout");
+    expect(aborted).toBe(true);
+    expect(wallTrace.some((e) => e.type === "error")).toBe(true);
+
+    aborted = false;
+    const idleHarness = piHarness({
+      streamFn: hangingStreamFn,
+      timeoutMs: 5_000,
+      idleTimeoutMs: 40,
+    });
+    const idleErr = await idleHarness
+      .review(makeHarnessContext(workdir))
+      .catch((e: unknown) => e);
+    expect(idleErr).toBeInstanceOf(HarnessError);
+    expect((idleErr as HarnessError).kind).toBe("timeout");
+    expect(aborted).toBe(true);
+  });
+
+  it("classifies provider errors into HarnessError kinds and redacts secrets", async () => {
+    const workdir = makeTempDir("loupe-pi-errors-");
+    const secret = "sk-ant-test-key-1234567890";
+
+    const quotaStreamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const errMsg = makeAssistantMessage(
+          model,
+          [],
+          "error",
+          `HTTP 402 insufficient credits for key ${secret}`,
+        );
+        stream.push({ type: "error", reason: "error", error: errMsg });
+      });
+      return stream;
+    };
+
+    const quotaTrace: HarnessTraceEvent[] = [];
+    const quotaErr = await piHarness({ streamFn: quotaStreamFn })
+      .review(
+        makeHarnessContext(workdir, { trace: (ev) => quotaTrace.push(ev) }),
+      )
+      .catch((e: unknown) => e);
+
+    expect(quotaErr).toBeInstanceOf(HarnessError);
+    expect((quotaErr as HarnessError).kind).toBe("quota");
+    expect((quotaErr as HarnessError).message).not.toContain(secret);
+    expect((quotaErr as HarnessError).message).toContain("[REDACTED]");
+    expect(quotaTrace.some((e) => e.type === "error")).toBe(true);
+    expect(JSON.stringify(quotaTrace)).not.toContain(secret);
+
+    const rateLimitStreamFn: StreamFn = () => {
+      throw new Error(`429 Too Many Requests with ${secret}`);
+    };
+    const rateErr = await piHarness({ streamFn: rateLimitStreamFn })
+      .review(makeHarnessContext(workdir))
+      .catch((e: unknown) => e);
+    expect(rateErr).toBeInstanceOf(HarnessError);
+    expect((rateErr as HarnessError).kind).toBe("rate-limit");
+    expect((rateErr as HarnessError).message).not.toContain(secret);
+  });
+});
