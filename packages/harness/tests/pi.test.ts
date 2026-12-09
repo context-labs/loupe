@@ -1063,4 +1063,69 @@ describe("piHarness in-process loop", () => {
       editRes.content[0]?.type === "text" ? editRes.content[0].text : "";
     expect(editText).toContain("escapes workdir");
   });
+
+  it("rejects oversized files in read_file before buffering while allowing large external diffs", async () => {
+    const workdir = makeTempDir("loupe-pi-oversize-");
+    const externalDir = makeTempDir("loupe-pi-oversize-ext-");
+    const hugeRepoFile = join(workdir, "huge.txt");
+    const largeDiffFile = join(externalDir, "pr.diff");
+    const over2MiB = `${"a".repeat(1023)}\n`.repeat(2100);
+    writeFileSync(hugeRepoFile, over2MiB, "utf8");
+    writeFileSync(largeDiffFile, over2MiB, "utf8");
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+      allowedReadPaths: [largeDiffFile],
+    });
+    const readTool = tools.find((t) => t.name === "read_file");
+    expect(readTool).toBeDefined();
+
+    const repoRes = await readTool?.execute("big-repo", { path: "huge.txt" });
+    expect(repoRes?.isError).toBe(true);
+    expect(
+      repoRes?.content[0]?.type === "text" ? repoRes.content[0].text : "",
+    ).toMatch(/too large to read/i);
+
+    const diffRes = await readTool?.execute("big-diff", {
+      path: largeDiffFile,
+      startLine: 1,
+      endLine: 3,
+    });
+    expect(diffRes?.isError).not.toBe(true);
+    expect(
+      diffRes?.content[0]?.type === "text" ? diffRes.content[0].text : "",
+    ).toContain("File: pr.diff (lines 1-3 of");
+  });
+
+  it("fails loudly with HarnessError when assistant finishes with empty text", async () => {
+    const workdir = makeTempDir("loupe-pi-empty-");
+    const events: HarnessTraceEvent[] = [];
+    const streamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "thinking", thinking: "pondering without emitting text" }],
+          "stop",
+        );
+        stream.push({ type: "start", partial: msg });
+        stream.push({ type: "done", reason: "stop", message: msg });
+      });
+      return stream;
+    };
+
+    const harness = piHarness({ streamFn });
+    const ctx = makeHarnessContext(workdir, {
+      trace: (e) => events.push(e),
+    });
+
+    await expect(harness.review(ctx)).rejects.toMatchObject({
+      name: "HarnessError",
+      kind: "unknown",
+    });
+    expect(events.some((e) => e.type === "error")).toBe(true);
+    expect(events.some((e) => e.type === "done")).toBe(false);
+  });
 });

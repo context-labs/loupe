@@ -912,6 +912,16 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             true,
           );
         }
+        const maxFileBytes = external
+          ? MAX_ALLOWED_EXTERNAL_GREP_BYTES
+          : MAX_GREP_FILE_BYTES;
+        if (st.size > maxFileBytes) {
+          return textResult(
+            `File too large to read: ${params.path} (${st.size} bytes; max ${maxFileBytes} bytes)`,
+            secrets,
+            true,
+          );
+        }
         const buf = readFileSync(resolved);
         if (isBinaryBuffer(buf)) {
           return textResult(

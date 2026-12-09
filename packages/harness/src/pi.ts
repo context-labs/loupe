@@ -729,6 +729,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       }
 
       const text = redactSecrets(extractAssistantText(finalAssistant), secrets);
+      if (!text.trim()) {
+        const msg = "pi finished without producing assistant text";
+        emitErrorOnce(msg);
+        throw new HarnessError(msg, "unknown");
+      }
       emit({ type: "done", text });
       return text;
     },
