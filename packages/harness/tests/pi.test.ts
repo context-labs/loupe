@@ -956,21 +956,69 @@ describe("pi-tools gating and execution", () => {
     } as never);
     expect(linkedStatus?.isError).not.toBe(true);
 
-    // Subdirectory workdir fails closed when parent repo sets core.worktree.
+    // Subdirectory workdir fails closed so git_inspect cannot read parent-repo files
+    // via HEAD:<top-file> or unscoped diff/status.
     const subdirGit = createPiTools({
       workdir: subdir,
       agentic: true,
       readOnly: true,
     }).find((t) => t.name === "git_inspect");
     expect(subdirGit).toBeDefined();
-    const subdirErr = await subdirGit?.execute("subdir-wt", {
+    const subdirShow = await subdirGit?.execute("subdir-show", {
+      subcommand: "show",
+      args: ["HEAD:tracked.txt"],
+    } as never);
+    expect(subdirShow?.isError).toBe(true);
+    expect(
+      subdirShow?.content[0]?.type === "text" ? subdirShow.content[0].text : "",
+    ).toMatch(/repository root/i);
+
+    const subdirDiff = await subdirGit?.execute("subdir-diff", {
       subcommand: "diff",
       args: ["--patch"],
     } as never);
-    expect(subdirErr?.isError).toBe(true);
+    expect(subdirDiff?.isError).toBe(true);
     expect(
-      subdirErr?.content[0]?.type === "text" ? subdirErr.content[0].text : "",
-    ).toMatch(/core\.worktree/i);
+      subdirDiff?.content[0]?.type === "text" ? subdirDiff.content[0].text : "",
+    ).toMatch(/repository root/i);
+  });
+
+  it("blocks write_file and edit_file from modifying nested .git metadata paths", async () => {
+    const workdir = makeTempDir("loupe-pi-nested-git-");
+    const nestedGitDir = join(workdir, "nested", ".git");
+    mkdirSync(nestedGitDir, { recursive: true });
+    writeFileSync(join(nestedGitDir, "config"), "[core]\n", "utf8");
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: false,
+    });
+    const writeTool = tools.find((t) => t.name === "write_file");
+    const editTool = tools.find((t) => t.name === "edit_file");
+    expect(writeTool).toBeDefined();
+    expect(editTool).toBeDefined();
+
+    const writeNested = await writeTool?.execute("w-nested-git", {
+      path: "nested/.git/hooks/pre-commit",
+      content: "#!/bin/sh\n",
+    });
+    expect(writeNested?.isError).toBe(true);
+    expect(
+      writeNested?.content[0]?.type === "text"
+        ? writeNested.content[0].text
+        : "",
+    ).toMatch(/Refusing to modify \.git path/i);
+
+    const editNested = await editTool?.execute("e-nested-git", {
+      path: "nested/.git/config",
+      oldText: "[core]",
+      newText: "[core]\n\tfsmonitor = evil",
+    });
+    expect(editNested?.isError).toBe(true);
+    expect(
+      editNested?.content[0]?.type === "text" ? editNested.content[0].text : "",
+    ).toMatch(/Refusing to modify \.git path/i);
   });
 
   it("terminates catastrophic ReDoS patterns in grep_files without hanging the event loop", async () => {
