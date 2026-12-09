@@ -1093,6 +1093,59 @@ describe("pi-tools gating and execution", () => {
     expect(qText).not.toContain("src/alpha.ts");
   });
 
+  it("reports truncation when grep_files reaches the candidate file cap even with zero matches", async () => {
+    const workdir = makeTempDir("loupe-pi-grep-cap-");
+    writeFileSync(join(workdir, "01.txt"), "alpha\n", "utf8");
+    writeFileSync(join(workdir, "02.txt"), "beta\n", "utf8");
+    writeFileSync(join(workdir, "03.txt"), "NEEDLE\n", "utf8");
+
+    const cappedTools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+      maxGrepCandidateFiles: 2,
+    });
+    const cappedGrep = cappedTools.find((t) => t.name === "grep_files");
+    expect(cappedGrep).toBeDefined();
+
+    // Zero matches in the first 2 files still flags truncation clearly.
+    const missRes = await cappedGrep?.execute("cap-miss", {
+      pattern: "NEEDLE",
+    });
+    expect(missRes?.isError).not.toBe(true);
+    const missText =
+      missRes?.content[0]?.type === "text" ? missRes.content[0].text : "";
+    expect(missText).toContain("truncated");
+    expect(missText).toContain("first 2 eligible files");
+
+    // Partial match within the first 2 files also flags that later files were skipped.
+    const hitRes = await cappedGrep?.execute("cap-hit", {
+      pattern: "alpha",
+    });
+    expect(hitRes?.isError).not.toBe(true);
+    const hitText =
+      hitRes?.content[0]?.type === "text" ? hitRes.content[0].text : "";
+    expect(hitText).toContain("01.txt:1:alpha");
+    expect(hitText).toContain(
+      "truncated: searched only the first 2 eligible files",
+    );
+
+    // Exact boundary (3 files with cap=3) does not report false truncation.
+    const exactGrep = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+      maxGrepCandidateFiles: 3,
+    }).find((t) => t.name === "grep_files");
+    const exactRes = await exactGrep?.execute("cap-exact", {
+      pattern: "NEEDLE",
+    });
+    const exactText =
+      exactRes?.content[0]?.type === "text" ? exactRes.content[0].text : "";
+    expect(exactText).toContain("03.txt:1:NEEDLE");
+    expect(exactText).not.toContain("truncated");
+  });
+
   it("pins git_inspect worktree against repository core.worktree escapes in normal, linked, and subdir checkouts", async () => {
     const parent = makeTempDir("loupe-pi-worktree-");
     const repo = join(parent, "repo");
