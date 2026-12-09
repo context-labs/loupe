@@ -19,13 +19,17 @@ export {
 } from "./errors";
 export {
   PI_CREDENTIAL_KEYS,
+  compactPiContext,
+  estimatePiContextTokens,
   piHarness,
   resolvePiModel,
+  type CompactPiContextOptions,
   type PiHarnessOptions,
   type ResolvedPiModel,
 } from "./pi";
 export {
   ALLOWED_GIT_SUBCOMMANDS,
+  clearGitNeutralizerCache,
   createPiTools,
   resolveJailedPath,
   resolveReadablePath,
@@ -33,6 +37,12 @@ export {
   type PiToolList,
 } from "./pi-tools";
 export * from "./trace";
+
+/** Optional per-model context window and output token overrides for custom or newly released models. */
+export type WhipModelOverride = {
+  readonly contextWindow?: number;
+  readonly maxTokens?: number;
+};
 
 /**
  * A whip provider + model catalog, declared in loupe's config so the review
@@ -55,6 +65,14 @@ export type WhipConfig = {
   readonly models: readonly string[];
   /** Default model; defaults to the review's model, else the first in `models`. */
   readonly defaultModel?: string;
+  /** Optional ordered fallback model specs when the primary model fails transiently or hits quota/rate limits. */
+  readonly fallbackModels?: readonly string[];
+  /** Optional per-model contextWindow and maxTokens overrides keyed by model id or provider/model. */
+  readonly modelOverrides?: Readonly<Record<string, WhipModelOverride>>;
+  /** Optional default contextWindow override for custom models under this provider. */
+  readonly contextWindow?: number;
+  /** Optional default maxTokens override for custom models under this provider. */
+  readonly maxTokens?: number;
 };
 
 /**
@@ -66,11 +84,16 @@ export type WhipConfig = {
 /** Reasoning effort passed to the harness natively (whip defaultEffort, claude --effort, codex model_reasoning_effort). */
 export type ReasoningEffort = "low" | "medium" | "high";
 
+/** Prompt-cache retention tier forwarded to providers that support it. */
+export type PromptCacheRetention = "none" | "short" | "long";
+
 export type HarnessContext = {
   readonly systemPrompt: string;
   readonly userPrompt: string;
   /** Model id, harness-specific (e.g. "moonshotai/kimi-k3.1-pro", "claude-opus-4-8"). */
   readonly model?: string;
+  /** Optional fallback model specs tried in order when the primary model fails. */
+  readonly fallbackModels?: readonly string[];
   /** Allow the agent to use tools and explore the checkout (vs diff-only). */
   readonly agentic?: boolean;
   /**
@@ -99,6 +122,8 @@ export type HarnessContext = {
   /** Stable prompt-cache key (e.g. repo/reviewer) so the provider reuses the
    * cached system prefix across runs. Passed to whip as -cache-key. */
   readonly cacheKey?: string;
+  /** Explicit prompt-cache retention preference for supported harnesses (e.g. pi). */
+  readonly cacheRetention?: PromptCacheRetention;
   /**
    * Optional trace sink. When supplied, every harness event (reasoning deltas,
    * text, tool_start/tool_end, done/error) is normalized and emitted here so a

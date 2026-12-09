@@ -129,6 +129,11 @@ const reviewerSchema = z
     message: "reviewer has both prompt and promptFile; use one",
   });
 
+const whipModelOverrideSchema = z.object({
+  contextWindow: z.number().int().positive().optional(),
+  maxTokens: z.number().int().positive().optional(),
+});
+
 /** whip provider + model panel, so the review workflow needn't hand-write
  * ~/.whip/config.json in a CI step. loupe materializes it into a throwaway
  * WHIP_HOME at review time. */
@@ -153,6 +158,12 @@ const whipConfigSchema = z.object({
   }),
   models: z.array(z.string().min(1)).min(1),
   defaultModel: z.string().optional(),
+  fallbackModels: z.array(z.string().min(1)).optional(),
+  modelOverrides: z
+    .record(z.string().min(1), whipModelOverrideSchema)
+    .optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxTokens: z.number().int().positive().optional(),
 });
 
 /** Operator-controlled constraints for the PR-supplied whip provider block. */

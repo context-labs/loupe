@@ -58,6 +58,7 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 - **Custom provider panel (`whip` block):** if a model matches `whip.models` or uses `<whip.provider.name>:<model>` / `<whip.provider.name>/<model>`, Pi routes it to `whip.provider.baseUrl` using `whip.provider.apiKeyEnv`.
 - **Built-in providers (`provider:model` or `provider/model`):** routes directly to `anthropic`, `openai`, `google` (alias `gemini`), `openrouter`, `xai`, `amazon-bedrock` (alias `bedrock`), etc. using that provider's forwarded API key.
 - **Plain model IDs (e.g. `claude-sonnet-4-6`, `gpt-5.4`):** matched against built-in providers first, falling back to `whip.provider` when configured.
+- **Optional `whip` tuning fields for `pi`:** `.loupe.json` `whip` accepts `fallbackModels` (ordered list of fallback model specs Pi switches to monotonically after bounded per-turn transient 429/5xx/network retries), `modelOverrides` (map of model ID to `{ contextWindow?, maxTokens? }`), and provider-wide `contextWindow` / `maxTokens` defaults for newly released or custom models. Programmatic callers can also pass `fallbackModels` and `cacheRetention` (`"none" | "short" | "long"`) on `HarnessContext` or configure retries and timeouts via `PiHarnessOptions`.
 
 Resolution is **best-effort**: loupe forwards whatever keys the chain can supply
 and does not hard-fail on a missing one — a locally-logged-in harness self-auths,

@@ -3,13 +3,19 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
   writeFileSync,
+  type Dirent,
   type Stats,
 } from "node:fs";
+import {
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  realpath as realpathAsync,
+  stat as statAsync,
+} from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 
@@ -33,7 +39,25 @@ import { redactSecrets } from "./trace";
 export type PiToolList = NonNullable<AgentInitialState["tools"]>;
 type PiTool = PiToolList[number];
 
-const SKIP_DIRS = new Set([".git", "node_modules"]);
+const SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  "_build",
+  "deps",
+  ".turbo",
+  "target",
+  ".next",
+  "coverage",
+]);
+
+const SKIP_DIR_RG_GLOBS: readonly string[] = [...SKIP_DIRS].flatMap((dir) => [
+  "--glob",
+  `!${dir}`,
+  "--glob",
+  `!${dir}/**`,
+]);
 
 const MAX_READ_LINES = 400;
 const MAX_READ_BYTES = 48 * 1024;
@@ -48,6 +72,7 @@ const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
 const GREP_TIMEOUT_MS = 5_000;
 const MAX_GREP_CANDIDATE_FILES = 5_000;
+const RG_FILE_BATCH_SIZE = 500;
 
 const GREP_WORKER_SOURCE = `
 const { readFileSync } = require("node:fs");
@@ -385,16 +410,165 @@ type GlobToken =
   | { readonly kind: "star" }
   | { readonly kind: "any-non-slash" }
   | { readonly kind: "alt"; readonly options: readonly string[] }
+  | {
+      readonly kind: "char-class";
+      readonly negated: boolean;
+      readonly chars: ReadonlySet<string>;
+      readonly ranges: readonly (readonly [number, number])[];
+    }
   | { readonly kind: "lit"; readonly char: string };
 
 const MAX_GLOB_LENGTH = 512;
 
-function tokenizeGlob(pattern: string): GlobToken[] {
+type TokenizeGlobOptions = {
+  readonly supportCharClass?: boolean;
+};
+
+const POSIX_CHAR_CLASSES: Readonly<
+  Record<
+    string,
+    {
+      readonly ranges?: readonly (readonly [number, number])[];
+      readonly chars?: string;
+    }
+  >
+> = {
+  alnum: {
+    ranges: [
+      [0x30, 0x39],
+      [0x41, 0x5a],
+      [0x61, 0x7a],
+    ],
+  },
+  alpha: {
+    ranges: [
+      [0x41, 0x5a],
+      [0x61, 0x7a],
+    ],
+  },
+  ascii: { ranges: [[0x00, 0x7f]] },
+  blank: { chars: " \t" },
+  cntrl: { ranges: [[0x00, 0x1f]], chars: "\x7f" },
+  digit: { ranges: [[0x30, 0x39]] },
+  graph: { ranges: [[0x21, 0x7e]] },
+  lower: { ranges: [[0x61, 0x7a]] },
+  print: { ranges: [[0x20, 0x7e]] },
+  punct: {
+    ranges: [
+      [0x21, 0x2f],
+      [0x3a, 0x40],
+      [0x5b, 0x60],
+      [0x7b, 0x7e],
+    ],
+  },
+  space: { chars: " \t\n\r\v\f" },
+  upper: { ranges: [[0x41, 0x5a]] },
+  word: {
+    ranges: [
+      [0x30, 0x39],
+      [0x41, 0x5a],
+      [0x61, 0x7a],
+    ],
+    chars: "_",
+  },
+  xdigit: {
+    ranges: [
+      [0x30, 0x39],
+      [0x41, 0x46],
+      [0x61, 0x66],
+    ],
+  },
+};
+
+function parseCharClassToken(
+  pattern: string,
+  startIndex: number,
+): { readonly token: GlobToken; readonly nextIndex: number } | undefined {
+  let j = startIndex + 1;
+  if (j >= pattern.length) return undefined;
+  let negated = false;
+  if (pattern[j] === "!" || pattern[j] === "^") {
+    negated = true;
+    j += 1;
+  }
+  const chars = new Set<string>();
+  const ranges: Array<readonly [number, number]> = [];
+  let first = true;
+  while (j < pattern.length) {
+    let ch = pattern[j];
+    if (ch === undefined) break;
+    if (ch === "]" && !first) {
+      return {
+        token: { kind: "char-class", negated, chars, ranges },
+        nextIndex: j + 1,
+      };
+    }
+    first = false;
+    if (ch === "[" && pattern[j + 1] === ":") {
+      const closeColon = pattern.indexOf(":]", j + 2);
+      if (closeColon !== -1) {
+        const className = pattern.slice(j + 2, closeColon);
+        const posixClass = POSIX_CHAR_CLASSES[className];
+        if (posixClass) {
+          if (posixClass.ranges) {
+            for (const range of posixClass.ranges) ranges.push(range);
+          }
+          if (posixClass.chars) {
+            for (const c of posixClass.chars) chars.add(c);
+          }
+          j = closeColon + 2;
+          continue;
+        }
+      }
+    }
+    if (ch === "\\" && j + 1 < pattern.length) {
+      j += 1;
+      const escaped = pattern[j];
+      if (escaped === undefined) break;
+      ch = escaped;
+    }
+    // Check for character range `a-z` where the right-hand side is not the closing `]`.
+    if (
+      j + 2 < pattern.length &&
+      pattern[j + 1] === "-" &&
+      pattern[j + 2] !== "]"
+    ) {
+      let endIdx = j + 2;
+      let endCh = pattern[endIdx];
+      if (endCh === "\\" && endIdx + 1 < pattern.length) {
+        endIdx += 1;
+        endCh = pattern[endIdx];
+      }
+      if (endCh !== undefined) {
+        const lo = ch.charCodeAt(0);
+        const hi = endCh.charCodeAt(0);
+        if (lo <= hi) {
+          ranges.push([lo, hi]);
+        } else {
+          chars.add(ch);
+          chars.add("-");
+          chars.add(endCh);
+        }
+        j = endIdx + 1;
+        continue;
+      }
+    }
+    chars.add(ch);
+    j += 1;
+  }
+  return undefined;
+}
+
+function tokenizeGlob(
+  pattern: string,
+  opts?: TokenizeGlobOptions,
+): GlobToken[] {
   if (pattern.length > MAX_GLOB_LENGTH) {
     throw new Error(
       `Glob pattern exceeds ${MAX_GLOB_LENGTH} character limit (${pattern.length})`,
     );
   }
+  const supportCharClass = opts?.supportCharClass === true;
   const tokens: GlobToken[] = [];
   const pushToken = (tok: GlobToken): void => {
     const prev = tokens[tokens.length - 1];
@@ -413,6 +587,14 @@ function tokenizeGlob(pattern: string): GlobToken[] {
   let i = 0;
   while (i < pattern.length) {
     const ch = pattern[i];
+    if (supportCharClass && ch === "\\" && i + 1 < pattern.length) {
+      const nextCh = pattern[i + 1];
+      if (nextCh !== undefined) {
+        pushToken({ kind: "lit", char: nextCh });
+        i += 2;
+        continue;
+      }
+    }
     if (ch === "*") {
       let starEnd = i;
       while (pattern[starEnd + 1] === "*") starEnd++;
@@ -435,7 +617,15 @@ function tokenizeGlob(pattern: string): GlobToken[] {
       i += 1;
       continue;
     }
-    if (ch === "{") {
+    if (supportCharClass && ch === "[") {
+      const parsed = parseCharClassToken(pattern, i);
+      if (parsed) {
+        pushToken(parsed.token);
+        i = parsed.nextIndex;
+        continue;
+      }
+    }
+    if (!supportCharClass && ch === "{") {
       const close = pattern.indexOf("}", i + 1);
       if (close !== -1) {
         const options = pattern.slice(i + 1, close).split(",");
@@ -492,6 +682,28 @@ function matchGlobTokens(tokens: readonly GlobToken[], input: string): boolean {
         }
         break;
       }
+      case "char-class": {
+        for (let j = 0; j < n; j++) {
+          if (!prev[j]) continue;
+          const ch = input[j];
+          if (ch === undefined || ch === "/") continue;
+          let matched = tok.chars.has(ch);
+          if (!matched && tok.ranges.length > 0) {
+            const code = ch.charCodeAt(0);
+            for (const [lo, hi] of tok.ranges) {
+              if (code >= lo && code <= hi) {
+                matched = true;
+                break;
+              }
+            }
+          }
+          if (tok.negated ? !matched : matched) {
+            next[j + 1] = 1;
+            any = true;
+          }
+        }
+        break;
+      }
       case "star": {
         let active = false;
         for (let j = 0; j <= n; j++) {
@@ -538,8 +750,12 @@ function matchGlobTokens(tokens: readonly GlobToken[], input: string): boolean {
   return prev[n] === 1;
 }
 
+function normalizeGlobPattern(glob: string): string {
+  return glob.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+}
+
 function compileGlobMatcher(glob: string): (relPath: string) => boolean {
-  const normalized = glob.replace(/\\/g, "/").replace(/^\.\//, "");
+  const normalized = normalizeGlobPattern(glob);
   const tokens = tokenizeGlob(normalized);
   if (normalized.includes("/")) {
     return (relPath) => matchGlobTokens(tokens, relPath);
@@ -549,56 +765,748 @@ function compileGlobMatcher(glob: string): (relPath: string) => boolean {
     matchGlobTokens(tokens, relPath);
 }
 
-function walkJailedFiles(
+type GitignoreRule = {
+  readonly baseRelDir: string;
+  readonly negated: boolean;
+  readonly dirOnly: boolean;
+  readonly anchored: boolean;
+  readonly tokens: readonly GlobToken[];
+};
+
+function parseGitignoreContent(
+  content: string,
+  baseRelDir: string,
+): GitignoreRule[] {
+  const rules: GitignoreRule[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    // Trim trailing unescaped spaces while keeping escaped trailing spaces.
+    const line = rawLine.replace(/(?<!\\)[ \t]+$/, "");
+    if (!line || line.startsWith("#")) continue;
+
+    // Check for negation BEFORE unescaping leading `\!` or `\#` so `\!literal`
+    // matches a literal leading `!` instead of acting as a negation rule.
+    let pattern = line;
+    let negated = false;
+    if (pattern.startsWith("!")) {
+      negated = true;
+      pattern = pattern.slice(1);
+    } else if (pattern.startsWith("\\!") || pattern.startsWith("\\#")) {
+      pattern = pattern.slice(1);
+    }
+    if (!pattern) continue;
+
+    let dirOnly = false;
+    if (pattern.endsWith("/")) {
+      dirOnly = true;
+      pattern = pattern.slice(0, -1);
+    }
+    if (!pattern) continue;
+
+    let anchored = false;
+    if (pattern.startsWith("/")) {
+      anchored = true;
+      pattern = pattern.slice(1);
+    }
+    if (!pattern || pattern.length > MAX_GLOB_LENGTH) continue;
+    if (pattern.includes("/")) {
+      anchored = true;
+    }
+
+    try {
+      rules.push({
+        baseRelDir,
+        negated,
+        dirOnly,
+        anchored,
+        tokens: tokenizeGlob(pattern, { supportCharClass: true }),
+      });
+    } catch {
+      // Ignore invalid or oversized patterns in repository .gitignore files.
+    }
+  }
+  return rules;
+}
+
+function isGitignored(
+  relPath: string,
+  isDir: boolean,
+  rules: readonly GitignoreRule[],
+): boolean {
+  let ignored = false;
+  for (const rule of rules) {
+    let relToBase: string;
+    if (rule.baseRelDir === "") {
+      relToBase = relPath;
+    } else if (relPath.startsWith(`${rule.baseRelDir}/`)) {
+      relToBase = relPath.slice(rule.baseRelDir.length + 1);
+    } else {
+      continue;
+    }
+    if (rule.dirOnly && !isDir) continue;
+    const matched = rule.anchored
+      ? matchGlobTokens(rule.tokens, relToBase)
+      : matchGlobTokens(rule.tokens, basename(relToBase)) ||
+        matchGlobTokens(rule.tokens, relToBase);
+    if (matched) {
+      ignored = !rule.negated;
+    }
+  }
+  return ignored;
+}
+
+async function readGitignoreRulesForDir(
+  dir: string,
+  baseRelDir: string,
+): Promise<GitignoreRule[]> {
+  try {
+    const content = await readFileAsync(join(dir, ".gitignore"), "utf8");
+    return parseGitignoreContent(content, baseRelDir);
+  } catch {
+    return [];
+  }
+}
+
+async function collectAncestorGitignoreRules(
+  realBase: string,
+  realStartDir: string,
+): Promise<GitignoreRule[]> {
+  const rel = relative(realBase, realStartDir).replace(/\\/g, "/");
+  const rules: GitignoreRule[] = [];
+  rules.push(...(await readGitignoreRulesForDir(realBase, "")));
+  if (!rel || rel === ".") return rules;
+  const parts = rel.split("/").filter(Boolean);
+  let curRel = "";
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    curRel = curRel ? `${curRel}/${part}` : part;
+    rules.push(
+      ...(await readGitignoreRulesForDir(join(realBase, curRel), curRel)),
+    );
+  }
+  return rules;
+}
+
+async function walkJailedFilesAsync(
   realBase: string,
   startDir: string,
-  onFile: (absPath: string, relPath: string) => boolean,
-): void {
+  signal: AbortSignal | undefined,
+  onFile: (absPath: string, relPath: string, st: Stats) => boolean,
+): Promise<void> {
   const visitedDirs = new Set<string>();
+  const emittedFiles = new Set<string>();
+  let realStart: string;
+  try {
+    realStart = await realpathAsync(startDir);
+  } catch {
+    return;
+  }
+  if (!containsPath(realBase, realStart)) return;
 
-  const visit = (dir: string): boolean => {
-    let realDir: string;
-    try {
-      realDir = realpathSync(dir);
-    } catch {
-      return true;
-    }
+  const initialRules = await collectAncestorGitignoreRules(realBase, realStart);
+
+  const visit = async (
+    realDir: string,
+    inheritedRules: readonly GitignoreRule[],
+  ): Promise<boolean> => {
+    if (signal?.aborted) return false;
     if (!containsPath(realBase, realDir) || visitedDirs.has(realDir)) {
       return true;
     }
     visitedDirs.add(realDir);
 
-    let entries;
+    const relDir = relative(realBase, realDir).replace(/\\/g, "/");
+    const localRules =
+      relDir === ""
+        ? []
+        : await readGitignoreRulesForDir(realDir, relDir === "." ? "" : relDir);
+    const rules =
+      localRules.length > 0
+        ? [...inheritedRules, ...localRules]
+        : inheritedRules;
+
+    let entries: Dirent[];
     try {
-      entries = readdirSync(realDir, { withFileTypes: true });
+      entries = await readdirAsync(realDir, { withFileTypes: true });
     } catch {
       return true;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
+      if (signal?.aborted) return false;
       if (SKIP_DIRS.has(entry.name)) continue;
       const fullPath = join(realDir, entry.name);
-      let realEntry: string;
-      let st;
-      try {
-        realEntry = realpathSync(fullPath);
-        if (!containsPath(realBase, realEntry)) continue;
-        st = statSync(realEntry);
-      } catch {
+
+      if (entry.isDirectory()) {
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        if (rules.length > 0 && isGitignored(rel, true, rules)) {
+          continue;
+        }
+        if (!(await visit(fullPath, rules))) return false;
         continue;
       }
-      if (st.isDirectory()) {
-        if (!visit(realEntry)) return false;
-      } else if (st.isFile()) {
+
+      if (entry.isFile()) {
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        if (rules.length > 0 && isGitignored(rel, false, rules)) {
+          continue;
+        }
+        if (emittedFiles.has(fullPath)) continue;
+        let st: Stats;
+        try {
+          st = await statAsync(fullPath);
+        } catch {
+          continue;
+        }
+        emittedFiles.add(fullPath);
+        if (!onFile(fullPath, rel, st)) return false;
+        continue;
+      }
+
+      if (entry.isSymbolicLink()) {
+        let realEntry: string;
+        let st: Stats;
+        try {
+          realEntry = await realpathAsync(fullPath);
+          if (!containsPath(realBase, realEntry)) continue;
+          st = await statAsync(realEntry);
+        } catch {
+          continue;
+        }
         const rel = relative(realBase, realEntry).replace(/\\/g, "/");
-        if (!onFile(realEntry, rel)) return false;
+        if (st.isDirectory()) {
+          if (rules.length > 0 && isGitignored(rel, true, rules)) {
+            continue;
+          }
+          if (!(await visit(realEntry, rules))) return false;
+        } else if (st.isFile()) {
+          if (rules.length > 0 && isGitignored(rel, false, rules)) {
+            continue;
+          }
+          if (emittedFiles.has(realEntry)) continue;
+          emittedFiles.add(realEntry);
+          if (!onFile(realEntry, rel, st)) return false;
+        }
       }
     }
     return true;
   };
 
-  visit(startDir);
+  await visit(realStart, initialRules);
+}
+
+/**
+ * Scan for symlink entries inside `startDir` whose resolved realpath stays
+ * inside `realBase` (without using unrestricted `rg --follow`, which could
+ * follow directory symlinks outside the workspace). Emits resolved in-jail
+ * relative file paths via `onFile`.
+ */
+async function collectInJailSymlinkFilesAsync(
+  realBase: string,
+  startDir: string,
+  signal: AbortSignal | undefined,
+  onFile: (relPath: string) => boolean,
+): Promise<void> {
+  const visitedDirs = new Set<string>();
+  const emittedFiles = new Set<string>();
+  let realStart: string;
+  try {
+    realStart = await realpathAsync(startDir);
+  } catch {
+    return;
+  }
+  if (!containsPath(realBase, realStart)) return;
+
+  const initialRules = await collectAncestorGitignoreRules(realBase, realStart);
+
+  const visit = async (
+    realDir: string,
+    inheritedRules: readonly GitignoreRule[],
+    insideSymlinkDir: boolean,
+  ): Promise<boolean> => {
+    if (signal?.aborted) return false;
+    if (!containsPath(realBase, realDir) || visitedDirs.has(realDir)) {
+      return true;
+    }
+    visitedDirs.add(realDir);
+
+    const relDir = relative(realBase, realDir).replace(/\\/g, "/");
+    const localRules =
+      relDir === ""
+        ? []
+        : await readGitignoreRulesForDir(realDir, relDir === "." ? "" : relDir);
+    const rules =
+      localRules.length > 0
+        ? [...inheritedRules, ...localRules]
+        : inheritedRules;
+
+    let entries: Dirent[];
+    try {
+      entries = await readdirAsync(realDir, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (signal?.aborted) return false;
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const fullPath = join(realDir, entry.name);
+
+      if (entry.isDirectory()) {
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        if (rules.length > 0 && isGitignored(rel, true, rules)) {
+          continue;
+        }
+        if (!(await visit(fullPath, rules, insideSymlinkDir))) return false;
+        continue;
+      }
+
+      if (entry.isFile()) {
+        if (!insideSymlinkDir) continue;
+        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        if (rules.length > 0 && isGitignored(rel, false, rules)) {
+          continue;
+        }
+        if (emittedFiles.has(fullPath)) continue;
+        emittedFiles.add(fullPath);
+        if (!onFile(rel)) return false;
+        continue;
+      }
+
+      if (entry.isSymbolicLink()) {
+        let realEntry: string;
+        let st: Stats;
+        try {
+          realEntry = await realpathAsync(fullPath);
+          if (!containsPath(realBase, realEntry)) continue;
+          st = await statAsync(realEntry);
+        } catch {
+          continue;
+        }
+        const rel = relative(realBase, realEntry).replace(/\\/g, "/");
+        if (st.isDirectory()) {
+          if (rules.length > 0 && isGitignored(rel, true, rules)) {
+            continue;
+          }
+          if (!(await visit(realEntry, rules, true))) return false;
+        } else if (st.isFile()) {
+          if (rules.length > 0 && isGitignored(rel, false, rules)) {
+            continue;
+          }
+          if (emittedFiles.has(realEntry)) continue;
+          emittedFiles.add(realEntry);
+          if (!onFile(rel)) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  await visit(realStart, initialRules, false);
+}
+
+const rgAvailabilityCache = new Map<string, Promise<boolean>>();
+
+function isRgAvailable(binary: string): Promise<boolean> {
+  const cached = rgAvailabilityCache.get(binary);
+  if (cached) return cached;
+  const probe = new Promise<boolean>((resolvePromise) => {
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(ok);
+    };
+    const child = spawn(binary, ["--version"], {
+      stdio: "ignore",
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      finish(false);
+    }, 2_000);
+    timer.unref?.();
+    child.on("error", () => finish(false));
+    child.on("close", (code) => finish(code === 0));
+  });
+  rgAvailabilityCache.set(binary, probe);
+  return probe;
+}
+
+function rgChildEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  return env;
+}
+
+function canPassGlobToRg(glob: string): boolean {
+  return (
+    glob.length > 0 &&
+    glob.length <= MAX_GLOB_LENGTH &&
+    !glob.includes("{") &&
+    !glob.includes("}") &&
+    !glob.includes("[") &&
+    !glob.includes("]") &&
+    !glob.includes("\0") &&
+    !glob.startsWith("!")
+  );
+}
+
+type RgGrepOutcome =
+  | {
+      readonly kind: "ok";
+      readonly matches: string[];
+      readonly bytes: number;
+      readonly truncated: boolean;
+    }
+  | { readonly kind: "fallback" };
+
+function runRgGrep(opts: {
+  readonly rgBinary: string;
+  readonly realBase: string;
+  readonly searchRoot: string;
+  readonly external: boolean;
+  readonly files?: readonly string[];
+  readonly pattern: string;
+  readonly caseSensitive: boolean;
+  readonly glob?: string;
+  readonly globMatcher?: (relPath: string) => boolean;
+  readonly maxFileBytes: number;
+  readonly limit: number;
+  readonly maxBytes?: number;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+}): Promise<RgGrepOutcome> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (opts.signal?.aborted) {
+      rejectPromise(new Error("grep_files aborted"));
+      return;
+    }
+
+    const cwd = opts.external ? dirname(opts.searchRoot) : opts.realBase;
+    const target = opts.external
+      ? opts.searchRoot
+      : relative(opts.realBase, opts.searchRoot).replace(/\\/g, "/") || ".";
+    const normalizedGlob = opts.glob
+      ? normalizeGlobPattern(opts.glob)
+      : undefined;
+    const maxBytes = opts.maxBytes ?? MAX_TOOL_OUTPUT_BYTES;
+
+    const args = [
+      "--json",
+      "--hidden",
+      "--with-filename",
+      "--no-heading",
+      "--no-messages",
+      "--color",
+      "never",
+      "--no-require-git",
+      "--max-filesize",
+      String(opts.maxFileBytes),
+      opts.caseSensitive ? "--case-sensitive" : "--ignore-case",
+      ...(!opts.external && !opts.files ? SKIP_DIR_RG_GLOBS : []),
+      ...(!opts.external &&
+      !opts.files &&
+      normalizedGlob &&
+      canPassGlobToRg(normalizedGlob)
+        ? ["--glob", normalizedGlob]
+        : []),
+      "--regexp",
+      opts.pattern,
+      "--",
+      ...(opts.files ?? [target]),
+    ];
+
+    const child = spawn(opts.rgBinary, args, {
+      cwd,
+      env: rgChildEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const matches: string[] = [];
+    let bytes = 0;
+    let truncated = false;
+    let settled = false;
+    let buffer = "";
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const killChild = (): void => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    };
+
+    const finish = (outcome: RgGrepOutcome): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(outcome);
+    };
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      rejectPromise(err);
+    };
+
+    const onAbort = (): void => {
+      fail(new Error("grep_files aborted"));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      fail(
+        new Error(
+          `grep_files timed out after ${opts.timeoutMs}ms (pattern backtracking or oversized search)`,
+        ),
+      );
+    }, opts.timeoutMs);
+    timer.unref?.();
+
+    const handleLine = (line: string): void => {
+      if (truncated || !line.trim()) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object") return;
+      const ev = parsed as {
+        type?: unknown;
+        data?: {
+          path?: { text?: unknown };
+          line_number?: unknown;
+          lines?: { text?: unknown };
+        };
+      };
+      if (ev.type !== "match" || !ev.data) return;
+      const rawPath = ev.data.path?.text;
+      const lineNum = ev.data.line_number;
+      const rawLine = ev.data.lines?.text;
+      if (
+        typeof rawPath !== "string" ||
+        typeof lineNum !== "number" ||
+        typeof rawLine !== "string"
+      ) {
+        return;
+      }
+
+      let relPath: string;
+      if (opts.external) {
+        relPath = basename(opts.searchRoot);
+      } else {
+        const absCandidate = resolve(opts.realBase, rawPath);
+        if (!containsPath(opts.realBase, absCandidate)) return;
+        relPath = relative(opts.realBase, absCandidate).replace(/\\/g, "/");
+        if (opts.globMatcher && !opts.globMatcher(relPath)) return;
+      }
+
+      const trimmedLine = rawLine.replace(/\r?\n$/, "");
+      const clipped =
+        trimmedLine.length > MAX_GREP_LINE_CHARS
+          ? `${trimmedLine.slice(0, MAX_GREP_LINE_CHARS)}...`
+          : trimmedLine;
+      const entry = `${relPath}:${lineNum}:${clipped}`;
+      const entryBytes = Buffer.byteLength(entry, "utf8") + 1;
+      if (matches.length >= opts.limit || bytes + entryBytes > maxBytes) {
+        truncated = true;
+        killChild();
+        return;
+      }
+      matches.push(entry);
+      bytes += entryBytes;
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (truncated || settled) return;
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) handleLine(line);
+    });
+    child.stderr.on("data", () => {
+      // Drain stderr so child never blocks on a full pipe.
+    });
+    child.on("error", () => finish({ kind: "fallback" }));
+    child.on("close", (code) => {
+      if (settled) return;
+      if (!truncated && buffer.trim()) handleLine(buffer);
+      if (truncated) {
+        finish({ kind: "ok", matches, bytes, truncated: true });
+        return;
+      }
+      if (code === 0 || code === 1) {
+        finish({ kind: "ok", matches, bytes, truncated: false });
+        return;
+      }
+      finish({ kind: "fallback" });
+    });
+  });
+}
+
+type RgFindOutcome =
+  | {
+      readonly kind: "ok";
+      readonly found: string[];
+      readonly bytes: number;
+      readonly truncated: boolean;
+    }
+  | { readonly kind: "fallback" };
+
+function runRgFind(opts: {
+  readonly rgBinary: string;
+  readonly realBase: string;
+  readonly searchRoot: string;
+  readonly glob?: string;
+  readonly globMatcher?: (relPath: string) => boolean;
+  readonly limit: number;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+}): Promise<RgFindOutcome> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (opts.signal?.aborted) {
+      rejectPromise(new Error("find_files aborted"));
+      return;
+    }
+
+    const relRoot =
+      relative(opts.realBase, opts.searchRoot).replace(/\\/g, "/") || ".";
+    const normalizedGlob = opts.glob
+      ? normalizeGlobPattern(opts.glob)
+      : undefined;
+    const args = [
+      "--files",
+      "--hidden",
+      "--no-messages",
+      "--color",
+      "never",
+      "--no-require-git",
+      ...SKIP_DIR_RG_GLOBS,
+      ...(normalizedGlob && canPassGlobToRg(normalizedGlob)
+        ? ["--glob", normalizedGlob]
+        : []),
+      "--",
+      relRoot,
+    ];
+
+    const child = spawn(opts.rgBinary, args, {
+      cwd: opts.realBase,
+      env: rgChildEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const found: string[] = [];
+    let bytes = 0;
+    let truncated = false;
+    let settled = false;
+    let buffer = "";
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const killChild = (): void => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    };
+
+    const finish = (outcome: RgFindOutcome): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(outcome);
+    };
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      rejectPromise(err);
+    };
+
+    const onAbort = (): void => {
+      fail(new Error("find_files aborted"));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      fail(new Error(`find_files timed out after ${opts.timeoutMs}ms`));
+    }, opts.timeoutMs);
+    timer.unref?.();
+
+    const handleLine = (line: string): void => {
+      if (truncated) return;
+      const trimmed = line.replace(/\r$/, "");
+      if (!trimmed) return;
+      const absCandidate = resolve(opts.realBase, trimmed);
+      if (!containsPath(opts.realBase, absCandidate)) return;
+      const relPath = relative(opts.realBase, absCandidate).replace(/\\/g, "/");
+      if (opts.globMatcher && !opts.globMatcher(relPath)) return;
+      const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
+      if (
+        found.length >= opts.limit ||
+        bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+      ) {
+        truncated = true;
+        killChild();
+        return;
+      }
+      found.push(relPath);
+      bytes += entryBytes;
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (truncated || settled) return;
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) handleLine(line);
+    });
+    child.stderr.on("data", () => {
+      // Drain stderr.
+    });
+    child.on("error", () => finish({ kind: "fallback" }));
+    child.on("close", (code) => {
+      if (settled) return;
+      if (!truncated && buffer.replace(/\r$/, "").length > 0) {
+        handleLine(buffer);
+      }
+      if (truncated) {
+        finish({ kind: "ok", found, bytes, truncated: true });
+        return;
+      }
+      if (code === 0 || code === 1) {
+        finish({ kind: "ok", found, bytes, truncated: false });
+        return;
+      }
+      finish({ kind: "fallback" });
+    });
+  });
 }
 
 function textResult(
@@ -756,124 +1664,271 @@ const STATIC_GIT_CONFIG_OVERRIDES: readonly GitConfigOverride[] = [
   ["mailmap.blob", ""],
 ];
 
+type CachedGitNeutralizers = {
+  readonly fingerprint: string;
+  readonly overrides: readonly GitConfigOverride[];
+  readonly blameIgnoreRevsFiles: readonly string[];
+};
+
+const gitNeutralizerCache = new Map<string, CachedGitNeutralizers>();
+let gitNeutralizerProbeCount = 0;
+
+/** Clear the per-repository git config neutralizer cache (for testing or reset). */
+export function clearGitNeutralizerCache(): void {
+  gitNeutralizerCache.clear();
+  gitNeutralizerProbeCount = 0;
+}
+
+/** Return the number of `git config --list` probes executed since process start or last cache clear. */
+export function getGitNeutralizerProbeCount(): number {
+  return gitNeutralizerProbeCount;
+}
+
+function statFingerprint(filePath: string): string {
+  try {
+    const st = statSync(filePath);
+    return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function canonicalConfigPath(baseDir: string, filePath: string): string {
+  const resolved = resolve(baseDir, filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+type GitConfigFingerprint = {
+  readonly fingerprint: string;
+  readonly fingerprintedFiles: ReadonlySet<string>;
+};
+
+function computeGitConfigFingerprint(realBase: string): GitConfigFingerprint {
+  const dotGit = join(realBase, ".git");
+  const fingerprintedFiles = new Set<string>();
+  const addTrackedFile = (filePath: string): string => {
+    fingerprintedFiles.add(canonicalConfigPath(realBase, filePath));
+    return statFingerprint(filePath);
+  };
+  try {
+    const st = statSync(dotGit);
+    if (st.isDirectory()) {
+      const fingerprint = `dir|${addTrackedFile(join(dotGit, "config"))}|${addTrackedFile(join(dotGit, "config.worktree"))}`;
+      return { fingerprint, fingerprintedFiles };
+    }
+    if (st.isFile()) {
+      const text = readFileSync(dotGit, "utf8");
+      const match = /^gitdir:\s*(.+)$/m.exec(text);
+      if (!match?.[1]) return { fingerprint: "", fingerprintedFiles };
+      const gitDir = resolve(realBase, match[1].trim());
+      const parts = [
+        `file|${statFingerprint(dotGit)}`,
+        addTrackedFile(join(gitDir, "config")),
+        addTrackedFile(join(gitDir, "config.worktree")),
+      ];
+      const commonDirFile = join(gitDir, "commondir");
+      if (existsSync(commonDirFile)) {
+        const commonRel = readFileSync(commonDirFile, "utf8").trim();
+        if (commonRel) {
+          const commonDir = resolve(gitDir, commonRel);
+          parts.push(addTrackedFile(join(commonDir, "config")));
+        }
+      }
+      return { fingerprint: parts.join("|"), fingerprintedFiles };
+    }
+  } catch {
+    return { fingerprint: "", fingerprintedFiles };
+  }
+  return { fingerprint: "", fingerprintedFiles };
+}
+
+function validateBlameIgnoreRevsFiles(
+  realBase: string,
+  values: readonly string[],
+): void {
+  for (const value of values) {
+    if (!value) continue;
+    if (value.startsWith("~")) {
+      throw new Error(
+        'Disallowed repository "blame.ignoreRevsFile" outside workdir',
+      );
+    }
+    try {
+      resolveJailedPath(realBase, value);
+    } catch {
+      throw new Error(
+        'Disallowed repository "blame.ignoreRevsFile" outside workdir',
+      );
+    }
+  }
+}
+
 function collectRepoGitNeutralizers(
   realBase: string,
   subcommand: AllowedGitSubcommand,
   env: Record<string, string>,
-): GitConfigOverride[] {
-  const res = spawnSync(
-    "git",
-    [
-      "-C",
-      realBase,
-      "--work-tree",
-      realBase,
-      "--no-pager",
-      "config",
-      "--list",
-      "-z",
-    ],
-    {
-      cwd: realBase,
-      env,
-      encoding: "utf8",
-      timeout: 3_000,
-      maxBuffer: 1024 * 1024,
-    },
-  );
-  if (res.error || res.status !== 0) {
-    throw new Error(
-      `Failed to inspect repository git config before git_inspect: ${res.error?.message ?? (res.stderr.trim() || `exit ${res.status}`)}`,
+): readonly GitConfigOverride[] {
+  const { fingerprint, fingerprintedFiles } =
+    computeGitConfigFingerprint(realBase);
+  let cached = fingerprint ? gitNeutralizerCache.get(realBase) : undefined;
+
+  if (!cached || cached.fingerprint !== fingerprint) {
+    gitNeutralizerProbeCount += 1;
+    const res = spawnSync(
+      "git",
+      [
+        "-C",
+        realBase,
+        "--work-tree",
+        realBase,
+        "--no-pager",
+        "config",
+        "--list",
+        "--show-origin",
+        "--includes",
+        "-z",
+      ],
+      {
+        cwd: realBase,
+        env,
+        encoding: "utf8",
+        timeout: 3_000,
+        maxBuffer: 1024 * 1024,
+      },
     );
-  }
-
-  const overrides: GitConfigOverride[] = [];
-  const seen = new Set<string>();
-  const addOverride = (key: string, value: string): void => {
-    const id = `${key}\0${value}`;
-    if (seen.has(id)) return;
-    seen.add(id);
-    overrides.push([key, value]);
-  };
-
-  for (const entry of res.stdout.split("\0")) {
-    if (!entry) continue;
-    const nl = entry.indexOf("\n");
-    const rawKey = nl === -1 ? entry : entry.slice(0, nl);
-    const value = nl === -1 ? "" : entry.slice(nl + 1);
-    if (!rawKey) continue;
-    if (rawKey.includes("\r")) {
+    if (res.error || res.status !== 0) {
       throw new Error(
-        "Disallowed control character in repository git config key before git_inspect",
+        `Failed to inspect repository git config before git_inspect: ${res.error?.message ?? (res.stderr.trim() || `exit ${res.status}`)}`,
       );
     }
 
-    if (
-      subcommand === "blame" &&
-      rawKey.toLowerCase() === "blame.ignorerevsfile" &&
-      value.length > 0
-    ) {
-      if (value.startsWith("~")) {
+    const overrides: GitConfigOverride[] = [];
+    const blameIgnoreRevsFiles: string[] = [];
+    const seen = new Set<string>();
+    const addOverride = (key: string, value: string): void => {
+      const id = `${key}\0${value}`;
+      if (seen.has(id)) return;
+      seen.add(id);
+      overrides.push([key, value]);
+    };
+
+    // Only cache when every observed config entry originates strictly from
+    // fingerprinted repo/worktree config files and no include.path / includeIf
+    // directives are present (otherwise external included files could be
+    // created or mutated without changing the fingerprinted files).
+    let cacheable = Boolean(fingerprint);
+    const tokens = res.stdout.split("\0");
+    // Trailing NUL produces a final empty string element.
+    const usableCount =
+      tokens.length > 0 && tokens[tokens.length - 1] === ""
+        ? tokens.length - 1
+        : tokens.length;
+    if (usableCount % 2 !== 0) {
+      cacheable = false;
+    }
+
+    for (let i = 0; i + 1 < usableCount; i += 2) {
+      const origin = tokens[i] ?? "";
+      const entry = tokens[i + 1] ?? "";
+      if (!entry) continue;
+
+      if (!origin.startsWith("file:")) {
+        cacheable = false;
+      } else {
+        const originPath = canonicalConfigPath(
+          realBase,
+          origin.slice("file:".length),
+        );
+        if (!fingerprintedFiles.has(originPath)) {
+          cacheable = false;
+        }
+      }
+
+      const nl = entry.indexOf("\n");
+      const rawKey = nl === -1 ? entry : entry.slice(0, nl);
+      const value = nl === -1 ? "" : entry.slice(nl + 1);
+      if (!rawKey) continue;
+      if (rawKey.includes("\r")) {
         throw new Error(
-          'Disallowed repository "blame.ignoreRevsFile" outside workdir',
+          "Disallowed control character in repository git config key before git_inspect",
         );
       }
-      try {
-        resolveJailedPath(realBase, value);
-      } catch {
-        throw new Error(
-          'Disallowed repository "blame.ignoreRevsFile" outside workdir',
-        );
+
+      const lowerKey = rawKey.toLowerCase();
+      if (
+        lowerKey === "include.path" ||
+        /^includeif\..+\.path$/.test(lowerKey)
+      ) {
+        cacheable = false;
       }
-      continue;
+
+      if (lowerKey === "blame.ignorerevsfile" && value.length > 0) {
+        blameIgnoreRevsFiles.push(value);
+        continue;
+      }
+
+      const filterMatch =
+        /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(rawKey);
+      if (filterMatch?.[1]) {
+        const driver = filterMatch[1];
+        addOverride(`filter.${driver}.clean`, "");
+        addOverride(`filter.${driver}.smudge`, "");
+        addOverride(`filter.${driver}.process`, "");
+        addOverride(`filter.${driver}.required`, "false");
+        continue;
+      }
+
+      const diffMatch = /^diff\.(.+)\.(?:command|textconv)$/i.exec(rawKey);
+      if (diffMatch?.[1]) {
+        const driver = diffMatch[1];
+        addOverride(`diff.${driver}.command`, "");
+        addOverride(`diff.${driver}.textconv`, "");
+        continue;
+      }
+
+      const remoteMatch =
+        /^remote\.(.+)\.(?:uploadpack|receivepack|proxy)$/i.exec(rawKey);
+      if (remoteMatch?.[1]) {
+        const remote = remoteMatch[1];
+        addOverride(`remote.${remote}.uploadpack`, "");
+        addOverride(`remote.${remote}.receivepack`, "");
+        addOverride(`remote.${remote}.proxy`, "");
+        continue;
+      }
+
+      if (/^gpg\.(?:.+\.)?program$/i.test(rawKey)) {
+        addOverride(rawKey, "/bin/false");
+        continue;
+      }
+
+      if (/^credential\.(?:.+\.)?helper$/i.test(rawKey)) {
+        addOverride(rawKey, "");
+        continue;
+      }
+
+      const submoduleIgnoreMatch = /^submodule\.(.+)\.ignore$/i.exec(rawKey);
+      if (submoduleIgnoreMatch?.[1]) {
+        addOverride(`submodule.${submoduleIgnoreMatch[1]}.ignore`, "all");
+      }
     }
 
-    const filterMatch =
-      /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(rawKey);
-    if (filterMatch?.[1]) {
-      const driver = filterMatch[1];
-      addOverride(`filter.${driver}.clean`, "");
-      addOverride(`filter.${driver}.smudge`, "");
-      addOverride(`filter.${driver}.process`, "");
-      addOverride(`filter.${driver}.required`, "false");
-      continue;
-    }
-
-    const diffMatch = /^diff\.(.+)\.(?:command|textconv)$/i.exec(rawKey);
-    if (diffMatch?.[1]) {
-      const driver = diffMatch[1];
-      addOverride(`diff.${driver}.command`, "");
-      addOverride(`diff.${driver}.textconv`, "");
-      continue;
-    }
-
-    const remoteMatch =
-      /^remote\.(.+)\.(?:uploadpack|receivepack|proxy)$/i.exec(rawKey);
-    if (remoteMatch?.[1]) {
-      const remote = remoteMatch[1];
-      addOverride(`remote.${remote}.uploadpack`, "");
-      addOverride(`remote.${remote}.receivepack`, "");
-      addOverride(`remote.${remote}.proxy`, "");
-      continue;
-    }
-
-    if (/^gpg\.(?:.+\.)?program$/i.test(rawKey)) {
-      addOverride(rawKey, "/bin/false");
-      continue;
-    }
-
-    if (/^credential\.(?:.+\.)?helper$/i.test(rawKey)) {
-      addOverride(rawKey, "");
-      continue;
-    }
-
-    const submoduleIgnoreMatch = /^submodule\.(.+)\.ignore$/i.exec(rawKey);
-    if (submoduleIgnoreMatch?.[1]) {
-      addOverride(`submodule.${submoduleIgnoreMatch[1]}.ignore`, "all");
+    cached = { fingerprint, overrides, blameIgnoreRevsFiles };
+    if (cacheable) {
+      gitNeutralizerCache.set(realBase, cached);
+    } else {
+      gitNeutralizerCache.delete(realBase);
     }
   }
 
-  return overrides;
+  if (subcommand === "blame") {
+    validateBlameIgnoreRevsFiles(realBase, cached.blameIgnoreRevsFiles);
+  }
+
+  return cached.overrides;
 }
 
 function applyGitConfigOverrides(
@@ -1024,7 +2079,7 @@ function runGitInspect(
     if (val !== undefined) env[key] = val;
   }
 
-  let dynamicNeutralizers: GitConfigOverride[];
+  let dynamicNeutralizers: readonly GitConfigOverride[];
   try {
     dynamicNeutralizers = collectRepoGitNeutralizers(realBase, subcommand, env);
   } catch (err) {
@@ -1318,6 +2373,8 @@ export type CreatePiToolsOptions = {
   readonly grepTimeoutMs?: number;
   /** Override maximum eligible files scanned per grep_files call (defaults to 5000). */
   readonly maxGrepCandidateFiles?: number;
+  /** Override ripgrep binary path; pass `null` to force the async JS fallback. */
+  readonly rgBinary?: string | null;
 };
 
 /**
@@ -1482,24 +2539,22 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         const globMatcher = params.glob
           ? compileGlobMatcher(params.glob)
           : undefined;
+        const grepTimeoutMs = opts.grepTimeoutMs ?? GREP_TIMEOUT_MS;
+        const rgBinary = opts.rgBinary === undefined ? "rg" : opts.rgBinary;
         const maxCandidateFiles = Math.max(
           1,
           opts.maxGrepCandidateFiles ?? MAX_GREP_CANDIDATE_FILES,
         );
+
         const candidateFiles: { absPath: string; relPath: string }[] = [];
         let candidateCapReached = false;
         const collectCandidate = (
           absPath: string,
           relPath: string,
+          st: Stats,
         ): boolean => {
           if (signal?.aborted) return false;
           if (globMatcher && !globMatcher(relPath)) return true;
-          let st;
-          try {
-            st = statSync(absPath);
-          } catch {
-            return true;
-          }
           if (!st.isFile() || st.size > maxFileBytes) return true;
           if (candidateFiles.length >= maxCandidateFiles) {
             candidateCapReached = true;
@@ -1509,28 +2564,121 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           return true;
         };
 
-        const rootStat = statSync(searchRoot);
+        const rootStat = await statAsync(searchRoot);
         if (rootStat.isFile()) {
           const rel = external
             ? basename(searchRoot)
             : relative(realBase, searchRoot).replace(/\\/g, "/");
-          collectCandidate(searchRoot, rel);
+          collectCandidate(searchRoot, rel, rootStat);
         } else {
-          walkJailedFiles(realBase, searchRoot, collectCandidate);
+          await walkJailedFilesAsync(
+            realBase,
+            searchRoot,
+            signal,
+            collectCandidate,
+          );
         }
 
         if (candidateFiles.length === 0) {
           return textResult("No matches found.", secrets);
         }
 
-        const { matches, truncated } = await runGrepInWorker({
-          files: candidateFiles,
-          pattern: params.pattern,
-          flags,
-          limit,
-          timeoutMs: opts.grepTimeoutMs ?? GREP_TIMEOUT_MS,
-          signal,
-        });
+        let matches: string[] | undefined;
+        let truncated = false;
+
+        if (rgBinary !== null && (await isRgAvailable(rgBinary))) {
+          if (external) {
+            const rgOutcome = await runRgGrep({
+              rgBinary,
+              realBase,
+              searchRoot,
+              external: true,
+              pattern: params.pattern,
+              caseSensitive: params.caseSensitive !== false,
+              maxFileBytes,
+              limit,
+              timeoutMs: grepTimeoutMs,
+              signal,
+            });
+            if (rgOutcome.kind === "ok") {
+              matches = rgOutcome.matches;
+              truncated = rgOutcome.truncated;
+            }
+          } else {
+            const collectedMatches: string[] = [];
+            let collectedBytes = 0;
+            let rgTruncated = false;
+            let rgSucceeded = true;
+            const startedAt = Date.now();
+
+            for (
+              let offset = 0;
+              offset < candidateFiles.length;
+              offset += RG_FILE_BATCH_SIZE
+            ) {
+              const remainingLimit = limit - collectedMatches.length;
+              const remainingBytes = MAX_TOOL_OUTPUT_BYTES - collectedBytes;
+              if (remainingLimit <= 0 || remainingBytes <= 0) {
+                rgTruncated = true;
+                break;
+              }
+              const elapsed = Date.now() - startedAt;
+              const remainingTimeoutMs = Math.max(1, grepTimeoutMs - elapsed);
+              if (elapsed >= grepTimeoutMs) {
+                throw new Error(
+                  `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
+                );
+              }
+              const chunk = candidateFiles
+                .slice(offset, offset + RG_FILE_BATCH_SIZE)
+                .map((f) => f.relPath);
+              const rgOutcome = await runRgGrep({
+                rgBinary,
+                realBase,
+                searchRoot,
+                external: false,
+                files: chunk,
+                pattern: params.pattern,
+                caseSensitive: params.caseSensitive !== false,
+                glob: params.glob,
+                globMatcher,
+                maxFileBytes,
+                limit: remainingLimit,
+                maxBytes: remainingBytes,
+                timeoutMs: remainingTimeoutMs,
+                signal,
+              });
+              if (rgOutcome.kind !== "ok") {
+                rgSucceeded = false;
+                break;
+              }
+              collectedMatches.push(...rgOutcome.matches);
+              collectedBytes += rgOutcome.bytes;
+              if (rgOutcome.truncated) {
+                rgTruncated = true;
+                break;
+              }
+            }
+
+            if (rgSucceeded) {
+              matches = collectedMatches;
+              truncated = rgTruncated;
+            }
+          }
+        }
+
+        if (matches === undefined) {
+          const workerOutcome = await runGrepInWorker({
+            files: candidateFiles,
+            pattern: params.pattern,
+            flags,
+            limit,
+            timeoutMs: grepTimeoutMs,
+            signal,
+          });
+          matches = workerOutcome.matches;
+          truncated = workerOutcome.truncated;
+        }
 
         if (matches.length === 0) {
           if (candidateCapReached) {
@@ -1585,30 +2733,82 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         const globMatcher = params.pattern
           ? compileGlobMatcher(params.pattern)
           : undefined;
-        const rootStat = statSync(searchRoot);
+        const rootStat = await statAsync(searchRoot);
         if (rootStat.isFile()) {
           const rel = relative(realBase, searchRoot).replace(/\\/g, "/");
           if (!globMatcher || globMatcher(rel)) {
             found.push(rel);
           }
         } else {
-          walkJailedFiles(realBase, searchRoot, (_absPath, relPath) => {
-            if (signal?.aborted) return false;
-            if (globMatcher && !globMatcher(relPath)) {
-              return true;
+          const rgBinary = opts.rgBinary === undefined ? "rg" : opts.rgBinary;
+          let usedRg = false;
+          if (rgBinary !== null && (await isRgAvailable(rgBinary))) {
+            const rgOutcome = await runRgFind({
+              rgBinary,
+              realBase,
+              searchRoot,
+              glob: params.pattern,
+              globMatcher,
+              limit,
+              timeoutMs: opts.grepTimeoutMs ?? GREP_TIMEOUT_MS,
+              signal,
+            });
+            if (rgOutcome.kind === "ok") {
+              found.push(...rgOutcome.found);
+              bytes = rgOutcome.bytes;
+              truncated = rgOutcome.truncated;
+              usedRg = true;
+              if (!truncated) {
+                const seen = new Set(found);
+                await collectInJailSymlinkFilesAsync(
+                  realBase,
+                  searchRoot,
+                  signal,
+                  (relPath) => {
+                    if (signal?.aborted) return false;
+                    if (seen.has(relPath)) return true;
+                    if (globMatcher && !globMatcher(relPath)) return true;
+                    const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
+                    if (
+                      found.length >= limit ||
+                      bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                    ) {
+                      truncated = true;
+                      return false;
+                    }
+                    seen.add(relPath);
+                    found.push(relPath);
+                    bytes += entryBytes;
+                    return true;
+                  },
+                );
+              }
             }
-            const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
-            if (
-              found.length >= limit ||
-              bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
-            ) {
-              truncated = true;
-              return false;
-            }
-            found.push(relPath);
-            bytes += entryBytes;
-            return true;
-          });
+          }
+          if (!usedRg) {
+            await walkJailedFilesAsync(
+              realBase,
+              searchRoot,
+              signal,
+              (_absPath, relPath) => {
+                if (signal?.aborted) return false;
+                if (globMatcher && !globMatcher(relPath)) {
+                  return true;
+                }
+                const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
+                if (
+                  found.length >= limit ||
+                  bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                ) {
+                  truncated = true;
+                  return false;
+                }
+                found.push(relPath);
+                bytes += entryBytes;
+                return true;
+              },
+            );
+          }
         }
 
         if (found.length === 0) {

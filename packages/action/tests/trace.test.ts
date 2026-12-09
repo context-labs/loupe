@@ -10,6 +10,7 @@ import {
   createTraceCollector,
   renderReviewsTrace,
   renderTraceSection,
+  summarizeTrace,
   writeReviewsTraceToSummary,
   type ReviewerTrace,
 } from "../src/trace";
@@ -306,5 +307,126 @@ describe("writeReviewsTraceToSummary", () => {
     expect(() =>
       writeReviewsTraceToSummary([], { GITHUB_STEP_SUMMARY: "/tmp/x.md" }),
     ).not.toThrow();
+  });
+});
+
+describe("summarizeTrace and usage telemetry rendering", () => {
+  it("returns zeroed summary with hasUsage=false when no usage events exist", () => {
+    const summary = summarizeTrace(sample());
+    expect(summary).toEqual({
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+      turns: 0,
+      hasUsage: false,
+    });
+  });
+
+  it("aggregates tokens, cache hit rate, cost, duration, and turns across multiple usage events", () => {
+    const events: HarnessTraceEvent[] = [
+      {
+        type: "usage",
+        inputTokens: 1_000,
+        outputTokens: 200,
+        cacheReadTokens: 3_000,
+        cacheWriteTokens: 1_000,
+        reasoningTokens: 50,
+        totalTokens: 5_200,
+        costUsd: 0.015,
+        durationMs: 1_200,
+        turns: 1,
+        model: "anthropic/claude-opus-4-6",
+        phase: "primary",
+      },
+      {
+        type: "usage",
+        inputTokens: 500,
+        outputTokens: 300,
+        cacheReadTokens: 4_500,
+        cacheWriteTokens: 0,
+        reasoningTokens: 100,
+        totalTokens: 5_300,
+        costUsd: 0.025,
+        durationMs: 800,
+        turns: 1,
+        model: "anthropic/claude-opus-4-6",
+        phase: "primary",
+      },
+      {
+        type: "done",
+        text: '{"findings":[]}',
+        model: "anthropic/claude-opus-4-6",
+        phase: "primary",
+      },
+    ];
+
+    const summary = summarizeTrace(events);
+    expect(summary.hasUsage).toBe(true);
+    expect(summary.inputTokens).toBe(1_500);
+    expect(summary.outputTokens).toBe(500);
+    expect(summary.cacheReadTokens).toBe(7_500);
+    expect(summary.cacheWriteTokens).toBe(1_000);
+    expect(summary.reasoningTokens).toBe(150);
+    expect(summary.totalTokens).toBe(10_500);
+    // Prompt tokens = 1500 + 7500 + 1000 = 10000; cacheRead = 7500 -> 75%.
+    expect(summary.cacheHitRate).toBeCloseTo(75, 5);
+    expect(summary.costUsd).toBeCloseTo(0.04, 6);
+    expect(summary.durationMs).toBe(2_000);
+    expect(summary.turns).toBe(2);
+
+    const section = renderTraceSection("code", events, { harness: "pi" });
+    expect(section).toContain("10.5k tokens");
+    expect(section).toContain("75% cache");
+    expect(section).toContain("$0.04");
+    expect(section).toContain("2.0s");
+  });
+
+  it("expands the multi-reviewer summary table with Tokens, Cache, Cost, and Duration when usage events exist", () => {
+    const traces: ReviewerTrace[] = [
+      {
+        reviewer: "code",
+        harness: "pi",
+        events: [
+          {
+            type: "usage",
+            inputTokens: 2_000,
+            outputTokens: 500,
+            cacheReadTokens: 8_000,
+            cacheWriteTokens: 0,
+            totalTokens: 10_500,
+            costUsd: 0.05,
+            durationMs: 3_400,
+            turns: 2,
+            model: "anthropic/claude-opus-4-6",
+            phase: "primary",
+          },
+          {
+            type: "done",
+            text: '{"findings":[]}',
+            model: "anthropic/claude-opus-4-6",
+            phase: "primary",
+          },
+        ],
+      },
+      {
+        reviewer: "security",
+        harness: "whip",
+        events: [],
+      },
+    ];
+
+    const rendered = renderReviewsTrace(traces);
+    expect(rendered).toContain(
+      "| Reviewer | Status | Harness | Model | Inspections | Tokens | Cache | Cost | Duration |",
+    );
+    expect(rendered).toContain(
+      "| **code** | ✅ Done | `pi` | `anthropic/claude-opus-4-6` | 0 | 10.5k | 80% | $0.05 | 3.4s |",
+    );
+    expect(rendered).toContain(
+      "| **security** | ➖ Empty | `whip` | - | 0 | - | - | - | - |",
+    );
   });
 });

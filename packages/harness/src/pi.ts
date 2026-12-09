@@ -5,24 +5,38 @@ import { join } from "node:path";
 import {
   Agent,
   type AgentEvent,
+  type AgentMessage,
   type StreamFn,
   type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import {
   clampThinkingLevel,
+  createAssistantMessageEventStream,
   createProvider,
   envApiKeyAuth,
+  isRetryableAssistantError,
   type Api,
   type AssistantMessage,
+  type AssistantMessageEvent,
   type AuthContext,
+  type CacheRetention,
   type Model,
   type Models,
+  type SimpleStreamOptions,
+  type ToolCall,
+  type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 
 import { HarnessError, classifyHarnessError } from "./errors";
-import type { Harness, HarnessContext, WhipConfig } from "./index";
+import type {
+  Harness,
+  HarnessContext,
+  PromptCacheRetention,
+  WhipConfig,
+  WhipModelOverride,
+} from "./index";
 import { createPiTools } from "./pi-tools";
 import {
   MIN_SECRET_LENGTH,
@@ -76,6 +90,21 @@ const DEFAULT_WALL_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_TRACE_PAYLOAD_CHARS = 2000;
 
+const DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.65;
+const DEFAULT_COMPACTION_KEEP_RECENT_TURNS = 3;
+const DEFAULT_COMPACTION_MIN_FOLD_CHARS = 240;
+const COMPACTION_PREVIEW_CHARS = 160;
+const COMPACTION_CHARS_PER_TOKEN = 3.5;
+const COMPACTION_IMAGE_TOKENS = 1000;
+
+const DEFAULT_MAX_TURN_RETRIES = 2;
+const DEFAULT_MAX_TOTAL_RETRIES = 6;
+const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+const DEFAULT_RETRY_MAX_DELAY_MS = 10_000;
+
+const WRAP_UP_PROMPT =
+  "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered.";
+
 const PROVIDER_ALIASES: Record<string, string> = {
   gemini: "google",
   bedrock: "amazon-bedrock",
@@ -96,6 +125,35 @@ export type PiHarnessOptions = {
   readonly timeoutMs?: number;
   /** Override idle-activity timeout in ms. */
   readonly idleTimeoutMs?: number;
+  /** Explicit prompt-cache retention preference passed to pi-ai. Defaults to "short". */
+  readonly cacheRetention?: PromptCacheRetention;
+  /** Optional fallback model specs tried in order when the primary model fails. */
+  readonly fallbackModels?: readonly string[];
+  /** Optional per-model contextWindow / maxTokens overrides (in addition to whipConfig.modelOverrides). */
+  readonly modelOverrides?: Readonly<Record<string, WhipModelOverride>>;
+  /** Max transient retries per turn on the same model. Defaults to 2. */
+  readonly maxTurnRetries?: number;
+  /** Total transient retry cap across the entire run. Defaults to 6. */
+  readonly maxTotalRetries?: number;
+  /** Initial backoff delay in ms for transient retries. Defaults to 500. */
+  readonly retryBaseDelayMs?: number;
+  /** Cap on per-attempt backoff delay in ms. Defaults to 10000. */
+  readonly retryMaxDelayMs?: number;
+  /** Context compaction trigger ratio of model.contextWindow. Defaults to 0.65. */
+  readonly compactionThresholdRatio?: number;
+  /** Number of most-recent turns kept verbatim during compaction. Defaults to 3. */
+  readonly compactionKeepRecentTurns?: number;
+};
+
+export type CompactPiContextOptions = {
+  /** Model context window in tokens. Compaction triggers when estimated tokens exceed `contextWindow * thresholdRatio`. */
+  readonly contextWindow: number;
+  /** Trigger threshold as a fraction of `contextWindow`. Defaults to 0.65. */
+  readonly thresholdRatio?: number;
+  /** Number of most-recent assistant turns (and their tool results) preserved verbatim. Defaults to 3. */
+  readonly keepRecentTurns?: number;
+  /** Minimum character length of a stale tool result before folding it. Defaults to 240. */
+  readonly minFoldChars?: number;
 };
 
 export type ResolvedPiModel = {
@@ -116,6 +174,75 @@ function getCatalog(): Models {
 function readTimeoutMs(envKey: string, fallbackMs: number): number {
   const raw = Number(process.env[envKey]);
   return Number.isFinite(raw) && raw > 0 ? raw : fallbackMs;
+}
+
+function positiveInt(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
+function findModelOverride(
+  spec: string | undefined,
+  model: Model<Api>,
+  overrides: Readonly<Record<string, WhipModelOverride>> | undefined,
+): WhipModelOverride | undefined {
+  if (!overrides) return undefined;
+  const keys = [
+    spec,
+    model.id,
+    `${model.provider}/${model.id}`,
+    `${model.provider}:${model.id}`,
+  ];
+  for (const key of keys) {
+    if (key && Object.prototype.hasOwnProperty.call(overrides, key)) {
+      return overrides[key];
+    }
+  }
+  return undefined;
+}
+
+function applyModelOverrides(
+  resolved: ResolvedPiModel,
+  spec: string | undefined,
+  whip: WhipConfig | undefined,
+  extraOverrides?: Readonly<Record<string, WhipModelOverride>>,
+): ResolvedPiModel {
+  const perModelExtra = findModelOverride(spec, resolved.model, extraOverrides);
+  const perModelWhip = findModelOverride(
+    spec,
+    resolved.model,
+    whip?.modelOverrides,
+  );
+  const defaultContextWindow = resolved.customProvider
+    ? positiveInt(whip?.contextWindow)
+    : undefined;
+  const defaultMaxTokens = resolved.customProvider
+    ? positiveInt(whip?.maxTokens)
+    : undefined;
+
+  const contextWindow =
+    positiveInt(perModelExtra?.contextWindow) ??
+    positiveInt(perModelWhip?.contextWindow) ??
+    defaultContextWindow;
+  const maxTokens =
+    positiveInt(perModelExtra?.maxTokens) ??
+    positiveInt(perModelWhip?.maxTokens) ??
+    defaultMaxTokens;
+
+  if (contextWindow === undefined && maxTokens === undefined) {
+    return resolved;
+  }
+
+  return {
+    ...resolved,
+    model: {
+      ...resolved.model,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    },
+  };
 }
 
 function normalizeProviderId(raw: string): string {
@@ -284,20 +411,25 @@ function pickDefaultBuiltinSpec(ctxEnv: Record<string, string>): {
 export function resolvePiModel(
   modelSpec: string | undefined,
   ctx: Pick<HarnessContext, "env" | "whipConfig">,
+  extraOverrides?: Readonly<Record<string, WhipModelOverride>>,
 ): ResolvedPiModel {
   const catalog = getCatalog();
   const spec = modelSpec?.trim();
   const whip = ctx.whipConfig;
+  const finish = (resolved: ResolvedPiModel): ResolvedPiModel =>
+    applyModelOverrides(resolved, spec, whip, extraOverrides);
 
   if (!spec) {
     if (whip) {
       const defaultId = whip.defaultModel ?? whip.models[0];
       if (defaultId) {
-        return resolveCustomModel(whip.provider, defaultId, ctx.env);
+        return finish(resolveCustomModel(whip.provider, defaultId, ctx.env));
       }
     }
     const fallback = pickDefaultBuiltinSpec(ctx.env);
-    return resolveBuiltinModel(fallback.provider, fallback.modelId, ctx.env);
+    return finish(
+      resolveBuiltinModel(fallback.provider, fallback.modelId, ctx.env),
+    );
   }
 
   // 1. Explicit `provider:model` syntax.
@@ -306,11 +438,11 @@ export function resolvePiModel(
     const rawPrefix = spec.slice(0, colonIdx);
     const rest = spec.slice(colonIdx + 1);
     if (whip && rawPrefix === whip.provider.name) {
-      return resolveCustomModel(whip.provider, rest, ctx.env);
+      return finish(resolveCustomModel(whip.provider, rest, ctx.env));
     }
     const normalized = normalizeProviderId(rawPrefix);
     if (catalog.getProvider(normalized)) {
-      return resolveBuiltinModel(normalized, rest, ctx.env);
+      return finish(resolveBuiltinModel(normalized, rest, ctx.env));
     }
   }
 
@@ -320,45 +452,273 @@ export function resolvePiModel(
     const rawPrefix = spec.slice(0, slashIdx);
     const rest = spec.slice(slashIdx + 1);
     if (whip && rawPrefix === whip.provider.name) {
-      return resolveCustomModel(whip.provider, rest, ctx.env);
+      return finish(resolveCustomModel(whip.provider, rest, ctx.env));
     }
     if (whip && (whip.models.includes(spec) || whip.defaultModel === spec)) {
-      return resolveCustomModel(whip.provider, spec, ctx.env);
+      return finish(resolveCustomModel(whip.provider, spec, ctx.env));
     }
     const normalized = normalizeProviderId(rawPrefix);
     if (catalog.getProvider(normalized)) {
-      return resolveBuiltinModel(normalized, rest, ctx.env);
+      return finish(resolveBuiltinModel(normalized, rest, ctx.env));
     }
     if (whip) {
-      return resolveCustomModel(whip.provider, spec, ctx.env);
+      return finish(resolveCustomModel(whip.provider, spec, ctx.env));
     }
   }
 
   // 3. Plain model id: check whipConfig panel, well-known model family prefixes,
   //    built-in catalogs, then fall back to whipConfig provider if configured.
   if (whip && (whip.models.includes(spec) || whip.defaultModel === spec)) {
-    return resolveCustomModel(whip.provider, spec, ctx.env);
+    return finish(resolveCustomModel(whip.provider, spec, ctx.env));
   }
 
   const inferredProvider = inferBuiltinProviderFromPlainId(spec);
   if (inferredProvider) {
-    return resolveBuiltinModel(inferredProvider, spec, ctx.env);
+    return finish(resolveBuiltinModel(inferredProvider, spec, ctx.env));
   }
 
   for (const providerId of PLAIN_SEARCH_PROVIDERS) {
     if (catalog.getModel(providerId, spec)) {
-      return resolveBuiltinModel(providerId, spec, ctx.env);
+      return finish(resolveBuiltinModel(providerId, spec, ctx.env));
     }
   }
 
   if (whip) {
-    return resolveCustomModel(whip.provider, spec, ctx.env);
+    return finish(resolveCustomModel(whip.provider, spec, ctx.env));
   }
 
   throw new HarnessError(
     `Unknown pi model "${spec}". Use "provider/model" (e.g. "anthropic/claude-opus-4-6", "openai/gpt-5.4", "google/gemini-2.5-pro") or configure a custom provider.`,
     "unknown",
   );
+}
+
+/**
+ * Estimate token count for a Pi agent transcript using a fast, pure
+ * characters-per-token heuristic matching pi-ai's estimator.
+ */
+export function estimatePiContextTokens(
+  messages: readonly AgentMessage[],
+): number {
+  let chars = 0;
+  let imageTokens = 0;
+
+  for (const message of messages) {
+    if (message.role === "system") {
+      if (typeof message.content === "string") {
+        chars += message.content.length;
+      } else {
+        for (const block of message.content) {
+          chars += block.text.length;
+        }
+      }
+      if (message.sections) {
+        for (const [k, v] of Object.entries(message.sections)) {
+          chars += k.length + (v ? v.length : 0);
+        }
+      }
+      if (message.toolsAdded && message.toolsAdded.length > 0) {
+        try {
+          chars += JSON.stringify(message.toolsAdded).length;
+        } catch {
+          chars += message.toolsAdded.length * 200;
+        }
+      }
+    } else if (message.role === "user") {
+      if (typeof message.content === "string") {
+        chars += message.content.length;
+      } else {
+        for (const block of message.content) {
+          if (block.type === "text") chars += block.text.length;
+          else if (block.type === "image")
+            imageTokens += COMPACTION_IMAGE_TOKENS;
+        }
+      }
+    } else if (message.role === "assistant") {
+      for (const block of message.content) {
+        if (block.type === "text") {
+          chars += block.text.length;
+        } else if (block.type === "thinking") {
+          chars += block.thinking.length;
+        } else if (block.type === "toolCall") {
+          chars += block.name.length;
+          try {
+            chars += JSON.stringify(block.arguments).length;
+          } catch {
+            chars += 100;
+          }
+        }
+      }
+    } else if (message.role === "toolResult") {
+      chars += message.toolName.length;
+      for (const block of message.content) {
+        if (block.type === "text") chars += block.text.length;
+        else if (block.type === "image") imageTokens += COMPACTION_IMAGE_TOKENS;
+      }
+    }
+  }
+
+  return Math.ceil(chars / COMPACTION_CHARS_PER_TOKEN) + imageTokens;
+}
+
+function summarizeToolCallTarget(call: ToolCall | undefined): string {
+  if (!call) return "";
+  const args = call.arguments;
+  const parts: string[] = [];
+
+  const path = typeof args["path"] === "string" ? args["path"] : undefined;
+  const startLine =
+    typeof args["start_line"] === "number"
+      ? args["start_line"]
+      : typeof args["offset"] === "number"
+        ? args["offset"]
+        : undefined;
+  const endLine =
+    typeof args["end_line"] === "number"
+      ? args["end_line"]
+      : typeof args["limit"] === "number" && startLine !== undefined
+        ? startLine + args["limit"] - 1
+        : undefined;
+
+  if (path) {
+    if (startLine !== undefined && endLine !== undefined) {
+      parts.push(`${path}:${startLine}-${endLine}`);
+    } else if (startLine !== undefined) {
+      parts.push(`${path}:${startLine}+`);
+    } else {
+      parts.push(path);
+    }
+  }
+
+  if (typeof args["pattern"] === "string") {
+    parts.push(`pattern=${JSON.stringify(args["pattern"].slice(0, 60))}`);
+  }
+  if (typeof args["glob"] === "string") {
+    parts.push(`glob=${JSON.stringify(args["glob"].slice(0, 60))}`);
+  }
+  if (typeof args["subcommand"] === "string") {
+    const extra = Array.isArray(args["args"])
+      ? args["args"]
+          .filter((item): item is string => typeof item === "string")
+          .slice(0, 4)
+          .join(" ")
+      : "";
+    parts.push(`git ${args["subcommand"]}${extra ? ` ${extra}` : ""}`);
+  }
+
+  return parts.length > 0 ? ` (${parts.join(", ")})` : "";
+}
+
+function foldToolResultMessage(
+  message: ToolResultMessage,
+  call: ToolCall | undefined,
+  minFoldChars: number,
+): ToolResultMessage {
+  const textParts: string[] = [];
+  const nonTextBlocks: ToolResultMessage["content"] = [];
+  for (const block of message.content) {
+    if (block.type === "text") {
+      textParts.push(block.text);
+    } else {
+      nonTextBlocks.push(block);
+    }
+  }
+
+  const fullText = textParts.join("\n");
+  if (
+    fullText.length <= minFoldChars ||
+    fullText.startsWith("[compacted tool_result ")
+  ) {
+    return message;
+  }
+
+  const lineCount = fullText.length === 0 ? 0 : fullText.split("\n").length;
+  const target = summarizeToolCallTarget(call);
+  const compactPreview = fullText
+    .slice(0, COMPACTION_PREVIEW_CHARS)
+    .replace(/\s+/g, " ")
+    .trim();
+  const suffix = fullText.length > COMPACTION_PREVIEW_CHARS ? "..." : "";
+  const errorTag = message.isError ? ", error" : "";
+  const summary =
+    `[compacted tool_result ${message.toolName}${target}: ${lineCount} lines, ${fullText.length} chars${errorTag}]\n` +
+    `Preview: ${compactPreview}${suffix}`;
+
+  return {
+    ...message,
+    content: [{ type: "text", text: summary }, ...nonTextBlocks],
+    details: undefined,
+  };
+}
+
+/**
+ * Pure context compaction for Pi agent transcripts.
+ *
+ * When estimated context tokens exceed `contextWindow * thresholdRatio`
+ * (default 0.65), folds stale `toolResult` messages older than the most recent
+ * `keepRecentTurns` turns (default 3) into compact summaries while strictly
+ * preserving all `system` messages, all `user` messages (including the initial
+ * prompt / inline diff), all `assistant` messages, and everything in the last
+ * `keepRecentTurns` turns verbatim.
+ */
+export function compactPiContext(
+  messages: readonly AgentMessage[],
+  opts: CompactPiContextOptions,
+): AgentMessage[] {
+  const contextWindow = opts.contextWindow;
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
+    return [...messages];
+  }
+  const thresholdRatio =
+    opts.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
+  const keepRecentTurns = Math.max(
+    0,
+    Math.floor(opts.keepRecentTurns ?? DEFAULT_COMPACTION_KEEP_RECENT_TURNS),
+  );
+  const minFoldChars = Math.max(
+    0,
+    Math.floor(opts.minFoldChars ?? DEFAULT_COMPACTION_MIN_FOLD_CHARS),
+  );
+
+  const thresholdTokens = Math.floor(contextWindow * thresholdRatio);
+  if (estimatePiContextTokens(messages) <= thresholdTokens) {
+    return [...messages];
+  }
+
+  const assistantIndices: number[] = [];
+  const toolCallsById = new Map<string, ToolCall>();
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg && msg.role === "assistant") {
+      assistantIndices.push(i);
+      for (const block of msg.content) {
+        if (block.type === "toolCall") {
+          toolCallsById.set(block.id, block);
+        }
+      }
+    }
+  }
+
+  if (assistantIndices.length <= keepRecentTurns) {
+    return [...messages];
+  }
+
+  const keepFromIndex =
+    keepRecentTurns === 0
+      ? messages.length
+      : (assistantIndices[assistantIndices.length - keepRecentTurns] ??
+        messages.length);
+
+  return messages.map((msg, index) => {
+    if (index >= keepFromIndex || msg.role !== "toolResult") {
+      return msg;
+    }
+    return foldToolResultMessage(
+      msg,
+      toolCallsById.get(msg.toolCallId),
+      minFoldChars,
+    );
+  });
 }
 
 function expandHomePath(filePath: string): string {
@@ -380,12 +740,27 @@ export function createPiAuthContext(
 }
 
 function createDefaultStreamFn(
-  resolved: ResolvedPiModel,
+  candidates: readonly ResolvedPiModel[],
   ctxEnv: Record<string, string>,
 ): StreamFn {
   const models = builtinModels({ authContext: createPiAuthContext(ctxEnv) });
-  if (resolved.customProvider) {
-    const cp = resolved.customProvider;
+  const customByProvider = new Map<
+    string,
+    {
+      provider: NonNullable<ResolvedPiModel["customProvider"]>;
+      list: Model<Api>[];
+    }
+  >();
+  for (const candidate of candidates) {
+    if (!candidate.customProvider) continue;
+    const cp = candidate.customProvider;
+    const entry = customByProvider.get(cp.name) ?? { provider: cp, list: [] };
+    if (!entry.list.some((m) => m.id === candidate.model.id)) {
+      entry.list.push(candidate.model);
+    }
+    customByProvider.set(cp.name, entry);
+  }
+  for (const { provider: cp, list } of customByProvider.values()) {
     models.setProvider(
       createProvider({
         id: cp.name,
@@ -394,7 +769,7 @@ function createDefaultStreamFn(
         auth: {
           apiKey: envApiKeyAuth(cp.label ?? cp.name, [cp.apiKeyEnv]),
         },
-        models: [resolved.model],
+        models: list,
         api: openAICompletionsApi(),
       }),
     );
@@ -506,6 +881,114 @@ function extractAssistantText(message: AssistantMessage): string {
   return parts.join("");
 }
 
+function makeSyntheticErrorMessage(
+  model: Model<Api>,
+  errorMessage: string,
+  stopReason: "error" | "aborted",
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    errorMessage,
+    timestamp: Date.now(),
+  };
+}
+
+function isFallbackEligibleError(message: AssistantMessage): boolean {
+  if (message.stopReason !== "error") return false;
+  if (isRetryableAssistantError(message)) return true;
+  const errText = message.errorMessage ?? "";
+  const kind = classifyHarnessError(errText);
+  if (kind === "quota" || kind === "rate-limit") return true;
+  return /\b(401|402|403|404|429|5\d\d|unauthorized|forbidden|model.?not.?found|not found|unavailable|overloaded|capacity|quota|billing|payment required|insufficient)\b/i.test(
+    errText,
+  );
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) return Promise.resolve(!signal?.aborted);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function buildUsageEvent(
+  message: AssistantMessage,
+  fallbackDurationMs: number,
+): Extract<HarnessTraceEvent, { type: "usage" }> | undefined {
+  const usage = message.usage;
+  const inputTokens = Number.isFinite(usage?.input) ? usage.input : 0;
+  const outputTokens = Number.isFinite(usage?.output) ? usage.output : 0;
+  const cacheReadTokens = Number.isFinite(usage?.cacheRead)
+    ? usage.cacheRead
+    : 0;
+  const cacheWriteTokens = Number.isFinite(usage?.cacheWrite)
+    ? usage.cacheWrite
+    : 0;
+  const reasoningTokens =
+    typeof usage?.reasoning === "number" && Number.isFinite(usage.reasoning)
+      ? usage.reasoning
+      : undefined;
+  const computedTotal =
+    inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+  const totalTokens =
+    Number.isFinite(usage?.totalTokens) && usage.totalTokens > 0
+      ? usage.totalTokens
+      : computedTotal;
+  const costTotal = usage?.cost?.total;
+  const costUsd =
+    typeof costTotal === "number" && Number.isFinite(costTotal) && costTotal > 0
+      ? costTotal
+      : undefined;
+
+  const isFailedTurn =
+    message.stopReason === "error" || message.stopReason === "aborted";
+  if (isFailedTurn && totalTokens === 0 && costUsd === undefined) {
+    return undefined;
+  }
+
+  const durationMs =
+    typeof message.durationMs === "number" &&
+    Number.isFinite(message.durationMs)
+      ? Math.max(0, Math.round(message.durationMs))
+      : Math.max(0, Math.round(fallbackDurationMs));
+
+  return {
+    type: "usage",
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    totalTokens,
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    durationMs,
+    turns: 1,
+  };
+}
+
 /**
  * In-process Pi agent harness powered by `@earendil-works/pi-agent-core` and
  * `@earendil-works/pi-ai`. Runs without spawning an external CLI, supports
@@ -521,21 +1004,74 @@ export function piHarness(options?: PiHarnessOptions): Harness {
     available: () => Promise.resolve(true),
     review: async (ctx: HarnessContext): Promise<string> => {
       const log = ctx.logger.child("pi");
-      const resolved = resolvePiModel(ctx.model, ctx);
+      const primary = resolvePiModel(ctx.model, ctx, options?.modelOverrides);
+
+      const primaryCandidate = { spec: ctx.model, resolved: primary };
+      const candidates: Array<{
+        readonly spec: string | undefined;
+        readonly resolved: ResolvedPiModel;
+      }> = [primaryCandidate];
+      const seenCandidateKeys = new Set<string>([
+        `${primary.model.provider}/${primary.model.id}`,
+      ]);
+      const rawFallbacks = [
+        ...(ctx.fallbackModels ?? []),
+        ...(options?.fallbackModels ?? []),
+        ...(ctx.whipConfig?.fallbackModels ?? []),
+      ];
+      for (const fallbackSpec of rawFallbacks) {
+        const trimmed = fallbackSpec.trim();
+        if (!trimmed) continue;
+        try {
+          const resolvedFallback = resolvePiModel(
+            trimmed,
+            ctx,
+            options?.modelOverrides,
+          );
+          const key = `${resolvedFallback.model.provider}/${resolvedFallback.model.id}`;
+          if (seenCandidateKeys.has(key)) continue;
+          seenCandidateKeys.add(key);
+          candidates.push({ spec: trimmed, resolved: resolvedFallback });
+        } catch (err) {
+          log.warn("ignoring unresolvable fallback model", {
+            model: trimmed,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
 
       const secrets: string[] = [
         ...envSecretValues(process.env),
         ...forwardedSecretValues(ctx.env),
       ];
-      if (resolved.apiKey && resolved.apiKey.length >= MIN_SECRET_LENGTH) {
-        secrets.push(resolved.apiKey);
+      for (const candidate of candidates) {
+        if (
+          candidate.resolved.apiKey &&
+          candidate.resolved.apiKey.length >= MIN_SECRET_LENGTH &&
+          !secrets.includes(candidate.resolved.apiKey)
+        ) {
+          secrets.push(candidate.resolved.apiKey);
+        }
       }
 
       const scrub = (s: string | undefined): string | undefined =>
         s === undefined ? undefined : redactSecrets(s, secrets);
 
-      const traceModel =
-        ctx.model ?? `${resolved.model.provider}/${resolved.model.id}`;
+      let activeCandidateIndex = 0;
+      const getActiveCandidate = () =>
+        candidates[activeCandidateIndex] ?? primaryCandidate;
+      const getActiveResolved = (): ResolvedPiModel =>
+        getActiveCandidate().resolved;
+      const getActiveThinkingLevel = (model: Model<Api>): ThinkingLevel =>
+        ctx.reasoning ? clampThinkingLevel(model, ctx.reasoning) : "off";
+      const getActiveTraceModel = (): string => {
+        const current = getActiveCandidate();
+        return (
+          current.spec ??
+          `${current.resolved.model.provider}/${current.resolved.model.id}`
+        );
+      };
+
       const emit = (event: HarnessTraceEvent): void => {
         if (!ctx.trace) return;
         const scrubbed: HarnessTraceEvent = {
@@ -545,7 +1081,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           ...("result" in event ? { result: scrub(event.result) } : {}),
           ...("text" in event ? { text: scrub(event.text) ?? "" } : {}),
           ...("error" in event ? { error: scrub(event.error) ?? "" } : {}),
-          model: event.model ?? traceModel,
+          model: event.model ?? getActiveTraceModel(),
           phase: event.phase ?? ctx.phase,
         } as HarnessTraceEvent;
         ctx.trace(scrubbed);
@@ -562,10 +1098,31 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const idleTimeoutMs =
         options?.idleTimeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS);
+      const cacheRetention: CacheRetention =
+        options?.cacheRetention ?? ctx.cacheRetention ?? "short";
+      const maxTurnRetries = Math.max(
+        0,
+        Math.floor(options?.maxTurnRetries ?? DEFAULT_MAX_TURN_RETRIES),
+      );
+      const maxTotalRetries = Math.max(
+        0,
+        Math.floor(options?.maxTotalRetries ?? DEFAULT_MAX_TOTAL_RETRIES),
+      );
+      const retryBaseDelayMs = Math.max(
+        0,
+        options?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+      );
+      const retryMaxDelayMs = Math.max(
+        retryBaseDelayMs,
+        options?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS,
+      );
+      const compactionThresholdRatio =
+        options?.compactionThresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
+      const compactionKeepRecentTurns =
+        options?.compactionKeepRecentTurns ??
+        DEFAULT_COMPACTION_KEEP_RECENT_TURNS;
 
-      const thinkingLevel: ThinkingLevel = ctx.reasoning
-        ? clampThinkingLevel(resolved.model, ctx.reasoning)
-        : "off";
+      const initialThinkingLevel = getActiveThinkingLevel(primary.model);
 
       const tools = createPiTools({
         workdir: ctx.workdir,
@@ -576,13 +1133,21 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       });
 
       const baseStreamFn =
-        options?.streamFn ?? createDefaultStreamFn(resolved, ctx.env);
+        options?.streamFn ??
+        createDefaultStreamFn(
+          candidates.map((c) => c.resolved),
+          ctx.env,
+        );
 
       let turnCount = 0;
+      let inWrapUpTurn = false;
       let maxTurnsExceeded = false;
+      let totalRetriesUsed = 0;
+      let turnStartMs = Date.now();
       let finalAssistant: AssistantMessage | undefined;
       let timeoutError: HarnessError | undefined;
       let errorEmitted = false;
+      let resetIdleTimer = (): void => {};
 
       const emitErrorOnce = (message: string): void => {
         if (errorEmitted) return;
@@ -592,32 +1157,282 @@ export function piHarness(options?: PiHarnessOptions): Harness {
 
       const runAbortController = new AbortController();
 
-      const streamFn: StreamFn = (model, context, streamOptions) => {
+      const streamFn: StreamFn = (_model, context, streamOptions) => {
         const combinedSignal = streamOptions?.signal
           ? AbortSignal.any([streamOptions.signal, runAbortController.signal])
           : runAbortController.signal;
-        return baseStreamFn(model, context, {
-          ...streamOptions,
-          signal: combinedSignal,
-        });
+        const outerStream = createAssistantMessageEventStream();
+
+        void (async () => {
+          let turnRetriesForModel = 0;
+
+          while (true) {
+            const currentResolved = getActiveResolved();
+            const currentThinking = getActiveThinkingLevel(
+              currentResolved.model,
+            );
+            const effectiveOptions: SimpleStreamOptions = {
+              ...streamOptions,
+              apiKey: currentResolved.apiKey ?? streamOptions?.apiKey,
+              cacheRetention,
+              ...(inWrapUpTurn ? { toolChoice: "none" as const } : {}),
+              reasoning:
+                currentThinking === "off" ? undefined : currentThinking,
+              signal: combinedSignal,
+            };
+
+            let pendingStart:
+              | Extract<AssistantMessageEvent, { type: "start" }>
+              | undefined;
+            let flushed = false;
+            let attemptError: AssistantMessage | undefined;
+            let completed = false;
+
+            try {
+              const innerStream = await baseStreamFn(
+                currentResolved.model,
+                context,
+                effectiveOptions,
+              );
+              for await (const event of innerStream) {
+                resetIdleTimer();
+                if (event.type === "start") {
+                  pendingStart = event;
+                  continue;
+                }
+                if (event.type === "done") {
+                  if (!flushed && pendingStart) {
+                    outerStream.push(pendingStart);
+                    flushed = true;
+                  }
+                  outerStream.push(event);
+                  outerStream.end(event.message);
+                  completed = true;
+                  break;
+                }
+                if (event.type === "error") {
+                  if (flushed) {
+                    outerStream.push(event);
+                    outerStream.end(event.error);
+                    completed = true;
+                    break;
+                  }
+                  attemptError = event.error;
+                  break;
+                }
+                // Content delta or block boundary: commit the buffered start event.
+                if (!flushed && pendingStart) {
+                  outerStream.push(pendingStart);
+                  flushed = true;
+                }
+                outerStream.push(event);
+              }
+
+              if (completed) return;
+
+              if (!attemptError) {
+                const settled = await innerStream.result();
+                if (settled.stopReason === "error") {
+                  attemptError = settled;
+                } else if (settled.stopReason === "aborted") {
+                  if (!flushed && pendingStart) outerStream.push(pendingStart);
+                  outerStream.push({
+                    type: "error",
+                    reason: "aborted",
+                    error: settled,
+                  });
+                  outerStream.end(settled);
+                  return;
+                } else {
+                  if (!flushed && pendingStart) outerStream.push(pendingStart);
+                  outerStream.push({
+                    type: "done",
+                    reason:
+                      settled.stopReason === "length" ||
+                      settled.stopReason === "toolUse"
+                        ? settled.stopReason
+                        : "stop",
+                    message: settled,
+                  });
+                  outerStream.end(settled);
+                  return;
+                }
+              }
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              const stopReason = combinedSignal.aborted ? "aborted" : "error";
+              const synthetic = makeSyntheticErrorMessage(
+                currentResolved.model,
+                errMsg,
+                stopReason,
+              );
+              if (flushed || stopReason === "aborted") {
+                outerStream.push({
+                  type: "error",
+                  reason: stopReason,
+                  error: synthetic,
+                });
+                outerStream.end(synthetic);
+                return;
+              }
+              attemptError = synthetic;
+            }
+
+            if (!attemptError) return;
+
+            if (
+              combinedSignal.aborted ||
+              attemptError.stopReason === "aborted"
+            ) {
+              outerStream.push({
+                type: "error",
+                reason: "aborted",
+                error: attemptError,
+              });
+              outerStream.end(attemptError);
+              return;
+            }
+
+            const transient = isRetryableAssistantError(attemptError);
+            if (
+              transient &&
+              turnRetriesForModel < maxTurnRetries &&
+              totalRetriesUsed < maxTotalRetries
+            ) {
+              const delayMs = Math.min(
+                retryMaxDelayMs,
+                retryBaseDelayMs * 2 ** turnRetriesForModel,
+              );
+              turnRetriesForModel += 1;
+              totalRetriesUsed += 1;
+              log.warn("retrying transient pi turn error", {
+                model: getActiveTraceModel(),
+                attempt: turnRetriesForModel,
+                maxTurnRetries,
+                totalRetriesUsed,
+                delayMs,
+                error: scrub(attemptError.errorMessage),
+              });
+              resetIdleTimer();
+              const slept = await sleepAbortable(delayMs, combinedSignal);
+              if (!slept) {
+                const aborted = makeSyntheticErrorMessage(
+                  currentResolved.model,
+                  "pi request aborted during retry backoff",
+                  "aborted",
+                );
+                outerStream.push({
+                  type: "error",
+                  reason: "aborted",
+                  error: aborted,
+                });
+                outerStream.end(aborted);
+                return;
+              }
+              continue;
+            }
+
+            if (
+              activeCandidateIndex + 1 < candidates.length &&
+              isFallbackEligibleError(attemptError)
+            ) {
+              const previousModel = getActiveTraceModel();
+              activeCandidateIndex += 1;
+              turnRetriesForModel = 0;
+              log.warn("switching pi harness to fallback model", {
+                from: previousModel,
+                to: getActiveTraceModel(),
+                error: scrub(attemptError.errorMessage),
+              });
+              resetIdleTimer();
+              continue;
+            }
+
+            outerStream.push({
+              type: "error",
+              reason: "error",
+              error: attemptError,
+            });
+            outerStream.end(attemptError);
+            return;
+          }
+        })();
+
+        return outerStream;
       };
 
       const agent = new Agent({
         initialState: {
           systemPrompt: ctx.systemPrompt,
-          model: resolved.model,
-          thinkingLevel,
+          model: primary.model,
+          thinkingLevel: initialThinkingLevel,
           tools,
         },
         streamFn,
-        getApiKey: () => resolved.apiKey,
+        getApiKey: () => getActiveResolved().apiKey,
         sessionId: ctx.cacheKey,
         toolExecution: readOnly ? "parallel" : "sequential",
-        prepareRequest: () => {
+        transformContext: async (messages) => {
+          try {
+            const activeModel = getActiveResolved().model;
+            return compactPiContext(messages, {
+              contextWindow: activeModel.contextWindow,
+              thresholdRatio: compactionThresholdRatio,
+              keepRecentTurns: compactionKeepRecentTurns,
+            });
+          } catch (err) {
+            log.warn("context compaction failed; keeping original messages", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return messages;
+          }
+        },
+        prepareNextTurnWithContext: (turn) => {
+          if (
+            tools.length > 0 &&
+            maxTurns >= 2 &&
+            !inWrapUpTurn &&
+            turnCount >= maxTurns - 1
+          ) {
+            inWrapUpTurn = true;
+            log.info("entering tool-free wrap-up turn", {
+              turnCount,
+              maxTurns,
+            });
+            return {
+              context: {
+                ...turn.context,
+                tools: [],
+              },
+              messages: [
+                {
+                  role: "user",
+                  content: WRAP_UP_PROMPT,
+                  timestamp: Date.now(),
+                },
+              ],
+            };
+          }
+          return undefined;
+        },
+        prepareRequest: (request) => {
           turnCount += 1;
+          const activeModel = getActiveResolved().model;
+          const activeThinking = getActiveThinkingLevel(activeModel);
+          if (
+            request.model.id !== activeModel.id ||
+            request.model.provider !== activeModel.provider ||
+            request.thinkingLevel !== activeThinking
+          ) {
+            return {
+              model: activeModel,
+              thinkingLevel: activeThinking,
+            };
+          }
+          return undefined;
         },
         beforeToolCall: async () => {
-          if (turnCount >= maxTurns) {
+          if (inWrapUpTurn || turnCount >= maxTurns) {
             maxTurnsExceeded = true;
             return {
               block: true,
@@ -627,8 +1442,16 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           }
           return undefined;
         },
-        finishTurn: () => {
-          if (turnCount >= maxTurns) {
+        finishTurn: (turn) => {
+          if (inWrapUpTurn || turnCount >= maxTurns) {
+            const hasToolCall = turn.message.content.some(
+              (block) => block.type === "toolCall",
+            );
+            const hasText =
+              extractAssistantText(turn.message).trim().length > 0;
+            if (hasToolCall || (inWrapUpTurn && !hasText)) {
+              maxTurnsExceeded = true;
+            }
             return { action: "end" };
           }
           return undefined;
@@ -665,7 +1488,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         triggerTimeoutReject?.(err);
       };
 
-      const resetIdleTimer = (): void => {
+      resetIdleTimer = (): void => {
         if (timeoutError) return;
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
@@ -706,6 +1529,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const unsubscribe = agent.subscribe((event: AgentEvent) => {
         resetIdleTimer();
         switch (event.type) {
+          case "turn_start": {
+            turnStartMs = Date.now();
+            break;
+          }
           case "message_update": {
             const sub = event.assistantMessageEvent;
             if (sub.type === "thinking_delta" && sub.delta) {
@@ -755,6 +1582,13 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             flushStreamingRedactors();
             if (event.message.role === "assistant") {
               finalAssistant = event.message;
+              const usageEvent = buildUsageEvent(
+                event.message,
+                Date.now() - turnStartMs,
+              );
+              if (usageEvent) {
+                emit(usageEvent);
+              }
             }
             break;
           }
@@ -764,14 +1598,20 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       });
 
       log.debug("Running in-process pi harness", {
-        provider: resolved.model.provider,
-        model: resolved.model.id,
-        api: resolved.model.api,
+        provider: primary.model.provider,
+        model: primary.model.id,
+        api: primary.model.api,
+        contextWindow: primary.model.contextWindow,
+        maxTokens: primary.model.maxTokens,
+        fallbackModels: candidates
+          .slice(1)
+          .map((c) => `${c.resolved.model.provider}/${c.resolved.model.id}`),
+        cacheRetention,
         agentic,
         readOnly,
         tools: tools.map((t) => t.name),
         maxTurns,
-        thinkingLevel,
+        thinkingLevel: initialThinkingLevel,
       });
 
       try {

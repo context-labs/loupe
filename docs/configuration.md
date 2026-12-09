@@ -61,6 +61,20 @@ whose globs match a changed file and posts each as its own labeled review
 
 Globs are matched against repo-relative paths. `include` composes with `dir`.
 
+### Top-level `whip` block (custom provider and Pi model overrides)
+
+Optional top-level `whip` configuration in `.loupe.json` declares an OpenAI-compatible provider panel (used by `whip` and `pi`, subject to `LOUPE_ALLOWED_PROVIDER_HOSTS` in Actions; see [Credentials](./credentials.md#repo-supplied-provider-block-loupejson-whip)).
+
+| Field | Required | Default | Applicability | Meaning |
+| --- | --- | --- | --- | --- |
+| `provider` | yes | unset | `whip`, `pi` | Provider connection object: `name` (non-empty string), `baseUrl` (`https:` URL), `apiKeyEnv` (env var name, never a job-infrastructure secret), and optional display `label`. |
+| `models` | yes | unset | `whip`, `pi` | Non-empty array of model IDs served by `provider`. |
+| `defaultModel` | no | first in `models` | `whip`, `pi` | Default model when neither the reviewer nor the CLI/Action sets `model`. |
+| `fallbackModels` | no | unset | `pi` only | Ordered list of non-empty fallback model specs (`provider:model`, `provider/model`, or plain model IDs) Pi switches to monotonically after bounded transient per-turn retries or quota/rate-limit errors. |
+| `contextWindow` | no | unset | `pi` only | Provider-wide default context window override (positive integer) applied only to models resolved through `whip.provider` (not built-in providers). |
+| `maxTokens` | no | unset | `pi` only | Provider-wide default max output token override (positive integer) applied only to models resolved through `whip.provider` (not built-in providers). |
+| `modelOverrides` | no | unset | `pi` only | Map of non-empty model ID or `provider/model` spec to `{ contextWindow?: number, maxTokens?: number }` (each a positive integer). Applies to any Pi model (both built-in and `whip.provider` models) and takes precedence over provider-wide `contextWindow` / `maxTokens` defaults. |
+
 ### `dir`: one directory or several
 
 Top level or per reviewer, a string or a list:
