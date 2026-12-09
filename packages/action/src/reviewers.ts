@@ -3,6 +3,8 @@ import { dirname } from "node:path";
 
 import {
   resolveWithin,
+  type EnsembleLegSpec,
+  type HarnessName,
   type PriorComments,
   type Profile,
   type ReasoningEffort,
@@ -30,9 +32,25 @@ const regexPatternSchema = z
  * optional model/reasoning overrides — so a repo can run, say, a bug-hunting
  * reviewer over source and a migration-risk reviewer over SQL in one pass.
  */
-export type ReviewerHarness = "whip" | "pi" | "claude" | "codex";
+export type ReviewerHarness = HarnessName;
 
 const reviewerHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
+
+const ensembleLegObjectSchema = z
+  .object({
+    model: z.string().trim().min(1),
+    harness: reviewerHarnessSchema.optional(),
+    reasoning: z.enum(["low", "medium", "high"]).optional(),
+    maxTurns: z.number().int().positive().optional(),
+  })
+  .strict();
+
+const ensembleEntrySchema = z.union([
+  z.string().trim().min(1),
+  ensembleLegObjectSchema,
+]);
+
+const ensembleSchema = z.array(ensembleEntrySchema).min(2);
 
 const reviewerSchema = z
   .object({
@@ -60,6 +78,8 @@ const reviewerSchema = z
     profile: z.enum(["quiet", "chill", "assertive"]).optional(),
     /** Second-opinion verification pass to cut false positives (default true). */
     verify: z.boolean().optional(),
+    /** Optional harness override for the verification pass. */
+    verifyHarness: reviewerHarnessSchema.optional(),
     /** Optional model override for the verification pass (cross-model verification). */
     verifyModel: z.string().optional(),
     /** Optional reasoning override for the verification pass. */
@@ -68,8 +88,8 @@ const reviewerSchema = z
     pathInstructions: z
       .array(z.object({ glob: z.string(), instruction: z.string() }))
       .optional(),
-    /** Models to ensemble (>= 2 keeps only findings a majority agree on). */
-    ensemble: z.array(z.string()).optional(),
+    /** Models or heterogeneous leg objects to ensemble (>= 2 legs required). */
+    ensemble: ensembleSchema.optional(),
     /** Skill docs (paths to SKILL.md or a skill dir) to fold into the reviewer. */
     skills: z.array(z.string()).optional(),
     /** Cap on the agentic tool loop for this reviewer (default 10). */
@@ -221,8 +241,10 @@ const configSchema = z.object({
   harness: z.string().optional(),
   model: z.string().optional(),
   reasoning: z.enum(["low", "medium", "high"]).optional(),
+  verifyHarness: reviewerHarnessSchema.optional(),
   verifyModel: z.string().optional(),
   verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+  ensemble: ensembleSchema.optional(),
   profile: z.enum(["quiet", "chill", "assertive"]).optional(),
   timezone: z.string().optional(),
   /** One directory or several; several are reviewed together from the repo root. */
@@ -245,8 +267,10 @@ export type LoupeSettings = {
   readonly harness?: string;
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
+  readonly verifyHarness?: ReviewerHarness;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  readonly ensemble?: readonly EnsembleLegSpec[];
   readonly profile?: Profile;
   readonly timezone?: string;
   readonly dirs?: readonly string[];
@@ -289,8 +313,10 @@ export function loadSettings(
     harness: c.harness,
     model: c.model,
     reasoning: c.reasoning,
+    verifyHarness: c.verifyHarness,
     verifyModel: c.verifyModel,
     verifyReasoning: c.verifyReasoning,
+    ensemble: c.ensemble,
     profile: c.profile,
     timezone: c.timezone,
     dirs: asDirs(c.dir),
@@ -329,10 +355,11 @@ export type Reviewer = {
   readonly agentic?: boolean;
   readonly profile?: Profile;
   readonly verify?: boolean;
+  readonly verifyHarness?: ReviewerHarness;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
-  readonly ensemble?: readonly string[];
+  readonly ensemble?: readonly EnsembleLegSpec[];
   readonly skills?: readonly string[];
   readonly maxTurns?: number;
   readonly maxComments?: number;
@@ -417,6 +444,7 @@ export function loadReviewers(configPath: string): Reviewer[] {
       agentic: r.agentic,
       profile: r.profile,
       verify: r.verify,
+      verifyHarness: r.verifyHarness,
       verifyModel: r.verifyModel,
       verifyReasoning: r.verifyReasoning,
       pathInstructions: r.pathInstructions,

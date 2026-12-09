@@ -169,4 +169,55 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("loads top-level verifyHarness and heterogeneous ensemble from .loupe.json and honors LOUPE_VERIFY_HARNESS override", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-ens-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          verifyHarness: "claude",
+          ensemble: [
+            "openai/gpt-5.4",
+            {
+              model: "anthropic/claude-opus-4-6",
+              harness: "pi",
+              reasoning: "high",
+            },
+          ],
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+      );
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+
+      const fromFile = loadConfig();
+      expect(fromFile.verifyHarnessName).toBe("claude");
+      expect(fromFile.ensembleModels).toEqual([
+        "openai/gpt-5.4",
+        {
+          model: "anthropic/claude-opus-4-6",
+          harness: "pi",
+          reasoning: "high",
+        },
+      ]);
+
+      vi.stubEnv("LOUPE_VERIFY_HARNESS", "pi");
+      vi.stubEnv("LOUPE_ENSEMBLE", "openai/gpt-5.4,google/gemini-2.5-pro");
+      const fromEnv = loadConfig();
+      expect(fromEnv.verifyHarnessName).toBe("pi");
+      expect(fromEnv.ensembleModels).toEqual([
+        "openai/gpt-5.4",
+        "google/gemini-2.5-pro",
+      ]);
+
+      vi.stubEnv("LOUPE_VERIFY_HARNESS", "bogus");
+      expect(() => loadConfig()).toThrow(/Invalid verify-harness/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

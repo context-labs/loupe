@@ -55,6 +55,10 @@ inputs:
     description: "Run the second-opinion verification pass (true/false)."
     required: false
     default: "true"
+  verify-harness:
+    description: "Optional harness override for the verification pass (whip, pi, claude, codex). Overrides .loupe.json; unset = same as harness."
+    required: false
+    default: ""
   verify-model:
     description: "Optional model id for the verification pass (cross-model verification). Overrides .loupe.json; unset = same as model."
     required: false
@@ -136,6 +140,7 @@ runs:
         LOUPE_REVIEWER: ${{ inputs.reviewer }}
         LOUPE_PROFILE: ${{ inputs.profile }}
         LOUPE_VERIFY: ${{ inputs.verify }}
+        LOUPE_VERIFY_HARNESS: ${{ inputs.verify-harness }}
         LOUPE_VERIFY_MODEL: ${{ inputs.verify-model }}
         LOUPE_VERIFY_REASONING: ${{ inputs.verify-reasoning }}
         LOUPE_FULL: ${{ inputs.full }}

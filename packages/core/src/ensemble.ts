@@ -1,43 +1,149 @@
-import type { Finding, Note, Severity } from "./types";
+import type { Finding, FindingConsensus, Note, Severity } from "./types";
 
 const SEV_RANK: Record<Severity, number> = { blocker: 3, warning: 2, nit: 1 };
 
+export const ENSEMBLE_PROXIMITY = 5;
+export const ENSEMBLE_EXTENDED_PROXIMITY = 12;
+
+const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
+  gemini: "google",
+  bedrock: "amazon-bedrock",
+  vertex: "google-vertex",
+};
+
+const BARE_MODEL_PROVIDERS: readonly (readonly [RegExp, string])[] = [
+  [/^claude(?:[-_.]|$)/, "anthropic"],
+  [/^(?:gpt|o1|o3|o4|chatgpt)(?:[-_.]|$)/, "openai"],
+  [/^gemini(?:[-_.]|$)/, "google"],
+  [/^grok(?:[-_.]|$)/, "xai"],
+  [/^kimi(?:[-_.]|$)/, "moonshotai"],
+  [/^deepseek(?:[-_.]|$)/, "deepseek"],
+];
+
+/**
+ * Normalize a model identifier to a canonical `provider/model` form so
+ * duplicate votes cannot be manufactured via casing, `provider:model` syntax,
+ * gateway prefixes (`openrouter/...`), or omitting a well-known provider prefix.
+ */
+export function normalizeModelId(raw: string): string {
+  let id = raw.trim().toLowerCase();
+  if (!id) return "";
+  // Convert `provider:model` into `provider/model` when no slash precedes `:`.
+  if (!id.includes("/") && /^[a-z0-9._-]+:[^/\s]+$/.test(id)) {
+    const colon = id.indexOf(":");
+    id = `${id.slice(0, colon)}/${id.slice(colon + 1)}`;
+  }
+  // Unwrap `openrouter/<provider>/<model>` to canonical `<provider>/<model>`.
+  const parts = id.split("/").filter(Boolean);
+  if (parts.length >= 3 && parts[0] === "openrouter") {
+    id = parts.slice(1).join("/");
+  }
+  const slash = id.indexOf("/");
+  if (slash > 0) {
+    const rawProvider = id.slice(0, slash);
+    const model = id.slice(slash + 1);
+    const provider = PROVIDER_ALIASES[rawProvider] ?? rawProvider;
+    return `${provider}/${model}`;
+  }
+  for (const [pattern, provider] of BARE_MODEL_PROVIDERS) {
+    if (pattern.test(id)) return `${provider}/${id}`;
+  }
+  return id;
+}
+
+/** Return the provider/family prefix of a model id (e.g. "openai", "anthropic"). */
+export function modelFamily(raw: string): string {
+  const canonical = normalizeModelId(raw);
+  const slash = canonical.indexOf("/");
+  return slash > 0 ? canonical.slice(0, slash) : canonical;
+}
+
+export type EnsembleLegFindings = {
+  readonly model: string;
+  readonly findings: readonly Finding[];
+};
+
+export type MergeEnsembleOptions = {
+  /**
+   * Full configured panel of model ids (including legs that failed or timed
+   * out). Deduplicated canonically so the quorum denominator reflects distinct
+   * configured models rather than surviving legs or duplicate entries.
+   */
+  readonly panelModels?: readonly string[];
+};
+
 export type EnsembleResult = {
-  /** Findings a majority of models agreed on — high confidence. */
+  /** Findings a majority of models agreed on (high confidence). */
   readonly confirmed: readonly Finding[];
-  /** Findings only a minority raised — surfaced as lower-confidence. */
+  /** Findings only a minority raised (lower confidence). */
   readonly uncertain: readonly Finding[];
 };
 
-/** Majority threshold for N models: 2-of-2, 2-of-3, 3-of-4, … */
+/** Majority threshold for N models: 2-of-2, 2-of-3, 3-of-4, ... */
 export function majority(n: number): number {
   return Math.floor(n / 2) + 1;
 }
 
+function isEnsembleLegFindingsArray(
+  perModel: readonly (readonly Finding[])[] | readonly EnsembleLegFindings[],
+): perModel is readonly EnsembleLegFindings[] {
+  return perModel.length > 0 && !Array.isArray(perModel[0]);
+}
+
+function dedupeCanonicalModels(models: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of models) {
+    const canonical = normalizeModelId(raw);
+    if (!canonical || seen.has(canonical)) continue;
+    seen.add(canonical);
+    out.push(canonical);
+  }
+  return out;
+}
+
 /**
  * Merge the findings from several models into agreement clusters. Two findings
- * agree when they're on the same file within a small line window AND their
- * bodies are textually similar (see {@link findingsAgree}). A cluster
- * confirmed by at least `threshold` distinct models is
- * high-confidence; the rest are uncertain. The representative is the
- * highest-severity, most detailed finding in the cluster.
+ * agree when they are on the same file within a small line window AND their
+ * bodies, titles, or backticked code identifiers match (see {@link findingsAgree}).
+ * Votes are deduplicated by normalized canonical `provider/model` string (never
+ * by leg index) so listing the same model twice cannot manufacture a majority.
  *
  * The union is sorted by (path, line) and clustered in a single left-to-right
- * pass using a fixed anchor (the earliest member), the same approach as
- * {@link dedupeFindings}. This prevents transitive chaining: without it, a
- * model's vote on a nearby-but-distinct issue could inflate an unrelated
- * finding to "confirmed" by pooling votes through an intermediate finding.
+ * pass using a fixed anchor (the earliest member), preventing transitive
+ * chaining across unrelated nearby issues.
  */
 export function mergeEnsemble(
-  perModel: readonly (readonly Finding[])[],
-  threshold: number,
+  perModel: readonly (readonly Finding[])[] | readonly EnsembleLegFindings[],
+  threshold?: number,
+  options?: MergeEnsembleOptions,
 ): EnsembleResult {
-  // Flatten into one stream tagged with model index, then sort by (path, line).
-  type Member = { model: number; finding: Finding };
+  const legs: readonly EnsembleLegFindings[] = isEnsembleLegFindingsArray(
+    perModel,
+  )
+    ? perModel
+    : perModel.map((findings, i) => ({
+        model: options?.panelModels?.[i] ?? `model-${i + 1}`,
+        findings,
+      }));
+
+  const panelModels = dedupeCanonicalModels([
+    ...(options?.panelModels ?? []),
+    ...legs.map((l) => l.model),
+  ]);
+  const effectiveThreshold =
+    threshold ?? majority(Math.max(2, panelModels.length));
+
+  // Flatten into one stream tagged with normalized canonical model id, then sort by (path, line).
+  type Member = { canonicalModel: string; finding: Finding };
   const flat: Member[] = [];
-  perModel.forEach((findings, model) => {
-    for (const finding of findings) flat.push({ model, finding });
-  });
+  for (const leg of legs) {
+    const canonicalModel = normalizeModelId(leg.model);
+    if (!canonicalModel) continue;
+    for (const finding of leg.findings) {
+      flat.push({ canonicalModel, finding });
+    }
+  }
   flat.sort((a, b) =>
     a.finding.path < b.finding.path
       ? -1
@@ -46,18 +152,12 @@ export function mergeEnsemble(
         : a.finding.line - b.finding.line,
   );
 
-  // Cluster in a single left-to-right pass. A finding joins a cluster when it
-  // agrees with that cluster's anchor (earliest member), not with the previous
-  // finding. Since agreement now has a textual term, a dissimilar finding on
-  // the same lines can start a new cluster BETWEEN two agreeing findings — so
-  // scan back over every earlier cluster still within the line window, not
-  // just the last one. The scan stops as soon as a cluster's anchor is too far
-  // away or on another path, so it stays bounded by the window.
+  // Cluster in a single left-to-right pass against each cluster's fixed anchor.
   type Cluster = {
     anchor: Member;
     rep: Member;
     members: Member[];
-    models: Set<number>;
+    models: Set<string>;
   };
   const clusters: Cluster[] = [];
   for (const member of flat) {
@@ -66,16 +166,21 @@ export function mergeEnsemble(
       const c = clusters[i];
       if (!c) break;
       if (c.anchor.finding.path !== member.finding.path) break;
-      // Anchors are sorted by line, so the first one more than a window away
-      // marks the end of the scan — earlier anchors are farther still.
-      if (member.finding.line - c.anchor.finding.line > 5) break;
+      // Anchors are sorted by line, so the first one beyond the extended
+      // clustering window marks the end of the scan.
+      if (
+        member.finding.line - c.anchor.finding.line >
+        ENSEMBLE_EXTENDED_PROXIMITY
+      ) {
+        break;
+      }
       if (findingsAgree(c.anchor.finding, member.finding)) {
         target = c;
         break;
       }
     }
     if (target) {
-      target.models.add(member.model);
+      target.models.add(member.canonicalModel);
       target.members.push(member);
       if (isStronger(member.finding, target.rep.finding)) target.rep = member;
     } else {
@@ -83,7 +188,7 @@ export function mergeEnsemble(
         anchor: member,
         rep: member,
         members: [member],
-        models: new Set([member.model]),
+        models: new Set([member.canonicalModel]),
       });
     }
   }
@@ -95,7 +200,20 @@ export function mergeEnsemble(
       c.rep.finding,
       c.members.map((m) => m.finding),
     );
-    (c.models.size >= threshold ? confirmed : uncertain).push(chosen);
+    const agreedModels = [
+      ...panelModels.filter((m) => c.models.has(m)),
+      ...[...c.models].filter((m) => !panelModels.includes(m)),
+    ];
+    const consensus: FindingConsensus = {
+      agreedModels,
+      panelModels,
+      agreement:
+        panelModels.length > 0 ? agreedModels.length / panelModels.length : 0,
+    };
+    const withConsensus: Finding = { ...chosen, consensus };
+    (c.models.size >= effectiveThreshold ? confirmed : uncertain).push(
+      withConsensus,
+    );
   }
   return { confirmed, uncertain };
 }
@@ -204,28 +322,123 @@ function isDegenerateBody(s: string): boolean {
   return trigrams(s).size < 3;
 }
 
+const CODE_IDENTIFIER_STOPWORDS = new Set([
+  "null",
+  "undefined",
+  "true",
+  "false",
+  "const",
+  "let",
+  "var",
+  "return",
+  "async",
+  "await",
+  "error",
+  "string",
+  "number",
+  "boolean",
+  "void",
+  "any",
+  "unknown",
+  "never",
+  "object",
+  "array",
+  "promise",
+  "function",
+  "class",
+  "type",
+  "interface",
+  "import",
+  "export",
+  "default",
+  "this",
+  "new",
+  "try",
+  "catch",
+  "throw",
+  "else",
+  "for",
+  "while",
+  "switch",
+  "case",
+  "break",
+  "continue",
+  "from",
+  "value",
+  "data",
+  "result",
+  "item",
+  "index",
+  "key",
+]);
+
+function extractCodeIdentifiers(finding: Finding): Set<string> {
+  const text = `${finding.title ?? ""} ${finding.body}`;
+  const ids = new Set<string>();
+  const backtickRe = /`([^`\r\n]{2,120})`/g;
+  let match: RegExpExecArray | null;
+  while ((match = backtickRe.exec(text)) !== null) {
+    const span = match[1]?.trim();
+    if (!span) continue;
+    const tokenRe = /[A-Za-z_$][A-Za-z0-9_$]{2,}/g;
+    let tok: RegExpExecArray | null;
+    while ((tok = tokenRe.exec(span)) !== null) {
+      const normalized = tok[0].toLowerCase();
+      if (!CODE_IDENTIFIER_STOPWORDS.has(normalized)) {
+        ids.add(normalized);
+      }
+    }
+  }
+  return ids;
+}
+
+function sharedCodeIdentifierCount(a: Finding, b: Finding): number {
+  const idsA = extractCodeIdentifiers(a);
+  if (idsA.size < 2) return 0;
+  const idsB = extractCodeIdentifiers(b);
+  if (idsB.size < 2) return 0;
+  let shared = 0;
+  for (const id of idsA) {
+    if (idsB.has(id)) {
+      shared++;
+      if (shared >= 2) return shared;
+    }
+  }
+  return shared;
+}
+
 /**
- * Findings agree when they're on the same file within `proximity` lines of each
- * other (default 5, matching `mergeEnsemble`) AND their bodies are similar.
- * Position is the cheap pre-filter; only positional candidates pay the
- * trigram comparison. We deliberately err on the side of leaving things in: a
- * degenerate (one-liner) body falls back to position-only agreement within the
- * tight 3-line window, and the threshold is low because a missed agreement
- * costs a finding its confirmed status while a false merge costs one comment.
+ * Findings agree when they are on the same file within `proximity` lines
+ * (default 5) and their bodies are textually similar. When using the default
+ * window (`proximity >= 5`), findings up to `ENSEMBLE_EXTENDED_PROXIMITY` (12)
+ * lines apart also agree when they share a strong title match ({@link titlesMatch})
+ * or at least 2 distinctive backticked code identifiers on the same file.
+ * Degenerate (one-liner) bodies fall back to position-only agreement within 3 lines.
  */
-export function findingsAgree(a: Finding, b: Finding, proximity = 5): boolean {
+export function findingsAgree(
+  a: Finding,
+  b: Finding,
+  proximity = ENSEMBLE_PROXIMITY,
+): boolean {
   if (a.path !== b.path) return false;
   const near = Math.abs(a.line - b.line);
   // Degenerate (one-liner) bodies carry too few trigrams for a meaningful
-  // similarity score, so fall back to position-only agreement — but only
-  // within the tight 3-line window, so a tiny body can't merge with something
-  // anchored far away.
+  // similarity score, so fall back to position-only agreement within 3 lines.
   if (isDegenerateBody(a.body) || isDegenerateBody(b.body)) {
     return near <= 3;
   }
-  return (
-    near <= proximity && bodySimilarity(a.body, b.body) >= SIMILARITY_THRESHOLD
-  );
+  const maxWindow =
+    proximity >= ENSEMBLE_PROXIMITY
+      ? Math.max(proximity, ENSEMBLE_EXTENDED_PROXIMITY)
+      : proximity;
+  if (near > maxWindow) return false;
+  const bodySim = bodySimilarity(a.body, b.body);
+  if (near <= proximity && bodySim >= SIMILARITY_THRESHOLD) {
+    return true;
+  }
+  if (titlesMatch(a, b, bodySim)) return true;
+  if (sharedCodeIdentifierCount(a, b) >= 2) return true;
+  return false;
 }
 
 export const DEDUPE_PROXIMITY = 8;
@@ -294,6 +507,41 @@ export function findingsDedupeMatch(
     return findingsAgree(a, b, tight);
   }
   return false;
+}
+
+function mergeConsensus(
+  members: readonly Finding[],
+): FindingConsensus | undefined {
+  const withConsensus = members
+    .map((m) => m.consensus)
+    .filter((c): c is FindingConsensus => c !== undefined);
+  if (withConsensus.length === 0) return undefined;
+  if (withConsensus.length === 1 && members.length === 1) {
+    return withConsensus[0];
+  }
+  const panelModels = dedupeCanonicalModels(
+    withConsensus.flatMap((c) => [...c.panelModels, ...c.agreedModels]),
+  );
+  const agreedSet = new Set(
+    dedupeCanonicalModels(withConsensus.flatMap((c) => c.agreedModels)),
+  );
+  const agreedModels = [
+    ...panelModels.filter((m) => agreedSet.has(m)),
+    ...[...agreedSet].filter((m) => !panelModels.includes(m)),
+  ];
+  const agreement =
+    panelModels.length > 0 ? agreedModels.length / panelModels.length : 0;
+  const anyVerifiedMinority = withConsensus.some(
+    (c) => c.verifiedMinority === true,
+  );
+  return {
+    agreedModels,
+    panelModels,
+    agreement,
+    ...(agreedModels.length < 2 && anyVerifiedMinority
+      ? { verifiedMinority: true }
+      : {}),
+  };
 }
 
 /**
@@ -375,12 +623,10 @@ export function dedupeFindings(
   for (const c of clusters) {
     const ownerSlot = byReviewer.get(c.rep.reviewer);
     if (ownerSlot) {
-      ownerSlot.inline.push(
-        selectClusterRepresentative(
-          c.rep.finding,
-          c.members.map((m) => m.finding),
-        ),
-      );
+      const memberFindings = c.members.map((m) => m.finding);
+      const chosen = selectClusterRepresentative(c.rep.finding, memberFindings);
+      const consensus = mergeConsensus(memberFindings);
+      ownerSlot.inline.push(consensus ? { ...chosen, consensus } : chosen);
     }
     for (const m of c.members) {
       if (m.reviewer === c.rep.reviewer) continue;

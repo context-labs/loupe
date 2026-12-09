@@ -6,7 +6,10 @@ import {
   publishReview,
   reviewResultFromProduced,
   runReview,
+  type EnsembleLegSpec,
+  type EnsembleModelInput,
   type Finding,
+  type HarnessName,
   type OpenLoupeFinding,
   type PriorComments,
   type ProducedReview,
@@ -53,6 +56,7 @@ export type RunInput = {
   readonly agentic?: boolean;
   readonly profile?: Profile;
   readonly verify?: boolean;
+  readonly verifyHarnessName?: HarnessName;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly full?: boolean;
@@ -68,7 +72,7 @@ export type RunInput = {
   readonly precedentsText?: string;
   readonly hotspots?: boolean;
   readonly incidentMemoryText?: string;
-  readonly ensembleModels?: readonly string[];
+  readonly ensembleModels?: readonly EnsembleLegSpec[];
   readonly skills?: readonly string[];
   readonly timezone?: string;
   readonly whipConfig?: WhipConfig;
@@ -121,10 +125,92 @@ export async function resolveHarness(input: {
   return { harness, harnessEnv };
 }
 
+/**
+ * Resolve the default harness, optional `verifyHarnessName`, and any per-leg
+ * harness overrides on `ensembleModels`, caching resolution per distinct
+ * harness name so each harness binary/credential set is resolved at most once.
+ */
+export async function resolveEnsembleAndVerifyHarnesses(input: {
+  readonly defaultHarnessName: string;
+  readonly verifyHarnessName?: HarnessName;
+  readonly ensembleModels?: readonly EnsembleLegSpec[];
+  readonly resolveOne: (
+    harnessName: string,
+  ) => Promise<{ harness: Harness; harnessEnv: Record<string, string> }>;
+}): Promise<{
+  readonly harness: Harness;
+  readonly harnessEnv: Record<string, string>;
+  readonly verifyHarness?: Harness;
+  readonly verifyHarnessEnv?: Record<string, string>;
+  readonly ensembleModels?: readonly EnsembleModelInput[];
+}> {
+  const cache = new Map<
+    string,
+    Promise<{ harness: Harness; harnessEnv: Record<string, string> }>
+  >();
+  const get = (name: string) => {
+    let pending = cache.get(name);
+    if (!pending) {
+      pending = input.resolveOne(name);
+      cache.set(name, pending);
+    }
+    return pending;
+  };
+
+  const primary = await get(input.defaultHarnessName);
+  const verifyResolved = input.verifyHarnessName
+    ? await get(input.verifyHarnessName)
+    : undefined;
+  const ensembleModels: EnsembleModelInput[] | undefined = input.ensembleModels
+    ? await Promise.all(
+        input.ensembleModels.map(async (leg): Promise<EnsembleModelInput> => {
+          if (typeof leg === "string") return leg;
+          const legResolved = leg.harness ? await get(leg.harness) : undefined;
+          return {
+            model: leg.model,
+            ...(legResolved
+              ? {
+                  harness: legResolved.harness,
+                  harnessEnv: legResolved.harnessEnv,
+                }
+              : {}),
+            ...(leg.reasoning !== undefined
+              ? { reasoning: leg.reasoning }
+              : {}),
+            ...(leg.maxTurns !== undefined ? { maxTurns: leg.maxTurns } : {}),
+          };
+        }),
+      )
+    : undefined;
+
+  return {
+    harness: primary.harness,
+    harnessEnv: primary.harnessEnv,
+    ...(verifyResolved
+      ? {
+          verifyHarness: verifyResolved.harness,
+          verifyHarnessEnv: verifyResolved.harnessEnv,
+        }
+      : {}),
+    ...(ensembleModels ? { ensembleModels } : {}),
+  };
+}
+
 /** Build a ReviewRequest from a RunInput (shared by produce/publish/run). */
-async function buildRequest(input: RunInput): Promise<ReviewRequest> {
+export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
   const { logger } = input;
-  const { harness, harnessEnv } = await resolveHarness(input);
+  const resolved = await resolveEnsembleAndVerifyHarnesses({
+    defaultHarnessName: input.harnessName,
+    verifyHarnessName: input.verifyHarnessName,
+    ensembleModels: input.ensembleModels,
+    resolveOne: (harnessName) =>
+      resolveHarness({
+        harnessName,
+        providers: input.providers,
+        whipConfig: input.whipConfig,
+        logger,
+      }),
+  });
   return {
     octokit: makeOctokit(input.token, logger),
     ref: {
@@ -132,11 +218,11 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
       repo: input.repo,
       pull_number: input.pullNumber,
     },
-    harness,
+    harness: resolved.harness,
     workdir: input.workdir,
     checkoutValid: input.checkoutValid,
     gitToken: input.token,
-    harnessEnv,
+    harnessEnv: resolved.harnessEnv,
     whipConfig: input.whipConfig,
     conventionPaths: input.conventionPaths,
     dirs: input.dirs,
@@ -151,6 +237,8 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     agentic: input.agentic,
     profile: input.profile,
     verify: input.verify,
+    verifyHarness: resolved.verifyHarness,
+    verifyHarnessEnv: resolved.verifyHarnessEnv,
     verifyModel: input.verifyModel,
     verifyReasoning: input.verifyReasoning,
     full: input.full,
@@ -163,7 +251,7 @@ async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     precedentsText: input.precedentsText,
     hotspots: input.hotspots,
     incidentMemoryText: input.incidentMemoryText,
-    ensembleModels: input.ensembleModels,
+    ensembleModels: resolved.ensembleModels,
     skills: input.skills,
     timezone: input.timezone,
     maxTurns: input.maxTurns,

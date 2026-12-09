@@ -18,7 +18,12 @@ import { parseUnifiedDiff, type LocalDiffContext } from "./local";
 import { resolveWithin } from "./paths";
 import type { ReasoningEffort } from "./prompt";
 import type { FindingOutcomeKind, ReplayDatasetEntry } from "./scorecard";
-import type { Profile, Severity } from "./types";
+import type {
+  EnsembleLegSpec,
+  EnsembleModelInput,
+  Profile,
+  Severity,
+} from "./types";
 
 const DEFAULT_LINE_TOLERANCE = 15;
 const DEFAULT_MIN_SIMILARITY = 0.25;
@@ -164,6 +169,20 @@ const casePredictionRowSchema = z.object({
   findings: z.array(predictedFindingSchema),
 });
 
+const evalHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
+
+const evalEnsembleEntrySchema = z.union([
+  z.string().trim().min(1),
+  z
+    .object({
+      model: z.string().trim().min(1),
+      harness: evalHarnessSchema.optional(),
+      reasoning: z.enum(["low", "medium", "high"]).optional(),
+      maxTurns: z.number().int().positive().optional(),
+    })
+    .strict(),
+]);
+
 const evalReviewerConfigSchema = z.object({
   name: z.string().min(1),
   prompt: z.string().optional(),
@@ -176,12 +195,13 @@ const evalReviewerConfigSchema = z.object({
   agentic: z.boolean().optional(),
   profile: z.enum(["quiet", "chill", "assertive"]).optional(),
   verify: z.boolean().optional(),
+  verifyHarness: evalHarnessSchema.optional(),
   verifyModel: z.string().optional(),
   verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
   pathInstructions: z
     .array(z.object({ glob: z.string(), instruction: z.string() }))
     .optional(),
-  ensemble: z.array(z.string().min(1)).optional(),
+  ensemble: z.array(evalEnsembleEntrySchema).min(2).optional(),
   skills: z.array(z.string()).optional(),
   maxTurns: z.number().int().positive().optional(),
   maxComments: z.number().int().positive().optional(),
@@ -201,8 +221,10 @@ const evalConfigSchema = z.object({
   incidentMemoryFile: z.string().min(1).optional(),
   model: z.string().optional(),
   reasoning: z.enum(["low", "medium", "high"]).optional(),
+  verifyHarness: evalHarnessSchema.optional(),
   verifyModel: z.string().optional(),
   verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+  ensemble: z.array(evalEnsembleEntrySchema).min(2).optional(),
   profile: z.enum(["quiet", "chill", "assertive"]).optional(),
   timezone: z.string().optional(),
   dir: z.union([z.string(), z.array(z.string())]).optional(),
@@ -370,7 +392,7 @@ type ResolvedEvalReviewer = {
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
-  readonly ensemble?: readonly string[];
+  readonly ensemble?: readonly EnsembleLegSpec[];
   readonly skills?: readonly string[];
   readonly maxTurns?: number;
   readonly maxComments?: number;
@@ -1499,7 +1521,9 @@ function loadEvalReviewersFromConfig(
       verifyModel: r.verifyModel ?? cfg.verifyModel,
       verifyReasoning: r.verifyReasoning ?? cfg.verifyReasoning,
       pathInstructions: r.pathInstructions,
-      ...(r.ensemble && r.ensemble.length > 0 ? { ensemble: r.ensemble } : {}),
+      ...((r.ensemble ?? cfg.ensemble)
+        ? { ensemble: r.ensemble ?? cfg.ensemble }
+        : {}),
       ...(mergedSkills.length > 0 ? { skills: mergedSkills } : {}),
       maxTurns: r.maxTurns ?? cfg.maxTurns,
       maxComments: r.maxComments ?? cfg.maxComments,
@@ -1744,7 +1768,21 @@ async function runSingleReplayCase(
         ...(opts.model === undefined &&
         reviewer.ensemble &&
         reviewer.ensemble.length >= 2
-          ? { ensembleModels: reviewer.ensemble }
+          ? {
+              ensembleModels: reviewer.ensemble.map((leg): EnsembleModelInput =>
+                typeof leg === "string"
+                  ? leg
+                  : {
+                      model: leg.model,
+                      ...(leg.reasoning !== undefined
+                        ? { reasoning: leg.reasoning }
+                        : {}),
+                      ...(leg.maxTurns !== undefined
+                        ? { maxTurns: leg.maxTurns }
+                        : {}),
+                    },
+              ),
+            }
           : {}),
         ...(reviewer.maxComments !== undefined
           ? { maxComments: reviewer.maxComments }
