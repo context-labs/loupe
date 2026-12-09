@@ -620,6 +620,8 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): LoupeMcpServer {
         input.model ??
         reviewerProfile?.model ??
         settings.model ??
+        settings.whip?.defaultModel ??
+        settings.whip?.models[0] ??
         DEFAULT_MODEL,
       reasoning:
         input.reasoning ?? reviewerProfile?.reasoning ?? settings.reasoning,

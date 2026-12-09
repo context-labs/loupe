@@ -30,27 +30,6 @@ import {
   type HarnessTraceEvent,
 } from "./trace";
 
-export const PI_CREDENTIAL_KEYS = [
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "OPENROUTER_API_KEY",
-  "XAI_API_KEY",
-  "INFERENCE_API_KEY",
-] as const;
-
-const DEFAULT_AGENTIC_MAX_TURNS = 20;
-const DEFAULT_HEADLESS_MAX_TURNS = 10;
-const DEFAULT_WALL_TIMEOUT_MS = 15 * 60_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
-const MAX_TRACE_PAYLOAD_CHARS = 2000;
-
-const PROVIDER_ALIASES: Record<string, string> = {
-  gemini: "google",
-  bedrock: "amazon-bedrock",
-};
-
 const PROVIDER_ENV_KEYS: Record<string, readonly string[]> = {
   anthropic: [
     "ANTHROPIC_API_KEY",
@@ -68,6 +47,27 @@ const PROVIDER_ENV_KEYS: Record<string, readonly string[]> = {
   mistral: ["MISTRAL_API_KEY"],
   moonshotai: ["MOONSHOT_API_KEY", "MOONSHOTAI_API_KEY"],
   cerebras: ["CEREBRAS_API_KEY"],
+  "amazon-bedrock": [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+  ],
+};
+
+export const PI_CREDENTIAL_KEYS: readonly string[] = [
+  ...new Set([...Object.values(PROVIDER_ENV_KEYS).flat(), "INFERENCE_API_KEY"]),
+];
+
+const DEFAULT_AGENTIC_MAX_TURNS = 20;
+const DEFAULT_HEADLESS_MAX_TURNS = 10;
+const DEFAULT_WALL_TIMEOUT_MS = 15 * 60_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
+const MAX_TRACE_PAYLOAD_CHARS = 2000;
+
+const PROVIDER_ALIASES: Record<string, string> = {
+  gemini: "google",
+  bedrock: "amazon-bedrock",
 };
 
 const PLAIN_SEARCH_PROVIDERS = [
@@ -293,7 +293,7 @@ export function resolvePiModel(
     if (whip && rawPrefix === whip.provider.name) {
       return resolveCustomModel(whip.provider, rest, ctx.env);
     }
-    if (whip && whip.models.includes(spec)) {
+    if (whip && (whip.models.includes(spec) || whip.defaultModel === spec)) {
       return resolveCustomModel(whip.provider, spec, ctx.env);
     }
     const normalized = normalizeProviderId(rawPrefix);
@@ -307,7 +307,7 @@ export function resolvePiModel(
 
   // 3. Plain model id: check whipConfig panel, well-known model family prefixes,
   //    built-in catalogs, then fall back to whipConfig provider if configured.
-  if (whip && whip.models.includes(spec)) {
+  if (whip && (whip.models.includes(spec) || whip.defaultModel === spec)) {
     return resolveCustomModel(whip.provider, spec, ctx.env);
   }
 

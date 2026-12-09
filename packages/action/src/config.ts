@@ -261,7 +261,12 @@ export function loadConfig(
       .filter(Boolean),
     providers: buildProviders(env),
     dirs: asDirs(env.LOUPE_DIR) ?? file.dirs,
-    model: env.LOUPE_MODEL ?? file.model ?? "moonshotai/kimi-k3.1-pro",
+    model:
+      env.LOUPE_MODEL ??
+      file.model ??
+      file.whip?.defaultModel ??
+      file.whip?.models[0] ??
+      "moonshotai/kimi-k3.1-pro",
     reasoning: asReasoning(env.LOUPE_REASONING) ?? file.reasoning,
     verifyModel: env.LOUPE_VERIFY_MODEL ?? file.verifyModel,
     verifyReasoning:

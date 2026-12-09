@@ -364,6 +364,80 @@ describe("pi-tools path jail security", () => {
     } as never);
     expect(diffOrderFile?.isError).toBe(true);
     expect(toolText(diffOrderFile)).toMatch(/disallowed git flag/i);
+
+    // Git option abbreviations (like --cont= for --contents=) must be rejected
+    // by the strict per-subcommand allowlist.
+    const blameAbbrevEq = await gitTool?.execute("c7", {
+      subcommand: "blame",
+      args: ["--cont=/etc/passwd", "HEAD"],
+      paths: ["README.md"],
+    } as never);
+    expect(blameAbbrevEq?.isError).toBe(true);
+    expect(toolText(blameAbbrevEq)).toMatch(/disallowed git flag/i);
+
+    const blameAbbrevSplit = await gitTool?.execute("c8", {
+      subcommand: "blame",
+      args: ["--cont", "/etc/passwd", "HEAD"],
+      paths: ["README.md"],
+    } as never);
+    expect(blameAbbrevSplit?.isError).toBe(true);
+    expect(toolText(blameAbbrevSplit)).toMatch(/disallowed git flag/i);
+
+    const diffAbbrevNoIndex = await gitTool?.execute("c9", {
+      subcommand: "diff",
+      args: ["--no-in", "/etc/passwd", "README.md"],
+    } as never);
+    expect(diffAbbrevNoIndex?.isError).toBe(true);
+    expect(toolText(diffAbbrevNoIndex)).toMatch(/disallowed git flag/i);
+
+    const blamePositionalEscape = await gitTool?.execute("c10", {
+      subcommand: "blame",
+      args: ["/etc/passwd"],
+    } as never);
+    expect(blamePositionalEscape?.isError).toBe(true);
+    expect(toolText(blamePositionalEscape)).toMatch(/disallowed path-like/i);
+  });
+
+  it("includes every supported provider credential key in PI_CREDENTIAL_KEYS and honors whip.defaultModel", () => {
+    expect(new Set(PI_CREDENTIAL_KEYS).size).toBe(PI_CREDENTIAL_KEYS.length);
+    for (const key of [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "OPENAI_API_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_API_KEY",
+      "OPENROUTER_API_KEY",
+      "XAI_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "GROQ_API_KEY",
+      "TOGETHER_API_KEY",
+      "FIREWORKS_API_KEY",
+      "MISTRAL_API_KEY",
+      "MOONSHOT_API_KEY",
+      "CEREBRAS_API_KEY",
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "INFERENCE_API_KEY",
+    ]) {
+      expect(PI_CREDENTIAL_KEYS).toContain(key);
+    }
+
+    const customOnlyDefault = resolvePiModel("moonshotai/custom-model", {
+      env: { CUSTOM_API_KEY: "secret-custom-key" },
+      whipConfig: {
+        provider: {
+          name: "custom-gw",
+          baseUrl: "https://gw.example.com/v1",
+          apiKeyEnv: "CUSTOM_API_KEY",
+        },
+        models: ["zai/glm-5.3"],
+        defaultModel: "moonshotai/custom-model",
+      },
+    });
+    expect(customOnlyDefault.model.provider).toBe("custom-gw");
+    expect(customOnlyDefault.model.id).toBe("moonshotai/custom-model");
+    expect(customOnlyDefault.apiKey).toBe("secret-custom-key");
   });
 });
 
