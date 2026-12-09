@@ -40,9 +40,10 @@ step summary is free of unbounded dumps; "full detail is in the job logs" is
 real, because the harness's raw stderr/stdout and structured events are still
 logged as before.
 
-Known **secrets don't leak**: the harness hands the resolved credential values
-(e.g. `ANTHROPIC_API_KEY`) to the subprocess via its env, and those exact values
-are scrubbed (`[REDACTED]`) from any reasoning delta, tool arg/result or reply
+Known **secrets don't leak**: CLI harnesses pass resolved credential values
+(e.g. `ANTHROPIC_API_KEY`) to the subprocess via its env, while the built-in
+`pi` harness passes them directly in-process. In both cases, those exact values
+are scrubbed (`[REDACTED]`) from any reasoning delta, tool arg/result, or reply
 text before it reaches the summary. Values shorter than the noise floor are left
 alone, so nothing important is needlessly removed.
 

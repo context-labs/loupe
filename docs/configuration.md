@@ -151,9 +151,12 @@ Two scopes:
 true|false`), may optionally suggest a lower `severity` (downgrade-only:
   `blocker → warning|nit`, `warning → nit`; never escalates), can synthesize
   a committable `suggestion` block for kept findings that lack one (re-validated
-  against the exact diff hunk before posting), and in agentic mode can attach
-  a collapsible `Verified repro` `proof` block (`{ command, output }`) when
-  confirmed with a fast read-only command or targeted test. Rejected findings
+  against the exact diff hunk before posting), and in agentic mode on CLI
+  harnesses with shell access (`whip`, `claude`, `codex`) can attach a
+  collapsible `Verified repro` `proof` block (`{ command, output }`) when
+  confirmed with a fast read-only command or targeted test (the built-in `pi`
+  harness runs its verifier with read-only repository tools and does not run
+  shell commands or emit command-backed proof). Rejected findings
   and concerns are dropped, and the reviewer's noise `profile` is re-applied
   after calibration — so downgrading `blocker → warning` can remove a
   `REQUEST_CHANGES` verdict, and downgrading `warning → nit` is suppressed

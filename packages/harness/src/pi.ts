@@ -400,20 +400,32 @@ function createDefaultStreamFn(
     });
 }
 
-function serializeBounded(value: unknown): string | undefined {
+function serializeBounded(
+  value: unknown,
+  secrets: readonly string[],
+): string | undefined {
   if (value === undefined) return undefined;
-  if (typeof value === "string") return value.slice(0, MAX_TRACE_PAYLOAD_CHARS);
+  if (typeof value === "string") {
+    return redactSecrets(value, secrets).slice(0, MAX_TRACE_PAYLOAD_CHARS);
+  }
   try {
-    return JSON.stringify(value).slice(0, MAX_TRACE_PAYLOAD_CHARS);
+    return redactSecrets(JSON.stringify(value), secrets).slice(
+      0,
+      MAX_TRACE_PAYLOAD_CHARS,
+    );
   } catch {
     return "[unserializable payload]";
   }
 }
 
-function extractToolResultText(result: unknown): string | undefined {
+function extractToolResultText(
+  result: unknown,
+  secrets: readonly string[],
+): string | undefined {
   if (result === undefined) return undefined;
-  if (typeof result === "string")
-    return result.slice(0, MAX_TRACE_PAYLOAD_CHARS);
+  if (typeof result === "string") {
+    return redactSecrets(result, secrets).slice(0, MAX_TRACE_PAYLOAD_CHARS);
+  }
   if (typeof result === "object" && result !== null && "content" in result) {
     const content = (result as { content?: unknown }).content;
     if (Array.isArray(content)) {
@@ -431,11 +443,14 @@ function extractToolResultText(result: unknown): string | undefined {
         }
       }
       if (parts.length > 0) {
-        return parts.join("\n").slice(0, MAX_TRACE_PAYLOAD_CHARS);
+        return redactSecrets(parts.join("\n"), secrets).slice(
+          0,
+          MAX_TRACE_PAYLOAD_CHARS,
+        );
       }
     }
   }
-  return serializeBounded(result);
+  return serializeBounded(result, secrets);
 }
 
 function createStreamingRedactor(secrets: readonly string[]): {
@@ -658,12 +673,14 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         idleTimer.unref?.();
       };
 
+      // Keep wallTimer referenced so a stalled provider stream without other
+      // open handles cannot exit the process early with code 0; clearTimers()
+      // releases it in finally.
       wallTimer = setTimeout(() => {
         abortWithTimeout(
           new HarnessError(`pi timed out after ${wallTimeoutMs}ms`, "timeout"),
         );
       }, wallTimeoutMs);
-      wallTimer.unref?.();
       resetIdleTimer();
 
       const thinkingRedactor = createStreamingRedactor(secrets);
@@ -702,7 +719,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           }
           case "tool_execution_start": {
             flushStreamingRedactors();
-            const serializedArgs = serializeBounded(event.args);
+            const serializedArgs = serializeBounded(event.args, secrets);
             log.info("tool call", {
               name: event.toolName,
               args: scrub(serializedArgs),
@@ -715,7 +732,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             break;
           }
           case "tool_execution_end": {
-            const resultText = extractToolResultText(event.result);
+            const resultText = extractToolResultText(event.result, secrets);
             log.info("tool result", {
               name: event.toolName,
               isError: event.isError,

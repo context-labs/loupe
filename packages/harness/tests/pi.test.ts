@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
 import {
@@ -1932,5 +1933,118 @@ describe("piHarness in-process loop", () => {
     });
     expect(events.some((e) => e.type === "error")).toBe(true);
     expect(events.some((e) => e.type === "done")).toBe(false);
+  });
+
+  it("redacts secrets crossing the 2000-char trace truncation boundary in tool args and results", async () => {
+    const workdir = makeTempDir("loupe-pi-boundary-secret-");
+    const secret = "sk-boundary-secret-1234567890";
+    const events: HarnessTraceEvent[] = [];
+    let call = 0;
+
+    const streamFn: StreamFn = (model) => {
+      call += 1;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        if (call === 1) {
+          const msg = makeAssistantMessage(
+            model,
+            [
+              {
+                type: "toolCall",
+                id: "tc-boundary",
+                name: "read_file",
+                // JSON.stringify({ path }) places `secret` directly across the 2000-char slice boundary.
+                arguments: { path: `${"a".repeat(1984)}${secret}` },
+              },
+            ],
+            "toolUse",
+          );
+          stream.push({ type: "start", partial: msg });
+          stream.push({ type: "done", reason: "toolUse", message: msg });
+          return;
+        }
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+          "stop",
+        );
+        stream.push({ type: "start", partial: msg });
+        stream.push({ type: "done", reason: "stop", message: msg });
+      });
+      return stream;
+    };
+
+    const harness = piHarness({ streamFn });
+    const out = await harness.review(
+      makeHarnessContext(workdir, {
+        env: { ANTHROPIC_API_KEY: secret },
+        trace: (e) => events.push(e),
+      }),
+    );
+
+    expect(out).toBe('{"summary":"ok","findings":[]}');
+    const toolStart = events.find(
+      (e): e is Extract<HarnessTraceEvent, { type: "tool_start" }> =>
+        e.type === "tool_start",
+    );
+    const toolEnd = events.find(
+      (e): e is Extract<HarnessTraceEvent, { type: "tool_end" }> =>
+        e.type === "tool_end",
+    );
+    expect(toolStart?.args).toBeDefined();
+    expect(toolStart?.args?.length).toBeLessThanOrEqual(2000);
+    expect(toolStart?.args).not.toContain("sk-bound");
+    expect(toolStart?.args).toContain("[REDACT");
+    expect(toolEnd?.result).toBeDefined();
+    expect(toolEnd?.result).not.toContain("sk-bound");
+    expect(JSON.stringify(events)).not.toContain("sk-bound");
+  });
+
+  it("keeps wallTimer referenced so a stalled stream times out instead of exiting early", () => {
+    const workdir = makeTempDir("loupe-pi-wallref-");
+    const harnessPkgDir = fileURLToPath(new URL("..", import.meta.url));
+    const piModulePath = fileURLToPath(
+      new URL("../src/pi.ts", import.meta.url),
+    );
+    const script = `
+      import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+      import { piHarness } from ${JSON.stringify(piModulePath)};
+      const logger = {
+        debug() {}, info() {}, warn() {}, error() {},
+        child() { return this; },
+      };
+      const harness = piHarness({
+        streamFn: () => createAssistantMessageEventStream(),
+        timeoutMs: 80,
+      });
+      try {
+        await harness.review({
+          systemPrompt: "sys",
+          userPrompt: "usr",
+          model: "claude-sonnet-4-5",
+          workdir: ${JSON.stringify(workdir)},
+          agentic: false,
+          logger,
+          env: { ANTHROPIC_API_KEY: "sk-test-walltimer-key" },
+        });
+        process.stdout.write("UNEXPECTED_RESOLVE\\n");
+        process.exit(2);
+      } catch (err) {
+        if (err && typeof err === "object" && err.name === "HarnessError" && err.kind === "timeout") {
+          process.stdout.write("CAUGHT_TIMEOUT\\n");
+          process.exit(0);
+        }
+        process.stderr.write(String(err) + "\\n");
+        process.exit(3);
+      }
+    `;
+
+    const res = spawnSync("bun", ["-e", script], {
+      cwd: harnessPkgDir,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toContain("CAUGHT_TIMEOUT");
   });
 });

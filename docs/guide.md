@@ -6,7 +6,7 @@
 2. Filters the files to each reviewer's scope (subdir + globs).
 3. Builds a system prompt (reviewer guidance + reasoning + tool directive +
    JSON output contract) and a user prompt (PR metadata + conventions + diff).
-4. Runs a harness (an agent CLI) to produce findings as JSON.
+4. Runs a harness (the built-in in-process `pi` loop or an agent CLI) to produce findings as JSON.
 5. Validates each finding's `path:line` against the diff — off-diff findings
    degrade to summary notes so a bad line never rejects the review.
 6. Posts inline findings in an empty-body review and creates or updates one
