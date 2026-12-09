@@ -612,13 +612,44 @@ function validateGitFlagArgs(
   }
 }
 
+type GitConfigOverride = readonly [key: string, value: string];
+
+const STATIC_GIT_CONFIG_OVERRIDES: readonly GitConfigOverride[] = [
+  ["core.fsmonitor", "false"],
+  ["core.pager", "cat"],
+  ["core.hooksPath", "/dev/null"],
+  ["core.sshCommand", "/bin/false"],
+  ["core.askPass", "/bin/false"],
+  ["core.editor", "/bin/false"],
+  ["diff.external", ""],
+  ["diff.textconv", ""],
+  ["log.showSignature", "false"],
+  ["protocol.allow", "never"],
+  ["gpg.program", "/bin/false"],
+  ["gpg.openpgp.program", "/bin/false"],
+  ["gpg.x509.program", "/bin/false"],
+  ["gpg.ssh.program", "/bin/false"],
+  ["credential.helper", ""],
+  ["mailmap.file", ""],
+];
+
 function collectRepoGitNeutralizers(
   realBase: string,
   env: Record<string, string>,
-): string[] {
+): GitConfigOverride[] {
   const res = spawnSync(
     "git",
-    ["-C", realBase, "--no-pager", "config", "--list", "--name-only", "-z"],
+    [
+      "-C",
+      realBase,
+      "--work-tree",
+      realBase,
+      "--no-pager",
+      "config",
+      "--list",
+      "--name-only",
+      "-z",
+    ],
     {
       cwd: realBase,
       env,
@@ -633,58 +664,74 @@ function collectRepoGitNeutralizers(
     );
   }
 
-  const overrides: string[] = [];
+  const overrides: GitConfigOverride[] = [];
   const seen = new Set<string>();
-  const addOverride = (assignment: string): void => {
-    if (seen.has(assignment)) return;
-    seen.add(assignment);
-    overrides.push("-c", assignment);
+  const addOverride = (key: string, value: string): void => {
+    const id = `${key}\0${value}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    overrides.push([key, value]);
   };
 
   for (const rawKey of res.stdout.split("\0")) {
-    const key = rawKey.trim();
-    if (!key || key.includes("\n") || key.includes("\r")) continue;
+    if (!rawKey) continue;
+    if (rawKey.includes("\n") || rawKey.includes("\r")) {
+      throw new Error(
+        "Disallowed newline in repository git config key before git_inspect",
+      );
+    }
 
     const filterMatch =
-      /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(key);
+      /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(rawKey);
     if (filterMatch?.[1]) {
       const driver = filterMatch[1];
-      addOverride(`filter.${driver}.clean=`);
-      addOverride(`filter.${driver}.smudge=`);
-      addOverride(`filter.${driver}.process=`);
-      addOverride(`filter.${driver}.required=false`);
+      addOverride(`filter.${driver}.clean`, "");
+      addOverride(`filter.${driver}.smudge`, "");
+      addOverride(`filter.${driver}.process`, "");
+      addOverride(`filter.${driver}.required`, "false");
       continue;
     }
 
-    const diffMatch = /^diff\.(.+)\.(?:command|textconv)$/i.exec(key);
+    const diffMatch = /^diff\.(.+)\.(?:command|textconv)$/i.exec(rawKey);
     if (diffMatch?.[1]) {
       const driver = diffMatch[1];
-      addOverride(`diff.${driver}.command=`);
-      addOverride(`diff.${driver}.textconv=`);
+      addOverride(`diff.${driver}.command`, "");
+      addOverride(`diff.${driver}.textconv`, "");
       continue;
     }
 
     const remoteMatch =
-      /^remote\.(.+)\.(?:uploadpack|receivepack|proxy)$/i.exec(key);
+      /^remote\.(.+)\.(?:uploadpack|receivepack|proxy)$/i.exec(rawKey);
     if (remoteMatch?.[1]) {
       const remote = remoteMatch[1];
-      addOverride(`remote.${remote}.uploadpack=`);
-      addOverride(`remote.${remote}.receivepack=`);
-      addOverride(`remote.${remote}.proxy=`);
+      addOverride(`remote.${remote}.uploadpack`, "");
+      addOverride(`remote.${remote}.receivepack`, "");
+      addOverride(`remote.${remote}.proxy`, "");
       continue;
     }
 
-    if (/^gpg\.(?:.+\.)?program$/i.test(key)) {
-      addOverride(`${key}=/bin/false`);
+    if (/^gpg\.(?:.+\.)?program$/i.test(rawKey)) {
+      addOverride(rawKey, "/bin/false");
       continue;
     }
 
-    if (/^credential\.(?:.+\.)?helper$/i.test(key)) {
-      addOverride(`${key}=`);
+    if (/^credential\.(?:.+\.)?helper$/i.test(rawKey)) {
+      addOverride(rawKey, "");
     }
   }
 
   return overrides;
+}
+
+function applyGitConfigOverrides(
+  env: Record<string, string>,
+  overrides: readonly GitConfigOverride[],
+): void {
+  env.GIT_CONFIG_COUNT = String(overrides.length);
+  for (const [i, [key, value]] of overrides.entries()) {
+    env[`GIT_CONFIG_KEY_${i}`] = key;
+    env[`GIT_CONFIG_VALUE_${i}`] = value;
+  }
 }
 
 function runGrepInWorker(opts: {
@@ -820,12 +867,17 @@ function runGitInspect(
     if (val !== undefined) env[key] = val;
   }
 
-  let dynamicNeutralizers: string[];
+  let dynamicNeutralizers: GitConfigOverride[];
   try {
     dynamicNeutralizers = collectRepoGitNeutralizers(realBase, env);
   } catch (err) {
     return Promise.reject(err instanceof Error ? err : new Error(String(err)));
   }
+
+  applyGitConfigOverrides(env, [
+    ...STATIC_GIT_CONFIG_OVERRIDES,
+    ...dynamicNeutralizers,
+  ]);
 
   const safetyFlags: string[] = [];
   if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
@@ -841,39 +893,6 @@ function runGitInspect(
     realBase,
     "--no-pager",
     "--no-lazy-fetch",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.pager=cat",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.sshCommand=/bin/false",
-    "-c",
-    "core.askPass=/bin/false",
-    "-c",
-    "core.editor=/bin/false",
-    "-c",
-    "diff.external=",
-    "-c",
-    "diff.textconv=",
-    "-c",
-    "log.showSignature=false",
-    "-c",
-    "protocol.allow=never",
-    "-c",
-    "gpg.program=/bin/false",
-    "-c",
-    "gpg.openpgp.program=/bin/false",
-    "-c",
-    "gpg.x509.program=/bin/false",
-    "-c",
-    "gpg.ssh.program=/bin/false",
-    "-c",
-    "credential.helper=",
-    "-c",
-    "mailmap.file=",
-    ...dynamicNeutralizers,
     subcommand,
     ...safetyFlags,
     ...flagArgs,
