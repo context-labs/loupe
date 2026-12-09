@@ -1,9 +1,8 @@
 name: "loupe self-review"
 
 # loupe dogfooding loupe: reviews its own PRs with the config in .loupe/config.json
-# (whip, kimi-k3 + panel, maxTurns 5). Advisory and non-blocking — the required
-# check is CI (ci.yml); this never gates a merge. @loupe chat lives in
-# loupe-chat.yml.
+# (whip, kimi-k3 + panel, maxTurns 5). Advisory and non-blocking: the required
+# check is CI (ci.yml); this never gates a merge.
 #
 # loupe is PUBLIC: this job is gated to same-repo branch PRs (fork PRs get no
 # OIDC/secrets), so untrusted fork code never runs with the inference key.
