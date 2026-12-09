@@ -410,16 +410,92 @@ type GlobToken =
   | { readonly kind: "star" }
   | { readonly kind: "any-non-slash" }
   | { readonly kind: "alt"; readonly options: readonly string[] }
+  | {
+      readonly kind: "char-class";
+      readonly negated: boolean;
+      readonly chars: ReadonlySet<string>;
+      readonly ranges: readonly (readonly [number, number])[];
+    }
   | { readonly kind: "lit"; readonly char: string };
 
 const MAX_GLOB_LENGTH = 512;
 
-function tokenizeGlob(pattern: string): GlobToken[] {
+type TokenizeGlobOptions = {
+  readonly supportCharClass?: boolean;
+};
+
+function parseCharClassToken(
+  pattern: string,
+  startIndex: number,
+): { readonly token: GlobToken; readonly nextIndex: number } | undefined {
+  let j = startIndex + 1;
+  if (j >= pattern.length) return undefined;
+  let negated = false;
+  if (pattern[j] === "!" || pattern[j] === "^") {
+    negated = true;
+    j += 1;
+  }
+  const chars = new Set<string>();
+  const ranges: Array<readonly [number, number]> = [];
+  let first = true;
+  while (j < pattern.length) {
+    let ch = pattern[j];
+    if (ch === undefined) break;
+    if (ch === "]" && !first) {
+      return {
+        token: { kind: "char-class", negated, chars, ranges },
+        nextIndex: j + 1,
+      };
+    }
+    first = false;
+    if (ch === "\\" && j + 1 < pattern.length) {
+      j += 1;
+      const escaped = pattern[j];
+      if (escaped === undefined) break;
+      ch = escaped;
+    }
+    // Check for character range `a-z` where the right-hand side is not the closing `]`.
+    if (
+      j + 2 < pattern.length &&
+      pattern[j + 1] === "-" &&
+      pattern[j + 2] !== "]"
+    ) {
+      let endIdx = j + 2;
+      let endCh = pattern[endIdx];
+      if (endCh === "\\" && endIdx + 1 < pattern.length) {
+        endIdx += 1;
+        endCh = pattern[endIdx];
+      }
+      if (endCh !== undefined) {
+        const lo = ch.charCodeAt(0);
+        const hi = endCh.charCodeAt(0);
+        if (lo <= hi) {
+          ranges.push([lo, hi]);
+        } else {
+          chars.add(ch);
+          chars.add("-");
+          chars.add(endCh);
+        }
+        j = endIdx + 1;
+        continue;
+      }
+    }
+    chars.add(ch);
+    j += 1;
+  }
+  return undefined;
+}
+
+function tokenizeGlob(
+  pattern: string,
+  opts?: TokenizeGlobOptions,
+): GlobToken[] {
   if (pattern.length > MAX_GLOB_LENGTH) {
     throw new Error(
       `Glob pattern exceeds ${MAX_GLOB_LENGTH} character limit (${pattern.length})`,
     );
   }
+  const supportCharClass = opts?.supportCharClass === true;
   const tokens: GlobToken[] = [];
   const pushToken = (tok: GlobToken): void => {
     const prev = tokens[tokens.length - 1];
@@ -438,6 +514,14 @@ function tokenizeGlob(pattern: string): GlobToken[] {
   let i = 0;
   while (i < pattern.length) {
     const ch = pattern[i];
+    if (supportCharClass && ch === "\\" && i + 1 < pattern.length) {
+      const nextCh = pattern[i + 1];
+      if (nextCh !== undefined) {
+        pushToken({ kind: "lit", char: nextCh });
+        i += 2;
+        continue;
+      }
+    }
     if (ch === "*") {
       let starEnd = i;
       while (pattern[starEnd + 1] === "*") starEnd++;
@@ -460,7 +544,15 @@ function tokenizeGlob(pattern: string): GlobToken[] {
       i += 1;
       continue;
     }
-    if (ch === "{") {
+    if (supportCharClass && ch === "[") {
+      const parsed = parseCharClassToken(pattern, i);
+      if (parsed) {
+        pushToken(parsed.token);
+        i = parsed.nextIndex;
+        continue;
+      }
+    }
+    if (!supportCharClass && ch === "{") {
       const close = pattern.indexOf("}", i + 1);
       if (close !== -1) {
         const options = pattern.slice(i + 1, close).split(",");
@@ -513,6 +605,28 @@ function matchGlobTokens(tokens: readonly GlobToken[], input: string): boolean {
               next[j + opt.length] = 1;
               any = true;
             }
+          }
+        }
+        break;
+      }
+      case "char-class": {
+        for (let j = 0; j < n; j++) {
+          if (!prev[j]) continue;
+          const ch = input[j];
+          if (ch === undefined || ch === "/") continue;
+          let matched = tok.chars.has(ch);
+          if (!matched && tok.ranges.length > 0) {
+            const code = ch.charCodeAt(0);
+            for (const [lo, hi] of tok.ranges) {
+              if (code >= lo && code <= hi) {
+                matched = true;
+                break;
+              }
+            }
+          }
+          if (tok.negated ? !matched : matched) {
+            next[j + 1] = 1;
+            any = true;
           }
         }
         break;
@@ -596,10 +710,14 @@ function parseGitignoreContent(
     const line = rawLine.replace(/(?<!\\)[ \t]+$/, "");
     if (!line || line.startsWith("#")) continue;
 
-    let pattern = line.replace(/^\\([#!])/, "$1");
+    // Check for negation BEFORE unescaping leading `\!` or `\#` so `\!literal`
+    // matches a literal leading `!` instead of acting as a negation rule.
+    let pattern = line;
     let negated = false;
     if (pattern.startsWith("!")) {
       negated = true;
+      pattern = pattern.slice(1);
+    } else if (pattern.startsWith("\\!") || pattern.startsWith("\\#")) {
       pattern = pattern.slice(1);
     }
     if (!pattern) continue;
@@ -627,7 +745,7 @@ function parseGitignoreContent(
         negated,
         dirOnly,
         anchored,
-        tokens: tokenizeGlob(pattern),
+        tokens: tokenizeGlob(pattern, { supportCharClass: true }),
       });
     } catch {
       // Ignore invalid or oversized patterns in repository .gitignore files.
@@ -1144,9 +1262,10 @@ function runRgGrep(opts: {
       bytes += entryBytes;
     };
 
-    child.stdout.on("data", (d: Buffer) => {
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
       if (truncated || settled) return;
-      buffer += d.toString("utf8");
+      buffer += chunk;
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) handleLine(line);
@@ -1268,7 +1387,7 @@ function runRgFind(opts: {
 
     const handleLine = (line: string): void => {
       if (truncated) return;
-      const trimmed = line.replace(/\r$/, "").trim();
+      const trimmed = line.replace(/\r$/, "");
       if (!trimmed) return;
       const absCandidate = resolve(opts.realBase, trimmed);
       if (!containsPath(opts.realBase, absCandidate)) return;
@@ -1287,9 +1406,10 @@ function runRgFind(opts: {
       bytes += entryBytes;
     };
 
-    child.stdout.on("data", (d: Buffer) => {
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
       if (truncated || settled) return;
-      buffer += d.toString("utf8");
+      buffer += chunk;
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) handleLine(line);
@@ -1300,7 +1420,9 @@ function runRgFind(opts: {
     child.on("error", () => finish({ kind: "fallback" }));
     child.on("close", (code) => {
       if (settled) return;
-      if (!truncated && buffer.trim()) handleLine(buffer);
+      if (!truncated && buffer.replace(/\r$/, "").length > 0) {
+        handleLine(buffer);
+      }
       if (truncated) {
         finish({ kind: "ok", found, bytes, truncated: true });
         return;

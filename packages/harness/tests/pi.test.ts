@@ -3159,6 +3159,221 @@ process.exit(2);
         }
       }
     });
+
+    it("decodes multibyte UTF-8 split across stdout chunks in both runRgFind and runRgGrep and preserves leading/trailing spaces in filenames", async () => {
+      const workdir = makeTempDir("loupe-pi-utf8-space-");
+      const binDir = makeTempDir("loupe-pi-utf8-rg-bin-");
+      const utf8File = "café-🚀.txt";
+      const leadSpaceFile = " lead.txt";
+      const trailSpaceFile = "trail.txt ";
+      writeFileSync(join(workdir, utf8File), "café-🚀 MATCH\n");
+      writeFileSync(join(workdir, leadSpaceFile), "SPACE_LEAD\n");
+      writeFileSync(join(workdir, trailSpaceFile), "SPACE_TRAIL\n");
+
+      // Mock rg writes UTF-8 payloads split mid-codepoint (1 byte per tick)
+      // so per-chunk Buffer.toString("utf8") would corrupt them with U+FFFD.
+      const mockRgPath = join(binDir, "mock-rg-utf8");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+function writeSplitBytes(buf, done) {
+  let offset = 0;
+  function step() {
+    if (offset >= buf.length) {
+      done();
+      return;
+    }
+    // Split 1 byte at a time around multibyte characters to guarantee mid-codepoint boundaries.
+    const next = Math.min(buf.length, offset + 1);
+    process.stdout.write(buf.subarray(offset, next));
+    offset = next;
+    setTimeout(step, 0);
+  }
+  step();
+}
+if (args.includes("--files")) {
+  const payload = Buffer.from(${JSON.stringify(`${utf8File}\n${leadSpaceFile}\r\n${trailSpaceFile}`)}, "utf8");
+  writeSplitBytes(payload, () => process.exit(0));
+  return;
+}
+if (args.includes("--json")) {
+  const match = JSON.stringify({
+    type: "match",
+    data: {
+      path: { text: ${JSON.stringify(utf8File)} },
+      line_number: 1,
+      lines: { text: "café-🚀 MATCH\\n" },
+    },
+  }) + "\\n";
+  writeSplitBytes(Buffer.from(match, "utf8"), () => process.exit(0));
+  return;
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      for (const rgBinary of [mockRgPath, null] as const) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary,
+        });
+        const findTool = tools.find((t) => t.name === "find_files")!;
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+        const findRes = await findTool.execute("utf8-find", {} as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        const findLines = findText.split("\n");
+        expect(findLines).toContain(utf8File);
+        expect(findLines).toContain(leadSpaceFile);
+        expect(findLines).toContain(trailSpaceFile);
+        expect(findText).not.toContain("\uFFFD");
+
+        const grepRes = await grepTool.execute("utf8-grep", {
+          pattern: "MATCH",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        expect(grepText).toContain(`${utf8File}:1:café-🚀 MATCH`);
+        expect(grepText).not.toContain("\uFFFD");
+      }
+    });
+
+    it("handles escaped leading !/# and character classes in .gitignore across fallback and rg paths", async () => {
+      const workdir = makeTempDir("loupe-pi-gitignore-");
+      const binDir = makeTempDir("loupe-pi-gitignore-rg-bin-");
+      writeFileSync(
+        join(workdir, ".gitignore"),
+        [
+          "\\!literal.txt",
+          "\\#hash.txt",
+          "*.log",
+          "!keep.log",
+          "[ab].txt",
+          "[!x-z].dat",
+          "[^0-9].num",
+          "[0-2].idx",
+        ].join("\n") + "\n",
+      );
+
+      const ignoredFiles = [
+        "!literal.txt",
+        "#hash.txt",
+        "drop.log",
+        "a.txt",
+        "b.txt",
+        "a.dat",
+        "a.num",
+        "1.idx",
+      ];
+      const keptFiles = [
+        "keep.log",
+        "c.txt",
+        "y.dat",
+        "5.num",
+        "9.idx",
+        "normal.txt",
+      ];
+      for (const name of [...ignoredFiles, ...keptFiles]) {
+        writeFileSync(join(workdir, name), `TAG_${name}\n`);
+      }
+
+      // Mock rg for grep_files (which receives candidateFiles filtered by walkJailedFilesAsync)
+      // and find_files (simulating rg honoring .gitignore).
+      const mockRgPath = join(binDir, "mock-rg-gitignore");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+if (args.includes("--files")) {
+  process.stdout.write(${JSON.stringify([...keptFiles, ".gitignore"].join("\n") + "\n")});
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const sep = args.indexOf("--");
+  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  for (const rel of files) {
+    const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    if (line.includes("TAG_")) {
+      process.stdout.write(JSON.stringify({
+        type: "match",
+        data: {
+          path: { text: rel },
+          line_number: 1,
+          lines: { text: line },
+        },
+      }) + "\\n");
+    }
+  }
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const rgTargets: Array<{ label: string; rgBinary: string | null }> = [
+        { label: "fallback", rgBinary: null },
+        { label: "mock-rg", rgBinary: mockRgPath },
+      ];
+      if (spawnSync("rg", ["--version"], { encoding: "utf8" }).status === 0) {
+        rgTargets.push({ label: "real-rg", rgBinary: "rg" });
+      }
+
+      for (const { label, rgBinary } of rgTargets) {
+        const tools = createPiTools({
+          workdir,
+          agentic: true,
+          readOnly: true,
+          rgBinary,
+        });
+        const findTool = tools.find((t) => t.name === "find_files")!;
+        const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+        const findRes = await findTool.execute(`gi-find-${label}`, {} as never);
+        const findText =
+          findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+        expect(findRes.isError).toBeFalsy();
+        const foundSet = new Set(findText.split("\n"));
+        for (const kept of keptFiles) {
+          expect(foundSet.has(kept)).toBe(true);
+        }
+        for (const ignored of ignoredFiles) {
+          expect(foundSet.has(ignored)).toBe(false);
+        }
+
+        const grepRes = await grepTool.execute(`gi-grep-${label}`, {
+          pattern: "TAG_",
+        } as never);
+        const grepText =
+          grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+        expect(grepRes.isError).toBeFalsy();
+        for (const kept of keptFiles) {
+          expect(grepText).toContain(`TAG_${kept}`);
+        }
+        for (const ignored of ignoredFiles) {
+          expect(grepText).not.toContain(`TAG_${ignored}`);
+        }
+      }
+    });
   });
 
   describe("usage telemetry, prompt cacheRetention, retry, fallback, and custom model overrides", () => {
