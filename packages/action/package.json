@@ -16,10 +16,10 @@
     "@loupe/credentials": "workspace:*",
     "@loupe/harness": "workspace:*",
     "@loupe/logger": "workspace:*",
-    "@octokit/rest": "22.0.0",
-    "commander": "14.0.0"
+    "@octokit/rest": "22.0.1",
+    "commander": "15.1.0"
   },
   "devDependencies": {
-    "bun-types": "1.3.14"
+    "@types/bun": "1.4.5"
   }
 }
