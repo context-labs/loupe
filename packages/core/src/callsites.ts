@@ -130,20 +130,75 @@ function moduleExportName(node: {
   return undefined;
 }
 
+function collectExportsFromBody(
+  body: readonly AstNode[],
+  includeTypes: boolean,
+  out: string[],
+): void {
+  for (const stmt of body) {
+    if (stmt.type === "ExportNamedDeclaration") {
+      const declaration = stmt["declaration"];
+      if (
+        isAstNode(declaration) &&
+        declaration.type === "TSModuleDeclaration"
+      ) {
+        const id = declaration["id"];
+        if (
+          isAstNode(id) &&
+          id.type === "Identifier" &&
+          typeof id["name"] === "string"
+        ) {
+          out.push(id["name"]);
+        }
+        collectModuleDeclExports(declaration, includeTypes, out);
+      } else {
+        collectNamedExport(
+          stmt as unknown as ExportNamedDeclaration,
+          includeTypes,
+          out,
+        );
+      }
+    } else if (stmt.type === "ExportDefaultDeclaration") {
+      collectDefaultExport(stmt as unknown as ExportDefaultDeclaration, out);
+    } else if (stmt.type === "ExportAllDeclaration") {
+      collectAllExport(
+        stmt as unknown as ExportAllDeclaration,
+        includeTypes,
+        out,
+      );
+    } else if (stmt.type === "TSModuleDeclaration") {
+      collectModuleDeclExports(stmt, includeTypes, out);
+    }
+  }
+}
+
+function collectModuleDeclExports(
+  mod: AstNode,
+  includeTypes: boolean,
+  out: string[],
+): void {
+  const nested = mod["body"];
+  if (!isAstNode(nested)) return;
+  if (nested.type === "TSModuleBlock") {
+    const childBody = nested["body"];
+    if (Array.isArray(childBody)) {
+      collectExportsFromBody(childBody.filter(isAstNode), includeTypes, out);
+    }
+  } else if (nested.type === "TSModuleDeclaration") {
+    collectModuleDeclExports(nested, includeTypes, out);
+  }
+}
+
 function collectExportsFromProgram(
   program: Program,
   includeTypes: boolean,
 ): string[] {
   const names: string[] = [];
-  for (const stmt of program.body) {
-    if (stmt.type === "ExportNamedDeclaration") {
-      collectNamedExport(stmt, includeTypes, names);
-    } else if (stmt.type === "ExportDefaultDeclaration") {
-      collectDefaultExport(stmt, names);
-    } else if (stmt.type === "ExportAllDeclaration") {
-      collectAllExport(stmt, includeTypes, names);
-    }
-  }
+  collectExportsFromBody(
+    program.body as unknown as AstNode[],
+    includeTypes,
+    names,
+  );
   return names;
 }
 
@@ -157,6 +212,7 @@ function collectNamedExport(
   if (decl) {
     switch (decl.type) {
       case "FunctionDeclaration":
+      case "TSDeclareFunction":
       case "ClassDeclaration":
       case "TSEnumDeclaration":
         if (decl.id?.name) out.push(decl.id.name);
@@ -702,6 +758,12 @@ function collectImportInfo(
     if (stmt.type === "ImportDeclaration") {
       addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
       collectImportDeclNames(stmt, importedNames);
+    } else if (stmt.type === "TSImportEqualsDeclaration") {
+      addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
+      const local = (stmt as unknown as AstNode)["id"];
+      if (isAstNode(local) && typeof local["name"] === "string") {
+        importedNames.add(local["name"]);
+      }
     } else if (stmt.type === "ExportNamedDeclaration" && !stmt.declaration) {
       addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
       if (stmt.source) {
