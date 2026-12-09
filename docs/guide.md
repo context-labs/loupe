@@ -19,7 +19,7 @@
 bun install
 ```
 
-Requires [Bun](https://bun.sh) 1.3.14 and a harness CLI on `PATH` (default:
+Requires [Bun](https://bun.sh) 1.4.5 and a harness CLI on `PATH` (default:
 [whip](https://github.com/context-labs/whip); also `claude`, `codex`).
 
 ## Run a review locally

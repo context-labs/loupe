@@ -85,7 +85,10 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
       error: (m) => logger.debug(m),
     },
     retry: {
-      doNotRetry: [400, 401, 403, 404, 422],
+      // Let plugin-throttling exclusively handle 429 rate-limit responses so a
+      // declined rate limit (retryAfter > 60s or exhausted budget) is never
+      // re-issued by plugin-retry.
+      doNotRetry: [400, 401, 403, 404, 422, 429],
     },
     throttle: {
       onRateLimit: (retryAfter, options, _octokit, retryCount) => {
