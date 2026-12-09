@@ -538,7 +538,9 @@ describe("comment cap", () => {
     expect(body).toContain(
       "Additional findings (ranked below the 5-comment cap)",
     );
-    expect(body).toContain("`svc/a.ts:2` [nit] nit 0");
+    expect(body).toContain(
+      "- [`svc/a.ts:2`](https://github.com/acme/app/blob/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/svc/a.ts#L2) [nit] nit 0",
+    );
   });
 
   it("a blocker demoted by the cap still requests changes", async () => {
@@ -710,7 +712,9 @@ describe("comment cap", () => {
     expect(body).toContain(
       "Additional findings (ranked below the 1-comment cap)",
     );
-    expect(body).toContain("`svc/a.ts:2` [nit] nit");
+    expect(body).toContain(
+      "- [`svc/a.ts:2`](https://github.com/acme/app/blob/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/svc/a.ts#L2) [nit] nit",
+    );
   });
 
   it("tallies demoted findings in the summary header, not only the inline review", async () => {

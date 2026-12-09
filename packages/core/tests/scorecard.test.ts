@@ -151,6 +151,60 @@ describe("parseLoupeThreadMeta", () => {
     ).toBeUndefined();
     expect(parseLoupeThreadMeta("Looks good to me!")).toBeUndefined();
   });
+
+  it("parses v0.22.0 comments cleanly, stripping diff links, alert tags, drawers, and fid markers", () => {
+    const body = [
+      "#### 🔴 Unchecked null dereference in token refresh",
+      "<sub>**Blocker** · `security` · [View in diff](https://github.com/acme/app/pull/10/files#diff-abcR42)</sub>",
+      "",
+      "When `refreshToken` expires, `payload.sub` throws a TypeError.",
+      "",
+      "> [!TIP]",
+      "> Guard `if (!payload?.sub) return null;` before reading the subject.",
+      "",
+      "<details>",
+      "<summary>Referenced code: `src/auth.ts:40-44`</summary>",
+      "",
+      "```ts",
+      "const sub = payload.sub;",
+      "```",
+      "",
+      "</details>",
+      "",
+      "<details>",
+      "<summary>Verified repro</summary>",
+      "",
+      "bun test auth.test.ts failed with TypeError",
+      "",
+      "</details>",
+      "",
+      "<details>",
+      "<summary>Prompt for AI agent</summary>",
+      "",
+      "Fix src/auth.ts:42 null dereference.",
+      "",
+      "</details>",
+      "",
+      "<!-- loupe:fid:deadbeef12345678 -->",
+      "<!-- loupe:security sha=abcdef0123456789abcdef0123456789abcdef01 -->",
+    ].join("\n");
+
+    const parsed = parseLoupeThreadMeta(body);
+    expect(parsed).toEqual({
+      reviewer: "security",
+      sha: "abcdef0123456789abcdef0123456789abcdef01",
+      severity: "blocker",
+      title: "Unchecked null dereference in token refresh",
+      bodySnippet:
+        "When `refreshToken` expires, `payload.sub` throws a TypeError. Guard `if (!payload?.sub) return null;` before reading the subject.",
+    });
+    expect(parsed?.bodySnippet).not.toContain("[!TIP]");
+    expect(parsed?.bodySnippet).not.toContain("View in diff");
+    expect(parsed?.bodySnippet).not.toContain("Referenced code");
+    expect(parsed?.bodySnippet).not.toContain("Verified repro");
+    expect(parsed?.bodySnippet).not.toContain("Prompt for AI agent");
+    expect(parsed?.bodySnippet).not.toContain("loupe:fid:");
+  });
 });
 
 describe("classifyFindingOutcome", () => {
@@ -757,6 +811,89 @@ describe("buildScorecard, rendering, and exports", () => {
     expect(precedents).toContain(
       "Intentional, cache key intentionally omits region.",
     );
+  });
+
+  it("renders a collapsible Mermaid xychart-beta precision chart when resolved findings exist and a volume chart otherwise", () => {
+    const resolvedReport = buildScorecard([
+      makePr({
+        number: 20,
+        findings: [
+          makeFinding({
+            prNumber: 20,
+            reviewer: "code-review",
+            outcome: "fixed",
+          }),
+          makeFinding({
+            prNumber: 20,
+            reviewer: "code-review",
+            outcome: "fixed",
+          }),
+          makeFinding({
+            prNumber: 20,
+            reviewer: "code-review",
+            outcome: "dismissed",
+          }),
+          makeFinding({
+            prNumber: 20,
+            reviewer: 'sec"audit[1]',
+            outcome: "fixed",
+          }),
+          makeFinding({
+            prNumber: 20,
+            reviewer: "style",
+            outcome: "open",
+          }),
+        ],
+      }),
+    ]);
+
+    const resolvedMd = renderScorecardMarkdown(resolvedReport);
+    expect(resolvedMd).toContain(
+      "<details>\n<summary>Precision chart (Mermaid)</summary>",
+    );
+    expect(resolvedMd).toContain("```mermaid\nxychart-beta");
+    expect(resolvedMd).toContain('title "Reviewer Precision (%)"');
+    expect(resolvedMd).toContain('x-axis ["code-review", "sec\'audit1"]');
+    expect(resolvedMd).toContain('y-axis "Precision (%)" 0 --> 100');
+    expect(resolvedMd).toContain("bar [66.7, 100]");
+    expect(resolvedMd).not.toContain("\u2014");
+
+    const openOnlyReport = buildScorecard([
+      makePr({
+        number: 21,
+        state: "OPEN",
+        mergedAt: undefined,
+        findings: [
+          makeFinding({
+            prNumber: 21,
+            reviewer: "code-review",
+            outcome: "open",
+          }),
+          makeFinding({
+            prNumber: 21,
+            reviewer: "code-review",
+            outcome: "open",
+          }),
+          makeFinding({
+            prNumber: 21,
+            reviewer: "security",
+            outcome: "ignored",
+          }),
+        ],
+      }),
+    ]);
+
+    const volumeMd = renderScorecardMarkdown(openOnlyReport);
+    expect(volumeMd).toContain("<summary>Precision chart (Mermaid)</summary>");
+    expect(volumeMd).toContain('title "Findings by Reviewer"');
+    expect(volumeMd).toContain('x-axis ["code-review", "security"]');
+    expect(volumeMd).toContain('y-axis "Findings" 0 --> 2');
+    expect(volumeMd).toContain("bar [2, 1]");
+    expect(volumeMd).not.toContain("\u2014");
+
+    // Empty report should not render a Mermaid chart.
+    const emptyMd = renderScorecardMarkdown(buildScorecard([]));
+    expect(emptyMd).not.toContain("xychart-beta");
   });
 });
 

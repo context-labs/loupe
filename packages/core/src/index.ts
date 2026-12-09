@@ -83,7 +83,10 @@ import {
   changedExports,
   transitiveCallSites,
   renderCallSites,
+  type CallSite,
+  type ChangedExport,
 } from "./callsites";
+import { buildBlastRadiusDiagram, type BlastRadiusDiagram } from "./diagram";
 import { verifyCommandEnv } from "./env";
 import { renderDiff, type DiffFile } from "./diff";
 import { resolveWithin } from "./paths";
@@ -92,6 +95,7 @@ import {
   collectChurnHotspots,
   formatHotspotsForPrompt,
   loadIncidentMemory,
+  type FileHotspot,
 } from "./hotspots";
 import {
   runReplayEvalWithRunner,
@@ -353,17 +357,27 @@ export function removeDiffFile(diffPath: string | undefined): void {
  */
 export type ReviewRunCache = {
   readonly callSites: Map<string, string>;
+  readonly callSiteData?: Map<
+    string,
+    {
+      readonly exports: readonly ChangedExport[];
+      readonly sites: ReadonlyMap<string, readonly CallSite[]>;
+    }
+  >;
   readonly formalSpecs: Map<string, readonly FormalSpecHit[]>;
   readonly deltas: Map<string, Promise<Set<string>>>;
   readonly hotspots: Map<string, Promise<string>>;
+  readonly hotspotsData?: Map<string, Promise<readonly FileHotspot[]>>;
 };
 
 export function createReviewRunCache(): ReviewRunCache {
   return {
     callSites: new Map(),
+    callSiteData: new Map(),
     formalSpecs: new Map(),
     deltas: new Map(),
     hotspots: new Map(),
+    hotspotsData: new Map(),
   };
 }
 
@@ -375,8 +389,10 @@ export * from "./validate";
 export * from "./github";
 export * from "./ensemble";
 export * from "./callsites";
+export * from "./diagram";
 export * from "./env";
 export * from "./formal";
+export * from "./markdown-enrich";
 export * from "./scorecard";
 export * from "./paths";
 export * from "./precedents";
@@ -619,12 +635,24 @@ export type ProducedReview = {
   readonly diagnostics: ReviewDiagnostics;
   /** PR head SHA to stamp in the marker. */
   readonly headSha: string;
+  /** Prior reviewed SHA on incremental runs, used to render a re-review progress strip. */
+  readonly priorSha?: string;
   /** Prior-comment cleanup scope (paths reassessed this run). */
   readonly refreshPaths: ReadonlySet<string>;
   /** Full PR file list at head (for stranded-thread sweeping). */
   readonly headPaths: ReadonlySet<string>;
   /** Files in scope, for the stat line. */
   readonly fileCount: number;
+  /** In-scope diff files for post-dedup blast-radius diagram generation. */
+  readonly files?: readonly DiffFile[];
+  /** Exported symbols changed in this scope (repo-relative paths). */
+  readonly changedExports?: readonly ChangedExport[];
+  /** Transitive call sites of changed exports (repo-relative paths). */
+  readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
+  /** Git churn hotspots for changed files. */
+  readonly hotspots?: readonly FileHotspot[];
+  /** Deterministic blast-radius Mermaid diagram when the reviewer did not emit one. */
+  readonly blastRadius?: BlastRadiusDiagram;
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: { readonly summary: string };
 };
@@ -866,6 +894,17 @@ export async function publishReview(
     overflow,
     produced.commentCap ?? DEFAULT_MAX_COMMENTS,
   );
+  const blastRadius = !reviewForPost.diagram
+    ? produced.files
+      ? buildBlastRadiusDiagram({
+          files: produced.files,
+          findings: [...inline, ...overflow],
+          changedExports: produced.changedExports,
+          callSites: produced.callSites,
+          hotspots: produced.hotspots,
+        })
+      : produced.blastRadius
+    : undefined;
   return postReview(
     octokit,
     ref,
@@ -876,6 +915,9 @@ export async function publishReview(
     {
       reviewerName: produced.reviewerName,
       headSha: produced.headSha,
+      priorSha: produced.priorSha,
+      resolvedCount: opts?.prefetchedResolved?.length,
+      blastRadius,
       refreshPaths: produced.refreshPaths,
       headPaths: produced.headPaths,
       fileCount: produced.fileCount,
@@ -1166,6 +1208,7 @@ export async function produceReview(
   let files = scopedFiles;
   let refreshPaths = new Set(scopedFiles.map((f) => f.path));
   let incremental: ReviewDiagnostics["incremental"] = "full";
+  let priorSha: string | undefined;
   if (!req.full) {
     const last = await getLastReviewed(
       octokit,
@@ -1207,6 +1250,7 @@ export async function produceReview(
         files = scopedFiles.filter((f) => delta.has(f.path));
         refreshPaths = new Set(files.map((f) => f.path));
         incremental = "delta";
+        priorSha = last.sha;
         logger.info("Incremental review", {
           priorSha: last.sha.slice(0, 9),
           headSha: pull.headSha.slice(0, 9),
@@ -1261,6 +1305,7 @@ export async function produceReview(
     files,
     refreshPaths,
     incremental,
+    priorSha,
     cacheKeyPrefix: `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}`,
     prefetchedResolved: req.prefetchedResolved,
   });
@@ -1367,6 +1412,7 @@ async function produceReviewCore(input: {
   readonly files: readonly DiffFile[];
   readonly refreshPaths: ReadonlySet<string>;
   readonly incremental: ReviewDiagnostics["incremental"];
+  readonly priorSha?: string;
   readonly cacheKeyPrefix: string;
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
 }): Promise<ProducedReview> {
@@ -1379,6 +1425,7 @@ async function produceReviewCore(input: {
     files,
     refreshPaths,
     incremental,
+    priorSha,
     cacheKeyPrefix,
     prefetchedResolved,
   } = input;
@@ -1451,20 +1498,63 @@ async function produceReviewCore(input: {
     // Diff paths are repo-relative; the checkout cwd is the subdir, so strip the
     // prefix to exclude/grep and add it back when rendering.
     let callSites = "";
+    let repoChangedExports: readonly ChangedExport[] | undefined;
+    let repoCallSites: ReadonlyMap<string, readonly CallSite[]> | undefined;
     if (treeMode) {
       const cachedCallSites = req.runCache?.callSites.get(scopeCacheKey);
+      const cachedCallSiteData = req.runCache?.callSiteData?.get(scopeCacheKey);
       if (cachedCallSites !== undefined) {
         callSites = cachedCallSites;
+        if (cachedCallSiteData) {
+          repoChangedExports = cachedCallSiteData.exports;
+          repoCallSites = cachedCallSiteData.sites;
+        }
       } else {
-        const changed = changedExports(scopedFiles).map((c) => ({
+        const rawExports = changedExports(scopedFiles);
+        const changed = rawExports.map((c) => ({
           ...c,
           file: c.file.slice(prefix.length),
         }));
-        callSites = renderCallSites(
-          transitiveCallSites(harnessCwd, changed, new Set(scopedCwdPaths)),
-          prefix,
+        const groups = transitiveCallSites(
+          harnessCwd,
+          changed,
+          new Set(scopedCwdPaths),
         );
+        callSites = renderCallSites(groups, prefix);
+        repoChangedExports = rawExports;
+        const rootExportNames = new Set(rawExports.map((e) => e.name));
+        const parentOf = new Map<string, string>();
+        for (const g of groups) {
+          if (g.via) parentOf.set(g.name, g.via.uses);
+        }
+        const resolveRootExport = (name: string): string => {
+          let cur = name;
+          const visited = new Set<string>();
+          while (
+            !rootExportNames.has(cur) &&
+            parentOf.has(cur) &&
+            !visited.has(cur)
+          ) {
+            visited.add(cur);
+            cur = parentOf.get(cur) ?? cur;
+          }
+          return cur;
+        };
+        const sitesByExport = new Map<string, CallSite[]>();
+        for (const g of groups) {
+          const key = resolveRootExport(g.name);
+          const list = sitesByExport.get(key) ?? [];
+          for (const s of g.sites) {
+            list.push(prefix ? { ...s, path: `${prefix}${s.path}` } : s);
+          }
+          sitesByExport.set(key, list);
+        }
+        repoCallSites = sitesByExport;
         req.runCache?.callSites.set(scopeCacheKey, callSites);
+        req.runCache?.callSiteData?.set(scopeCacheKey, {
+          exports: repoChangedExports,
+          sites: repoCallSites,
+        });
         if (callSites) {
           logger.info("Located call sites of changed exports", {
             exports: changed.map((c) => c.name),
@@ -1495,6 +1585,20 @@ async function produceReviewCore(input: {
     // Opt-in type-check, static everystate run on modified .tla/.cfg specs,
     // and git churn hotspots run concurrently and non-blockingly (each memoized
     // across reviewers).
+    const hotspotsDataPromise = (() => {
+      if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
+        return Promise.resolve<readonly FileHotspot[]>([]);
+      }
+      const hotspotKey = `${req.workdir}\0${changedPaths.join("\0")}`;
+      const cachedData = req.runCache?.hotspotsData?.get(hotspotKey);
+      if (cachedData) return cachedData;
+      const dataPromise = collectChurnHotspots({
+        workdir: req.workdir,
+        files: changedPaths,
+      }).catch(() => [] as readonly FileHotspot[]);
+      req.runCache?.hotspotsData?.set(hotspotKey, dataPromise);
+      return dataPromise;
+    })();
     const hotspotsPromise = (() => {
       if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
         return Promise.resolve("");
@@ -1502,24 +1606,23 @@ async function produceReviewCore(input: {
       const hotspotKey = `${req.workdir}\0${changedPaths.join("\0")}`;
       const cached = req.runCache?.hotspots?.get(hotspotKey);
       if (cached) return cached;
-      const promise = collectChurnHotspots({
-        workdir: req.workdir,
-        files: changedPaths,
-      })
+      const promise = hotspotsDataPromise
         .then((list) => formatHotspotsForPrompt(list))
         .catch(() => "");
       req.runCache?.hotspots?.set(hotspotKey, promise);
       return promise;
     })();
-    const [typeCheck, everystateReport, hotspotsText] = await Promise.all([
-      treeMode && req.verifyCommand
-        ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
-        : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
-      treeMode
-        ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
-        : Promise.resolve(undefined),
-      hotspotsPromise,
-    ]);
+    const [typeCheck, everystateReport, hotspotsText, rawHotspots] =
+      await Promise.all([
+        treeMode && req.verifyCommand
+          ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
+          : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
+        treeMode
+          ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
+          : Promise.resolve(undefined),
+        hotspotsPromise,
+        hotspotsDataPromise,
+      ]);
     const priorDiscussions = prefetchedResolved?.length
       ? renderPriorDiscussions(
           prefetchedResolved,
@@ -1868,6 +1971,16 @@ async function produceReviewCore(input: {
       degradedLegs: failedLegs,
     };
 
+    const blastRadius = !review.diagram
+      ? buildBlastRadiusDiagram({
+          files: scopedFiles,
+          findings: inline,
+          changedExports: repoChangedExports,
+          callSites: repoCallSites,
+          hotspots: rawHotspots.length > 0 ? rawHotspots : undefined,
+        })
+      : undefined;
+
     const produced: ProducedReview = {
       reviewerName: req.reviewerName,
       review,
@@ -1878,9 +1991,15 @@ async function produceReviewCore(input: {
       dropped,
       diagnostics,
       headSha: pull.headSha,
+      ...(priorSha ? { priorSha } : {}),
       refreshPaths,
       headPaths: pull.headPaths,
       fileCount: files.length,
+      files: scopedFiles,
+      ...(repoChangedExports ? { changedExports: repoChangedExports } : {}),
+      ...(repoCallSites ? { callSites: repoCallSites } : {}),
+      ...(rawHotspots.length > 0 ? { hotspots: rawHotspots } : {}),
+      ...(blastRadius ? { blastRadius } : {}),
     };
 
     logger.info("Review produced", {
@@ -1961,6 +2080,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     {
       priorComments: req.priorComments,
       deferSummary: req.deferSummary,
+      prefetchedResolved: req.prefetchedResolved,
     },
   );
   logger.info("Posted review", {

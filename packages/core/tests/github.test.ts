@@ -18,6 +18,7 @@ import {
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  findingIdMarker,
   formatInlineComment,
   getLastReviewed,
   isSameActor,
@@ -138,6 +139,7 @@ function octokit({
     },
     pulls: {
       listReviewComments: vi.fn(),
+      listCommentsForReview: vi.fn(async () => ({ data: [] })),
       listReviews: vi.fn(),
       deleteReviewComment: vi.fn(),
       createReview: vi.fn(async () => ({})),
@@ -2266,8 +2268,8 @@ describe("readable summary formatting & overview table", () => {
     // Migrations stays out of the overview table and lands in the quiet footer line.
     expect(updatedBody).not.toContain("| **migrations** |");
     expect(updatedBody).toContain("Not run (no files in scope): `migrations`");
-    // Open findings surface the @loupe fix hint.
-    expect(updatedBody).toContain("Use `@loupe fix`");
+    // Open findings surface the @loupe fix hint with keyboard tags.
+    expect(updatedBody).toContain("Use <kbd>@loupe fix</kbd>");
     // Security (blocker) stays ranked above code (clean).
     expect(updatedBody.indexOf("| **security** |")).toBeLessThan(
       updatedBody.indexOf("| **code** |"),
@@ -2294,7 +2296,7 @@ describe("readable summary formatting & overview table", () => {
     expect(refreshed).toContain("#### **code** · 4 files");
     expect(refreshed).toContain("All good.");
     // No @loupe fix prompt when there are zero findings.
-    expect(refreshed).not.toContain("Use `@loupe fix`");
+    expect(refreshed).not.toContain("Use <kbd>@loupe fix</kbd>");
   });
 
   it("rebuilds overview rows gracefully when restoring a legacy pre-row-marker section", () => {
@@ -2453,5 +2455,791 @@ describe("readable summary formatting & overview table", () => {
     expect(afterSkip).toContain("Prior security warning.");
     expect(afterSkip).toContain("> ℹ️ Not updated in this run.");
     expect(afterSkip).not.toContain("⏳ Running");
+  });
+});
+
+describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
+  const sha = "1111111111111111111111111111111111111111";
+  const sha2 = "2222222222222222222222222222222222222222";
+  const bot = { login: "loupe-bot" };
+
+  it("matches inlineUrls via hidden fid even when listCommentsForReview omits line/original_line (production GitHub bug)", async () => {
+    const f1 = {
+      path: "src/auth.ts",
+      line: 12,
+      severity: "blocker" as const,
+      title: "Unchecked token expiry",
+      body: "Token expiry is ignored.\n\n**Fix:** Reject expired tokens before granting access.",
+    };
+    const f2 = {
+      path: "src/auth.ts",
+      line: 45,
+      severity: "warning" as const,
+      title: "Missing audit log",
+      body: "Auth denial returns silently without logging.",
+    };
+
+    let postedBodies: { path: string; body: string }[] = [];
+    const api = octokit();
+    api.pulls.createReview = vi.fn(
+      async (params: { comments?: { path: string; body: string }[] }) => {
+        postedBodies = params.comments ?? [];
+        return { data: { id: 901 } };
+      },
+    ) as never;
+    // Simulate real GitHub API returning line: null and original_line: null on listCommentsForReview.
+    api.paginate = vi.fn(async (method: unknown) => {
+      if (method === api.pulls.listCommentsForReview) {
+        return postedBodies.map((c, idx) => ({
+          id: 500 + idx,
+          path: c.path,
+          line: null,
+          original_line: null,
+          position: idx + 1,
+          body: c.body,
+          html_url: `https://github.com/context-labs/loupe/pull/13#discussion_r${500 + idx}`,
+        }));
+      }
+      return [];
+    }) as never;
+
+    const summaryBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found 2 auth issues.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [f1, f2],
+      [],
+      logger as never,
+      {
+        reviewerName: "security",
+        headSha: sha,
+        fileCount: 2,
+        headPaths: new Set(["src/auth.ts", "src/token.ts"]),
+        deferSummary: true,
+      },
+    );
+
+    // Both discussion_r URLs must resolve into the summary and persisted row.
+    expect(summaryBody).toContain(
+      "https://github.com/context-labs/loupe/pull/13#discussion_r500",
+    );
+    expect(summaryBody).toContain(
+      "https://github.com/context-labs/loupe/pull/13#discussion_r501",
+    );
+    const parsedRow = parseSummaryRow(summaryBody);
+    expect(parsedRow?.findings).toHaveLength(2);
+    expect(parsedRow?.findings?.[0]?.url).toBe(
+      "https://github.com/context-labs/loupe/pull/13#discussion_r500",
+    );
+    expect(parsedRow?.findings?.[1]?.url).toBe(
+      "https://github.com/context-labs/loupe/pull/13#discussion_r501",
+    );
+    // Posted inline comment carries hidden fid right before the final loupe marker.
+    expect(postedBodies[0]?.body).toMatch(
+      /<!-- loupe:fid:[0-9a-f]{12} -->\n<!-- loupe:security sha=1111111111111111111111111111111111111111 -->$/,
+    );
+  });
+
+  it("falls back to pulls.listReviewComments when listCommentsForReview returns empty", async () => {
+    const f1 = {
+      path: "src/api.ts",
+      line: 20,
+      severity: "warning" as const,
+      title: "Unbounded retry",
+      body: "Retry loop has no max attempts.",
+    };
+    let postedBody = "";
+    const api = octokit();
+    api.pulls.createReview = vi.fn(
+      async (params: { comments?: { body: string }[] }) => {
+        postedBody = params.comments?.[0]?.body ?? "";
+        return { data: { id: 777 } };
+      },
+    ) as never;
+    api.paginate = vi.fn(async (method: unknown) => {
+      if (method === api.pulls.listCommentsForReview) return [];
+      if (method === api.pulls.listReviewComments) {
+        return [
+          {
+            id: 888,
+            pull_request_review_id: 777,
+            in_reply_to_id: undefined,
+            path: "src/api.ts",
+            line: null,
+            original_line: null,
+            body: postedBody,
+            html_url:
+              "https://github.com/context-labs/loupe/pull/13#discussion_r888",
+          },
+        ];
+      }
+      return [];
+    }) as never;
+
+    const summaryBody = await postReview(
+      api as never,
+      ref,
+      { summary: "Retry issue.", findings: [], concerns: [], highlights: [] },
+      [f1],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: true,
+      },
+    );
+
+    expect(summaryBody).toContain("#discussion_r888");
+  });
+
+  it("formats inline comment with View in diff link, auto-linked citations, Referenced code drawer, Fix TIP, AI prompt drawer, and keeps suggestion top-level", () => {
+    const tag = `<!-- loupe:code sha=${sha} -->`;
+    const f1 = {
+      path: "src/handler.ts",
+      line: 30,
+      severity: "blocker" as const,
+      title: "Missing tenant check",
+      body: "See `src/auth.ts:10-20` where tenant isolation is enforced.\n\n**Fix:** Pass `tenantId` into the query filter.",
+    };
+    const withoutSuggestion = formatInlineComment(f1, "code", tag, {
+      ref,
+      headSha: sha,
+      knownPaths: ["src/handler.ts", "src/auth.ts"],
+      fid: findingIdMarker(f1, "code", 0),
+      includeAiPrompt: true,
+    });
+
+    // Line 1 & 2 preserve parser contract while adding View in diff link.
+    expect(
+      withoutSuggestion.startsWith(
+        "#### 🔴 Missing tenant check\n<sub>**Blocker** · `code` · [View in diff](https://github.com/context-labs/loupe/pull/13/files#diff-",
+      ),
+    ).toBe(true);
+    // Auto-linked citation and cross-file permalink drawer.
+    expect(withoutSuggestion).toContain(
+      "[`src/auth.ts:10-20`](https://github.com/context-labs/loupe/blob/1111111111111111111111111111111111111111/src/auth.ts#L10-L20)",
+    );
+    expect(withoutSuggestion).toContain(
+      "<summary>Referenced code: <code>src/auth.ts:10-20</code></summary>",
+    );
+    // Trailing Fix promoted to GitHub TIP alert when there is no suggestion block.
+    expect(withoutSuggestion).toContain(
+      "> [!TIP]\n> **Fix:** Pass `tenantId` into the query filter.",
+    );
+    // Copyable AI prompt drawer and fid right before final marker.
+    expect(withoutSuggestion).toContain(
+      "<summary>Prompt for AI agent</summary>",
+    );
+    expect(withoutSuggestion).toMatch(
+      /<!-- loupe:fid:[0-9a-f]{12} -->\n<!-- loupe:code sha=1111111111111111111111111111111111111111 -->$/,
+    );
+
+    // With a committable suggestion: suggestion stays top-level (never inside a blockquote), and Fix is NOT promoted to TIP.
+    const f2 = {
+      path: "src/handler.ts",
+      line: 30,
+      severity: "warning" as const,
+      title: "Use strict equality",
+      body: "Loose equality coerces null.\n\n**Fix:** Use `===`.",
+      suggestion: "if (a === b) {",
+    };
+    const withSuggestion = formatInlineComment(f2, "code", tag, {
+      ref,
+      headSha: sha,
+      knownPaths: ["src/handler.ts"],
+      fid: findingIdMarker(f2, "code", 1),
+    });
+    expect(withSuggestion).not.toContain("> [!TIP]");
+    expect(withSuggestion).toContain("\n```suggestion\nif (a === b) {\n```");
+    expect(withSuggestion).not.toContain("> ```suggestion");
+  });
+
+  it("maintains dismissalKey parity across raw finding body, legacy format, and v0.22.0 enriched format", () => {
+    const finding = {
+      path: "src/handler.ts",
+      line: 30,
+      severity: "blocker" as const,
+      title: "Missing tenant check",
+      body: "See `src/auth.ts:10-20` where tenant isolation is enforced.\n\n**Fix:** Pass `tenantId` into the query filter.",
+      proof: {
+        command: "bun test",
+        exitCode: 1,
+        output: "FAIL tenant isolation",
+      },
+    };
+    const tag = `<!-- loupe:code sha=${sha} -->`;
+    const enriched = formatInlineComment(finding, "code", tag, {
+      ref,
+      headSha: sha,
+      knownPaths: ["src/handler.ts", "src/auth.ts"],
+      fid: findingIdMarker(finding, "code", 0),
+      includeAiPrompt: true,
+    });
+    const rawKey = dismissalKey(finding.path, finding.body);
+    const enrichedKey = dismissalKey(finding.path, enriched);
+    expect(enrichedKey).toBe(rawKey);
+    expect(normalizeFindingBody(enriched)).toBe(
+      normalizeFindingBody(finding.body),
+    );
+  });
+
+  it("renders unified Triage Cockpit, top Alert banner, non-interactive progress strip, batchable suggestions note, and aggregate AI prompt drawer", () => {
+    const body = assembleCombinedSummary(
+      [
+        {
+          reviewer: "security",
+          row: {
+            verdict: "🔴 1",
+            scope: "2 files",
+            takeaway: "Auth bypass on token refresh.",
+            sha: sha2,
+            priorSha: sha,
+            resolvedCount: 2,
+            batchableSuggestions: 2,
+            blockers: 1,
+            warnings: 0,
+            nits: 0,
+            clean: false,
+            findings: [
+              {
+                severity: "blocker",
+                path: "src/auth.ts",
+                line: 14,
+                title: "Auth bypass on token refresh",
+                url: "https://github.com/context-labs/loupe/pull/13#discussion_r101",
+                diffUrl:
+                  "https://github.com/context-labs/loupe/pull/13/files#diff-abcR14",
+                hasSuggestion: true,
+                hasProof: true,
+                bodyBrief: "Refresh endpoint skips signature check.",
+              },
+            ],
+          },
+          content: `### security · 🔴 1 · 2 files\n\nAuth bypass.\n\n<!-- loupe:summary:security sha=${sha2} -->`,
+        },
+        {
+          reviewer: "code",
+          row: {
+            verdict: "🟡 1",
+            scope: "3 files",
+            takeaway: "Missing timeout.",
+            sha: sha2,
+            blockers: 0,
+            warnings: 1,
+            nits: 0,
+            clean: false,
+            findings: [
+              {
+                severity: "warning",
+                path: "src/http.ts",
+                line: 42,
+                title: "Missing fetch timeout",
+                url: "https://github.com/context-labs/loupe/pull/13#discussion_r102",
+                diffUrl:
+                  "https://github.com/context-labs/loupe/pull/13/files#diff-defR42",
+                hasSuggestion: true,
+                bodyBrief: "Outbound fetch can hang indefinitely.",
+              },
+            ],
+          },
+          content: `### code · 🟡 1 · 3 files\n\nMissing timeout.\n\n<!-- loupe:summary:code sha=${sha2} -->`,
+        },
+      ],
+      ref,
+    );
+
+    // Top-level CAUTION alert banner for blockers.
+    expect(body).toContain(
+      "> [!CAUTION]\n> **Merge blocked:** 1 blocker found across 2 reviewers.",
+    );
+    // Non-interactive progress strip with compare range (never interactive `- [x]` checkboxes).
+    expect(body).toContain(
+      `Incremental since \`1111111\` ([\`compare\`](https://github.com/context-labs/loupe/compare/${sha}...${sha2})): ✅ 2 resolved on PR · ⬜ 2 open`,
+    );
+    expect(body).not.toMatch(/^- \[[ x]\] /m);
+    // Unified Triage Cockpit table sorted by severity with chips.
+    expect(body).toContain("#### Findings to address");
+    expect(body).toContain("| Severity | Finding | Location | Reviewer |");
+    expect(body).toContain(
+      "[Auth bypass on token refresh](https://github.com/context-labs/loupe/pull/13#discussion_r101) `suggestion` `verified repro`",
+    );
+    expect(body.indexOf("Auth bypass on token refresh")).toBeLessThan(
+      body.indexOf("Missing fetch timeout"),
+    );
+    // Batchable suggestions tip.
+    expect(body).toContain("Add suggestion to batch");
+    // Aggregate AI prompt drawer.
+    expect(body).toContain(
+      "<summary>Prompt for AI agent (2 open findings)</summary>",
+    );
+    // Keyboard shortcut footer.
+    expect(body).toContain("<kbd>@loupe fix</kbd>");
+    // No em dashes in generated template chrome.
+    expect(body).not.toContain("\u2014");
+  });
+
+  it("omits top Alert banner on clean PRs", () => {
+    const body = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "2 files",
+            takeaway: "Looks good.",
+            sha,
+            blockers: 0,
+            warnings: 0,
+            nits: 0,
+            clean: true,
+          },
+          content: `#### **code** · 2 files\n\nLooks good.\n\n<!-- loupe:summary:code sha=${sha} -->`,
+        },
+      ],
+      ref,
+    );
+    expect(body).not.toContain("> [!CAUTION]");
+    expect(body).not.toContain("> [!IMPORTANT]");
+    expect(body).not.toContain("#### Findings to address");
+  });
+
+  it("enforces comment size budget without truncating section boundary markers", () => {
+    const hugeSection = `### code · 🟡 1 · 1 file\n\n${"x".repeat(58_000)}\n\n<!-- loupe:summary:code sha=${sha} -->`;
+    const findings = Array.from({ length: 10 }, (_, idx) => ({
+      severity: "warning" as const,
+      path: `src/file-${idx}.ts`,
+      line: idx + 1,
+      title: `Finding ${idx} ${"detail ".repeat(30)}`,
+      bodyBrief: "Long brief ".repeat(20),
+    }));
+    const body = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "🟡 10",
+            scope: "10 files",
+            sha,
+            blockers: 0,
+            warnings: 10,
+            nits: 0,
+            clean: false,
+            findings,
+          },
+          content: hugeSection,
+        },
+      ],
+      ref,
+    );
+    // Never cuts inside section markers even when over budget.
+    expect(body).toContain("<!-- loupe:section:code:start -->");
+    expect(body).toContain("<!-- loupe:section:code:end -->");
+    // Drops outer aggregate prompt drawer first when approaching budget.
+    expect(body).not.toContain("<summary>Prompt for AI agent");
+  });
+
+  it("attempts best-effort minimizeComment(OUTDATED) on legacy stale summary comments", async () => {
+    const api = octokit({
+      issueComments: [
+        {
+          id: 50,
+          body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${sha} -->`,
+          user: bot,
+        } as Comment & { node_id?: string },
+      ],
+    });
+    // Attach node_id to the legacy comment so minimizeComment fires.
+    api.paginate = vi.fn(async () => [
+      {
+        id: 50,
+        node_id: "IC_legacy_50",
+        body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${sha} -->`,
+        user: bot,
+      },
+    ]) as never;
+
+    const combined = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "2 files",
+            sha: sha2,
+            blockers: 0,
+            warnings: 0,
+            nits: 0,
+            clean: true,
+          },
+          content: `#### **code** · 2 files\n\nClean.\n\n<!-- loupe:summary:code sha=${sha2} -->`,
+        },
+      ],
+      ref,
+    );
+    await upsertCombinedSummary(api as never, ref, combined);
+    expect(api.graphql).toHaveBeenCalledWith(
+      expect.stringContaining("minimizeComment"),
+      { subjectId: "IC_legacy_50" },
+    );
+  });
+
+  it("enforces 65k char cap on inline comments and combined summaries without breaking markers or cutting suggestions", () => {
+    const tag = `<!-- loupe:code sha=${sha} -->`;
+    // Repetitive citations that would explode past 65,536 chars after enrichment.
+    const explosiveBody = Array.from(
+      { length: 600 },
+      () => "Check src/very/deeply/nested/module/file.ts:42 for details.",
+    ).join(" ");
+    const finding = {
+      path: "src/app.ts",
+      line: 10,
+      severity: "warning" as const,
+      title: "Explosive citation body",
+      body: explosiveBody,
+      suggestion: "const safe = true;",
+    };
+    const inline = formatInlineComment(finding, "code", tag, {
+      ref,
+      headSha: sha,
+      knownPaths: ["src/app.ts", "src/very/deeply/nested/module/file.ts"],
+      fid: findingIdMarker(finding, "code", 0),
+      includeAiPrompt: true,
+    });
+    expect(inline.length).toBeLessThanOrEqual(65_000);
+    expect(inline.endsWith(tag)).toBe(true);
+    // Suggestion fits intact once enrichment is shed.
+    expect(inline).toContain("```suggestion\nconst safe = true;\n```");
+
+    // Combined summary with 70k section stays <= 62k and preserves all markers.
+    const oversizedSection = `### code · 🔴 1 · 1 file\n\n${"z".repeat(70_000)}\n\n${encodeSummaryRow({ verdict: "🔴 1", scope: "1 file", sha, blockers: 1, warnings: 0, nits: 0 })}\n<!-- loupe:summary:code sha=${sha} -->`;
+    const combined = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "🔴 1",
+            scope: "1 file",
+            sha,
+            blockers: 1,
+            warnings: 0,
+            nits: 0,
+            clean: false,
+          },
+          content: oversizedSection,
+        },
+      ],
+      ref,
+    );
+    expect(combined.length).toBeLessThanOrEqual(62_000);
+    expect(combined).toContain("<!-- loupe:section:code:start -->");
+    expect(combined).toContain("<!-- loupe:section:code:end -->");
+    expect(combined).toContain(`<!-- loupe:summary:code sha=${sha} -->`);
+    expect(combined).toContain("<!-- loupe:row:");
+  });
+
+  it("preserves dismissalKey parity for plain citations, bracketed route paths, and fenced </details> in proof output", () => {
+    const finding = {
+      path: "src/app.ts",
+      line: 5,
+      severity: "blocker" as const,
+      title: "Route mismatch",
+      body: "Plain ref src/b.ts:12 and dynamic route src/[id]/page.tsx:8-14 diverge.\n\n**Fix:** Align handler params.",
+      proof: {
+        command: "bun test",
+        exitCode: 1,
+        output: "rendered:\n<details>\n</details>\nFAIL mismatch",
+      },
+    };
+    const tag = `<!-- loupe:code sha=${sha} -->`;
+    const formatted = formatInlineComment(finding, "code", tag, {
+      ref,
+      headSha: sha,
+      knownPaths: ["src/app.ts", "src/b.ts", "src/[id]/page.tsx"],
+      fid: findingIdMarker(finding, "code", 0),
+      includeAiPrompt: true,
+    });
+    expect(dismissalKey(finding.path, formatted)).toBe(
+      dismissalKey(finding.path, finding.body),
+    );
+  });
+
+  it("does not double-assign a URL across primary + fallback lookup and still runs fallback when primary throws", async () => {
+    const f1 = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "First issue on line 10",
+      body: "First body.",
+    };
+    const f2 = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "warning" as const,
+      title: "Second issue on line 10",
+      body: "Second body.",
+    };
+    let postedBodies: { path: string; body: string }[] = [];
+    const api = octokit();
+    api.pulls.createReview = vi.fn(
+      async (params: { comments?: { path: string; body: string }[] }) => {
+        postedBodies = params.comments ?? [];
+        return { data: { id: 404 } };
+      },
+    ) as never;
+    // Primary throws; fallback returns ONLY comment 1.
+    api.paginate = vi.fn(async (method: unknown) => {
+      if (method === api.pulls.listCommentsForReview) {
+        throw new Error("transient 502");
+      }
+      if (method === api.pulls.listReviewComments) {
+        return [
+          {
+            id: 1,
+            pull_request_review_id: 404,
+            in_reply_to_id: null,
+            path: "src/a.ts",
+            line: 10,
+            original_line: 10,
+            body: postedBodies[0]?.body ?? "",
+            html_url:
+              "https://github.com/context-labs/loupe/pull/13#discussion_r1",
+          },
+        ];
+      }
+      return [];
+    }) as never;
+
+    const summary = await postReview(
+      api as never,
+      ref,
+      { summary: "Two issues.", findings: [], concerns: [], highlights: [] },
+      [f1, f2],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: true,
+      },
+    );
+    const parsed = parseSummaryRow(summary);
+    expect(parsed?.findings?.[0]?.url).toBe(
+      "https://github.com/context-labs/loupe/pull/13#discussion_r1",
+    );
+    // Second finding must NOT steal discussion_r1.
+    expect(parsed?.findings?.[1]?.url).toBeUndefined();
+  });
+
+  it("does not tag or minimize a non-summary comment that merely quotes a summary marker", async () => {
+    const api = octokit();
+    api.paginate = vi.fn(async () => [
+      {
+        id: 77,
+        node_id: "IC_quoted_77",
+        body: `Here is how markers work:\n<!-- loupe:summary:code sha=${sha} -->\nDone.`,
+        user: bot,
+      },
+    ]) as never;
+
+    const combined = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "1 file",
+            sha: sha2,
+            blockers: 0,
+            warnings: 0,
+            nits: 0,
+            clean: true,
+          },
+          content: `#### **code** · 1 file\n\nClean.\n\n<!-- loupe:summary:code sha=${sha2} -->`,
+        },
+      ],
+      ref,
+    );
+    await upsertCombinedSummary(api as never, ref, combined);
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
+    expect(api.graphql).not.toHaveBeenCalled();
+  });
+
+  it("computes cross-reviewer batchable suggestions globally so overlapping ranges do not overcount and escapes pipes in tooltips", () => {
+    const body = assembleCombinedSummary(
+      [
+        {
+          reviewer: "security",
+          row: {
+            verdict: "🔴 1",
+            scope: "1 file",
+            sha: sha2,
+            batchableSuggestions: 1,
+            blockers: 1,
+            warnings: 0,
+            nits: 0,
+            clean: false,
+            findings: [
+              {
+                severity: "blocker",
+                path: "src/a|b.ts",
+                line: 10,
+                title: "Auth issue",
+                hasSuggestion: true,
+              },
+            ],
+          },
+          content: `### security · 🔴 1 · 1 file\n\n<!-- loupe:summary:security sha=${sha2} -->`,
+        },
+        {
+          reviewer: "code",
+          row: {
+            verdict: "🟡 1",
+            scope: "1 file",
+            sha: sha2,
+            batchableSuggestions: 1,
+            blockers: 0,
+            warnings: 1,
+            nits: 0,
+            clean: false,
+            findings: [
+              {
+                severity: "warning",
+                path: "src/a|b.ts",
+                line: 10,
+                title: "Same-line style issue",
+                hasSuggestion: true,
+              },
+            ],
+          },
+          content: `### code · 🟡 1 · 1 file\n\n<!-- loupe:summary:code sha=${sha2} -->`,
+        },
+      ],
+      ref,
+    );
+    // Two overlapping suggestions on line 10 can only batch 1 at a time, so no batch tip.
+    expect(body).not.toContain("Add suggestion to batch");
+    // Pipe inside filename must be escaped in BOTH label and tooltip.
+    expect(body).toContain("`src/a\\|b.ts:10`");
+    expect(body).toContain('"src/a\\|b.ts:10"');
+  });
+
+  it("caps inline comments even when the finding title alone exceeds 65,000 chars", () => {
+    const rendered = formatInlineComment(
+      {
+        path: "src/a.ts",
+        line: 1,
+        severity: "warning",
+        title: "T".repeat(70_000),
+        body: "Short body.",
+      },
+      "code",
+      `<!-- loupe:code sha=${sha} -->`,
+      {
+        ref,
+        headSha: sha,
+        fid: "<!-- loupe:fid:1234567890ab -->",
+      },
+    );
+    expect(rendered.length).toBeLessThanOrEqual(65_000);
+    expect(rendered).toContain("<!-- loupe:fid:1234567890ab -->");
+    expect(rendered).toContain(`<!-- loupe:code sha=${sha} -->`);
+  });
+
+  it("enforces the 65,000-char cap in upsertCombinedSummary even when persisted row metadata is huge", async () => {
+    const api = octokit();
+    const hugeFinding = {
+      severity: "warning" as const,
+      path: "src/a.ts",
+      line: 1,
+      title: "X".repeat(25_000),
+      bodyBrief: "Y".repeat(25_000),
+    };
+    const hugeRow = encodeSummaryRow({
+      verdict: "🟡 3",
+      scope: "1 file",
+      sha,
+      blockers: 0,
+      warnings: 3,
+      nits: 0,
+      clean: false,
+      findings: [hugeFinding, hugeFinding, hugeFinding],
+    });
+    const oversizedBody = [
+      "## 🔍 Loupe review · 🟡 3 warnings",
+      `<!-- loupe:section:code:start -->\n### code\n\n${"P".repeat(30_000)}\n\n${hugeRow}\n<!-- loupe:summary:code sha=${sha} -->\n<!-- loupe:section:code:end -->`,
+    ].join("\n\n");
+
+    await upsertCombinedSummary(api as never, ref, oversizedBody);
+    expect(api.issues.createComment).toHaveBeenCalledTimes(1);
+    const posted = (
+      api.issues.createComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+    expect(posted.length).toBeLessThanOrEqual(65_000);
+    expect(posted).toContain(`<!-- loupe:summary:code sha=${sha} -->`);
+    expect(posted).toContain("<!-- loupe:summary:combined -->");
+  });
+
+  it("enforces the 65,000-char cap on standalone summaries while preserving the summary marker", async () => {
+    const api = octokit();
+    const f1 = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "warning" as const,
+      title: "Large summary finding",
+      body: "Issue details.",
+    };
+    await postReview(
+      api as never,
+      ref,
+      {
+        summary: "S".repeat(66_000),
+        findings: [f1],
+        concerns: [],
+        highlights: [],
+      },
+      [f1],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: false,
+      },
+    );
+    expect(api.issues.createComment).toHaveBeenCalledTimes(1);
+    const posted = (
+      api.issues.createComment.mock.calls[0] as unknown as [{ body: string }]
+    )[0].body;
+    expect(posted.length).toBeLessThanOrEqual(65_000);
+    expect(posted).toContain(`<!-- loupe:summary:code sha=${sha} -->`);
+    expect(posted).not.toContain("<summary>Prompt for AI agent");
+  });
+
+  it("keeps dismissalKey identical across #Lline citation enrichment while distinguishing arbitrary Markdown link URLs", () => {
+    const raw = "See `src/auth.ts#L5-L9` for the missing check.";
+    const enriched = `See [\`src/auth.ts#L5-L9\`](https://github.com/context-labs/loupe/blob/${sha}/src/auth.ts#L5-L9) for the missing check.`;
+    expect(dismissalKey("src/a.ts", raw)).toBe(
+      dismissalKey("src/a.ts", enriched),
+    );
+    expect(
+      dismissalKey(
+        "src/a.ts",
+        "[handler](https://host/reset.ts) misses a guard",
+      ),
+    ).not.toBe(
+      dismissalKey(
+        "src/a.ts",
+        "[handler](https://host/forgot.ts) misses a guard",
+      ),
+    );
   });
 });

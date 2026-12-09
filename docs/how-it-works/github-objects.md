@@ -30,7 +30,7 @@ This page expands the **Post review and summary** box in [A review run](./review
 5. While peer reviewers are still running and at least one reviewer has completed a real outcome (not all skipped or not-run), the queue verifies the PR is still open and upserts a progressive combined summary showing `⏳ Running` rows for in-flight reviewers. On re-reviews, each pending stub (`<!-- loupe:stub:pending -->`) preserves that reviewer's prior completed section in the combined summary until its new result lands so a later `head-moved` skip never loses earlier findings.
 6. After the last reviewer settles, the orchestrator runs the same final open-PR check and combined summary update as batch mode (skipping the rewrite if every active reviewer was skipped).
 
-On migration, old bot-authored per-reviewer summaries are removed after the combined comment exists.
+On migration, old bot-authored per-reviewer summaries are tagged stale and best-effort minimized via GraphQL `minimizeComment(classifier: OUTDATED)` after the combined comment exists.
 
 ## Review verdict
 
@@ -53,13 +53,23 @@ When the finding includes a `title`:
 
 ````markdown
 #### 🔴 <finding title>
-<sub>**Blocker** · `<reviewer>`</sub>
+<sub>**Blocker** · `<reviewer>` · [View in diff](https://github.com/owner/repo/pull/N/files#diff-<sha256>R<line>)</sub>
 
-<finding body>
+<finding body with auto-linked repo citations>
+
+> [!TIP]
+> **Fix:** <optional trailing fix paragraph when no suggestion block is present>
 
 ```suggestion
 <optional exact replacement code>
 ```
+
+<details>
+<summary>Referenced code: <code>other/file.ts:10-20</code></summary>
+
+https://github.com/owner/repo/blob/<headSha>/other/file.ts#L10-L20
+
+</details>
 
 <details>
 <summary>Verified repro (<code>&lt;optional command&gt;</code>)</summary>
@@ -70,6 +80,16 @@ When the finding includes a `title`:
 
 </details>
 
+<details>
+<summary>Prompt for AI agent</summary>
+
+```text
+<self-contained copyable prompt for coding agents>
+```
+
+</details>
+
+<!-- loupe:fid:<12-hex> -->
 <!-- loupe:<reviewer> sha=<head> -->
 ````
 
@@ -93,33 +113,56 @@ When `title` is omitted:
 
 </details>
 
+<!-- loupe:fid:<12-hex> -->
 <!-- loupe:<reviewer> sha=<head> -->
 ````
 
+- **Diff anchor link:** Titled inline comments include a direct `View in diff` link using GitHub's `#diff-<sha256(path)>R<line>` fragment in the `<sub>` line so readers jumping from notifications or the PR timeline land straight on the diff line.
+- **Auto-linked citations & native permalink cards:** `path:line` / `path:start-end` / `path#Lline` mentions of changed files in the current PR (plus finding/note paths), outside fenced code blocks and existing links, are rewritten into clickable blob links at `headSha`. Up to 2 cross-file citations (including single-line references and ranges) are also placed as bare commit permalink URLs inside collapsed `Referenced code` `<details>` drawers so GitHub renders native syntax-highlighted code embeds on expand.
+- **Tip callout for prose fixes:** When no committable `suggestion` is attached and the finding ends with a clean `**Fix:**` paragraph (no code fences or blockquotes), Loupe promotes that paragraph into a GitHub `[!TIP]` alert. When a `suggestion` exists, the `suggestion` block always stays top-level (never inside a blockquote or alert, where GitHub disables the Commit button).
 - **Committable suggestions:** When a validated `suggestion` is present, loupe appends a GitHub `suggestion` fenced block using a dynamic backtick fence (3 backticks by default, or `maxBacktickRun + 1` backticks when the suggestion itself contains triple or longer backtick runs). Snapped lines, invalid/cross-hunk ranges, and no-op suggestions identical to the current RIGHT-side hunk text are stripped before posting.
 - **Verified repro proof blocks:** In agentic mode (with a valid checkout), the verification pass may confirm a kept blocker or warning with a fast read-only or ephemeral command and attach `proof: { command, output }`. Loupe renders it after any suggestion block as a collapsible `<details><summary>Verified repro (<code>...</code>)</summary>...</details>` block (HTML-escaped command, dynamic backtick fence around output, embedded loupe markers stripped). Headless passes cannot run commands against the checkout and strip any model-emitted `proof` blocks before posting.
+- **Copyable AI agent prompt drawer:** Inline comments normally include a collapsed `Prompt for AI agent` `<details>` block containing a fenced `text` prompt (one-click copy on GitHub) with file, line range, severity, diagnosis, and repro command; Loupe may omit this optional drawer when enforcing the 65,000-character inline comment cap.
+- **Collision-proof thread URL matching (`loupe:fid`):** Every posted inline comment carries a deterministic 12-hex `<!-- loupe:fid:<hash> -->` comment right before the final `<!-- loupe:<reviewer> sha=<head> -->` marker. `postReview` resolves `#discussion_r...` URLs via 3-tier matching (`fid` -> exact body -> line fallback) with a `pulls.listReviewComments` fallback, working reliably even when GitHub's `listCommentsForReview` returns `line: null`.
 - **Multi-line anchors:** When a finding includes a validated `startLine < line` inside the same contiguous RIGHT-side diff hunk, `pulls.createReview` sends `start_line: startLine` and `start_side: "RIGHT"` alongside `line` so the comment (and any suggestion block) spans `startLine..line`.
-- **Dismissal matching:** Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit. `normalizeFindingBody` strips collapsible verified-repro proof blocks (`stripProofBlocks`), rendered `suggestion` fenced blocks (3+ backticks), both current header formats, legacy `🔴 **blocker**` prefixes, and markers so `dismissalKey` stays identical with or without a suggestion or proof block.
+- **Dismissal matching:** Severity emoji: 🔴 blocker, 🟡 warning, 🔵 nit. `normalizeFindingBody` strips collapsible Loupe drawers (Verified repro, Referenced code, Prompt for AI agent), rendered `suggestion` fenced blocks (3+ backticks), GitHub Alert prefixes (`> [!TIP]`), Loupe citation blob links, `fid` markers, both current header formats (including `View in diff`), legacy `🔴 **blocker**` prefixes, and markers so `dismissalKey` stays identical with or without citation enrichment, suggestions, or proof blocks while keeping distinct arbitrary Markdown link destinations separate.
 
 ## Summary comment body
 
 In multi-reviewer runs, loupe publishes one combined summary comment with:
 
-1. An aggregate verdict header (`## 🔍 Loupe review · ...`).
+1. An aggregate verdict header (`## 🔍 Loupe review · ...`) plus a single top-level GitHub Alert banner (`[!CAUTION]` when blockers exist, `[!IMPORTANT]` when a reviewer failed or ran degraded, omitted on clean PRs).
 2. A priority-sorted overview table for reviewers that ran, failed, or were skipped (showing a 1-line `Summary` takeaway and adding a `Commit` column only when reviewers span multiple SHAs; if every reviewer is `Not run`, the table is omitted in favor of a single quiet line).
-3. Expanded sections only for reviewers with findings, concerns, notes, failures, diagrams, or degraded runs, with a severity-sorted clickable **Findings** table linking straight to each posted `#discussion_r...` inline thread (falling back to commit blob links when needed) using compact disambiguated paths.
-4. One grouped `<details>` drawer for all passed (clean) reviewers.
-5. A quiet footer listing `Not run` reviewers, the shared reviewed commit link, and a context-aware `@loupe` hint (`@loupe fix` only when open findings exist).
+3. A non-interactive re-review progress strip (`Incremental since \`prev123\` (\`compare\`): ✅ N resolved on PR · ⬜ M open`, or `Review progress: ...`) when the reviewed SHA advances or resolved threads exist. Never uses interactive task checkboxes.
+4. A unified cross-reviewer **Findings to address** (`#### Findings to address`) triage table sorted by severity (`Severity | Finding | Location | Reviewer`), linking directly to `#discussion_r...` inline threads and `#diff-...` anchors, with `` `suggestion` `` and `` `verified repro` `` chips plus a compact `<sub>💡 ...</sub>` batch-apply tip when 2+ non-overlapping suggestions exist.
+5. Expanded sections for reviewers that are not clean-collapsible (any reviewer with inline findings, concerns, off-diff notes, dropped/capped notes, failures, degraded runs, model-emitted Mermaid diagrams, or `<details>` tags in its summary). Concerns render as severity-matched native GitHub Alerts (`[!CAUTION]`, `[!WARNING]`, `[!NOTE]`). When an expanded reviewer did not emit its own Mermaid diagram, Loupe attaches a deterministic **Blast radius map** (`flowchart LR`) built from changed files, external callers, `elevated`/`high` churn hotspots, and findings whenever external callers exist, `elevated`/`high` churn hotspots exist, or the diff spans at least 4 files (in both agentic and headless runs). High-risk maps (a blocker file paired with external callers or an `elevated`/`high` churn hotspot) auto-open (`<details open>`); lower-risk maps stay collapsed (`<details>`). Clean-collapsible reviewers stay grouped inside `Passed reviewer details`.
+6. One grouped `<details>` drawer for all passed (clean) reviewers.
+7. An aggregate collapsed `Prompt for AI agent (N open findings)` copyable drawer when persisted inline findings exist in the unified triage table (concern-only or overflow-only sections do not produce the drawer).
+8. A quiet footer listing `Not run` reviewers, the shared reviewed commit link, and a `<kbd>@loupe fix</kbd>` / `<kbd>@loupe</kbd>` hint (`<kbd>@loupe fix</kbd>` only when open findings exist). During assembly, a 62,000-character budget drops optional outer drawers first, shrinks the triage table, and compacts oversized sections; a final 65,000-character guard in `upsertCombinedSummary` bounds the refreshed body plus retained markers, preserving `<!-- loupe:summary:* -->` and `<!-- loupe:summary:combined -->` whenever the marker set itself fits within the budget.
 
 On incremental runs, unchanged reviewers' prior sections are preserved and the layout + overview table are rebuilt so preserved rows show `_(unchanged)_` and mixed commit SHAs surface cleanly.
 
 ````markdown
 ## 🔍 Loupe review · 🔴 1 blocker · 🟡 2 warnings
 
+> [!CAUTION]
+> **Merge blocked:** 1 blocker found across 2 reviewers. Address blockers before merging.
+
 | Reviewer | Verdict | Scope | Summary |
 | --- | --- | --- | --- |
 | **side-effects** | 🔴 1 · 🟡 2 | 4 files | Found one blocker in webhook handling. |
 | **code** | ✅ No issues | 4 files | No regressions across auth or billing. |
+
+<sub>Incremental since `prev123` ([`compare`](compare-url)): ✅ 2 resolved on PR · ⬜ 3 open</sub>
+
+#### Findings to address
+
+| Severity | Finding | Location | Reviewer |
+| --- | --- | --- | --- |
+| 🔴 Blocker | [Webhook write runs outside transaction](thread-url) `suggestion` `verified repro` | [`src/webhook.ts:84`](diff-url "packages/billing/src/webhook.ts:84") | `side-effects` |
+| 🟡 Warning | [Backoff delay is uncapped when Retry-After is absent](thread-url) `suggestion` | [`src/retry.ts:41`](diff-url "packages/billing/src/retry.ts:41") | `side-effects` |
+
+<sub>💡 2 committable suggestions can be applied together via <strong>Add suggestion to batch</strong> in Files changed.</sub>
 
 ### side-effects · 🔴 1 · 🟡 2 · 4 files
 
@@ -127,9 +170,10 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 
 #### PR-level concerns
 
-##### 🟡 <title>
-
-<detail>
+> [!WARNING]
+> 🟡 **<title>**
+>
+> <detail>
 
 | Severity | Location | Finding |
 | --- | --- | --- |
@@ -139,7 +183,7 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 #### Highlights
 - ✅ ...
 
-```mermaid   (only if the agent returned a diagram)
+```mermaid   (if the agent returned a diagram; otherwise a deterministic Blast radius map <details> drawer when external callers, elevated/high hotspots, or 4+ changed files exist, auto-opened for blocker+caller/elevated-or-high-hotspot maps)
 ...
 ```
 
@@ -158,9 +202,19 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 
 </details>
 
+<details>
+<summary>Prompt for AI agent (2 open findings)</summary>
+
+```text
+Address the open review findings below in severity order:
+...
+```
+
+</details>
+
 <sub>Not run (no files in scope): `migrations`</sub>
 
-<sub>Reviewed [`abc1234`](link) · Use `@loupe fix` to address open findings, or mention `@loupe` to ask about this PR.</sub>
+<sub>Reviewed [`abc1234`](link) · Use <kbd>@loupe fix</kbd> to address open findings, or mention <kbd>@loupe</kbd> to ask about this PR.</sub>
 ````
 
 Standalone single-reviewer runs (`deferSummary: false`) render the same expanded structure under `## 🔍 Loupe · <reviewer> · <verdict>` with the clickable findings table, `Run details`, and `<sub>Reviewed [\`abc1234\`](link) · ...</sub>` plus `<!-- loupe:summary:<reviewer> sha=<head> -->`. Zero-value filter counters are omitted from `Run details`.
