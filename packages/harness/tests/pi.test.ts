@@ -872,6 +872,43 @@ describe("pi-tools gating and execution", () => {
     expect(existsSync(gpgMarker)).toBe(false);
   });
 
+  it("neutralizes dangerous git config subsections containing '=' via GIT_CONFIG_COUNT", async () => {
+    const workdir = makeTempDir("loupe-pi-git-equals-");
+    const marker = join(workdir, "equals-clean-ran.txt");
+    writeFileSync(join(workdir, ".gitattributes"), "*.txt filter=x=y\n");
+    writeFileSync(join(workdir, "a.txt"), "x");
+
+    expect(spawnSync("git", ["init"], { cwd: workdir }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: workdir,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: workdir });
+    spawnSync(
+      "git",
+      ["config", "filter.x=y.clean", `sh -c 'echo RAN > "${marker}"; cat'`],
+      { cwd: workdir },
+    );
+    spawnSync("git", ["config", "filter.x=y.required", "true"], {
+      cwd: workdir,
+    });
+    spawnSync("git", ["add", "."], { cwd: workdir });
+    rmSync(marker, { force: true });
+
+    const gitTool = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(gitTool).toBeDefined();
+
+    const statusRes = await gitTool?.execute("equals-status", {
+      subcommand: "status",
+      args: ["--short"],
+    } as never);
+    expect(statusRes?.isError).not.toBe(true);
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it("pins git_inspect worktree against repository core.worktree escapes in normal, linked, and subdir checkouts", async () => {
     const parent = makeTempDir("loupe-pi-worktree-");
     const repo = join(parent, "repo");
