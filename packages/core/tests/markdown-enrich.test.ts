@@ -234,6 +234,221 @@ describe("enrichMarkdownCitations", () => {
       "[`billing.ts:10-20`](https://github.com/acme/widget/blob/0123456/packages/core/src/billing.ts#L10-L20)",
     );
   });
+
+  it("protects 4-backtick fences containing nested 3-backtick blocks while linking text after", () => {
+    const md = [
+      "````md",
+      "Example snippet:",
+      "```ts",
+      "// auth.ts:42",
+      "const ref = `packages/core/src/billing.ts:12`;",
+      "```",
+      "Still inside 4-backtick fence: auth.ts:99 and `auth.ts:100`",
+      "````",
+      "",
+      "Outside after 4-backtick fence: `auth.ts:7` and billing.ts:8.",
+    ].join("\n");
+
+    const { markdown, crossFilePermalinks } = enrichMarkdownCitations(
+      md,
+      BASE_OPTS,
+    );
+
+    expect(markdown).toContain("// auth.ts:42");
+    expect(markdown).toContain(
+      "const ref = `packages/core/src/billing.ts:12`;",
+    );
+    expect(markdown).toContain(
+      "Still inside 4-backtick fence: auth.ts:99 and `auth.ts:100`",
+    );
+    expect(markdown).toContain(
+      `Outside after 4-backtick fence: [\`auth.ts:7\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L7) and [\`billing.ts:8\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/billing.ts#L8).`,
+    );
+    expect(crossFilePermalinks).toHaveLength(2);
+  });
+
+  it("handles tilde fences inside nested blockquotes and links quote continuations", () => {
+    const md = [
+      "> > ~~~~md",
+      "> > ~~~ts",
+      "> > // auth.ts:42 inside nested blockquoted 4-tilde fence",
+      "> > `billing.ts:12`",
+      "> > ~~~",
+      "> > Still fenced: auth.ts:55",
+      "> > ~~~~",
+      "> > First quote line auth.ts:7",
+      "> >billing.ts:9 second quote line without space",
+    ].join("\n");
+
+    const { markdown } = enrichMarkdownCitations(md, BASE_OPTS);
+
+    expect(markdown).toContain(
+      "> > // auth.ts:42 inside nested blockquoted 4-tilde fence",
+    );
+    expect(markdown).toContain("> > `billing.ts:12`");
+    expect(markdown).toContain("> > Still fenced: auth.ts:55");
+    expect(markdown).toContain(
+      `> > First quote line [\`auth.ts:7\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L7)`,
+    );
+    expect(markdown).toContain(
+      `> >[\`billing.ts:9\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/billing.ts#L9) second quote line without space`,
+    );
+  });
+
+  it("protects tab-indented and list-nested indented code blocks while linking list prose", () => {
+    const md = [
+      "Tab-indented block:",
+      "",
+      "\t// auth.ts:42 in tab-indented code",
+      "\t`billing.ts:10`",
+      "",
+      "- List item citing auth.ts:14 and `billing.ts:20`",
+      "",
+      "      // 6-space indented code inside list item: auth.ts:99",
+      "      const p = `packages/core/src/auth.ts:88`;",
+    ].join("\n");
+
+    const { markdown } = enrichMarkdownCitations(md, BASE_OPTS);
+
+    expect(markdown).toContain("\t// auth.ts:42 in tab-indented code");
+    expect(markdown).toContain("\t`billing.ts:10`");
+    expect(markdown).toContain(
+      `- List item citing [\`auth.ts:14\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L14) and [\`billing.ts:20\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/billing.ts#L20)`,
+    );
+    expect(markdown).toContain(
+      "      // 6-space indented code inside list item: auth.ts:99",
+    );
+    expect(markdown).toContain(
+      "      const p = `packages/core/src/auth.ts:88`;",
+    );
+  });
+
+  it("leaves GFM autolinks, angle-bracket autolinks, and images untouched", () => {
+    const md = [
+      "Bare https: https://github.com/acme/widget/blob/main/packages/core/src/auth.ts:42",
+      "Paren https: (https://github.com/acme/widget/blob/main/packages/core/src/billing.ts#L10-L20)",
+      "Bare www: www.example.com/packages/core/src/auth.ts:42",
+      "Angle autolinks: <https://example.com/auth.ts:42> and <foo://billing.ts:12>.",
+      "Image: ![auth.ts:42](https://example.com/billing.ts:10.png)",
+      "Prose after: auth.ts:5",
+    ].join("\n");
+
+    const { markdown, crossFilePermalinks } = enrichMarkdownCitations(
+      md,
+      BASE_OPTS,
+    );
+
+    expect(markdown).toContain(
+      "Bare https: https://github.com/acme/widget/blob/main/packages/core/src/auth.ts:42",
+    );
+    expect(markdown).toContain(
+      "Paren https: (https://github.com/acme/widget/blob/main/packages/core/src/billing.ts#L10-L20)",
+    );
+    expect(markdown).toContain(
+      "Bare www: www.example.com/packages/core/src/auth.ts:42",
+    );
+    expect(markdown).toContain(
+      "Angle autolinks: <https://example.com/auth.ts:42> and <foo://billing.ts:12>.",
+    );
+    expect(markdown).toContain(
+      "Image: ![auth.ts:42](https://example.com/billing.ts:10.png)",
+    );
+    expect(markdown).toContain(
+      `Prose after: [\`auth.ts:5\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L5)`,
+    );
+    expect(crossFilePermalinks).toHaveLength(1);
+  });
+
+  it("protects full, collapsed, shortcut, and image reference links plus definitions", () => {
+    const md = [
+      "Full ref: [see `auth.ts:42`][r1] and [billing.ts:10][r1].",
+      "Collapsed ref: [auth.ts:42][].",
+      "Shortcut ref: [billing.ts:12].",
+      "Image ref: ![auth.ts:42][img1].",
+      "Not a defined ref: [auth.ts:7].",
+      "",
+      '[r1]: https://example.com/auth.ts:42 "billing.ts:10"',
+      "[auth.ts:42]: https://example.com/auth",
+      "[billing.ts:12]: https://example.com/billing",
+      "[img1]: https://example.com/auth.ts:99.png",
+    ].join("\n");
+
+    const { markdown, crossFilePermalinks } = enrichMarkdownCitations(
+      md,
+      BASE_OPTS,
+    );
+
+    expect(markdown).toContain(
+      "Full ref: [see `auth.ts:42`][r1] and [billing.ts:10][r1].",
+    );
+    expect(markdown).toContain("Collapsed ref: [auth.ts:42][].");
+    expect(markdown).toContain("Shortcut ref: [billing.ts:12].");
+    expect(markdown).toContain("Image ref: ![auth.ts:42][img1].");
+    expect(markdown).toContain(
+      '[r1]: https://example.com/auth.ts:42 "billing.ts:10"',
+    );
+    expect(markdown).toContain("[auth.ts:42]: https://example.com/auth");
+    expect(markdown).toContain(
+      `Not a defined ref: [[\`auth.ts:7\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L7)].`,
+    );
+    expect(crossFilePermalinks).toHaveLength(1);
+  });
+
+  it("protects HTML blocks, comments, and inline code inside skipped HTML tags", () => {
+    const md = [
+      "<div>",
+      "auth.ts:42 inside html block",
+      "</div>",
+      "",
+      "<pre>",
+      "billing.ts:10 inside pre block",
+      "</pre>",
+      "",
+      "<!--",
+      "auth.ts:99 inside multiline comment",
+      "-->",
+      "",
+      'Inline skipped tags: <a href="https://example.com">`auth.ts:42`</a> and <code>`billing.ts:10`</code>.',
+      "Double backticks stay plain: ``auth.ts:42``.",
+      "Outside: **auth.ts:5**, *billing.ts:8*, and ~~a/src/index.ts:3~~.",
+    ].join("\n");
+
+    const { markdown } = enrichMarkdownCitations(md, BASE_OPTS);
+
+    expect(markdown).toContain("auth.ts:42 inside html block");
+    expect(markdown).toContain("billing.ts:10 inside pre block");
+    expect(markdown).toContain("auth.ts:99 inside multiline comment");
+    expect(markdown).toContain(
+      '<a href="https://example.com">`auth.ts:42`</a>',
+    );
+    expect(markdown).toContain("<code>`billing.ts:10`</code>");
+    expect(markdown).toContain("Double backticks stay plain: ``auth.ts:42``.");
+    expect(markdown).toContain(
+      `Outside: **[\`auth.ts:5\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L5)**, *[\`billing.ts:8\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/billing.ts#L8)*, and ~~[\`a/src/index.ts:3\`](https://github.com/acme/widget/blob/${SHA40}/packages/a/src/index.ts#L3)~~.`,
+    );
+  });
+
+  it("enriches citations inside GFM tables while protecting links, autolinks, and code snippets", () => {
+    const md = [
+      "| File | Details | Existing Link | Snippet |",
+      "| --- | --- | --- | --- |",
+      "| `packages/core/src/auth.ts:42` | See billing.ts:10-12 | [auth.ts:5](https://example.com) | `run auth.ts:42` |",
+      "|auth.ts:7|Check **Dockerfile:15** and `Dockerfile:15`|https://github.com/acme/widget/blob/main/packages/core/src/auth.ts:42|`auth.ts:0`|",
+    ].join("\n");
+
+    const { markdown, crossFilePermalinks } = enrichMarkdownCitations(md, {
+      ...BASE_OPTS,
+      maxPermalinkCards: 5,
+    });
+
+    expect(markdown).toContain(
+      `| [\`packages/core/src/auth.ts:42\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L42) | See [\`billing.ts:10-12\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/billing.ts#L10-L12) | [auth.ts:5](https://example.com) | \`run auth.ts:42\` |`,
+    );
+    expect(markdown).toContain(
+      `|[\`auth.ts:7\`](https://github.com/acme/widget/blob/${SHA40}/packages/core/src/auth.ts#L7)|Check **Dockerfile:15** and [\`Dockerfile:15\`](https://github.com/acme/widget/blob/${SHA40}/docker/Dockerfile#L15)|https://github.com/acme/widget/blob/main/packages/core/src/auth.ts:42|\`auth.ts:0\`|`,
+    );
+    expect(crossFilePermalinks).toHaveLength(4);
+  });
 });
 
 describe("formatReferencedCodeDrawers", () => {
@@ -335,6 +550,38 @@ describe("formatAiAgentPromptDrawer", () => {
     });
     expect(drawer).toContain(`${"x".repeat(1197)}...`);
     expect(drawer).not.toContain("x".repeat(1201));
+  });
+
+  it("preserves <details> inside fenced diff blocks while stripping real drawers and tilde suggestion blocks", () => {
+    const drawer = formatAiAgentPromptDrawer({
+      severity: "warning",
+      path: "src/view.tsx",
+      line: 20,
+      body: [
+        "Escape HTML inside summary:",
+        "```diff",
+        "- <details><summary>Old</summary>x</details>",
+        "+ <details><summary>New</summary>y</details>",
+        "```",
+        "~~~suggestion",
+        "return <details />;",
+        "~~~",
+        "<details>",
+        "<summary>Verified repro (exit 1)</summary>",
+        "",
+        "```text",
+        "</details>",
+        "```",
+        "",
+        "</details>",
+      ].join("\n"),
+    });
+
+    expect(drawer).toContain("- <details><summary>Old</summary>x</details>");
+    expect(drawer).toContain("+ <details><summary>New</summary>y</details>");
+    expect(drawer).not.toContain("~~~suggestion");
+    expect(drawer).not.toContain("return <details />;");
+    expect(drawer).not.toContain("Verified repro");
   });
 });
 
@@ -464,5 +711,106 @@ describe("stripLoupeDrawers", () => {
     );
     expect(stripped).not.toContain("Actual HTML");
     expect(stripped).not.toContain("Fix it");
+  });
+
+  it("does not strip Loupe-shaped <details> drawers inside fenced, 4-backtick, tilde, or indented code blocks", () => {
+    const md = [
+      "Code examples showing drawer markup:",
+      "",
+      "```html",
+      "<details>",
+      "<summary>Prompt for AI agent</summary>",
+      "",
+      "Inside 3-backtick fence",
+      "",
+      "</details>",
+      "```",
+      "",
+      "````md",
+      "```html",
+      "<details>",
+      "<summary>Verified repro (exit 1)</summary>",
+      "",
+      "Inside 4-backtick fence",
+      "",
+      "</details>",
+      "```",
+      "````",
+      "",
+      "~~~html",
+      "<details>",
+      "<summary>Referenced code: <code>src/a.ts:1</code></summary>",
+      "",
+      "Inside tilde fence",
+      "",
+      "</details>",
+      "~~~",
+      "",
+      "    <details>",
+      "    <summary>Prompt for AI agent</summary>",
+      "    Inside indented code block",
+      "    </details>",
+      "",
+      "<details>",
+      "<summary>Prompt for AI agent</summary>",
+      "",
+      "```text",
+      "Real drawer to strip",
+      "```",
+      "",
+      "</details>",
+    ].join("\n");
+
+    const stripped = stripLoupeDrawers(md);
+    expect(stripped).toContain("Inside 3-backtick fence");
+    expect(stripped).toContain("Inside 4-backtick fence");
+    expect(stripped).toContain("Inside tilde fence");
+    expect(stripped).toContain("Inside indented code block");
+    expect(stripped).not.toContain("Real drawer to strip");
+  });
+
+  it("handles 4-backtick fences, indented code, nested <details>, and immediate trailing text", () => {
+    const md = [
+      "Intro.",
+      "",
+      "<details>",
+      "<summary>Prompt for AI agent</summary>",
+      "",
+      "````text",
+      "```html",
+      "</details>",
+      "```",
+      "````",
+      "",
+      "    </details>",
+      "",
+      "<details><summary>Inner note</summary>nested</details>",
+      "",
+      "</details>",
+      "Immediate trailing text.",
+      "",
+      "<details>",
+      "<summary>User custom drawer</summary>",
+      "",
+      "Keep me.",
+      "",
+      "</details>",
+    ].join("\n");
+
+    const stripped = stripLoupeDrawers(md);
+    expect(stripped).toBe(
+      [
+        "Intro.",
+        "",
+        "Immediate trailing text.",
+        "",
+        "<details>",
+        "<summary>User custom drawer</summary>",
+        "",
+        "Keep me.",
+        "",
+        "</details>",
+      ].join("\n"),
+    );
   });
 });
