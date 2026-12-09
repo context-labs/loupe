@@ -13,12 +13,19 @@ import type { Harness, WhipConfig } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import { z } from "zod";
 
+import { findDuplicateEnsembleLeg } from "./ensemble";
 import type { LocalReviewRequest, ReviewResult, ReviewRunCache } from "./index";
 import { parseUnifiedDiff, type LocalDiffContext } from "./local";
 import { resolveWithin } from "./paths";
 import type { ReasoningEffort } from "./prompt";
 import type { FindingOutcomeKind, ReplayDatasetEntry } from "./scorecard";
-import type { Profile, Severity } from "./types";
+import type {
+  EnsembleLegSpec,
+  EnsembleModelInput,
+  HarnessName,
+  Profile,
+  Severity,
+} from "./types";
 
 const DEFAULT_LINE_TOLERANCE = 15;
 const DEFAULT_MIN_SIMILARITY = 0.25;
@@ -164,8 +171,37 @@ const casePredictionRowSchema = z.object({
   findings: z.array(predictedFindingSchema),
 });
 
+const evalHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
+
+const evalEnsembleEntrySchema = z.union([
+  z.string().trim().min(1),
+  z
+    .object({
+      model: z.string().trim().min(1),
+      harness: evalHarnessSchema.optional(),
+      reasoning: z.enum(["low", "medium", "high"]).optional(),
+      maxTurns: z.number().int().positive().optional(),
+    })
+    .strict(),
+]);
+
+const evalEnsembleSchema = z
+  .array(evalEnsembleEntrySchema)
+  .min(2)
+  .superRefine((entries, ctx) => {
+    const dup = findDuplicateEnsembleLeg(entries);
+    if (dup) {
+      ctx.addIssue({
+        code: "custom",
+        path: [dup.index],
+        message: `duplicate ensemble leg "${dup.canonicalModel}" (matches index ${dup.firstIndex} with identical model, harness, and reasoning); differentiate harness or reasoning or use distinct models`,
+      });
+    }
+  });
+
 const evalReviewerConfigSchema = z.object({
   name: z.string().min(1),
+  harness: evalHarnessSchema.optional(),
   prompt: z.string().optional(),
   promptFile: z.string().optional(),
   include: z.array(z.string()).optional(),
@@ -176,12 +212,13 @@ const evalReviewerConfigSchema = z.object({
   agentic: z.boolean().optional(),
   profile: z.enum(["quiet", "chill", "assertive"]).optional(),
   verify: z.boolean().optional(),
+  verifyHarness: evalHarnessSchema.optional(),
   verifyModel: z.string().optional(),
   verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
   pathInstructions: z
     .array(z.object({ glob: z.string(), instruction: z.string() }))
     .optional(),
-  ensemble: z.array(z.string().min(1)).optional(),
+  ensemble: evalEnsembleSchema.optional(),
   skills: z.array(z.string()).optional(),
   maxTurns: z.number().int().positive().optional(),
   maxComments: z.number().int().positive().optional(),
@@ -193,24 +230,58 @@ const evalReviewerConfigSchema = z.object({
   incidentMemoryFile: z.string().min(1).optional(),
 });
 
-const evalConfigSchema = z.object({
-  reviewers: z.array(evalReviewerConfigSchema).min(1),
-  skills: z.array(z.string()).optional(),
-  precedentsFile: z.string().min(1).optional(),
-  hotspots: z.boolean().optional(),
-  incidentMemoryFile: z.string().min(1).optional(),
-  model: z.string().optional(),
-  reasoning: z.enum(["low", "medium", "high"]).optional(),
-  verifyModel: z.string().optional(),
-  verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
-  profile: z.enum(["quiet", "chill", "assertive"]).optional(),
-  timezone: z.string().optional(),
-  dir: z.union([z.string(), z.array(z.string())]).optional(),
-  maxTurns: z.number().int().positive().optional(),
-  maxComments: z.number().int().positive().optional(),
-  procedure: z.boolean().optional(),
-  promptCache: z.boolean().optional(),
-});
+const evalConfigSchema = z
+  .object({
+    reviewers: z.array(evalReviewerConfigSchema).min(1),
+    skills: z.array(z.string()).optional(),
+    precedentsFile: z.string().min(1).optional(),
+    hotspots: z.boolean().optional(),
+    incidentMemoryFile: z.string().min(1).optional(),
+    harness: evalHarnessSchema.optional(),
+    model: z.string().optional(),
+    reasoning: z.enum(["low", "medium", "high"]).optional(),
+    verifyHarness: evalHarnessSchema.optional(),
+    verifyModel: z.string().optional(),
+    verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+    ensemble: evalEnsembleSchema.optional(),
+    profile: z.enum(["quiet", "chill", "assertive"]).optional(),
+    timezone: z.string().optional(),
+    dir: z.union([z.string(), z.array(z.string())]).optional(),
+    maxTurns: z.number().int().positive().optional(),
+    maxComments: z.number().int().positive().optional(),
+    procedure: z.boolean().optional(),
+    promptCache: z.boolean().optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.ensemble && !findDuplicateEnsembleLeg(cfg.ensemble)) {
+      const dup = findDuplicateEnsembleLeg(cfg.ensemble, {
+        harness: cfg.harness,
+        reasoning: cfg.reasoning,
+      });
+      if (dup) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["ensemble", dup.index],
+          message: `duplicate ensemble leg "${dup.canonicalModel}" after inheriting top-level harness/reasoning (matches index ${dup.firstIndex})`,
+        });
+      }
+    }
+    cfg.reviewers.forEach((r, idx) => {
+      if (r.ensemble && !findDuplicateEnsembleLeg(r.ensemble)) {
+        const dup = findDuplicateEnsembleLeg(r.ensemble, {
+          harness: r.harness ?? cfg.harness,
+          reasoning: r.reasoning ?? cfg.reasoning,
+        });
+        if (dup) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["reviewers", idx, "ensemble", dup.index],
+            message: `duplicate ensemble leg "${dup.canonicalModel}" after inheriting reviewer harness/reasoning (matches index ${dup.firstIndex})`,
+          });
+        }
+      }
+    });
+  });
 
 export type ReplayCase = {
   readonly key: string;
@@ -342,8 +413,18 @@ export type RunReplayEvalOptions = {
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
   readonly verify?: boolean;
+  readonly verifyHarness?: Harness;
+  readonly verifyHarnessEnv?: Record<string, string>;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  /**
+   * Optional resolver for named harnesses (`verifyHarness` and per-leg
+   * `ensemble[].harness`) declared in `.loupe.json`. Results are cached per
+   * harness name for the duration of the replay run.
+   */
+  readonly resolveHarness?: (
+    harnessName: HarnessName,
+  ) => Promise<{ harness: Harness; harnessEnv: Record<string, string> }>;
   readonly reviewerFilter?: string;
   readonly configPath?: string;
   readonly precedentsText?: string;
@@ -367,10 +448,11 @@ type ResolvedEvalReviewer = {
   readonly agentic?: boolean;
   readonly profile?: Profile;
   readonly verify?: boolean;
+  readonly verifyHarness?: HarnessName;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
-  readonly ensemble?: readonly string[];
+  readonly ensemble?: readonly EnsembleLegSpec[];
   readonly skills?: readonly string[];
   readonly maxTurns?: number;
   readonly maxComments?: number;
@@ -381,6 +463,12 @@ type ResolvedEvalReviewer = {
   readonly precedentsText?: string;
   readonly hotspots?: boolean;
   readonly incidentMemoryText?: string;
+};
+
+type ResolvedEvalReviewerWithHarnesses = ResolvedEvalReviewer & {
+  readonly resolvedVerifyHarness?: Harness;
+  readonly resolvedVerifyHarnessEnv?: Record<string, string>;
+  readonly resolvedEnsembleModels?: readonly EnsembleModelInput[];
 };
 
 type GitExecResult = {
@@ -1496,10 +1584,13 @@ function loadEvalReviewersFromConfig(
       agentic: r.agentic,
       profile: r.profile ?? cfg.profile,
       verify: r.verify,
+      verifyHarness: r.verifyHarness ?? cfg.verifyHarness,
       verifyModel: r.verifyModel ?? cfg.verifyModel,
       verifyReasoning: r.verifyReasoning ?? cfg.verifyReasoning,
       pathInstructions: r.pathInstructions,
-      ...(r.ensemble && r.ensemble.length > 0 ? { ensemble: r.ensemble } : {}),
+      ...((r.ensemble ?? cfg.ensemble)
+        ? { ensemble: r.ensemble ?? cfg.ensemble }
+        : {}),
       ...(mergedSkills.length > 0 ? { skills: mergedSkills } : {}),
       maxTurns: r.maxTurns ?? cfg.maxTurns,
       maxComments: r.maxComments ?? cfg.maxComments,
@@ -1549,10 +1640,96 @@ export type ReplayReviewRunner = {
   readonly createReviewRunCache: () => ReviewRunCache;
 };
 
+async function resolveEvalReviewerHarnesses(
+  reviewers: readonly ResolvedEvalReviewer[],
+  opts: RunReplayEvalOptions,
+): Promise<readonly ResolvedEvalReviewerWithHarnesses[]> {
+  const cache = new Map<
+    HarnessName,
+    Promise<{ harness: Harness; harnessEnv: Record<string, string> }>
+  >();
+  const getHarness = (
+    name: HarnessName,
+  ): Promise<{ harness: Harness; harnessEnv: Record<string, string> }> => {
+    if (name === opts.harness.name) {
+      return Promise.resolve({
+        harness: opts.harness,
+        harnessEnv: opts.harnessEnv ?? {},
+      });
+    }
+    const existing = cache.get(name);
+    if (existing) return existing;
+    if (!opts.resolveHarness) {
+      throw new Error(
+        `Eval config requires harness "${name}", which differs from active harness "${opts.harness.name}", but no resolveHarness callback was supplied.`,
+      );
+    }
+    const pending = opts.resolveHarness(name);
+    cache.set(name, pending);
+    return pending;
+  };
+
+  return Promise.all(
+    reviewers.map(
+      async (reviewer): Promise<ResolvedEvalReviewerWithHarnesses> => {
+        const effectiveVerify = opts.verify ?? reviewer.verify;
+        const verifyResolved =
+          effectiveVerify !== false &&
+          opts.verifyHarness === undefined &&
+          reviewer.verifyHarness !== undefined
+            ? await getHarness(reviewer.verifyHarness)
+            : undefined;
+
+        const resolvedEnsembleModels: EnsembleModelInput[] | undefined =
+          opts.model === undefined &&
+          reviewer.ensemble &&
+          reviewer.ensemble.length >= 2
+            ? await Promise.all(
+                reviewer.ensemble.map(
+                  async (leg): Promise<EnsembleModelInput> => {
+                    if (typeof leg === "string") return leg;
+                    const legResolved = leg.harness
+                      ? await getHarness(leg.harness)
+                      : undefined;
+                    return {
+                      model: leg.model,
+                      ...(legResolved
+                        ? {
+                            harness: legResolved.harness,
+                            harnessEnv: legResolved.harnessEnv,
+                          }
+                        : {}),
+                      ...(leg.reasoning !== undefined
+                        ? { reasoning: leg.reasoning }
+                        : {}),
+                      ...(leg.maxTurns !== undefined
+                        ? { maxTurns: leg.maxTurns }
+                        : {}),
+                    };
+                  },
+                ),
+              )
+            : undefined;
+
+        return {
+          ...reviewer,
+          ...(verifyResolved
+            ? {
+                resolvedVerifyHarness: verifyResolved.harness,
+                resolvedVerifyHarnessEnv: verifyResolved.harnessEnv,
+              }
+            : {}),
+          ...(resolvedEnsembleModels ? { resolvedEnsembleModels } : {}),
+        };
+      },
+    ),
+  );
+}
+
 async function runSingleReplayCase(
   replayCase: ReplayCase,
   opts: RunReplayEvalOptions,
-  reviewers: readonly ResolvedEvalReviewer[],
+  reviewers: readonly ResolvedEvalReviewerWithHarnesses[],
   runner: ReplayReviewRunner,
   logger: Logger,
 ): Promise<ReplayCaseResult> {
@@ -1716,6 +1893,19 @@ async function runSingleReplayCase(
           : reviewer.verify !== undefined
             ? { verify: reviewer.verify }
             : {}),
+        ...(opts.verifyHarness !== undefined
+          ? {
+              verifyHarness: opts.verifyHarness,
+              ...(opts.verifyHarnessEnv !== undefined
+                ? { verifyHarnessEnv: opts.verifyHarnessEnv }
+                : {}),
+            }
+          : reviewer.resolvedVerifyHarness !== undefined
+            ? {
+                verifyHarness: reviewer.resolvedVerifyHarness,
+                verifyHarnessEnv: reviewer.resolvedVerifyHarnessEnv,
+              }
+            : {}),
         ...(opts.verifyModel !== undefined
           ? { verifyModel: opts.verifyModel }
           : reviewer.verifyModel !== undefined
@@ -1741,10 +1931,8 @@ async function runSingleReplayCase(
           : reviewer.maxTurns !== undefined
             ? { maxTurns: reviewer.maxTurns }
             : {}),
-        ...(opts.model === undefined &&
-        reviewer.ensemble &&
-        reviewer.ensemble.length >= 2
-          ? { ensembleModels: reviewer.ensemble }
+        ...(reviewer.resolvedEnsembleModels
+          ? { ensembleModels: reviewer.resolvedEnsembleModels }
           : {}),
         ...(reviewer.maxComments !== undefined
           ? { maxComments: reviewer.maxComments }
@@ -1844,13 +2032,14 @@ export async function runReplayEvalWithRunner(
       ? allCases.slice(0, Math.max(0, Math.floor(opts.limit)))
       : allCases;
 
-  const reviewers: readonly ResolvedEvalReviewer[] = opts.configPath
+  const rawReviewers: readonly ResolvedEvalReviewer[] = opts.configPath
     ? loadEvalReviewersFromConfig(
         opts.repoDir,
         opts.configPath,
         opts.reviewerFilter,
       )
     : [{ name: opts.reviewerFilter ?? "default" }];
+  const reviewers = await resolveEvalReviewerHarnesses(rawReviewers, opts);
 
   const concurrency = Math.max(
     1,

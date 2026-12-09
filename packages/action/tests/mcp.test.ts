@@ -308,6 +308,119 @@ describe("createLoupeMcpServer tools/call", () => {
     });
   });
 
+  it("does not override an explicit input.model with config ensemble in loupe_review_local", async () => {
+    const workdir = makeTempDir("loupe-mcp-ens-");
+    writeFileSync(
+      join(workdir, ".loupe.json"),
+      JSON.stringify({
+        ensemble: [
+          "openai/gpt-5.4",
+          { model: "anthropic/claude-opus-4-6", harness: "pi" },
+        ],
+        reviewers: [{ name: "code", prompt: "Find bugs." }],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Fix auth",
+      description: "",
+      files: [{ path: "src/auth.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/auth.ts"]),
+    };
+    const collectLocalDiff = vi.fn().mockReturnValue(fakeDiff);
+    const resolveHarness = vi
+      .fn()
+      .mockImplementation(async ({ harnessName }: { harnessName: string }) => ({
+        harness: { ...makeFakeHarness(), name: harnessName },
+        harnessEnv: { KEY_FOR: harnessName },
+      }));
+    const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
+
+    const client = await connectClient({
+      collectLocalDiff,
+      resolveHarness,
+      runLocalReview,
+    });
+
+    // Explicit input.model disables config ensemble and avoids resolving per-leg harnesses.
+    const explicitRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: {
+        workdir,
+        model: "google/gemini-2.5-pro",
+      },
+    });
+    expect(explicitRes.isError).toBe(false);
+    expect(runLocalReview).toHaveBeenCalledTimes(1);
+    expect(runLocalReview.mock.calls[0]?.[0].model).toBe(
+      "google/gemini-2.5-pro",
+    );
+    expect(runLocalReview.mock.calls[0]?.[0].ensembleModels).toBeUndefined();
+    expect(resolveHarness).toHaveBeenCalledTimes(1);
+
+    // Without input.model, config ensemble IS forwarded and per-leg harnesses resolve.
+    const defaultRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(defaultRes.isError).toBe(false);
+    expect(runLocalReview).toHaveBeenCalledTimes(2);
+    expect(runLocalReview.mock.calls[1]?.[0].ensembleModels).toHaveLength(2);
+    expect(resolveHarness).toHaveBeenCalledWith(
+      expect.objectContaining({ harnessName: "pi" }),
+    );
+  });
+
+  it("skips resolving verifyHarness in loupe_review_local when verify is false", async () => {
+    const workdir = makeTempDir("loupe-mcp-noverify-");
+    writeFileSync(
+      join(workdir, ".loupe.json"),
+      JSON.stringify({
+        verifyHarness: "claude",
+        reviewers: [{ name: "code", prompt: "Find bugs." }],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Fix auth",
+      description: "",
+      files: [{ path: "src/auth.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/auth.ts"]),
+    };
+    const collectLocalDiff = vi.fn().mockReturnValue(fakeDiff);
+    const resolveHarness = vi
+      .fn()
+      .mockImplementation(async ({ harnessName }: { harnessName: string }) => {
+        if (harnessName === "claude") {
+          throw new Error("claude credentials missing");
+        }
+        return {
+          harness: { ...makeFakeHarness(), name: harnessName },
+          harnessEnv: { KEY_FOR: harnessName },
+        };
+      });
+    const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
+
+    const client = await connectClient({
+      collectLocalDiff,
+      resolveHarness,
+      runLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir, verify: false },
+    });
+    expect(res.isError).toBe(false);
+    expect(resolveHarness).toHaveBeenCalledTimes(1);
+    expect(runLocalReview.mock.calls[0]?.[0].verify).toBe(false);
+    expect(runLocalReview.mock.calls[0]?.[0].verifyHarness).toBeUndefined();
+  });
+
   it("short-circuits loupe_review_local with approve when diff has no changed files", async () => {
     const workdir = makeTempDir("loupe-mcp-empty-");
     const collectLocalDiff = vi.fn().mockReturnValue({

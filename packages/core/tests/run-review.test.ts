@@ -2787,4 +2787,388 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     );
     expect(customRes.diagnostics.typeCheck).toBe("ran");
   });
+
+  it("executes heterogeneous ensemble legs with per-leg harness, env, reasoning, and maxTurns, and routes verification to verifyHarness", async () => {
+    const api = fakeOctokit({});
+    const leg1Contexts: HarnessContext[] = [];
+    const leg2Contexts: HarnessContext[] = [];
+    const verifyContexts: HarnessContext[] = [];
+
+    const bug = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker" as const,
+      title: "Unchecked dereference in handler",
+      body: "Handler dereferences nullable payload without checking.",
+    };
+
+    const harnessA: Harness = {
+      name: "codex",
+      credentialKeys: [],
+      capabilities: { shell: true, subagents: true },
+      available: async () => true,
+      review: async (ctx) => {
+        leg1Contexts.push(ctx);
+        return reviewJson([bug]);
+      },
+    };
+    const harnessB: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      capabilities: { shell: false, subagents: false },
+      available: async () => true,
+      review: async (ctx) => {
+        leg2Contexts.push(ctx);
+        return reviewJson([bug]);
+      },
+    };
+    const verifyHarness: Harness = {
+      name: "claude",
+      credentialKeys: [],
+      capabilities: { shell: true, subagents: false },
+      available: async () => true,
+      review: async (ctx) => {
+        verifyContexts.push(ctx);
+        return verifyAll(1);
+      },
+    };
+
+    const result = await runReview(
+      request(api, harnessA, checkout(), {
+        verifyHarness,
+        verifyHarnessEnv: { VERIFY_KEY: "claude-secret" },
+        verifyModel: "anthropic/claude-sonnet-4-6",
+        ensembleModels: [
+          {
+            model: "openai/gpt-5.4",
+            harness: harnessA,
+            harnessEnv: { LEG_KEY: "codex-secret" },
+            reasoning: "high",
+            maxTurns: 18,
+          },
+          {
+            model: "google/gemini-2.5-pro",
+            harness: harnessB,
+            harnessEnv: { LEG_KEY: "pi-secret" },
+            reasoning: "low",
+            maxTurns: 7,
+          },
+        ],
+      }),
+    );
+
+    expect(leg1Contexts).toHaveLength(1);
+    expect(leg1Contexts[0]?.model).toBe("openai/gpt-5.4");
+    expect(leg1Contexts[0]?.env).toEqual({ LEG_KEY: "codex-secret" });
+    expect(leg1Contexts[0]?.reasoning).toBe("high");
+    expect(leg1Contexts[0]?.maxTurns).toBe(18);
+
+    expect(leg2Contexts).toHaveLength(1);
+    expect(leg2Contexts[0]?.model).toBe("google/gemini-2.5-pro");
+    expect(leg2Contexts[0]?.env).toEqual({ LEG_KEY: "pi-secret" });
+    expect(leg2Contexts[0]?.reasoning).toBe("low");
+    expect(leg2Contexts[0]?.maxTurns).toBe(7);
+
+    expect(verifyContexts).toHaveLength(1);
+    expect(verifyContexts[0]?.model).toBe("anthropic/claude-sonnet-4-6");
+    expect(verifyContexts[0]?.env).toEqual({ VERIFY_KEY: "claude-secret" });
+
+    expect(result.inline).toHaveLength(1);
+    expect(result.inline[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4", "google/gemini-2.5-pro"],
+      panelModels: ["openai/gpt-5.4", "google/gemini-2.5-pro"],
+      agreement: 1,
+    });
+    const postedInline = (
+      api.pulls.createReview.mock.calls[0]?.[0] as
+        | {
+            comments?: Array<{ body: string }>;
+          }
+        | undefined
+    )?.comments?.[0]?.body;
+    expect(postedInline).toContain("🤝 2/2");
+  });
+
+  it("reaches 2/2 consensus when two legs share a canonical model across different harnesses", async () => {
+    const api = fakeOctokit({});
+    const bug = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker" as const,
+      title: "Unchecked dereference in handler",
+      body: "Handler dereferences nullable payload without checking.",
+    };
+    const claudeHarness: Harness = {
+      name: "claude",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) =>
+        ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ? verifyAll(1)
+          : reviewJson([bug]),
+    };
+    const piHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () => reviewJson([bug]),
+    };
+
+    const produced = await produceReview(
+      request(api, claudeHarness, checkout(), {
+        ensembleModels: [
+          { model: "claude-sonnet-4-6", harness: claudeHarness },
+          { model: "anthropic/claude-sonnet-4-6", harness: piHarness },
+        ],
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    expect(produced.uncertain).toEqual([]);
+    expect(produced.inline[0]?.consensus).toEqual({
+      agreedModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      panelModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      agreement: 1,
+    });
+  });
+
+  it("promotes high-severity minority findings ONLY on explicit real:true verdict using a cross-family panel verifier and drops refuted ones", async () => {
+    const api = fakeOctokit({});
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          // Finding #0 (svc/a.ts:2 blocker) confirmed real:true; finding #1 (svc/b.ts:11 warning) refuted real:false.
+          return JSON.stringify({
+            verdicts: [
+              { index: 0, real: true, reason: "reproduced null crash" },
+              { index: 1, real: false, reason: "guarded by caller" },
+            ],
+          });
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Null dereference on empty input",
+              body: "Real blocker caught only by gpt-5.4.",
+            },
+            {
+              path: "svc/b.ts",
+              line: 11,
+              severity: "warning",
+              title: "False alarm on helper",
+              body: "Spurious warning caught only by gpt-5.4.",
+            },
+            {
+              path: "svc/a.ts",
+              line: 3,
+              severity: "nit",
+              title: "Minor naming nit",
+              body: "Nit should not trigger minority promotion.",
+            },
+          ]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        profile: "assertive",
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      }),
+    );
+
+    // Auto-selected cross-family surviving leg (anthropic/claude-opus-4-6) verified gpt-5.4's high-severity minorities (blocker + warning, NOT nit).
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.model).toBe("anthropic/claude-opus-4-6");
+    expect(verifyCalls[0]?.userPrompt).toContain("svc/a.ts:2");
+    expect(verifyCalls[0]?.userPrompt).toContain("svc/b.ts:11");
+    expect(verifyCalls[0]?.userPrompt).not.toContain("Minor naming nit");
+
+    // Confirmed blocker promoted with verifiedMinority: true; refuted warning dropped from uncertain; nit stays in uncertain.
+    expect(produced.inline).toHaveLength(1);
+    expect(produced.inline[0]?.path).toBe("svc/a.ts");
+    expect(produced.inline[0]?.line).toBe(2);
+    expect(produced.inline[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4"],
+      panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      agreement: 0.5,
+      verifiedMinority: true,
+    });
+    expect(produced.uncertain.map((u) => u.title)).toEqual([
+      "Minor naming nit",
+    ]);
+    expect(produced.diagnostics.verify).toBe("passed");
+    expect(produced.diagnostics.verifyDropped).toBe(1);
+
+    // Posted inline comment displays distinct verified-minority badge (never handshake).
+    const res = await runReview(
+      request(api, harness, checkout(), {
+        profile: "assertive",
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      }),
+    );
+    expect(res.inlineCount).toBe(1);
+    const postedInline = (
+      api.pulls.createReview.mock.calls[0]?.[0] as
+        | {
+            comments?: Array<{ body: string }>;
+          }
+        | undefined
+    )?.comments?.[0]?.body;
+    expect(postedInline).toContain("🔎 1/2 · verified");
+    expect(postedInline).not.toContain("🤝");
+  });
+
+  it("applies verifier severity downgrade and re-applies profile on promoted minority findings", async () => {
+    const api = fakeOctokit({});
+    const { harness } = fakePerModelHarness(
+      {
+        "openai/gpt-5.4": reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Overstated warning",
+            body: "Actually just a style nit.",
+          },
+        ]),
+        "anthropic/claude-opus-4-6": reviewJson([]),
+      },
+      JSON.stringify({
+        verdicts: [
+          { index: 0, real: true, severity: "nit", reason: "minor style only" },
+        ],
+      }),
+    );
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        profile: "chill",
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      }),
+    );
+
+    // Confirmed real:true but downgraded warning -> nit, then filtered out by chill profile.
+    expect(produced.inline).toEqual([]);
+    expect(produced.uncertain).toEqual([]);
+    expect(produced.diagnostics.profileDropped).toBe(1);
+    expect(produced.diagnostics.verify).toBe("passed");
+
+    // Under assertive (which keeps nits), a minority finding downgraded to nit
+    // is NOT promoted inline and remains in uncertain with its calibrated severity.
+    const assertiveProduced = await produceReview(
+      request(api, harness, checkout(), {
+        profile: "assertive",
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      }),
+    );
+    expect(assertiveProduced.inline).toEqual([]);
+    expect(assertiveProduced.uncertain).toHaveLength(1);
+    expect(assertiveProduced.uncertain[0]?.severity).toBe("nit");
+    expect(assertiveProduced.uncertain[0]?.title).toBe("Overstated warning");
+    expect(
+      assertiveProduced.uncertain[0]?.consensus?.verifiedMinority,
+    ).toBeUndefined();
+    expect(assertiveProduced.diagnostics.profileDropped).toBe(0);
+    expect(assertiveProduced.diagnostics.verify).toBe("passed");
+  });
+
+  it("NEVER promotes minority findings when verification fails, returns invalid output, is skipped, or omits the verdict ID (fail-closed)", async () => {
+    const minorityFinding = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker" as const,
+      title: "Potential race",
+      body: "Single-model blocker candidate.",
+    };
+
+    const cases: Array<{
+      readonly label: string;
+      readonly verify?: boolean;
+      readonly verifyBehavior: "throw" | "invalid" | "missing-id" | "skip";
+      readonly expectedVerifyDiag: ReviewDiagnostics["verify"];
+    }> = [
+      {
+        label: "verify failed (throws)",
+        verifyBehavior: "throw",
+        expectedVerifyDiag: "failed",
+      },
+      {
+        label: "verify invalid (malformed JSON)",
+        verifyBehavior: "invalid",
+        expectedVerifyDiag: "invalid",
+      },
+      {
+        label: "verify missing verdict ID",
+        verifyBehavior: "missing-id",
+        expectedVerifyDiag: "invalid",
+      },
+      {
+        label: "verify skipped (verify: false)",
+        verify: false,
+        verifyBehavior: "skip",
+        expectedVerifyDiag: "skipped",
+      },
+    ];
+
+    for (const c of cases) {
+      const api = fakeOctokit({});
+      const harness: Harness = {
+        name: "whip",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          if (
+            ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ) {
+            if (c.verifyBehavior === "throw") {
+              throw new Error("verifier crashed");
+            }
+            if (c.verifyBehavior === "invalid") {
+              return "not json at all";
+            }
+            if (c.verifyBehavior === "missing-id") {
+              // Empty verdicts array omits finding #0.
+              return JSON.stringify({ verdicts: [] });
+            }
+          }
+          if (ctx.model === "openai/gpt-5.4") {
+            return reviewJson([minorityFinding]);
+          }
+          return reviewJson([]);
+        },
+      };
+
+      const produced = await produceReview(
+        request(api, harness, checkout(), {
+          verify: c.verify,
+          ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        }),
+      );
+      expect(produced.inline, c.label).toEqual([]);
+      expect(produced.uncertain, c.label).toHaveLength(1);
+      expect(
+        produced.uncertain[0]?.consensus?.verifiedMinority,
+        c.label,
+      ).toBeUndefined();
+      expect(produced.diagnostics.verify, c.label).toBe(c.expectedVerifyDiag);
+    }
+  });
 });

@@ -46,7 +46,7 @@ import { z } from "zod";
 
 import { resolveProviders } from "./config";
 import { loadReviewers, loadSettings } from "./reviewers";
-import { resolveHarness } from "./run";
+import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "./run";
 
 function readPackageVersion(): string {
   try {
@@ -510,17 +510,30 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           reviewerProfile?.harness ??
           settings.harness ??
           DEFAULT_HARNESS;
-        const { harness, harnessEnv } = await resolveHarnessFn({
-          harnessName,
-          providers: resolveProviders("env,dotenv"),
-          whipConfig: settings.whip,
-          logger,
+        const providers = resolveProviders("env,dotenv");
+        const verify = input.verify ?? reviewerProfile?.verify ?? true;
+        const resolved = await resolveEnsembleAndVerifyHarnesses({
+          defaultHarnessName: harnessName,
+          verify,
+          verifyHarnessName:
+            reviewerProfile?.verifyHarness ?? settings.verifyHarness,
+          ensembleModels:
+            input.model === undefined
+              ? (reviewerProfile?.ensemble ?? settings.ensemble)
+              : undefined,
+          resolveOne: (name) =>
+            resolveHarnessFn({
+              harnessName: name,
+              providers,
+              whipConfig: settings.whip,
+              logger,
+            }),
         });
 
         const result = await runLocalReviewFn({
           diff,
-          harness,
-          harnessEnv,
+          harness: resolved.harness,
+          harnessEnv: resolved.harnessEnv,
           workdir,
           whipConfig: settings.whip,
           conventionPaths: DEFAULT_CONVENTION_PATHS,
@@ -541,7 +554,9 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           reasoning:
             input.reasoning ?? reviewerProfile?.reasoning ?? settings.reasoning,
           profile: reviewerProfile?.profile ?? settings.profile ?? "chill",
-          verify: input.verify ?? reviewerProfile?.verify ?? true,
+          verify,
+          verifyHarness: resolved.verifyHarness,
+          verifyHarnessEnv: resolved.verifyHarnessEnv,
           verifyModel: reviewerProfile?.verifyModel ?? settings.verifyModel,
           verifyReasoning:
             reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
@@ -552,7 +567,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           hotspots: reviewerProfile?.hotspots ?? settings.hotspots,
           incidentMemoryText:
             reviewerProfile?.incidentMemoryText ?? settings.incidentMemoryText,
-          ensembleModels: reviewerProfile?.ensemble,
+          ensembleModels: resolved.ensembleModels,
           skills: reviewerProfile?.skills,
           timezone: settings.timezone ?? "UTC",
           maxTurns: reviewerProfile?.maxTurns ?? settings.maxTurns,

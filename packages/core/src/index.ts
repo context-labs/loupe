@@ -61,8 +61,10 @@ import {
 import {
   bodySimilarity,
   dedupeNotes,
-  majority,
   mergeEnsemble,
+  modelFamily,
+  normalizeModelId,
+  resolveEnsembleVoterIds,
   SIMILARITY_THRESHOLD,
 } from "./ensemble";
 import {
@@ -77,6 +79,7 @@ import {
   severitiesForProfile,
   verificationSchema,
   type Concern,
+  type EnsembleModelInput,
   type Finding,
   type Note,
   type Profile,
@@ -612,6 +615,10 @@ export type CommonReviewRequest = {
   readonly incidentMemoryFile?: string;
   /** Second-opinion verification pass to drop false positives (default true). */
   readonly verify?: boolean;
+  /** Optional harness override for the verification pass (defaults to `harness`). */
+  readonly verifyHarness?: Harness;
+  /** Optional credentials/env for `verifyHarness` (defaults to `harnessEnv`). */
+  readonly verifyHarnessEnv?: Record<string, string>;
   /** Optional model override for the verification pass (cross-model verification). */
   readonly verifyModel?: string;
   /** Optional reasoning override for the verification pass. */
@@ -624,13 +631,13 @@ export type CommonReviewRequest = {
   /** Optional per-run cache shared across concurrent reviewers for pre-flight work. */
   readonly runCache?: ReviewRunCache;
   /**
-   * Run the review with several models (on the harness) and keep only findings a
-   * majority agree on; minority findings are surfaced as lower-confidence. The
-   * verification pass still runs after the merge: majority agreement filters
-   * cross-model noise but not the outside-diff class (several models can agree
-   * on a claim the surrounding code refutes). Needs >= 2 models to take effect.
+   * Run the review with several models (optionally with per-leg harness,
+   * reasoning, and maxTurns overrides) and keep findings a majority of
+   * distinct canonical models agree on; high-severity minority findings can be
+   * promoted only when explicitly confirmed (`real: true`) by verification.
+   * Needs >= 2 entries to take effect.
    */
-  readonly ensembleModels?: readonly string[];
+  readonly ensembleModels?: readonly EnsembleModelInput[];
   /**
    * Skill docs to fold into the reviewer: paths (relative to the checkout) to a
    * SKILL.md or a skill directory (SKILL.md is appended). E.g.
@@ -1963,22 +1970,80 @@ async function produceReviewCore(input: {
       profileDropped: 0,
     };
 
-    // Run one model and return its (scope-, profile-filtered, diff-anchored)
-    // findings. A subprocess failure OR unparseable output from the agentic run
+    type ResolvedLeg = {
+      readonly model: string | undefined;
+      readonly harness: Harness;
+      readonly harnessEnv: Record<string, string>;
+      readonly reasoning: ReasoningEffort | undefined;
+      readonly maxTurns: number | undefined;
+    };
+
+    const headlessSystemPrompt = buildSystemPrompt({
+      ...promptOpts,
+      agentic: false,
+    });
+
+    const promptsForLeg = (leg: ResolvedLeg) => {
+      if (leg.harness === req.harness && leg.reasoning === req.reasoning) {
+        return {
+          system: systemPrompt,
+          headlessSystem: headlessSystemPrompt,
+          agenticUser: agenticUserPrompt,
+          hasShell,
+        };
+      }
+      const legHasShell = leg.harness.capabilities?.shell !== false;
+      const legHasSubagents = leg.harness.capabilities?.subagents !== false;
+      const legPromptOpts = {
+        ...promptOpts,
+        reasoning: leg.reasoning,
+        subagents: legHasSubagents,
+        everystateAvailable: hasCheckout && legHasShell && hasEverystate(),
+      };
+      const legAgenticUser = diffPath
+        ? legHasShell === hasShell
+          ? agenticUserPrompt
+          : buildUserPrompt({
+              ...commonPrompt,
+              files: scopedFiles,
+              diffPath,
+              inlineDiffMaxChars: req.inlineDiffMaxChars,
+              shell: legHasShell,
+              cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+              callSites,
+              formalSpecs,
+              everystateReport,
+              typeCheckReport: typeCheck.report,
+              focusPaths:
+                files.length < scopedFiles.length ? [...focus] : undefined,
+            })
+        : headlessUserPrompt;
+      return {
+        system: buildSystemPrompt({ ...legPromptOpts, agentic }),
+        headlessSystem: buildSystemPrompt({ ...legPromptOpts, agentic: false }),
+        agenticUser: legAgenticUser,
+        hasShell: legHasShell,
+      };
+    };
+
+    // Run one model leg and return its (scope-, profile-filtered, diff-anchored)
+    // findings. A subprocess failure or unparseable output from the agentic run
     // falls back once to a one-shot diff-only review so something still posts;
     // the fallback's own failure propagates. `tag` labels the provenance of the
     // pass on trace events ("primary" for the single/majority model, "ensemble"
-    // for an additional ensemble model); the model id is appended when known.
+    // for an ensemble leg); the model id is appended when known.
     const produceOne = async (
-      model: string | undefined,
+      leg: ResolvedLeg,
       tag = "primary",
     ): Promise<{
       inline: Finding[];
       review: ReviewOutput;
       dropped: Note[];
     }> => {
+      const { model } = leg;
+      const legPrompts = promptsForLeg(leg);
       logger.info("Running harness", {
-        harness: req.harness.name,
+        harness: leg.harness.name,
         model: model ?? "(harness default)",
         agentic,
         tag,
@@ -2000,14 +2065,14 @@ async function produceReviewCore(input: {
         try {
           return await withRateLimitRetry(
             () =>
-              req.harness.review({
+              leg.harness.review({
                 systemPrompt: callOpts.systemPrompt,
                 userPrompt: callOpts.userPrompt,
                 model,
                 agentic: callOpts.agentic,
                 allowedReadPaths: callOpts.allowedReadPaths,
                 workdir: harnessCwd,
-                env: req.harnessEnv,
+                env: leg.harnessEnv,
                 whipConfig: req.whipConfig,
                 maxTurns: callOpts.maxTurns,
                 reasoning: callOpts.reasoning,
@@ -2040,14 +2105,12 @@ async function produceReviewCore(input: {
       let primaryErr: unknown;
       try {
         rawPrimary = await invokeRaw({
-          systemPrompt: agentic
-            ? systemPrompt
-            : buildSystemPrompt({ ...promptOpts, agentic: false }),
-          userPrompt: agentic ? agenticUserPrompt : headlessUserPrompt,
+          systemPrompt: agentic ? legPrompts.system : legPrompts.headlessSystem,
+          userPrompt: agentic ? legPrompts.agenticUser : headlessUserPrompt,
           agentic,
           allowedReadPaths: agentic && diffPath ? [diffPath] : undefined,
-          maxTurns: req.maxTurns,
-          reasoning: req.reasoning,
+          maxTurns: leg.maxTurns,
+          reasoning: leg.reasoning,
           cacheKey,
           phase: model ? `${tag}:${model}` : tag,
         });
@@ -2144,11 +2207,11 @@ async function produceReviewCore(input: {
         // dies on the fallback too must not leave "fallback" behind to taint the
         // survivors' mode.
         const fallbackRaw = await invokeRaw({
-          systemPrompt: buildSystemPrompt({ ...promptOpts, agentic: false }),
+          systemPrompt: legPrompts.headlessSystem,
           userPrompt: headlessUserPrompt,
           agentic: false,
-          maxTurns: req.maxTurns,
-          reasoning: req.reasoning,
+          maxTurns: leg.maxTurns,
+          reasoning: leg.reasoning,
           cacheKey,
           phase: model ? `fallback:${model}` : "fallback",
         });
@@ -2171,11 +2234,10 @@ async function produceReviewCore(input: {
         workdir: hasCheckout ? req.workdir : undefined,
         logger,
       });
-      const hasShell = req.harness.capabilities?.shell !== false;
       // Headless or no-shell runs cannot execute repro commands against the tree;
       // never surface model-fabricated proof blocks from those passes.
       const sanitizedInline =
-        ranAgentic && hasShell
+        ranAgentic && legPrompts.hasShell
           ? validated.inline
           : validated.inline.map(({ proof: _proof, ...rest }) => rest);
       const inline = sanitizedInline.filter((f) => keep.has(f.severity));
@@ -2187,9 +2249,27 @@ async function produceReviewCore(input: {
       };
     };
 
-    const ensemble =
+    const ensembleLegs:
+      | readonly (ResolvedLeg & { readonly model: string })[]
+      | undefined =
       req.ensembleModels && req.ensembleModels.length >= 2
-        ? req.ensembleModels
+        ? req.ensembleModels.map((entry) =>
+            typeof entry === "string"
+              ? {
+                  model: entry,
+                  harness: req.harness,
+                  harnessEnv: req.harnessEnv,
+                  reasoning: req.reasoning,
+                  maxTurns: req.maxTurns,
+                }
+              : {
+                  model: entry.model,
+                  harness: entry.harness ?? req.harness,
+                  harnessEnv: entry.harnessEnv ?? req.harnessEnv,
+                  reasoning: entry.reasoning ?? req.reasoning,
+                  maxTurns: entry.maxTurns ?? req.maxTurns,
+                },
+          )
         : undefined;
 
     let review: ReviewOutput;
@@ -2204,30 +2284,37 @@ async function produceReviewCore(input: {
     // a fully-successful one; populated per leg below. Surfaced on the summary as
     // a degraded-run note so a lost leg never reads as silence.
     let failedLegs: string[] = [];
+    let survivingLegs: (ResolvedLeg & { readonly model: string })[] = [];
 
-    if (ensemble) {
-      logger.info("Ensemble review", { models: ensemble });
+    if (ensembleLegs) {
+      logger.info("Ensemble review", {
+        models: ensembleLegs.map((l) => l.model),
+        harnesses: ensembleLegs.map((l) => l.harness.name),
+      });
       // Legs are independent model calls; run them concurrently and keep input
       // order (allSettled preserves it) so "first survivor" below still means the
       // first configured leg that lived. A rejected leg degrades the ensemble
-      // without taking down the survivors, exactly as the serial version did.
+      // without taking down the survivors.
       const settled = await Promise.allSettled(
-        ensemble.map((model) => produceOne(model, "ensemble")),
+        ensembleLegs.map((leg) => produceOne(leg, "ensemble")),
       );
       const runs: {
+        leg: ResolvedLeg & { readonly model: string };
         inline: Finding[];
         review: ReviewOutput;
         dropped: Note[];
       }[] = [];
       settled.forEach((result, i) => {
+        const leg = ensembleLegs[i];
+        if (!leg) return;
         if (result.status === "fulfilled") {
-          runs.push(result.value);
+          runs.push({ leg, ...result.value });
           return;
         }
-        const legModel = ensemble[i] ?? "(harness default)";
-        failedLegs.push(legModel);
+        failedLegs.push(leg.model);
         logger.warn("Ensemble leg failed; degrading to remaining models", {
-          model: legModel,
+          model: leg.model,
+          harness: leg.harness.name,
           error:
             result.reason instanceof Error
               ? result.reason.message
@@ -2235,19 +2322,14 @@ async function produceReviewCore(input: {
         });
       });
       // Borrow the review narrative (summary) from the first surviving leg, not
-      // the first configured leg — the first leg may be one that failed. Merging
-      // prose summaries across models reads worse than picking one, so the first
-      // survivor's summary wins (tradeoff: later legs' summaries are dropped).
-      // If no leg survived, let the reviewer-level failure path post the ⚠️
+      // the first configured leg: the first leg may be one that failed.
+      // If no leg survived, let the reviewer-level failure path post the warning
       // comment and exit 1 rather than posting a vacuous "clean" review.
       const [firstSurvivor] = runs;
       if (!firstSurvivor) {
         throw new Error(`all ensemble models failed: ${failedLegs.join(", ")}`);
       }
-      // Union the structured parts across ALL surviving legs instead of keeping
-      // only the first survivor's — issues #40/#41: every surviving model's
-      // off-diff notes, concerns, and highlights deserve to surface, and the
-      // offDiff diagnostic must count the union, not one leg's slice.
+      survivingLegs = runs.map((r) => r.leg);
       review = {
         ...firstSurvivor.review,
         concerns: mergeEnsembleConcerns(runs.map((r) => r.review.concerns)),
@@ -2255,13 +2337,25 @@ async function produceReviewCore(input: {
         checked: mergeHighlights(runs.map((r) => r.review.checked ?? [])),
       };
       dropped = dedupeNotes(runs.map((r) => r.dropped));
-      // Keep the majority threshold relative to the configured panel, not the
-      // survivors: a lone survivor's findings have models.size < threshold and
-      // flow into the existing lower-confidence section — the honest claim for a
-      // degraded ensemble, never a false "majority confirmed".
+      // Keep the majority threshold relative to the full configured panel of
+      // distinct voters, not surviving legs or duplicate entries: a lone
+      // survivor or identical duplicate stays below quorum and lands in
+      // uncertain rather than falsely claiming majority consensus.
       const merged = mergeEnsemble(
-        runs.map((r) => r.inline),
-        majority(ensemble.length),
+        runs.map((r) => ({
+          model: r.leg.model,
+          harness: r.leg.harness.name,
+          reasoning: r.leg.reasoning,
+          findings: r.inline,
+        })),
+        undefined,
+        {
+          panelModels: ensembleLegs.map((l) => ({
+            model: l.model,
+            harness: l.harness.name,
+            reasoning: l.reasoning,
+          })),
+        },
       );
       inline = [...merged.confirmed];
       uncertain = [...merged.uncertain];
@@ -2271,7 +2365,13 @@ async function produceReviewCore(input: {
         degradedLegs: failedLegs,
       });
     } else {
-      const one = await produceOne(req.model);
+      const one = await produceOne({
+        model: req.model,
+        harness: req.harness,
+        harnessEnv: req.harnessEnv,
+        reasoning: req.reasoning,
+        maxTurns: req.maxTurns,
+      });
       review = one.review;
       dropped = one.dropped;
       inline = one.inline;
@@ -2315,6 +2415,30 @@ async function produceReviewCore(input: {
       }
     }
 
+    const baseVerifyOpts = {
+      cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+      diffPath,
+      workdir: hasCheckout ? req.workdir : undefined,
+      callSites: callSites || undefined,
+      callSitesByExport: repoCallSites,
+      changedExports: repoChangedExports,
+      typeCheck: typeCheck.report,
+      formalVerification: everystateReport,
+      precedents: precedents || undefined,
+      priorDiscussions: priorDiscussions || undefined,
+    };
+
+    const mergeVerifyStatus = (
+      a: ReviewDiagnostics["verify"],
+      b: ReviewDiagnostics["verify"],
+    ): ReviewDiagnostics["verify"] => {
+      if (a === "skipped") return b;
+      if (b === "skipped") return a;
+      if (a === "failed" || b === "failed") return "failed";
+      if (a === "invalid" || b === "invalid") return "invalid";
+      return "passed";
+    };
+
     // Verification pass: a second opinion that drops false positives and
     // calibrates over-inflated severities. Runs after both a single-model
     // review and an ensemble merge.
@@ -2330,19 +2454,7 @@ async function produceReviewCore(input: {
         review.concerns,
         harnessCwd,
         hasCheckout,
-        {
-          cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
-          diffPath,
-          workdir: hasCheckout ? req.workdir : undefined,
-          callSites: callSites || undefined,
-          callSitesByExport: repoCallSites,
-          changedExports: repoChangedExports,
-          typeCheck: typeCheck.report,
-          formalVerification: everystateReport,
-          precedents: precedents || undefined,
-          priorDiscussions: priorDiscussions || undefined,
-          everystateAvailable,
-        },
+        baseVerifyOpts,
       );
       verify = v.status;
       verifyDropped =
@@ -2359,6 +2471,199 @@ async function produceReviewCore(input: {
         v.calibratedConcerns
       ) {
         review = { ...review, concerns: v.keptConcerns };
+      }
+    }
+
+    // Verified high-severity minority promotion: in ensemble mode, verify
+    // blocker/warning findings that landed in `uncertain`. Promote ONLY on an
+    // explicit positive verdict (`real: true` from a valid verification pass),
+    // never on failed/invalid/skipped/missing verdicts. Explicitly refuted
+    // minority findings (`real: false`) are dropped from `uncertain` too.
+    if (ensembleLegs && req.verify !== false && uncertain.length > 0) {
+      const candidateIndices: number[] = [];
+      uncertain.forEach((f, idx) => {
+        if (f.severity !== "blocker" && f.severity !== "warning") return;
+        if (
+          prefetchedResolved &&
+          prefetchedResolved.length > 0 &&
+          isDismissedFinding(f, prefetchedResolved)
+        ) {
+          return;
+        }
+        candidateIndices.push(idx);
+      });
+
+      if (candidateIndices.length > 0) {
+        type MinorityVerifierTarget = {
+          readonly key: string;
+          readonly harness: Harness;
+          readonly harnessEnv: Record<string, string>;
+          readonly model: string | undefined;
+          readonly reasoning: ReasoningEffort | undefined;
+          readonly maxTurns: number | undefined;
+        };
+
+        const hasExplicitVerifier =
+          req.verifyModel !== undefined || req.verifyHarness !== undefined;
+        const defaultVerifier: MinorityVerifierTarget = {
+          key: `default:${(req.verifyHarness ?? req.harness).name}:${req.verifyModel ?? req.model ?? ""}`,
+          harness: req.verifyHarness ?? req.harness,
+          harnessEnv: req.verifyHarness
+            ? (req.verifyHarnessEnv ?? req.harnessEnv)
+            : req.harnessEnv,
+          model: req.verifyModel ?? req.model,
+          reasoning: req.verifyReasoning ?? req.reasoning,
+          maxTurns: req.maxTurns,
+        };
+
+        const panelVoterIds = resolveEnsembleVoterIds(
+          ensembleLegs.map((l) => ({
+            model: l.model,
+            harness: l.harness.name,
+            reasoning: l.reasoning,
+          })),
+        );
+        const legVoterIdMap = new Map<
+          ResolvedLeg & { readonly model: string },
+          string
+        >();
+        ensembleLegs.forEach((leg, i) => {
+          legVoterIdMap.set(
+            leg,
+            panelVoterIds[i] ?? normalizeModelId(leg.model),
+          );
+        });
+
+        const pickMinorityVerifier = (f: Finding): MinorityVerifierTarget => {
+          if (hasExplicitVerifier) return defaultVerifier;
+          const authorVoters = new Set(f.consensus?.agreedModels ?? []);
+          const authorModels = new Set(
+            [...authorVoters].map((m) =>
+              normalizeModelId(
+                m.includes("@") ? m.slice(0, m.indexOf("@")) : m,
+              ),
+            ),
+          );
+          const authorFamilies = new Set([...authorModels].map(modelFamily));
+          const diffFamilyLeg = survivingLegs.find(
+            (leg) => !authorFamilies.has(modelFamily(leg.model)),
+          );
+          const diffModelLeg =
+            diffFamilyLeg ??
+            survivingLegs.find(
+              (leg) => !authorModels.has(normalizeModelId(leg.model)),
+            );
+          const diffVoterLeg =
+            diffModelLeg ??
+            survivingLegs.find((leg) => {
+              const voterId = legVoterIdMap.get(leg);
+              return voterId !== undefined && !authorVoters.has(voterId);
+            });
+          if (!diffVoterLeg) return defaultVerifier;
+          return {
+            key: `leg:${diffVoterLeg.harness.name}:${diffVoterLeg.model}:${diffVoterLeg.reasoning ?? ""}`,
+            harness: diffVoterLeg.harness,
+            harnessEnv: diffVoterLeg.harnessEnv,
+            model: diffVoterLeg.model,
+            reasoning: req.verifyReasoning ?? diffVoterLeg.reasoning,
+            maxTurns: diffVoterLeg.maxTurns,
+          };
+        };
+
+        const groups = new Map<
+          string,
+          { target: MinorityVerifierTarget; indices: number[] }
+        >();
+        for (const uncertainIdx of candidateIndices) {
+          const finding = uncertain[uncertainIdx];
+          if (!finding) continue;
+          const target = pickMinorityVerifier(finding);
+          const group = groups.get(target.key);
+          if (group) group.indices.push(uncertainIdx);
+          else groups.set(target.key, { target, indices: [uncertainIdx] });
+        }
+
+        const promoted: Finding[] = [];
+        const removedFromUncertain = new Set<number>();
+
+        const groupOutcomes = await Promise.all(
+          [...groups.values()].map(async ({ target, indices }) => {
+            const batchFindings = indices
+              .map((i) => uncertain[i])
+              .filter((f): f is Finding => f !== undefined);
+            const mv = await verifyInline(
+              req,
+              cacheKeyPrefix,
+              files,
+              batchFindings,
+              [],
+              harnessCwd,
+              hasCheckout,
+              {
+                ...baseVerifyOpts,
+                harness: target.harness,
+                harnessEnv: target.harnessEnv,
+                model: target.model,
+                reasoning: target.reasoning,
+                maxTurns: target.maxTurns,
+                cacheSuffix: `minority/${target.harness.name}`,
+              },
+            );
+            return { indices, mv };
+          }),
+        );
+
+        for (const { indices, mv } of groupOutcomes) {
+          verify = mergeVerifyStatus(verify, mv.status);
+
+          indices.forEach((uncertainIdx, localIdx) => {
+            if (mv.confirmedIds.has(localIdx)) {
+              const calibrated = mv.keptByIdx.get(localIdx);
+              if (!calibrated) return;
+              if (!keep.has(calibrated.severity)) {
+                removedFromUncertain.add(uncertainIdx);
+                counts.profileDropped++;
+                return;
+              }
+              // Only promote a verified minority finding inline when its
+              // calibrated severity remains blocker or warning; if downgraded
+              // to nit, keep the calibrated finding in uncertain.
+              if (
+                calibrated.severity !== "blocker" &&
+                calibrated.severity !== "warning"
+              ) {
+                uncertain[uncertainIdx] = calibrated;
+                return;
+              }
+              removedFromUncertain.add(uncertainIdx);
+              const baseConsensus = calibrated.consensus ?? {
+                agreedModels: [],
+                panelModels: [],
+                agreement: 0,
+              };
+              promoted.push({
+                ...calibrated,
+                consensus: {
+                  ...baseConsensus,
+                  verifiedMinority: true,
+                },
+              });
+            } else if (mv.rejectedIds.has(localIdx)) {
+              removedFromUncertain.add(uncertainIdx);
+              verifyDropped++;
+            }
+          });
+        }
+
+        if (promoted.length > 0 || removedFromUncertain.size > 0) {
+          inline = [...inline, ...promoted];
+          uncertain = uncertain.filter((_, i) => !removedFromUncertain.has(i));
+          logger.info("Minority verification complete", {
+            candidates: candidateIndices.length,
+            promoted: promoted.length,
+            removedFromUncertain: removedFromUncertain.size,
+          });
+        }
       }
     }
 
@@ -2655,6 +2960,8 @@ type VerifyShard = {
 type VerifyShardOutcome = {
   readonly status: "passed" | "invalid" | "failed";
   readonly keptFindings: ReadonlyMap<number, Finding>;
+  readonly confirmedIds: ReadonlySet<number>;
+  readonly rejectedIds: ReadonlySet<number>;
   readonly keptConcerns: ReadonlyMap<number, Concern>;
   readonly calibrated: number;
   readonly calibratedConcerns: boolean;
@@ -2748,9 +3055,18 @@ async function verifyInline(
     readonly precedents?: string;
     readonly priorDiscussions?: string;
     readonly everystateAvailable?: boolean;
+    readonly harness?: Harness;
+    readonly harnessEnv?: Record<string, string>;
+    readonly model?: string;
+    readonly reasoning?: ReasoningEffort;
+    readonly maxTurns?: number;
+    readonly cacheSuffix?: string;
   } = {},
 ): Promise<{
   kept: Finding[];
+  keptByIdx: ReadonlyMap<number, Finding>;
+  confirmedIds: ReadonlySet<number>;
+  rejectedIds: ReadonlySet<number>;
   keptConcerns: Concern[];
   calibratedConcerns: boolean;
   status: ReviewDiagnostics["verify"];
@@ -2760,18 +3076,33 @@ async function verifyInline(
   // headless one can only guess and (per its directive) drops them, losing true
   // positives. The checkout is the only thing agentic verify actually needs.
   const verifyAgentic = hasCheckout;
-  const hasShell = req.harness.capabilities?.shell !== false;
-  const verifyModel = req.verifyModel ?? req.model;
-  const verifyReasoning = req.verifyReasoning ?? req.reasoning;
+  const verifyHarness = opts.harness ?? req.verifyHarness ?? req.harness;
+  const verifyHarnessEnv =
+    opts.harnessEnv ??
+    (opts.harness
+      ? req.harnessEnv
+      : req.verifyHarness
+        ? (req.verifyHarnessEnv ?? req.harnessEnv)
+        : req.harnessEnv);
+  const hasShell = verifyHarness.capabilities?.shell !== false;
+  const verifyEverystateAvailable =
+    opts.everystateAvailable ?? (hasCheckout && hasShell && hasEverystate());
+  const verifyModel = opts.model ?? req.verifyModel ?? req.model;
+  const verifyReasoning =
+    opts.reasoning ?? req.verifyReasoning ?? req.reasoning;
+  const verifyMaxTurns = opts.maxTurns ?? req.maxTurns;
   const totalCount = findings.length + concerns.length;
+  const verifyScope = opts.cacheSuffix
+    ? `verify/${opts.cacheSuffix}`
+    : "verify";
   const baseVerifyCacheKey =
     req.promptCache !== false
-      ? `${cacheKeyPrefix}/verify/${verifyModel ?? "default"}`
+      ? `${cacheKeyPrefix}/${verifyScope}/${verifyModel ?? "default"}`
       : undefined;
   const systemPrompt = buildVerifySystemPrompt({
     agentic: verifyAgentic,
     shell: hasShell,
-    everystateAvailable: opts.everystateAvailable,
+    everystateAvailable: verifyEverystateAvailable,
   });
 
   const shards = buildVerifyShards(findings, concerns);
@@ -2794,6 +3125,8 @@ async function verifyInline(
     return {
       status,
       keptFindings,
+      confirmedIds: new Set(),
+      rejectedIds: new Set(),
       keptConcerns,
       calibrated: 0,
       calibratedConcerns: false,
@@ -2812,17 +3145,20 @@ async function verifyInline(
         ? `${baseVerifyCacheKey}:verify:${shard.shardIdx}`
         : baseVerifyCacheKey
       : undefined;
+    const phasePrefix = opts.cacheSuffix
+      ? `verify-${opts.cacheSuffix}`
+      : "verify";
     const shardPhase = sharded
       ? verifyModel
-        ? `verify:${verifyModel}:shard-${shard.shardIdx}`
-        : `verify:shard-${shard.shardIdx}`
+        ? `${phasePrefix}:${verifyModel}:shard-${shard.shardIdx}`
+        : `${phasePrefix}:shard-${shard.shardIdx}`
       : verifyModel
-        ? `verify:${verifyModel}`
-        : "verify";
+        ? `${phasePrefix}:${verifyModel}`
+        : phasePrefix;
     try {
       const stdout = await withRateLimitRetry(
         () =>
-          req.harness.review({
+          verifyHarness.review({
             systemPrompt,
             userPrompt: buildVerifyUserPrompt(shard.findings, files, {
               cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
@@ -2845,9 +3181,9 @@ async function verifyInline(
             allowedReadPaths:
               verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
             workdir: harnessCwd,
-            env: req.harnessEnv,
+            env: verifyHarnessEnv,
             whipConfig: req.whipConfig,
-            maxTurns: req.maxTurns,
+            maxTurns: verifyMaxTurns,
             reasoning: verifyReasoning,
             cacheKey: shardCacheKey,
             trace: req.trace,
@@ -2881,6 +3217,8 @@ async function verifyInline(
       }
 
       const keptFindings = new Map<number, Finding>();
+      const confirmedIds = new Set<number>();
+      const rejectedIds = new Set<number>();
       let calibrated = 0;
       let synthesizedSuggestions = 0;
       let attachedProofs = 0;
@@ -2890,12 +3228,16 @@ async function verifyInline(
         if (globalIdx === undefined) return;
         const v = result.verdicts.get(globalIdx);
         if (v?.real === false) {
+          rejectedIds.add(globalIdx);
           req.logger.info("Verification rejected a finding", {
             path: f.path,
             line: f.line,
             reason: v.reason,
           });
           return;
+        }
+        if (v?.real === true) {
+          confirmedIds.add(globalIdx);
         }
         const nextSeverity = calibrateSeverity(f.severity, v?.severity);
         let updated: Finding = f;
@@ -2979,6 +3321,8 @@ async function verifyInline(
       return {
         status: "passed",
         keptFindings,
+        confirmedIds,
+        rejectedIds,
         keptConcerns,
         calibrated,
         calibratedConcerns,
@@ -3002,6 +3346,8 @@ async function verifyInline(
   );
 
   const keptByIdx = new Map<number, Finding>();
+  const confirmedIds = new Set<number>();
+  const rejectedIds = new Set<number>();
   const keptConcernsByIdx = new Map<number, Concern>();
   let anyFailed = false;
   let anyInvalid = false;
@@ -3018,6 +3364,8 @@ async function verifyInline(
     synthesizedSuggestions += outcome.synthesizedSuggestions;
     attachedProofs += outcome.attachedProofs;
     for (const [idx, f] of outcome.keptFindings) keptByIdx.set(idx, f);
+    for (const idx of outcome.confirmedIds) confirmedIds.add(idx);
+    for (const idx of outcome.rejectedIds) rejectedIds.add(idx);
     for (const [idx, c] of outcome.keptConcerns) keptConcernsByIdx.set(idx, c);
   }
 
@@ -3048,11 +3396,20 @@ async function verifyInline(
       attachedProofs,
       shards: shards.length,
       agentic: verifyAgentic,
+      harness: verifyHarness.name,
       model: verifyModel ?? "(harness default)",
     });
   }
 
-  return { kept, keptConcerns, calibratedConcerns, status };
+  return {
+    kept,
+    keptByIdx,
+    confirmedIds,
+    rejectedIds,
+    keptConcerns,
+    calibratedConcerns,
+    status,
+  };
 }
 
 /**

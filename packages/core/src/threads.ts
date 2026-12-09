@@ -239,7 +239,7 @@ export function parseLoupeThreadComment(rawBody: string): {
   // (`🔴 **blocker** Body`). Keep `[:-]` separator strictly same-line so a
   // markdown bullet (`- item`) on the next line is never stripped.
   const headerMatch =
-    /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*(?:[ \t]*·[ \t]*`[^`]+`)?(?:[ \t]*·[ \t]*\[[^\]]+\]\([^)]+\))?(?:[ \t]*[:-][ \t]+|[ \t]*\r?\n\s*|[ \t]+|$)/i.exec(
+    /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*(?:[ \t]*·[ \t]*`[^`]+`)?(?:[ \t]*·[ \t]*(?:🤝[ \t]*\d+\/\d+|🔎(?:[ \t]*\d+\/\d+[ \t]*·)?[ \t]*verified))?(?:[ \t]*·[ \t]*\[[^\]]+\]\([^)]+\))?(?:[ \t]*[:-][ \t]+|[ \t]*\r?\n\s*|[ \t]+|$)/i.exec(
       withoutMarker,
     );
   if (headerMatch) {

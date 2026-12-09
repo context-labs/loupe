@@ -191,6 +191,62 @@ describe("parseLoupeThreadComment", () => {
     expect(parsed.body).not.toContain("Referenced code");
     expect(parsed.body).not.toContain("loupe:fid:");
   });
+
+  it("parses titled and untitled inline comments carrying consensus badges cleanly", () => {
+    const titledConsensus = [
+      "#### 🔴 Missing HMAC verification",
+      "<sub>**Blocker** · `security` · 🤝 2/3 · [View in diff](https://github.com/context-labs/loupe/pull/42/files#diff-abcR10)</sub>",
+      "",
+      "Payload is parsed before signature verification.",
+      "",
+      `<!-- loupe:security sha=${SHA} -->`,
+    ].join("\n");
+    expect(parseLoupeThreadComment(titledConsensus)).toEqual({
+      severity: "blocker",
+      title: "Missing HMAC verification",
+      body: "Payload is parsed before signature verification.",
+    });
+
+    const titledMinority = [
+      "#### 🟡 Unbounded retry loop",
+      "<sub>**Warning** · `code` · 🔎 1/2 · verified · [View in diff](https://github.com/context-labs/loupe/pull/42/files#diff-abcR20)</sub>",
+      "",
+      "Retry loop has no max attempts cap.",
+      "",
+      `<!-- loupe:code sha=${SHA} -->`,
+    ].join("\n");
+    expect(parseLoupeThreadComment(titledMinority)).toEqual({
+      severity: "warning",
+      title: "Unbounded retry loop",
+      body: "Retry loop has no max attempts cap.",
+    });
+
+    const untitledConsensus = [
+      "🔴 **Blocker** · `security` · 🤝 2/2",
+      "",
+      "SQL query uses raw string interpolation.",
+      "",
+      `<!-- loupe:security sha=${SHA} -->`,
+    ].join("\n");
+    expect(parseLoupeThreadComment(untitledConsensus)).toEqual({
+      severity: "blocker",
+      title: undefined,
+      body: "SQL query uses raw string interpolation.",
+    });
+
+    const untitledMinority = [
+      "🟡 **Warning** · `code` · 🔎 1/2 · verified",
+      "",
+      "Cache key ignores tenant id.",
+      "",
+      `<!-- loupe:code sha=${SHA} -->`,
+    ].join("\n");
+    expect(parseLoupeThreadComment(untitledMinority)).toEqual({
+      severity: "warning",
+      title: undefined,
+      body: "Cache key ignores tenant id.",
+    });
+  });
 });
 
 describe("listLoupeThreads", () => {

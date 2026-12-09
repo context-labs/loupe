@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import type { PriorComments, Profile, ReasoningEffort } from "@loupe/core";
+import {
+  findDuplicateEnsembleLeg,
+  type EnsembleLegSpec,
+  type HarnessName,
+  type PriorComments,
+  type Profile,
+  type ReasoningEffort,
+} from "@loupe/core";
 import {
   dotenvProvider,
   envProvider,
@@ -44,6 +51,7 @@ const envSchema = z.object({
   LOUPE_HARNESS: optionalInput,
   LOUPE_MODEL: optionalInput,
   LOUPE_REASONING: optionalInput,
+  LOUPE_VERIFY_HARNESS: optionalInput,
   LOUPE_VERIFY_MODEL: optionalInput,
   LOUPE_VERIFY_REASONING: optionalInput,
   LOUPE_PROMPT_FILE: z.string().optional(),
@@ -109,9 +117,18 @@ export function asMaxComments(v: string | undefined): number | undefined {
   return n;
 }
 
+const HARNESSES = ["whip", "pi", "claude", "codex"] as const;
 const REASONING = ["low", "medium", "high"] as const;
 const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
+
+function asHarnessName(v: string | undefined): HarnessName | undefined {
+  if (v === undefined) return undefined;
+  if ((HARNESSES as readonly string[]).includes(v)) return v as HarnessName;
+  throw new Error(
+    `Invalid verify-harness "${v}". Use: ${HARNESSES.join(", ")}`,
+  );
+}
 
 function asPriorComments(v: string | undefined): PriorComments | undefined {
   if (v === undefined) return undefined;
@@ -149,6 +166,8 @@ export type Config = {
   readonly model: string;
   /** Unset = harness default effort and no reasoning note in the prompt. */
   readonly reasoning?: ReasoningEffort;
+  /** Optional harness override for the verification pass. */
+  readonly verifyHarnessName?: HarnessName;
   /** Optional model override for the verification pass (cross-model verification). */
   readonly verifyModel?: string;
   /** Optional reasoning override for the verification pass. */
@@ -159,7 +178,7 @@ export type Config = {
   readonly profile: Profile;
   readonly verify: boolean;
   readonly full: boolean;
-  readonly ensembleModels: readonly string[];
+  readonly ensembleModels: readonly EnsembleLegSpec[];
   readonly skills: readonly string[];
   readonly timezone: string;
   readonly whipConfig?: WhipConfig;
@@ -271,6 +290,8 @@ export function loadConfig(
       file.whip?.models[0] ??
       "moonshotai/kimi-k3.1-pro",
     reasoning: asReasoning(env.LOUPE_REASONING) ?? file.reasoning,
+    verifyHarnessName:
+      asHarnessName(env.LOUPE_VERIFY_HARNESS) ?? file.verifyHarness,
     verifyModel: env.LOUPE_VERIFY_MODEL ?? file.verifyModel,
     verifyReasoning:
       asReasoning(env.LOUPE_VERIFY_REASONING) ?? file.verifyReasoning,
@@ -282,9 +303,26 @@ export function loadConfig(
     profile: asProfile(env.LOUPE_PROFILE) ?? file.profile ?? "chill",
     verify: env.LOUPE_VERIFY,
     full: env.LOUPE_FULL,
-    ensembleModels: env.LOUPE_ENSEMBLE.split(",")
-      .map((m) => m.trim())
-      .filter(Boolean),
+    ensembleModels: (() => {
+      const fromEnv = env.LOUPE_ENSEMBLE.split(",")
+        .map((m) => m.trim())
+        .filter(Boolean);
+      if (fromEnv.length === 1) {
+        throw new Error(
+          `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": at least 2 models are required`,
+        );
+      }
+      if (fromEnv.length >= 2) {
+        const dup = findDuplicateEnsembleLeg(fromEnv);
+        if (dup) {
+          throw new Error(
+            `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": duplicate canonical model "${dup.canonicalModel}"`,
+          );
+        }
+        return fromEnv;
+      }
+      return file.ensemble ?? [];
+    })(),
     skills: env.LOUPE_SKILLS.split(",")
       .map((s) => s.trim())
       .filter(Boolean),
