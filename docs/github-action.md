@@ -1,8 +1,10 @@
 # GitHub Action
 
-`action.yml` is a composite action: it sets up Bun, installs loupe's deps, and
-runs the reviewer against the PR. The harness CLI must be installed by the
-consuming workflow (it is not bundled).
+`action.yml` is a composite action: it sets up Bun, installs loupe's production
+deps, and runs the reviewer against the PR. External CLI harnesses (`whip`,
+`claude`, `codex`) must be installed by the consuming workflow (though `whip`
+falls back to a pinned release binary if absent). The built-in `pi` harness runs
+in-process and requires no CLI installation step.
 
 ## Minimal workflow
 

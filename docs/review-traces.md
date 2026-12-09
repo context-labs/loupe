@@ -50,14 +50,15 @@ Escaping keeps the summary valid Markdown even when a tool returns backticks,
 angles, or hashes: blob content is placed in fenced blocks and backticks are
 escaped so they cannot close an unrelated fence.
 
-### Non-Whip harnesses
+### Harnesses without detailed traces
 
-The reasoning/tool transcript comes from **whip's** structured NDJSON event log.
-If a reviewer runs a different harness (`claude`, `codex`), that log doesn't
-exist, so its section carries no per-step detail — instead it states **explicitly
-that detailed reasoning and per-tool traces are Whip-only** and that the reviewer
-ran the non-whip harness by name, so the note is never mistaken for a run that
-silently produced nothing. The final `done`/`error` result still renders.
+The reasoning/tool transcript comes from **whip's** structured NDJSON event log
+or **pi's** in-process agent event stream. If a reviewer runs a different
+harness (`claude`, `codex`), that stream doesn't exist, so its section carries
+no per-step detail; instead it states **explicitly that detailed reasoning and
+per-tool traces are available only for Whip and Pi** and names the harness that
+ran, so the note is never mistaken for a run that silently produced nothing. The
+final `done`/`error` result still renders.
 
 ## When it runs
 

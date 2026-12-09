@@ -40,7 +40,7 @@ flowchart LR
 
 | Knob | Default | Effect |
 | --- | --- | --- |
-| `maxTurns` | 10 | Agentic tool-loop cap, per reviewer or top level |
+| `maxTurns` | 20 (`whip`/`pi` agentic) | Agentic tool-loop cap, per reviewer or top level (default 20 for `whip`/`pi`; headless safety cap is 10) |
 | `maxComments` | 10 | Inline comment cap; ranked-out extras go to the summary |
 | headless cap | 10, fixed | Safety net for the one-shot retry and a headless verify pass |
 | `reasoning` | harness default | Native effort setting on the harness plus one sentence in the prompt |
