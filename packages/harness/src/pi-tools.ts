@@ -584,6 +584,13 @@ function runGitInspect(
     jailedRelPaths.push(rel || ".");
   }
 
+  const safetyFlags: string[] = [];
+  if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
+    safetyFlags.push("--no-ext-diff", "--no-textconv");
+  } else if (subcommand === "blame") {
+    safetyFlags.push("--no-textconv");
+  }
+
   const gitArgs = [
     "-C",
     realBase,
@@ -597,6 +604,7 @@ function runGitInspect(
     "-c",
     "core.pager=cat",
     subcommand,
+    ...safetyFlags,
     ...flagArgs,
     ...(jailedRelPaths.length > 0 ? ["--", ...jailedRelPaths] : []),
   ];

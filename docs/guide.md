@@ -24,7 +24,7 @@ Requires [Bun](https://bun.sh) 1.4.5. The built-in `pi` harness runs in-process 
 ## Run a review locally
 
 ```bash
-# defaults: whip harness, moonshotai/kimi-k3.1-pro, harness-default reasoning effort, agentic
+# defaults: whip harness, model precedence (flag/input -> config model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro), harness-default reasoning effort, agentic
 bun run packages/action/src/cli.ts review owner/repo#123
 
 # PR URL also works
@@ -160,7 +160,7 @@ Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs
 | Flag                                     | Default                                         | Purpose                                                                                         |
 | ---------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `-H, --harness <name>`                   | `whip`                                          | Harness: `whip`, `pi` (in-process, no CLI install), `claude`, `codex`.                          |
-| `-m, --model <name>`                     | `moonshotai/kimi-k3.1-pro`                      | Model id passed to the harness (with `pi`, supports `provider:model` or `provider/model`).      |
+| `-m, --model <name>`                     | `whip.defaultModel` → `whip.models[0]` → `moonshotai/kimi-k3.1-pro` | Model id passed to the harness (overrides top-level/reviewer `model` in `.loupe.json`; with `pi`, supports `provider:model` or `provider/model`). |
 | `-r, --reasoning <level>`                | harness default                                 | `low` \| `medium` \| `high`, passed to the harness natively.                                    |
 | `--prior-comments <policy>`              | `resolve`                                       | Prior inline comments on re-review: `resolve` \| `delete` \| `keep`.                            |
 | `--max-turns <n>`                        | `20` agentic (`10` headless)                    | Cap on the agentic tool loop (default `20` for `whip`/`pi` and `fix`; `10` headless safety cap). |

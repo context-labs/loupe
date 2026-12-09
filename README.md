@@ -67,7 +67,7 @@ ANTHROPIC_API_KEY=sk-... \
 
 Token comes from `--token`, else `GITHUB_TOKEN`, else `gh auth token`.
 
-Key flags (defaults in parens): `--harness` (whip), `--model` (moonshotai/kimi-k3.1-pro),
+Key flags (defaults in parens): `--harness` (whip), `--model` (flag/input -> config `model` -> `whip.defaultModel` -> `whip.models[0]` -> `moonshotai/kimi-k3.1-pro`),
 `--reasoning low|medium|high` (harness default; passed natively), `--profile quiet|chill|assertive` (chill),
 `--config <path>` (focused reviewers), `--reviewer <name>` (run just one),
 `--prompt-file <path>` (custom guidance), `--dir` (subdir scope), `--ensemble`
