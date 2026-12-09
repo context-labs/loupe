@@ -1007,13 +1007,32 @@ describe("piHarness in-process loop", () => {
     expect(result).toBe("Review complete (echo [REDACTED])");
     expect(result).not.toContain(secret);
 
-    expect(traceEvents.map((e) => e.type)).toEqual([
+    const collapsedTypes = traceEvents
+      .map((e) => e.type)
+      .filter((t, idx, arr) => idx === 0 || arr[idx - 1] !== t);
+    expect(collapsedTypes).toEqual([
       "reasoning",
       "tool_start",
       "tool_end",
       "text",
       "done",
     ]);
+    const reasoningText = traceEvents
+      .filter(
+        (e): e is Extract<HarnessTraceEvent, { type: "reasoning" }> =>
+          e.type === "reasoning",
+      )
+      .map((e) => e.delta)
+      .join("");
+    const streamedText = traceEvents
+      .filter(
+        (e): e is Extract<HarnessTraceEvent, { type: "text" }> =>
+          e.type === "text",
+      )
+      .map((e) => e.delta)
+      .join("");
+    expect(reasoningText).toBe("checking auth with [REDACTED]");
+    expect(streamedText).toBe("Review complete (echo [REDACTED])");
     for (const ev of traceEvents) {
       expect(JSON.stringify(ev)).not.toContain(secret);
       expect(ev.phase).toBe("review");
