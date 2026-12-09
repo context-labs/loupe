@@ -884,4 +884,34 @@ describe("oxc-parser AST export and call-site extraction", () => {
       "packages/app/src/index.ts:3",
     ]);
   });
+
+  it("extracts ambient value exports (export declare function/class/const/enum) while excluding type/interface exports by default", () => {
+    const exports = changedExports([
+      {
+        path: "types/public.d.ts",
+        patch: [
+          "@@ -1,6 +1,6 @@",
+          "-export declare function load(id: string): void;",
+          "+export declare function load(id: string, opts?: object): void;",
+          "-export declare class Cache {}",
+          "+export declare class Cache { clear(): void }",
+          "-export declare const VERSION: string;",
+          "+export declare const VERSION: number;",
+          "-export declare enum Mode { A }",
+          "+export declare enum Mode { A, B }",
+          "-export type HiddenType = string;",
+          "+export type HiddenType = number;",
+          "-export interface HiddenInterface { a: string }",
+          "+export interface HiddenInterface { a: number }",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(exports.map((e) => e.name)).toEqual([
+      "load",
+      "Cache",
+      "VERSION",
+      "Mode",
+    ]);
+  });
 });

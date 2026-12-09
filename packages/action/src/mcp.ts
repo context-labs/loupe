@@ -827,33 +827,18 @@ export async function runLoupeMcpStdio(
     },
   );
 
-  const cleanup = (): void => {
+  const cleanupInput = (): void => {
     input.off("end", onEnd);
     input.off("close", onEnd);
     input.off("error", onError);
   };
-  const onEnd = (): void => {
-    if (phase !== "open") return;
-    phase = "draining";
-    cleanup();
-    void transport
-      .drain()
-      .then(() => {
-        if (phase !== "draining") return;
-        phase = "closing";
-        return server.close().then(() => {
-          if (phase === "closing") {
-            phase = "settled";
-            resolveDone();
-          }
-        });
-      })
-      .catch((err: unknown) => {
-        if (phase !== "settled") {
-          phase = "settled";
-          rejectDone(err);
-        }
-      });
+  const cleanupOutput = (): void => {
+    output.off("error", onOutputError);
+    output.off("close", onOutputClose);
+  };
+  const cleanup = (): void => {
+    cleanupInput();
+    cleanupOutput();
   };
   const onError = (err: Error): void => {
     if (phase === "closing" || phase === "settled") return;
@@ -864,6 +849,45 @@ export async function runLoupeMcpStdio(
       phase = "settled";
       rejectDone(err);
     });
+  };
+  const onOutputError = (err: Error): void => {
+    onError(err);
+  };
+  const onOutputClose = (): void => {
+    if (phase === "closing" || phase === "settled") return;
+    onError(
+      lastTransportError ??
+        new Error("MCP stdio output closed unexpectedly while draining"),
+    );
+  };
+  const onEnd = (): void => {
+    if (phase !== "open") return;
+    phase = "draining";
+    cleanupInput();
+    if (output.destroyed || output.writableEnded) {
+      onOutputClose();
+      return;
+    }
+    void transport
+      .drain()
+      .then(() => {
+        if (phase !== "draining") return;
+        phase = "closing";
+        cleanupOutput();
+        return server.close().then(() => {
+          if (phase === "closing") {
+            phase = "settled";
+            resolveDone();
+          }
+        });
+      })
+      .catch((err: unknown) => {
+        if (phase !== "settled") {
+          phase = "settled";
+          cleanup();
+          rejectDone(err);
+        }
+      });
   };
 
   server.server.onerror = (err: Error) => {
@@ -888,8 +912,12 @@ export async function runLoupeMcpStdio(
     input.once("end", onEnd);
     input.once("close", onEnd);
     input.once("error", onError);
+    output.once("error", onOutputError);
+    output.once("close", onOutputClose);
 
-    if (input.readableEnded || input.destroyed) {
+    if (output.destroyed || output.writableEnded) {
+      onOutputClose();
+    } else if (input.readableEnded || input.destroyed) {
       onEnd();
     }
   }

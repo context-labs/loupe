@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 
 import type {
   HarvestedPrSummary,
@@ -749,5 +749,30 @@ describe("runLoupeMcpStdio", () => {
 
     expect(stderrChunks.join("")).toContain("MCP stdio transport error");
     expect(received).toEqual([{ jsonrpc: "2.0", id: 7, result: {} }]);
+  });
+
+  it("rejects EOF shutdown promptly when backpressured output errors instead of draining", async () => {
+    const input = new PassThrough();
+    const stderr = new PassThrough();
+    // highWaterMark: 1 forces write() to return false (backpressure) and never
+    // invokes the write callback, so StdioServerTransport.send() waits on drain.
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, _callback) {
+        // Intentionally never drain; the test emits an output error after EOF.
+      },
+    });
+
+    const done = runLoupeMcpStdio({ input, output, stderr });
+
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`,
+    );
+    input.end();
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    output.destroy(new Error("EPIPE: broken pipe"));
+
+    await expect(done).rejects.toThrow(/EPIPE: broken pipe/);
   });
 });

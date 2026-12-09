@@ -207,9 +207,16 @@ function collectNamedExport(
   includeTypes: boolean,
   out: string[],
 ): void {
-  if (node.exportKind === "type" && !includeTypes) return;
   const decl = node.declaration;
   if (decl) {
+    if (
+      node.exportKind === "type" &&
+      !includeTypes &&
+      (decl.type === "TSTypeAliasDeclaration" ||
+        decl.type === "TSInterfaceDeclaration")
+    ) {
+      return;
+    }
     switch (decl.type) {
       case "FunctionDeclaration":
       case "TSDeclareFunction":
@@ -231,6 +238,7 @@ function collectNamedExport(
     }
     return;
   }
+  if (node.exportKind === "type" && !includeTypes) return;
   for (const spec of node.specifiers) {
     if (spec.exportKind === "type" && !includeTypes) continue;
     const exported = moduleExportName(spec.exported);
