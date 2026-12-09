@@ -44,6 +44,20 @@ export type HarnessTraceEvent =
       readonly phase?: string;
     }
   | {
+      readonly type: "usage";
+      readonly inputTokens: number;
+      readonly outputTokens: number;
+      readonly cacheReadTokens: number;
+      readonly cacheWriteTokens: number;
+      readonly reasoningTokens?: number;
+      readonly totalTokens: number;
+      readonly costUsd?: number;
+      readonly durationMs?: number;
+      readonly turns?: number;
+      readonly model?: string;
+      readonly phase?: string;
+    }
+  | {
       readonly type: "done";
       /** The final assembled reply text (the review JSON). */
       readonly text: string;
@@ -56,6 +70,19 @@ export type HarnessTraceEvent =
       readonly model?: string;
       readonly phase?: string;
     };
+
+/** Aggregated token, cost, and latency metrics reported by a harness run. */
+export type HarnessUsage = {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly reasoningTokens?: number;
+  readonly totalTokens: number;
+  readonly costUsd?: number;
+  readonly durationMs?: number;
+  readonly turns?: number;
+};
 
 /** Convenience: a callback that swallows every event (a no-op trace sink). */
 export type TraceSink = (event: HarnessTraceEvent) => void;
