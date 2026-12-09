@@ -1,8 +1,9 @@
 # Credentials
 
 loupe resolves the secrets a harness needs through an ordered **provider chain**;
-the first provider to return a value for a key wins. Resolved values are injected
-into the harness subprocess env.
+the first provider to return a value for a key wins. Resolved values are
+supplied to the harness runtime (injected into the subprocess env for `whip`,
+`claude`, and `codex`, or passed directly in-process to `pi`).
 
 ## Providers
 
@@ -25,8 +26,38 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 | Harness | Keys | Notes |
 |---|---|---|
 | `whip` | (none) | With a `.loupe.json` `whip` block, loupe forwards the one env var its `provider.apiKeyEnv` names (e.g. `INFERENCE_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
+| `pi` | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (21 built-in env vars + `whip.provider.apiKeyEnv`) | In-process multi-provider harness (no CLI install). Also forwards `whip.provider.apiKeyEnv` when a `.loupe.json` `whip` provider block is configured (subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
 | `claude` | `ANTHROPIC_API_KEY` | Falls back to the local `claude` login if the key is absent. |
 | `codex` | `OPENAI_API_KEY` | — |
+
+### Pi forwarded provider keys
+
+`PI_CREDENTIAL_KEYS` forwards all built-in provider credentials below (plus any custom `whip.provider.apiKeyEnv` when configured):
+
+| Provider | Forwarded env vars |
+|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN` |
+| `openai` | `OPENAI_API_KEY` |
+| `google` (alias `gemini`) | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| `openrouter` | `OPENROUTER_API_KEY` |
+| `xai` | `XAI_API_KEY` |
+| `deepseek` | `DEEPSEEK_API_KEY` |
+| `groq` | `GROQ_API_KEY` |
+| `together` | `TOGETHER_API_KEY` |
+| `fireworks` | `FIREWORKS_API_KEY` |
+| `mistral` | `MISTRAL_API_KEY` |
+| `moonshotai` | `MOONSHOT_API_KEY`, `MOONSHOTAI_API_KEY` |
+| `cerebras` | `CEREBRAS_API_KEY` |
+| `amazon-bedrock` (alias `bedrock`) | `AWS_BEARER_TOKEN_BEDROCK` (bearer auth), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (SigV4 IAM auth) |
+| Custom (`whip.provider`) | `INFERENCE_API_KEY` (and any env var named by `whip.provider.apiKeyEnv`) |
+
+### Pi model routing (`harness: "pi"`)
+
+`pi` resolves each model spec independently so `ensemble` and `verifyModel` can mix providers in a single review:
+
+- **Custom provider panel (`whip` block):** if a model matches `whip.models` or uses `<whip.provider.name>:<model>` / `<whip.provider.name>/<model>`, Pi routes it to `whip.provider.baseUrl` using `whip.provider.apiKeyEnv`.
+- **Built-in providers (`provider:model` or `provider/model`):** routes directly to `anthropic`, `openai`, `google` (alias `gemini`), `openrouter`, `xai`, `amazon-bedrock` (alias `bedrock`), etc. using that provider's forwarded API key.
+- **Plain model IDs (e.g. `claude-sonnet-4-6`, `gpt-5.4`):** matched against built-in providers first, falling back to `whip.provider` when configured.
 
 Resolution is **best-effort**: loupe forwards whatever keys the chain can supply
 and does not hard-fail on a missing one — a locally-logged-in harness self-auths,

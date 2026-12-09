@@ -6,7 +6,7 @@
 2. Filters the files to each reviewer's scope (subdir + globs).
 3. Builds a system prompt (reviewer guidance + reasoning + tool directive +
    JSON output contract) and a user prompt (PR metadata + conventions + diff).
-4. Runs a harness (an agent CLI) to produce findings as JSON.
+4. Runs a harness (the built-in in-process `pi` loop or an agent CLI) to produce findings as JSON.
 5. Validates each finding's `path:line` against the diff — off-diff findings
    degrade to summary notes so a bad line never rejects the review.
 6. Posts inline findings in an empty-body review and creates or updates one
@@ -19,13 +19,12 @@
 bun install
 ```
 
-Requires [Bun](https://bun.sh) 1.4.5 and a harness CLI on `PATH` (default:
-[whip](https://github.com/context-labs/whip); also `claude`, `codex`).
+Requires [Bun](https://bun.sh) 1.4.5. The built-in `pi` harness runs in-process with no external CLI install; CLI harnesses (`whip`, `claude`, `codex`; default: [whip](https://github.com/context-labs/whip)) must be installed on `PATH`.
 
 ## Run a review locally
 
 ```bash
-# defaults: whip harness, moonshotai/kimi-k3.1-pro, harness-default reasoning effort, agentic
+# defaults: whip harness, model precedence (flag/input -> config model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro), harness-default reasoning effort, agentic
 bun run packages/action/src/cli.ts review owner/repo#123
 
 # PR URL also works
@@ -160,11 +159,11 @@ Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs
 
 | Flag                                     | Default                                         | Purpose                                                                                         |
 | ---------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `-H, --harness <name>`                   | `whip`                                          | Agent CLI: `whip`, `claude`, `codex`.                                                           |
-| `-m, --model <name>`                     | `moonshotai/kimi-k3.1-pro`                      | Model id passed to the harness.                                                                 |
+| `-H, --harness <name>`                   | `whip`                                          | Harness: `whip`, `pi` (in-process, no CLI install), `claude`, `codex`.                          |
+| `-m, --model <name>`                     | `whip.defaultModel` → `whip.models[0]` → `moonshotai/kimi-k3.1-pro` | Model id passed to the harness (overrides top-level/reviewer `model` in `.loupe.json`; with `pi`, supports `provider:model` or `provider/model`). |
 | `-r, --reasoning <level>`                | harness default                                 | `low` \| `medium` \| `high`, passed to the harness natively.                                    |
 | `--prior-comments <policy>`              | `resolve`                                       | Prior inline comments on re-review: `resolve` \| `delete` \| `keep`.                            |
-| `--max-turns <n>`                        | `10` (`20` for `fix`)                           | Cap on the agentic tool loop (`10` for review/eval, `20` for `fix`).                            |
+| `--max-turns <n>`                        | `20` agentic (`10` headless)                    | Cap on the agentic tool loop (default `20` for `whip`/`pi` and `fix`; `10` headless safety cap). |
 | `--max-comments <n>`                     | `10`                                            | Max inline comments per review; extras are ranked by severity into a collapsed summary section. |
 | `--no-agentic`                           | (agentic on)                                    | Review one-shot from the diff, no tool use.                                                     |
 | `--profile <name>`                       | `chill`                                         | Noise: `quiet` \| `chill` \| `assertive`.                                                       |

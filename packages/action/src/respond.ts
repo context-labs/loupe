@@ -525,10 +525,13 @@ async function runFix(
   git(cwd, ["checkout", "-B", headRef, originalHead]);
 
   const harness = getHarness(config.harnessName);
-  const env = await resolveCredentials(
-    harness.credentialKeys,
-    config.providers,
-  );
+  const customApiKeyEnv =
+    harness.name === "pi" ? config.whipConfig?.provider.apiKeyEnv : undefined;
+  const credentialKeys =
+    customApiKeyEnv && !harness.credentialKeys.includes(customApiKeyEnv)
+      ? [...harness.credentialKeys, customApiKeyEnv]
+      : harness.credentialKeys;
+  const env = await resolveCredentials(credentialKeys, config.providers);
   const pull = await fetchPullContext(octokit, ref);
   const diffPath = writeDiffFile(pull.files, logger);
   let verifyNote = "";
@@ -541,6 +544,8 @@ async function runFix(
         : buildFixUserPrompt(instruction, pull.files, { diffPath }),
       model: config.model,
       agentic: true,
+      readOnly: false,
+      allowedReadPaths: [diffPath],
       workdir: cwd,
       env,
       whipConfig: config.whipConfig,
@@ -580,6 +585,8 @@ async function runFix(
           ].join("\n\n"),
           model: config.model,
           agentic: true,
+          readOnly: false,
+          allowedReadPaths: [diffPath],
           workdir: cwd,
           env,
           whipConfig: config.whipConfig,
@@ -1043,10 +1050,13 @@ export async function handleComment(
   let headlessWorkdir: string | undefined;
   try {
     const harness = getHarness(config.harnessName);
-    const env = await resolveCredentials(
-      harness.credentialKeys,
-      config.providers,
-    );
+    const customApiKeyEnv =
+      harness.name === "pi" ? config.whipConfig?.provider.apiKeyEnv : undefined;
+    const credentialKeys =
+      customApiKeyEnv && !harness.credentialKeys.includes(customApiKeyEnv)
+        ? [...harness.credentialKeys, customApiKeyEnv]
+        : harness.credentialKeys;
+    const env = await resolveCredentials(credentialKeys, config.providers);
     const pull = await fetchPullContext(octokit, ref);
     const agenticChat = checkoutPrHeadForRead(
       config.workdir,
@@ -1066,6 +1076,7 @@ export async function handleComment(
       }),
       model: config.model,
       agentic: agenticChat,
+      allowedReadPaths: chatDiffPath ? [chatDiffPath] : undefined,
       workdir: chatWorkdir,
       env,
       whipConfig: config.whipConfig,

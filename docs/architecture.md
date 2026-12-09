@@ -8,8 +8,8 @@ Bun monorepo, `workspace:*` packages. Tooling: oxlint (type-aware), oxfmt,
 ```
 packages/
 ├─ credentials/  provider chain (env → dotenv → infisical → custom)
-├─ harness/      the agent CLI abstraction + adapters (whip, claude, codex)
-├─ logger/       winston structured logging + opt-in OTLP export
+├─ harness/      harness abstraction + built-in in-process pi loop (`pi.ts`, `pi-tools.ts`) + CLI adapters (whip, claude, codex)
+├─ logger/       zero-dependency structured logging + opt-in OTLP export
 ├─ core/         the review engine (no CLI/Action concerns)
 └─ action/       CLI + GitHub Action entry, config, reviewer-profile loading
 ```

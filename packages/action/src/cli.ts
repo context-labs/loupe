@@ -38,6 +38,7 @@ import {
   type ReviewerFindings,
   type Severity,
 } from "@loupe/core";
+import type { Harness } from "@loupe/harness";
 import { createRootLogger, shutdownLogger, type Logger } from "@loupe/logger";
 import { Command } from "commander";
 import { z } from "zod";
@@ -322,7 +323,11 @@ program
         const settings = opts.config ? loadSettings(opts.config) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
-          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+          opts.model ??
+          settings.model ??
+          settings.whip?.defaultModel ??
+          settings.whip?.models[0] ??
+          "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
@@ -400,6 +405,7 @@ program
             try {
               const result = await reviewPullRequest({
                 ...base,
+                harnessName: opts.harness ?? r.harness ?? base.harnessName,
                 reviewerName: r.name,
                 guidance: r.guidance,
                 include: r.include,
@@ -666,7 +672,11 @@ program
 
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
-          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+          opts.model ??
+          settings.model ??
+          settings.whip?.defaultModel ??
+          settings.whip?.models[0] ??
+          "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
@@ -713,11 +723,22 @@ program
           env: opts.infisicalEnv,
           projectId: opts.infisicalProject,
         });
-        const { harness, harnessEnv } = await resolveHarness({
-          harnessName,
-          providers,
-          logger,
-        });
+        const resolvedHarnesses = new Map<
+          string,
+          { harness: Harness; harnessEnv: Record<string, string> }
+        >();
+        const getResolvedHarness = async (name: string) => {
+          const cached = resolvedHarnesses.get(name);
+          if (cached) return cached;
+          const resolved = await resolveHarness({
+            harnessName: name,
+            providers,
+            whipConfig: settings.whip,
+            logger,
+          });
+          resolvedHarnesses.set(name, resolved);
+          return resolved;
+        };
 
         type LocalSpec = {
           readonly label: string;
@@ -737,13 +758,17 @@ program
             }
           }
           for (const r of reviewers) {
+            const reviewerHarnessName =
+              opts.harness ?? r.harness ?? harnessName;
+            const { harness: rHarness, harnessEnv: rHarnessEnv } =
+              await getResolvedHarness(reviewerHarnessName);
             specs.push({
               label: r.name,
               run: () =>
                 produceLocalReview({
                   diff,
-                  harness,
-                  harnessEnv,
+                  harness: rHarness,
+                  harnessEnv: rHarnessEnv,
                   workdir: opts.workdir,
                   whipConfig: settings.whip,
                   conventionPaths,
@@ -789,6 +814,7 @@ program
               `No .loupe.json found for --reviewer "${opts.reviewer}". Pass --config <path>.`,
             );
           }
+          const { harness, harnessEnv } = await getResolvedHarness(harnessName);
           specs.push({
             label: "default",
             run: () =>
@@ -797,6 +823,7 @@ program
                 harness,
                 harnessEnv,
                 workdir: opts.workdir,
+                whipConfig: settings.whip,
                 conventionPaths,
                 dirs,
                 agentic: opts.agentic,
@@ -1221,6 +1248,7 @@ program
           const { harness, harnessEnv } = await resolveHarness({
             harnessName,
             providers,
+            whipConfig: settings.whip,
             logger,
           });
           const verifyOverride =
@@ -1450,7 +1478,11 @@ program
         const settings = configPath ? loadSettings(configPath) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
-          opts.model ?? settings.model ?? "moonshotai/kimi-k3.1-pro";
+          opts.model ??
+          settings.model ??
+          settings.whip?.defaultModel ??
+          settings.whip?.models[0] ??
+          "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
@@ -1463,6 +1495,7 @@ program
         const { harness, harnessEnv } = await resolveHarness({
           harnessName,
           providers,
+          whipConfig: settings.whip,
           logger,
         });
 

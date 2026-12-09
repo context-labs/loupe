@@ -17,11 +17,12 @@ GitHub Action, and the maintainer architecture reference.
   source, a migration-risk reviewer reads the SQL, a security reviewer reads the
   auth code. Each posts its own labeled review, and a reviewer whose globs match
   nothing stays quiet.
-- **Any harness, any model — your choice, not the vendor's.** loupe drives the
-  agent CLI you already use — [whip](https://github.com/context-labs/whip),
-  Claude, Codex — as a subprocess, and any model those can reach. Pick the
+- **Any harness, any model: your choice, not the vendor's.** loupe runs either
+  its built-in in-process `pi` harness (multi-provider, no external CLI install)
+  or an agent CLI subprocess ([whip](https://github.com/context-labs/whip),
+  Claude, Codex), and any model those can reach. Pick the
   harness, model, and effort _per reviewer_. Hosted reviewers like Bugbot lock
-  you to their backend and their model; loupe doesn't — point it at a frontier
+  you to their backend and their model; loupe doesn't: point it at a frontier
   closed model, a fast open one, or a whole panel of them.
 - **Local and CI are the same engine.** The exact review that runs in the GitHub
   Action runs from your terminal with one command — `--dry-run` to preview
@@ -43,7 +44,7 @@ pull_request event  (or `loupe review` locally, or an @loupe comment)
        │                  parse + validate findings against the diff →
        │                  POST /pulls/{n}/reviews (inline comments, empty body)
        │                  POST/PATCH /issues/{n}/comments (persistent summary)
-       ├─ @loupe/harness  the agent CLI as a subprocess (whip, claude, codex, …)
+       ├─ @loupe/harness  in-process pi agent or CLI subprocess (whip, claude, codex)
        └─ @loupe/credentials  provider chain: env → dotenv → infisical → your own
 ```
 
@@ -67,7 +68,7 @@ ANTHROPIC_API_KEY=sk-... \
 
 Token comes from `--token`, else `GITHUB_TOKEN`, else `gh auth token`.
 
-Key flags (defaults in parens): `--harness` (whip), `--model` (moonshotai/kimi-k3.1-pro),
+Key flags (defaults in parens): `--harness` (whip), `--model` (flag/input -> config `model` -> `whip.defaultModel` -> `whip.models[0]` -> `moonshotai/kimi-k3.1-pro`),
 `--reasoning low|medium|high` (harness default; passed natively), `--profile quiet|chill|assertive` (chill),
 `--config <path>` (focused reviewers), `--reviewer <name>` (run just one),
 `--prompt-file <path>` (custom guidance), `--dir` (subdir scope), `--ensemble`
@@ -107,8 +108,8 @@ review (`🔍 loupe · migrations`). A reviewer whose globs match nothing is ski
 }
 ```
 
-Per-reviewer keys: `prompt`/`promptFile`, `include`/`exclude`, `model`,
-`reasoning`, `profile`, `agentic`, `verify`, `ensemble`, `skills`,
+Per-reviewer keys: `harness`, `prompt`/`promptFile`, `include`/`exclude`,
+`model`, `reasoning`, `profile`, `agentic`, `verify`, `ensemble`, `skills`,
 `pathInstructions`. Top-level `skills` apply to every reviewer.
 
 ### Top-level config — keep review policy out of the workflow

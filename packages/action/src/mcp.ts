@@ -27,7 +27,7 @@ import {
   type ScorecardReport,
 } from "@loupe/core";
 import type { CredentialProvider } from "@loupe/credentials";
-import type { Harness } from "@loupe/harness";
+import type { Harness, WhipConfig } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
 import { z } from "zod";
@@ -114,6 +114,7 @@ export type LoupeMcpDeps = {
   readonly resolveHarness?: (input: {
     readonly harnessName: string;
     readonly providers: readonly CredentialProvider[];
+    readonly whipConfig?: WhipConfig;
     readonly logger: Logger;
   }) => Promise<{ harness: Harness; harnessEnv: Record<string, string> }>;
   readonly runLocalReview?: (req: LocalReviewRequest) => Promise<ReviewResult>;
@@ -589,10 +590,15 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): LoupeMcpServer {
       });
     }
 
-    const harnessName = input.harness ?? settings.harness ?? DEFAULT_HARNESS;
+    const harnessName =
+      input.harness ??
+      reviewerProfile?.harness ??
+      settings.harness ??
+      DEFAULT_HARNESS;
     const { harness, harnessEnv } = await resolveHarnessFn({
       harnessName,
       providers: resolveProviders("env,dotenv"),
+      whipConfig: settings.whip,
       logger,
     });
 
@@ -614,6 +620,8 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): LoupeMcpServer {
         input.model ??
         reviewerProfile?.model ??
         settings.model ??
+        settings.whip?.defaultModel ??
+        settings.whip?.models[0] ??
         DEFAULT_MODEL,
       reasoning:
         input.reasoning ?? reviewerProfile?.reasoning ?? settings.reasoning,

@@ -37,12 +37,14 @@ For every reviewer (or the single default review), the summary gets one section
 Output is **bounded**: tool args/results and reply blobs are truncated, reasoning
 is head-only, each reviewer section and the whole file have a character cap. The
 step summary is free of unbounded dumps; "full detail is in the job logs" is
-real, because the harness's raw stderr/stdout and structured events are still
-logged as before.
+accurate for CLI harnesses, whose raw stderr/stdout and structured events are
+logged as before; Pi's in-process logger records bounded tool arguments and
+300-character tool-result previews rather than full reasoning or reply text.
 
-Known **secrets don't leak**: the harness hands the resolved credential values
-(e.g. `ANTHROPIC_API_KEY`) to the subprocess via its env, and those exact values
-are scrubbed (`[REDACTED]`) from any reasoning delta, tool arg/result or reply
+Known **secrets don't leak**: CLI harnesses pass resolved credential values
+(e.g. `ANTHROPIC_API_KEY`) to the subprocess via its env, while the built-in
+`pi` harness passes them directly in-process. In both cases, those exact values
+are scrubbed (`[REDACTED]`) from any reasoning delta, tool arg/result, or reply
 text before it reaches the summary. Values shorter than the noise floor are left
 alone, so nothing important is needlessly removed.
 
@@ -50,14 +52,15 @@ Escaping keeps the summary valid Markdown even when a tool returns backticks,
 angles, or hashes: blob content is placed in fenced blocks and backticks are
 escaped so they cannot close an unrelated fence.
 
-### Non-Whip harnesses
+### Harnesses without detailed traces
 
-The reasoning/tool transcript comes from **whip's** structured NDJSON event log.
-If a reviewer runs a different harness (`claude`, `codex`), that log doesn't
-exist, so its section carries no per-step detail — instead it states **explicitly
-that detailed reasoning and per-tool traces are Whip-only** and that the reviewer
-ran the non-whip harness by name, so the note is never mistaken for a run that
-silently produced nothing. The final `done`/`error` result still renders.
+The reasoning/tool transcript comes from **whip's** structured NDJSON event log
+or **pi's** in-process agent event stream. If a reviewer runs a different
+harness (`claude`, `codex`), that stream doesn't exist, so its section carries
+no per-step detail; instead it states **explicitly that detailed reasoning and
+per-tool traces are available only for Whip and Pi** and names the harness that
+ran, so the note is never mistaken for a run that silently produced nothing. The
+final `done`/`error` result still renders.
 
 ## When it runs
 

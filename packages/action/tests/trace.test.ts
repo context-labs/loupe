@@ -191,14 +191,18 @@ describe("renderTraceSection", () => {
     );
   });
 
-  it("adds a Whip-only note for a non-whip harness", () => {
+  it("adds a Whip/Pi-only note for harnesses without detailed traces", () => {
     const md = renderTraceSection(
       "x",
       [{ type: "done", text: "[]" } as HarnessTraceEvent],
       { harness: "claude" },
     );
     expect(md).toContain("`claude` · 0 inspections");
-    expect(md).toContain("available only for Whip");
+    expect(md).toContain("available only for Whip and Pi");
+
+    const piMd = renderTraceSection("x", sample(), { harness: "pi" });
+    expect(piMd).toContain("`pi` · `moonshotai/kimi-k3.1-pro` · 1 inspection");
+    expect(piMd).not.toContain("available only for Whip and Pi");
   });
 });
 

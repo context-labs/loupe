@@ -1478,7 +1478,9 @@ async function produceReviewCore(input: {
   // list when only some are being reassessed. Headless reviews (and agentic
   // with no checkout) inline only the files under review.
   const treeMode = agentic && hasCheckout;
-  const everystateAvailable = hasCheckout && hasEverystate();
+  const hasShell = req.harness.capabilities?.shell !== false;
+  const hasSubagents = req.harness.capabilities?.subagents !== false;
+  const everystateAvailable = hasCheckout && hasShell && hasEverystate();
   const promptOpts = {
     guidance: req.guidance,
     reasoning: req.reasoning,
@@ -1486,6 +1488,7 @@ async function produceReviewCore(input: {
     skills,
     procedure: req.procedure,
     conventions: conventions.text,
+    subagents: hasSubagents,
     everystateAvailable,
   };
   const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
@@ -1661,6 +1664,7 @@ async function produceReviewCore(input: {
           ...commonPrompt,
           files: scopedFiles,
           diffPath,
+          shell: hasShell,
           cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
           callSites,
           formalSpecs,
@@ -1720,6 +1724,7 @@ async function produceReviewCore(input: {
               userPrompt: useAgentic ? agenticUserPrompt : headlessUserPrompt,
               model,
               agentic: useAgentic,
+              allowedReadPaths: useAgentic && diffPath ? [diffPath] : undefined,
               workdir: harnessCwd,
               env: req.harnessEnv,
               whipConfig: req.whipConfig,
@@ -1775,11 +1780,13 @@ async function produceReviewCore(input: {
       counts.salvagedFindings += salvaged.length;
       counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
       const validated = validateFindings(inScope, files);
-      // Headless runs cannot execute repro commands against the tree; never
-      // surface model-fabricated proof blocks from a diff-only pass.
-      const sanitizedInline = ranAgentic
-        ? validated.inline
-        : validated.inline.map(({ proof: _proof, ...rest }) => rest);
+      const hasShell = req.harness.capabilities?.shell !== false;
+      // Headless or no-shell runs cannot execute repro commands against the tree;
+      // never surface model-fabricated proof blocks from those passes.
+      const sanitizedInline =
+        ranAgentic && hasShell
+          ? validated.inline
+          : validated.inline.map(({ proof: _proof, ...rest }) => rest);
       const inline = sanitizedInline.filter((f) => keep.has(f.severity));
       counts.profileDropped += sanitizedInline.length - inline.length;
       return {
@@ -2137,6 +2144,7 @@ async function verifyInline(
   // headless one can only guess and (per its directive) drops them, losing true
   // positives. The checkout is the only thing agentic verify actually needs.
   const verifyAgentic = hasCheckout;
+  const hasShell = req.harness.capabilities?.shell !== false;
   const verifyModel = req.verifyModel ?? req.model;
   const verifyReasoning = req.verifyReasoning ?? req.reasoning;
   const totalCount = findings.length + concerns.length;
@@ -2146,11 +2154,13 @@ async function verifyInline(
         req.harness.review({
           systemPrompt: buildVerifySystemPrompt({
             agentic: verifyAgentic,
+            shell: hasShell,
             everystateAvailable: opts.everystateAvailable,
           }),
           userPrompt: buildVerifyUserPrompt(findings, files, {
             cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
             diffPath: verifyAgentic ? opts.diffPath : undefined,
+            shell: hasShell,
             typeCheck: opts.typeCheck,
             formalVerification: opts.formalVerification,
             precedents: opts.precedents,
@@ -2159,6 +2169,8 @@ async function verifyInline(
           }),
           model: verifyModel,
           agentic: verifyAgentic,
+          allowedReadPaths:
+            verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
           workdir: harnessCwd,
           env: req.harnessEnv,
           whipConfig: req.whipConfig,
@@ -2218,7 +2230,7 @@ async function verifyInline(
           });
           updated = { ...updated, severity: nextSeverity };
         }
-        if (verifyAgentic && v?.proof !== undefined) {
+        if (verifyAgentic && hasShell && v?.proof !== undefined) {
           attachedProofs++;
           updated = { ...updated, proof: v.proof };
         }

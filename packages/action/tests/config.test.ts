@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { asMaxComments, resolveEventContext } from "../src/config";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { asMaxComments, loadConfig, resolveEventContext } from "../src/config";
 
 describe("asMaxComments env parsing", () => {
   it("parses a valid positive integer", () => {
@@ -94,5 +98,49 @@ describe("resolveEventContext (workflow_dispatch chat runner)", () => {
       eventName: "workflow_dispatch",
       eventPath: "/github/workflow/event.json",
     });
+  });
+});
+
+describe("loadConfig default model with whip provider", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("falls back to whip.defaultModel and whip.models[0] before the global default model", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-whip-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          harness: "pi",
+          whip: {
+            provider: {
+              name: "custom-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3"],
+            defaultModel: "zai/glm-5.3",
+          },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_ALLOWED_PROVIDER_HOSTS", "gw.example.com");
+      vi.stubEnv("LOUPE_MODEL", "");
+      vi.stubEnv("LOUPE_HARNESS", "");
+
+      const cfg = loadConfig();
+      expect(cfg.harnessName).toBe("pi");
+      expect(cfg.model).toBe("zai/glm-5.3");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

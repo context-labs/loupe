@@ -2362,4 +2362,54 @@ describe("combined summary handling for in-progress Running rows", () => {
       blockerPlusRunning.indexOf("| **code** |"),
     );
   });
+
+  it("strips primary and verifier proof blocks and omits verify proof hint when the harness has no shell capability", async () => {
+    const api = fakeOctokit({});
+    const { harness, contexts } = fakeHarness({
+      agentic: JSON.stringify({
+        summary: "Reviewed",
+        findings: [
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "blocker",
+            body: "Unhandled null pointer",
+            proof: {
+              command: "bun test primary-fabricated.test.ts",
+              output: "FAIL: fabricated",
+            },
+          },
+        ],
+        highlights: [],
+      }),
+      verify: JSON.stringify({
+        verdicts: [
+          {
+            index: 0,
+            real: true,
+            reason: "Confirmed by code inspection",
+            proof: {
+              command: "bun test svc/a.test.ts",
+              output: "FAIL: TypeError",
+            },
+          },
+        ],
+      }),
+    });
+    const noShellHarness = {
+      ...harness,
+      capabilities: { shell: false },
+    };
+
+    await runReview(request(api, noShellHarness, checkout(), { verify: true }));
+    const postedComments =
+      api.pulls.createReview.mock.calls[0]?.[0]?.comments ?? [];
+    expect(postedComments).toHaveLength(1);
+    expect(postedComments[0]?.body).toContain("Unhandled null pointer");
+    expect(postedComments[0]?.body).not.toContain("Verified repro");
+    expect(postedComments[0]?.body).not.toContain("primary-fabricated.test.ts");
+    expect(postedComments[0]?.body).not.toContain("bun test svc/a.test.ts");
+    const verifyCtx = contexts.find((c) => c.phase === "verify");
+    expect(verifyCtx?.userPrompt).not.toContain('attach "proof"');
+  });
 });

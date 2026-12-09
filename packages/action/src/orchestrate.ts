@@ -468,6 +468,7 @@ export async function runReviews(
         onlyTitlePatterns: r.onlyTitlePatterns,
         input: {
           ...base,
+          harnessName: r.harness ?? config.harnessName,
           dirs: r.dirs ?? base.dirs,
           reviewerName: r.name,
           guidance: r.guidance,
@@ -853,7 +854,7 @@ export async function runReviews(
       index,
       label: entry.label,
       input: entry.input,
-      collector: createTraceCollector(entry.label, config.harnessName),
+      collector: createTraceCollector(entry.label, entry.input.harnessName),
     }))
     .filter(({ index }) => !preSkippedOutcomes.has(index));
 

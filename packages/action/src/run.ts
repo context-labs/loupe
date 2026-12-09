@@ -88,6 +88,7 @@ export type RunInput = {
 export async function resolveHarness(input: {
   readonly harnessName: string;
   readonly providers: readonly CredentialProvider[];
+  readonly whipConfig?: WhipConfig;
   readonly logger: Logger;
 }): Promise<{
   harness: Harness;
@@ -98,15 +99,18 @@ export async function resolveHarness(input: {
   if (!(await harness.available())) {
     throw new Error(`Harness "${harness.name}" CLI is not installed.`);
   }
+  const customApiKeyEnv =
+    harness.name === "pi" ? input.whipConfig?.provider.apiKeyEnv : undefined;
+  const credentialKeys =
+    customApiKeyEnv && !harness.credentialKeys.includes(customApiKeyEnv)
+      ? [...harness.credentialKeys, customApiKeyEnv]
+      : harness.credentialKeys;
   // Best-effort: forward whatever credential keys the providers can supply.
-  // We don't hard-fail on a missing key — harnesses often self-authenticate
+  // We don't hard-fail on a missing key: harnesses often self-authenticate
   // from a local login (whip via ~/.whip, claude via its own login). If a key
   // is genuinely required and absent, the harness surfaces its own auth error.
-  const harnessEnv = await resolveCredentials(
-    harness.credentialKeys,
-    input.providers,
-  );
-  const missing = harness.credentialKeys.filter((k) => !(k in harnessEnv));
+  const harnessEnv = await resolveCredentials(credentialKeys, input.providers);
+  const missing = credentialKeys.filter((k) => !(k in harnessEnv));
   logger.debug("Harness ready", {
     harness: harness.name,
     forwardedKeys: Object.keys(harnessEnv),
