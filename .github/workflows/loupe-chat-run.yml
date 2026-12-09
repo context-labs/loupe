@@ -295,7 +295,7 @@ jobs:
           sudo -k
       - name: Respond
         continue-on-error: true
-        uses: context-labs/loupe@3769fcff65da6f105dd92203ebd19044363b3c5f # v0.21.0
+        uses: context-labs/loupe@def0d5260027ded2b7dbac3e03f298ecc543c871 # v0.22.0
         with:
           config: .loupe/config.json
         env:
