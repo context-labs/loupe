@@ -333,4 +333,34 @@ describe("review procedure and call sites", () => {
     expect(p).toContain("<untrusted-repo-docs>");
     expect(p).toContain("Lease renewal uses monotonic clock.");
   });
+
+  it("tailors agentic and verify prompts when subagents or shell execution are unavailable", () => {
+    const sys = buildSystemPrompt({
+      agentic: true,
+      subagents: false,
+      everystateAvailable: false,
+    });
+    expect(sys).toContain("Call independent read-only tools in parallel");
+    expect(sys).not.toContain("Use subagents");
+    expect(sys).not.toContain("everystate");
+
+    const usr = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/loupe-diff-123/pr.diff",
+      shell: false,
+    });
+    expect(usr).toContain("using grep_files and read_file");
+    expect(usr).not.toContain("grep/sed");
+
+    const verifySys = buildVerifySystemPrompt({
+      agentic: true,
+      shell: false,
+      everystateAvailable: true,
+    });
+    expect(verifySys).toContain("You HAVE repository access");
+    expect(verifySys).not.toContain("everystate");
+    expect(verifySys).not.toContain('"proof"');
+  });
 });

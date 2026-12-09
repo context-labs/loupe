@@ -811,4 +811,87 @@ describe("piHarness in-process loop", () => {
     expect((rateErr as HarnessError).kind).toBe("rate-limit");
     expect((rateErr as HarnessError).message).not.toContain(secret);
   });
+
+  it("allows read_file and grep_files on explicitly allowlisted external diff files while keeping writes and other paths jailed", async () => {
+    const workdir = makeTempDir("loupe-pi-allow-work-");
+    const externalDir = makeTempDir("loupe-pi-allow-diff-");
+    const diffPath = join(externalDir, "pr.diff");
+    const siblingSecret = join(externalDir, "other.txt");
+    writeFileSync(
+      diffPath,
+      ["### src/app.ts", "@@ -1,1 +1,2 @@", "+export const ok = true;"].join(
+        "\n",
+      ),
+      "utf8",
+    );
+    writeFileSync(siblingSecret, "do not read\n", "utf8");
+
+    expect(piHarness().capabilities).toEqual({
+      shell: false,
+      subagents: false,
+    });
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: false,
+      allowedReadPaths: [diffPath],
+    });
+    const findTool = (name: string) => {
+      const tool = tools.find((t) => t.name === name);
+      if (!tool) throw new Error(`Missing tool ${name}`);
+      return tool;
+    };
+    const readTool = findTool("read_file");
+    const grepTool = findTool("grep_files");
+    const findToolEntry = findTool("find_files");
+    const writeTool = findTool("write_file");
+    const editTool = findTool("edit_file");
+
+    const readRes = await readTool.execute("r-diff", { path: diffPath });
+    expect(readRes.details).toBeUndefined();
+    const readText =
+      readRes.content[0]?.type === "text" ? readRes.content[0].text : "";
+    expect(readText).toContain("File: pr.diff (lines 1-3 of 3)");
+    expect(readText).toContain("export const ok = true;");
+
+    const grepRes = await grepTool.execute("g-diff", {
+      pattern: "### src/app\\.ts",
+      path: diffPath,
+    });
+    const grepText =
+      grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+    expect(grepText).toContain("pr.diff:1:### src/app.ts");
+
+    // Unlisted sibling file in the same external temp dir remains blocked.
+    const siblingRes = await readTool.execute("r-sib", { path: siblingSecret });
+    const siblingText =
+      siblingRes.content[0]?.type === "text" ? siblingRes.content[0].text : "";
+    expect(siblingText).toContain("escapes workdir");
+
+    // Parent directory listing and write/edit against the allowlisted diff file stay blocked.
+    const findRes = await findToolEntry.execute("f-diff", {
+      path: externalDir,
+    });
+    const findText =
+      findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+    expect(findText).toContain("escapes workdir");
+
+    const writeRes = await writeTool.execute("w-diff", {
+      path: diffPath,
+      content: "mutated",
+    });
+    const writeText =
+      writeRes.content[0]?.type === "text" ? writeRes.content[0].text : "";
+    expect(writeText).toContain("escapes workdir");
+
+    const editRes = await editTool.execute("e-diff", {
+      path: diffPath,
+      oldText: "ok = true",
+      newText: "ok = false",
+    });
+    const editText =
+      editRes.content[0]?.type === "text" ? editRes.content[0].text : "";
+    expect(editText).toContain("escapes workdir");
+  });
 });

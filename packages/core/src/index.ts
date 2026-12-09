@@ -1478,7 +1478,9 @@ async function produceReviewCore(input: {
   // list when only some are being reassessed. Headless reviews (and agentic
   // with no checkout) inline only the files under review.
   const treeMode = agentic && hasCheckout;
-  const everystateAvailable = hasCheckout && hasEverystate();
+  const hasShell = req.harness.capabilities?.shell !== false;
+  const hasSubagents = req.harness.capabilities?.subagents !== false;
+  const everystateAvailable = hasCheckout && hasShell && hasEverystate();
   const promptOpts = {
     guidance: req.guidance,
     reasoning: req.reasoning,
@@ -1486,6 +1488,7 @@ async function produceReviewCore(input: {
     skills,
     procedure: req.procedure,
     conventions: conventions.text,
+    subagents: hasSubagents,
     everystateAvailable,
   };
   const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
@@ -1661,6 +1664,7 @@ async function produceReviewCore(input: {
           ...commonPrompt,
           files: scopedFiles,
           diffPath,
+          shell: hasShell,
           cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
           callSites,
           formalSpecs,
@@ -1720,6 +1724,7 @@ async function produceReviewCore(input: {
               userPrompt: useAgentic ? agenticUserPrompt : headlessUserPrompt,
               model,
               agentic: useAgentic,
+              allowedReadPaths: useAgentic && diffPath ? [diffPath] : undefined,
               workdir: harnessCwd,
               env: req.harnessEnv,
               whipConfig: req.whipConfig,
@@ -2137,6 +2142,7 @@ async function verifyInline(
   // headless one can only guess and (per its directive) drops them, losing true
   // positives. The checkout is the only thing agentic verify actually needs.
   const verifyAgentic = hasCheckout;
+  const hasShell = req.harness.capabilities?.shell !== false;
   const verifyModel = req.verifyModel ?? req.model;
   const verifyReasoning = req.verifyReasoning ?? req.reasoning;
   const totalCount = findings.length + concerns.length;
@@ -2146,6 +2152,7 @@ async function verifyInline(
         req.harness.review({
           systemPrompt: buildVerifySystemPrompt({
             agentic: verifyAgentic,
+            shell: hasShell,
             everystateAvailable: opts.everystateAvailable,
           }),
           userPrompt: buildVerifyUserPrompt(findings, files, {
@@ -2159,6 +2166,8 @@ async function verifyInline(
           }),
           model: verifyModel,
           agentic: verifyAgentic,
+          allowedReadPaths:
+            verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
           workdir: harnessCwd,
           env: req.harnessEnv,
           whipConfig: req.whipConfig,
