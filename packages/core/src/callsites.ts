@@ -688,6 +688,7 @@ type ParsedTsJsFile = {
   readonly lineStarts: readonly number[];
   readonly importLines: ReadonlySet<number>;
   readonly importedNames: ReadonlySet<string>;
+  readonly localToExported: ReadonlyMap<string, ReadonlySet<string>>;
   readonly enclosingFns: readonly EnclosingSpan[];
 };
 
@@ -722,22 +723,86 @@ function isDynamicImportExpression(node: unknown): boolean {
   return false;
 }
 
+function addLocalAlias(
+  map: Map<string, Set<string>>,
+  localName: string,
+  exportedName: string,
+): void {
+  if (!localName || !exportedName || localName === exportedName) return;
+  let set = map.get(localName);
+  if (!set) {
+    set = new Set<string>();
+    map.set(localName, set);
+  }
+  set.add(exportedName);
+}
+
+function collectObjectPatternAliases(
+  pattern: VariableDeclarator["id"],
+  outNames: Set<string>,
+  localToExported: Map<string, Set<string>>,
+): void {
+  if (pattern.type !== "ObjectPattern") return;
+  for (const prop of pattern.properties) {
+    if (
+      prop.type === "Property" &&
+      !prop.computed &&
+      (prop.key.type === "Identifier" || prop.key.type === "Literal")
+    ) {
+      const keyName = moduleExportName(prop.key);
+      if (!keyName) continue;
+      outNames.add(keyName);
+      if (prop.value.type === "Identifier") {
+        addLocalAlias(localToExported, prop.value.name, keyName);
+      } else if (
+        prop.value.type === "AssignmentPattern" &&
+        prop.value.left.type === "Identifier"
+      ) {
+        addLocalAlias(localToExported, prop.value.left.name, keyName);
+      }
+    }
+  }
+}
+
 function collectNamespaceMembers(
   node: AstNode,
-  namespace: string,
-  out: Set<string>,
+  namespaces: ReadonlySet<string>,
+  outNames: Set<string>,
+  localToExported: Map<string, Set<string>>,
 ): void {
+  if (namespaces.size === 0) return;
   if (
     node.type === "MemberExpression" &&
     !node["computed"] &&
     isAstNode(node["object"]) &&
     node["object"].type === "Identifier" &&
-    node["object"]["name"] === namespace &&
+    typeof node["object"]["name"] === "string" &&
+    namespaces.has(node["object"]["name"]) &&
     isAstNode(node["property"]) &&
     node["property"].type === "Identifier" &&
     typeof node["property"]["name"] === "string"
   ) {
-    out.add(node["property"]["name"]);
+    outNames.add(node["property"]["name"]);
+  } else if (
+    node.type === "JSXMemberExpression" &&
+    isAstNode(node["object"]) &&
+    node["object"].type === "JSXIdentifier" &&
+    typeof node["object"]["name"] === "string" &&
+    namespaces.has(node["object"]["name"]) &&
+    isAstNode(node["property"]) &&
+    node["property"].type === "JSXIdentifier" &&
+    typeof node["property"]["name"] === "string"
+  ) {
+    outNames.add(node["property"]["name"]);
+  } else if (node.type === "VariableDeclarator") {
+    const decl = node as unknown as VariableDeclarator;
+    if (
+      decl.id.type === "ObjectPattern" &&
+      decl.init?.type === "Identifier" &&
+      namespaces.has(decl.init.name)
+    ) {
+      collectObjectPatternAliases(decl.id, outNames, localToExported);
+    }
   }
   const keys = visitorKeys[node.type];
   if (!keys) return;
@@ -745,10 +810,12 @@ function collectNamespaceMembers(
     const child = node[key];
     if (Array.isArray(child)) {
       for (const elem of child) {
-        if (isAstNode(elem)) collectNamespaceMembers(elem, namespace, out);
+        if (isAstNode(elem)) {
+          collectNamespaceMembers(elem, namespaces, outNames, localToExported);
+        }
       }
     } else if (isAstNode(child)) {
-      collectNamespaceMembers(child, namespace, out);
+      collectNamespaceMembers(child, namespaces, outNames, localToExported);
     }
   }
 }
@@ -770,23 +837,13 @@ function addLineSpan(
 function collectRequireBindingNames(
   decl: VariableDeclarator,
   out: Set<string>,
+  localToExported: Map<string, Set<string>>,
 ): void {
   const bound: string[] = [];
   collectPatternNames(decl.id, bound);
   for (const n of bound) out.add(n);
 
-  if (decl.id.type === "ObjectPattern") {
-    for (const prop of decl.id.properties) {
-      if (
-        prop.type === "Property" &&
-        !prop.computed &&
-        (prop.key.type === "Identifier" || prop.key.type === "Literal")
-      ) {
-        const keyName = moduleExportName(prop.key);
-        if (keyName) out.add(keyName);
-      }
-    }
-  }
+  collectObjectPatternAliases(decl.id, out, localToExported);
 
   if (
     decl.init &&
@@ -795,6 +852,9 @@ function collectRequireBindingNames(
     decl.init.property.type === "Identifier"
   ) {
     out.add(decl.init.property.name);
+    if (decl.id.type === "Identifier") {
+      addLocalAlias(localToExported, decl.id.name, decl.init.property.name);
+    }
   }
 }
 
@@ -804,19 +864,28 @@ function collectImportInfo(
 ): {
   readonly importLines: Set<number>;
   readonly importedNames: Set<string>;
+  readonly localToExported: Map<string, Set<string>>;
 } {
   const importLines = new Set<number>();
   const importedNames = new Set<string>();
+  const namespaceBindings = new Set<string>();
+  const localToExported = new Map<string, Set<string>>();
 
   for (const stmt of program.body) {
     if (stmt.type === "ImportDeclaration") {
       addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
-      collectImportDeclNames(stmt, importedNames);
+      collectImportDeclNames(
+        stmt,
+        importedNames,
+        namespaceBindings,
+        localToExported,
+      );
     } else if (stmt.type === "TSImportEqualsDeclaration") {
       addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
       const local = (stmt as unknown as AstNode)["id"];
       if (isAstNode(local) && typeof local["name"] === "string") {
         importedNames.add(local["name"]);
+        namespaceBindings.add(local["name"]);
       }
     } else if (stmt.type === "ExportNamedDeclaration" && !stmt.declaration) {
       addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
@@ -857,13 +926,12 @@ function collectImportInfo(
             isRequireExpression(decl.init);
           if (isReq || isDynamic) {
             importCount += 1;
-            collectRequireBindingNames(decl, importedNames);
-            if (isDynamic && decl.id.type === "Identifier") {
-              collectNamespaceMembers(
-                program as unknown as AstNode,
-                decl.id.name,
-                importedNames,
-              );
+            collectRequireBindingNames(decl, importedNames, localToExported);
+            if (
+              decl.id.type === "Identifier" &&
+              decl.init?.type !== "MemberExpression"
+            ) {
+              namespaceBindings.add(decl.id.name);
             }
             addLineSpan(importLines, lineStarts, decl.start, decl.end);
           }
@@ -895,23 +963,34 @@ function collectImportInfo(
   };
 
   visitDynamicOrRequireImports(program as unknown as AstNode);
+  collectNamespaceMembers(
+    program as unknown as AstNode,
+    namespaceBindings,
+    importedNames,
+    localToExported,
+  );
 
-  return { importLines, importedNames };
+  return { importLines, importedNames, localToExported };
 }
 
 function collectImportDeclNames(
   stmt: ImportDeclaration,
   out: Set<string>,
+  namespaceBindings: Set<string>,
+  localToExported: Map<string, Set<string>>,
 ): void {
   for (const spec of stmt.specifiers) {
     if (spec.type === "ImportSpecifier") {
       const imported = moduleExportName(spec.imported);
-      if (imported) out.add(imported);
+      if (imported) {
+        out.add(imported);
+        addLocalAlias(localToExported, spec.local.name, imported);
+      }
       out.add(spec.local.name);
-    } else if (
-      spec.type === "ImportDefaultSpecifier" ||
-      spec.type === "ImportNamespaceSpecifier"
-    ) {
+    } else if (spec.type === "ImportNamespaceSpecifier") {
+      out.add(spec.local.name);
+      namespaceBindings.add(spec.local.name);
+    } else if (spec.type === "ImportDefaultSpecifier") {
       out.add(spec.local.name);
     }
   }
@@ -1002,7 +1081,7 @@ function parseTsJsSource(
   if (result.errors.length > 0) return null;
   const lines = source.split("\n");
   const lineStarts = buildLineStarts(source);
-  const { importLines, importedNames } = collectImportInfo(
+  const { importLines, importedNames, localToExported } = collectImportInfo(
     result.program,
     lineStarts,
   );
@@ -1013,6 +1092,7 @@ function parseTsJsSource(
     lineStarts,
     importLines,
     importedNames,
+    localToExported,
     enclosingFns,
   };
 }
@@ -1066,6 +1146,35 @@ function findAstReferences(
     set.add(line);
   };
 
+  const recordAliases = (
+    localName: string,
+    start: number | undefined,
+    parent: AstNode | undefined,
+    parentKey: string | undefined,
+  ): void => {
+    const exportedNames = parsed.localToExported.get(localName);
+    if (!exportedNames) return;
+    if (
+      parent?.type === "ImportSpecifier" ||
+      parent?.type === "ExportSpecifier"
+    ) {
+      return;
+    }
+    if (
+      parent?.type === "MemberExpression" &&
+      parentKey === "property" &&
+      !parent["computed"]
+    ) {
+      return;
+    }
+    if (parent?.type === "JSXMemberExpression" && parentKey === "property") {
+      return;
+    }
+    for (const exported of exportedNames) {
+      record(exported, start);
+    }
+  };
+
   const visit = (
     node: AstNode,
     parent: AstNode | undefined,
@@ -1108,12 +1217,14 @@ function findAstReferences(
         }
       }
       record(node["name"], node.start);
+      recordAliases(node["name"], node.start, parent, parentKey);
       return;
     }
 
     if (node.type === "JSXIdentifier" && typeof node["name"] === "string") {
       if (parent?.type === "JSXAttribute" && parentKey === "name") return;
       record(node["name"], node.start);
+      recordAliases(node["name"], node.start, parent, parentKey);
       return;
     }
 

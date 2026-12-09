@@ -964,4 +964,77 @@ describe("oxc-parser AST export and call-site extraction", () => {
       "packages/app/src/namespace.ts:3",
     ]);
   });
+
+  it("tracks aliased ESM imports, namespace ESM imports, and aliased dynamic/require bindings across packages", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-aliased-esm-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/aliased.ts"),
+      [
+        'import { target as localTarget } from "@acme/core";',
+        "export function runAliased() {",
+        "  const obj = { localTarget: () => 2 };",
+        "  obj.localTarget();",
+        "  return localTarget();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/ns.ts"),
+      [
+        'import * as core from "@acme/core";',
+        "export function runNamespace() {",
+        "  return core.target();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/ns-destructured.ts"),
+      [
+        'import * as core from "@acme/core";',
+        "const { target: renamedTarget } = core;",
+        "export function runNsDestructured() {",
+        "  return renamedTarget();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/unrelated-ns.ts"),
+      [
+        'import * as core from "@acme/core";',
+        "export function runUnrelated(other: { target(): number }) {",
+        "  core.otherFn();",
+        "  return other.target();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    const locations = (groups[0]?.sites ?? [])
+      .map((s) => `${s.path}:${s.line}`)
+      .sort();
+    expect(locations).toEqual([
+      "packages/app/src/aliased.ts:5",
+      "packages/app/src/ns-destructured.ts:4",
+      "packages/app/src/ns.ts:3",
+    ]);
+  });
 });
