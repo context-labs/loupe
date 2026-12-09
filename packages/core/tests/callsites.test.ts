@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   changedExports,
+  extractTsJsExports,
   findCallSites,
   importsSymbol,
   packageRoot,
@@ -537,6 +538,602 @@ describe("changedExports test-file and Python private filtering", () => {
       { name: "compute_allocation", file: "svc/allocator.py" },
       { name: "route_match", file: "engine/lib/router.ex" },
       { name: "valid?", file: "engine/lib/router.ex" },
+    ]);
+  });
+});
+
+describe("oxc-parser AST export and call-site extraction", () => {
+  it("extracts destructured object and array exports, enums, and default exports from TS/JS diffs", () => {
+    const names = changedExports([
+      {
+        path: "src/session.ts",
+        patch: [
+          "@@ -1,2 +1,12 @@",
+          "+export const {",
+          "+  createSession,",
+          "+  revokeSession: invalidateSession,",
+          "+  nested: { refreshToken = fallbackRefresh },",
+          "+  ...sessionRest",
+          "+} = buildSessionApi();",
+          "+export const [primaryClient, , secondaryClient] = makeClients();",
+          "+export enum SessionState { Active, Expired }",
+          "+export default async function handleSessionWebhook(req: Request) {",
+          "+  return new Response();",
+          "+}",
+        ].join("\n"),
+      },
+    ]);
+    expect(names).toEqual([
+      { name: "createSession", file: "src/session.ts" },
+      { name: "invalidateSession", file: "src/session.ts" },
+      { name: "refreshToken", file: "src/session.ts" },
+      { name: "sessionRest", file: "src/session.ts" },
+      { name: "primaryClient", file: "src/session.ts" },
+      { name: "secondaryClient", file: "src/session.ts" },
+      { name: "SessionState", file: "src/session.ts" },
+      { name: "handleSessionWebhook", file: "src/session.ts" },
+    ]);
+
+    expect(
+      extractTsJsExports(
+        "src/types.ts",
+        "export type Plan = string;\nexport interface Account { id: string }\nexport enum Tier { Pro }\n",
+        { includeTypes: true },
+      ),
+    ).toEqual(["Plan", "Account", "Tier"]);
+  });
+
+  it("extracts multi-line aliased and namespace re-exports while skipping type-only re-exports", () => {
+    const names = changedExports([
+      {
+        path: "src/index.mts",
+        patch: [
+          "@@ -1,1 +1,8 @@",
+          "+export {",
+          "+  alpha,",
+          "+  beta as gamma,",
+          "+  type IgnoredType,",
+          "+} from './impl';",
+          "+export type { AlsoIgnored } from './types';",
+          "+export * as authHelpers from './auth';",
+        ].join("\n"),
+      },
+    ]);
+    expect(names).toEqual([
+      { name: "alpha", file: "src/index.mts" },
+      { name: "gamma", file: "src/index.mts" },
+      { name: "authHelpers", file: "src/index.mts" },
+    ]);
+  });
+
+  it("handles multi-line function signatures in changedExports and transitiveCallSites", () => {
+    const names = changedExports([
+      {
+        path: "pkg/src/billing.ts",
+        patch: [
+          "@@ -10,5 +10,7 @@",
+          "+export async function",
+          "+  computeInvoiceTotal(",
+          "+    lineItems: readonly number[],",
+          "+    currency: string,",
+          "+  ): Promise<number> {",
+          "+  return lineItems.length;",
+        ].join("\n"),
+      },
+    ]);
+    expect(names).toEqual([
+      { name: "computeInvoiceTotal", file: "pkg/src/billing.ts" },
+    ]);
+
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-multiline-"));
+    mkdirSync(join(cwd, "pkg/src"), { recursive: true });
+    writeFileSync(join(cwd, "pkg/package.json"), '{"name":"@acme/billing"}');
+    writeFileSync(
+      join(cwd, "pkg/src/billing.ts"),
+      "export async function computeInvoiceTotal(items: number[], c: string) { return items.length; }\n",
+    );
+    writeFileSync(
+      join(cwd, "pkg/src/checkout.ts"),
+      [
+        'import { computeInvoiceTotal } from "./billing";',
+        "export async function",
+        "  orchestrateCheckout(",
+        "    items: number[],",
+        "  ): Promise<number> {",
+        "  return await computeInvoiceTotal(",
+        "    items,",
+        '    "USD",',
+        "  );",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "pkg/src/cli.ts"),
+      [
+        'import { orchestrateCheckout } from "./checkout";',
+        "export async function main() {",
+        "  await orchestrateCheckout([1, 2]);",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "computeInvoiceTotal", file: "pkg/src/billing.ts" }],
+      new Set(["pkg/src/billing.ts"]),
+    );
+    expect(groups.map((g) => g.name)).toEqual([
+      "computeInvoiceTotal",
+      "orchestrateCheckout",
+    ]);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/src/checkout.ts:6",
+    ]);
+    expect(groups[1]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/src/cli.ts:3",
+    ]);
+  });
+
+  it("ignores comments, multi-line template strings, property declarations, and JSX prop names", () => {
+    const exported = changedExports([
+      {
+        path: "src/exports.ts",
+        patch: [
+          "@@ -1,1 +1,8 @@",
+          "+// export function commentedOut() {}",
+          "+/*",
+          "+ export const insideBlockComment = 1;",
+          "+*/",
+          '+const doc = "export function insideString() {}";',
+          "+export function realExport() { return doc; }",
+        ].join("\n"),
+      },
+    ]);
+    expect(exported).toEqual([{ name: "realExport", file: "src/exports.ts" }]);
+
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-noise-"));
+    mkdirSync(join(cwd, "pkg/src"), { recursive: true });
+    writeFileSync(join(cwd, "pkg/package.json"), '{"name":"@acme/ui"}');
+    writeFileSync(
+      join(cwd, "pkg/src/target.ts"),
+      "export function targetSymbol(x: number) { return x; }\n",
+    );
+    writeFileSync(
+      join(cwd, "pkg/src/consumer.tsx"),
+      [
+        'import { targetSymbol } from "./target";',
+        "/*",
+        "  Unprefixed block comment line mentioning",
+        "  targetSymbol(1) should be ignored",
+        "*/",
+        "const banner = `",
+        "  multiline template literal mentioning",
+        "  targetSymbol(2)",
+        "`;",
+        "const config = { targetSymbol: 123 };",
+        "class Holder {",
+        "  targetSymbol = 456;",
+        "  getVal() {",
+        "    return this.targetSymbol;",
+        "  }",
+        "}",
+        "interface Props { targetSymbol: boolean; flag: boolean }",
+        "export function View(props: Props) {",
+        "  const val = targetSymbol(",
+        "    42,",
+        "  );",
+        "  return <div targetSymbol={props.flag}>{val}{banner}{config}</div>;",
+        "}",
+      ].join("\n"),
+    );
+
+    const sites = findCallSites(
+      cwd,
+      ["targetSymbol"],
+      new Set(["pkg/src/target.ts"]),
+      "pkg",
+    );
+    // Line 1: import specifier; Line 19: real call expression.
+    // Lines 4 (block comment), 8 (template literal), 10 (object prop key),
+    // 12 (class field), 14 (this.targetSymbol), and 22 (JSX prop name) are ignored.
+    expect(
+      sites.get("targetSymbol")?.map((s) => `${s.path}:${s.line}`),
+    ).toEqual(["pkg/src/consumer.tsx:1", "pkg/src/consumer.tsx:19"]);
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "targetSymbol", file: "pkg/src/target.ts" }],
+      new Set(["pkg/src/target.ts"]),
+    );
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/src/consumer.tsx:19",
+    ]);
+  });
+
+  it("falls back to regex when a TS file contains unparseable syntax", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-fallback-"));
+    mkdirSync(join(cwd, "pkg/src"), { recursive: true });
+    writeFileSync(join(cwd, "pkg/package.json"), '{"name":"@acme/broken"}');
+    writeFileSync(
+      join(cwd, "pkg/src/def.ts"),
+      "export function recoverMe() {}\n",
+    );
+    writeFileSync(
+      join(cwd, "pkg/src/broken.ts"),
+      "export function {{{ invalid syntax\nrecoverMe();\n",
+    );
+
+    const sites = findCallSites(
+      cwd,
+      ["recoverMe"],
+      new Set(["pkg/src/def.ts"]),
+      "pkg",
+    );
+    expect(sites.get("recoverMe")?.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "pkg/src/broken.ts:2",
+    ]);
+  });
+
+  it("tracks nested CommonJS require bindings across sibling packages and filters require lines", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-nested-cjs-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    const appLines = [
+      "export function run() {",
+      '  const { target } = require("@acme/core");',
+      "  return target();",
+      "}",
+    ];
+    writeFileSync(
+      join(cwd, "packages/app/src/index.ts"),
+      `${appLines.join("\n")}\n`,
+    );
+
+    expect(importsSymbol(appLines, "target")).toBe(true);
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "packages/app/src/index.ts:3",
+    ]);
+  });
+
+  it("extracts exports inside declare module and namespace blocks in .d.ts and .ts files", () => {
+    const dtsExports = changedExports([
+      {
+        path: "types/cache.d.ts",
+        patch: [
+          "@@ -1,4 +1,4 @@",
+          ' declare module "@acme/cache" {',
+          "-  export function readCache(key: string): string;",
+          "+  export function readCache(key: string): string | undefined;",
+          " }",
+        ].join("\n"),
+      },
+      {
+        path: "src/ns.ts",
+        patch: [
+          "@@ -1,4 +1,4 @@",
+          " export namespace Metrics {",
+          "-  export function recordTick(n: number) { return n; }",
+          "+  export function recordTick(n: number, unit: string) { return `${n}${unit}`; }",
+          " }",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(dtsExports).toEqual([
+      { name: "readCache", file: "types/cache.d.ts" },
+      { name: "Metrics", file: "src/ns.ts" },
+      { name: "recordTick", file: "src/ns.ts" },
+    ]);
+  });
+
+  it("tracks TSImportEqualsDeclaration bindings across sibling packages and filters import lines", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-import-equals-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function readCache() { return 'ok'; }\n",
+    );
+    const appLines = [
+      'import readCache = require("@acme/core");',
+      "export function load() {",
+      "  return readCache();",
+      "}",
+    ];
+    writeFileSync(
+      join(cwd, "packages/app/src/index.ts"),
+      `${appLines.join("\n")}\n`,
+    );
+
+    expect(importsSymbol(appLines, "readCache")).toBe(true);
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "readCache", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "packages/app/src/index.ts:3",
+    ]);
+  });
+
+  it("extracts ambient value exports (export declare function/class/const/enum) while excluding type/interface exports by default", () => {
+    const exports = changedExports([
+      {
+        path: "types/public.d.ts",
+        patch: [
+          "@@ -1,6 +1,6 @@",
+          "-export declare function load(id: string): void;",
+          "+export declare function load(id: string, opts?: object): void;",
+          "-export declare class Cache {}",
+          "+export declare class Cache { clear(): void }",
+          "-export declare const VERSION: string;",
+          "+export declare const VERSION: number;",
+          "-export declare enum Mode { A }",
+          "+export declare enum Mode { A, B }",
+          "-export type HiddenType = string;",
+          "+export type HiddenType = number;",
+          "-export interface HiddenInterface { a: string }",
+          "+export interface HiddenInterface { a: number }",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(exports.map((e) => e.name)).toEqual([
+      "load",
+      "Cache",
+      "VERSION",
+      "Mode",
+    ]);
+  });
+
+  it("registers destructured and namespace awaited dynamic import() bindings for cross-package call sites", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-dynamic-import-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/destructured.ts"),
+      [
+        "export async function runDestructured() {",
+        '  const { target } = await import("@acme/core");',
+        "  return target();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/namespace.ts"),
+      [
+        "export async function runNamespace() {",
+        '  const core = await import("@acme/core");',
+        "  return core.target();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    const locations = (groups[0]?.sites ?? [])
+      .map((s) => `${s.path}:${s.line}`)
+      .sort();
+    expect(locations).toEqual([
+      "packages/app/src/destructured.ts:3",
+      "packages/app/src/namespace.ts:3",
+    ]);
+  });
+
+  it("tracks aliased ESM imports, namespace ESM imports, and aliased dynamic/require bindings across packages", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-aliased-esm-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/aliased.ts"),
+      [
+        'import { target as localTarget } from "@acme/core";',
+        "export function runAliased() {",
+        "  const obj = { localTarget: () => 2 };",
+        "  obj.localTarget();",
+        "  return localTarget();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/ns.ts"),
+      [
+        'import * as core from "@acme/core";',
+        "export function runNamespace() {",
+        "  return core.target();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/ns-destructured.ts"),
+      [
+        'import * as core from "@acme/core";',
+        "const { target: renamedTarget } = core;",
+        "export function runNsDestructured() {",
+        "  return renamedTarget();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/unrelated-ns.ts"),
+      [
+        'import * as core from "@acme/core";',
+        "export function runUnrelated(other: { target(): number }) {",
+        "  core.otherFn();",
+        "  return other.target();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    const locations = (groups[0]?.sites ?? [])
+      .map((s) => `${s.path}:${s.line}`)
+      .sort();
+    expect(locations).toEqual([
+      "packages/app/src/aliased.ts:5",
+      "packages/app/src/ns-destructured.ts:4",
+      "packages/app/src/ns.ts:3",
+    ]);
+  });
+
+  it("ignores global augmentation marker in export declare global while keeping named namespaces", () => {
+    const exports = changedExports([
+      {
+        path: "types/global.d.ts",
+        patch: [
+          "@@ -1,4 +1,8 @@",
+          "+export declare global {",
+          "+  export const injected: string;",
+          "+}",
+          "+export declare namespace RealNs {",
+          "+  export function helper(): void;",
+          "+}",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(exports.map((e) => e.name)).toEqual([
+      "injected",
+      "RealNs",
+      "helper",
+    ]);
+  });
+
+  it("skips aliased references when shadowed by local parameters, declarations, catch bindings, or loops, and scopes dynamic aliases lexically", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-shadowed-alias-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/shadowed.ts"),
+      [
+        'import { target as localTarget } from "@acme/core";',
+        "export function byParam(localTarget: () => number) {",
+        "  return localTarget();",
+        "}",
+        "export function byLocalDecl() {",
+        "  const localTarget = () => 2;",
+        "  return localTarget();",
+        "}",
+        "export function byCatch() {",
+        "  try {",
+        "    return 0;",
+        "  } catch (localTarget) {",
+        "    return (localTarget as () => number)();",
+        "  }",
+        "}",
+        "export function byLoop(items: Array<() => number>) {",
+        "  for (const localTarget of items) {",
+        "    localTarget();",
+        "  }",
+        "}",
+        "export function realAfterInnerShadow() {",
+        "  {",
+        "    const localTarget = () => 3;",
+        "    localTarget();",
+        "  }",
+        "  return localTarget();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/scoped-dynamic.ts"),
+      [
+        "export async function loadsAlias() {",
+        '  const { target: dynAlias } = await import("@acme/core");',
+        "  return dynAlias();",
+        "}",
+        "export function unrelated(dynAlias: () => number) {",
+        "  return dynAlias();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    const locations = (groups[0]?.sites ?? [])
+      .map((s) => `${s.path}:${s.line}`)
+      .sort();
+    expect(locations).toEqual([
+      "packages/app/src/scoped-dynamic.ts:3",
+      "packages/app/src/shadowed.ts:26",
     ]);
   });
 });

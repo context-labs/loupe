@@ -16,6 +16,7 @@
     "@loupe/credentials": "workspace:*",
     "@loupe/harness": "workspace:*",
     "@loupe/logger": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@octokit/rest": "22.0.1",
     "commander": "15.1.0"
   },

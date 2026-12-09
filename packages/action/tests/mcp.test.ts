@@ -1,8 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 
 import type {
   HarvestedPrSummary,
@@ -11,29 +17,52 @@ import type {
   ReviewResult,
 } from "@loupe/core";
 import type { Harness } from "@loupe/harness";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Octokit } from "@octokit/rest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createLoupeMcpServer,
   createMcpStderrLogger,
-  JSON_RPC_INVALID_PARAMS,
-  JSON_RPC_INVALID_REQUEST,
-  JSON_RPC_METHOD_NOT_FOUND,
-  JSON_RPC_PARSE_ERROR,
   LOUPE_MCP_SERVER_INFO,
-  MCP_PROTOCOL_VERSION,
   runLoupeMcpStdio,
-  type JsonRpcResponse,
-  type McpToolCallResult,
+  type LoupeMcpDeps,
 } from "../src/mcp";
 
 const tmpDirs: string[] = [];
+const activeCleanups: Array<() => Promise<void>> = [];
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tmpDirs.push(dir);
   return dir;
+}
+
+async function connectClient(deps: LoupeMcpDeps = {}): Promise<Client> {
+  const server = createLoupeMcpServer(deps);
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "loupe-test-client", version: "1.0.0" });
+  await Promise.all([
+    server.connect(serverTransport),
+    client.connect(clientTransport),
+  ]);
+  activeCleanups.push(async () => {
+    await client.close();
+    await server.close();
+  });
+  return client;
+}
+
+function textContent(result: unknown): string {
+  const content = (result as CallToolResult).content;
+  const first = content[0];
+  if (!first || first.type !== "text") {
+    throw new Error(`Expected text content, got ${JSON.stringify(content)}`);
+  }
+  return first.text;
 }
 
 function git(cwd: string, args: readonly string[]): string {
@@ -114,35 +143,10 @@ function makeCleanReviewResult(
   };
 }
 
-function frameContentLength(obj: unknown): string {
-  const body = typeof obj === "string" ? obj : JSON.stringify(obj);
-  return `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
-}
-
-function parseContentLengthStream(raw: string): JsonRpcResponse[] {
-  const buf = Buffer.from(raw, "utf8");
-  const out: JsonRpcResponse[] = [];
-  let offset = 0;
-  while (offset < buf.length) {
-    const sep = buf.indexOf("\r\n\r\n", offset);
-    if (sep < 0) {
-      throw new Error(`Missing header terminator at offset ${offset}`);
-    }
-    const header = buf.subarray(offset, sep).toString("utf8");
-    const match = /Content-Length:\s*(\d+)/i.exec(header);
-    if (!match?.[1]) {
-      throw new Error(`Missing Content-Length in header: ${header}`);
-    }
-    const len = Number.parseInt(match[1], 10);
-    const bodyStart = sep + 4;
-    const body = buf.subarray(bodyStart, bodyStart + len).toString("utf8");
-    out.push(JSON.parse(body) as JsonRpcResponse);
-    offset = bodyStart + len;
+afterEach(async () => {
+  while (activeCleanups.length > 0) {
+    await activeCleanups.pop()!();
   }
-  return out;
-}
-
-afterEach(() => {
   while (tmpDirs.length > 0) {
     rmSync(tmpDirs.pop() as string, { recursive: true, force: true });
   }
@@ -150,47 +154,21 @@ afterEach(() => {
 });
 
 describe("createLoupeMcpServer protocol", () => {
-  it("handles initialize, notifications/initialized, ping, and tools/list", async () => {
-    const server = createLoupeMcpServer();
-
-    const init = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {} },
-    });
-    expect(init).toEqual({
-      jsonrpc: "2.0",
-      id: 1,
-      result: {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: { tools: {} },
-        serverInfo: LOUPE_MCP_SERVER_INFO,
-      },
+  it("exposes dynamic package version, answers ping, and lists all tools with strict schemas", async () => {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
+    expect(LOUPE_MCP_SERVER_INFO).toEqual({
+      name: "loupe",
+      version: pkg.version,
     });
 
-    const notif = await server.handleMessage({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    });
-    expect(notif).toBeNull();
+    const client = await connectClient();
+    expect(client.getServerVersion()).toEqual(LOUPE_MCP_SERVER_INFO);
 
-    const ping = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: "p-1",
-      method: "ping",
-    });
-    expect(ping).toEqual({ jsonrpc: "2.0", id: "p-1", result: {} });
+    await expect(client.ping()).resolves.toEqual({});
 
-    const list = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/list",
-    });
-    expect(list && "result" in list).toBe(true);
-    const tools = (
-      list as { result: { tools: Array<{ name: string; inputSchema: any }> } }
-    ).result.tools;
+    const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual([
       "loupe_review_local",
       "loupe_list_threads",
@@ -198,106 +176,58 @@ describe("createLoupeMcpServer protocol", () => {
       "loupe_hotspots",
     ]);
     for (const tool of tools) {
+      expect(tool.description).toBeTruthy();
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema.additionalProperties).toBe(false);
     }
+
+    const listThreads = tools.find((t) => t.name === "loupe_list_threads");
+    expect(listThreads?.inputSchema.required).toEqual(["pr"]);
+    const scorecard = tools.find((t) => t.name === "loupe_scorecard");
+    expect(scorecard?.inputSchema.required).toEqual(["repo"]);
   });
 
-  it("returns standard JSON-RPC errors for invalid requests, unknown methods, and invalid params", async () => {
-    const server = createLoupeMcpServer();
+  it("returns validation errors for unknown tools and invalid tool arguments", async () => {
+    const client = await connectClient();
 
-    expect(await server.handleMessage(null)).toMatchObject({
-      id: null,
-      error: { code: JSON_RPC_INVALID_REQUEST },
+    const unknownTool = await client.callTool({
+      name: "does_not_exist",
+      arguments: {},
     });
-    expect(await server.handleMessage([])).toMatchObject({
-      id: null,
-      error: { code: JSON_RPC_INVALID_REQUEST },
-    });
-    expect(
-      await server.handleMessage({ jsonrpc: "1.0", id: 1, method: "ping" }),
-    ).toMatchObject({
-      id: 1,
-      error: { code: JSON_RPC_INVALID_REQUEST },
-    });
-    expect(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: { bad: true },
-        method: "ping",
-      }),
-    ).toMatchObject({
-      id: null,
-      error: { code: JSON_RPC_INVALID_REQUEST },
-    });
+    expect(unknownTool.isError).toBe(true);
+    expect(textContent(unknownTool)).toContain("does_not_exist");
 
-    expect(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "unknown/method",
-      }),
-    ).toMatchObject({
-      id: 3,
-      error: { code: JSON_RPC_METHOD_NOT_FOUND },
+    const bothStagedAndUncommitted = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { staged: true, uncommitted: true },
     });
+    expect(bothStagedAndUncommitted.isError).toBe(true);
+    expect(textContent(bothStagedAndUncommitted)).toContain(
+      "Cannot set both staged and uncommitted to true.",
+    );
 
-    expect(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: { name: "does_not_exist", arguments: {} },
-      }),
-    ).toMatchObject({
-      id: 4,
-      error: { code: JSON_RPC_INVALID_PARAMS },
+    const badPrRef = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: { pr: "not-a-pr-ref" },
     });
+    expect(badPrRef.isError).toBe(true);
+    expect(textContent(badPrRef)).toContain(
+      "Expected owner/repo#123 or a GitHub PR URL.",
+    );
 
-    expect(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/call",
-        params: {
-          name: "loupe_review_local",
-          arguments: { staged: true, uncommitted: true },
-        },
-      }),
-    ).toMatchObject({
-      id: 5,
-      error: { code: JSON_RPC_INVALID_PARAMS },
+    const unknownProperty = await client.callTool({
+      name: "loupe_scorecard",
+      arguments: { repo: "owner/repo", unknownFlag: true },
     });
+    expect(unknownProperty.isError).toBe(true);
+    expect(textContent(unknownProperty)).toContain("unknownFlag");
 
-    expect(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 6,
-        method: "tools/call",
-        params: {
-          name: "loupe_list_threads",
-          arguments: { pr: "not-a-pr-ref" },
-        },
-      }),
-    ).toMatchObject({
-      id: 6,
-      error: { code: JSON_RPC_INVALID_PARAMS },
+    const invalidLimit = await client.callTool({
+      name: "loupe_scorecard",
+      arguments: { repo: "owner/repo", limit: 501 },
     });
-
-    expect(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 7,
-        method: "tools/call",
-        params: {
-          name: "loupe_scorecard",
-          arguments: { repo: "owner/repo", unknownFlag: true },
-        },
-      }),
-    ).toMatchObject({
-      id: 7,
-      error: { code: JSON_RPC_INVALID_PARAMS },
-    });
+    expect(invalidLimit.isError).toBe(true);
+    expect(textContent(invalidLimit)).toContain("limit");
   });
 });
 
@@ -334,26 +264,21 @@ describe("createLoupeMcpServer tools/call", () => {
       }),
     );
 
-    const server = createLoupeMcpServer({
+    const client = await connectClient({
       collectLocalDiff,
       resolveHarness,
       runLocalReview,
     });
 
-    const res = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 10,
-      method: "tools/call",
-      params: {
-        name: "loupe_review_local",
-        arguments: {
-          workdir,
-          base: "main",
-          model: "test-model",
-          reasoning: "high",
-          verify: false,
-          verifyCommand: "bun tsc",
-        },
+    const toolResult = await client.callTool({
+      name: "loupe_review_local",
+      arguments: {
+        workdir,
+        base: "main",
+        model: "test-model",
+        reasoning: "high",
+        verify: false,
+        verifyCommand: "bun tsc",
       },
     });
 
@@ -369,9 +294,8 @@ describe("createLoupeMcpServer tools/call", () => {
     expect(callArg.verify).toBe(false);
     expect(callArg.verifyCommand).toBe("bun tsc");
 
-    const toolResult = (res as { result: McpToolCallResult }).result;
     expect(toolResult.isError).toBe(false);
-    const payload = JSON.parse(toolResult.content[0]!.text);
+    const payload = JSON.parse(textContent(toolResult));
     expect(payload.verdict).toBe("request_changes");
     expect(payload.summary).toBe("Found one blocker.");
     expect(payload.filesReviewed).toEqual(["src/auth.ts"]);
@@ -381,6 +305,33 @@ describe("createLoupeMcpServer tools/call", () => {
       warning: 0,
       nit: 0,
       total: 1,
+    });
+  });
+
+  it("short-circuits loupe_review_local with approve when diff has no changed files", async () => {
+    const workdir = makeTempDir("loupe-mcp-empty-");
+    const collectLocalDiff = vi.fn().mockReturnValue({
+      baseRef: "main",
+      headSha: "1111111111111111",
+      title: "",
+      description: "",
+      files: [],
+      headPaths: new Set<string>(),
+    });
+    const runLocalReview = vi.fn();
+
+    const client = await connectClient({ collectLocalDiff, runLocalReview });
+    const toolResult = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+
+    expect(runLocalReview).not.toHaveBeenCalled();
+    expect(toolResult.isError).toBe(false);
+    expect(JSON.parse(textContent(toolResult))).toMatchObject({
+      verdict: "approve",
+      filesReviewed: [],
+      summary: "No changed files to review.",
     });
   });
 
@@ -417,23 +368,18 @@ describe("createLoupeMcpServer tools/call", () => {
       },
     ];
     const listLoupeThreads = vi.fn().mockResolvedValue(threads);
-    const server = createLoupeMcpServer({
+    const client = await connectClient({
       resolveToken: () => "ghp_test",
       makeOctokit: () => fakeOctokit,
       listLoupeThreads,
     });
 
-    const res = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 11,
-      method: "tools/call",
-      params: {
-        name: "loupe_list_threads",
-        arguments: {
-          pr: "https://github.com/acme/app/pull/7",
-          unresolvedOnly: false,
-          reviewer: "bugs",
-        },
+    const urlResult = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: {
+        pr: "https://github.com/acme/app/pull/7",
+        unresolvedOnly: false,
+        reviewer: "bugs",
       },
     });
 
@@ -443,15 +389,21 @@ describe("createLoupeMcpServer tools/call", () => {
       { unresolvedOnly: false, reviewer: "bugs" },
     );
 
-    const toolResult = (res as { result: McpToolCallResult }).result;
-    expect(toolResult.isError).toBe(false);
-    const payload = JSON.parse(toolResult.content[0]!.text);
+    expect(urlResult.isError).toBe(false);
+    const payload = JSON.parse(textContent(urlResult));
     expect(payload).toMatchObject({
       pr: "acme/app#7",
       total: 2,
       unresolved: 1,
     });
     expect(payload.threads).toHaveLength(2);
+
+    const shorthandResult = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: { pr: "acme/app#7" },
+    });
+    expect(shorthandResult.isError).toBe(false);
+    expect(JSON.parse(textContent(shorthandResult)).pr).toBe("acme/app#7");
   });
 
   it("runs loupe_scorecard and returns scorecard JSON plus summary Markdown", async () => {
@@ -495,23 +447,18 @@ describe("createLoupeMcpServer tools/call", () => {
     ];
     const harvestPullRequestOutcomes = vi.fn().mockResolvedValue(prs);
 
-    const server = createLoupeMcpServer({
+    const client = await connectClient({
       resolveToken: () => "ghp_test",
       makeOctokit: () => fakeOctokit,
       harvestPullRequestOutcomes,
     });
 
-    const res = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 12,
-      method: "tools/call",
-      params: {
-        name: "loupe_scorecard",
-        arguments: {
-          repo: "acme/app",
-          limit: 25,
-          reviewer: "bugs",
-        },
+    const toolResult = await client.callTool({
+      name: "loupe_scorecard",
+      arguments: {
+        repo: "acme/app",
+        limit: 25,
+        reviewer: "bugs",
       },
     });
 
@@ -522,9 +469,8 @@ describe("createLoupeMcpServer tools/call", () => {
       reviewerFilter: "bugs",
     });
 
-    const toolResult = (res as { result: McpToolCallResult }).result;
     expect(toolResult.isError).toBe(false);
-    const payload = JSON.parse(toolResult.content[0]!.text);
+    const payload = JSON.parse(textContent(toolResult));
     expect(payload.scorecard.repository).toBe("acme/app");
     expect(payload.scorecard.overall.fixed).toBe(1);
     expect(payload.scorecard.overall.precision).toBe(1);
@@ -540,22 +486,16 @@ describe("createLoupeMcpServer tools/call", () => {
     commitFile(repo, "src/core.ts", "v3\n", "fix: core leak");
     commitFile(repo, "src/core.ts", "v4\n", 'Revert "fix: core leak"');
 
-    const server = createLoupeMcpServer();
+    const client = await connectClient();
 
     // Clean working tree -> falls back to HEAD~1..HEAD automatically.
-    const autoRes = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 13,
-      method: "tools/call",
-      params: {
-        name: "loupe_hotspots",
-        arguments: { workdir: repo, sinceDays: 60 },
-      },
+    const autoRes = await client.callTool({
+      name: "loupe_hotspots",
+      arguments: { workdir: repo, sinceDays: 60 },
     });
 
-    const autoToolResult = (autoRes as { result: McpToolCallResult }).result;
-    expect(autoToolResult.isError).toBe(false);
-    const autoPayload = JSON.parse(autoToolResult.content[0]!.text);
+    expect(autoRes.isError).toBe(false);
+    const autoPayload = JSON.parse(textContent(autoRes));
     expect(autoPayload.filesAnalyzed).toBe(1);
     expect(autoPayload.hotspots[0]).toMatchObject({
       path: "src/core.ts",
@@ -568,209 +508,299 @@ describe("createLoupeMcpServer tools/call", () => {
     // Uncommitted change detection (git diff --name-only HEAD).
     commitFile(repo, "src/other.ts", "o1\n", "feat: other");
     writeFileSync(join(repo, "src/core.ts"), "v5-dirty\n", "utf8");
-    const dirtyRes = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 14,
-      method: "tools/call",
-      params: {
-        name: "loupe_hotspots",
-        arguments: { workdir: repo },
-      },
+    const dirtyRes = await client.callTool({
+      name: "loupe_hotspots",
+      arguments: { workdir: repo },
     });
-    const dirtyPayload = JSON.parse(
-      (dirtyRes as { result: McpToolCallResult }).result.content[0]!.text,
-    );
+    const dirtyPayload = JSON.parse(textContent(dirtyRes));
     expect(dirtyPayload.hotspots.map((h: { path: string }) => h.path)).toEqual([
       "src/core.ts",
     ]);
   });
 
-  it("returns MCP tool isError=true when a tool throws at runtime", async () => {
+  it("returns isError=true and logs to stderr when a tool throws at runtime", async () => {
     const stderrChunks: string[] = [];
     const stderr = new PassThrough();
     stderr.on("data", (c) => stderrChunks.push(c.toString("utf8")));
 
-    const server = createLoupeMcpServer({
+    const client = await connectClient({
       logger: createMcpStderrLogger(stderr),
       resolveToken: () => {
         throw new Error("Missing GITHUB_TOKEN");
       },
     });
 
-    const res = await server.handleMessage({
-      jsonrpc: "2.0",
-      id: 15,
-      method: "tools/call",
-      params: { name: "loupe_list_threads", arguments: { pr: "acme/app#1" } },
+    const res = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: { pr: "acme/app#1" },
     });
 
     expect(res).toEqual({
-      jsonrpc: "2.0",
-      id: 15,
-      result: {
-        content: [{ type: "text", text: "Missing GITHUB_TOKEN" }],
-        isError: true,
-      },
+      content: [{ type: "text", text: "Missing GITHUB_TOKEN" }],
+      isError: true,
     });
+    expect(stderrChunks.join("")).toContain("Missing GITHUB_TOKEN");
   });
 });
 
-describe("runLoupeMcpStdio framing", () => {
-  it("handles newline-delimited JSON messages, notifications, parse errors, and clean EOF", async () => {
+describe("runLoupeMcpStdio", () => {
+  it("completes initialize and ping over stdio streams and exits cleanly on EOF", async () => {
     const input = new PassThrough();
     const output = new PassThrough();
     const stderr = new PassThrough();
 
-    let stdoutRaw = "";
-    let stderrRaw = "";
+    const received: Array<Record<string, unknown>> = [];
+    let pendingLine = "";
+    const waitForCount = (target: number): Promise<void> =>
+      new Promise((resolveWait) => {
+        const check = (): void => {
+          if (received.length >= target) {
+            output.off("data", onData);
+            resolveWait();
+          }
+        };
+        const onData = (): void => check();
+        output.on("data", onData);
+        check();
+      });
+
     output.on("data", (chunk) => {
-      stdoutRaw += chunk.toString("utf8");
+      pendingLine += chunk.toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          received.push(JSON.parse(trimmed) as Record<string, unknown>);
+        }
+      }
     });
-    stderr.on("data", (chunk) => {
-      stderrRaw += chunk.toString("utf8");
+
+    const done = runLoupeMcpStdio({ input, output, stderr });
+
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "stdio-test", version: "1.0.0" },
+        },
+      })}\n`,
+    );
+    await waitForCount(1);
+
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      })}\n`,
+    );
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`,
+    );
+    await waitForCount(2);
+
+    input.end();
+    await done;
+
+    expect(received[0]).toMatchObject({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        serverInfo: LOUPE_MCP_SERVER_INFO,
+      },
     });
+    expect(received[1]).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+  });
+
+  it("drains in-flight tool calls before closing when stdin hits EOF", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stderr = new PassThrough();
+
+    const received: Array<Record<string, unknown>> = [];
+    let pendingLine = "";
+    output.on("data", (chunk) => {
+      pendingLine += chunk.toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          received.push(JSON.parse(trimmed) as Record<string, unknown>);
+        }
+      }
+    });
+
+    const delayedThreads = vi.fn().mockImplementation(
+      () =>
+        new Promise<LoupeThread[]>((resolveThreads) => {
+          setTimeout(() => resolveThreads([]), 40);
+        }),
+    );
 
     const done = runLoupeMcpStdio({
       input,
       output,
       stderr,
-      resolveToken: () => {
-        throw new Error("no token in stdio test");
-      },
+      resolveToken: () => "tok_test",
+      makeOctokit: () => ({}) as unknown as Octokit,
+      listLoupeThreads: delayedThreads,
     });
 
     input.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`,
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "stdio-eof-test", version: "1.0.0" },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "loupe_list_threads",
+            arguments: { pr: "acme/app#42" },
+          },
+        }),
+        "",
+      ].join("\n"),
     );
-    input.write(
-      `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
-    );
-    input.write("\n");
-    input.write("{invalid json\n");
-    input.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`,
-    );
-    input.write(
-      `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: { name: "loupe_list_threads", arguments: { pr: "a/b#1" } },
-      })}`,
-    );
+    // Close stdin immediately before the delayed tool call can complete.
     input.end();
 
     await done;
 
-    const lines = stdoutRaw
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    expect(lines).toHaveLength(4);
-
-    const responses = lines.map((l) => JSON.parse(l) as JsonRpcResponse);
-    expect(responses[0]).toMatchObject({
-      id: 1,
-      result: { protocolVersion: MCP_PROTOCOL_VERSION },
+    expect(delayedThreads).toHaveBeenCalledTimes(1);
+    const ids = received.map((msg) => msg["id"]);
+    expect(ids).toEqual([1, 2]);
+    const toolResponse = received[1] as {
+      id: number;
+      result: CallToolResult;
+    };
+    expect(toolResponse.result.isError).toBe(false);
+    expect(JSON.parse(textContent(toolResponse.result))).toMatchObject({
+      pr: "acme/app#42",
+      total: 0,
+      unresolved: 0,
     });
-    expect(responses[1]).toMatchObject({
-      id: null,
-      error: { code: JSON_RPC_PARSE_ERROR },
-    });
-    expect(responses[2]).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
-    expect(responses[3]).toMatchObject({
-      id: 3,
-      result: { isError: true },
-    });
-    expect(stderrRaw).toContain("no token in stdio test");
   });
 
-  it("handles Content-Length framing with multi-byte UTF-8, extra headers, and split chunks", async () => {
+  it("rejects promptly when the stdio transport closes unexpectedly while input stays open", async () => {
     const input = new PassThrough();
     const output = new PassThrough();
     const stderr = new PassThrough();
+    const stderrChunks: string[] = [];
+    stderr.on("data", (chunk) => stderrChunks.push(chunk.toString("utf8")));
 
-    let stdoutRaw = "";
+    const done = runLoupeMcpStdio({ input, output, stderr });
+
+    // Exceed StdioServerTransport's 10 MiB ReadBuffer limit without closing input;
+    // the transport emits onerror and closes itself while stdin remains open.
+    input.write(Buffer.alloc(10 * 1024 * 1024 + 1, 0x61));
+
+    await expect(done).rejects.toThrow(/ReadBuffer exceeded maximum size/);
+    expect(stderrChunks.join("")).toContain("ReadBuffer exceeded maximum size");
+  });
+
+  it("logs malformed NDJSON errors without wedging subsequent valid requests", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stderr = new PassThrough();
+    const stderrChunks: string[] = [];
+    stderr.on("data", (chunk) => stderrChunks.push(chunk.toString("utf8")));
+
+    const received: Array<Record<string, unknown>> = [];
+    let pendingLine = "";
     output.on("data", (chunk) => {
-      stdoutRaw += chunk.toString("utf8");
+      pendingLine += chunk.toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          received.push(JSON.parse(trimmed) as Record<string, unknown>);
+        }
+      }
     });
 
     const done = runLoupeMcpStdio({ input, output, stderr });
 
-    const msg1 = {
-      jsonrpc: "2.0",
-      id: "utf8-✨",
-      method: "initialize",
-      params: { clientInfo: { name: "agent-日本語" } },
-    };
-    const body1 = JSON.stringify(msg1);
-    const framed1 =
-      `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n` +
-      `Content-Length: ${Buffer.byteLength(body1, "utf8")}\r\n\r\n` +
-      body1;
-    const framedNotif = frameContentLength({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    });
-    const framedBadJson = frameContentLength("{not-json");
-    const framedPing = frameContentLength({
-      jsonrpc: "2.0",
-      id: 99,
-      method: "ping",
-    });
-
-    const combined = Buffer.from(
-      framed1 + framedNotif + framedBadJson + framedPing,
-      "utf8",
+    input.write("{malformed json\n");
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" })}\n`,
     );
-    // Feed in small 7-byte chunks to exercise mid-header and mid-UTF8 splits.
-    for (let i = 0; i < combined.length; i += 7) {
-      input.write(combined.subarray(i, i + 7));
-    }
     input.end();
 
     await done;
 
-    const responses = parseContentLengthStream(stdoutRaw);
-    expect(responses).toHaveLength(3);
-    expect(responses[0]).toMatchObject({
-      id: "utf8-✨",
-      result: {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        serverInfo: LOUPE_MCP_SERVER_INFO,
-      },
-    });
-    expect(responses[1]).toMatchObject({
-      id: null,
-      error: { code: JSON_RPC_PARSE_ERROR },
-    });
-    expect(responses[2]).toEqual({ jsonrpc: "2.0", id: 99, result: {} });
+    expect(stderrChunks.join("")).toContain("MCP stdio transport error");
+    expect(received).toEqual([{ jsonrpc: "2.0", id: 7, result: {} }]);
   });
 
-  it("answers ping immediately even while a slow tools/call is in flight", async () => {
+  it("rejects EOF shutdown promptly when backpressured output errors instead of draining", async () => {
+    const input = new PassThrough();
+    const stderr = new PassThrough();
+    // highWaterMark: 1 forces write() to return false (backpressure) and never
+    // invokes the write callback, so StdioServerTransport.send() waits on drain.
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, _callback) {
+        // Intentionally never drain; the test emits an output error after EOF.
+      },
+    });
+
+    const done = runLoupeMcpStdio({ input, output, stderr });
+
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`,
+    );
+    input.end();
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    output.destroy(new Error("EPIPE: broken pipe"));
+
+    await expect(done).rejects.toThrow(/EPIPE: broken pipe/);
+  });
+
+  it("does not prematurely drain an in-flight request with id 0 when cancelled", async () => {
     const input = new PassThrough();
     const output = new PassThrough();
     const stderr = new PassThrough();
 
-    let releaseTool!: () => void;
-    const toolGate = new Promise<void>((r) => {
-      releaseTool = r;
-    });
-    const receivedIds: unknown[] = [];
-    let sawPing!: () => void;
-    const pingReceived = new Promise<void>((r) => {
-      sawPing = r;
-    });
-
+    const received: Array<Record<string, unknown>> = [];
+    let pendingLine = "";
     output.on("data", (chunk) => {
-      for (const line of chunk.toString("utf8").split("\n")) {
+      pendingLine += chunk.toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+      for (const line of lines) {
         const trimmed = line.trim();
-        if (!trimmed) continue;
-        const msg = JSON.parse(trimmed) as { id?: unknown };
-        receivedIds.push(msg.id);
-        if (msg.id === "ping-fast") sawPing();
+        if (trimmed) {
+          received.push(JSON.parse(trimmed) as Record<string, unknown>);
+        }
       }
     });
+
+    const delayedThreads = vi.fn(
+      () =>
+        new Promise<LoupeThread[]>((resolve) => {
+          setTimeout(() => resolve([]), 40);
+        }),
+    );
 
     const done = runLoupeMcpStdio({
       input,
@@ -778,31 +808,46 @@ describe("runLoupeMcpStdio framing", () => {
       stderr,
       resolveToken: () => "ghp_test",
       makeOctokit: () => ({}) as Octokit,
-      listLoupeThreads: async () => {
-        await toolGate;
-        return [];
-      },
+      listLoupeThreads: delayedThreads,
     });
 
     input.write(
-      `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: "slow-tool",
-        method: "tools/call",
-        params: { name: "loupe_list_threads", arguments: { pr: "a/b#1" } },
-      })}\n`,
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "cancel-zero-test", version: "1.0.0" },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 0,
+          method: "tools/call",
+          params: {
+            name: "loupe_list_threads",
+            arguments: { pr: "acme/app#42" },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 0, reason: "test" },
+        }),
+        "",
+      ].join("\n"),
     );
-    input.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: "ping-fast", method: "ping" })}\n`,
-    );
-
-    await pingReceived;
-    expect(receivedIds).toEqual(["ping-fast"]);
-
-    releaseTool();
     input.end();
+
     await done;
 
-    expect(receivedIds).toEqual(["ping-fast", "slow-tool"]);
+    expect(received.map((m) => m["id"])).toEqual([1, 0]);
   });
 });
