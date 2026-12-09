@@ -775,6 +775,33 @@ describe("heterogeneous ensemble v2 schema and verifyHarness", () => {
     });
   });
 
+  it("skips resolving verifyHarnessName when verify is false", async () => {
+    const calls: string[] = [];
+    const resolveOne = vi.fn(async (harnessName: string) => {
+      calls.push(harnessName);
+      return {
+        harness: {
+          name: harnessName,
+          credentialKeys: [],
+          available: async () => true,
+          review: async () => "",
+        },
+        harnessEnv: { KEY_FOR: harnessName },
+      };
+    });
+
+    const resolved = await resolveEnsembleAndVerifyHarnesses({
+      defaultHarnessName: "whip",
+      verify: false,
+      verifyHarnessName: "claude",
+      resolveOne,
+    });
+
+    expect(calls).toEqual(["whip"]);
+    expect(resolved.verifyHarness).toBeUndefined();
+    expect(resolved.verifyHarnessEnv).toBeUndefined();
+  });
+
   it("allows same-model legs with distinct harness or reasoning and rejects identical duplicate legs", () => {
     const validMixedHarness = config({
       ensemble: [

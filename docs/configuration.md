@@ -175,10 +175,11 @@ true|false`), may optionally suggest a lower `severity` (downgrade-only:
   and concerns are dropped, and the reviewer's noise `profile` is re-applied
   after calibration — so downgrading `blocker → warning` can remove a
   `REQUEST_CHANGES` verdict, and downgrading `warning → nit` is suppressed
-  under `chill`. Set `verifyModel` /
-  `verifyReasoning` (or the `verify-model` / `verify-reasoning` Action inputs)
-  to run verification on a second model family (cross-model verification)
-  instead of reusing the reviewer's own `model` / `reasoning`. Whenever a real
+  under `chill`. Set `verifyHarness` / `verifyModel` /
+  `verifyReasoning` (or the `verify-harness` / `verify-model` /
+  `verify-reasoning` Action inputs) to run verification on a second harness or
+  model family (cross-model verification) instead of falling back to the
+  reviewer's own `harness` / `model` / `reasoning`. Whenever a real
   checkout exists (independent of whether the primary review ran agentic or
   headless), the verifier runs agentic: each candidate finding is warmed with
   its diff hunk, +/-30 lines of head-file context, and matching call sites, and
@@ -195,7 +196,7 @@ true|false`), may optionally suggest a lower `severity` (downgrade-only:
   checkout exists, verification runs headless from the diff alone and rejects
   claims that depend on code it can't see. Turn off with `verify: false` /
   `--no-verify`.
-- **Ensemble**: run the review across at least 2 models (`ensemble` at top level or per reviewer, or `--ensemble`). Each entry in `.loupe.json` can be a model string or an object `{ model, harness?, reasoning?, maxTurns? }` so heterogeneous panels can mix harnesses, reasoning levels, and turn caps. Agreement clustering stays anchor-based (non-transitive): general body similarity matches within 5 lines on the same file, and findings up to 12 lines apart also cluster when they share matching titles or at least 2 distinctive backticked code identifiers. Votes are deduplicated by canonical `provider/model` string against the full configured distinct-model panel denominator (so duplicate model entries or a failed leg can never manufacture a false majority). The verification pass (using `verifyHarness` / `verifyModel` / `verifyReasoning` when configured) still runs on majority-confirmed findings and concerns, and also checks high-severity (`blocker` / `warning`) minority findings (preferring a surviving leg from another model family when no explicit verifier is configured): a minority finding promotes to inline ONLY on an explicit `real: true` verdict (never on `failed`, `invalid`, `skipped`, or missing verdict IDs) and is badged distinctly (`🔎 1/2 · verified`) from multi-model consensus (`🤝 2/2`); explicitly refuted (`real: false`) minority findings are dropped from the lower-confidence drawer too. Higher precision at N× the review cost.
+- **Ensemble**: run the review across at least 2 legs (`ensemble` at top level or per reviewer, or `--ensemble`). Each entry in `.loupe.json` can be a model string or an object `{ model, harness?, reasoning?, maxTurns? }` so heterogeneous panels can mix harnesses, reasoning levels, and turn caps. Agreement clustering stays anchor-based (non-transitive): general body similarity matches within 5 lines on the same file, and findings from distinct voters up to 12 lines apart also cluster when they share matching titles or at least 2 distinctive backticked code identifiers (`>= 6` chars) with supporting body similarity (`>= 0.5x` threshold). Votes are deduplicated by effective `(canonicalModel, harness, reasoning)` voter identity (`resolveEnsembleVoterIds` keeps plain `provider/model` when models are distinct and appends `@<harness>` / `@<reasoning>` only for differing dimensions on intentionally repeated models; exact duplicate legs are rejected by config validation) against the full configured distinct-voter panel denominator (so duplicate entries or a failed leg can never manufacture a false majority). The verification pass (using `verifyHarness` / `verifyModel` / `verifyReasoning` when configured) still runs on majority-confirmed findings and concerns, and also checks high-severity (`blocker` / `warning`) minority findings (preferring a surviving leg from another model family when no explicit verifier is configured): a minority finding promotes to inline ONLY on an explicit `real: true` verdict whose calibrated severity stays `blocker` or `warning` (never on `failed`, `invalid`, `skipped`, missing verdict IDs, or downgrades to `nit`) and is badged distinctly (`🔎 1/2 · verified`) from multi-model consensus (`🤝 2/2`); explicitly refuted (`real: false`) minority findings are dropped from the lower-confidence drawer too. Higher precision at N× the review cost.
 - **Noise profile** — `quiet` posts only blockers, `chill` (default) blockers +
   warnings, `assertive` everything. Both prompt-level and a hard severity
   filter.

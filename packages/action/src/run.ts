@@ -132,6 +132,7 @@ export async function resolveHarness(input: {
  */
 export async function resolveEnsembleAndVerifyHarnesses(input: {
   readonly defaultHarnessName: string;
+  readonly verify?: boolean;
   readonly verifyHarnessName?: HarnessName;
   readonly ensembleModels?: readonly EnsembleLegSpec[];
   readonly resolveOne: (
@@ -158,9 +159,10 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
   };
 
   const primary = await get(input.defaultHarnessName);
-  const verifyResolved = input.verifyHarnessName
-    ? await get(input.verifyHarnessName)
-    : undefined;
+  const verifyResolved =
+    input.verify !== false && input.verifyHarnessName
+      ? await get(input.verifyHarnessName)
+      : undefined;
   const ensembleModels: EnsembleModelInput[] | undefined = input.ensembleModels
     ? await Promise.all(
         input.ensembleModels.map(async (leg): Promise<EnsembleModelInput> => {
@@ -201,6 +203,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
   const { logger } = input;
   const resolved = await resolveEnsembleAndVerifyHarnesses({
     defaultHarnessName: input.harnessName,
+    verify: input.verify,
     verifyHarnessName: input.verifyHarnessName,
     ensembleModels: input.ensembleModels,
     resolveOne: (harnessName) =>

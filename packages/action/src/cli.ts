@@ -347,12 +347,15 @@ program
         // to the file so a top-level .loupe.json promptCache:false still wins.
         const promptCache =
           opts.promptCache === false ? false : settings.promptCache;
-        const ensembleModels = opts.ensemble
+        const explicitEnsemble = opts.ensemble
           ? opts.ensemble
               .split(",")
               .map((m) => m.trim())
               .filter(Boolean)
-          : settings.ensemble;
+          : undefined;
+        const ensembleModels =
+          explicitEnsemble ??
+          (opts.model === undefined ? settings.ensemble : undefined);
         const skills = opts.skills
           ? opts.skills
               .split(",")
@@ -415,7 +418,7 @@ program
                 include: r.include,
                 exclude: r.exclude,
                 agentic: r.agentic ?? opts.agentic,
-                model: r.model ?? model,
+                model: opts.model ?? r.model ?? model,
                 reasoning: r.reasoning
                   ? parseReasoning(r.reasoning)
                   : reasoning,
@@ -429,7 +432,11 @@ program
                 hotspots: r.hotspots ?? settings.hotspots,
                 incidentMemoryText:
                   r.incidentMemoryText ?? settings.incidentMemoryText,
-                ensembleModels: r.ensemble ?? ensembleModels,
+                ensembleModels:
+                  explicitEnsemble ??
+                  (opts.model === undefined
+                    ? (r.ensemble ?? ensembleModels)
+                    : undefined),
                 skills: r.skills ?? skills,
                 maxTurns: r.maxTurns ?? maxTurns,
                 maxComments: r.maxComments ?? maxComments,
@@ -767,10 +774,15 @@ program
           for (const r of reviewers) {
             const reviewerHarnessName =
               opts.harness ?? r.harness ?? harnessName;
+            const verify = opts.verify === false ? false : (r.verify ?? true);
             const resolved = await resolveEnsembleAndVerifyHarnesses({
               defaultHarnessName: reviewerHarnessName,
+              verify,
               verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
-              ensembleModels: r.ensemble ?? settings.ensemble,
+              ensembleModels:
+                opts.model === undefined
+                  ? (r.ensemble ?? settings.ensemble)
+                  : undefined,
               resolveOne: getResolvedHarness,
             });
             specs.push({
@@ -797,7 +809,7 @@ program
                       ? parseReasoning(r.reasoning)
                       : reasoning,
                   profile: opts.profile ? profile : (r.profile ?? profile),
-                  verify: opts.verify === false ? false : (r.verify ?? true),
+                  verify,
                   verifyHarness: resolved.verifyHarness,
                   verifyHarnessEnv: resolved.verifyHarnessEnv,
                   verifyModel: r.verifyModel ?? settings.verifyModel,

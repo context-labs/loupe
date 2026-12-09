@@ -511,8 +511,10 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           settings.harness ??
           DEFAULT_HARNESS;
         const providers = resolveProviders("env,dotenv");
+        const verify = input.verify ?? reviewerProfile?.verify ?? true;
         const resolved = await resolveEnsembleAndVerifyHarnesses({
           defaultHarnessName: harnessName,
+          verify,
           verifyHarnessName:
             reviewerProfile?.verifyHarness ?? settings.verifyHarness,
           ensembleModels:
@@ -552,7 +554,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           reasoning:
             input.reasoning ?? reviewerProfile?.reasoning ?? settings.reasoning,
           profile: reviewerProfile?.profile ?? settings.profile ?? "chill",
-          verify: input.verify ?? reviewerProfile?.verify ?? true,
+          verify,
           verifyHarness: resolved.verifyHarness,
           verifyHarnessEnv: resolved.verifyHarnessEnv,
           verifyModel: reviewerProfile?.verifyModel ?? settings.verifyModel,
