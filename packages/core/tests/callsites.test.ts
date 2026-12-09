@@ -813,4 +813,75 @@ describe("oxc-parser AST export and call-site extraction", () => {
       "packages/app/src/index.ts:3",
     ]);
   });
+
+  it("extracts exports inside declare module and namespace blocks in .d.ts and .ts files", () => {
+    const dtsExports = changedExports([
+      {
+        path: "types/cache.d.ts",
+        patch: [
+          "@@ -1,4 +1,4 @@",
+          ' declare module "@acme/cache" {',
+          "-  export function readCache(key: string): string;",
+          "+  export function readCache(key: string): string | undefined;",
+          " }",
+        ].join("\n"),
+      },
+      {
+        path: "src/ns.ts",
+        patch: [
+          "@@ -1,4 +1,4 @@",
+          " export namespace Metrics {",
+          "-  export function recordTick(n: number) { return n; }",
+          "+  export function recordTick(n: number, unit: string) { return `${n}${unit}`; }",
+          " }",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(dtsExports).toEqual([
+      { name: "readCache", file: "types/cache.d.ts" },
+      { name: "Metrics", file: "src/ns.ts" },
+      { name: "recordTick", file: "src/ns.ts" },
+    ]);
+  });
+
+  it("tracks TSImportEqualsDeclaration bindings across sibling packages and filters import lines", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-import-equals-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function readCache() { return 'ok'; }\n",
+    );
+    const appLines = [
+      'import readCache = require("@acme/core");',
+      "export function load() {",
+      "  return readCache();",
+      "}",
+    ];
+    writeFileSync(
+      join(cwd, "packages/app/src/index.ts"),
+      `${appLines.join("\n")}\n`,
+    );
+
+    expect(importsSymbol(appLines, "readCache")).toBe(true);
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "readCache", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "packages/app/src/index.ts:3",
+    ]);
+  });
 });
