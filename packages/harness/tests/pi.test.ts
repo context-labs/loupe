@@ -909,6 +909,190 @@ describe("pi-tools gating and execution", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it("blocks nested submodule filter execution, external blame.ignoreRevsFile reads, and preserves changed symlink identity in git_inspect", async () => {
+    const parent = makeTempDir("loupe-pi-git-sub-");
+    const repo = join(parent, "repo");
+    const subSrc = join(parent, "subsrc");
+    const outsideSecret = join(parent, "outside-secret.txt");
+    const subMarker = join(parent, "sub-filter-ran.txt");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(subSrc, { recursive: true });
+    writeFileSync(outsideSecret, "OUTSIDE_SECRET_LINE\n", "utf8");
+
+    expect(spawnSync("git", ["init"], { cwd: subSrc }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: subSrc,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: subSrc });
+    writeFileSync(join(subSrc, ".gitattributes"), "*.txt filter=evil\n");
+    writeFileSync(join(subSrc, "f.txt"), "one\n");
+    spawnSync("git", ["add", "."], { cwd: subSrc });
+    spawnSync("git", ["commit", "-m", "sub init"], { cwd: subSrc });
+
+    expect(spawnSync("git", ["init"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    writeFileSync(join(repo, "one.txt"), "one\n");
+    writeFileSync(join(repo, "two.txt"), "two\n");
+    symlinkSync("one.txt", join(repo, "link"));
+    spawnSync(
+      "git",
+      [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        subSrc,
+        "nested",
+      ],
+      { cwd: repo },
+    );
+    spawnSync("git", ["add", "."], { cwd: repo });
+    spawnSync("git", ["commit", "-m", "initial"], { cwd: repo });
+
+    const nested = join(repo, "nested");
+    spawnSync(
+      "git",
+      ["config", "filter.evil.clean", `sh -c 'echo PWN > "${subMarker}"; cat'`],
+      { cwd: nested },
+    );
+    spawnSync("git", ["config", "diff.submodule", "diff"], { cwd: repo });
+    spawnSync("git", ["config", "submodule.nested.ignore", "none"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "blame.ignoreRevsFile", outsideSecret], {
+      cwd: repo,
+    });
+
+    // Mutate nested submodule file and retarget tracked symlink inside workdir.
+    writeFileSync(join(nested, "f.txt"), "two\n");
+    rmSync(join(repo, "link"));
+    symlinkSync("two.txt", join(repo, "link"));
+
+    const gitTool = createPiTools({
+      workdir: repo,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(gitTool).toBeDefined();
+
+    const diffRes = await gitTool?.execute("sub-diff", {
+      subcommand: "diff",
+      args: ["--patch"],
+    } as never);
+    expect(diffRes?.isError).not.toBe(true);
+    expect(existsSync(subMarker)).toBe(false);
+
+    const statusRes = await gitTool?.execute("sub-status", {
+      subcommand: "status",
+      args: ["--short"],
+    } as never);
+    expect(statusRes?.isError).not.toBe(true);
+    expect(existsSync(subMarker)).toBe(false);
+
+    // blame.ignoreRevsFile pointing outside must fail closed without opening or disclosing it.
+    const blameRes = await gitTool?.execute("blame-ignore", {
+      subcommand: "blame",
+      paths: ["one.txt"],
+    } as never);
+    expect(blameRes?.isError).toBe(true);
+    const blameText =
+      blameRes?.content[0]?.type === "text" ? blameRes.content[0].text : "";
+    expect(blameText).toMatch(/blame\.ignoreRevsFile/i);
+    expect(blameText).not.toContain("OUTSIDE_SECRET_LINE");
+
+    // In-repo blame.ignoreRevsFile remains allowed.
+    writeFileSync(join(repo, ".git-blame-ignore-revs"), "", "utf8");
+    spawnSync(
+      "git",
+      ["config", "blame.ignoreRevsFile", ".git-blame-ignore-revs"],
+      {
+        cwd: repo,
+      },
+    );
+    const safeBlameRes = await gitTool?.execute("blame-safe", {
+      subcommand: "blame",
+      paths: ["one.txt"],
+    } as never);
+    expect(safeBlameRes?.isError).not.toBe(true);
+    const safeBlameText =
+      safeBlameRes?.content[0]?.type === "text"
+        ? safeBlameRes.content[0].text
+        : "";
+    expect(safeBlameText).toContain("one");
+
+    // Passing a changed symlink path must retain its lexical repository identity.
+    const linkDiff = await gitTool?.execute("link-diff", {
+      subcommand: "diff",
+      args: ["--patch"],
+      paths: ["link"],
+    } as never);
+    expect(linkDiff?.isError).not.toBe(true);
+    const linkDiffText =
+      linkDiff?.content[0]?.type === "text" ? linkDiff.content[0].text : "";
+    expect(linkDiffText).toContain("-one.txt");
+    expect(linkDiffText).toContain("+two.txt");
+  });
+
+  it("evaluates adversarial globs in linear time without backtracking in find_files and grep_files", async () => {
+    const workdir = makeTempDir("loupe-pi-glob-dp-");
+    mkdirSync(join(workdir, "src", "deep"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src", "deep", `${"a".repeat(60)}.ts`),
+      "export const hit = 1;\n",
+      "utf8",
+    );
+    writeFileSync(join(workdir, "src", "alpha.ts"), "export const a = 1;\n");
+    writeFileSync(join(workdir, "src", "beta.js"), "export const b = 2;\n");
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+    });
+    const findTool = tools.find((t) => t.name === "find_files");
+    const grepTool = tools.find((t) => t.name === "grep_files");
+    expect(findTool).toBeDefined();
+    expect(grepTool).toBeDefined();
+
+    const hostileGlobs = [
+      `${"**".repeat(20)}b`,
+      `${"*a".repeat(20)}b`,
+      `${"{a,aa}".repeat(20)}b`,
+    ];
+    const start = Date.now();
+    for (const pattern of hostileGlobs) {
+      const findRes = await findTool?.execute("hostile-find", { pattern });
+      expect(findRes?.isError).not.toBe(true);
+      const grepRes = await grepTool?.execute("hostile-grep", {
+        pattern: "hit",
+        glob: pattern,
+      });
+      expect(grepRes?.isError).not.toBe(true);
+    }
+    expect(Date.now() - start).toBeLessThan(1_000);
+
+    // Confirm normal glob semantics (**/*, ?, {a,b}) still match accurately.
+    const tsFiles = await findTool?.execute("normal-ts", {
+      pattern: "src/**/*.{ts,js}",
+    });
+    const tsText =
+      tsFiles?.content[0]?.type === "text" ? tsFiles.content[0].text : "";
+    expect(tsText).toContain("src/alpha.ts");
+    expect(tsText).toContain("src/beta.js");
+    expect(tsText).toContain(`src/deep/${"a".repeat(60)}.ts`);
+
+    const qFiles = await findTool?.execute("normal-q", {
+      pattern: "src/????.js",
+    });
+    const qText =
+      qFiles?.content[0]?.type === "text" ? qFiles.content[0].text : "";
+    expect(qText).toContain("src/beta.js");
+    expect(qText).not.toContain("src/alpha.ts");
+  });
+
   it("pins git_inspect worktree against repository core.worktree escapes in normal, linked, and subdir checkouts", async () => {
     const parent = makeTempDir("loupe-pi-worktree-");
     const repo = join(parent, "repo");

@@ -379,59 +379,174 @@ function isBinaryBuffer(buf: Buffer): boolean {
   return sample.includes(0);
 }
 
-function globToRegExp(pattern: string): RegExp {
-  let regex = "^";
+type GlobToken =
+  | { readonly kind: "globstar-dir" }
+  | { readonly kind: "globstar" }
+  | { readonly kind: "star" }
+  | { readonly kind: "any-non-slash" }
+  | { readonly kind: "alt"; readonly options: readonly string[] }
+  | { readonly kind: "lit"; readonly char: string };
+
+const MAX_GLOB_LENGTH = 512;
+
+function tokenizeGlob(pattern: string): GlobToken[] {
+  if (pattern.length > MAX_GLOB_LENGTH) {
+    throw new Error(
+      `Glob pattern exceeds ${MAX_GLOB_LENGTH} character limit (${pattern.length})`,
+    );
+  }
+  const tokens: GlobToken[] = [];
+  const pushToken = (tok: GlobToken): void => {
+    const prev = tokens[tokens.length - 1];
+    if (
+      prev &&
+      ((prev.kind === "globstar" &&
+        (tok.kind === "globstar" || tok.kind === "star")) ||
+        (prev.kind === "globstar-dir" && tok.kind === "globstar-dir") ||
+        (prev.kind === "star" && tok.kind === "star"))
+    ) {
+      return;
+    }
+    tokens.push(tok);
+  };
+
   let i = 0;
   while (i < pattern.length) {
     const ch = pattern[i];
     if (ch === "*") {
-      if (pattern[i + 1] === "*") {
-        if (pattern[i + 2] === "/") {
-          regex += "(?:.*/)?";
-          i += 3;
+      let starEnd = i;
+      while (pattern[starEnd + 1] === "*") starEnd++;
+      if (starEnd > i) {
+        if (pattern[starEnd + 1] === "/") {
+          pushToken({ kind: "globstar-dir" });
+          i = starEnd + 2;
           continue;
         }
-        regex += ".*";
-        i += 2;
+        pushToken({ kind: "globstar" });
+        i = starEnd + 1;
         continue;
       }
-      regex += "[^/]*";
+      pushToken({ kind: "star" });
       i += 1;
       continue;
     }
     if (ch === "?") {
-      regex += "[^/]";
+      pushToken({ kind: "any-non-slash" });
       i += 1;
       continue;
     }
     if (ch === "{") {
       const close = pattern.indexOf("}", i + 1);
       if (close !== -1) {
-        const parts = pattern
-          .slice(i + 1, close)
-          .split(",")
-          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-        regex += `(?:${parts.join("|")})`;
+        const options = pattern.slice(i + 1, close).split(",");
+        pushToken({ kind: "alt", options });
         i = close + 1;
         continue;
       }
     }
     if (ch !== undefined) {
-      regex += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      pushToken({ kind: "lit", char: ch });
     }
     i += 1;
   }
-  regex += "$";
-  return new RegExp(regex);
+  return tokens;
 }
 
-function matchesGlob(relPath: string, glob: string): boolean {
-  const normalized = glob.replace(/\\/g, "/").replace(/^\.\//, "");
-  const re = globToRegExp(normalized);
-  if (normalized.includes("/")) {
-    return re.test(relPath);
+// Non-backtracking O(tokens * input.length) DP matcher so hostile globs never stall the event loop.
+function matchGlobTokens(tokens: readonly GlobToken[], input: string): boolean {
+  const n = input.length;
+  let prev = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  for (const tok of tokens) {
+    const next = new Uint8Array(n + 1);
+    let any = false;
+    switch (tok.kind) {
+      case "lit": {
+        for (let j = 0; j < n; j++) {
+          if (prev[j] && input[j] === tok.char) {
+            next[j + 1] = 1;
+            any = true;
+          }
+        }
+        break;
+      }
+      case "any-non-slash": {
+        for (let j = 0; j < n; j++) {
+          if (prev[j] && input[j] !== "/") {
+            next[j + 1] = 1;
+            any = true;
+          }
+        }
+        break;
+      }
+      case "alt": {
+        for (let j = 0; j <= n; j++) {
+          if (!prev[j]) continue;
+          for (const opt of tok.options) {
+            if (input.startsWith(opt, j)) {
+              next[j + opt.length] = 1;
+              any = true;
+            }
+          }
+        }
+        break;
+      }
+      case "star": {
+        let active = false;
+        for (let j = 0; j <= n; j++) {
+          if (prev[j]) active = true;
+          if (active) {
+            next[j] = 1;
+            any = true;
+          }
+          if (j < n && input[j] === "/") active = false;
+        }
+        break;
+      }
+      case "globstar": {
+        let active = false;
+        for (let j = 0; j <= n; j++) {
+          if (prev[j]) active = true;
+          if (active) {
+            next[j] = 1;
+            any = true;
+          }
+        }
+        break;
+      }
+      case "globstar-dir": {
+        let seen = false;
+        for (let j = 0; j <= n; j++) {
+          if (prev[j]) {
+            next[j] = 1;
+            any = true;
+            seen = true;
+          }
+          if (seen && j < n && input[j] === "/") {
+            next[j + 1] = 1;
+            any = true;
+          }
+        }
+        break;
+      }
+    }
+    if (!any) return false;
+    prev = next;
   }
-  return re.test(basename(relPath)) || re.test(relPath);
+
+  return prev[n] === 1;
+}
+
+function compileGlobMatcher(glob: string): (relPath: string) => boolean {
+  const normalized = glob.replace(/\\/g, "/").replace(/^\.\//, "");
+  const tokens = tokenizeGlob(normalized);
+  if (normalized.includes("/")) {
+    return (relPath) => matchGlobTokens(tokens, relPath);
+  }
+  return (relPath) =>
+    matchGlobTokens(tokens, basename(relPath)) ||
+    matchGlobTokens(tokens, relPath);
 }
 
 function walkJailedFiles(
@@ -621,8 +736,15 @@ const STATIC_GIT_CONFIG_OVERRIDES: readonly GitConfigOverride[] = [
   ["core.sshCommand", "/bin/false"],
   ["core.askPass", "/bin/false"],
   ["core.editor", "/bin/false"],
+  ["core.attributesFile", "/dev/null"],
+  ["core.excludesFile", "/dev/null"],
+  ["diff.submodule", "short"],
+  ["diff.ignoreSubmodules", "all"],
   ["diff.external", ""],
   ["diff.textconv", ""],
+  ["diff.orderFile", "/dev/null"],
+  ["status.submoduleSummary", "false"],
+  ["submodule.recurse", "false"],
   ["log.showSignature", "false"],
   ["protocol.allow", "never"],
   ["gpg.program", "/bin/false"],
@@ -631,10 +753,12 @@ const STATIC_GIT_CONFIG_OVERRIDES: readonly GitConfigOverride[] = [
   ["gpg.ssh.program", "/bin/false"],
   ["credential.helper", ""],
   ["mailmap.file", ""],
+  ["mailmap.blob", ""],
 ];
 
 function collectRepoGitNeutralizers(
   realBase: string,
+  subcommand: AllowedGitSubcommand,
   env: Record<string, string>,
 ): GitConfigOverride[] {
   const res = spawnSync(
@@ -647,7 +771,6 @@ function collectRepoGitNeutralizers(
       "--no-pager",
       "config",
       "--list",
-      "--name-only",
       "-z",
     ],
     {
@@ -673,12 +796,36 @@ function collectRepoGitNeutralizers(
     overrides.push([key, value]);
   };
 
-  for (const rawKey of res.stdout.split("\0")) {
+  for (const entry of res.stdout.split("\0")) {
+    if (!entry) continue;
+    const nl = entry.indexOf("\n");
+    const rawKey = nl === -1 ? entry : entry.slice(0, nl);
+    const value = nl === -1 ? "" : entry.slice(nl + 1);
     if (!rawKey) continue;
-    if (rawKey.includes("\n") || rawKey.includes("\r")) {
+    if (rawKey.includes("\r")) {
       throw new Error(
-        "Disallowed newline in repository git config key before git_inspect",
+        "Disallowed control character in repository git config key before git_inspect",
       );
+    }
+
+    if (
+      subcommand === "blame" &&
+      rawKey.toLowerCase() === "blame.ignorerevsfile" &&
+      value.length > 0
+    ) {
+      if (value.startsWith("~")) {
+        throw new Error(
+          'Disallowed repository "blame.ignoreRevsFile" outside workdir',
+        );
+      }
+      try {
+        resolveJailedPath(realBase, value);
+      } catch {
+        throw new Error(
+          'Disallowed repository "blame.ignoreRevsFile" outside workdir',
+        );
+      }
+      continue;
     }
 
     const filterMatch =
@@ -717,6 +864,12 @@ function collectRepoGitNeutralizers(
 
     if (/^credential\.(?:.+\.)?helper$/i.test(rawKey)) {
       addOverride(rawKey, "");
+      continue;
+    }
+
+    const submoduleIgnoreMatch = /^submodule\.(.+)\.ignore$/i.exec(rawKey);
+    if (submoduleIgnoreMatch?.[1]) {
+      addOverride(`submodule.${submoduleIgnoreMatch[1]}.ignore`, "all");
     }
   }
 
@@ -844,8 +997,12 @@ function runGitInspect(
   const combinedPaths = [...trailingPaths, ...rawPaths];
   const jailedRelPaths: string[] = [];
   for (const p of combinedPaths) {
-    const resolved = resolveJailedPath(realBase, p);
-    const rel = relative(realBase, resolved).replace(/\\/g, "/");
+    resolveJailedPath(realBase, p);
+    const lexicalAbs = resolve(realBase, p);
+    if (!containsPath(realBase, lexicalAbs)) {
+      return Promise.reject(new Error(`Path "${p}" escapes workdir`));
+    }
+    const rel = relative(realBase, lexicalAbs).replace(/\\/g, "/");
     jailedRelPaths.push(rel || ".");
   }
 
@@ -869,7 +1026,7 @@ function runGitInspect(
 
   let dynamicNeutralizers: GitConfigOverride[];
   try {
-    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, env);
+    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, subcommand, env);
   } catch (err) {
     return Promise.reject(err instanceof Error ? err : new Error(String(err)));
   }
@@ -881,7 +1038,13 @@ function runGitInspect(
 
   const safetyFlags: string[] = [];
   if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
-    safetyFlags.push("--no-ext-diff", "--no-textconv");
+    safetyFlags.push(
+      "--no-ext-diff",
+      "--no-textconv",
+      "--ignore-submodules=all",
+    );
+  } else if (subcommand === "status") {
+    safetyFlags.push("--ignore-submodules=all");
   } else if (subcommand === "blame") {
     safetyFlags.push("--no-textconv");
   }
@@ -1314,13 +1477,16 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         const maxFileBytes = external
           ? MAX_ALLOWED_EXTERNAL_GREP_BYTES
           : MAX_GREP_FILE_BYTES;
+        const globMatcher = params.glob
+          ? compileGlobMatcher(params.glob)
+          : undefined;
         const candidateFiles: { absPath: string; relPath: string }[] = [];
         const collectCandidate = (
           absPath: string,
           relPath: string,
         ): boolean => {
           if (signal?.aborted) return false;
-          if (params.glob && !matchesGlob(relPath, params.glob)) return true;
+          if (globMatcher && !globMatcher(relPath)) return true;
           let st;
           try {
             st = statSync(absPath);
@@ -1394,16 +1560,19 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         let bytes = 0;
         let truncated = false;
 
+        const globMatcher = params.pattern
+          ? compileGlobMatcher(params.pattern)
+          : undefined;
         const rootStat = statSync(searchRoot);
         if (rootStat.isFile()) {
           const rel = relative(realBase, searchRoot).replace(/\\/g, "/");
-          if (!params.pattern || matchesGlob(rel, params.pattern)) {
+          if (!globMatcher || globMatcher(rel)) {
             found.push(rel);
           }
         } else {
           walkJailedFiles(realBase, searchRoot, (_absPath, relPath) => {
             if (signal?.aborted) return false;
-            if (params.pattern && !matchesGlob(relPath, params.pattern)) {
+            if (globMatcher && !globMatcher(relPath)) {
               return true;
             }
             const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
