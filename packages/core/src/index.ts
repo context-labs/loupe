@@ -2227,7 +2227,7 @@ async function verifyInline(
           });
           updated = { ...updated, severity: nextSeverity };
         }
-        if (verifyAgentic && v?.proof !== undefined) {
+        if (verifyAgentic && hasShell && v?.proof !== undefined) {
           attachedProofs++;
           updated = { ...updated, proof: v.proof };
         }

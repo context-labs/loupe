@@ -180,6 +180,13 @@ function resolveBuiltinModel(
   ctxEnv: Record<string, string>,
 ): ResolvedPiModel {
   const catalog = getCatalog();
+  const provider = catalog.getProvider(providerId);
+  if (provider?.auth && !provider.auth.apiKey && provider.auth.oauth) {
+    throw new HarnessError(
+      `Provider "${providerId}" only supports stored OAuth authentication, which is not supported by loupe's stateless pi harness. Use an API-key provider (for example "openai/${modelId}") or the "codex" CLI harness instead.`,
+      "unknown",
+    );
+  }
   const exact = catalog.getModel(providerId, modelId);
   if (exact) {
     return {
@@ -200,7 +207,6 @@ function resolveBuiltinModel(
     };
   }
 
-  const provider = catalog.getProvider(providerId);
   return {
     model: {
       id: modelId,

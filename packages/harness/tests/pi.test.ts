@@ -2047,4 +2047,23 @@ describe("piHarness in-process loop", () => {
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout).toContain("CAUGHT_TIMEOUT");
   });
+
+  it("rejects OAuth-only built-in providers such as openai-codex with an actionable auth error", () => {
+    expect(() =>
+      resolvePiModel("openai-codex/gpt-5.4", {
+        env: { OPENAI_API_KEY: "sk-test-openai-key" },
+      }),
+    ).toThrow(HarnessError);
+
+    try {
+      resolvePiModel("openai-codex:gpt-5.4", {
+        env: { OPENAI_API_KEY: "sk-test-openai-key" },
+      });
+    } catch (err) {
+      expect(err).toBeInstanceOf(HarnessError);
+      expect((err as HarnessError).kind).toBe("unknown");
+      expect((err as HarnessError).message).toContain("openai-codex");
+      expect((err as HarnessError).message).toContain("openai/gpt-5.4");
+    }
+  });
 });

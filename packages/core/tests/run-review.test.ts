@@ -2362,4 +2362,43 @@ describe("combined summary handling for in-progress Running rows", () => {
       blockerPlusRunning.indexOf("| **code** |"),
     );
   });
+
+  it("strips verifier-emitted proof blocks when the harness has no shell capability", async () => {
+    const api = fakeOctokit({});
+    const { harness } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Unhandled null pointer",
+        },
+      ]),
+      verify: JSON.stringify({
+        verdicts: [
+          {
+            index: 0,
+            real: true,
+            reason: "Confirmed by code inspection",
+            proof: {
+              command: "bun test svc/a.test.ts",
+              output: "FAIL: TypeError",
+            },
+          },
+        ],
+      }),
+    });
+    const noShellHarness = {
+      ...harness,
+      capabilities: { shell: false },
+    };
+
+    await runReview(request(api, noShellHarness, checkout(), { verify: true }));
+    const postedComments =
+      api.pulls.createReview.mock.calls[0]?.[0]?.comments ?? [];
+    expect(postedComments).toHaveLength(1);
+    expect(postedComments[0]?.body).toContain("Unhandled null pointer");
+    expect(postedComments[0]?.body).not.toContain("Verified repro");
+    expect(postedComments[0]?.body).not.toContain("bun test svc/a.test.ts");
+  });
 });

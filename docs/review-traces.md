@@ -37,8 +37,9 @@ For every reviewer (or the single default review), the summary gets one section
 Output is **bounded**: tool args/results and reply blobs are truncated, reasoning
 is head-only, each reviewer section and the whole file have a character cap. The
 step summary is free of unbounded dumps; "full detail is in the job logs" is
-real, because the harness's raw stderr/stdout and structured events are still
-logged as before.
+accurate for CLI harnesses, whose raw stderr/stdout and structured events are
+logged as before; Pi's in-process logger records bounded tool arguments and
+300-character tool-result previews rather than full reasoning or reply text.
 
 Known **secrets don't leak**: CLI harnesses pass resolved credential values
 (e.g. `ANTHROPIC_API_KEY`) to the subprocess via its env, while the built-in
