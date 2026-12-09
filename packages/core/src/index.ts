@@ -19,6 +19,7 @@ import {
 } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
+import { jsonrepair } from "jsonrepair";
 import picomatch from "picomatch";
 
 import {
@@ -61,10 +62,17 @@ import {
   mergeEnsemble,
   SIMILARITY_THRESHOLD,
 } from "./ensemble";
-import { parseReviewOutput, parseVerification } from "./parse";
+import {
+  parseReviewOutput,
+  parseVerification,
+  type ParsedReview,
+  type Verdict,
+  type VerificationResult,
+} from "./parse";
 import {
   severityRank,
   severitiesForProfile,
+  verificationSchema,
   type Concern,
   type Finding,
   type Note,
@@ -73,17 +81,22 @@ import {
   type Severity,
 } from "./types";
 import {
+  buildJsonRepairSystemPrompt,
+  buildJsonRepairUserPrompt,
   buildSystemPrompt,
   buildUserPrompt,
   buildVerifySystemPrompt,
   buildVerifyUserPrompt,
+  exportCallSiteKey,
   type ReasoningEffort,
 } from "./prompt";
 import {
   changedExports,
+  createCallSitesCache,
   transitiveCallSites,
   renderCallSites,
   type CallSite,
+  type CallSitesCache,
   type ChangedExport,
 } from "./callsites";
 import { buildBlastRadiusDiagram, type BlastRadiusDiagram } from "./diagram";
@@ -352,19 +365,25 @@ export function removeDiffFile(diffPath: string | undefined): void {
 
 /**
  * Ephemeral per-run cache shared across concurrent reviewers within a single
- * orchestrator run, avoiding redundant synchronous call-site scans and
- * `formal/` directory walks when multiple reviewers share the same file scope.
+ * orchestrator run. Stores in-flight Promises so concurrent reviewers coalesce
+ * onto a single computation (rejected promises are evicted so transient errors
+ * never poison subsequent callers).
+ *
+ * SAFETY INVARIANT: Never cache `checkPublishable`, `checkPrOpen`, or any live
+ * head-freshness check here; those must remain live GitHub reads.
  */
 export type ReviewRunCache = {
-  readonly callSites: Map<string, string>;
+  readonly callSites: Map<string, Promise<string>>;
   readonly callSiteData?: Map<
     string,
-    {
+    Promise<{
       readonly exports: readonly ChangedExport[];
       readonly sites: ReadonlyMap<string, readonly CallSite[]>;
-    }
+    }>
   >;
-  readonly formalSpecs: Map<string, readonly FormalSpecHit[]>;
+  /** Per-file and per-symbol callsite cache shared across reviewers with different file globs. */
+  readonly callSitesCache?: CallSitesCache;
+  readonly formalSpecs: Map<string, Promise<readonly FormalSpecHit[]>>;
   readonly deltas: Map<string, Promise<Set<string>>>;
   readonly hotspots: Map<string, Promise<string>>;
   readonly hotspotsData?: Map<string, Promise<readonly FileHotspot[]>>;
@@ -374,11 +393,98 @@ export function createReviewRunCache(): ReviewRunCache {
   return {
     callSites: new Map(),
     callSiteData: new Map(),
+    callSitesCache: createCallSitesCache(),
     formalSpecs: new Map(),
     deltas: new Map(),
     hotspots: new Map(),
     hotspotsData: new Map(),
   };
+}
+
+/**
+ * Coalesce concurrent async work in a Promise-valued Map. Inserts synchronously
+ * before awaiting and evicts on rejection so transient failures never poison
+ * the cache.
+ */
+function getOrCachePromise<V>(
+  cache: Map<string, Promise<V>> | undefined,
+  key: string,
+  compute: () => Promise<V>,
+): Promise<V> {
+  const existing = cache?.get(key);
+  if (existing) return existing;
+  let promise: Promise<V>;
+  try {
+    promise = compute();
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  if (!cache) return promise;
+  cache.set(key, promise);
+  promise.catch(() => {
+    if (cache.get(key) === promise) {
+      cache.delete(key);
+    }
+  });
+  return promise;
+}
+
+/** Default globs that determine whether a reviewer's scoped files need `verifyCommand`. */
+export const DEFAULT_VERIFY_COMMAND_GLOBS: readonly string[] = [
+  "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}",
+  "**/tsconfig*.json",
+  "tsconfig*.json",
+  "**/package.json",
+  "package.json",
+];
+
+/**
+ * Filter repo-relative paths with the same `dirs`/`include`/`exclude` rules as
+ * {@link produceReview}. Exported so orchestrators can scope-gate preflight work.
+ */
+export function filterScopedPaths(
+  paths: readonly string[],
+  scope: {
+    readonly dirs?: readonly string[];
+    readonly include?: readonly string[];
+    readonly exclude?: readonly string[];
+  },
+): string[] {
+  const dirs = (scope.dirs ?? [])
+    .map((d) => d.replace(/^\/+|\/+$/g, ""))
+    .filter(Boolean);
+  const prefixes = dirs.map((d) => `${d}/`);
+  const include = scope.include
+    ? picomatch([...scope.include], { dot: true })
+    : undefined;
+  const exclude = scope.exclude
+    ? picomatch([...scope.exclude], { dot: true })
+    : undefined;
+  return paths.filter((path) => {
+    if (prefixes.length > 0 && !prefixes.some((p) => path.startsWith(p))) {
+      return false;
+    }
+    if (include && !include(path)) return false;
+    if (exclude && exclude(path)) return false;
+    return true;
+  });
+}
+
+/**
+ * Return true when at least one scoped path matches the configured
+ * `verifyCommandGlobs` (or {@link DEFAULT_VERIFY_COMMAND_GLOBS} when unset).
+ */
+export function shouldRunVerifyCommand(
+  scopedPaths: readonly string[],
+  verifyCommandGlobs?: readonly string[],
+): boolean {
+  if (scopedPaths.length === 0) return false;
+  const globs =
+    verifyCommandGlobs && verifyCommandGlobs.length > 0
+      ? [...verifyCommandGlobs]
+      : [...DEFAULT_VERIFY_COMMAND_GLOBS];
+  const match = picomatch(globs, { dot: true });
+  return scopedPaths.some((p) => match(p));
 }
 
 export * from "./types";
@@ -442,6 +548,18 @@ export type CommonReviewRequest = {
    * from PR-head config. Unset = no type-check context.
    */
   readonly verifyCommand?: string;
+  /**
+   * Optional file globs that gate when `verifyCommand` is awaited for a
+   * reviewer. Defaults to TS/JS extensions, `tsconfig*.json`, and
+   * `package.json`. Reviewers whose scoped files do not match skip waiting on
+   * `verifyCommand`.
+   */
+  readonly verifyCommandGlobs?: readonly string[];
+  /**
+   * Max rendered unified diff length (chars) to inline directly into agentic
+   * user prompts (default 30,000). Set to 0 to always use file-list + pointer.
+   */
+  readonly inlineDiffMaxChars?: number;
   /** Custom reviewer guidance replacing the default; contract is still appended. */
   readonly guidance?: string;
   /** Named reviewer profile; labels the review (e.g. "migrations"). */
@@ -1234,19 +1352,18 @@ export async function produceReview(
       !last.sha.startsWith(pull.headSha)
     ) {
       try {
-        const deltaKey = `${last.sha}\0${pull.headSha}`;
-        let deltaPromise = req.runCache?.deltas.get(deltaKey);
-        if (!deltaPromise) {
-          deltaPromise = changedFilesBetween(
-            octokit,
-            req.ref,
-            last.sha,
-            pull.headSha,
-            { workdir: req.workdir, token: req.gitToken, logger },
-          );
-          req.runCache?.deltas.set(deltaKey, deltaPromise);
-        }
-        const delta = await deltaPromise;
+        const lastSha = last.sha;
+        const deltaKey = `${lastSha}\0${pull.headSha}`;
+        const delta = await getOrCachePromise(
+          req.runCache?.deltas,
+          deltaKey,
+          () =>
+            changedFilesBetween(octokit, req.ref, lastSha, pull.headSha, {
+              workdir: req.workdir,
+              token: req.gitToken,
+              logger,
+            }),
+        );
         files = scopedFiles.filter((f) => delta.has(f.path));
         refreshPaths = new Set(files.map((f) => f.path));
         incremental = "delta";
@@ -1500,81 +1617,193 @@ async function produceReviewCore(input: {
     // checkout so the agent does not spend its turn budget grepping for them.
     // Diff paths are repo-relative; the checkout cwd is the subdir, so strip the
     // prefix to exclude/grep and add it back when rendering.
-    let callSites = "";
-    let repoChangedExports: readonly ChangedExport[] | undefined;
-    let repoCallSites: ReadonlyMap<string, readonly CallSite[]> | undefined;
-    if (treeMode) {
-      const cachedCallSites = req.runCache?.callSites.get(scopeCacheKey);
-      const cachedCallSiteData = req.runCache?.callSiteData?.get(scopeCacheKey);
-      if (cachedCallSites !== undefined) {
-        callSites = cachedCallSites;
-        if (cachedCallSiteData) {
-          repoChangedExports = cachedCallSiteData.exports;
-          repoCallSites = cachedCallSiteData.sites;
+    const computeCallSiteBundle = async (): Promise<{
+      readonly text: string;
+      readonly exports: readonly ChangedExport[];
+      readonly sites: ReadonlyMap<string, readonly CallSite[]>;
+    }> => {
+      const rawExports = changedExports(
+        scopedFiles,
+        req.runCache?.callSitesCache,
+      );
+      const changed = rawExports.map((c) => ({
+        ...c,
+        file: c.file.slice(prefix.length),
+      }));
+      const groups = await transitiveCallSites(
+        harnessCwd,
+        changed,
+        new Set(scopedCwdPaths),
+        req.runCache?.callSitesCache,
+      );
+      const text = renderCallSites(groups, prefix);
+      const rootByName = new Map<string, ChangedExport>();
+      const ambiguousNames = new Set<string>();
+      for (const exp of rawExports) {
+        if (rootByName.has(exp.name)) {
+          ambiguousNames.add(exp.name);
+        } else {
+          rootByName.set(exp.name, exp);
         }
-      } else {
-        const rawExports = changedExports(scopedFiles);
-        const changed = rawExports.map((c) => ({
-          ...c,
-          file: c.file.slice(prefix.length),
-        }));
-        const groups = transitiveCallSites(
-          harnessCwd,
-          changed,
-          new Set(scopedCwdPaths),
-        );
-        callSites = renderCallSites(groups, prefix);
-        repoChangedExports = rawExports;
-        const rootExportNames = new Set(rawExports.map((e) => e.name));
-        const parentOf = new Map<string, string>();
-        for (const g of groups) {
-          if (g.via) parentOf.set(g.name, g.via.uses);
+      }
+      const parentOf = new Map<string, string>();
+      for (const g of groups) {
+        if (g.via) parentOf.set(g.name, g.via.uses);
+      }
+      const resolveRootName = (name: string): string => {
+        let cur = name;
+        const visited = new Set<string>();
+        while (!rootByName.has(cur) && parentOf.has(cur) && !visited.has(cur)) {
+          visited.add(cur);
+          cur = parentOf.get(cur) ?? cur;
         }
-        const resolveRootExport = (name: string): string => {
-          let cur = name;
-          const visited = new Set<string>();
-          while (
-            !rootExportNames.has(cur) &&
-            parentOf.has(cur) &&
-            !visited.has(cur)
-          ) {
-            visited.add(cur);
-            cur = parentOf.get(cur) ?? cur;
-          }
-          return cur;
-        };
-        const sitesByExport = new Map<string, CallSite[]>();
-        for (const g of groups) {
-          const key = resolveRootExport(g.name);
-          const list = sitesByExport.get(key) ?? [];
-          for (const s of g.sites) {
-            list.push(prefix ? { ...s, path: `${prefix}${s.path}` } : s);
-          }
-          sitesByExport.set(key, list);
+        return cur;
+      };
+      const sitesByExport = new Map<string, CallSite[]>();
+      for (const g of groups) {
+        let key: string;
+        if (g.root) {
+          key = exportCallSiteKey(`${prefix}${g.root.file}`, g.root.name);
+        } else {
+          const rootName = resolveRootName(g.name);
+          const uniqueRoot = !ambiguousNames.has(rootName)
+            ? rootByName.get(rootName)
+            : undefined;
+          key = uniqueRoot
+            ? exportCallSiteKey(uniqueRoot.file, uniqueRoot.name)
+            : rootName;
         }
-        repoCallSites = sitesByExport;
-        req.runCache?.callSites.set(scopeCacheKey, callSites);
-        req.runCache?.callSiteData?.set(scopeCacheKey, {
-          exports: repoChangedExports,
-          sites: repoCallSites,
+        const list = sitesByExport.get(key) ?? [];
+        for (const s of g.sites) {
+          list.push(prefix ? { ...s, path: `${prefix}${s.path}` } : s);
+        }
+        sitesByExport.set(key, list);
+      }
+      if (text) {
+        logger.info("Located call sites of changed exports", {
+          exports: changed.map((c) => c.name),
         });
-        if (callSites) {
-          logger.info("Located call sites of changed exports", {
-            exports: changed.map((c) => c.name),
+      }
+      return { text, exports: rawExports, sites: sitesByExport };
+    };
+
+    let callSitesPromise: Promise<string>;
+    let callSiteDataPromise: Promise<
+      | {
+          readonly exports: readonly ChangedExport[];
+          readonly sites: ReadonlyMap<string, readonly CallSite[]>;
+        }
+      | undefined
+    >;
+    if (treeMode) {
+      const existingText = req.runCache?.callSites.get(scopeCacheKey);
+      if (existingText) {
+        callSitesPromise = existingText;
+        callSiteDataPromise =
+          req.runCache?.callSiteData?.get(scopeCacheKey) ??
+          Promise.resolve(undefined);
+      } else {
+        const bundlePromise = computeCallSiteBundle();
+        const textPromise = bundlePromise.then((b) => b.text);
+        const dataPromise = bundlePromise.then((b) => ({
+          exports: b.exports,
+          sites: b.sites,
+        }));
+        if (req.runCache) {
+          req.runCache.callSites.set(scopeCacheKey, textPromise);
+          textPromise.catch(() => {
+            if (req.runCache?.callSites.get(scopeCacheKey) === textPromise) {
+              req.runCache.callSites.delete(scopeCacheKey);
+            }
+          });
+          req.runCache.callSiteData?.set(scopeCacheKey, dataPromise);
+          dataPromise.catch(() => {
+            if (
+              req.runCache?.callSiteData?.get(scopeCacheKey) === dataPromise
+            ) {
+              req.runCache.callSiteData.delete(scopeCacheKey);
+            }
           });
         }
+        callSitesPromise = textPromise;
+        callSiteDataPromise = dataPromise;
       }
+    } else {
+      callSitesPromise = Promise.resolve("");
+      callSiteDataPromise = Promise.resolve(undefined);
     }
-    let formalSpecHits: readonly FormalSpecHit[] = [];
-    if (treeMode) {
-      const cachedSpecs = req.runCache?.formalSpecs.get(scopeCacheKey);
-      if (cachedSpecs !== undefined) {
-        formalSpecHits = cachedSpecs;
-      } else {
-        formalSpecHits = discoverFormalSpecs(harnessCwd, scopedCwdPaths);
-        req.runCache?.formalSpecs.set(scopeCacheKey, formalSpecHits);
+
+    const formalSpecsPromise: Promise<readonly FormalSpecHit[]> = treeMode
+      ? getOrCachePromise(req.runCache?.formalSpecs, scopeCacheKey, () =>
+          Promise.resolve(discoverFormalSpecs(harnessCwd, scopedCwdPaths)),
+        )
+      : Promise.resolve([]);
+
+    const changedPaths = files.map((f) => f.path);
+    const scopedPaths = scopedFiles.map((f) => f.path);
+    const runVerifyCmd =
+      treeMode &&
+      Boolean(req.verifyCommand) &&
+      shouldRunVerifyCommand(scopedPaths, req.verifyCommandGlobs);
+    if (treeMode && req.verifyCommand && !runVerifyCmd) {
+      logger.info(
+        "Skipping verifyCommand; no scoped files match verifyCommandGlobs",
+        {
+          reviewer: req.reviewerName ?? "default",
+          scopedFiles: scopedPaths.length,
+        },
+      );
+    }
+
+    // Opt-in type-check, async call sites, formal spec discovery, static
+    // everystate run on modified .tla/.cfg specs, and git churn hotspots run
+    // concurrently and non-blockingly (each memoized across reviewers).
+    const hotspotsDataPromise = (() => {
+      if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
+        return Promise.resolve<readonly FileHotspot[]>([]);
       }
-    }
+      const hotspotKey = `${req.workdir}\0${changedPaths.join("\0")}`;
+      return getOrCachePromise(req.runCache?.hotspotsData, hotspotKey, () =>
+        collectChurnHotspots({
+          workdir: req.workdir,
+          files: changedPaths,
+        }).catch(() => [] as readonly FileHotspot[]),
+      );
+    })();
+    const hotspotsPromise = (() => {
+      if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
+        return Promise.resolve("");
+      }
+      const hotspotKey = `${req.workdir}\0${changedPaths.join("\0")}`;
+      return getOrCachePromise(req.runCache?.hotspots, hotspotKey, () =>
+        hotspotsDataPromise
+          .then((list) => formatHotspotsForPrompt(list))
+          .catch(() => ""),
+      );
+    })();
+    const [
+      callSites,
+      callSiteData,
+      formalSpecHits,
+      typeCheck,
+      everystateReport,
+      hotspotsText,
+      rawHotspots,
+    ] = await Promise.all([
+      callSitesPromise,
+      callSiteDataPromise,
+      formalSpecsPromise,
+      runVerifyCmd && req.verifyCommand
+        ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
+        : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
+      treeMode
+        ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
+        : Promise.resolve(undefined),
+      hotspotsPromise,
+      hotspotsDataPromise,
+    ]);
+    const repoChangedExports = callSiteData?.exports;
+    const repoCallSites = callSiteData?.sites;
     const formalSpecs =
       formalSpecHits.length > 0
         ? renderFormalSpecs(formalSpecHits, prefix)
@@ -1584,48 +1813,6 @@ async function produceReviewCore(input: {
         specs: formalSpecHits.map((h) => h.dir),
       });
     }
-    const changedPaths = files.map((f) => f.path);
-    // Opt-in type-check, static everystate run on modified .tla/.cfg specs,
-    // and git churn hotspots run concurrently and non-blockingly (each memoized
-    // across reviewers).
-    const hotspotsDataPromise = (() => {
-      if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
-        return Promise.resolve<readonly FileHotspot[]>([]);
-      }
-      const hotspotKey = `${req.workdir}\0${changedPaths.join("\0")}`;
-      const cachedData = req.runCache?.hotspotsData?.get(hotspotKey);
-      if (cachedData) return cachedData;
-      const dataPromise = collectChurnHotspots({
-        workdir: req.workdir,
-        files: changedPaths,
-      }).catch(() => [] as readonly FileHotspot[]);
-      req.runCache?.hotspotsData?.set(hotspotKey, dataPromise);
-      return dataPromise;
-    })();
-    const hotspotsPromise = (() => {
-      if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
-        return Promise.resolve("");
-      }
-      const hotspotKey = `${req.workdir}\0${changedPaths.join("\0")}`;
-      const cached = req.runCache?.hotspots?.get(hotspotKey);
-      if (cached) return cached;
-      const promise = hotspotsDataPromise
-        .then((list) => formatHotspotsForPrompt(list))
-        .catch(() => "");
-      req.runCache?.hotspots?.set(hotspotKey, promise);
-      return promise;
-    })();
-    const [typeCheck, everystateReport, hotspotsText, rawHotspots] =
-      await Promise.all([
-        treeMode && req.verifyCommand
-          ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
-          : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
-        treeMode
-          ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
-          : Promise.resolve(undefined),
-        hotspotsPromise,
-        hotspotsDataPromise,
-      ]);
     const priorDiscussions = prefetchedResolved?.length
       ? renderPriorDiscussions(
           prefetchedResolved,
@@ -1664,6 +1851,7 @@ async function produceReviewCore(input: {
           ...commonPrompt,
           files: scopedFiles,
           diffPath,
+          inlineDiffMaxChars: req.inlineDiffMaxChars,
           shell: hasShell,
           cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
           callSites,
@@ -1714,57 +1902,174 @@ async function produceReviewCore(input: {
         filesInScope: files.length,
         cwd: harnessCwd,
       });
-      const run = (useAgentic: boolean, phase: string) =>
-        withRateLimitRetry(
-          () =>
-            req.harness.review({
-              systemPrompt: useAgentic
-                ? systemPrompt
-                : buildSystemPrompt({ ...promptOpts, agentic: false }),
-              userPrompt: useAgentic ? agenticUserPrompt : headlessUserPrompt,
-              model,
-              agentic: useAgentic,
-              allowedReadPaths: useAgentic && diffPath ? [diffPath] : undefined,
-              workdir: harnessCwd,
-              env: req.harnessEnv,
-              whipConfig: req.whipConfig,
-              maxTurns: req.maxTurns,
-              reasoning: req.reasoning,
-              cacheKey,
-              trace: req.trace,
-              phase,
-              logger,
-            }),
-          {
-            onRetry: (attempt, waitMs) =>
-              logger.warn("Rate-limited; backing off before retry", {
-                attempt,
-                waitMs,
-                phase,
+      let retriesRemaining = RATE_LIMIT_RETRIES;
+      const invokeRaw = async (callOpts: {
+        readonly systemPrompt: string;
+        readonly userPrompt: string;
+        readonly agentic: boolean;
+        readonly phase: string;
+        readonly maxTurns?: number;
+        readonly reasoning?: ReasoningEffort;
+        readonly cacheKey?: string;
+        readonly allowedReadPaths?: readonly string[];
+      }): Promise<string> => {
+        let retriesUsed = 0;
+        try {
+          return await withRateLimitRetry(
+            () =>
+              req.harness.review({
+                systemPrompt: callOpts.systemPrompt,
+                userPrompt: callOpts.userPrompt,
+                model,
+                agentic: callOpts.agentic,
+                allowedReadPaths: callOpts.allowedReadPaths,
+                workdir: harnessCwd,
+                env: req.harnessEnv,
+                whipConfig: req.whipConfig,
+                maxTurns: callOpts.maxTurns,
+                reasoning: callOpts.reasoning,
+                cacheKey: callOpts.cacheKey,
+                trace: req.trace,
+                phase: callOpts.phase,
+                logger,
               }),
-          },
-        ).then(parseReviewOutput);
-      let parsed;
+            {
+              retries: retriesRemaining,
+              onRetry: (attempt, waitMs) => {
+                retriesUsed = attempt;
+                logger.warn("Rate-limited; backing off before retry", {
+                  attempt,
+                  waitMs,
+                  phase: callOpts.phase,
+                });
+              },
+            },
+          );
+        } finally {
+          retriesRemaining = Math.max(0, retriesRemaining - retriesUsed);
+        }
+      };
+
+      let parsed: ParsedReview | undefined;
       let ranAgentic = agentic;
+      let rawPrimary: string | undefined;
+      let primaryFailed = false;
+      let primaryErr: unknown;
       try {
-        parsed = await run(agentic, model ? `${tag}:${model}` : tag);
+        rawPrimary = await invokeRaw({
+          systemPrompt: agentic
+            ? systemPrompt
+            : buildSystemPrompt({ ...promptOpts, agentic: false }),
+          userPrompt: agentic ? agenticUserPrompt : headlessUserPrompt,
+          agentic,
+          allowedReadPaths: agentic && diffPath ? [diffPath] : undefined,
+          maxTurns: req.maxTurns,
+          reasoning: req.reasoning,
+          cacheKey,
+          phase: model ? `${tag}:${model}` : tag,
+        });
       } catch (err) {
+        primaryFailed = true;
+        primaryErr = err;
+      }
+
+      if (!primaryFailed) {
+        try {
+          parsed = parseReviewOutput(rawPrimary ?? "");
+        } catch (parseErr) {
+          if (!agentic) throw parseErr;
+          if (rawPrimary && rawPrimary.trim().length > 0) {
+            logger.warn(
+              "Agentic review output failed JSON parsing; attempting one-shot JSON repair",
+              {
+                error:
+                  parseErr instanceof Error
+                    ? parseErr.message
+                    : String(parseErr),
+                rawChars: rawPrimary.length,
+                model: model ?? "(harness default)",
+              },
+            );
+            try {
+              const repairedRaw = await invokeRaw({
+                systemPrompt: buildJsonRepairSystemPrompt(),
+                userPrompt: buildJsonRepairUserPrompt(rawPrimary),
+                agentic: false,
+                maxTurns: 1,
+                reasoning: "low",
+                cacheKey: cacheKey ? `${cacheKey}/repair` : undefined,
+                phase: model ? `repair:${model}` : "repair",
+              });
+              parsed = parseReviewOutput(repairedRaw);
+              logger.info("JSON repair recovered agentic review output", {
+                findings: parsed.review.findings.length,
+                concerns: parsed.review.concerns.length,
+                model: model ?? "(harness default)",
+              });
+            } catch (repairErr) {
+              if (isNonRetryableHarnessError(repairErr)) throw repairErr;
+              logger.warn(
+                "JSON repair failed; falling back to one-shot diff review",
+                {
+                  error:
+                    repairErr instanceof Error
+                      ? repairErr.message
+                      : String(repairErr),
+                  kind:
+                    repairErr instanceof HarnessError
+                      ? repairErr.kind
+                      : undefined,
+                  model: model ?? "(harness default)",
+                },
+              );
+            }
+          } else {
+            logger.warn(
+              "Agentic review returned empty output; falling back to one-shot diff review",
+              {
+                error:
+                  parseErr instanceof Error
+                    ? parseErr.message
+                    : String(parseErr),
+                model: model ?? "(harness default)",
+              },
+            );
+          }
+        }
+      } else {
         // Agentic runs can run away (hit the tool-turn cap) or otherwise fail;
         // fall back to a one-shot diff-only review so we still post something.
         // A quota/rate-limit failure is not helped by switching modes (same
         // provider, same billing/throttle), so re-throw immediately instead of
         // spending a second doomed call per reviewer.
-        if (!agentic || isNonRetryableHarnessError(err)) throw err;
+        if (!agentic || isNonRetryableHarnessError(primaryErr)) {
+          throw primaryErr;
+        }
         logger.warn("Agentic review failed; retrying one-shot from the diff", {
-          error: err instanceof Error ? err.message : String(err),
-          kind: err instanceof HarnessError ? err.kind : undefined,
+          error:
+            primaryErr instanceof Error
+              ? primaryErr.message
+              : String(primaryErr),
+          kind:
+            primaryErr instanceof HarnessError ? primaryErr.kind : undefined,
         });
+      }
+
+      if (!parsed) {
         // Set the fallback mode only once the headless retry actually resolves.
         // In an ensemble, this runs per leg against shared counts; a leg that
         // dies on the fallback too must not leave "fallback" behind to taint the
-        // survivors' mode (otherwise a fully-agentic survivor review renders as
-        // "headless fallback (agentic run failed)" in Run details).
-        parsed = await run(false, model ? `fallback:${model}` : "fallback");
+        // survivors' mode.
+        const fallbackRaw = await invokeRaw({
+          systemPrompt: buildSystemPrompt({ ...promptOpts, agentic: false }),
+          userPrompt: headlessUserPrompt,
+          agentic: false,
+          maxTurns: req.maxTurns,
+          reasoning: req.reasoning,
+          cacheKey,
+          phase: model ? `fallback:${model}` : "fallback",
+        });
+        parsed = parseReviewOutput(fallbackRaw);
         ranAgentic = false;
         counts.mode = "fallback";
       }
@@ -1775,11 +2080,14 @@ async function produceReviewCore(input: {
       const inScope = parsed.review.findings.filter((f) => focus.has(f.path));
       counts.outOfScope += parsed.review.findings.length - inScope.length;
       // Salvaged findings have no anchor to validate, so they go straight to the
-      // off-diff notes — under the same scope rule as everything else.
+      // off-diff notes under the same scope rule as everything else.
       const salvaged = parsed.salvagedFindings.filter((f) => focus.has(f.path));
       counts.salvagedFindings += salvaged.length;
       counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
-      const validated = validateFindings(inScope, files);
+      const validated = validateFindings(inScope, files, {
+        workdir: hasCheckout ? req.workdir : undefined,
+        logger,
+      });
       const hasShell = req.harness.capabilities?.shell !== false;
       // Headless or no-shell runs cannot execute repro commands against the tree;
       // never surface model-fabricated proof blocks from those passes.
@@ -1927,6 +2235,10 @@ async function produceReviewCore(input: {
         {
           cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
           diffPath,
+          workdir: hasCheckout ? req.workdir : undefined,
+          callSites: callSites || undefined,
+          callSitesByExport: repoCallSites,
+          changedExports: repoChangedExports,
           typeCheck: typeCheck.report,
           formalVerification: everystateReport,
           precedents: precedents || undefined,
@@ -2112,10 +2424,211 @@ export function calibrateSeverity(
   return original;
 }
 
+function extractLastJsonObject(text: string): string | undefined {
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  let last: string | undefined;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0 && start !== -1) last = text.slice(start, i + 1);
+    }
+  }
+  return last;
+}
+
+/**
+ * Parse verdicts for one verification shard while preserving global finding IDs
+ * (`#0..#N-1` for findings, `#N..#N+M-1` for concerns). Reuses
+ * {@link parseVerification} for all sanitization and schema checks so rules
+ * stay in one place.
+ */
+function parseShardVerification(
+  stdout: string,
+  expectedGlobalIds: readonly number[],
+  totalCount: number,
+  sharded: boolean,
+): VerificationResult {
+  if (!sharded) {
+    return parseVerification(stdout, totalCount);
+  }
+  // If the model (or a mock) returned a complete verdict set for all 0..totalCount-1
+  // items, accept it and slice to this shard's expected global IDs.
+  const full = parseVerification(stdout, totalCount);
+  if (full.valid) {
+    const sliced = new Map<number, Verdict>();
+    for (const id of expectedGlobalIds) {
+      const v = full.verdicts.get(id);
+      if (v) sliced.set(id, v);
+    }
+    if (sliced.size === expectedGlobalIds.length) {
+      return { valid: true, verdicts: sliced };
+    }
+  }
+
+  const candidate = extractLastJsonObject(stdout);
+  if (!candidate) return { valid: false, reasons: ["no JSON object"] };
+  let parsed: unknown;
+  try {
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      parsed = JSON.parse(jsonrepair(candidate));
+    }
+  } catch (err) {
+    return {
+      valid: false,
+      reasons: [
+        `unparseable JSON: ${err instanceof Error ? err.message : String(err)}`,
+      ],
+    };
+  }
+  const schemaResult = verificationSchema.safeParse(parsed);
+  if (!schemaResult.success) {
+    return { valid: false, reasons: ["schema mismatch"] };
+  }
+
+  const globalToLocal = new Map<number, number>();
+  expectedGlobalIds.forEach((globalId, localPos) => {
+    globalToLocal.set(globalId, localPos);
+  });
+
+  const seen = new Set<number>();
+  const reasons: string[] = [];
+  const remappedVerdicts: unknown[] = [];
+  for (const v of schemaResult.data.verdicts) {
+    const localPos = globalToLocal.get(v.index);
+    if (localPos === undefined) {
+      reasons.push(`index ${v.index} out of shard range`);
+    } else if (seen.has(v.index)) {
+      reasons.push(`duplicate index ${v.index}`);
+    } else {
+      seen.add(v.index);
+      remappedVerdicts.push({ ...v, index: localPos });
+    }
+  }
+  for (const id of expectedGlobalIds) {
+    if (!seen.has(id)) reasons.push(`missing verdict for #${id}`);
+  }
+  if (reasons.length > 0) {
+    return { valid: false, reasons };
+  }
+
+  const normalized = parseVerification(
+    JSON.stringify({ verdicts: remappedVerdicts }),
+    expectedGlobalIds.length,
+  );
+  if (!normalized.valid) return normalized;
+
+  const verdicts = new Map<number, Verdict>();
+  expectedGlobalIds.forEach((globalId, localPos) => {
+    const v = normalized.verdicts.get(localPos);
+    if (v) verdicts.set(globalId, v);
+  });
+  return { valid: true, verdicts };
+}
+
+const VERIFY_SHARD_MIN_FINDINGS = 4;
+const VERIFY_SHARD_MAX_SIZE = 3;
+const VERIFY_SHARD_CONCURRENCY = 3;
+
+type VerifyShard = {
+  readonly shardIdx: number;
+  readonly findingIndices: readonly number[];
+  readonly findings: readonly Finding[];
+  readonly concernIndices: readonly number[];
+  readonly concerns: readonly Concern[];
+};
+
+type VerifyShardOutcome = {
+  readonly status: "passed" | "invalid" | "failed";
+  readonly keptFindings: ReadonlyMap<number, Finding>;
+  readonly keptConcerns: ReadonlyMap<number, Concern>;
+  readonly calibrated: number;
+  readonly calibratedConcerns: boolean;
+  readonly synthesizedSuggestions: number;
+  readonly attachedProofs: number;
+};
+
+function buildVerifyShards(
+  findings: readonly Finding[],
+  concerns: readonly Concern[],
+): VerifyShard[] {
+  if (findings.length < VERIFY_SHARD_MIN_FINDINGS) {
+    return [
+      {
+        shardIdx: 0,
+        findingIndices: findings.map((_, i) => i),
+        findings,
+        concernIndices: concerns.map((_, j) => j),
+        concerns,
+      },
+    ];
+  }
+  const numShards = Math.ceil(findings.length / VERIFY_SHARD_MAX_SIZE);
+  const shards: VerifyShard[] = [];
+  let offset = 0;
+  for (let s = 0; s < numShards; s++) {
+    const remaining = findings.length - offset;
+    const shardsLeft = numShards - s;
+    const size = Math.ceil(remaining / shardsLeft);
+    const shardFindings = findings.slice(offset, offset + size);
+    const findingIndices = Array.from({ length: size }, (_, k) => offset + k);
+    const isLast = s === numShards - 1;
+    shards.push({
+      shardIdx: s,
+      findingIndices,
+      findings: shardFindings,
+      concernIndices: isLast ? concerns.map((_, j) => j) : [],
+      concerns: isLast ? concerns : [],
+    });
+    offset += size;
+  }
+  return shards;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const runners = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx++;
+        const item = items[idx];
+        if (item !== undefined) {
+          results[idx] = await worker(item);
+        }
+      }
+    },
+  );
+  await Promise.all(runners);
+  return results;
+}
+
 /** Ask the harness to judge each finding real or not (and optionally calibrate
  * inflated severities down); drop the ones it rejects. Agentic whenever a real
- * checkout exists; one-shot from the diff otherwise. Fail-open: an error or an
- * incomplete/invalid verdict set keeps every finding unchanged. */
+ * checkout exists; one-shot from the diff otherwise. When there are 4+
+ * findings, shards verification into bounded-parallel batches with distinct
+ * `cacheKey` suffixes (`:verify:<shardIdx>`). Fail-open: a failed or invalid
+ * shard keeps its findings unchanged and reports degraded status. */
 async function verifyInline(
   req: CommonReviewRequest,
   cacheKeyPrefix: string,
@@ -2127,6 +2640,10 @@ async function verifyInline(
   opts: {
     readonly cwdSubdir?: string;
     readonly diffPath?: string;
+    readonly workdir?: string;
+    readonly callSites?: string;
+    readonly callSitesByExport?: ReadonlyMap<string, readonly CallSite[]>;
+    readonly changedExports?: readonly ChangedExport[];
     readonly typeCheck?: string;
     readonly formalVerification?: string;
     readonly precedents?: string;
@@ -2148,75 +2665,139 @@ async function verifyInline(
   const verifyModel = req.verifyModel ?? req.model;
   const verifyReasoning = req.verifyReasoning ?? req.reasoning;
   const totalCount = findings.length + concerns.length;
-  try {
-    const stdout = await withRateLimitRetry(
-      () =>
-        req.harness.review({
-          systemPrompt: buildVerifySystemPrompt({
-            agentic: verifyAgentic,
-            shell: hasShell,
-            everystateAvailable: opts.everystateAvailable,
-          }),
-          userPrompt: buildVerifyUserPrompt(findings, files, {
-            cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
-            diffPath: verifyAgentic ? opts.diffPath : undefined,
-            shell: hasShell,
-            typeCheck: opts.typeCheck,
-            formalVerification: opts.formalVerification,
-            precedents: opts.precedents,
-            priorDiscussions: opts.priorDiscussions,
-            concerns,
-          }),
-          model: verifyModel,
-          agentic: verifyAgentic,
-          allowedReadPaths:
-            verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
-          workdir: harnessCwd,
-          env: req.harnessEnv,
-          whipConfig: req.whipConfig,
-          maxTurns: req.maxTurns,
-          reasoning: verifyReasoning,
-          cacheKey:
-            req.promptCache !== false
-              ? `${cacheKeyPrefix}/verify/${verifyModel ?? "default"}`
-              : undefined,
-          trace: req.trace,
-          phase: verifyModel ? `verify:${verifyModel}` : "verify",
-          logger: req.logger,
-        }),
-      {
-        onRetry: (attempt, waitMs) =>
-          req.logger.warn("Rate-limited on verify; backing off before retry", {
-            attempt,
-            waitMs,
-          }),
-      },
+  const baseVerifyCacheKey =
+    req.promptCache !== false
+      ? `${cacheKeyPrefix}/verify/${verifyModel ?? "default"}`
+      : undefined;
+  const systemPrompt = buildVerifySystemPrompt({
+    agentic: verifyAgentic,
+    shell: hasShell,
+    everystateAvailable: opts.everystateAvailable,
+  });
+
+  const shards = buildVerifyShards(findings, concerns);
+  const sharded = shards.length > 1;
+
+  const keepAllInShard = (
+    shard: VerifyShard,
+    status: "invalid" | "failed",
+  ): VerifyShardOutcome => {
+    const keptFindings = new Map<number, Finding>();
+    shard.findings.forEach((f, localIdx) => {
+      const globalIdx = shard.findingIndices[localIdx];
+      if (globalIdx !== undefined) keptFindings.set(globalIdx, f);
+    });
+    const keptConcerns = new Map<number, Concern>();
+    shard.concerns.forEach((c, localIdx) => {
+      const globalIdx = shard.concernIndices[localIdx];
+      if (globalIdx !== undefined) keptConcerns.set(globalIdx, c);
+    });
+    return {
+      status,
+      keptFindings,
+      keptConcerns,
+      calibrated: 0,
+      calibratedConcerns: false,
+      synthesizedSuggestions: 0,
+      attachedProofs: 0,
+    };
+  };
+
+  const runShard = async (shard: VerifyShard): Promise<VerifyShardOutcome> => {
+    const concernGlobalIds = shard.concernIndices.map(
+      (j) => findings.length + j,
     );
-    const result = parseVerification(stdout, totalCount);
-    if (!result.valid) {
-      req.logger.warn("Verification output invalid; keeping all findings", {
-        reasons: result.reasons,
-      });
-      return {
-        kept: [...findings],
-        keptConcerns: [...concerns],
-        calibratedConcerns: false,
-        status: "invalid",
-      };
-    }
-    const kept: Finding[] = [];
-    let calibrated = 0;
-    let synthesizedSuggestions = 0;
-    let attachedProofs = 0;
-    findings.forEach((f, i) => {
-      const v = result.verdicts.get(i);
-      if (v?.real === false) {
-        req.logger.info("Verification rejected a finding", {
-          path: f.path,
-          line: f.line,
-          reason: v.reason,
+    const expectedGlobalIds = [...shard.findingIndices, ...concernGlobalIds];
+    const shardCacheKey = baseVerifyCacheKey
+      ? sharded
+        ? `${baseVerifyCacheKey}:verify:${shard.shardIdx}`
+        : baseVerifyCacheKey
+      : undefined;
+    const shardPhase = sharded
+      ? verifyModel
+        ? `verify:${verifyModel}:shard-${shard.shardIdx}`
+        : `verify:shard-${shard.shardIdx}`
+      : verifyModel
+        ? `verify:${verifyModel}`
+        : "verify";
+    try {
+      const stdout = await withRateLimitRetry(
+        () =>
+          req.harness.review({
+            systemPrompt,
+            userPrompt: buildVerifyUserPrompt(shard.findings, files, {
+              cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
+              diffPath: verifyAgentic ? opts.diffPath : undefined,
+              workdir: verifyAgentic ? opts.workdir : undefined,
+              shell: hasShell,
+              typeCheck: opts.typeCheck,
+              formalVerification: opts.formalVerification,
+              precedents: opts.precedents,
+              priorDiscussions: opts.priorDiscussions,
+              callSites: opts.callSites,
+              callSitesByExport: opts.callSitesByExport,
+              changedExports: opts.changedExports,
+              concerns: shard.concerns,
+              findingIndices: shard.findingIndices,
+              concernIndices: concernGlobalIds,
+            }),
+            model: verifyModel,
+            agentic: verifyAgentic,
+            allowedReadPaths:
+              verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
+            workdir: harnessCwd,
+            env: req.harnessEnv,
+            whipConfig: req.whipConfig,
+            maxTurns: req.maxTurns,
+            reasoning: verifyReasoning,
+            cacheKey: shardCacheKey,
+            trace: req.trace,
+            phase: shardPhase,
+            logger: req.logger,
+          }),
+        {
+          onRetry: (attempt, waitMs) =>
+            req.logger.warn(
+              "Rate-limited on verify; backing off before retry",
+              {
+                attempt,
+                waitMs,
+                ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+              },
+            ),
+        },
+      );
+      const result = parseShardVerification(
+        stdout,
+        expectedGlobalIds,
+        totalCount,
+        sharded,
+      );
+      if (!result.valid) {
+        req.logger.warn("Verification output invalid; keeping shard findings", {
+          reasons: result.reasons,
+          ...(sharded ? { shardIdx: shard.shardIdx } : {}),
         });
-      } else {
+        return keepAllInShard(shard, "invalid");
+      }
+
+      const keptFindings = new Map<number, Finding>();
+      let calibrated = 0;
+      let synthesizedSuggestions = 0;
+      let attachedProofs = 0;
+
+      shard.findings.forEach((f, localIdx) => {
+        const globalIdx = shard.findingIndices[localIdx];
+        if (globalIdx === undefined) return;
+        const v = result.verdicts.get(globalIdx);
+        if (v?.real === false) {
+          req.logger.info("Verification rejected a finding", {
+            path: f.path,
+            line: f.line,
+            reason: v.reason,
+          });
+          return;
+        }
         const nextSeverity = calibrateSeverity(f.severity, v?.severity);
         let updated: Finding = f;
         if (nextSeverity !== f.severity) {
@@ -2241,7 +2822,10 @@ async function verifyInline(
             ...(v.startLine !== undefined ? { startLine: v.startLine } : {}),
             suggestion: v.suggestion,
           };
-          const revalidated = validateFindings([candidate], files).inline[0];
+          const revalidated = validateFindings([candidate], files, {
+            workdir: hasCheckout ? req.workdir : undefined,
+            logger: req.logger,
+          }).inline[0];
           if (
             revalidated &&
             revalidated.line === updated.line &&
@@ -2260,19 +2844,23 @@ async function verifyInline(
             );
           }
         }
-        kept.push(updated);
-      }
-    });
-    const keptConcerns: Concern[] = [];
-    let calibratedConcerns = false;
-    concerns.forEach((c, j) => {
-      const v = result.verdicts.get(findings.length + j);
-      if (v?.real === false) {
-        req.logger.info("Verification rejected a concern", {
-          title: c.title,
-          reason: v.reason,
-        });
-      } else {
+        keptFindings.set(globalIdx, updated);
+      });
+
+      const keptConcerns = new Map<number, Concern>();
+      let calibratedConcerns = false;
+      shard.concerns.forEach((c, localIdx) => {
+        const globalIdx = shard.concernIndices[localIdx];
+        const globalVerdictId = concernGlobalIds[localIdx];
+        if (globalIdx === undefined || globalVerdictId === undefined) return;
+        const v = result.verdicts.get(globalVerdictId);
+        if (v?.real === false) {
+          req.logger.info("Verification rejected a concern", {
+            title: c.title,
+            reason: v.reason,
+          });
+          return;
+        }
         const nextSeverity = calibrateSeverity(c.severity, v?.severity);
         if (nextSeverity !== c.severity) {
           calibrated++;
@@ -2283,12 +2871,75 @@ async function verifyInline(
             to: nextSeverity,
             reason: v?.reason,
           });
-          keptConcerns.push({ ...c, severity: nextSeverity });
+          keptConcerns.set(globalIdx, { ...c, severity: nextSeverity });
         } else {
-          keptConcerns.push(c);
+          keptConcerns.set(globalIdx, c);
         }
-      }
-    });
+      });
+
+      return {
+        status: "passed",
+        keptFindings,
+        keptConcerns,
+        calibrated,
+        calibratedConcerns,
+        synthesizedSuggestions,
+        attachedProofs,
+      };
+    } catch (err) {
+      req.logger.warn("Verification pass failed; keeping shard findings", {
+        error: err instanceof Error ? err.message : String(err),
+        agentic: verifyAgentic,
+        ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+      });
+      return keepAllInShard(shard, "failed");
+    }
+  };
+
+  const outcomes = await mapWithConcurrency(
+    shards,
+    VERIFY_SHARD_CONCURRENCY,
+    runShard,
+  );
+
+  const keptByIdx = new Map<number, Finding>();
+  const keptConcernsByIdx = new Map<number, Concern>();
+  let anyFailed = false;
+  let anyInvalid = false;
+  let calibrated = 0;
+  let calibratedConcerns = false;
+  let synthesizedSuggestions = 0;
+  let attachedProofs = 0;
+
+  for (const outcome of outcomes) {
+    if (outcome.status === "failed") anyFailed = true;
+    if (outcome.status === "invalid") anyInvalid = true;
+    calibrated += outcome.calibrated;
+    calibratedConcerns = calibratedConcerns || outcome.calibratedConcerns;
+    synthesizedSuggestions += outcome.synthesizedSuggestions;
+    attachedProofs += outcome.attachedProofs;
+    for (const [idx, f] of outcome.keptFindings) keptByIdx.set(idx, f);
+    for (const [idx, c] of outcome.keptConcerns) keptConcernsByIdx.set(idx, c);
+  }
+
+  const kept: Finding[] = [];
+  for (let i = 0; i < findings.length; i++) {
+    const f = keptByIdx.get(i);
+    if (f) kept.push(f);
+  }
+  const keptConcerns: Concern[] = [];
+  for (let j = 0; j < concerns.length; j++) {
+    const c = keptConcernsByIdx.get(j);
+    if (c) keptConcerns.push(c);
+  }
+
+  const status: ReviewDiagnostics["verify"] = anyFailed
+    ? "failed"
+    : anyInvalid
+      ? "invalid"
+      : "passed";
+
+  if (status === "passed") {
     req.logger.info("Verification pass", {
       before: totalCount,
       after: kept.length + keptConcerns.length,
@@ -2296,22 +2947,13 @@ async function verifyInline(
       calibrated,
       synthesizedSuggestions,
       attachedProofs,
+      shards: shards.length,
       agentic: verifyAgentic,
       model: verifyModel ?? "(harness default)",
     });
-    return { kept, keptConcerns, calibratedConcerns, status: "passed" };
-  } catch (err) {
-    req.logger.warn("Verification pass failed; keeping all findings", {
-      error: err instanceof Error ? err.message : String(err),
-      agentic: verifyAgentic,
-    });
-    return {
-      kept: [...findings],
-      keptConcerns: [...concerns],
-      calibratedConcerns: false,
-      status: "failed",
-    };
   }
+
+  return { kept, keptConcerns, calibratedConcerns, status };
 }
 
 /**
