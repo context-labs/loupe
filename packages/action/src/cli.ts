@@ -45,7 +45,7 @@ import { z } from "zod";
 
 import { resolveProviders } from "./config";
 import { assertLocalCheckoutMatchesPr } from "./fix-guard";
-import { runLoupeMcpStdio } from "./mcp";
+import { resolveMcpAllowedRepos, runLoupeMcpStdio } from "./mcp";
 import { asDirs, loadReviewers, loadSettings } from "./reviewers";
 import {
   formatResult,
@@ -1587,8 +1587,14 @@ program
   .description(
     "Start Loupe's native JSON-RPC 2.0 MCP server over stdio for coding agents",
   )
-  .action(async () => {
-    await runLoupeMcpStdio();
+  .option(
+    "--allowed-repos <repos>",
+    "Comma-separated GitHub owner/repo allow-list for loupe_list_threads and loupe_scorecard (falls back to LOUPE_MCP_ALLOWED_REPOS, else binds to the startup workspace git origin remote)",
+  )
+  .action(async (opts: { allowedRepos?: string }) => {
+    await runLoupeMcpStdio({
+      allowedRepos: resolveMcpAllowedRepos(opts.allowedRepos),
+    });
   });
 
 program.parseAsync().catch((err: unknown) => {

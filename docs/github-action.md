@@ -121,12 +121,14 @@ jobs:
           LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
 ```
 
-> **Public repositories using OIDC (`id-token: write`):** do not grant
-> `id-token: write` in an `issue_comment` workflow on a public repository. Keep
-> the `issue_comment` workflow unprivileged (`actions: write`, `contents: read`,
-> `pull-requests: read`) and dispatch a separate `workflow_dispatch` runner
-> workflow with `LOUPE_EVENT_NAME` and `LOUPE_EVENT_PATH` (see this repo's
-> `.github/workflows/loupe-chat.yml` and `.github/workflows/loupe-chat-run.yml`).
+> **Public repositories and OIDC (`id-token: write`):** avoid enabling
+> `issue_comment` chat workflows with OIDC or write secrets on public
+> repositories, and never expose a directly dispatchable `workflow_dispatch`
+> runner with `id-token: write` unless your OIDC trust policy pins the workflow
+> identity strictly to `refs/heads/main`. For chat (`@loupe <question>`) and
+> `@loupe fix`, Loupe routes shell-capable harnesses (`whip`, `claude`, `codex`)
+> through the shell-free in-process `pi` harness so untrusted PR comments cannot
+> shell-read provider credentials.
 
 Commands: `@loupe review` (re-review the whole PR), `@loupe fix` (top-level fixes
 all open Loupe findings in one commit; inside a review thread fixes only that

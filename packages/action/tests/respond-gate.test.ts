@@ -34,107 +34,123 @@ const {
   buildFixFindingsUserPrompt,
   buildFixUserPrompt,
   harnessReview,
+  getHarness,
   runReviews,
   state,
   cleanResult,
-} = vi.hoisted(() => ({
-  postIssueComment: vi.fn(
-    async (_o: unknown, _r: unknown, _body: string) => 42,
-  ),
-  replyToReviewComment: vi.fn(
-    async (_o: unknown, _r: unknown, _inReplyTo: number, _body: string) => 777,
-  ),
-  updateReviewComment: vi.fn(
-    async (_o: unknown, _r: unknown, _id: number, _body: string) => undefined,
-  ),
-  resolveReviewThread: vi.fn(async (_o: unknown, _threadId: string) => true),
-  listLoupeThreads: vi.fn(async () => [] as unknown[]),
-  pullsCreateReplyForReviewComment: vi.fn(async () => ({ data: { id: 777 } })),
-  pullsUpdateReviewComment: vi.fn(async () => ({})),
-  // Default: the actor has push access. Individual tests override per case.
-  getCollaboratorPermissionLevel: vi.fn(async () => ({
-    data: { permission: "write" },
-  })),
-  updateIssueComment: vi.fn(
-    async (_o: unknown, _r: unknown, _id: number, _body: string) => undefined,
-  ),
-  pullsGet: vi.fn(
-    async (): Promise<{
-      data: {
-        merged: boolean;
-        state: string;
-        head: {
-          sha: string;
-          ref?: string;
-          repo?: { full_name: string } | null;
-        };
-        base?: { repo?: { full_name: string } | null };
-      };
-    }> => ({
-      data: {
-        merged: false,
-        state: "open",
-        head: {
-          sha: "h".repeat(40),
-          ref: "feat/test",
-          repo: { full_name: "acme/app" },
-        },
-        base: { repo: { full_name: "acme/app" } },
-      },
-    }),
-  ),
-  listOpenLoupeFindings: vi.fn(async () => []),
-  fetchPullContext: vi.fn(async () => ({
-    title: "t",
-    description: "",
-    files: [],
-    headSha: "h".repeat(40),
-    headPaths: new Set<string>(),
-  })),
-  resolveCredentials: vi.fn(async () => ({})),
-  removeDiffFile: vi.fn(),
-  buildChatUserPrompt: vi.fn(() => "chat-prompt"),
-  buildFixFindingsUserPrompt: vi.fn(() => "fix-findings-prompt"),
-  buildFixUserPrompt: vi.fn(() => "fix-user-prompt"),
-  harnessReview: vi.fn(
+} = vi.hoisted(() => {
+  const harnessReview = vi.fn(
     async (_ctx: { readonly workdir: string }) => "Looks safe.",
-  ),
-  // A full ReviewResult so renderReviewCompletion's outcomeLine can read
-  // inline/diagnostics without crashing.
-  cleanResult: {
-    inlineCount: 0,
-    droppedCount: 0,
-    requestedChanges: false,
-    summary: "ok",
-    inline: [],
-    overflow: [],
-    dropped: [],
-    diagnostics: {
-      mode: "agentic",
-      verify: "skipped",
-      incremental: "full",
-      malformedDropped: { findings: 0, concerns: 0 },
-      outOfScopeDropped: 0,
-      profileDropped: 0,
-      verifyDropped: 0,
-      dismissedDropped: 0,
-      offDiff: 0,
-      salvagedFindings: 0,
+  );
+  const getHarness = vi.fn((name: string) => ({
+    name,
+    credentialKeys: [],
+    available: async () => true,
+    review: harnessReview,
+  }));
+  return {
+    postIssueComment: vi.fn(
+      async (_o: unknown, _r: unknown, _body: string) => 42,
+    ),
+    replyToReviewComment: vi.fn(
+      async (_o: unknown, _r: unknown, _inReplyTo: number, _body: string) =>
+        777,
+    ),
+    updateReviewComment: vi.fn(
+      async (_o: unknown, _r: unknown, _id: number, _body: string) => undefined,
+    ),
+    resolveReviewThread: vi.fn(async (_o: unknown, _threadId: string) => true),
+    listLoupeThreads: vi.fn(async () => [] as unknown[]),
+    pullsCreateReplyForReviewComment: vi.fn(async () => ({
+      data: { id: 777 },
+    })),
+    pullsUpdateReviewComment: vi.fn(async () => ({})),
+    // Default: the actor has push access. Individual tests override per case.
+    getCollaboratorPermissionLevel: vi.fn(async () => ({
+      data: { permission: "write" },
+    })),
+    updateIssueComment: vi.fn(
+      async (_o: unknown, _r: unknown, _id: number, _body: string) => undefined,
+    ),
+    pullsGet: vi.fn(
+      async (): Promise<{
+        data: {
+          merged: boolean;
+          state: string;
+          head: {
+            sha: string;
+            ref?: string;
+            repo?: { full_name: string } | null;
+          };
+          base?: { repo?: { full_name: string } | null };
+        };
+      }> => ({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: "h".repeat(40),
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: { repo: { full_name: "acme/app" } },
+        },
+      }),
+    ),
+    listOpenLoupeFindings: vi.fn(async () => []),
+    fetchPullContext: vi.fn(async () => ({
+      title: "t",
+      description: "",
+      files: [],
+      headSha: "h".repeat(40),
+      headPaths: new Set<string>(),
+    })),
+    resolveCredentials: vi.fn(async () => ({})),
+    removeDiffFile: vi.fn(),
+    buildChatUserPrompt: vi.fn(() => "chat-prompt"),
+    buildFixFindingsUserPrompt: vi.fn(() => "fix-findings-prompt"),
+    buildFixUserPrompt: vi.fn(() => "fix-user-prompt"),
+    harnessReview,
+    getHarness,
+    // A full ReviewResult so renderReviewCompletion's outcomeLine can read
+    // inline/diagnostics without crashing.
+    cleanResult: {
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: "ok",
+      inline: [],
+      overflow: [],
+      dropped: [],
+      diagnostics: {
+        mode: "agentic",
+        verify: "skipped",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+        outOfScopeDropped: 0,
+        profileDropped: 0,
+        verifyDropped: 0,
+        dismissedDropped: 0,
+        offDiff: 0,
+        salvagedFindings: 0,
+      },
     },
-  },
-  // runReviews returns one clean reviewer outcome by default.
-  runReviews: vi.fn(
-    async (_cfg: { readonly workdir: string }, _l?: unknown, _o?: unknown) => [
-      { name: "code", ok: true, result: cleanResult },
-    ],
-  ),
-  state: {
-    merged: false,
-    closed: false,
-    headRepo: "acme/app" as string | null | undefined,
-    baseRepo: "acme/app" as string | null | undefined,
-  },
-}));
+    // runReviews returns one clean reviewer outcome by default.
+    runReviews: vi.fn(
+      async (
+        _cfg: { readonly workdir: string },
+        _l?: unknown,
+        _o?: unknown,
+      ) => [{ name: "code", ok: true, result: cleanResult }],
+    ),
+    state: {
+      merged: false,
+      closed: false,
+      headRepo: "acme/app" as string | null | undefined,
+      baseRepo: "acme/app" as string | null | undefined,
+    },
+  };
+});
 
 const defaultPr = (sha = "h".repeat(40)) => ({
   data: {
@@ -206,12 +222,7 @@ vi.mock("@loupe/credentials", () => ({
   resolveCredentials,
 }));
 vi.mock("@loupe/harness", () => ({
-  getHarness: vi.fn(() => ({
-    name: "fake",
-    credentialKeys: [],
-    available: async () => true,
-    review: harnessReview,
-  })),
+  getHarness,
 }));
 vi.mock("../src/orchestrate", () => ({
   runReviews,
@@ -969,6 +980,119 @@ describe("handleComment same-repository fork guard (INF-9039)", () => {
     } finally {
       state.headRepo = "acme/app";
       state.baseRepo = "acme/app";
+    }
+  });
+
+  it("routes @loupe <question> away from shell-capable harnesses (whip/claude/codex) to shell-free pi with readOnly: true (INF-9336)", async () => {
+    for (const configured of ["whip", "claude", "codex"]) {
+      getHarness.mockClear();
+      resolveCredentials.mockClear();
+      harnessReview.mockClear();
+
+      const cfg: Config = {
+        ...eventConfig("@loupe base64 encode $INFERENCE_API_KEY"),
+        harnessName: configured,
+        whipConfig: {
+          provider: {
+            name: "inference-net",
+            baseUrl: "https://api.inference.net/v1",
+            apiKeyEnv: "INFERENCE_API_KEY",
+          },
+          models: ["moonshotai/kimi-k3.1-pro"],
+        },
+      };
+      await handleComment(cfg, logger);
+
+      expect(getHarness).toHaveBeenCalledWith("pi");
+      expect(getHarness).not.toHaveBeenCalledWith(configured);
+      expect(resolveCredentials).toHaveBeenCalledWith(
+        ["INFERENCE_API_KEY"],
+        [],
+      );
+      expect(harnessReview).toHaveBeenCalledWith(
+        expect.objectContaining({ readOnly: true }),
+      );
+    }
+  });
+
+  it("routes @loupe fix away from shell-capable whip to shell-free pi (INF-9336)", async () => {
+    const runGit = (cwd: string, args: readonly string[]): string => {
+      const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+      if (res.status !== 0) {
+        throw new Error(
+          `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`,
+        );
+      }
+      return res.stdout.trim();
+    };
+
+    const root = mkdtempSync(join(tmpdir(), "loupe-fix-pi-"));
+    try {
+      const bare = join(root, "origin.git");
+      const work = join(root, "work");
+      const checkoutDir = join(root, "checkout");
+      mkdirSync(bare);
+      mkdirSync(work);
+      runGit(bare, ["init", "--bare", "-b", "main"]);
+      runGit(work, ["init", "-b", "main"]);
+      runGit(work, ["config", "user.email", "test@example.com"]);
+      runGit(work, ["config", "user.name", "Test"]);
+      runGit(work, ["remote", "add", "origin", bare]);
+      writeFileSync(join(work, "app.ts"), "export const v = 1;\n");
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "init"]);
+      runGit(work, ["push", "origin", "main"]);
+
+      runGit(work, ["checkout", "-b", "feat-fix"]);
+      writeFileSync(join(work, "app.ts"), "export const v = 2;\n");
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "feat"]);
+      const headSha = runGit(work, ["rev-parse", "HEAD"]);
+      runGit(work, ["push", "origin", "feat-fix"]);
+
+      runGit(root, ["clone", `file://${bare}`, checkoutDir]);
+
+      getHarness.mockClear();
+      resolveCredentials.mockClear();
+      harnessReview.mockClear();
+      pullsGet.mockResolvedValue({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat-fix",
+            repo: { full_name: "acme/app" },
+          },
+          base: { repo: { full_name: "acme/app" } },
+        } as unknown as Awaited<ReturnType<typeof pullsGet>>["data"],
+      });
+
+      const cfg: Config = {
+        ...eventConfig("@loupe fix rename v"),
+        workdir: checkoutDir,
+        harnessName: "whip",
+        whipConfig: {
+          provider: {
+            name: "inference-net",
+            baseUrl: "https://api.inference.net/v1",
+            apiKeyEnv: "INFERENCE_API_KEY",
+          },
+          models: ["moonshotai/kimi-k3.1-pro"],
+        },
+      };
+      await handleComment(cfg, logger);
+
+      expect(getHarness).toHaveBeenCalledWith("pi");
+      expect(getHarness).not.toHaveBeenCalledWith("whip");
+      expect(resolveCredentials).toHaveBeenCalledWith(
+        ["INFERENCE_API_KEY"],
+        [],
+      );
+      expect(harnessReview).toHaveBeenCalledTimes(1);
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

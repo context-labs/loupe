@@ -143,6 +143,11 @@ Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigrav
 bun run packages/action/src/cli.ts mcp
 ```
 
+Repository scope for GitHub-backed MCP tools (`loupe_list_threads`, `loupe_scorecard`):
+
+- By default, `loupe mcp` binds to the GitHub `owner/repo` of the startup workspace's `origin` git remote and rejects requests targeting any other repository before resolving a GitHub token or calling Octokit (failing closed when started outside a GitHub git checkout).
+- `--allowed-repos <repos>` (or `LOUPE_MCP_ALLOWED_REPOS`): explicit operator-configured comma-separated allow-list of `owner/repo` targets for legitimate cross-repository reads.
+
 Exposed tools:
 
 - `loupe_review_local`: run a shift-left local review and return structured findings and verdict.
