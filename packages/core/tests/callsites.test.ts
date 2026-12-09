@@ -1037,4 +1037,103 @@ describe("oxc-parser AST export and call-site extraction", () => {
       "packages/app/src/ns.ts:3",
     ]);
   });
+
+  it("ignores global augmentation marker in export declare global while keeping named namespaces", () => {
+    const exports = changedExports([
+      {
+        path: "types/global.d.ts",
+        patch: [
+          "@@ -1,4 +1,8 @@",
+          "+export declare global {",
+          "+  export const injected: string;",
+          "+}",
+          "+export declare namespace RealNs {",
+          "+  export function helper(): void;",
+          "+}",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(exports.map((e) => e.name)).toEqual([
+      "injected",
+      "RealNs",
+      "helper",
+    ]);
+  });
+
+  it("skips aliased references when shadowed by local parameters, declarations, catch bindings, or loops, and scopes dynamic aliases lexically", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-shadowed-alias-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/shadowed.ts"),
+      [
+        'import { target as localTarget } from "@acme/core";',
+        "export function byParam(localTarget: () => number) {",
+        "  return localTarget();",
+        "}",
+        "export function byLocalDecl() {",
+        "  const localTarget = () => 2;",
+        "  return localTarget();",
+        "}",
+        "export function byCatch() {",
+        "  try {",
+        "    return 0;",
+        "  } catch (localTarget) {",
+        "    return (localTarget as () => number)();",
+        "  }",
+        "}",
+        "export function byLoop(items: Array<() => number>) {",
+        "  for (const localTarget of items) {",
+        "    localTarget();",
+        "  }",
+        "}",
+        "export function realAfterInnerShadow() {",
+        "  {",
+        "    const localTarget = () => 3;",
+        "    localTarget();",
+        "  }",
+        "  return localTarget();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/app/src/scoped-dynamic.ts"),
+      [
+        "export async function loadsAlias() {",
+        '  const { target: dynAlias } = await import("@acme/core");',
+        "  return dynAlias();",
+        "}",
+        "export function unrelated(dynAlias: () => number) {",
+        "  return dynAlias();",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    const locations = (groups[0]?.sites ?? [])
+      .map((s) => `${s.path}:${s.line}`)
+      .sort();
+    expect(locations).toEqual([
+      "packages/app/src/scoped-dynamic.ts:3",
+      "packages/app/src/shadowed.ts:26",
+    ]);
+  });
 });

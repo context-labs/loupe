@@ -144,6 +144,8 @@ function collectExportsFromBody(
       ) {
         const id = declaration["id"];
         if (
+          declaration["global"] !== true &&
+          declaration["kind"] !== "global" &&
           isAstNode(id) &&
           id.type === "Identifier" &&
           typeof id["name"] === "string"
@@ -688,7 +690,8 @@ type ParsedTsJsFile = {
   readonly lineStarts: readonly number[];
   readonly importLines: ReadonlySet<number>;
   readonly importedNames: ReadonlySet<string>;
-  readonly localToExported: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly topLevelAliases: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly namespaceBindings: ReadonlySet<string>;
   readonly enclosingFns: readonly EnclosingSpan[];
 };
 
@@ -768,7 +771,6 @@ function collectNamespaceMembers(
   node: AstNode,
   namespaces: ReadonlySet<string>,
   outNames: Set<string>,
-  localToExported: Map<string, Set<string>>,
 ): void {
   if (namespaces.size === 0) return;
   if (
@@ -801,7 +803,7 @@ function collectNamespaceMembers(
       decl.init?.type === "Identifier" &&
       namespaces.has(decl.init.name)
     ) {
-      collectObjectPatternAliases(decl.id, outNames, localToExported);
+      collectObjectPatternAliases(decl.id, outNames, new Map());
     }
   }
   const keys = visitorKeys[node.type];
@@ -811,11 +813,11 @@ function collectNamespaceMembers(
     if (Array.isArray(child)) {
       for (const elem of child) {
         if (isAstNode(elem)) {
-          collectNamespaceMembers(elem, namespaces, outNames, localToExported);
+          collectNamespaceMembers(elem, namespaces, outNames);
         }
       }
     } else if (isAstNode(child)) {
-      collectNamespaceMembers(child, namespaces, outNames, localToExported);
+      collectNamespaceMembers(child, namespaces, outNames);
     }
   }
 }
@@ -864,12 +866,13 @@ function collectImportInfo(
 ): {
   readonly importLines: Set<number>;
   readonly importedNames: Set<string>;
-  readonly localToExported: Map<string, Set<string>>;
+  readonly topLevelAliases: Map<string, Set<string>>;
+  readonly namespaceBindings: Set<string>;
 } {
   const importLines = new Set<number>();
   const importedNames = new Set<string>();
   const namespaceBindings = new Set<string>();
-  const localToExported = new Map<string, Set<string>>();
+  const topLevelAliases = new Map<string, Set<string>>();
 
   for (const stmt of program.body) {
     if (stmt.type === "ImportDeclaration") {
@@ -878,7 +881,7 @@ function collectImportInfo(
         stmt,
         importedNames,
         namespaceBindings,
-        localToExported,
+        topLevelAliases,
       );
     } else if (stmt.type === "TSImportEqualsDeclaration") {
       addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
@@ -926,7 +929,7 @@ function collectImportInfo(
             isRequireExpression(decl.init);
           if (isReq || isDynamic) {
             importCount += 1;
-            collectRequireBindingNames(decl, importedNames, localToExported);
+            collectRequireBindingNames(decl, importedNames, new Map());
             if (
               decl.id.type === "Identifier" &&
               decl.init?.type !== "MemberExpression"
@@ -967,10 +970,9 @@ function collectImportInfo(
     program as unknown as AstNode,
     namespaceBindings,
     importedNames,
-    localToExported,
   );
 
-  return { importLines, importedNames, localToExported };
+  return { importLines, importedNames, topLevelAliases, namespaceBindings };
 }
 
 function collectImportDeclNames(
@@ -1081,10 +1083,8 @@ function parseTsJsSource(
   if (result.errors.length > 0) return null;
   const lines = source.split("\n");
   const lineStarts = buildLineStarts(source);
-  const { importLines, importedNames, localToExported } = collectImportInfo(
-    result.program,
-    lineStarts,
-  );
+  const { importLines, importedNames, topLevelAliases, namespaceBindings } =
+    collectImportInfo(result.program, lineStarts);
   const enclosingFns = collectEnclosingFunctions(result.program, lineStarts);
   return {
     program: result.program,
@@ -1092,7 +1092,8 @@ function parseTsJsSource(
     lineStarts,
     importLines,
     importedNames,
-    localToExported,
+    topLevelAliases,
+    namespaceBindings,
     enclosingFns,
   };
 }
@@ -1123,6 +1124,115 @@ const LABEL_PARENTS = new Set([
   "ContinueStatement",
 ]);
 
+type AliasScope = ReadonlyMap<string, ReadonlySet<string> | null>;
+
+function collectParamNames(param: AstNode, out: string[]): void {
+  const inner =
+    param.type === "TSParameterProperty" && isAstNode(param["parameter"])
+      ? param["parameter"]
+      : param;
+  collectPatternNames(
+    inner as unknown as BindingPattern | BindingRestElement,
+    out,
+  );
+}
+
+function shadowNamesInScope(
+  scope: AliasScope,
+  names: readonly string[],
+): AliasScope {
+  let next: Map<string, ReadonlySet<string> | null> | undefined;
+  for (const name of names) {
+    if (scope.get(name)) {
+      next ??= new Map(scope);
+      next.set(name, null);
+    }
+  }
+  return next ?? scope;
+}
+
+function extendScopeFromStatements(
+  stmts: readonly AstNode[],
+  parentScope: AliasScope,
+  namespaceBindings: ReadonlySet<string>,
+): AliasScope {
+  let next: Map<string, ReadonlySet<string> | null> | undefined;
+  const current = (): AliasScope => next ?? parentScope;
+  const ensureMutable = (): Map<string, ReadonlySet<string> | null> => {
+    next ??= new Map(parentScope);
+    return next;
+  };
+
+  const applyDecl = (stmt: AstNode): void => {
+    if (
+      stmt.type === "ExportNamedDeclaration" &&
+      isAstNode(stmt["declaration"])
+    ) {
+      applyDecl(stmt["declaration"]);
+      return;
+    }
+    if (
+      stmt.type === "FunctionDeclaration" ||
+      stmt.type === "ClassDeclaration"
+    ) {
+      const id = stmt["id"];
+      if (
+        isAstNode(id) &&
+        id.type === "Identifier" &&
+        typeof id["name"] === "string" &&
+        current().get(id["name"])
+      ) {
+        ensureMutable().set(id["name"], null);
+      }
+      return;
+    }
+    if (stmt.type !== "VariableDeclaration") return;
+    const declarations = stmt["declarations"];
+    if (!Array.isArray(declarations)) return;
+    for (const elem of declarations) {
+      if (!isAstNode(elem) || elem.type !== "VariableDeclarator") continue;
+      const decl = elem as unknown as VariableDeclarator;
+      const declAliases = new Map<string, Set<string>>();
+      const init = decl.init;
+      if (init) {
+        if (isRequireExpression(init) || isDynamicImportExpression(init)) {
+          collectRequireBindingNames(decl, new Set(), declAliases);
+        } else if (
+          decl.id.type === "ObjectPattern" &&
+          init.type === "Identifier" &&
+          namespaceBindings.has(init.name)
+        ) {
+          collectObjectPatternAliases(decl.id, new Set(), declAliases);
+        } else if (
+          decl.id.type === "Identifier" &&
+          init.type === "MemberExpression" &&
+          !init.computed &&
+          init.object.type === "Identifier" &&
+          namespaceBindings.has(init.object.name) &&
+          init.property.type === "Identifier"
+        ) {
+          addLocalAlias(declAliases, decl.id.name, init.property.name);
+        }
+      }
+      const bound: string[] = [];
+      collectPatternNames(decl.id, bound);
+      for (const name of bound) {
+        const mapped = declAliases.get(name);
+        if (mapped) {
+          ensureMutable().set(name, mapped);
+        } else if (current().get(name)) {
+          ensureMutable().set(name, null);
+        }
+      }
+    }
+  };
+
+  for (const stmt of stmts) {
+    applyDecl(stmt);
+  }
+  return next ?? parentScope;
+}
+
 /**
  * Walk a parsed TS/JS/JSX/TSX AST and return exact 1-based line numbers of
  * symbol references/calls for every requested name in `targetNames`.
@@ -1151,8 +1261,9 @@ function findAstReferences(
     start: number | undefined,
     parent: AstNode | undefined,
     parentKey: string | undefined,
+    scope: AliasScope,
   ): void => {
-    const exportedNames = parsed.localToExported.get(localName);
+    const exportedNames = scope.get(localName);
     if (!exportedNames) return;
     if (
       parent?.type === "ImportSpecifier" ||
@@ -1180,6 +1291,7 @@ function findAstReferences(
     parent: AstNode | undefined,
     parentKey: string | undefined,
     inBinding: boolean,
+    scope: AliasScope,
   ): void => {
     if (node.type === "JSXClosingElement") return;
 
@@ -1217,14 +1329,81 @@ function findAstReferences(
         }
       }
       record(node["name"], node.start);
-      recordAliases(node["name"], node.start, parent, parentKey);
+      recordAliases(node["name"], node.start, parent, parentKey, scope);
       return;
     }
 
     if (node.type === "JSXIdentifier" && typeof node["name"] === "string") {
       if (parent?.type === "JSXAttribute" && parentKey === "name") return;
       record(node["name"], node.start);
-      recordAliases(node["name"], node.start, parent, parentKey);
+      recordAliases(node["name"], node.start, parent, parentKey, scope);
+      return;
+    }
+
+    if (node.type === "Program" || node.type === "BlockStatement") {
+      const body = Array.isArray(node["body"])
+        ? (node["body"].filter(isAstNode) as AstNode[])
+        : [];
+      const nextScope = extendScopeFromStatements(
+        body,
+        scope,
+        parsed.namespaceBindings,
+      );
+      for (const stmt of body) {
+        visit(stmt, node, "body", false, nextScope);
+      }
+      return;
+    }
+
+    if (node.type === "SwitchStatement") {
+      if (isAstNode(node["discriminant"])) {
+        visit(node["discriminant"], node, "discriminant", false, scope);
+      }
+      const cases = Array.isArray(node["cases"])
+        ? (node["cases"].filter(isAstNode) as AstNode[])
+        : [];
+      const caseStmts: AstNode[] = [];
+      for (const c of cases) {
+        if (Array.isArray(c["consequent"])) {
+          for (const s of c["consequent"]) {
+            if (isAstNode(s)) caseStmts.push(s);
+          }
+        }
+      }
+      const switchScope = extendScopeFromStatements(
+        caseStmts,
+        scope,
+        parsed.namespaceBindings,
+      );
+      for (const c of cases) {
+        visit(c, node, "cases", false, switchScope);
+      }
+      return;
+    }
+
+    if (
+      node.type === "ForStatement" ||
+      node.type === "ForInStatement" ||
+      node.type === "ForOfStatement"
+    ) {
+      const headerKey = node.type === "ForStatement" ? "init" : "left";
+      const header = node[headerKey];
+      const loopScope =
+        isAstNode(header) && header.type === "VariableDeclaration"
+          ? extendScopeFromStatements([header], scope, parsed.namespaceBindings)
+          : scope;
+      const keys = visitorKeys[node.type] ?? [];
+      for (const key of keys) {
+        const child = node[key];
+        const childScope = key === "right" ? scope : loopScope;
+        if (Array.isArray(child)) {
+          for (const elem of child) {
+            if (isAstNode(elem)) visit(elem, node, key, false, childScope);
+          }
+        } else if (isAstNode(child)) {
+          visit(child, node, key, false, childScope);
+        }
+      }
       return;
     }
 
@@ -1233,10 +1412,10 @@ function findAstReferences(
       const init = node["init"];
       const isCjsRequire = init !== undefined && isRequireExpression(init);
       if (isAstNode(id)) {
-        visit(id, node, "id", !isCjsRequire);
+        visit(id, node, "id", !isCjsRequire, scope);
       }
       if (isAstNode(init)) {
-        visit(init, node, "init", false);
+        visit(init, node, "init", false, scope);
       }
       return;
     }
@@ -1246,48 +1425,71 @@ function findAstReferences(
       node.type === "FunctionExpression" ||
       node.type === "ArrowFunctionExpression"
     ) {
+      let fnScope = scope;
+      if (node.type === "FunctionExpression" && isAstNode(node["id"])) {
+        const fnId = node["id"];
+        if (fnId.type === "Identifier" && typeof fnId["name"] === "string") {
+          fnScope = shadowNamesInScope(fnScope, [fnId["name"]]);
+        }
+      }
+      const params = Array.isArray(node["params"])
+        ? (node["params"].filter(isAstNode) as AstNode[])
+        : [];
+      for (const param of params) {
+        visit(param, node, "params", true, fnScope);
+        const paramNames: string[] = [];
+        collectParamNames(param, paramNames);
+        fnScope = shadowNamesInScope(fnScope, paramNames);
+      }
       const keys = visitorKeys[node.type] ?? [];
       for (const key of keys) {
+        if (key === "params") continue;
         const child = node[key];
-        const childBinding = key === "params" || key === "id";
+        const childBinding = key === "id";
         if (Array.isArray(child)) {
           for (const elem of child) {
-            if (isAstNode(elem)) visit(elem, node, key, childBinding);
+            if (isAstNode(elem)) {
+              visit(elem, node, key, childBinding, fnScope);
+            }
           }
         } else if (isAstNode(child)) {
-          visit(child, node, key, childBinding);
+          visit(child, node, key, childBinding, fnScope);
         }
       }
       return;
     }
 
     if (node.type === "CatchClause") {
+      let catchScope = scope;
       if (isAstNode(node["param"])) {
-        visit(node["param"], node, "param", true);
+        visit(node["param"], node, "param", true, catchScope);
+        const paramNames: string[] = [];
+        collectParamNames(node["param"], paramNames);
+        catchScope = shadowNamesInScope(catchScope, paramNames);
       }
       if (isAstNode(node["body"])) {
-        visit(node["body"], node, "body", false);
+        visit(node["body"], node, "body", false, catchScope);
       }
       return;
     }
 
     if (node.type === "AssignmentPattern") {
       if (isAstNode(node["left"])) {
-        visit(node["left"], node, "left", inBinding);
+        visit(node["left"], node, "left", inBinding, scope);
       }
       if (isAstNode(node["right"])) {
         // Default values are evaluated expressions, never bindings.
-        visit(node["right"], node, "right", false);
+        visit(node["right"], node, "right", false, scope);
       }
       return;
     }
 
     if (node.type === "Property" && inBinding) {
       if (node["computed"] && isAstNode(node["key"])) {
-        visit(node["key"], node, "key", false);
+        visit(node["key"], node, "key", false, scope);
       }
       if (isAstNode(node["value"])) {
-        visit(node["value"], node, "value", true);
+        visit(node["value"], node, "value", true, scope);
       }
       return;
     }
@@ -1298,15 +1500,21 @@ function findAstReferences(
       const child = node[key];
       if (Array.isArray(child)) {
         for (const elem of child) {
-          if (isAstNode(elem)) visit(elem, node, key, inBinding);
+          if (isAstNode(elem)) visit(elem, node, key, inBinding, scope);
         }
       } else if (isAstNode(child)) {
-        visit(child, node, key, inBinding);
+        visit(child, node, key, inBinding, scope);
       }
     }
   };
 
-  visit(parsed.program as unknown as AstNode, undefined, undefined, false);
+  visit(
+    parsed.program as unknown as AstNode,
+    undefined,
+    undefined,
+    false,
+    parsed.topLevelAliases,
+  );
 
   const out = new Map<string, number[]>();
   for (const [name, lines] of byName) {
