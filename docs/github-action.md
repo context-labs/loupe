@@ -193,8 +193,8 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `.loupe.json` or `false`; `true` enables streaming publication),
 `LOUPE_PROMPT_CACHE`,
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
-`LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness subprocess in ms; default 15 minutes),
-`LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap on whip streaming in ms; default 5 minutes, reset on any stdout/stderr output, paused while any whip `subagent` tool call is active and re-armed with a fresh window once the last `subagent` finishes — raise for legitimate long-silent model turns),
+`LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness run in ms, covering both CLI subprocesses and in-process `pi` runs; default 15 minutes),
+`LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes).
 Comment/chat mode is auto-detected from `GITHUB_EVENT_NAME` (`issue_comment` /
 `pull_request_review_comment`), which the runner sets. Under `workflow_dispatch`

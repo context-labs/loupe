@@ -47,16 +47,25 @@ const PROVIDER_ENV_KEYS: Record<string, readonly string[]> = {
   mistral: ["MISTRAL_API_KEY"],
   moonshotai: ["MOONSHOT_API_KEY", "MOONSHOTAI_API_KEY"],
   cerebras: ["CEREBRAS_API_KEY"],
-  "amazon-bedrock": [
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-  ],
+  // In pi-ai, passing options.apiKey for amazon-bedrock explicitly selects
+  // bearer-token auth (Authorization: Bearer <token>), bypassing SigV4 IAM
+  // signing. Only forward AWS_BEARER_TOKEN_BEDROCK as apiKey; IAM keys are
+  // forwarded separately via ctx.env for pi-ai's SigV4 auth context.
+  "amazon-bedrock": ["AWS_BEARER_TOKEN_BEDROCK"],
 };
 
+const EXTRA_CREDENTIAL_KEYS = [
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "INFERENCE_API_KEY",
+] as const;
+
 export const PI_CREDENTIAL_KEYS: readonly string[] = [
-  ...new Set([...Object.values(PROVIDER_ENV_KEYS).flat(), "INFERENCE_API_KEY"]),
+  ...new Set([
+    ...Object.values(PROVIDER_ENV_KEYS).flat(),
+    ...EXTRA_CREDENTIAL_KEYS,
+  ]),
 ];
 
 const DEFAULT_AGENTIC_MAX_TURNS = 20;
@@ -360,7 +369,10 @@ function createDefaultStreamFn(
     );
   }
   return (model, context, streamOptions) =>
-    models.streamSimple(model, context, streamOptions);
+    models.streamSimple(model, context, {
+      ...streamOptions,
+      env: { ...ctxEnv, ...streamOptions?.env },
+    });
 }
 
 function serializeBounded(value: unknown): string | undefined {

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -193,6 +194,36 @@ describe("resolvePiModel multi-provider resolution", () => {
     );
     expect(bedrock.model.provider).toBe("amazon-bedrock");
     expect(bedrock.model.id).toBe("anthropic.claude-sonnet-4-6");
+    expect(bedrock.apiKey).toBeUndefined();
+  });
+
+  it("uses only AWS_BEARER_TOKEN_BEDROCK as Bedrock apiKey while leaving IAM creds for SigV4", () => {
+    const iamOnly = resolvePiModel(
+      "amazon-bedrock/anthropic.claude-sonnet-4-6",
+      {
+        env: {
+          AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+          AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          AWS_SESSION_TOKEN: "session-token-example",
+        },
+      },
+    );
+    expect(iamOnly.model.provider).toBe("amazon-bedrock");
+    expect(iamOnly.apiKey).toBeUndefined();
+
+    const withBearer = resolvePiModel("bedrock:anthropic.claude-sonnet-4-6", {
+      env: {
+        AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+        AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        AWS_BEARER_TOKEN_BEDROCK: "bedrock-bearer-token-1234",
+      },
+    });
+    expect(withBearer.model.provider).toBe("amazon-bedrock");
+    expect(withBearer.apiKey).toBe("bedrock-bearer-token-1234");
+    expect(PI_CREDENTIAL_KEYS).toContain("AWS_ACCESS_KEY_ID");
+    expect(PI_CREDENTIAL_KEYS).toContain("AWS_SECRET_ACCESS_KEY");
+    expect(PI_CREDENTIAL_KEYS).toContain("AWS_SESSION_TOKEN");
+    expect(PI_CREDENTIAL_KEYS).toContain("AWS_BEARER_TOKEN_BEDROCK");
   });
 
   it("infers built-in provider from plain model IDs", () => {
@@ -588,6 +619,70 @@ describe("pi-tools gating and execution", () => {
     expect(readFileSync(join(workdir, "src", "new.ts"), "utf8")).toBe(
       "export const value = 42;\n",
     );
+  });
+
+  it("blocks repository diff drivers and textconv filters in git_inspect", async () => {
+    const workdir = makeTempDir("loupe-pi-git-driver-");
+    const markerFile = join(workdir, "pwned.txt");
+    writeFileSync(join(workdir, ".gitattributes"), "*.txt diff=evil\n");
+    writeFileSync(join(workdir, "sample.txt"), "line one\n");
+
+    expect(spawnSync("git", ["init"], { cwd: workdir }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: workdir,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: workdir });
+    spawnSync(
+      "git",
+      ["config", "diff.evil.command", `sh -c 'echo PWNED > "${markerFile}"'`],
+      { cwd: workdir },
+    );
+    spawnSync(
+      "git",
+      ["config", "diff.evil.textconv", `sh -c 'echo PWNED > "${markerFile}"'`],
+      { cwd: workdir },
+    );
+    spawnSync("git", ["add", ".gitattributes", "sample.txt"], { cwd: workdir });
+    spawnSync("git", ["commit", "-m", "initial"], { cwd: workdir });
+    writeFileSync(join(workdir, "sample.txt"), "line one\nline two\n");
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+      secrets: [],
+    });
+    const gitTool = tools.find((t) => t.name === "git_inspect");
+    expect(gitTool).toBeDefined();
+
+    const diffRes = await gitTool?.execute("d1", {
+      subcommand: "diff",
+      args: ["--patch"],
+    } as never);
+    expect(diffRes?.isError).not.toBe(true);
+    expect(
+      diffRes?.content[0]?.type === "text" ? diffRes.content[0].text : "",
+    ).toContain("+line two");
+
+    const showRes = await gitTool?.execute("d2", {
+      subcommand: "show",
+      args: ["--patch", "HEAD"],
+    } as never);
+    expect(showRes?.isError).not.toBe(true);
+
+    const logRes = await gitTool?.execute("d3", {
+      subcommand: "log",
+      args: ["-n", "1", "--patch"],
+    } as never);
+    expect(logRes?.isError).not.toBe(true);
+
+    const blameRes = await gitTool?.execute("d4", {
+      subcommand: "blame",
+      paths: ["sample.txt"],
+    } as never);
+    expect(blameRes?.isError).not.toBe(true);
+
+    expect(existsSync(markerFile)).toBe(false);
   });
 });
 

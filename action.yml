@@ -16,7 +16,7 @@ inputs:
     required: false
     default: ""
   model:
-    description: "Model id for the harness (e.g. moonshotai/kimi-k3.1-pro, claude-opus-4-8). Overrides .loupe.json; default moonshotai/kimi-k3.1-pro."
+    description: "Model id for the harness (e.g. moonshotai/kimi-k3.1-pro, claude-opus-4-8). Precedence: input -> .loupe.json reviewer/top-level model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro."
     required: false
     default: ""
   reasoning:
