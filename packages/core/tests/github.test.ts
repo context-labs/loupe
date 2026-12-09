@@ -85,6 +85,15 @@ type Thread = {
     login: string;
     url?: string;
   }>;
+  /** Additional pages of replies returned via `LoupeReviewThreadComments` pagination. */
+  extraReplyPages?: Array<
+    Array<{
+      id?: number;
+      body: string;
+      login: string;
+      url?: string;
+    }>
+  >;
 };
 
 function threadNode(t: Thread) {
@@ -106,6 +115,7 @@ function threadNode(t: Thread) {
     author: { login: r.login },
     replyTo: { id: "root-node" },
   }));
+  const hasMoreComments = (t.extraReplyPages?.length ?? 0) > 0;
   return {
     id: t.id,
     path: t.path,
@@ -116,6 +126,10 @@ function threadNode(t: Thread) {
     resolvedBy: t.resolvedBy === undefined ? null : t.resolvedBy,
     viewerCanResolve: t.viewerCanResolve ?? true,
     comments: {
+      pageInfo: {
+        hasNextPage: hasMoreComments,
+        endCursor: hasMoreComments ? `${t.id}:p0` : null,
+      },
       nodes: [...rootNode, ...replyNodes],
     },
   };
@@ -136,9 +150,46 @@ function octokit({
   login?: string;
 } = {}) {
   let page = 0;
+  const extraRepliesByThread = new Map<
+    string,
+    NonNullable<Thread["extraReplyPages"]>
+  >();
+  for (const p of threadPages) {
+    for (const t of p) {
+      if (t.extraReplyPages && t.extraReplyPages.length > 0) {
+        extraRepliesByThread.set(t.id, t.extraReplyPages);
+      }
+    }
+  }
   return {
-    graphql: vi.fn(async (query: string, _vars?: Record<string, unknown>) => {
+    graphql: vi.fn(async (query: string, vars?: Record<string, unknown>) => {
       if (query.includes("resolveReviewThread")) return {};
+      if (query.includes("LoupeReviewThreadComments")) {
+        const threadId =
+          typeof vars?.threadId === "string" ? vars.threadId : "";
+        const after = typeof vars?.after === "string" ? vars.after : "";
+        const idx = Number(after.split(":p")[1] ?? 0);
+        const pages = extraRepliesByThread.get(threadId) ?? [];
+        const replyPage = pages[idx] ?? [];
+        const hasNextPage = idx + 1 < pages.length;
+        return {
+          node: {
+            comments: {
+              pageInfo: {
+                hasNextPage,
+                endCursor: hasNextPage ? `${threadId}:p${idx + 1}` : null,
+              },
+              nodes: replyPage.map((r, i) => ({
+                ...(r.id !== undefined ? { databaseId: r.id } : {}),
+                body: r.body,
+                url: r.url ?? `https://example.test/extra-reply-${idx}-${i}`,
+                author: { login: r.login },
+                replyTo: { id: "root-node" },
+              })),
+            },
+          },
+        };
+      }
       const nodes = (threadPages[page] ?? []).map(threadNode);
       const hasNextPage = page < threadPages.length - 1;
       page++;
@@ -3727,8 +3778,10 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
     await postReview(api as never, ref, output, [], [], logger, {
       reviewerName: "code",
       headSha: shaNext,
+      priorSha: shaPrev,
       fileCount: 1,
       refreshPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([5, 20])]]),
     });
 
     // Only PRRT_FIXED gets the Verified fixed reply; PRRT_ALREADY_REPLIED skips duplicate reply.
@@ -4153,6 +4206,33 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
     expect(
       sameHeadPlan.toVerifyFixedAndResolve[0]?.shouldReplyVerifiedFixed,
     ).toBe(false);
+
+    // Unavailable touched-line data (touchedLinesByPath === undefined) fails closed:
+    // resolves silently without claiming Verified fixed.
+    const unavailableDiffPlan = reconcilePriorThreads({
+      inline: [],
+      fingerprints: new Map(),
+      priorThreads: [
+        {
+          threadId: "PRRT_NO_DIFF_DATA",
+          rootCommentId: 1104,
+          path: "src/a.ts",
+          line: 5,
+          body: bodyAt5,
+          severity: "warning",
+          sha: shaPrev,
+          isOutdated: false,
+          viewerCanResolve: true,
+          hasPriorDismissalMarker: false,
+          verifiedFixedShas: [],
+        },
+      ],
+      headSha: shaNext,
+    });
+    expect(unavailableDiffPlan.toVerifyFixedAndResolve).toHaveLength(1);
+    expect(
+      unavailableDiffPlan.toVerifyFixedAndResolve[0]?.shouldReplyVerifiedFixed,
+    ).toBe(false);
   });
 
   it("does not rewrite kept threads on wording paraphrases, only on genuine upgrades, and re-anchors Outdated threads", async () => {
@@ -4492,5 +4572,143 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
       new Set(["code"]),
     );
     expect(dismissed).toHaveLength(0);
+  });
+
+  it("paginates review-thread comments past 50 for dismissal parsing and prior-thread snapshots", async () => {
+    const marker = formatDismissalMarker("alice", "by design");
+    const rootBodyA = `🟡 **warning** Missing retry timeout\n\n<!-- loupe:code sha=${shaPrev} -->`;
+    const rootBodyB = `🟡 **warning** Redundant cache flush\n\n<!-- loupe:code sha=${shaPrev} -->`;
+
+    // 1. listResolvedLoupeFindings paginates past the first 50 comments:
+    //    - PRRT_DISMISSED_P2 has its trusted dismissal reply on page 2 -> included.
+    //    - PRRT_SUPERSEDED_P2 had a dismissal on page 1, followed by a newer reply on page 2 -> excluded.
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_DISMISSED_P2",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: true,
+            resolvedBy: { login: "loupe-bot" },
+            root: { id: 1501, body: rootBodyA, login: "loupe-bot" },
+            replies: [
+              { id: 1502, body: "long discussion comment", login: "alice" },
+            ],
+            extraReplyPages: [
+              [
+                { id: 1503, body: "@loupe dismiss by design", login: "alice" },
+                {
+                  id: 1504,
+                  body: `✅ Dismissed by @alice (by design). Loupe will not re-raise this finding on this PR.\n\n${marker}`,
+                  login: "loupe-bot",
+                },
+              ],
+            ],
+          },
+          {
+            id: "PRRT_SUPERSEDED_P2",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: true,
+            resolvedBy: { login: "loupe-bot" },
+            root: { id: 1505, body: rootBodyB, login: "loupe-bot" },
+            replies: [
+              {
+                id: 1506,
+                body: `✅ Dismissed by @alice (by design). Loupe will not re-raise this finding on this PR.\n\n${marker}`,
+                login: "loupe-bot",
+              },
+            ],
+            extraReplyPages: [
+              [
+                {
+                  id: 1507,
+                  body: "Reopened and fixed instead.",
+                  login: "bob",
+                },
+                {
+                  id: 1508,
+                  body: `✅ Verified fixed in \`${shaNext.slice(0, 7)}\`.`,
+                  login: "loupe-bot",
+                },
+              ],
+            ],
+          },
+        ],
+      ],
+    });
+    const dismissed = await listResolvedLoupeFindings(
+      api as never,
+      ref,
+      new Set(["code"]),
+    );
+    expect(dismissed).toHaveLength(1);
+    expect(dismissed[0]?.path).toBe("src/a.ts");
+    expect(dismissed[0]?.resolvedBy).toBe("alice");
+    expect(
+      dismissed[0]?.replies?.some((r) => r.body.includes("by design")),
+    ).toBe(true);
+
+    // 2. Prior-thread snapshot paginates past 50 comments to detect both
+    //    `hasPriorDismissalMarker` (posts supersede reply on untouched-line resolve)
+    //    and `verifiedFixedShas` (suppresses duplicate Verified fixed reply).
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_PRIOR_DISMISS_P2",
+            path: "src/a.ts",
+            line: 50,
+            isResolved: false,
+            root: { id: 1601, body: rootBodyA, login: "loupe-bot" },
+            replies: [{ id: 1602, body: "earlier note", login: "alice" }],
+            extraReplyPages: [
+              [
+                {
+                  id: 1603,
+                  body: `✅ Dismissed by @alice (by design). Loupe will not re-raise this finding on this PR.\n\n${marker}`,
+                  login: "loupe-bot",
+                },
+              ],
+            ],
+          },
+          {
+            id: "PRRT_ALREADY_VERIFIED_P2",
+            path: "src/a.ts",
+            line: 5,
+            isResolved: false,
+            root: { id: 1604, body: rootBodyB, login: "loupe-bot" },
+            replies: [{ id: 1605, body: "earlier note", login: "bob" }],
+            extraReplyPages: [
+              [
+                {
+                  id: 1606,
+                  body: `✅ Verified fixed in \`${shaNext.slice(0, 7)}\`.`,
+                  login: "loupe-bot",
+                },
+              ],
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNext,
+      priorSha: shaPrev,
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([5])]]),
+    });
+    // Only PRRT_PRIOR_DISMISS_P2 gets a supersede reply; PRRT_ALREADY_VERIFIED_P2
+    // does NOT double-post Verified fixed because page 2 already had it.
+    expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledTimes(1);
+    expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        comment_id: 1601,
+        body: expect.stringContaining("<!-- loupe:dismissal-superseded -->"),
+      }),
+    );
   });
 });

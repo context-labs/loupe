@@ -128,16 +128,19 @@ jobs:
 > workflow with `LOUPE_EVENT_NAME` and `LOUPE_EVENT_PATH` (see this repo's
 > `.github/workflows/loupe-chat.yml` and `.github/workflows/loupe-chat-run.yml`).
 
-Commands: `@loupe review` (re-review the whole PR), `@loupe fix` (fix all open
-Loupe findings in one commit), `@loupe fix <what>` (make a specific change and
-push it to the PR branch), `@loupe <question>` (answer grounded
-in the diff), `@loupe help`. loupe auto-detects the comment event and switches to
-chat mode; a comment without `@loupe` is ignored. As defense in depth, loupe
-itself verifies both `admin`/`write` repository permission and that the PR head
-comes from the base repository (`head.repo.full_name === base.repo.full_name`)
-before resolving credentials or checking out PR head across `@loupe review`,
-`@loupe fix`, and `@loupe <question>` — fork PRs are refused regardless of
-whether the calling workflow gated them.
+Commands: `@loupe review` (re-review the whole PR), `@loupe fix` (top-level fixes
+all open Loupe findings in one commit; inside a review thread fixes only that
+thread's finding), `@loupe fix <what>` (make a specific change and push it to
+the PR branch), `@loupe dismiss [reason]` (inside a Loupe review thread, record
+a permanent dismissal and resolve it), `@loupe <question>` (answer grounded in
+the diff and thread context), `@loupe help`. loupe auto-detects the comment
+event and switches to chat mode; a comment without `@loupe` is ignored. As
+defense in depth, loupe itself verifies both `admin`/`write` repository
+permission and that the PR head comes from the base repository
+(`head.repo.full_name === base.repo.full_name`) before resolving credentials or
+checking out PR head across `@loupe review`, `@loupe fix`, `@loupe dismiss`,
+and `@loupe <question>`: fork PRs are refused regardless of whether the calling
+workflow gated them.
 
 `@loupe fix` needs the chat job to have `permissions: contents: write` (to push)
 and only works on same-repo branches, not forks.
@@ -245,8 +248,10 @@ gh api -X PUT repos/context-labs/loupe/actions/permissions/access \
   comments, never a merge gate.
 - **Cadence:** `ready_for_review` + skip drafts + `concurrency: cancel-in-progress`
   so drafts are ignored and rapid pushes collapse to the latest commit.
-- **De-dup:** loupe deletes each reviewer's prior comments before re-posting, so
-  re-reviews replace rather than accumulate.
+- **Reconciliation:** by default (`priorComments: "resolve"`), loupe reconciles
+  each reviewer's prior threads statefully, keeping still-unfixed open
+  discussions intact and resolving fixed threads instead of accumulating
+  duplicates (`delete` remains opt-in).
 ## Branching on failure
 
 The action exposes a `status` output so a workflow can detect a failed review

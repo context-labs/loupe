@@ -178,8 +178,11 @@ exact `@v0.10.1` / a SHA for reproducibility — see
 `action.yml` is a composite Action. Copy `examples/review.example.yml`
 into a consuming repo, or register it once at the org level. A second workflow on
 comment events gives you **`@loupe` chat**: `@loupe review` (re-review),
-`@loupe fix` (fix every open Loupe finding in one commit), `@loupe fix <what>`
-(make a specific edit and push it), `@loupe <question>` (Q&A grounded in the diff), and `@loupe help`. Inputs mirror
+`@loupe fix` (top-level fixes every open Loupe finding in one commit; inside a
+review thread fixes only that thread's finding), `@loupe fix <what>` (make a
+specific edit and push it), `@loupe dismiss [reason]` (inside a Loupe review
+thread, record a permanent dismissal and resolve it), `@loupe <question>` (Q&A
+grounded in the diff and thread context), and `@loupe help`. Inputs mirror
 the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
 `prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`, `full`,
 `convention-paths`, `credential-providers`, `github-token`.

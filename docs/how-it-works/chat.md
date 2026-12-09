@@ -77,12 +77,17 @@ The fix path is longer because it can write to the branch:
 
 ## Failure comment
 
-Any thrown error after the ack posts:
+Pre-acknowledgement failures, `@loupe dismiss` failures, and `<question>` failures post a new reply:
 
 ```
-⚠️ I couldn't complete the <review|fix|answer> — <first 500 chars of error>
+⚠️ I couldn't complete the <re-review|fix|dismissal|answer>: <first 500 chars of error>
 
 See the Actions run logs for details.
 ```
+
+For `@loupe review` and `@loupe fix`, failures that happen after the acknowledgement is posted edit that acknowledgement comment in place:
+
+- `@loupe fix`: `⚠️ I couldn't complete the fix: <first 500 chars of error>` (plus `See the Actions run logs for details.`).
+- `@loupe review`: `⚠️ Loupe could not complete the re-review: <first 500 chars of error>` (or `⚠️ Re-review finished, but Loupe could not publish the combined summary: <first 500 chars of error>` when only combined summary publication failed), followed by `See the Actions run logs for details.`.
 
 Next: [Configuration](../configuration.md) for every knob, or back to the [index](./README.md).

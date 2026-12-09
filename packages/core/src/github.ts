@@ -779,33 +779,47 @@ export type OpenLoupeFinding = {
   readonly resolvedBy?: string;
 };
 
+type ReviewThreadCommentNode = {
+  databaseId?: number | null;
+  body: string;
+  url: string;
+  author: { login: string } | null;
+  replyTo: { id: string } | null;
+};
+
+type ReviewThreadNode = {
+  id: string;
+  path: string;
+  line: number | null;
+  originalLine?: number | null;
+  isResolved: boolean;
+  isOutdated?: boolean;
+  resolvedBy?: { login: string } | null;
+  viewerCanResolve: boolean;
+  comments: {
+    pageInfo?: { hasNextPage: boolean; endCursor: string | null };
+    nodes: ReadonlyArray<ReviewThreadCommentNode | null>;
+  };
+};
+
 type ReviewThreadsPage = {
   repository: {
     pullRequest: {
       reviewThreads: {
         pageInfo: { hasNextPage: boolean; endCursor: string | null };
-        nodes: ReadonlyArray<{
-          id: string;
-          path: string;
-          line: number | null;
-          originalLine?: number | null;
-          isResolved: boolean;
-          isOutdated?: boolean;
-          resolvedBy?: { login: string } | null;
-          viewerCanResolve: boolean;
-          comments: {
-            nodes: ReadonlyArray<{
-              databaseId?: number | null;
-              body: string;
-              url: string;
-              author: { login: string } | null;
-              replyTo: { id: string } | null;
-            } | null>;
-          };
-        } | null>;
+        nodes: ReadonlyArray<ReviewThreadNode | null>;
       };
     };
   };
+};
+
+type ReviewThreadCommentsPage = {
+  node: {
+    comments?: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      nodes: ReadonlyArray<ReviewThreadCommentNode | null>;
+    } | null;
+  } | null;
 };
 
 const REVIEW_THREADS_QUERY = `
@@ -824,6 +838,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           resolvedBy { login }
           viewerCanResolve
           comments(first: 50) {
+            pageInfo { hasNextPage endCursor }
             nodes { databaseId body url author { login } replyTo { id } }
           }
         }
@@ -831,6 +846,49 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
     }
   }
 }`;
+
+const REVIEW_THREAD_COMMENTS_QUERY = `
+query LoupeReviewThreadComments($threadId: ID!, $after: String) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { databaseId body url author { login } replyTo { id } }
+      }
+    }
+  }
+}`;
+
+/**
+ * Return all comments on a review thread, paginating past the initial 50-comment
+ * window only when `pageInfo.hasNextPage` is true.
+ */
+async function loadAllThreadComments(
+  octokit: Octokit,
+  thread: ReviewThreadNode,
+): Promise<{
+  readonly comments: ReadonlyArray<ReviewThreadCommentNode | null>;
+  readonly truncated: boolean;
+}> {
+  if (!thread.comments.pageInfo?.hasNextPage) {
+    return { comments: thread.comments.nodes, truncated: false };
+  }
+  const all: Array<ReviewThreadCommentNode | null> = [...thread.comments.nodes];
+  let after: string | null = thread.comments.pageInfo.endCursor;
+  let pages = 0;
+  while (after && pages < MAX_PAGES) {
+    const page: ReviewThreadCommentsPage = await octokit.graphql(
+      REVIEW_THREAD_COMMENTS_QUERY,
+      { threadId: thread.id, after },
+    );
+    const conn = page.node?.comments;
+    if (!conn) return { comments: all, truncated: true };
+    all.push(...conn.nodes);
+    after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+    pages++;
+  }
+  return { comments: all, truncated: after !== null };
+}
 
 function stripBotSuffix(login: string): string {
   return login.toLowerCase().replace(/\[bot\]$/, "");
@@ -1109,6 +1167,13 @@ async function listLoupeFindingsByResolution(
       const authoredBySelf = isSameActor(root?.author?.login, self);
       if (!root || root.replyTo || !authoredBySelf) continue;
 
+      const marker = parseFindingMarker(root.body);
+      if (!marker) continue;
+      if (reviewers && !reviewers.has(marker.reviewer)) continue;
+
+      const { comments: allComments, truncated: commentsTruncated } =
+        await loadAllThreadComments(octokit, thread);
+
       // Only human-resolved threads OR threads resolved via an authorized
       // `@loupe dismiss` command count as dismissals. For bot-resolved threads,
       // require the FINAL reply in the thread to be authored by Loupe itself
@@ -1123,12 +1188,11 @@ async function listLoupeFindingsByResolution(
       if (resolved) {
         if (isHumanResolver(directResolver, self)) {
           effectiveResolvedBy = directResolver ?? undefined;
-        } else {
-          const nonNullReplies = thread.comments.nodes
+        } else if (!commentsTruncated) {
+          const nonNullReplies = allComments
             .slice(1)
             .filter(
-              (c): c is NonNullable<(typeof thread.comments.nodes)[number]> =>
-                c !== null,
+              (c): c is NonNullable<(typeof allComments)[number]> => c !== null,
             );
           const lastReply = nonNullReplies[nonNullReplies.length - 1];
           if (lastReply && isSameActor(lastReply.author?.login, self)) {
@@ -1142,9 +1206,6 @@ async function listLoupeFindingsByResolution(
         if (!effectiveResolvedBy) continue;
       }
 
-      const marker = parseFindingMarker(root.body);
-      if (!marker) continue;
-      if (reviewers && !reviewers.has(marker.reviewer)) continue;
       const fingerprint = parseFindingFingerprint(root.body);
       const parsedHeader = parseRootSeverityAndTitle(root.body);
       const body = root.body
@@ -1155,7 +1216,7 @@ async function listLoupeFindingsByResolution(
         .replace(/\n*\s*<!-- loupe:(?:fid|fp):[0-9a-f]+ -->\s*/gi, "")
         .trim();
       const replies: ThreadReply[] = [];
-      for (const c of thread.comments.nodes.slice(1)) {
+      for (const c of allComments.slice(1)) {
         if (!c) continue;
         const author = c.author?.login ?? "unknown";
         if (isSameActor(author, self)) continue;
@@ -1362,12 +1423,16 @@ async function snapshotPriorComments(
         }
         if (!root.body.includes(prefix)) continue;
 
+        const { comments: allComments } = await loadAllThreadComments(
+          octokit,
+          t,
+        );
         const parsedHeader = parseRootSeverityAndTitle(root.body);
         const fingerprint = parseFindingFingerprint(root.body);
         const marker = parseFindingMarker(root.body);
         let hasPriorDismissalMarker = false;
         const verifiedFixedShas: string[] = [];
-        for (const reply of t.comments.nodes.slice(1)) {
+        for (const reply of allComments.slice(1)) {
           if (!reply) continue;
           if (isSameActor(reply.author?.login, self)) {
             for (const m of reply.body.matchAll(VERIFIED_FIXED_RE)) {
@@ -1749,7 +1814,7 @@ export function reconcilePriorThreads(input: {
         : touchedLinesByPath !== undefined
           ? t.isOutdated ||
             isLineNearTouched(touchedLinesByPath.get(t.path), t.line)
-          : true;
+          : false;
       const shouldReplyVerifiedFixed =
         linesTouched && t.rootCommentId !== undefined && !alreadyReplied;
       toVerifyFixedAndResolve.push({

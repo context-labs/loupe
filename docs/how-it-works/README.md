@@ -11,7 +11,7 @@ Source: [context-labs/loupe](https://github.com/context-labs/loupe). loupe revie
 3. [What the agent sees](./context.md) — system prompt, user prompt, skills, conventions, diff file. 4 min.
 4. [GitHub objects](./github-objects.md) — reviews, inline comments, the summary comment, markers, delete and update rules. 5 min.
 5. [First run vs later runs](./first-vs-incremental.md) — incremental review keyed on a SHA marker. 4 min.
-6. [@loupe chat](./chat.md) — `review`, `fix`, `help`, and free-form questions. 3 min.
+6. [@loupe chat](./chat.md): `review`, `fix`, `dismiss` (in Loupe review threads), `help`, and free-form questions. 3 min.
 7. [Configuration](../configuration.md) — every knob in `.loupe.json`. Reference.
 
 ## 30-second picture
