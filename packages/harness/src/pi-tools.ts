@@ -498,6 +498,16 @@ function textResult(
   };
 }
 
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
 function validateGitOptionValue(
   subcommand: AllowedGitSubcommand,
   flagName: string,
@@ -1200,10 +1210,16 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         let bytes = 0;
         let lastLine = start - 1;
         let clippedByBytes = false;
+        let lineClipped = false;
         for (let lineNum = start; lineNum <= cappedEnd; lineNum++) {
           const formatted = `${lineNum}: ${lines[lineNum - 1] ?? ""}`;
           const nextBytes = Buffer.byteLength(formatted, "utf8") + 1;
-          if (bytes + nextBytes > MAX_READ_BYTES && out.length > 0) {
+          if (bytes + nextBytes > MAX_READ_BYTES) {
+            if (out.length === 0) {
+              out.push(truncateUtf8Bytes(formatted, MAX_READ_BYTES));
+              lastLine = lineNum;
+              lineClipped = true;
+            }
             clippedByBytes = true;
             break;
           }
@@ -1216,10 +1232,16 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           ? basename(resolved)
           : relative(realBase, resolved).replace(/\\/g, "/");
         const header = `File: ${displayPath} (lines ${start}-${lastLine} of ${totalLines})`;
-        const footer =
-          clippedByBytes || lastLine < totalLines
-            ? `\n... [truncated; ${totalLines - lastLine} line(s) remaining]`
-            : "";
+        const remaining = totalLines - lastLine;
+        let footer = "";
+        if (lineClipped) {
+          footer =
+            remaining > 0
+              ? `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap; ${remaining} line(s) remaining]`
+              : `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap]`;
+        } else if (clippedByBytes || remaining > 0) {
+          footer = `\n... [truncated; ${remaining} line(s) remaining]`;
+        }
         return textResult(`${header}\n${out.join("\n")}${footer}`, secrets);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
