@@ -12,12 +12,14 @@ import {
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  filterScopedPaths,
   isDegraded,
   isDismissedFinding,
   listResolvedLoupeFindings,
   makeOctokit,
   parseSummaryRow,
   postIssueComment,
+  shouldRunVerifyCommand,
   summaryTakeaway,
   suppressPublishedDuplicates,
   upsertCombinedSummary,
@@ -824,6 +826,32 @@ export async function runReviews(
           )
         : [...entry.input.conventionPaths]
     ).join("\0");
+    const scopedPaths =
+      prefetchedPull && typeof filterScopedPaths === "function"
+        ? filterScopedPaths(
+            prefetchedPull.files.map((f) => f.path),
+            {
+              dirs: entry.input.dirs,
+              include: entry.input.include,
+              exclude: entry.input.exclude,
+            },
+          )
+        : undefined;
+    const skipVerifyCommand =
+      !mismatchWorkdir &&
+      Boolean(entry.input.verifyCommand) &&
+      scopedPaths !== undefined &&
+      typeof shouldRunVerifyCommand === "function" &&
+      !shouldRunVerifyCommand(scopedPaths, config.verifyCommandGlobs);
+    if (skipVerifyCommand) {
+      logger.info(
+        "Skipping verifyCommand for reviewer; no scoped files match verifyCommandGlobs",
+        {
+          reviewer: entry.label,
+          scopedFiles: scopedPaths.length,
+        },
+      );
+    }
     inputs[i] = {
       label: entry.label,
       precedentsPaths: entry.precedentsPaths,
@@ -839,7 +867,9 @@ export async function runReviews(
               checkoutValid: false,
               verifyCommand: undefined,
             }
-          : {}),
+          : skipVerifyCommand
+            ? { verifyCommand: undefined }
+            : {}),
         prefetchedPull,
         prefetchedConventions: prefetchedConventions.get(convKey),
         prefetchedResolved,

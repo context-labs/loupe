@@ -271,6 +271,7 @@ function fakeOctokit(gh: FakeGitHub) {
  */
 function fakeHarness(script: {
   agentic: string | Error;
+  repair?: string | Error;
   headless?: string;
   verify?: string;
 }) {
@@ -284,6 +285,8 @@ function fakeHarness(script: {
       const verifying = ctx.systemPrompt.startsWith(
         "You are a strict reviewer verifying",
       );
+      const repairing =
+        ctx.phase === "repair" || Boolean(ctx.phase?.startsWith("repair:"));
       ctx.trace?.({
         type: "reasoning",
         delta: verifying ? "verify evidence" : "inspect change",
@@ -292,6 +295,25 @@ function fakeHarness(script: {
       });
       if (verifying) {
         const output = script.verify ?? "";
+        ctx.trace?.({
+          type: "done",
+          text: output,
+          model: ctx.model,
+          phase: ctx.phase,
+        });
+        return output;
+      }
+      if (repairing) {
+        if (script.repair instanceof Error) {
+          ctx.trace?.({
+            type: "error",
+            error: script.repair.message,
+            model: ctx.model,
+            phase: ctx.phase,
+          });
+          throw script.repair;
+        }
+        const output = script.repair ?? "";
         ctx.trace?.({
           type: "done",
           text: output,
@@ -913,33 +935,132 @@ describe("runReview end to end", () => {
     );
   });
 
-  it("agentic output that is not a review falls back to one headless retry", async () => {
+  it("agentic non-JSON prose recovers via one-shot JSON repair without falling back to blind diff review", async () => {
+    const api = fakeOctokit({});
+    const { harness, contexts } = fakeHarness({
+      agentic:
+        "After inspecting callers of selectThing, line 2 of svc/a.ts has a blocker bug.",
+      repair: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          body: "recovered blocker from prose",
+        },
+      ]),
+      headless: reviewJson([
+        { path: "svc/a.ts", line: 2, severity: "nit", body: "blind fallback" },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const infos: string[] = [];
+    const warns: string[] = [];
+    const spyLogger = {
+      ...logger,
+      info: vi.fn((msg: string) => {
+        infos.push(msg);
+      }),
+      warn: vi.fn((msg: string) => {
+        warns.push(msg);
+      }),
+    };
+
+    const result = await runReview(
+      request(api, harness, checkout(), { logger: spyLogger }),
+    );
+
+    // [0] agentic primary, [1] one-shot repair, [2] agentic verify (NO blind diff fallback).
+    expect(contexts.map((c) => c.phase)).toEqual([
+      "primary",
+      "repair",
+      "verify",
+    ]);
+    expect(contexts[1]!.agentic).toBe(false);
+    expect(contexts[1]!.maxTurns).toBe(1);
+    expect(contexts[1]!.userPrompt).toContain("<raw-review-output>");
+    expect(contexts[1]!.userPrompt).toContain("selectThing");
+    expect(result.diagnostics.mode).toBe("agentic");
+    expect(result.inline[0]?.body).toBe("recovered blocker from prose");
+    expect(infos.some((m) => m.includes("JSON repair recovered"))).toBe(true);
+    expect(
+      warns.some((m) => m.includes("attempting one-shot JSON repair")),
+    ).toBe(true);
+  });
+
+  it("agentic output that fails JSON repair falls back to one headless diff review", async () => {
     const api = fakeOctokit({});
     const { harness, contexts } = fakeHarness({
       agentic: "I looked around but here is prose, no JSON.",
+      repair: "still not valid json at all",
       headless: reviewJson([
         { path: "svc/a.ts", line: 2, severity: "blocker", body: "boom" },
       ]),
       verify: verifyAll(1),
     });
 
-    const result = await runReview(request(api, harness, checkout()));
+    const warns: string[] = [];
+    const spyLogger = {
+      ...logger,
+      warn: vi.fn((msg: string) => {
+        warns.push(msg);
+      }),
+    };
 
-    // [0] agentic primary, [1] headless fallback, [2] agentic verify (the
-    // checkout exists, so the verifier reads surrounding code too).
-    expect(contexts.map((c) => c.agentic)).toEqual([true, false, true]);
-    expect(contexts[1]!.userPrompt).toContain("Diff under review:");
-    expect(contexts[1]!.userPrompt).toContain(
+    const result = await runReview(
+      request(api, harness, checkout(), { logger: spyLogger }),
+    );
+
+    // [0] agentic primary, [1] failed repair, [2] headless fallback, [3] agentic verify.
+    expect(contexts.map((c) => c.phase)).toEqual([
+      "primary",
+      "repair",
+      "fallback",
+      "verify",
+    ]);
+    expect(contexts.map((c) => c.agentic)).toEqual([true, false, false, true]);
+    expect(contexts[2]!.userPrompt).toContain("Diff under review:");
+    expect(contexts[2]!.userPrompt).toContain(
       "+export async function selectThing",
     );
     expect(result.diagnostics.mode).toBe("fallback");
     expect(result.requestedChanges).toBe(true);
+    expect(
+      warns.some((m) =>
+        m.includes("JSON repair failed; falling back to one-shot diff review"),
+      ),
+    ).toBe(true);
     expect(api.pulls.createReview).toHaveBeenCalledWith(
       expect.objectContaining({ event: "REQUEST_CHANGES" }),
     );
     expect(api.issues.createComment.mock.calls[0]![0]!.body).toContain(
       "headless fallback",
     );
+  });
+
+  it("empty agentic output skips JSON repair and falls back directly to headless diff review", async () => {
+    const api = fakeOctokit({});
+    const { harness, contexts } = fakeHarness({
+      agentic: "   \n  ",
+      headless: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "warning",
+          body: "fallback finding",
+        },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const result = await runReview(request(api, harness, checkout()));
+    expect(contexts.map((c) => c.phase)).toEqual([
+      "primary",
+      "fallback",
+      "verify",
+    ]);
+    expect(result.diagnostics.mode).toBe("fallback");
+    expect(result.inline[0]?.body).toBe("fallback finding");
   });
 
   it("tags primary and verification trace events", async () => {
@@ -2411,5 +2532,259 @@ describe("combined summary handling for in-progress Running rows", () => {
     expect(postedComments[0]?.body).not.toContain("bun test svc/a.test.ts");
     const verifyCtx = contexts.find((c) => c.phase === "verify");
     expect(verifyCtx?.userPrompt).not.toContain('attach "proof"');
+  });
+});
+
+describe("parallel sharded verification, cache coalescing, AST verifier suggestions, and scope-gated verifyCommand", () => {
+  it("shards verification for >= 4 findings with unique :verify:<idx> cacheKeys, bounded concurrency <= 3, and stable global IDs/order", async () => {
+    const api = fakeOctokit({});
+    const tenFindings = Array.from({ length: 10 }, (_, i) => ({
+      path: i % 2 === 0 ? "svc/a.ts" : "svc/b.ts",
+      line: i % 2 === 0 ? 2 : 11,
+      severity: "warning" as const,
+      body: `finding-${i}`,
+    }));
+
+    const verifyCalls: HarnessContext[] = [];
+    let activeVerify = 0;
+    let maxActiveVerify = 0;
+
+    const harness: Harness = {
+      name: "sharded-fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return JSON.stringify({
+            summary: "10 findings",
+            findings: tenFindings,
+            concerns: [
+              {
+                title: "Global concern",
+                detail: "PR-wide",
+                severity: "warning",
+              },
+            ],
+            highlights: [],
+          });
+        }
+        verifyCalls.push(ctx);
+        activeVerify += 1;
+        if (activeVerify > maxActiveVerify) maxActiveVerify = activeVerify;
+        await new Promise((r) => setTimeout(r, 15));
+        activeVerify -= 1;
+
+        // Parse the #IDs present in this shard's prompt and reject odd finding IDs.
+        const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+          Number(m[1]),
+        );
+        return JSON.stringify({
+          verdicts: ids.map((id) => ({
+            index: id,
+            real: id === 10 || id % 2 === 0,
+            reason: id % 2 === 0 ? "real" : "fp",
+          })),
+        });
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        verify: true,
+        maxComments: 20,
+      }),
+    );
+
+    // 10 findings -> 4 shards ([3, 3, 2, 2]) with concurrency capped at 3.
+    expect(verifyCalls).toHaveLength(4);
+    expect(maxActiveVerify).toBeGreaterThan(1);
+    expect(maxActiveVerify).toBeLessThanOrEqual(3);
+
+    // Every shard gets a distinct `:verify:<shardIdx>` cacheKey suffix.
+    const cacheKeys = verifyCalls.map((c) => c.cacheKey);
+    expect(new Set(cacheKeys).size).toBe(4);
+    for (let s = 0; s < 4; s++) {
+      expect(cacheKeys).toContain(
+        `loupe/acme/app/code/verify/default:verify:${s}`,
+      );
+    }
+
+    // Global finding IDs and original ordering are preserved across shards.
+    expect(produced.diagnostics.verify).toBe("passed");
+    expect(produced.diagnostics.verifyDropped).toBe(5);
+    expect(produced.inline.map((f) => f.body)).toEqual([
+      "finding-0",
+      "finding-2",
+      "finding-4",
+      "finding-6",
+      "finding-8",
+    ]);
+    expect(produced.review.concerns).toHaveLength(1);
+  });
+
+  it("keeps failed-shard findings unchanged and reports verify: failed without silently dropping or auto-approving", async () => {
+    const api = fakeOctokit({});
+    const fiveFindings = Array.from({ length: 5 }, (_, i) => ({
+      path: i % 2 === 0 ? "svc/a.ts" : "svc/b.ts",
+      line: i % 2 === 0 ? 2 : 11,
+      severity: "warning" as const,
+      body: `f-${i}`,
+    }));
+
+    const harness: Harness = {
+      name: "partial-fail-verify",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return reviewJson(fiveFindings);
+        }
+        // Shard 0 rejects #0 and keeps #1, #2; Shard 1 throws!
+        if (ctx.cacheKey?.endsWith(":verify:1")) {
+          throw new Error("shard 1 transient crash");
+        }
+        return JSON.stringify({
+          verdicts: [
+            { index: 0, real: false, reason: "false positive" },
+            { index: 1, real: true, reason: "real" },
+            { index: 2, real: true, reason: "real" },
+          ],
+        });
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), { verify: true }),
+    );
+
+    expect(produced.diagnostics.verify).toBe("failed");
+    // Shard 0's rejection (#0) applied, Shard 1's findings (#3, #4) kept intact!
+    expect(produced.inline.map((f) => f.body)).toEqual([
+      "f-1",
+      "f-2",
+      "f-3",
+      "f-4",
+    ]);
+  });
+
+  it("drops verifier-synthesized TS suggestions that fail AST validation while keeping the finding", async () => {
+    const api = fakeOctokit({});
+    const dir = checkout();
+    writeFileSync(
+      join(dir, "svc/a.ts"),
+      "const line1 = 1;\nexport async function selectThing() {}\nconst line3 = 3;\n",
+    );
+    const { harness } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "warning",
+          body: "Fix selectThing return.",
+        },
+      ]),
+      verify: JSON.stringify({
+        verdicts: [
+          {
+            index: 0,
+            real: true,
+            reason: "real",
+            // Syntax-breaking suggestion spliced into svc/a.ts line 2
+            suggestion: "export async function selectThing((( {",
+          },
+        ],
+      }),
+    });
+
+    const produced = await produceReview(
+      request(api, harness, dir, { verify: true }),
+    );
+    expect(produced.inline).toHaveLength(1);
+    expect(produced.inline[0]?.body).toBe("Fix selectThing return.");
+    expect(produced.inline[0]?.suggestion).toBeUndefined();
+  });
+
+  it("coalesces concurrent ReviewRunCache deltas promises and evicts rejected promises so retries succeed", async () => {
+    const runCache = createReviewRunCache();
+    let compareCalls = 0;
+    const api = fakeOctokit({ priorSummarySha: SHA_A });
+    api.repos.compareCommits.mockImplementation(async () => {
+      compareCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      if (compareCalls === 1) {
+        throw new Error("transient compare failure");
+      }
+      return { data: { files: [{ filename: "svc/a.ts" }] } };
+    });
+
+    const dir = checkout();
+    const { harness } = fakeHarness({
+      agentic: reviewJson([]),
+    });
+
+    // Two concurrent reviewers coalesce onto the FIRST (failing) compare call.
+    const [r1, r2] = await Promise.all([
+      produceReview(
+        request(api, harness, dir, { reviewerName: "code", runCache }),
+      ),
+      produceReview(
+        request(api, harness, dir, { reviewerName: "code", runCache }),
+      ),
+    ]);
+    expect(compareCalls).toBe(1);
+    expect(r1.diagnostics.incremental).toBe("unknown");
+    expect(r2.diagnostics.incremental).toBe("unknown");
+    // Rejected promise was evicted from runCache.deltas!
+    expect(runCache.deltas.size).toBe(0);
+
+    // Subsequent call retries cleanly and succeeds!
+    const r3 = await produceReview(
+      request(api, harness, dir, { reviewerName: "code", runCache }),
+    );
+    expect(compareCalls).toBe(2);
+    expect(r3.diagnostics.incremental).toBe("delta");
+    expect(runCache.deltas.size).toBe(1);
+  });
+
+  it("gates verifyCommand in produceReview by scoped file extensions and verifyCommandGlobs", async () => {
+    const docsApi = fakeOctokit({});
+    const docsPull = {
+      title: "docs update",
+      description: "",
+      headSha: SHA_B,
+      headPaths: new Set(["svc/README.md"]),
+      files: [
+        {
+          path: "svc/README.md",
+          patch: "@@ -1,1 +1,2 @@\n # Docs\n+Added line",
+        },
+      ],
+    };
+    const dir = checkout();
+    writeFileSync(join(dir, "svc/README.md"), "# Docs\nAdded line\n");
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+
+    // Docs-only PR skips verifyCommand by default.
+    const docsRes = await produceReview(
+      request(docsApi, harness, dir, {
+        prefetchedPull: docsPull,
+        verifyCommand: "echo docs-check-ran",
+      }),
+    );
+    expect(docsRes.diagnostics.typeCheck).toBeUndefined();
+
+    // Custom verifyCommandGlobs matching *.md runs verifyCommand.
+    const customRes = await produceReview(
+      request(docsApi, harness, dir, {
+        prefetchedPull: docsPull,
+        verifyCommand: "echo md-check-ran",
+        verifyCommandGlobs: ["**/*.md"],
+      }),
+    );
+    expect(customRes.diagnostics.typeCheck).toBe("ran");
   });
 });

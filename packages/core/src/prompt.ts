@@ -1,13 +1,20 @@
+import { readFileSync } from "node:fs";
+
 import type { ReasoningEffort } from "@loupe/harness";
 
+import type { CallSite, ChangedExport } from "./callsites";
 import { renderDiff, renderFileTree, type DiffFile } from "./diff";
 import {
   EVERYSTATE_REVIEW_GUIDANCE,
   EVERYSTATE_VERIFY_GUIDANCE,
 } from "./formal";
+import { resolveWithin } from "./paths";
 import type { Concern, Finding, Profile } from "./types";
 
 export type { ReasoningEffort };
+
+/** Default max rendered diff length (chars) to inline directly into agentic prompts. */
+export const DEFAULT_INLINE_DIFF_MAX_CHARS = 30_000;
 
 /**
  * The default reviewer guidance — the persona and priorities half of the system
@@ -175,14 +182,16 @@ review on the diff in the user message.`.trim();
 
 const AGENTIC_DIRECTIVE_WITH_SUBAGENTS = `
 You HAVE repository access: the full checkout is your working directory and you
-may use your tools to read files. The user message gives you the LIST of changed
-files (not the full diff) and the path to a file holding the complete diff —
-read each changed file's hunks from there on demand, then inspect the
-surrounding code. Investigate only what the change touches; do not slurp the
-whole diff or unrelated files into context. Use your tools deliberately to
-assess real-world impact — the actual schema/table definitions, related
-migrations, model and query code, and existing indexes/constraints the diff
-interacts with. Ground each finding in what you actually found, not a guess.
+may use your tools to read files. When the scoped diff is small, the user
+message inlines the full unified diff directly so you do not need to spend turns
+running git diff just to read it. For larger diffs, the user message gives you
+the LIST of changed files and the path to a file holding the complete diff; read
+each changed file's hunks from there on demand, then inspect the surrounding
+code. Investigate only what the change touches; do not slurp large diffs or
+unrelated files into context. Use your tools deliberately to assess real-world
+impact (actual schema/table definitions, related migrations, model and query
+code, and existing indexes/constraints the diff interacts with). Ground each
+finding in what you actually found, not a guess.
 
 Your tool budget is limited. Spend it on the change's callers and contracts
 first. Use subagents when several independent investigations would otherwise run
@@ -193,14 +202,16 @@ what you need, STOP and respond with ONLY the final JSON object.`.trim();
 const AGENTIC_DIRECTIVE_NO_SUBAGENTS = `
 You HAVE repository access: the full checkout is your working directory and you
 may use your read-only tools (read_file, grep_files, find_files, git_inspect) to
-inspect files. The user message gives you the LIST of changed files (not the
-full diff) and the path to a read-only file holding the complete diff; read each
-changed file's hunks from that file on demand, then inspect the surrounding
-code. Investigate only what the change touches; do not slurp the whole diff or
-unrelated files into context. Use your tools deliberately to assess real-world
-impact (actual schema/table definitions, related migrations, model and query
-code, and existing indexes/constraints the diff interacts with). Ground each
-finding in what you actually found, not a guess.
+inspect files. When the scoped diff is small, the user message inlines the full
+unified diff directly so you do not need to spend turns reading the diff file.
+For larger diffs, the user message gives you the LIST of changed files and the
+path to a read-only file holding the complete diff; read each changed file's
+hunks from that file on demand, then inspect the surrounding code. Investigate
+only what the change touches; do not slurp large diffs or unrelated files into
+context. Use your tools deliberately to assess real-world impact (actual
+schema/table definitions, related migrations, model and query code, and existing
+indexes/constraints the diff interacts with). Ground each finding in what you
+actually found, not a guess.
 
 Your tool budget is limited. Spend it on the change's callers and contracts
 first. Call independent read-only tools in parallel when investigating multiple
@@ -331,12 +342,18 @@ export type UserPromptInput = {
   readonly timezone?: string;
   /**
    * Absolute path to a file holding the full unified diff. When set (agentic
-   * reviews with a real checkout), the message carries only the changed-file
-   * TREE and points the agent at this file to read hunks on demand — the diff
-   * is not inlined, so it isn't re-sent in every turn. Omit for headless
-   * reviews, where the full diff must be inlined.
+   * reviews with a real checkout), diffs up to `inlineDiffMaxChars` are inlined
+   * directly alongside the file tree so the agent does not spend turns reading
+   * the diff; larger diffs send only the tree + pointer. Omit for headless
+   * reviews, where the full diff must always be inlined.
    */
   readonly diffPath?: string;
+  /**
+   * Max rendered unified diff length (chars) to inline in an agentic user
+   * prompt. Defaults to `DEFAULT_INLINE_DIFF_MAX_CHARS` (30,000). Set to `0`
+   * to disable inlining and always use the file-list + diff-file pointer mode.
+   */
+  readonly inlineDiffMaxChars?: number;
   /** Whether the harness exposes shell tools (defaults to `true`). */
   readonly shell?: boolean;
   /**
@@ -436,12 +453,26 @@ export function buildUserPrompt(input: UserPromptInput): string {
     input.shell === false
       ? "using grep_files and read_file by the `### <path>` header"
       : "e.g. with grep/sed by the `### <path>` header";
+  const inlineLimit = input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  const fullUnifiedDiff =
+    input.diffPath && inlineLimit > 0 ? renderDiff(input.files) : "";
+  const inlineAgenticDiff =
+    Boolean(input.diffPath) &&
+    inlineLimit > 0 &&
+    fullUnifiedDiff.length <= inlineLimit;
   const diffSection = input.diffPath
-    ? [
-        "Changed files (the full diff is NOT inlined — explore it yourself):",
-        renderFileTree(input.files),
-        `The complete unified diff is written to \`${input.diffPath}\`. For each file you review, read its hunks from that file (${diffReadHint}) and inspect the surrounding code in the checkout. Read only what the change touches — do not read the whole diff up front.`,
-      ].join("\n\n")
+    ? inlineAgenticDiff
+      ? [
+          "Changed files:",
+          renderFileTree(input.files),
+          `The full scoped unified diff is already included below (and also written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
+          fullUnifiedDiff,
+        ].join("\n\n")
+      : [
+          "Changed files (the full diff is NOT inlined; explore it yourself):",
+          renderFileTree(input.files),
+          `The complete unified diff is written to \`${input.diffPath}\`. For each file you review, read its hunks from that file (${diffReadHint}) and inspect the surrounding code in the checkout. Read only what the change touches; do not read the whole diff up front.`,
+        ].join("\n\n")
     : [
         "Diff under review:",
         renderDiff(input.files, { maxChars: 180_000 }),
@@ -627,19 +658,237 @@ export function buildFixUserPrompt(
   return [`Requested change:\n${instruction}`, diffSection].join("\n\n");
 }
 
+const JSON_REPAIR_MAX_INPUT_CHARS = 120_000;
+
+/**
+ * System prompt for one-shot JSON repair when an agentic review returned prose
+ * or malformed JSON instead of the required review schema.
+ */
+export function buildJsonRepairSystemPrompt(): string {
+  return [
+    "You are a strict JSON formatter for code review output.",
+    "You are running headless with NO repository access. Do NOT call tools or invent new findings.",
+    "Extract and reformat the prior reviewer output into the exact required JSON review object.",
+    "Preserve every real finding, file path, line number, startLine, severity, title, body, suggestion, concern, checked item, highlight, and summary from the prior output.",
+    "If the prior output concluded the PR is clean or found no issues, emit an empty findings array with a concise summary reflecting that verdict.",
+    OUTPUT_CONTRACT,
+  ].join("\n\n");
+}
+
+export function buildJsonRepairUserPrompt(rawOutput: string): string {
+  const trimmed = rawOutput.trim();
+  const clipped =
+    trimmed.length > JSON_REPAIR_MAX_INPUT_CHARS
+      ? `${trimmed.slice(0, JSON_REPAIR_MAX_INPUT_CHARS)}\n... (truncated)`
+      : trimmed;
+  return [
+    "Reformat the prior reviewer output below into ONE valid JSON object matching the required schema. Respond with ONLY the JSON object.",
+    `<raw-review-output>\n${clipped}\n</raw-review-output>`,
+  ].join("\n\n");
+}
+
+const VERIFY_HUNK_MAX_CHARS = 4_000;
+const VERIFY_CONTEXT_RADIUS = 30;
+const VERIFY_CONTEXT_MAX_CHARS = 6_000;
+const VERIFY_CALLSITES_MAX_ITEMS = 8;
+const VERIFY_CALLSITES_MAX_CHARS = 2_000;
+
+function extractFindingHunk(
+  patch: string | undefined,
+  startLine: number,
+  endLine: number,
+): string | undefined {
+  if (!patch) return undefined;
+  const rawLines = patch.replace(/\r\n/g, "\n").split("\n");
+  const hunks: { minLine: number; maxLine: number; text: string }[] = [];
+  let current: string[] = [];
+  let newLine = 0;
+  let minLine = Infinity;
+  let maxLine = -Infinity;
+
+  const flush = (): void => {
+    if (current.length > 0 && minLine <= maxLine) {
+      hunks.push({ minLine, maxLine, text: current.join("\n") });
+    }
+    current = [];
+    minLine = Infinity;
+    maxLine = -Infinity;
+  };
+
+  for (const line of rawLines) {
+    const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (header) {
+      flush();
+      newLine = Number(header[1]);
+      current.push(line);
+      continue;
+    }
+    if (current.length === 0) continue;
+    current.push(line);
+    if (line.startsWith("+") || line.startsWith(" ")) {
+      if (newLine < minLine) minLine = newLine;
+      if (newLine > maxLine) maxLine = newLine;
+      newLine += 1;
+    }
+  }
+  flush();
+
+  const matching = hunks
+    .filter((h) => h.maxLine >= startLine && h.minLine <= endLine)
+    .map((h) => h.text);
+  if (matching.length === 0) return undefined;
+  const joined = matching.join("\n");
+  return joined.length > VERIFY_HUNK_MAX_CHARS
+    ? `${joined.slice(0, VERIFY_HUNK_MAX_CHARS)}\n... (hunk truncated)`
+    : joined;
+}
+
+function readSurroundingHeadLines(
+  workdir: string,
+  relPath: string,
+  startLine: number,
+  endLine: number,
+  cache: Map<string, readonly string[] | null>,
+): string | undefined {
+  let lines = cache.get(relPath);
+  if (lines === undefined) {
+    try {
+      const abs = resolveWithin(workdir, relPath);
+      const raw = readFileSync(abs, "utf8").replace(/\r\n/g, "\n");
+      const split = raw.split("\n");
+      lines = raw.endsWith("\n") ? split.slice(0, -1) : split;
+    } catch {
+      lines = null;
+    }
+    cache.set(relPath, lines);
+  }
+  if (!lines || lines.length === 0) return undefined;
+  const from = Math.max(1, startLine - VERIFY_CONTEXT_RADIUS);
+  const to = Math.min(lines.length, endLine + VERIFY_CONTEXT_RADIUS);
+  if (from > to) return undefined;
+
+  const out: string[] = [];
+  let chars = 0;
+  for (let ln = from; ln <= to; ln++) {
+    const entry = `${ln}: ${lines[ln - 1] ?? ""}`;
+    if (chars + entry.length + 1 > VERIFY_CONTEXT_MAX_CHARS) {
+      out.push("... (head context truncated)");
+      break;
+    }
+    out.push(entry);
+    chars += entry.length + 1;
+  }
+  return `Head file context (${relPath}:${from}-${to}):\n\`\`\`\n${out.join("\n")}\n\`\`\``;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractMatchingCallSites(
+  finding: Finding,
+  hunk: string | undefined,
+  callSitesByExport: ReadonlyMap<string, readonly CallSite[]> | undefined,
+  changedExportsList: readonly ChangedExport[] | undefined,
+  rawCallSites: string | undefined,
+): string | undefined {
+  if (callSitesByExport && callSitesByExport.size > 0) {
+    const exportsInFile = new Set(
+      (changedExportsList ?? [])
+        .filter((e) => e.file === finding.path)
+        .map((e) => e.name),
+    );
+    const haystack = [
+      finding.title ?? "",
+      finding.body,
+      finding.suggestion ?? "",
+      hunk ?? "",
+    ].join("\n");
+
+    const lines: string[] = [];
+    const seen = new Set<string>();
+    let chars = 0;
+
+    for (const [name, sites] of callSitesByExport) {
+      if (sites.length === 0) continue;
+      const exportRelevant =
+        exportsInFile.has(name) ||
+        new RegExp(`\\b${escapeRegExp(name)}\\b`).test(haystack);
+      for (const site of sites) {
+        if (!exportRelevant && site.path !== finding.path) continue;
+        const key = `${name}\0${site.path}:${site.line}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const line = `- \`${name}\` -> ${site.path}:${site.line}  ${site.text}`;
+        if (
+          lines.length >= VERIFY_CALLSITES_MAX_ITEMS ||
+          chars + line.length + 1 > VERIFY_CALLSITES_MAX_CHARS
+        ) {
+          break;
+        }
+        lines.push(line);
+        chars += line.length + 1;
+      }
+      if (
+        lines.length >= VERIFY_CALLSITES_MAX_ITEMS ||
+        chars >= VERIFY_CALLSITES_MAX_CHARS
+      ) {
+        break;
+      }
+    }
+    if (lines.length === 0) return undefined;
+    return `Relevant call sites:\n${lines.join("\n")}`;
+  }
+
+  if (rawCallSites?.trim()) {
+    const sections = rawCallSites.trim().split(/\n\n+/);
+    const haystack = [
+      finding.path,
+      finding.title ?? "",
+      finding.body,
+      hunk ?? "",
+    ].join("\n");
+    const matched: string[] = [];
+    let chars = 0;
+    for (const sec of sections) {
+      const sym = /^`([^`]+)`/.exec(sec)?.[1];
+      const matchesPath = sec.includes(finding.path);
+      const matchesSym =
+        sym !== undefined &&
+        new RegExp(`\\b${escapeRegExp(sym)}\\b`).test(haystack);
+      if (!matchesPath && !matchesSym) continue;
+      if (chars + sec.length + 2 > VERIFY_CALLSITES_MAX_CHARS) break;
+      matched.push(sec);
+      chars += sec.length + 2;
+    }
+    if (matched.length === 0) return undefined;
+    return `Relevant call sites:\n${matched.join("\n\n")}`;
+  }
+
+  return undefined;
+}
+
 export function buildVerifyUserPrompt(
   findings: readonly Finding[],
   files: readonly DiffFile[],
   opts?: {
     cwdSubdir?: string;
     diffPath?: string;
+    workdir?: string;
     shell?: boolean;
     typeCheck?: string;
     typeCheckReport?: string;
     formalVerification?: string;
     precedents?: string;
     priorDiscussions?: string;
+    callSites?: string;
+    callSitesByExport?: ReadonlyMap<string, readonly CallSite[]>;
+    changedExports?: readonly ChangedExport[];
     concerns?: readonly Concern[];
+    /** Global finding IDs to display (`#id`) when verifying a shard. */
+    findingIndices?: readonly number[];
+    /** Global concern IDs to display (`#id`) when verifying a shard. */
+    concernIndices?: readonly number[];
   },
 ): string {
   const cwdNote = opts?.cwdSubdir
@@ -667,12 +916,20 @@ export function buildVerifyUserPrompt(
     : "";
   const diffSection = opts?.diffPath
     ? [
-        "Changed files (read relevant hunks from the diff file and inspect surrounding code in the checkout):",
+        "Changed files (each finding below includes its matching diff hunk and surrounding context when available; inspect the checkout only for extra context beyond those snippets):",
         renderFileTree(files),
         `Full unified diff path: \`${opts.diffPath}\``,
       ].join("\n\n")
     : ["Diff:", renderDiff(files, { maxChars: 180_000 })].join("\n\n");
+
+  const patchByPath = new Map<string, string | undefined>();
+  for (const file of files) {
+    patchByPath.set(file.path, file.patch);
+  }
+  const headFileCache = new Map<string, readonly string[] | null>();
+
   const findingLines = findings.map((f, i) => {
+    const rangeStart = f.startLine ?? f.line;
     const loc =
       f.startLine !== undefined
         ? `${f.path}:${f.startLine}-${f.line}`
@@ -685,11 +942,34 @@ export function buildVerifyUserPrompt(
       f.proof !== undefined
         ? `\nRepro proof (\`${f.proof.command}\`):\n${f.proof.output}`
         : "";
-    return `#${i} [${f.severity}] ${loc}\n${f.body}${suggestionNote}${proofNote}`;
+    const hunk = opts?.diffPath
+      ? extractFindingHunk(patchByPath.get(f.path), rangeStart, f.line)
+      : undefined;
+    const hunkNote = hunk ? `\nDiff hunk:\n\`\`\`diff\n${hunk}\n\`\`\`` : "";
+    const headContext = opts?.workdir
+      ? readSurroundingHeadLines(
+          opts.workdir,
+          f.path,
+          rangeStart,
+          f.line,
+          headFileCache,
+        )
+      : undefined;
+    const headContextNote = headContext ? `\n${headContext}` : "";
+    const callSiteSnippet = extractMatchingCallSites(
+      f,
+      hunk,
+      opts?.callSitesByExport,
+      opts?.changedExports,
+      opts?.callSites,
+    );
+    const callSiteNote = callSiteSnippet ? `\n${callSiteSnippet}` : "";
+    const displayIdx = opts?.findingIndices?.[i] ?? i;
+    return `#${displayIdx} [${f.severity}] ${loc}\n${f.body}${suggestionNote}${proofNote}${hunkNote}${headContextNote}${callSiteNote}`;
   });
   const concernLines = (opts?.concerns ?? []).map(
     (c, j) =>
-      `#${findings.length + j} [${c.severity}] [PR-level concern] ${c.title}\n${c.detail}`,
+      `#${opts?.concernIndices?.[j] ?? findings.length + j} [${c.severity}] [PR-level concern] ${c.title}\n${c.detail}`,
   );
   const synthesisHint = findings.some((f) => f.suggestion === undefined)
     ? 'For kept findings without a Suggested replacement, include a synthesized "suggestion" (and "startLine" for multi-line same-hunk replacements) if there is an exact, self-contained single-file fix within the diff hunk.'

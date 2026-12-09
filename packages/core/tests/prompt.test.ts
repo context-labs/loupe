@@ -1,11 +1,18 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { renderFileTree, type DiffFile } from "../src/diff";
 import {
+  buildJsonRepairSystemPrompt,
+  buildJsonRepairUserPrompt,
   buildSystemPrompt,
   buildUserPrompt,
   buildVerifySystemPrompt,
   buildVerifyUserPrompt,
+  DEFAULT_INLINE_DIFF_MAX_CHARS,
 } from "../src/prompt";
 
 const files: DiffFile[] = [
@@ -33,12 +40,38 @@ describe("buildUserPrompt", () => {
     expect(p).not.toContain("is written to");
   });
 
-  it("agentic mode (diffPath) sends the tree + a pointer, not the diff body", () => {
+  it("agentic mode (diffPath) inlines small diffs up to inlineDiffMaxChars with a do-not-re-read note", () => {
     const p = buildUserPrompt({ ...base, diffPath: "/tmp/x/pr.diff" });
+    expect(DEFAULT_INLINE_DIFF_MAX_CHARS).toBe(30_000);
     expect(p).toContain("Changed files");
     expect(p).toContain("- src/a.ts (+1 −1)");
     expect(p).toContain("/tmp/x/pr.diff");
-    expect(p).not.toContain("+added line"); // the diff body is NOT inlined
+    expect(p).toContain("do NOT need to spend turns running `git diff`");
+    expect(p).toContain("+added line");
+  });
+
+  it("agentic mode (diffPath) falls back to tree + pointer when diff exceeds inlineDiffMaxChars or threshold is 0", () => {
+    const largePatch = `@@ -1,1 +1,2 @@\n+${"x".repeat(400)}`;
+    const largeFiles: DiffFile[] = [{ path: "src/big.ts", patch: largePatch }];
+    const overThreshold = buildUserPrompt({
+      title: "t",
+      description: "",
+      files: largeFiles,
+      diffPath: "/tmp/x/pr.diff",
+      inlineDiffMaxChars: 200,
+    });
+    expect(overThreshold).toContain("Changed files");
+    expect(overThreshold).toContain("/tmp/x/pr.diff");
+    expect(overThreshold).not.toContain("x".repeat(400));
+
+    const disabled = buildUserPrompt({
+      ...base,
+      diffPath: "/tmp/x/pr.diff",
+      inlineDiffMaxChars: 0,
+    });
+    expect(disabled).toContain("Changed files");
+    expect(disabled).toContain("/tmp/x/pr.diff");
+    expect(disabled).not.toContain("+added line");
   });
 });
 
@@ -268,9 +301,30 @@ describe("review procedure and call sites", () => {
     expect(p).toContain("Reply (@dev): intentional");
   });
 
-  it("lets buildVerifyUserPrompt use diffPath, typeCheckReport, priorDiscussions, and concerns", () => {
+  it("lets buildVerifyUserPrompt use diffPath, warm finding hunks/head context/call sites, typeCheckReport, priorDiscussions, and concerns", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-verify-warm-"));
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src/a.ts"),
+      Array.from(
+        { length: 80 },
+        (_, idx) => `const line${idx + 1} = ${idx + 1};`,
+      ).join("\n") + "\n",
+    );
+    const twoFiles: DiffFile[] = [
+      ...files,
+      {
+        path: "src/unrelated.ts",
+        patch: "@@ -1,1 +1,2 @@\n keep\n+unrelated secret line",
+      },
+    ];
     const findings = [
-      { path: "src/a.ts", line: 2, severity: "warning" as const, body: "f1" },
+      {
+        path: "src/a.ts",
+        line: 40,
+        severity: "warning" as const,
+        body: "check computeThing caller",
+      },
     ];
     const concerns = [
       {
@@ -279,18 +333,81 @@ describe("review procedure and call sites", () => {
         severity: "blocker" as const,
       },
     ];
-    const p = buildVerifyUserPrompt(findings, files, {
-      diffPath: "/tmp/x/pr.diff",
-      typeCheckReport: "src/a.ts(2,1): error TS2322",
-      priorDiscussions: "- src/a.ts:2 [code]: resolved",
-      concerns,
-    });
+    const p = buildVerifyUserPrompt(
+      [
+        {
+          path: "src/a.ts",
+          line: 2,
+          severity: "warning",
+          body: "f1 mentions computeThing",
+        },
+        ...findings,
+      ],
+      twoFiles,
+      {
+        diffPath: "/tmp/x/pr.diff",
+        workdir,
+        typeCheckReport: "src/a.ts(2,1): error TS2322",
+        priorDiscussions: "- src/a.ts:2 [code]: resolved",
+        callSitesByExport: new Map([
+          [
+            "computeThing",
+            [
+              {
+                path: "src/caller.ts",
+                line: 12,
+                text: "computeThing()",
+              },
+            ],
+          ],
+        ]),
+        changedExports: [{ name: "computeThing", file: "src/a.ts" }],
+        concerns,
+      },
+    );
     expect(p).toContain("/tmp/x/pr.diff");
-    expect(p).not.toContain("+added line");
+    // Finding #0's diff hunk is warmed inline, while unrelated changed file's hunk is not.
+    expect(p).toContain("+added line");
+    expect(p).not.toContain("+unrelated secret line");
+    // +-30 surrounding head lines around finding #1 (line 40) -> lines 10..70
+    const secondFindingSection = p.slice(p.indexOf("#1 [warning] src/a.ts:40"));
+    expect(secondFindingSection).toContain(
+      "Head file context (src/a.ts:10-70):",
+    );
+    expect(secondFindingSection).toContain("40: const line40 = 40;");
+    expect(secondFindingSection).not.toContain("9: const line9 = 9;");
+    expect(secondFindingSection).not.toContain("71: const line71 = 71;");
+    // Matching call-site snippets are warmed inline.
+    expect(p).toContain("Relevant call sites:");
+    expect(p).toContain("src/caller.ts:12");
     expect(p).toContain("Type-checker ground truth");
     expect(p).toContain("Prior resolved review threads");
     expect(p).toContain("#0 [warning] src/a.ts:2");
-    expect(p).toContain("#1 [blocker] [PR-level concern] Missing rollback");
+    expect(p).toContain("#2 [blocker] [PR-level concern] Missing rollback");
+  });
+
+  it("supports explicit global findingIndices and concernIndices for sharded verification", () => {
+    const p = buildVerifyUserPrompt(
+      [{ path: "src/a.ts", line: 2, severity: "warning", body: "fourth" }],
+      files,
+      {
+        findingIndices: [3],
+        concerns: [{ title: "Global concern", detail: "d", severity: "nit" }],
+        concernIndices: [6],
+      },
+    );
+    expect(p).toContain("#3 [warning] src/a.ts:2");
+    expect(p).toContain("#6 [nit] [PR-level concern] Global concern");
+  });
+
+  it("builds strict JSON repair prompts wrapping raw output without tool access", () => {
+    const sys = buildJsonRepairSystemPrompt();
+    expect(sys).toContain("NO repository access");
+    expect(sys).toContain("Do NOT call tools");
+    expect(sys).toContain('"findings"');
+    const usr = buildJsonRepairUserPrompt("Found a bug on line 2.");
+    expect(usr).toContain("<raw-review-output>");
+    expect(usr).toContain("Found a bug on line 2.");
   });
 
   it("includes learned precedents in buildUserPrompt when provided", () => {
@@ -349,6 +466,7 @@ describe("review procedure and call sites", () => {
       description: "",
       files,
       diffPath: "/tmp/loupe-diff-123/pr.diff",
+      inlineDiffMaxChars: 0,
       shell: false,
     });
     expect(usr).toContain("using grep_files and read_file");

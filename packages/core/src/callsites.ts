@@ -1,6 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 import {
   parseSync,
@@ -536,6 +536,57 @@ function splitPatchHunks(patch: string): DiffHunk[] {
   return hunks;
 }
 
+function extractFileExports(f: DiffFile): ChangedExport[] {
+  if (TEST_PATH.test(f.path) || !f.patch) return [];
+  const out: ChangedExport[] = [];
+  const seen = new Set<string>();
+  const push = (name: string): void => {
+    if (SKIP_EXPORTS.has(name) || seen.has(name)) return;
+    seen.add(name);
+    out.push({ name, file: f.path });
+  };
+
+  if (isTsJsFile(f.path)) {
+    for (const hunk of splitPatchHunks(f.patch)) {
+      if (hunk.headerText) {
+        for (const name of extractTsJsExportsFromSnippet(
+          f.path,
+          hunk.headerText,
+          false,
+        )) {
+          push(name);
+        }
+      }
+      for (const name of extractTsJsExportsFromSnippet(
+        f.path,
+        hunk.rightLines.join("\n"),
+        false,
+      )) {
+        push(name);
+      }
+      for (const name of extractTsJsExportsFromSnippet(
+        f.path,
+        hunk.leftLines.join("\n"),
+        false,
+      )) {
+        push(name);
+      }
+    }
+    return out;
+  }
+
+  for (const line of f.patch.split("\n")) {
+    let text: string | undefined;
+    if (line.startsWith("@@")) text = line.replace(/^@@[^@]*@@\s*/, "");
+    else if (/^[+\- ]/.test(line)) text = line.slice(1);
+    if (!text) continue;
+    for (const name of extractRegexExportsFromLine(text)) {
+      push(name);
+    }
+  }
+  return out;
+}
+
 /**
  * Exported values (not types) the diff touches: a declaration line it adds or
  * rewrites, a declaration named in a hunk header (git prints the enclosing
@@ -544,57 +595,25 @@ function splitPatchHunks(patch: string): DiffHunk[] {
  * the one place a diff can silently break code it never shows, so these are
  * the names worth locating callers for.
  */
-export function changedExports(files: readonly DiffFile[]): ChangedExport[] {
+export function changedExports(
+  files: readonly DiffFile[],
+  cache?: CallSitesCache,
+): ChangedExport[] {
   const out: ChangedExport[] = [];
   const seen = new Set<string>();
-  const push = (file: string, name: string): void => {
-    if (SKIP_EXPORTS.has(name)) return;
-    const key = `${file}\0${name}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({ name, file });
-  };
-
   for (const f of files) {
     if (TEST_PATH.test(f.path) || !f.patch) continue;
-
-    if (isTsJsFile(f.path)) {
-      for (const hunk of splitPatchHunks(f.patch)) {
-        if (hunk.headerText) {
-          for (const name of extractTsJsExportsFromSnippet(
-            f.path,
-            hunk.headerText,
-            false,
-          )) {
-            push(f.path, name);
-          }
-        }
-        for (const name of extractTsJsExportsFromSnippet(
-          f.path,
-          hunk.rightLines.join("\n"),
-          false,
-        )) {
-          push(f.path, name);
-        }
-        for (const name of extractTsJsExportsFromSnippet(
-          f.path,
-          hunk.leftLines.join("\n"),
-          false,
-        )) {
-          push(f.path, name);
-        }
-      }
-      continue;
+    const cacheKey = `${f.path}\0${f.patch}`;
+    let fileExports = cache?.changedExportsByFile.get(cacheKey);
+    if (!fileExports) {
+      fileExports = extractFileExports(f);
+      cache?.changedExportsByFile.set(cacheKey, fileExports);
     }
-
-    for (const line of f.patch.split("\n")) {
-      let text: string | undefined;
-      if (line.startsWith("@@")) text = line.replace(/^@@[^@]*@@\s*/, "");
-      else if (/^[+\- ]/.test(line)) text = line.slice(1);
-      if (!text) continue;
-      for (const name of extractRegexExportsFromLine(text)) {
-        push(f.path, name);
-      }
+    for (const exp of fileExports) {
+      const key = `${exp.file}\0${exp.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(exp);
     }
   }
   return out;
@@ -1526,40 +1545,93 @@ function findAstReferences(
   return out;
 }
 
-let rgAvailable: boolean | undefined;
-
-function hasRg(): boolean {
-  if (rgAvailable !== undefined) return rgAvailable;
-  const probe = spawnSync("rg", ["--version"], {
-    encoding: "utf8",
-    env: minimalToolEnv(),
-  });
-  rgAvailable = !probe.error && probe.status === 0;
-  return rgAvailable;
-}
+const SEARCH_MAX_BYTES = 16 * 1024 * 1024;
+const MAX_CACHED_SITES_PER_SYMBOL = 200;
 
 /**
- * Whole-word references to `names` under `cwd/searchDir`, excluding the files
- * already in the diff, generated/vendored directories, and matches that occur
- * only inside strings, comments, or property declarations. Uses `oxc-parser`
- * AST traversal for TS/JS/JSX/TSX candidate files and regex fallback for other
- * languages or unparseable syntax fragments. Paths come back relative to `cwd`.
- * Best-effort: no search binary, or a search error, yields an empty map. Capped
- * so a hot identifier cannot flood the prompt.
+ * Shared per-file and per-symbol call-site cache. Keyed by file content and
+ * absolute `(searchDir, symbol)` so concurrent or overlapping reviewers with
+ * different glob scopes reuse both `changedExports` parsing and async `rg`/AST
+ * scans without re-running subprocesses.
  */
-export function findCallSites(
+export type CallSitesCache = {
+  readonly changedExportsByFile: Map<string, readonly ChangedExport[]>;
+  /** Raw hits per `${absSearchDir}\0${symbol}` with absolute `site.path`. */
+  readonly symbolSites: Map<string, Promise<readonly CallSite[]>>;
+  /** Parsed TS/JS file lines and AST keyed by absolute file path. */
+  readonly parsedFiles: Map<string, CachedFile>;
+};
+
+export function createCallSitesCache(): CallSitesCache {
+  return {
+    changedExportsByFile: new Map(),
+    symbolSites: new Map(),
+    parsedFiles: new Map(),
+  };
+}
+
+let rgAvailablePromise: Promise<boolean> | undefined;
+
+function hasRg(): Promise<boolean> {
+  if (!rgAvailablePromise) {
+    rgAvailablePromise = new Promise<boolean>((resolvePromise) => {
+      const child = spawn("rg", ["--version"], {
+        env: minimalToolEnv(),
+        stdio: "ignore",
+      });
+      child.on("error", () => resolvePromise(false));
+      child.on("close", (code) => resolvePromise(code === 0));
+    });
+  }
+  return rgAvailablePromise;
+}
+
+function runSearchAsync(
+  cmd: string,
+  args: readonly string[],
   cwd: string,
+): Promise<{ readonly ok: boolean; readonly stdout: string }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env: minimalToolEnv(),
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolvePromise({
+        ok,
+        stdout: ok ? Buffer.concat(chunks).toString("utf8") : "",
+      });
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (bytes >= SEARCH_MAX_BYTES) return;
+      const remaining = SEARCH_MAX_BYTES - bytes;
+      const slice =
+        chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+      chunks.push(slice);
+      bytes += slice.length;
+    });
+    child.on("error", () => finish(false));
+    child.on("close", (code) => finish(code === 0 || code === 1));
+  });
+}
+
+async function searchUncachedSymbols(
+  absSearchDir: string,
   names: readonly string[],
-  excludePaths: ReadonlySet<string>,
-  searchDir = "",
-  perNameCap = 12,
-): Map<string, CallSite[]> {
+  parsedFiles: Map<string, CachedFile>,
+): Promise<Map<string, readonly CallSite[]>> {
   const out = new Map<string, CallSite[]>();
   if (names.length === 0) return out;
-  const target = searchDir || ".";
   const pattern = names.map(escapeRe).join("|");
-  const res = hasRg()
-    ? spawnSync(
+  const useRg = await hasRg();
+  const res = useRg
+    ? await runSearchAsync(
         "rg",
         [
           "--no-heading",
@@ -1572,16 +1644,11 @@ export function findCallSites(
           ...EXCLUDE_DIRS.flatMap((d) => ["--glob", `!**/${d}/**`]),
           "-e",
           pattern,
-          target,
+          ".",
         ],
-        {
-          cwd,
-          env: minimalToolEnv(),
-          encoding: "utf8",
-          maxBuffer: 16 * 1024 * 1024,
-        },
+        absSearchDir,
       )
-    : spawnSync(
+    : await runSearchAsync(
         "grep",
         [
           "-rnE",
@@ -1589,30 +1656,27 @@ export function findCallSites(
           ...EXCLUDE_DIRS.flatMap((d) => ["--exclude-dir", d]),
           "-e",
           pattern,
-          target,
+          ".",
         ],
-        {
-          cwd,
-          env: minimalToolEnv(),
-          encoding: "utf8",
-          maxBuffer: 16 * 1024 * 1024,
-        },
+        absSearchDir,
       );
-  if (res.error || (res.status !== 0 && res.status !== 1)) return out;
+  if (!res.ok) return out;
 
-  const candidatesByPath = new Map<
+  const candidatesByAbsPath = new Map<
     string,
     Array<{ readonly line: number; readonly text: string }>
   >();
   for (const raw of res.stdout.split("\n")) {
     const m = /^(?:\.\/)?(.+?):(\d+):(.*)$/.exec(raw);
-    const [, path, lineNo, rest] = m ?? [];
-    if (!path || !lineNo || rest === undefined) continue;
-    if (excludePaths.has(path) || TEST_PATH.test(path)) continue;
-    let list = candidatesByPath.get(path);
+    const [, relPath, lineNo, rest] = m ?? [];
+    if (!relPath || !lineNo || rest === undefined) continue;
+    const normalizedRel = relPath.replace(/\\/g, "/");
+    if (TEST_PATH.test(normalizedRel)) continue;
+    const absPath = resolve(absSearchDir, normalizedRel);
+    let list = candidatesByAbsPath.get(absPath);
     if (!list) {
       list = [];
-      candidatesByPath.set(path, list);
+      candidatesByAbsPath.set(absPath, list);
     }
     list.push({ line: Number(lineNo), text: rest.trim() });
   }
@@ -1622,29 +1686,25 @@ export function findCallSites(
 
   const pushSite = (name: string, site: CallSite): void => {
     const list = out.get(name) ?? [];
-    if (list.length < perNameCap) {
+    if (list.length < MAX_CACHED_SITES_PER_SYMBOL) {
       list.push(site);
     }
     out.set(name, list);
   };
 
-  for (const [path, rawHits] of candidatesByPath) {
-    if (isTsJsFile(path)) {
-      let parsed: ParsedTsJsFile | null = null;
-      try {
-        const source = readFileSync(join(cwd, path), "utf8");
-        parsed = parseTsJsSource(path, source);
-      } catch {
-        parsed = null;
-      }
-      if (parsed) {
-        const refs = findAstReferences(parsed, targetNameSet);
+  for (const [absPath, rawHits] of candidatesByAbsPath) {
+    if (isTsJsFile(absPath)) {
+      const entry = fileEntryByAbsPath(parsedFiles, absPath);
+      if (entry.parsed) {
+        const refs = findAstReferences(entry.parsed, targetNameSet);
         for (const name of names) {
           const hitLines = refs.get(name);
           if (!hitLines) continue;
           for (const line of hitLines) {
-            const text = (parsed.lines[line - 1] ?? "").trim().slice(0, 160);
-            pushSite(name, { path, line, text });
+            const text = (entry.parsed.lines[line - 1] ?? "")
+              .trim()
+              .slice(0, 160);
+            pushSite(name, { path: absPath, line, text });
           }
         }
         continue;
@@ -1655,11 +1715,99 @@ export function findCallSites(
       for (const [name, re] of wordRe) {
         if (!re.test(hit.text) || inStringOrComment(hit.text, name)) continue;
         pushSite(name, {
-          path,
+          path: absPath,
           line: hit.line,
           text: hit.text.slice(0, 160),
         });
       }
+    }
+  }
+  return out;
+}
+
+/**
+ * Whole-word references to `names` under `cwd/searchDir`, excluding the files
+ * already in the diff, generated/vendored directories, and matches that occur
+ * only inside strings, comments, or property declarations. Uses `oxc-parser`
+ * AST traversal for TS/JS/JSX/TSX candidate files and regex fallback for other
+ * languages or unparseable syntax fragments. Paths come back relative to `cwd`.
+ * Best-effort: no search binary, or a search error, yields an empty map. Capped
+ * so a hot identifier cannot flood the prompt.
+ */
+export async function findCallSites(
+  cwd: string,
+  names: readonly string[],
+  excludePaths: ReadonlySet<string>,
+  searchDir = "",
+  perNameCap = 12,
+  cache?: CallSitesCache,
+): Promise<Map<string, CallSite[]>> {
+  const out = new Map<string, CallSite[]>();
+  const uniqueNames = [...new Set(names)];
+  if (uniqueNames.length === 0) return out;
+
+  const absCwd = resolve(cwd);
+  const absSearchDir = resolve(absCwd, searchDir || ".");
+  const parsedFiles = cache?.parsedFiles ?? new Map<string, CachedFile>();
+
+  const promisesByName = new Map<string, Promise<readonly CallSite[]>>();
+  const uncachedNames: string[] = [];
+  for (const name of uniqueNames) {
+    const symKey = `${absSearchDir}\0${name}`;
+    const existing = cache?.symbolSites.get(symKey);
+    if (existing) {
+      promisesByName.set(name, existing);
+    } else {
+      uncachedNames.push(name);
+    }
+  }
+
+  if (uncachedNames.length > 0) {
+    const batchPromise = searchUncachedSymbols(
+      absSearchDir,
+      uncachedNames,
+      parsedFiles,
+    );
+    for (const name of uncachedNames) {
+      const symKey = `${absSearchDir}\0${name}`;
+      const symPromise = batchPromise.then((map) => map.get(name) ?? []);
+      if (cache) {
+        const tracked: Promise<readonly CallSite[]> = symPromise.catch(
+          (err: unknown) => {
+            if (cache.symbolSites.get(symKey) === tracked) {
+              cache.symbolSites.delete(symKey);
+            }
+            throw err;
+          },
+        );
+        cache.symbolSites.set(symKey, tracked);
+        promisesByName.set(name, tracked);
+      } else {
+        promisesByName.set(name, symPromise);
+      }
+    }
+  }
+
+  const resolvedEntries = await Promise.all(
+    uniqueNames.map(
+      async (name) =>
+        [
+          name,
+          await (promisesByName.get(name) ?? Promise.resolve([])),
+        ] as const,
+    ),
+  );
+
+  for (const [name, rawSites] of resolvedEntries) {
+    const filtered: CallSite[] = [];
+    for (const site of rawSites) {
+      const relPath = relative(absCwd, site.path).replace(/\\/g, "/");
+      if (excludePaths.has(relPath) || TEST_PATH.test(relPath)) continue;
+      filtered.push({ ...site, path: relPath });
+      if (filtered.length >= perNameCap) break;
+    }
+    if (filtered.length > 0) {
+      out.set(name, filtered);
     }
   }
   return out;
@@ -1673,17 +1821,17 @@ type CachedFile = {
   readonly parsed: ParsedTsJsFile | null;
 };
 
-/** Source lines and optional parsed AST of `path` under `cwd`. Cached per call tree. */
-function fileEntryOf(
+function fileEntryByAbsPath(
   cache: Map<string, CachedFile>,
-  cwd: string,
-  path: string,
+  absPath: string,
 ): CachedFile {
-  let entry = cache.get(path);
+  let entry = cache.get(absPath);
   if (!entry) {
     try {
-      const source = readFileSync(join(cwd, path), "utf8");
-      const parsed = isTsJsFile(path) ? parseTsJsSource(path, source) : null;
+      const source = readFileSync(absPath, "utf8");
+      const parsed = isTsJsFile(absPath)
+        ? parseTsJsSource(absPath, source)
+        : null;
       entry = {
         lines: parsed ? parsed.lines : source.split("\n"),
         parsed,
@@ -1691,9 +1839,18 @@ function fileEntryOf(
     } catch {
       entry = { lines: [], parsed: null };
     }
-    cache.set(path, entry);
+    cache.set(absPath, entry);
   }
   return entry;
+}
+
+/** Source lines and optional parsed AST of `path` under `cwd`. Cached per call tree. */
+function fileEntryOf(
+  cache: Map<string, CachedFile>,
+  cwd: string,
+  path: string,
+): CachedFile {
+  return fileEntryByAbsPath(cache, resolve(cwd, path));
 }
 
 /** Name of the nearest enclosing function declaration for `line` (1-based), exported or not. */
@@ -1833,13 +1990,14 @@ const MAX_HOPS = 3;
  * turns. Every site carries a few lines of preceding context so the wrapper is
  * visible in the prompt.
  */
-export function transitiveCallSites(
+export async function transitiveCallSites(
   cwd: string,
   changed: readonly ChangedExport[],
   excludePaths: ReadonlySet<string>,
-): CallSiteGroup[] {
+  sharedCache?: CallSitesCache,
+): Promise<CallSiteGroup[]> {
   const groups: CallSiteGroup[] = [];
-  const cache = new Map<string, CachedFile>();
+  const fileCache = sharedCache?.parsedFiles ?? new Map<string, CachedFile>();
   const seen = new Set(changed.map((c) => c.name));
   // Functions to look up next: name -> where it is defined and what it calls.
   let frontier = changed.map((c) => ({ name: c.name, file: c.file, uses: "" }));
@@ -1851,25 +2009,33 @@ export function transitiveCallSites(
       const root = packageRoot(cwd, f.file);
       byRoot.set(root, [...(byRoot.get(root) ?? []), f]);
     }
-    for (const [root, fns] of byRoot) {
-      // Diff files are excluded (the agent reads those hunks anyway), but a
-      // later hop's own file is not: a private helper's callers usually sit
-      // in the same file. Its declaration and import lines are dropped below.
-      const found = findCallSites(
-        cwd,
-        fns.map((f) => f.name),
-        excludePaths,
-        root,
-        hop === 1 ? 12 : 6,
-      );
+    const perRootResults = await Promise.all(
+      [...byRoot.entries()].map(async ([root, fns]) => {
+        // Diff files are excluded (the agent reads those hunks anyway), but a
+        // later hop's own file is not: a private helper's callers usually sit
+        // in the same file. Its declaration and import lines are dropped below.
+        const found = await findCallSites(
+          cwd,
+          fns.map((f) => f.name),
+          excludePaths,
+          root,
+          hop === 1 ? 12 : 6,
+          sharedCache,
+        );
+        return { fns, found };
+      }),
+    );
+    for (const { fns, found } of perRootResults) {
       for (const fn of fns) {
         const sites = (found.get(fn.name) ?? [])
           .filter((s) => {
             if (FN_DECL.test(s.text) || /^import\b/.test(s.text)) return false;
-            const entry = fileEntryOf(cache, cwd, s.path);
+            const entry = fileEntryOf(fileCache, cwd, s.path);
             return !importLinesOf(entry).has(s.line);
           })
-          .map((s) => withContext(fileEntryOf(cache, cwd, s.path).lines, s));
+          .map((s) =>
+            withContext(fileEntryOf(fileCache, cwd, s.path).lines, s),
+          );
         if (sites.length === 0) continue;
         groups.push({
           name: fn.name,
@@ -1878,7 +2044,7 @@ export function transitiveCallSites(
         });
         for (const s of sites) {
           const enclosing = enclosingFunction(
-            fileEntryOf(cache, cwd, s.path),
+            fileEntryOf(fileCache, cwd, s.path),
             s.line,
           );
           if (!enclosing || seen.has(enclosing)) continue;
@@ -1900,10 +2066,13 @@ export function transitiveCallSites(
   const declRoot = new Map(
     changed.map((c) => [c.name, packageRoot(cwd, c.file)]),
   );
-  const wide = findCallSites(
+  const wide = await findCallSites(
     cwd,
     changed.map((c) => c.name),
     excludePaths,
+    "",
+    12,
+    sharedCache,
   );
   const crossByName = new Map<string, CallSite[]>();
   for (const c of changed) {
@@ -1917,12 +2086,12 @@ export function transitiveCallSites(
         ) {
           return false;
         }
-        const entry = fileEntryOf(cache, cwd, s.path);
+        const entry = fileEntryOf(fileCache, cwd, s.path);
         return (
           !importLinesOf(entry).has(s.line) && entryImportsSymbol(entry, c.name)
         );
       })
-      .map((s) => withContext(fileEntryOf(cache, cwd, s.path).lines, s));
+      .map((s) => withContext(fileEntryOf(fileCache, cwd, s.path).lines, s));
     if (extra.length > 0) crossByName.set(c.name, extra);
   }
   if (crossByName.size === 0) return groups;

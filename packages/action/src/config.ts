@@ -74,6 +74,7 @@ const envSchema = z.object({
   LOUPE_TIMEZONE: optionalInput,
   LOUPE_MAX_TURNS: optionalInput,
   LOUPE_VERIFY_COMMAND: optionalInput,
+  LOUPE_VERIFY_COMMAND_GLOBS: optionalInput,
   LOUPE_MAX_COMMENTS: optionalInput,
   LOUPE_PRIOR_COMMENTS: optionalInput,
   LOUPE_CROSS_REVIEWER_DEDUP: z
@@ -165,6 +166,8 @@ export type Config = {
   readonly maxTurns?: number;
   /** Opt-in type-check command, env-only (see build note). */
   readonly verifyCommand?: string;
+  /** Optional glob list gating which reviewers await `verifyCommand`. */
+  readonly verifyCommandGlobs?: readonly string[];
   readonly maxComments?: number;
   /** Explicit input/file value only; core defaults to "resolve". */
   readonly priorComments?: PriorComments;
@@ -291,6 +294,11 @@ export function loadConfig(
     // and `file` is the PR-head .loupe.json (attacker-controlled on forks). It
     // must come from the base-controlled workflow env, never from head config.
     verifyCommand: env.LOUPE_VERIFY_COMMAND,
+    verifyCommandGlobs: env.LOUPE_VERIFY_COMMAND_GLOBS
+      ? env.LOUPE_VERIFY_COMMAND_GLOBS.split(",")
+          .map((g) => g.trim())
+          .filter(Boolean)
+      : undefined,
     maxComments: asMaxComments(env.LOUPE_MAX_COMMENTS) ?? file.maxComments,
     priorComments:
       asPriorComments(env.LOUPE_PRIOR_COMMENTS) ?? file.priorComments,

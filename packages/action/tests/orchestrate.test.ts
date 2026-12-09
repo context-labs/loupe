@@ -928,6 +928,63 @@ describe("runReviews streamingPublication mode", () => {
     expect(byName.get("default-r")).toBe("whip");
     expect(byName.get("pi-r")).toBe("pi");
   });
+
+  it("scope-gates verifyCommand: skips non-TS/JS reviewers (docs/migrations) while keeping it for TS reviewers and respecting verifyCommandGlobs", async () => {
+    reset();
+    mockPullTitle = "feat: mixed docs, sql, and ts changes";
+    mockPullFiles = [
+      "docs/guide.md",
+      "migrations/001_init.sql",
+      "src/app.ts",
+      "tsconfig.base.json",
+    ];
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-vc-gate-"));
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        reviewers: [
+          { name: "docs", prompt: "docs", include: ["docs/**"] },
+          {
+            name: "migrations",
+            prompt: "sql",
+            include: ["migrations/**"],
+          },
+          { name: "code", prompt: "ts", include: ["src/**"] },
+          { name: "cfg", prompt: "tsconfig", include: ["tsconfig*.json"] },
+        ],
+      }),
+    );
+
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+      verifyCommand: "bunx tsc --noEmit",
+    };
+
+    await runReviews(cfg, logger as any);
+    expect(producedCalls).toHaveLength(4);
+    const vcByReviewer = new Map(
+      producedCalls.map((c) => [c.input.reviewerName, c.input.verifyCommand]),
+    );
+    expect(vcByReviewer.get("docs")).toBeUndefined();
+    expect(vcByReviewer.get("migrations")).toBeUndefined();
+    expect(vcByReviewer.get("code")).toBe("bunx tsc --noEmit");
+    expect(vcByReviewer.get("cfg")).toBe("bunx tsc --noEmit");
+
+    // Custom verifyCommandGlobs overrides defaults (e.g. gate on SQL migrations only).
+    producedCalls.length = 0;
+    await runReviews(
+      { ...cfg, verifyCommandGlobs: ["**/*.sql"] },
+      logger as any,
+    );
+    const customVc = new Map(
+      producedCalls.map((c) => [c.input.reviewerName, c.input.verifyCommand]),
+    );
+    expect(customVc.get("docs")).toBeUndefined();
+    expect(customVc.get("code")).toBeUndefined();
+    expect(customVc.get("migrations")).toBe("bunx tsc --noEmit");
+  });
 });
 
 const diagnostics = {
