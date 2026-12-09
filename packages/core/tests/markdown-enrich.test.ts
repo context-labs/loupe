@@ -813,4 +813,44 @@ describe("stripLoupeDrawers", () => {
       ].join("\n"),
     );
   });
+
+  it("strips Loupe drawers nested inside indented list continuations while keeping user drawers and code", () => {
+    const md = [
+      "- item one",
+      "  <details>",
+      "  <summary>Prompt for AI agent</summary>",
+      "  secret prompt",
+      "  </details>",
+      "",
+      "1. item two",
+      "",
+      "   <details>",
+      "   <summary>Referenced code: <code>a.ts:1</code></summary>",
+      "",
+      "   https://github.com/acme/widget/blob/main/a.ts#L1",
+      "",
+      "   </details>",
+      "",
+      "   <details>",
+      "   <summary>User drawer</summary>",
+      "   keep me",
+      "   </details>",
+      "",
+      "   ```html",
+      "   <details>",
+      "   <summary>Prompt for AI agent</summary>",
+      "   keep literal fence",
+      "   </details>",
+      "   ```",
+    ].join("\n");
+
+    const stripped = stripLoupeDrawers(md);
+    expect(stripped).toContain("- item one");
+    expect(stripped).toContain("1. item two");
+    expect(stripped).not.toContain("secret prompt");
+    expect(stripped).not.toContain("Referenced code");
+    expect(stripped).toContain("User drawer");
+    expect(stripped).toContain("keep me");
+    expect(stripped).toContain("keep literal fence");
+  });
 });

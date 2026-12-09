@@ -443,13 +443,23 @@ export function stripLoupeDrawers(
   const tree = parseGfmAst(markdown);
   const ranges: OffsetRange[] = [];
 
-  if (kindSet.size > 0 && tree.children !== undefined) {
-    findDetailsRangesInSiblings(
-      tree.children,
-      markdown,
-      (summary) => matchesLoupeDrawerSummary(summary, kindSet),
-      ranges,
-    );
+  if (kindSet.size > 0) {
+    const matchSummary = (summary: string): boolean =>
+      matchesLoupeDrawerSummary(summary, kindSet);
+    const collect = (node: MdastNode): void => {
+      if (node.type === "code" || node.type === "inlineCode") return;
+      if (node.children === undefined) return;
+      findDetailsRangesInSiblings(
+        node.children,
+        markdown,
+        matchSummary,
+        ranges,
+      );
+      for (const child of node.children) {
+        collect(child);
+      }
+    };
+    collect(tree);
   }
 
   const edits: TextEdit[] = ranges.map((range) => {
