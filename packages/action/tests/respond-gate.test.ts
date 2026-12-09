@@ -18,20 +18,39 @@ import type { Logger } from "@loupe/logger";
 const {
   postIssueComment,
   updateIssueComment,
+  replyToReviewComment,
+  updateReviewComment,
+  resolveReviewThread,
+  listLoupeThreads,
   pullsGet,
+  pullsCreateReplyForReviewComment,
+  pullsUpdateReviewComment,
   getCollaboratorPermissionLevel,
   listOpenLoupeFindings,
   fetchPullContext,
   resolveCredentials,
   removeDiffFile,
+  buildChatUserPrompt,
+  buildFixFindingsUserPrompt,
+  buildFixUserPrompt,
   harnessReview,
   runReviews,
   state,
   cleanResult,
 } = vi.hoisted(() => ({
-  postIssueComment: vi.fn(async (_o: unknown, _r: unknown, _body: string) => ({
-    data: { id: 42 },
-  })),
+  postIssueComment: vi.fn(
+    async (_o: unknown, _r: unknown, _body: string) => 42,
+  ),
+  replyToReviewComment: vi.fn(
+    async (_o: unknown, _r: unknown, _inReplyTo: number, _body: string) => 777,
+  ),
+  updateReviewComment: vi.fn(
+    async (_o: unknown, _r: unknown, _id: number, _body: string) => undefined,
+  ),
+  resolveReviewThread: vi.fn(async (_o: unknown, _threadId: string) => true),
+  listLoupeThreads: vi.fn(async () => [] as unknown[]),
+  pullsCreateReplyForReviewComment: vi.fn(async () => ({ data: { id: 777 } })),
+  pullsUpdateReviewComment: vi.fn(async () => ({})),
   // Default: the actor has push access. Individual tests override per case.
   getCollaboratorPermissionLevel: vi.fn(async () => ({
     data: { permission: "write" },
@@ -44,14 +63,22 @@ const {
       data: {
         merged: boolean;
         state: string;
-        head: { sha: string; repo?: { full_name: string } | null };
+        head: {
+          sha: string;
+          ref?: string;
+          repo?: { full_name: string } | null;
+        };
         base?: { repo?: { full_name: string } | null };
       };
     }> => ({
       data: {
         merged: false,
         state: "open",
-        head: { sha: "h".repeat(40), repo: { full_name: "acme/app" } },
+        head: {
+          sha: "h".repeat(40),
+          ref: "feat/test",
+          repo: { full_name: "acme/app" },
+        },
         base: { repo: { full_name: "acme/app" } },
       },
     }),
@@ -66,6 +93,9 @@ const {
   })),
   resolveCredentials: vi.fn(async () => ({})),
   removeDiffFile: vi.fn(),
+  buildChatUserPrompt: vi.fn(() => "chat-prompt"),
+  buildFixFindingsUserPrompt: vi.fn(() => "fix-findings-prompt"),
+  buildFixUserPrompt: vi.fn(() => "fix-user-prompt"),
   harnessReview: vi.fn(
     async (_ctx: { readonly workdir: string }) => "Looks safe.",
   ),
@@ -134,14 +164,39 @@ pullsGet.mockImplementation(async () => defaultPr());
 
 vi.mock("@loupe/core", () => ({
   makeOctokit: () => ({
-    pulls: { get: pullsGet },
+    graphql: vi.fn(async () => ({})),
+    pulls: {
+      get: pullsGet,
+      createReplyForReviewComment: pullsCreateReplyForReviewComment,
+      updateReviewComment: pullsUpdateReviewComment,
+    },
     repos: { getCollaboratorPermissionLevel },
   }),
   postIssueComment,
   updateIssueComment,
+  replyToReviewComment,
+  updateReviewComment,
+  resolveReviewThread,
+  listLoupeThreads,
+  formatDismissalMarker: (actor: string, reason?: string) => {
+    const cleanActor = actor.replaceAll(/[^a-zA-Z0-9._-]/g, "").slice(0, 64);
+    const cleanReason = reason
+      ? reason
+          .replaceAll(/-->/g, "")
+          .replaceAll(/[\r\n]+/g, " ")
+          .trim()
+          .slice(0, 160)
+      : "";
+    return cleanReason
+      ? `<!-- loupe:dismissed-by:${cleanActor} reason:${cleanReason} -->`
+      : `<!-- loupe:dismissed-by:${cleanActor} -->`;
+  },
   fetchPullContext,
   buildChatSystemPrompt: vi.fn(() => ""),
-  buildChatUserPrompt: vi.fn(() => ""),
+  buildChatUserPrompt,
+  buildFixSystemPrompt: vi.fn(() => ""),
+  buildFixFindingsUserPrompt,
+  buildFixUserPrompt,
   listOpenLoupeFindings,
   writeDiffFile: vi.fn(() => "/tmp/loupe-diff-test/pr.diff"),
   removeDiffFile,
@@ -189,12 +244,21 @@ function eventConfig(
   body: string,
   authorAssociation = "OWNER",
   login = "trusted-user",
+  overrides?: {
+    eventName?: string;
+    comment?: Record<string, unknown>;
+  },
 ): Config {
   const path = join(tmpdir(), `loupe-event-${Math.random()}.json`);
   writeFileSync(
     path,
     JSON.stringify({
-      comment: { body, author_association: authorAssociation, user: { login } },
+      comment: {
+        body,
+        author_association: authorAssociation,
+        user: { login },
+        ...(overrides?.comment ?? {}),
+      },
     }),
   );
   return {
@@ -215,7 +279,7 @@ function eventConfig(
     timezone: "UTC",
     crossReviewerDedup: true,
     eventPath: path,
-    eventName: "issue_comment",
+    eventName: overrides?.eventName ?? "issue_comment",
   } as Config;
 }
 
@@ -905,5 +969,259 @@ describe("handleComment same-repository fork guard (INF-9039)", () => {
       state.headRepo = "acme/app";
       state.baseRepo = "acme/app";
     }
+  });
+});
+
+describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", () => {
+  const sampleLoupeThread = {
+    threadId: "PRRT_LOUPE_1",
+    rootCommentId: 500,
+    reviewer: "security",
+    severity: "blocker" as const,
+    title: "SQL injection via raw interpolation",
+    body: "Use parameterized query bindings instead of template strings.",
+    path: "src/db.ts",
+    line: 42,
+    isResolved: false,
+    isOutdated: false,
+    url: "https://github.com/acme/app/pull/7#discussion_r500",
+    sha: "h".repeat(40),
+    fingerprint: "deadbeef1234",
+    replies: [
+      {
+        id: 501,
+        author: "alice",
+        body: "Is this still exploitable when input is validated upstream?",
+      },
+    ],
+  };
+
+  it("replies in-thread via replyToReviewComment and passes thread context on pull_request_review_comment questions", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    replyToReviewComment.mockClear();
+    buildChatUserPrompt.mockClear();
+    listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+    harnessReview.mockResolvedValueOnce(
+      "Yes, the upstream check can be bypassed.",
+    );
+
+    const cfg = eventConfig("@loupe why is this unsafe?", "OWNER", "alice", {
+      eventName: "pull_request_review_comment",
+      comment: {
+        id: 502,
+        in_reply_to_id: 500,
+        path: "src/db.ts",
+        line: 42,
+        diff_hunk:
+          "@@ -40,4 +40,4 @@\n+db.query(`SELECT * FROM t WHERE id=${id}`);",
+      },
+    });
+    await handleComment(cfg, logger);
+
+    // Must reply in-thread (to root comment 500), never as a top-level issue comment.
+    expect(replyToReviewComment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      500,
+      "Yes, the upstream check can be bypassed.",
+    );
+    expect(postIssueComment).not.toHaveBeenCalled();
+    expect(buildChatUserPrompt).toHaveBeenCalledWith(
+      "why is this unsafe?",
+      expect.any(Array),
+      expect.objectContaining({
+        threadContext: expect.objectContaining({
+          path: "src/db.ts",
+          line: 42,
+          reviewer: "security",
+          findingBody: expect.stringContaining(
+            "SQL injection via raw interpolation",
+          ),
+        }),
+      }),
+    );
+  });
+
+  it("scopes @loupe fix inside a review thread to ONLY that single thread's finding", async () => {
+    const runGit = (cwd: string, args: readonly string[]): string => {
+      const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      }
+      return res.stdout.trim();
+    };
+    const root = mkdtempSync(join(tmpdir(), "loupe-thread-fix-"));
+    try {
+      const bare = join(root, "origin.git");
+      const work = join(root, "work");
+      mkdirSync(bare);
+      mkdirSync(work);
+      runGit(bare, ["init", "--bare", "-b", "main"]);
+      runGit(work, ["init", "-b", "main"]);
+      runGit(work, ["config", "user.email", "test@example.com"]);
+      runGit(work, ["config", "user.name", "Test"]);
+      runGit(work, ["remote", "add", "origin", bare]);
+      writeFileSync(join(work, "db.ts"), "export const q = 'raw';\n");
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "init"]);
+      runGit(work, ["push", "origin", "main"]);
+      runGit(work, ["checkout", "-b", "feat/test"]);
+      const headSha = runGit(work, ["rev-parse", "HEAD"]);
+      runGit(work, ["push", "origin", "feat/test"]);
+
+      state.merged = false;
+      state.closed = false;
+      postIssueComment.mockClear();
+      updateIssueComment.mockClear();
+      replyToReviewComment.mockClear();
+      updateReviewComment.mockClear();
+      listOpenLoupeFindings.mockClear();
+      buildFixFindingsUserPrompt.mockClear();
+      harnessReview.mockClear();
+      listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+      pullsGet.mockResolvedValue({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: { repo: { full_name: "acme/app" } },
+        },
+      });
+      // Agent makes no edits so runFix finishes cleanly without pushing.
+      harnessReview.mockResolvedValueOnce("No changes needed.");
+
+      const cfg: Config = {
+        ...eventConfig("@loupe fix", "OWNER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 503,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+            diff_hunk: "@@ -40,2 +40,2 @@\n+raw sql",
+          },
+        }),
+        workdir: work,
+      };
+      await handleComment(cfg, logger);
+
+      // Must NOT load all open PR findings.
+      expect(listOpenLoupeFindings).not.toHaveBeenCalled();
+      // Must pass ONLY this single thread's finding to buildFixFindingsUserPrompt.
+      expect(buildFixFindingsUserPrompt).toHaveBeenCalledTimes(1);
+      const fixCalls = buildFixFindingsUserPrompt.mock.calls[0] as unknown as [
+        Array<{ path: string; line: number; body: string }>,
+        unknown,
+        { threadContext?: { path: string; line?: number } }?,
+      ];
+      expect(fixCalls[0]).toHaveLength(1);
+      expect(fixCalls[0][0]?.path).toBe("src/db.ts");
+      expect(fixCalls[0][0]?.line).toBe(42);
+      expect(fixCalls[2]?.threadContext?.path).toBe("src/db.ts");
+      // Ack and completion reply both go in-thread (never top-level).
+      expect(replyToReviewComment).toHaveBeenCalledTimes(2);
+      expect(replyToReviewComment.mock.calls[0]![2]).toBe(500);
+      expect(replyToReviewComment.mock.calls[1]![2]).toBe(500);
+      expect(postIssueComment).not.toHaveBeenCalled();
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("handles @loupe dismiss [reason] on an open Loupe thread with marker reply and GraphQL resolve", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    replyToReviewComment.mockClear();
+    resolveReviewThread.mockClear();
+    listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+
+    const cfg = eventConfig(
+      "@loupe dismiss intentional tradeoff for batch import",
+      "MEMBER",
+      "maintainer-jane",
+      {
+        eventName: "pull_request_review_comment",
+        comment: {
+          id: 504,
+          in_reply_to_id: 500,
+          path: "src/db.ts",
+          line: 42,
+        },
+      },
+    );
+    await handleComment(cfg, logger);
+
+    expect(replyToReviewComment).toHaveBeenCalledTimes(1);
+    const replyBody = (
+      replyToReviewComment.mock.calls[0] as unknown as [
+        unknown,
+        unknown,
+        number,
+        string,
+      ]
+    )[3];
+    expect(replyBody).toContain("Dismissed by @maintainer-jane");
+    expect(replyBody).toContain(
+      "<!-- loupe:dismissed-by:maintainer-jane reason:intentional tradeoff for batch import -->",
+    );
+    expect(resolveReviewThread).toHaveBeenCalledWith(
+      expect.anything(),
+      "PRRT_LOUPE_1",
+    );
+    expect(postIssueComment).not.toHaveBeenCalled();
+  });
+
+  it("rejects @loupe dismiss gracefully when invoked outside a thread or on a non-Loupe thread, and enforces authz", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    replyToReviewComment.mockClear();
+    resolveReviewThread.mockClear();
+
+    // 1. Untrusted author is silently ignored by authz gate.
+    await handleComment(
+      eventConfig("@loupe dismiss fake", "NONE", "stranger", {
+        eventName: "pull_request_review_comment",
+        comment: { id: 601, in_reply_to_id: 500, path: "src/db.ts", line: 42 },
+      }),
+      logger,
+    );
+    expect(replyToReviewComment).not.toHaveBeenCalled();
+    expect(resolveReviewThread).not.toHaveBeenCalled();
+
+    // 2. Top-level PR issue comment (outside a thread) gets a graceful refusal.
+    await handleComment(
+      eventConfig("@loupe dismiss not relevant", "OWNER", "alice"),
+      logger,
+    );
+    expect(postIssueComment).toHaveBeenCalledTimes(1);
+    expect(postIssueComment.mock.calls[0]![2]).toContain(
+      "can only be used inside a Loupe review thread",
+    );
+    expect(resolveReviewThread).not.toHaveBeenCalled();
+
+    // 3. Inline review comment on a non-Loupe thread gets an in-thread refusal.
+    postIssueComment.mockClear();
+    listLoupeThreads.mockResolvedValueOnce([]);
+    await handleComment(
+      eventConfig("@loupe dismiss human thread", "OWNER", "alice", {
+        eventName: "pull_request_review_comment",
+        comment: { id: 602, in_reply_to_id: 999, path: "src/db.ts", line: 10 },
+      }),
+      logger,
+    );
+    expect(replyToReviewComment).toHaveBeenCalledTimes(1);
+    expect(replyToReviewComment.mock.calls[0]![3]).toContain(
+      "I can only dismiss Loupe-authored review threads.",
+    );
+    expect(resolveReviewThread).not.toHaveBeenCalled();
   });
 });

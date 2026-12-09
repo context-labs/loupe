@@ -42,7 +42,15 @@ Head moves to C, `compareCommits B..C` returns only files outside this reviewer'
 
 ## Forced full run
 
-`@loupe review` calls the same pipeline with `full = true`. Every in-scope file is reviewed, every prior thread for this reviewer on an in-scope file is resolved (or deleted, or kept, per `priorComments`), and the summary is rewritten with a fresh stat line.
+`@loupe review` calls the same pipeline with `full = true`. Every in-scope file is reviewed, prior threads for this reviewer on in-scope files are reconciled statefully (or deleted, or kept, per `priorComments`), and the summary is rewritten with a fresh stat line.
+
+## Stateful thread reconciliation (`priorComments: "resolve"`)
+
+Instead of blindly resolving every prior thread and reposting duplicates on incremental or re-run reviews, loupe reconciles each open prior thread on reassessed files against the new findings using stable code-context fingerprints (`<!-- loupe:fp:<hash> -->`), exact normalized body match, or same-file line proximity with body similarity:
+
+- **Still unfixed:** Keep the existing open thread untouched (preserving human replies and discussion history). If the new finding upgrades severity (for example `warning` to `blocker`) or materially improves the suggestion or body, loupe edits the root review comment in place via `pulls.updateReviewComment`. When an in-place edit upgrades a finding to `blocker`, loupe also submits a `REQUEST_CHANGES` review so merge protection blocks.
+- **Verified fixed:** When an open prior Loupe thread on a reassessed file no longer appears in the new findings, loupe replies `✅ Verified fixed in \`<shortSha>\`.` on the thread (idempotently per commit SHA) and resolves the thread via GraphQL.
+- **Stable fingerprints:** Each inline comment embeds `<!-- loupe:fp:<12-hex> -->` computed only from normalized `path`, enclosing symbol or normalized 3-line code snippet, and stable finding anchor tokens (never `severity`, `title`, or `body`). Threads survive >15-line shifts and in-place severity or wording edits without resolve-and-repost churn. Legacy `<!-- loupe:fid:... -->` markers remain fully supported.
 
 ## History lookup failed
 
@@ -53,7 +61,7 @@ If reading the markers fails, or comparing commits fails / hits GitHub's 300-fil
 - **The summary stat line reflects the last run only.** After an incremental run over 2 files it says "2 files", not the PR total.
 - **A stale `REQUEST_CHANGES` review persists.** Fixing the blocker and pushing yields a new `COMMENT` review. The old request stays until dismissed.
 - **Deleting the summary comment resets the reviewer to first-run behavior** on the next push, unless an older review body still carries a marker.
-- **Human-resolved threads suppress re-raising; bot cleanup threads do not.** When a human resolves a thread (e.g., an accepted tradeoff or false positive), future runs suppress matching findings *before* verification (so already-dismissed matches consume no verifier call), and re-check against freshly fetched resolved threads at publish time — using both exact matches (`dismissalKey`) and semantic matches on the same file within ±15 lines with trigram similarity ≥ 0.45. The `already resolved by a human` count in `Run details` combines both stages without double-counting. Replies on human-resolved threads are also passed as fenced context to the reviewer and verifier so they don't re-litigate settled decisions. By contrast, threads auto-resolved by loupe's own cleanup (`priorComments: "resolve"`), another bot, or an unattributed actor (`resolvedBy == null`) are retained in history for visibility only and never suppress future findings. Reopen a human-resolved thread if the issue should be reconsidered.
+- **Human-resolved and `@loupe dismiss` threads suppress re-raising; bot cleanup threads do not.** When a human resolves a thread (e.g., an accepted tradeoff or false positive), or an authorized maintainer runs `@loupe dismiss [reason]` (which posts a Loupe-authored `<!-- loupe:dismissed-by:<actor> ... -->` reply and resolves the thread), future runs suppress matching findings *before* verification (so already-dismissed matches consume no verifier call), and re-check against freshly fetched resolved threads at publish time using stable fingerprint (`loupe:fp`), exact `dismissalKey`, or same-file ±15-line trigram similarity ≥ 0.45. The `already resolved by a human` count in `Run details` combines both stages without double-counting. Replies on human-resolved threads are also passed as fenced context to the reviewer and verifier so they don't re-litigate settled decisions. By contrast, threads auto-resolved by loupe's own cleanup without a Loupe-authored `loupe:dismissed-by` marker, another bot, or an unattributed actor (`resolvedBy == null`) are retained in history for visibility only and never suppress future findings. Spoofed `loupe:dismissed-by` markers written by non-Loupe users are ignored. Reopen a dismissed thread if the issue should be reconsidered.
 - **N reviewers, N SHAs.** A reviewer whose globs never matched has no summary on the PR, so its first match is a full run.
 
 Next: [@loupe chat](./chat.md).

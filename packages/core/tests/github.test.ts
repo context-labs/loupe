@@ -19,18 +19,22 @@ import {
   fetchPullContext,
   fetchPullHistory,
   findingIdMarker,
+  formatDismissalMarker,
   formatInlineComment,
   getLastReviewed,
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   normalizeFindingBody,
+  parseDismissalMarker,
   parseSummaryRow,
   postReview,
   refreshCombinedOverview,
   summaryTakeaway,
   upsertCombinedSummary,
 } from "../src/github";
+import { computeFindingFingerprint } from "../src/fingerprint";
+import { isDismissedFinding } from "../src/index";
 
 const ref = { owner: "context-labs", repo: "loupe", pull_number: 13 };
 const logger = {
@@ -58,31 +62,54 @@ type Thread = {
   id: string;
   path: string;
   line?: number | null;
+  originalLine?: number | null;
   isResolved?: boolean;
   resolvedBy?: { login: string } | null;
   viewerCanResolve?: boolean;
-  root?: { body: string; login: string; reply?: boolean; url?: string } | null;
+  root?: {
+    id?: number;
+    body: string;
+    login: string;
+    reply?: boolean;
+    url?: string;
+  } | null;
+  replies?: Array<{
+    id?: number;
+    body: string;
+    login: string;
+    url?: string;
+  }>;
 };
 
 function threadNode(t: Thread) {
+  const rootNode = t.root
+    ? [
+        {
+          ...(t.root.id !== undefined ? { databaseId: t.root.id } : {}),
+          body: t.root.body,
+          url: t.root.url ?? "https://example.test/thread",
+          author: { login: t.root.login },
+          replyTo: t.root.reply ? { id: "parent" } : null,
+        },
+      ]
+    : [];
+  const replyNodes = (t.replies ?? []).map((r, i) => ({
+    ...(r.id !== undefined ? { databaseId: r.id } : {}),
+    body: r.body,
+    url: r.url ?? `https://example.test/reply-${i}`,
+    author: { login: r.login },
+    replyTo: { id: "root-node" },
+  }));
   return {
     id: t.id,
     path: t.path,
     line: t.line ?? null,
+    originalLine: t.originalLine ?? t.line ?? null,
     isResolved: t.isResolved ?? false,
     resolvedBy: t.resolvedBy === undefined ? null : t.resolvedBy,
     viewerCanResolve: t.viewerCanResolve ?? true,
     comments: {
-      nodes: t.root
-        ? [
-            {
-              body: t.root.body,
-              url: t.root.url ?? "https://example.test/thread",
-              author: { login: t.root.login },
-              replyTo: t.root.reply ? { id: "parent" } : null,
-            },
-          ]
-        : [],
+      nodes: [...rootNode, ...replyNodes],
     },
   };
 }
@@ -143,6 +170,8 @@ function octokit({
       listReviews: vi.fn(),
       deleteReviewComment: vi.fn(),
       createReview: vi.fn(async () => ({})),
+      updateReviewComment: vi.fn(async () => ({})),
+      createReplyForReviewComment: vi.fn(async () => ({ data: { id: 901 } })),
     },
   };
 }
@@ -2051,26 +2080,83 @@ describe("readable summary formatting & overview table", () => {
         reviewerName: "side-effects",
         headSha: sha1,
         fileCount: 5,
-        diagnostics: { ...cleanDiag, verify: "passed", verifyDropped: 2 },
+        diagnostics: {
+          ...cleanDiag,
+          verify: "passed",
+          verifyDropped: 2,
+          durationMs: 4200,
+          usage: {
+            inputTokens: 12000,
+            outputTokens: 1500,
+            cacheReadTokens: 8000,
+          },
+        },
         deferSummary: true,
       },
     );
 
     expect(summaryBody).toMatch(/^### side-effects · 🔴 1 · 🟡 1 · 5 files/);
-    expect(summaryBody).toContain("| Severity | Location | Finding |");
-    // Blocker is ranked ahead of warning in the findings table.
-    const blockerRow = `| 🔴 Blocker | [\`src/webhook.ts:84\`](${discussionUrl} "packages/billing/src/webhook.ts:84") | Webhook write runs outside transaction |`;
-    const warningRow = `| 🟡 Warning | [\`src/retry.ts:41\`](https://github.com/context-labs/loupe/blob/${sha1}/packages/billing/src/retry.ts#L41 "packages/billing/src/retry.ts:41") | Backoff delay is uncapped when \`Retry-After\` is absent. |`;
-    expect(summaryBody).toContain(blockerRow);
-    expect(summaryBody).toContain(warningRow);
-    expect(summaryBody.indexOf(blockerRow)).toBeLessThan(
-      summaryBody.indexOf(warningRow),
-    );
+    // Combined mode omits the redundant per-reviewer findings table so the
+    // unified top Triage Cockpit is the single findings table.
+    expect(summaryBody).not.toContain("| Severity | Location | Finding |");
+    const parsedRow = parseSummaryRow(summaryBody);
+    expect(parsedRow?.findings).toHaveLength(2);
+    expect(parsedRow?.findings?.[0]?.severity).toBe("blocker");
+    expect(parsedRow?.findings?.[0]?.url).toBe(discussionUrl);
+    expect(parsedRow?.findings?.[1]?.severity).toBe("warning");
     expect(summaryBody).toContain("<summary>Run details · 1 check</summary>");
     expect(summaryBody).toContain("**Checked**\n- Checked all 4 callers");
     expect(summaryBody).toContain("**Filtered:** 2 rejected by verification");
+    expect(summaryBody).toContain("**Runtime:** 4.2s");
+    expect(summaryBody).toContain("12.0k in / 1.5k out");
+    expect(summaryBody).toContain("8.0k cache read");
     expect(summaryBody).not.toContain("0 malformed finding");
     expect(summaryBody).not.toContain("0 below profile");
+
+    // Standalone summary (deferSummary: false) still renders the clickable sorted findings table.
+    const standaloneBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found one blocker in webhook handling.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+        checked: [],
+      },
+      [
+        {
+          path: "packages/billing/src/retry.ts",
+          line: 41,
+          severity: "warning",
+          body: "Backoff delay is uncapped when `Retry-After` is absent.",
+        },
+        {
+          path: "packages/billing/src/webhook.ts",
+          line: 84,
+          severity: "blocker",
+          title: "Webhook write runs outside transaction",
+          body: "Runs outside transaction, leaving partial state on retry.",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "side-effects",
+        headSha: sha1,
+        fileCount: 5,
+        diagnostics: cleanDiag,
+        deferSummary: false,
+      },
+    );
+    expect(standaloneBody).toContain("| Severity | Location | Finding |");
+    const blockerRow = `| 🔴 Blocker | [\`src/webhook.ts:84\`](${discussionUrl} "packages/billing/src/webhook.ts:84") | Webhook write runs outside transaction |`;
+    const warningRow = `| 🟡 Warning | [\`src/retry.ts:41\`](https://github.com/context-labs/loupe/blob/${sha1}/packages/billing/src/retry.ts#L41 "packages/billing/src/retry.ts:41") | Backoff delay is uncapped when \`Retry-After\` is absent. |`;
+    expect(standaloneBody).toContain(blockerRow);
+    expect(standaloneBody).toContain(warningRow);
+    expect(standaloneBody.indexOf(blockerRow)).toBeLessThan(
+      standaloneBody.indexOf(warningRow),
+    );
   });
 
   it("formats inline comments with title/reviewer chips and collapses all formats to the same dismissal key", () => {
@@ -3241,5 +3327,346 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
         "[handler](https://host/forgot.ts) misses a guard",
       ),
     );
+  });
+});
+
+describe("stateful incremental thread reconciliation and dismissal markers", () => {
+  const shaPrev = "1".repeat(40);
+  const shaNext = "2".repeat(40);
+
+  it("keeps open prior thread (preserving human replies) when finding matches by stable fingerprint after >15-line shift", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-reconcile-shift-"));
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      const defectFn = [
+        "export async function charge(userId: string) {",
+        "  const bal = await db.getBalance(userId);",
+        "  await db.writeBalance(userId, bal - 10);",
+        "}",
+      ];
+      const beforeContent = defectFn.join("\n");
+      writeFileSync(join(dir, "src/pay.ts"), beforeContent);
+      const fp = computeFindingFingerprint({
+        path: "src/pay.ts",
+        line: 3,
+        fileContent: beforeContent,
+      });
+
+      // Shift lines down by 24 lines in the new commit.
+      const shifted = [
+        ...Array.from({ length: 24 }, (_, i) => `const header${i} = ${i};`),
+        ...defectFn,
+      ];
+      writeFileSync(join(dir, "src/pay.ts"), shifted.join("\n"));
+
+      const priorBody = formatInlineComment(
+        {
+          path: "src/pay.ts",
+          line: 3,
+          severity: "warning",
+          title: "Non-atomic balance update",
+          body: "Read-modify-write races under concurrent charges.",
+        },
+        "code",
+        `<!-- loupe:code sha=${shaPrev} -->`,
+        { fp },
+      );
+
+      api = octokit({
+        threadPages: [
+          [
+            {
+              id: "PRRT_UNFIXED",
+              path: "src/pay.ts",
+              line: 3,
+              root: {
+                id: 501,
+                body: priorBody,
+                login: "loupe-bot",
+                url: "https://github.com/context-labs/loupe/pull/13#discussion_r501",
+              },
+              replies: [
+                {
+                  id: 502,
+                  body: "Working on migrating this to a transaction.",
+                  login: "alice",
+                },
+              ],
+            },
+          ],
+        ],
+      });
+
+      await postReview(
+        api as never,
+        ref,
+        output,
+        [
+          {
+            path: "src/pay.ts",
+            line: 27,
+            severity: "warning",
+            title: "Non-atomic balance update",
+            body: "Read-modify-write races under concurrent charges.",
+          },
+        ],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNext,
+          fileCount: 1,
+          refreshPaths: new Set(["src/pay.ts"]),
+          workdir: dir,
+        },
+      );
+
+      // Must NOT resolve the open thread and must NOT post a duplicate review.
+      expect(
+        api.graphql.mock.calls.filter(([q]) =>
+          String(q).includes("resolveReviewThread"),
+        ),
+      ).toHaveLength(0);
+      expect(api.pulls.createReview).not.toHaveBeenCalled();
+      expect(api.pulls.createReplyForReviewComment).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("edits root comment in place and submits REQUEST_CHANGES when matched open thread upgrades warning -> blocker", async () => {
+    const priorBody = formatInlineComment(
+      {
+        path: "src/auth.ts",
+        line: 12,
+        severity: "warning",
+        title: "Missing tenant check",
+        body: "Tenant ID is not verified on lookup.",
+      },
+      "code",
+      `<!-- loupe:code sha=${shaPrev} -->`,
+      { fp: "aaaaaaaa1111" },
+    );
+
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_UPGRADE",
+            path: "src/auth.ts",
+            line: 12,
+            root: {
+              id: 601,
+              body: priorBody,
+              login: "loupe-bot",
+              url: "https://github.com/context-labs/loupe/pull/13#discussion_r601",
+            },
+          },
+        ],
+      ],
+    });
+
+    await postReview(
+      api as never,
+      ref,
+      output,
+      [
+        {
+          path: "src/auth.ts",
+          line: 12,
+          severity: "blocker",
+          title: "Missing tenant check",
+          body: "Tenant ID is not verified on lookup.",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNext,
+        fileCount: 1,
+        refreshPaths: new Set(["src/auth.ts"]),
+      },
+    );
+
+    // Root comment edited in place (not resolved, no duplicate inline review).
+    expect(api.pulls.updateReviewComment).toHaveBeenCalledTimes(1);
+    expect(api.pulls.updateReviewComment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        comment_id: 601,
+        body: expect.stringContaining("**Blocker**"),
+      }),
+    );
+    expect(
+      api.graphql.mock.calls.filter(([q]) =>
+        String(q).includes("resolveReviewThread"),
+      ),
+    ).toHaveLength(0);
+    // Critical: REQUEST_CHANGES review must fire so merge protection blocks.
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(api.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+      }),
+    );
+  });
+
+  it("replies Verified fixed in <sha> and resolves fixed prior thread (idempotent per SHA)", async () => {
+    const fixedBody = formatInlineComment(
+      {
+        path: "src/a.ts",
+        line: 5,
+        severity: "warning",
+        body: "Unchecked null pointer.",
+      },
+      "code",
+      `<!-- loupe:code sha=${shaPrev} -->`,
+    );
+
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_FIXED",
+            path: "src/a.ts",
+            line: 5,
+            root: {
+              id: 701,
+              body: fixedBody,
+              login: "loupe-bot",
+            },
+          },
+          {
+            id: "PRRT_ALREADY_REPLIED",
+            path: "src/a.ts",
+            line: 20,
+            root: {
+              id: 702,
+              body: fixedBody,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                id: 703,
+                body: `✅ Verified fixed in \`${shaNext.slice(0, 7)}\`.`,
+                login: "loupe-bot",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNext,
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+    });
+
+    // Only PRRT_FIXED gets the Verified fixed reply; PRRT_ALREADY_REPLIED skips duplicate reply.
+    expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledTimes(1);
+    expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        comment_id: 701,
+        body: `✅ Verified fixed in \`${shaNext.slice(0, 7)}\`.`,
+      }),
+    );
+    const resolveCalls = api.graphql.mock.calls.filter(([q]) =>
+      String(q).includes("resolveReviewThread"),
+    );
+    expect(resolveCalls).toHaveLength(2);
+    expect(
+      resolveCalls.map(([, v]) => (v as { threadId: string }).threadId),
+    ).toEqual(["PRRT_FIXED", "PRRT_ALREADY_REPLIED"]);
+  });
+
+  it("treats Loupe-authored dismissed-by markers as permanent dismissals while rejecting spoofed user markers", async () => {
+    const marker = formatDismissalMarker("alice", "accepted tradeoff");
+    expect(parseDismissalMarker(marker)).toEqual({
+      actor: "alice",
+      reason: "accepted tradeoff",
+    });
+
+    api = octokit({
+      threadPages: [
+        [
+          // Legitimately dismissed via @loupe dismiss (bot resolved + bot wrote marker).
+          {
+            id: "PRRT_LOUPE_DISMISS",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: true,
+            resolvedBy: { login: "loupe-bot" },
+            root: {
+              id: 801,
+              body: `🟡 **warning** Legit dismissed\n\n<!-- loupe:fp:111122223333 -->\n<!-- loupe:code sha=${shaPrev} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                id: 802,
+                body: `Dismissed by @alice.\n\n${marker}`,
+                login: "loupe-bot",
+              },
+            ],
+          },
+          // Spoofed attempt: untrusted user pasted loupe:dismissed-by marker, then bot auto-resolved during cleanup.
+          {
+            id: "PRRT_SPOOFED",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: true,
+            resolvedBy: { login: "loupe-bot" },
+            root: {
+              id: 803,
+              body: `🔴 **blocker** Real security issue\n\n<!-- loupe:fp:444455556666 -->\n<!-- loupe:code sha=${shaPrev} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                id: 804,
+                body: `Nothing to see here ${formatDismissalMarker("admin", "fake")}`,
+                login: "untrusted-attacker",
+              },
+            ],
+          },
+          // Normal human-resolved thread.
+          {
+            id: "PRRT_HUMAN",
+            path: "src/c.ts",
+            line: 30,
+            isResolved: true,
+            resolvedBy: { login: "maintainer-bob" },
+            root: {
+              id: 805,
+              body: `🟡 **warning** Human resolved\n\n<!-- loupe:code sha=${shaPrev} -->`,
+              login: "loupe-bot",
+            },
+          },
+        ],
+      ],
+    });
+
+    const dismissed = await listResolvedLoupeFindings(
+      api as never,
+      ref,
+      new Set(["code"]),
+    );
+    expect(dismissed.map((d) => d.path)).toEqual(["src/a.ts", "src/c.ts"]);
+    expect(dismissed[0]?.fingerprint).toBe("111122223333");
+
+    // Fingerprint match suppresses finding even after a >15-line shift.
+    expect(
+      isDismissedFinding(
+        {
+          path: "src/a.ts",
+          line: 99,
+          body: "Completely reworded finding at a shifted line.",
+          fingerprint: "111122223333",
+        },
+        dismissed,
+      ),
+    ).toBe(true);
   });
 });

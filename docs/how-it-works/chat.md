@@ -4,7 +4,7 @@ A PR comment containing `@loupe` (case-insensitive, word boundary) from a truste
 
 The chat handler default-denies: before any dispatch, it drops the comment unless the author's association is `OWNER`, `MEMBER`, or `COLLABORATOR` **and** GitHub's collaborator permission API confirms real push access (`admin` or `write`) on the repository (logged, no reply; fails closed on API errors). The workflow `if:` and pre-secret gate carry the same checks, so an untrusted author is stopped even if a consuming workflow omits them.
 
-For every non-`help` command (`review`, `fix`, and `<question>`), loupe then fetches the PR and enforces a fail-closed same-repository guard (`head.repo.full_name === base.repo.full_name`, matching `owner/repo` case-insensitively and rejecting deleted forks where `head.repo` is `null`) **before** posting an ack, loading reviewers, collecting findings, resolving credentials, or checking out the PR head.
+For every non-`help` command (`review`, `fix`, `dismiss`, and `<question>`), loupe then fetches the PR and enforces a fail-closed same-repository guard (`head.repo.full_name === base.repo.full_name`, matching `owner/repo` case-insensitively and rejecting deleted forks where `head.repo` is `null`) **before** posting an ack, loading reviewers, collecting findings, resolving credentials, or checking out the PR head.
 
 ## Dispatch
 
@@ -16,22 +16,25 @@ flowchart TD
     M -->|no| X[ignore]
     M -->|yes| I[instruction = body minus mention]
     I --> H{empty or starts with help}
-    H -->|yes| HELP[post help comment]
+    H -->|yes| HELP[post help reply]
     H -->|no| PR[fetch PR & check same-repo head]
-    PR -->|fetch throws| ERR[post ⚠️ failure comment]
-    PR -->|fork / missing repo| FORK[post fork refusal comment]
-    PR -->|same-repo| R{starts with review}
+    PR -->|fetch throws| ERR[post ⚠️ failure reply]
+    PR -->|fork / missing repo| FORK[post fork refusal reply]
+    PR -->|same-repo| D{starts with dismiss}
+    D -->|yes| DIS[verify Loupe thread, reply with loupe:dismissed-by marker & resolve]
+    D -->|no| R{starts with review}
     R -->|yes| ACK1[post 🔍 ack] --> RV[runReviews full = true]
     RV --> EDIT[edit ack into completion line: head SHA, active verdicts + grouped out-of-scope line]
     R -->|no| F{starts with fix}
-    F -->|yes| ACK2[post 🔧 ack] --> FIX[runFix]
-    F -->|no| Q[free-form question]
+    F -->|yes| ACK2[post 🔧 ack] --> FIX[runFix: single thread when inline, else all open findings]
+    F -->|no| Q[free-form question with inline thread context when triggered in a review thread]
+    DIS -->|throws| ERR
     RV -->|throws| ERR
     FIX -->|throws| ERR
     Q -->|throws| ERR
 ```
 
-Question, help, fork refusal, fix, and failure replies are top-level issue comments. The review command updates its ack in place when it finishes, and the review pipeline may resolve or delete this reviewer's prior inline comments according to `priorComments`.
+When triggered from a `pull_request_review_comment` event (an inline review thread), loupe loads the thread's full metadata (`path`, `line`, `diff_hunk`, root comment, and discussion replies) and posts replies **in-thread** via `pulls.createReplyForReviewComment` (editing its own inline reply in place for ack updates). Top-level `issue_comment` mentions keep replying as top-level PR issue comments. The review pipeline reconciles prior inline threads statefully according to `priorComments`.
 
 ## `@loupe review`
 
@@ -41,13 +44,21 @@ Same pipeline as a push, with `full` forced. See [First run vs later runs](./fir
 
 After the shared same-repository PR check passes, loupe resolves provider credentials, fetches the PR and its changed files, and attempts a detached checkout of `pull/<n>/head` at the PR's head SHA. When the checkout succeeds, loupe writes the full PR diff to a temp file and runs an agentic call (capped at 10 turns) with read access to the PR checkout so it can inspect surrounding files and answer from the actual PR code.
 
-When a matching checkout is unavailable (for example, fetch or checkout fails), loupe falls back to a headless call in an isolated empty temp directory with no repo access and an inline diff bounded to 180,000 characters (prioritizing source files ahead of tests/generated/lockfiles, with an omitted-file summary). No reviewer guidance, skills, or conventions are included. The answer is prose, not JSON, posted as a top-level issue comment.
+When a matching checkout is unavailable (for example, fetch or checkout fails), loupe falls back to a headless call in an isolated empty temp directory with no repo access and an inline diff bounded to 180,000 characters (prioritizing source files ahead of tests/generated/lockfiles, with an omitted-file summary). No reviewer guidance, skills, or conventions are included. When triggered inside a review thread, the prompt includes that thread's file, line, `diff_hunk`, original finding, and discussion history, and the answer is posted in-thread.
+
+## `@loupe dismiss [reason]`
+
+Authorized maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR` with `admin`/`write` permission) can reply `@loupe dismiss [reason]` inside an open Loupe review thread to permanently dismiss that finding.
+
+1. If invoked outside a review thread or on a non-Loupe thread, loupe replies explaining that `@loupe dismiss` only works inside a Loupe review thread.
+2. On an open Loupe thread, loupe posts an in-thread confirmation reply embedding `<!-- loupe:dismissed-by:<actor> reason:<sanitized> -->` and resolves the thread via GraphQL `resolveReviewThread`.
+3. Future review runs treat any resolved thread carrying a Loupe-authored `loupe:dismissed-by` marker as a permanent dismissal (matching by stable fingerprint, `dismissalKey`, or line+similarity). Because the dismissal reader checks comment authorship against Loupe's own actor identity, untrusted users cannot spoof the marker in their own comments.
 
 ## `@loupe fix` and `@loupe fix <what>`
 
-Bare `@loupe fix` (or `@loupe fix all`) gathers every unresolved inline finding
+Bare `@loupe fix` (or `@loupe fix all`) on a top-level PR comment gathers every unresolved inline finding
 posted by a configured Loupe reviewer for the current PR head and gives them to
-one fixer. `@loupe fix <what>` keeps the targeted-instruction behavior.
+one fixer. When invoked inside an inline review thread, `@loupe fix` is scoped to **only that single thread's finding** (passing its exact `path`, `line`, `diff_hunk`, finding body, and thread discussion context). `@loupe fix <what>` keeps the targeted-instruction behavior (with thread context attached when triggered in-thread).
 
 The fix path is longer because it can write to the branch:
 

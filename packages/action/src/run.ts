@@ -8,6 +8,7 @@ import {
   runReview,
   type Finding,
   type OpenLoupeFinding,
+  type PostReviewPublishMeta,
   type PriorComments,
   type ProducedReview,
   type Profile,
@@ -80,6 +81,8 @@ export type RunInput = {
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
   readonly deferSummary?: boolean;
+  /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
+  readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /** Optional trace sink forwarded to every harness call this review makes. */
   readonly trace?: (event: HarnessTraceEvent) => void;
   readonly logger: Logger;
@@ -224,6 +227,7 @@ export async function publishReviewPullRequest(
       priorComments: input.priorComments,
       deferSummary: input.deferSummary,
       prefetchedResolved: input.prefetchedResolved,
+      ...(input.onPublishMeta ? { onPublishMeta: input.onPublishMeta } : {}),
     },
   );
 }

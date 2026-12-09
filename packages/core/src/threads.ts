@@ -1,8 +1,19 @@
 import type { Octokit } from "@octokit/rest";
 
+import { FINDING_FP_STRIP_RE, parseFindingFingerprint } from "./fingerprint";
 import { getSelfLogin, isBotLogin, isSameActor, type PullRef } from "./github";
 import { stripLoupeDrawers } from "./markdown-enrich";
 import { severityRank, type Severity } from "./types";
+
+export {
+  computeFindingFingerprint,
+  extractCodeContext,
+  FINDING_FP_MARKER_RE,
+  findingFingerprintMarker,
+  parseFindingFingerprint,
+  type ExtractedCodeContext,
+  type FindingFingerprintInput,
+} from "./fingerprint";
 
 const MAX_PAGES = 20;
 
@@ -36,6 +47,7 @@ const SEVERITY_EMOJI: Record<Severity, string> = {
 };
 
 export type LoupeThreadReply = {
+  readonly id?: number;
   readonly author: string;
   readonly body: string;
   readonly url?: string;
@@ -44,6 +56,8 @@ export type LoupeThreadReply = {
 
 export type LoupeThread = {
   readonly threadId: string;
+  readonly rootCommentId?: number;
+  readonly fingerprint?: string;
   readonly reviewer: string;
   readonly severity: Severity | undefined;
   readonly title: string | undefined;
@@ -63,6 +77,7 @@ export type ListLoupeThreadsOptions = {
 };
 
 type ThreadsGraphqlCommentNode = {
+  databaseId?: number | null;
   body: string;
   url: string;
   createdAt?: string | null;
@@ -123,6 +138,7 @@ query LoupeListThreads($owner: String!, $repo: String!, $number: Int!, $after: S
           comments(first: 50) {
             pageInfo { hasNextPage endCursor }
             nodes {
+              databaseId
               body
               url
               createdAt
@@ -143,6 +159,7 @@ query LoupeListThreadComments($threadId: ID!, $after: String) {
       comments(first: 50, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          databaseId
           body
           url
           createdAt
@@ -194,6 +211,7 @@ export function parseLoupeThreadComment(rawBody: string): {
       "",
     )
     .replace(FINDING_FID_MARKER_RE, "\n")
+    .replace(FINDING_FP_STRIP_RE, "\n")
     .trim();
 
   // v0.19.4+ / v0.22.0 titled format:
@@ -338,6 +356,9 @@ export async function listLoupeThreads(
         const body = comment.body.trim();
         if (!body) continue;
         replies.push({
+          ...(typeof comment.databaseId === "number"
+            ? { id: comment.databaseId }
+            : {}),
           author: comment.author?.login ?? "unknown",
           body,
           ...(comment.url ? { url: comment.url } : {}),
@@ -345,8 +366,13 @@ export async function listLoupeThreads(
         });
       }
 
+      const fingerprint = parseFindingFingerprint(root.body);
       threads.push({
         threadId: thread.id,
+        ...(typeof root.databaseId === "number"
+          ? { rootCommentId: root.databaseId }
+          : {}),
+        ...(fingerprint ? { fingerprint } : {}),
         reviewer: marker.reviewer,
         severity: parsed.severity,
         title: parsed.title,

@@ -36,6 +36,7 @@ import {
   postReview,
   type Conventions,
   type OpenLoupeFinding,
+  type PostReviewPublishMeta,
   type PriorComments,
   type PullContext,
   type PullHistory,
@@ -43,6 +44,7 @@ import {
   type ReviewDiagnostics,
   type SkipReason,
 } from "./github";
+import { computeFindingFingerprint } from "./fingerprint";
 import {
   collectLocalDiff,
   loadLocalConventions,
@@ -503,6 +505,7 @@ export * from "./scorecard";
 export * from "./paths";
 export * from "./precedents";
 export * from "./local";
+export * from "./fingerprint";
 export * from "./threads";
 export * from "./fix";
 export * from "./eval";
@@ -771,6 +774,8 @@ export type ProducedReview = {
   readonly hotspots?: readonly FileHotspot[];
   /** Deterministic blast-radius Mermaid diagram when the reviewer did not emit one. */
   readonly blastRadius?: BlastRadiusDiagram;
+  /** Validated checkout root for reading HEAD files when computing stable finding fingerprints. */
+  readonly workdir?: string;
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: { readonly summary: string };
 };
@@ -850,6 +855,10 @@ export type PublishOptions = {
   readonly deferSummary?: boolean;
   /** Pre-fetched resolved Loupe threads to avoid redundant GraphQL queries per reviewer. */
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
+  /** Override checkout directory for computing stable code-context fingerprints. */
+  readonly workdir?: string;
+  /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
+  readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
 };
 
 const DISMISSAL_LINE_WINDOW = 15;
@@ -868,17 +877,17 @@ function isEligibleDismissal(r: OpenLoupeFinding): boolean {
 }
 
 /**
- * True when a candidate finding matches a human-resolved Loupe thread either by
- * exact normalized text (`dismissalKey`) OR semantically: same file, within
- * ±15 lines, and high trigram similarity (`>= 0.45`). Handles LLM rewordings
- * across re-reviews so human-dismissed issues stay dismissed without letting
- * bot-auto-resolved cleanup threads suppress later findings.
+ * True when a candidate finding matches a human-resolved (or authorized
+ * `@loupe dismiss`) Loupe thread by stable code-context fingerprint, exact
+ * normalized text (`dismissalKey`), OR semantically: same file, within +/-15
+ * lines, and high trigram similarity (`>= 0.45`).
  */
 export function isDismissedFinding(
   finding: {
     readonly path: string;
     readonly line: number;
     readonly body: string;
+    readonly fingerprint?: string;
   },
   resolved: readonly OpenLoupeFinding[],
 ): boolean {
@@ -887,6 +896,13 @@ export function isDismissedFinding(
   for (const r of resolved) {
     if (!isEligibleDismissal(r)) continue;
     if (r.path !== finding.path) continue;
+    if (
+      finding.fingerprint &&
+      r.fingerprint &&
+      finding.fingerprint === r.fingerprint
+    ) {
+      return true;
+    }
     if (dismissalKey(r.path, r.body) === key) return true;
     if (
       r.line !== undefined &&
@@ -946,19 +962,70 @@ export function renderPriorDiscussions(
  * whoever re-raises it, even when reworded). Best-effort: a lookup failure
  * posts everything rather than silently dropping the review.
  */
+function fingerprintForDismissal(
+  finding: Finding,
+  workdir: string | undefined,
+  files: readonly DiffFile[] | undefined,
+  fileCache: Map<string, string | undefined>,
+): string | undefined {
+  let fileContent: string | undefined;
+  if (workdir) {
+    if (fileCache.has(finding.path)) {
+      fileContent = fileCache.get(finding.path);
+    } else {
+      try {
+        const resolved = resolveWithin(workdir, finding.path);
+        fileContent = readFileSync(resolved, "utf8");
+      } catch {
+        fileContent = undefined;
+      }
+      fileCache.set(finding.path, fileContent);
+    }
+  }
+  const diffPatch = files?.find((file) => file.path === finding.path)?.patch;
+  return computeFindingFingerprint({
+    path: finding.path,
+    line: finding.line,
+    startLine: finding.startLine,
+    ...(fileContent !== undefined ? { fileContent } : {}),
+    ...(diffPatch !== undefined ? { diffPatch } : {}),
+  });
+}
+
 async function applyDismissals(
   octokit: Octokit,
   ref: PullRef,
   findings: readonly Finding[],
   logger: Logger,
   prefetchedResolved?: readonly OpenLoupeFinding[],
+  context?: {
+    readonly workdir?: string;
+    readonly files?: readonly DiffFile[];
+  },
 ): Promise<{ kept: readonly Finding[]; dismissedDropped: number }> {
   if (findings.length === 0) return { kept: findings, dismissedDropped: 0 };
   try {
     const resolved =
       prefetchedResolved ?? (await listResolvedLoupeFindings(octokit, ref));
     if (resolved.length === 0) return { kept: findings, dismissedDropped: 0 };
-    const kept = findings.filter((f) => !isDismissedFinding(f, resolved));
+    const hasFingerprintedDismissal = resolved.some((r) =>
+      Boolean(r.fingerprint),
+    );
+    const fileCache = new Map<string, string | undefined>();
+    const kept = findings.filter((f) => {
+      const fingerprint = hasFingerprintedDismissal
+        ? fingerprintForDismissal(
+            f,
+            context?.workdir,
+            context?.files,
+            fileCache,
+          )
+        : undefined;
+      return !isDismissedFinding(
+        fingerprint ? { ...f, fingerprint } : f,
+        resolved,
+      );
+    });
     const dismissedDropped = findings.length - kept.length;
     if (dismissedDropped > 0) {
       logger.info("Suppressed findings a human already resolved", {
@@ -988,12 +1055,17 @@ export async function publishReview(
   // filter runs first: a finding a human already resolved should not even
   // compete for a comment slot.
   const baseDiagnostics = opts?.diagnostics ?? produced.diagnostics;
+  const effectiveWorkdir = opts?.workdir ?? produced.workdir;
   const { kept: afterDismissal, dismissedDropped } = await applyDismissals(
     octokit,
     ref,
     opts?.inline ?? produced.inline,
     logger,
     opts?.prefetchedResolved,
+    {
+      ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
+      ...(produced.files ? { files: produced.files } : {}),
+    },
   );
   const { inline, overflow } = applyCommentCap(
     afterDismissal,
@@ -1043,6 +1115,9 @@ export async function publishReview(
       priorComments: opts?.priorComments,
       diagnostics,
       deferSummary: opts?.deferSummary,
+      ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
+      ...(produced.files ? { files: produced.files } : {}),
+      ...(opts?.onPublishMeta ? { onPublishMeta: opts.onPublishMeta } : {}),
     },
   );
 }
@@ -2202,9 +2277,24 @@ async function produceReviewCore(input: {
       prefetchedResolved.length > 0 &&
       inline.length > 0
     ) {
-      const remaining = inline.filter(
-        (f) => !isDismissedFinding(f, prefetchedResolved),
+      const hasFingerprintedDismissal = prefetchedResolved.some((r) =>
+        Boolean(r.fingerprint),
       );
+      const fpFileCache = new Map<string, string | undefined>();
+      const remaining = inline.filter((f) => {
+        const fingerprint = hasFingerprintedDismissal
+          ? fingerprintForDismissal(
+              f,
+              checkoutValid ? req.workdir : undefined,
+              scopedFiles,
+              fpFileCache,
+            )
+          : undefined;
+        return !isDismissedFinding(
+          fingerprint ? { ...f, fingerprint } : f,
+          prefetchedResolved,
+        );
+      });
       preVerifyDismissed = inline.length - remaining.length;
       if (preVerifyDismissed > 0) {
         logger.info(
@@ -2319,6 +2409,7 @@ async function produceReviewCore(input: {
       ...(repoCallSites ? { callSites: repoCallSites } : {}),
       ...(rawHotspots.length > 0 ? { hotspots: rawHotspots } : {}),
       ...(blastRadius ? { blastRadius } : {}),
+      ...(checkoutValid ? { workdir: req.workdir } : {}),
     };
 
     logger.info("Review produced", {

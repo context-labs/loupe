@@ -1,9 +1,17 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import type { Octokit } from "@octokit/rest";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  computeFindingFingerprint,
+  extractCodeContext,
+  findingFingerprintMarker,
   formatThreadsText,
   listLoupeThreads,
+  parseFindingFingerprint,
   parseLoupeThreadComment,
 } from "../src/index";
 
@@ -19,6 +27,7 @@ type MockThreadNode = {
   isOutdated?: boolean;
   comments: {
     nodes: Array<{
+      databaseId?: number | null;
       body: string;
       url: string;
       createdAt?: string | null;
@@ -559,5 +568,145 @@ describe("formatThreadsText", () => {
       "[RESOLVED] [OUTDATED] 🟡 warning db/001.sql (migrations)",
     );
     expect(out).not.toContain("\u2014");
+  });
+});
+
+describe("stable code-context fingerprint (loupe:fp)", () => {
+  it("survives a >15-line shift when lines are inserted above the defect in the same file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-fp-shift-"));
+    try {
+      const targetLines = [
+        "export async function processPayment(orderId: string, amount: number) {",
+        "  const existing = await db.findOrder(orderId);",
+        "  if (!existing) throw new Error('missing');",
+        "  await ledger.debit(existing.accountId, amount);",
+        "  return existing.id;",
+        "}",
+      ];
+      const beforeContent = targetLines.join("\n");
+      const beforePath = join(dir, "src/billing.ts");
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(beforePath, beforeContent);
+
+      const fpBefore = computeFindingFingerprint({
+        path: "src/billing.ts",
+        line: 4,
+        fileContent: beforeContent,
+      });
+
+      // Insert 25 lines above processPayment: line 4 shifts to line 29 (>15 lines).
+      const padding = Array.from(
+        { length: 25 },
+        (_, i) => `const pad${i} = ${i};`,
+      );
+      const afterContent = [...padding, ...targetLines].join("\n");
+      writeFileSync(beforePath, afterContent);
+
+      const fpAfter = computeFindingFingerprint({
+        path: "src/billing.ts",
+        line: 29,
+        fileContent: afterContent,
+      });
+
+      expect(fpAfter).toBe(fpBefore);
+      expect(fpBefore).toMatch(/^[0-9a-f]{16}$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never depends on severity, title, or body wording", () => {
+    const authContent = [
+      "export function verifyToken(header: string) {",
+      "  const token = header.replace('Bearer ', '');",
+      "  return jwt.decode(token);",
+      "}",
+    ].join("\n");
+
+    // Compute with the same code location: fingerprint inputs exclude severity, title, and body.
+    const ctx = extractCodeContext({
+      line: 3,
+      fileContent: authContent,
+    });
+    expect(ctx.enclosingSymbol).toBe("verifyToken");
+    expect(ctx.snippet).toContain("jwt.decode(token)");
+
+    const fp1 = computeFindingFingerprint({
+      path: "./src/auth.ts",
+      line: 3,
+      fileContent: authContent,
+    });
+    const fp2 = computeFindingFingerprint({
+      path: "src/auth.ts",
+      line: 3,
+      fileContent: authContent,
+    });
+    expect(fp1).toBe(fp2);
+    expect(fp1).toBeDefined();
+    expect(parseFindingFingerprint(findingFingerprintMarker(fp1 ?? ""))).toBe(
+      fp1,
+    );
+  });
+
+  it("strips loupe:fp markers in parseLoupeThreadComment and exposes rootCommentId + fingerprint in listLoupeThreads", async () => {
+    const fp = "abcdef012345";
+    const body = [
+      "#### 🟡 Unbounded retry loop",
+      "<sub>**Warning** · `code`</sub>",
+      "",
+      "Add a retry cap.",
+      "",
+      `<!-- loupe:fp:${fp} -->`,
+      "<!-- loupe:fid:999988887777 -->",
+      `<!-- loupe:code sha=${SHA} -->`,
+    ].join("\n");
+
+    const parsed = parseLoupeThreadComment(body);
+    expect(parsed.body).toBe("Add a retry cap.");
+    expect(parsed.body).not.toContain("loupe:fp:");
+    expect(parsed.body).not.toContain("loupe:fid:");
+
+    const { octokit } = makeMockOctokit([
+      {
+        hasNextPage: false,
+        endCursor: null,
+        nodes: [
+          {
+            id: "PRRT_FP",
+            path: "src/retry.ts",
+            line: 20,
+            originalLine: 20,
+            isResolved: false,
+            isOutdated: false,
+            comments: {
+              nodes: [
+                {
+                  databaseId: 777,
+                  body,
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r777",
+                  createdAt: "2026-12-09T00:00:00Z",
+                  author: { __typename: "Bot", login: "github-actions" },
+                  replyTo: null,
+                },
+                {
+                  databaseId: 778,
+                  body: "Checking this now.",
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r778",
+                  createdAt: "2026-12-09T00:05:00Z",
+                  author: { __typename: "User", login: "alice" },
+                  replyTo: { id: "C_777" },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+
+    const threads = await listLoupeThreads(octokit, REF);
+    expect(threads).toHaveLength(1);
+    expect(threads[0]?.rootCommentId).toBe(777);
+    expect(threads[0]?.fingerprint).toBe(fp);
+    expect(threads[0]?.replies[0]?.id).toBe(778);
   });
 });

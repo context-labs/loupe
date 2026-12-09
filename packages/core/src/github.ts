@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 
 import { retry } from "@octokit/plugin-retry";
 import { throttling } from "@octokit/plugin-throttling";
@@ -11,6 +12,12 @@ import type { Logger } from "@loupe/logger";
 
 import { renderBlastRadiusDrawer, type BlastRadiusDiagram } from "./diagram";
 import type { DiffFile } from "./diff";
+import { bodySimilarity } from "./ensemble";
+import {
+  computeFindingFingerprint,
+  findingFingerprintMarker,
+  parseFindingFingerprint,
+} from "./fingerprint";
 import {
   enrichMarkdownCitations,
   formatAggregateAiAgentPromptDrawer,
@@ -588,7 +595,10 @@ function summaryMarkerPrefix(reviewerName: string | undefined): string {
   return `<!-- loupe:summary:${reviewerName ?? "default"} `;
 }
 const COMBINED_SUMMARY_MARKER = "<!-- loupe:summary:combined -->";
-function makeMarker(reviewerName: string | undefined, sha: string): string {
+export function makeMarker(
+  reviewerName: string | undefined,
+  sha: string,
+): string {
   return `${markerPrefix(reviewerName)}sha=${sha} -->`;
 }
 function makeSummaryMarker(
@@ -627,13 +637,35 @@ async function listIssueComments(octokit: Octokit, ref: PullRef) {
 /** What to do with this reviewer's inline comments from a previous run. */
 export type PriorComments = "resolve" | "delete" | "keep";
 
-/** Prior loupe comments selected for cleanup, captured before the new review posts. */
+/** Snapshot of an open prior Loupe review thread for stateful reconciliation. */
+export type PriorThreadSnapshot = {
+  readonly threadId: string;
+  readonly rootCommentId?: number;
+  readonly path: string;
+  readonly line: number | null;
+  readonly url?: string;
+  readonly body: string;
+  readonly severity?: Severity;
+  readonly title?: string;
+  readonly fingerprint?: string;
+  readonly sha?: string;
+  readonly viewerCanResolve: boolean;
+  readonly hasHumanReplies: boolean;
+  readonly verifiedFixedShas: readonly string[];
+};
+
+/** Prior loupe comments selected for cleanup or reconciliation, captured before the new review posts. */
 type PriorSnapshot = {
   readonly commentIds: readonly number[];
   readonly threadIds: readonly string[];
+  readonly threads: readonly PriorThreadSnapshot[];
 };
 
-const EMPTY_SNAPSHOT: PriorSnapshot = { commentIds: [], threadIds: [] };
+const EMPTY_SNAPSHOT: PriorSnapshot = {
+  commentIds: [],
+  threadIds: [],
+  threads: [],
+};
 
 export type ThreadReply = {
   readonly author: string;
@@ -647,6 +679,8 @@ export type OpenLoupeFinding = {
   readonly body: string;
   readonly sha: string;
   readonly url?: string;
+  /** Stable code-context fingerprint parsed from `<!-- loupe:fp:... -->`, if present. */
+  readonly fingerprint?: string;
   /** Follow-up replies from other participants on this thread (captured on resolved threads). */
   readonly replies?: readonly ThreadReply[];
   /** Login of the actor who resolved the thread (present on human-resolved threads). */
@@ -662,11 +696,13 @@ type ReviewThreadsPage = {
           id: string;
           path: string;
           line: number | null;
+          originalLine?: number | null;
           isResolved: boolean;
           resolvedBy?: { login: string } | null;
           viewerCanResolve: boolean;
           comments: {
             nodes: ReadonlyArray<{
+              databaseId?: number | null;
               body: string;
               url: string;
               author: { login: string } | null;
@@ -689,11 +725,12 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           id
           path
           line
+          originalLine
           isResolved
           resolvedBy { login }
           viewerCanResolve
-          comments(first: 10) {
-            nodes { body url author { login } replyTo { id } }
+          comments(first: 50) {
+            nodes { databaseId body url author { login } replyTo { id } }
           }
         }
       }
@@ -844,6 +881,86 @@ export function dismissalKey(path: string, body: string): string {
   return `${path}\0${normalizeFindingBody(body)}`;
 }
 
+export type DismissalMarker = {
+  readonly actor: string;
+  readonly reason?: string;
+};
+
+const DISMISSAL_MARKER_RE =
+  /<!--\s*loupe:dismissed-by:([A-Za-z0-9_.-]+)(?:\s+reason:([^\r\n]*?))?\s*-->/i;
+
+const VERIFIED_FIXED_RE = /Verified fixed in `([0-9a-f]{7,40})`/gi;
+
+/** Format a structured dismissal marker embedded in Loupe's `@loupe dismiss` confirmation reply. */
+export function formatDismissalMarker(actor: string, reason?: string): string {
+  const cleanActor = actor.replace(/[^A-Za-z0-9_.-]/g, "") || "unknown";
+  const cleanReason = reason
+    ?.replace(/<!--|-->/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+  return cleanReason
+    ? `<!-- loupe:dismissed-by:${cleanActor} reason:${cleanReason} -->`
+    : `<!-- loupe:dismissed-by:${cleanActor} -->`;
+}
+
+/** Parse a `<!-- loupe:dismissed-by:<actor> [reason:...] -->` marker from a comment body. */
+export function parseDismissalMarker(
+  body: string,
+): DismissalMarker | undefined {
+  const match = DISMISSAL_MARKER_RE.exec(body);
+  const actor = match?.[1]?.trim();
+  if (!actor) return undefined;
+  const reason = match?.[2]?.trim() || undefined;
+  return { actor, ...(reason ? { reason } : {}) };
+}
+
+/** Parse severity and title from a Loupe root comment body for reconciliation upgrades. */
+function parseRootSeverityAndTitle(body: string): {
+  readonly severity?: Severity;
+  readonly title?: string;
+} {
+  const cleaned = body
+    .replace(
+      /\n*\s*<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
+      "",
+    )
+    .replace(/\n*\s*<!-- loupe:(?:fid|fp):[0-9a-f]+ -->\s*/gi, "\n")
+    .trim();
+  const sevMap: Record<string, Severity> = {
+    blocker: "blocker",
+    warning: "warning",
+    nit: "nit",
+  };
+  const emojiMap: Record<string, Severity> = {
+    "🔴": "blocker",
+    "🟡": "warning",
+    "🔵": "nit",
+  };
+  const titled =
+    /^\s*####\s+(?:(🔴|🟡|🔵)\s+)?([^\r\n]+)\r?\n<sub>\*\*([a-z]+)\*\*/i.exec(
+      cleaned,
+    );
+  if (titled) {
+    const severity =
+      sevMap[titled[3]?.toLowerCase() ?? ""] ??
+      (titled[1] ? emojiMap[titled[1]] : undefined);
+    const title = titled[2]?.trim() || undefined;
+    return {
+      ...(severity ? { severity } : {}),
+      ...(title ? { title } : {}),
+    };
+  }
+  const untitled = /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*/i.exec(cleaned);
+  if (untitled) {
+    const severity =
+      sevMap[untitled[2]?.toLowerCase() ?? ""] ??
+      (untitled[1] ? emojiMap[untitled[1]] : undefined);
+    return severity ? { severity } : {};
+  }
+  return {};
+}
+
 /** Shared walker over this PR's loupe-authored review threads, selecting either
  * the resolved or the unresolved ones. */
 async function listLoupeFindingsByResolution(
@@ -869,23 +986,45 @@ async function listLoupeFindingsByResolution(
     const conn = page.repository.pullRequest.reviewThreads;
     for (const thread of conn.nodes) {
       if (!thread || thread.isResolved !== resolved) continue;
-      // Only human-resolved threads count as dismissals. Threads auto-resolved
-      // by loupe's own cleanup (`cleanupPriorComments` / `cleanupStrandedThreads`),
-      // another bot, or an unattributed actor (`resolvedBy == null`) must never
-      // suppress future findings or bias reviewer prompts.
-      const resolvedBy = thread.resolvedBy?.login;
-      if (resolved && !isHumanResolver(resolvedBy, self)) continue;
       const root = thread.comments.nodes[0];
       const authoredBySelf = isSameActor(root?.author?.login, self);
       if (!root || root.replyTo || !authoredBySelf) continue;
+
+      // Only human-resolved threads OR threads resolved via an authorized
+      // `@loupe dismiss` command count as dismissals. An authorized dismissal
+      // is verified strictly by requiring Loupe's own actor login on the reply
+      // carrying `<!-- loupe:dismissed-by:<actor> -->` so an untrusted user
+      // cannot spoof the marker in a plain comment.
+      const directResolver = thread.resolvedBy?.login;
+      let effectiveResolvedBy: string | undefined;
+      let commandDismissReason: string | undefined;
+      if (resolved) {
+        if (isHumanResolver(directResolver, self)) {
+          effectiveResolvedBy = directResolver ?? undefined;
+        } else {
+          for (const c of thread.comments.nodes.slice(1)) {
+            if (!c || !isSameActor(c.author?.login, self)) continue;
+            const parsed = parseDismissalMarker(c.body);
+            if (parsed && isHumanResolver(parsed.actor, self)) {
+              effectiveResolvedBy = parsed.actor;
+              commandDismissReason = parsed.reason;
+              break;
+            }
+          }
+        }
+        if (!effectiveResolvedBy) continue;
+      }
+
       const marker = parseFindingMarker(root.body);
       if (!marker) continue;
       if (reviewers && !reviewers.has(marker.reviewer)) continue;
+      const fingerprint = parseFindingFingerprint(root.body);
       const body = root.body
         .replace(
           /\n\n<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
           "",
         )
+        .replace(/\n*\s*<!-- loupe:(?:fid|fp):[0-9a-f]+ -->\s*/gi, "")
         .trim();
       const replies: ThreadReply[] = [];
       for (const c of thread.comments.nodes.slice(1)) {
@@ -895,15 +1034,30 @@ async function listLoupeFindingsByResolution(
         const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
         if (text) replies.push({ author, body: text });
       }
+      if (
+        commandDismissReason &&
+        !replies.some((r) =>
+          r.body.toLowerCase().includes(commandDismissReason.toLowerCase()),
+        )
+      ) {
+        replies.push({
+          author: effectiveResolvedBy ?? "reviewer",
+          body: commandDismissReason,
+        });
+      }
+      const threadLine = thread.line ?? thread.originalLine ?? null;
       findings.push({
         reviewer: marker.reviewer,
         path: thread.path,
-        ...(thread.line === null ? {} : { line: thread.line }),
+        ...(threadLine === null ? {} : { line: threadLine }),
         body,
         sha: marker.sha,
         ...(root.url ? { url: root.url } : {}),
+        ...(fingerprint ? { fingerprint } : {}),
         ...(replies.length > 0 ? { replies } : {}),
-        ...(resolved && resolvedBy ? { resolvedBy } : {}),
+        ...(resolved && effectiveResolvedBy
+          ? { resolvedBy: effectiveResolvedBy }
+          : {}),
       });
     }
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
@@ -942,14 +1096,83 @@ mutation LoupeResolveThread($threadId: ID!) {
   resolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } }
 }`;
 
+/** Post an in-thread reply to an existing pull request review comment. */
+export async function replyToReviewComment(
+  octokit: Octokit,
+  ref: PullRef,
+  rootCommentId: number,
+  body: string,
+): Promise<number> {
+  const { data } = await octokit.pulls.createReplyForReviewComment({
+    owner: ref.owner,
+    repo: ref.repo,
+    pull_number: ref.pull_number,
+    comment_id: rootCommentId,
+    body,
+  });
+  return data.id;
+}
+
+/** Update an existing pull request review comment body in place. */
+export async function updateReviewComment(
+  octokit: Octokit,
+  ref: PullRef,
+  commentId: number,
+  body: string,
+): Promise<void> {
+  await octokit.pulls.updateReviewComment({
+    owner: ref.owner,
+    repo: ref.repo,
+    comment_id: commentId,
+    body,
+  });
+}
+
+/** Resolve a pull request review thread via GraphQL. */
+export async function resolveReviewThread(
+  octokit: Octokit,
+  threadId: string,
+): Promise<void> {
+  await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
+}
+
+/**
+ * Submit a body-only `REQUEST_CHANGES` review for `headSha` (used when an
+ * in-place severity upgrade raises a finding to `blocker`, since editing a
+ * `COMMENT` review comment does not upgrade GitHub's review verdict).
+ * Returns true if `REQUEST_CHANGES` succeeded, false on own-PR 422 rejection.
+ */
+export async function submitRequestChangesReview(
+  octokit: Octokit,
+  ref: PullRef,
+  headSha: string,
+  body: string,
+  logger: Logger,
+): Promise<boolean> {
+  try {
+    await octokit.pulls.createReview({
+      ...ref,
+      commit_id: headSha,
+      body,
+      event: "REQUEST_CHANGES",
+      comments: [],
+    });
+    return true;
+  } catch (err) {
+    if (!isOwnPullRequestRejection(err)) throw err;
+    logger.warn(
+      "cannot request changes on own pull request; blocker upgrade stays visible in the comment",
+    );
+    return false;
+  }
+}
+
 /**
  * Take a point-in-time snapshot of this reviewer's prior comments eligible for
- * cleanup, so re-reviews replace rather than duplicate. Only comments posted
- * under loupe's own login with this reviewer's marker qualify; a human quoting
- * the marker is left alone. `scope` selects which paths are eligible:
- * `undefined` = every such comment, otherwise only those paths. Runs BEFORE
- * the new review posts so the snapshot can never include the replacements.
- * Best-effort: a failed lookup selects nothing and warns.
+ * cleanup or stateful reconciliation. Only comments posted under loupe's own
+ * login with this reviewer's marker qualify; a human quoting the marker is left
+ * alone. Runs BEFORE the new review posts so the snapshot can never include
+ * newly posted threads. Best-effort: a failed lookup selects nothing and warns.
  */
 async function snapshotPriorComments(
   octokit: Octokit,
@@ -984,9 +1207,11 @@ async function snapshotPriorComments(
           )
           .map((c) => c.id),
         threadIds: [],
+        threads: [],
       };
     }
     const threadIds: string[] = [];
+    const threads: PriorThreadSnapshot[] = [];
     let after: string | null = null;
     let pages = 0;
     do {
@@ -1007,6 +1232,40 @@ async function snapshotPriorComments(
           continue;
         }
         if (!root.body.includes(prefix)) continue;
+
+        const parsedHeader = parseRootSeverityAndTitle(root.body);
+        const fingerprint = parseFindingFingerprint(root.body);
+        const marker = parseFindingMarker(root.body);
+        let hasHumanReplies = false;
+        const verifiedFixedShas: string[] = [];
+        for (const reply of t.comments.nodes.slice(1)) {
+          if (!reply) continue;
+          if (isSameActor(reply.author?.login, self)) {
+            for (const m of reply.body.matchAll(VERIFIED_FIXED_RE)) {
+              if (m[1]) verifiedFixedShas.push(m[1].toLowerCase());
+            }
+          } else if (reply.body.trim().length > 0) {
+            hasHumanReplies = true;
+          }
+        }
+        const snap: PriorThreadSnapshot = {
+          threadId: t.id,
+          ...(typeof root.databaseId === "number"
+            ? { rootCommentId: root.databaseId }
+            : {}),
+          path: t.path,
+          line: t.line ?? t.originalLine ?? null,
+          ...(root.url ? { url: root.url } : {}),
+          body: root.body,
+          ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
+          ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
+          ...(fingerprint ? { fingerprint } : {}),
+          ...(marker?.sha ? { sha: marker.sha } : {}),
+          viewerCanResolve: t.viewerCanResolve,
+          hasHumanReplies,
+          verifiedFixedShas,
+        };
+        threads.push(snap);
         if (!t.viewerCanResolve) {
           logger.warn("Cannot resolve a prior loupe thread; leaving it open", {
             thread: t.id,
@@ -1018,7 +1277,7 @@ async function snapshotPriorComments(
       }
       after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
     } while (after && ++pages < MAX_PAGES);
-    return { commentIds: [], threadIds };
+    return { commentIds: [], threadIds, threads };
   } catch (err) {
     logger.warn(
       "Could not look up prior loupe comments; leaving them in place",
@@ -1028,6 +1287,208 @@ async function snapshotPriorComments(
     );
     return EMPTY_SNAPSHOT;
   }
+}
+
+export type KeptPriorThread = {
+  readonly finding: Finding;
+  readonly prior: PriorThreadSnapshot;
+  readonly shouldUpdateInPlace: boolean;
+  readonly upgradedToBlocker: boolean;
+};
+
+export type VerifiedFixedThread = {
+  readonly prior: PriorThreadSnapshot;
+  readonly shouldReplyVerifiedFixed: boolean;
+};
+
+export type ReconciliationPlan = {
+  /** New findings with no matching open prior thread (post as new inline review comments). */
+  readonly toPost: readonly Finding[];
+  /** Existing open prior threads matched by a still-unfixed finding (keep open; optionally edit in place). */
+  readonly kept: readonly KeptPriorThread[];
+  /** Unmatched prior open threads on reassessed files that still exist at HEAD (reply verified-fixed + resolve). */
+  readonly toVerifyFixedAndResolve: readonly VerifiedFixedThread[];
+  /** Unmatched prior open threads whose files vanished from HEAD (resolve without verified-fixed reply). */
+  readonly toResolveStranded: readonly PriorThreadSnapshot[];
+  /** True if any matched thread upgraded severity to blocker (requiring a REQUEST_CHANGES review). */
+  readonly upgradedToBlocker: boolean;
+};
+
+const RECONCILE_LINE_PROXIMITY = 15;
+const RECONCILE_BODY_SIMILARITY = 0.45;
+const RECONCILE_MEANINGFUL_CHANGE_SIMILARITY = 0.9;
+
+function shouldUpdateMatchedThread(
+  finding: Finding,
+  prior: PriorThreadSnapshot,
+): { readonly shouldUpdate: boolean; readonly upgradedToBlocker: boolean } {
+  const severityUpgraded =
+    prior.severity !== undefined &&
+    severityRank(finding.severity) < severityRank(prior.severity);
+  const upgradedToBlocker =
+    finding.severity === "blocker" && prior.severity !== "blocker";
+
+  if (prior.rootCommentId === undefined) {
+    return { shouldUpdate: false, upgradedToBlocker };
+  }
+  if (severityUpgraded) {
+    return { shouldUpdate: true, upgradedToBlocker };
+  }
+  if (
+    finding.suggestion !== undefined &&
+    !prior.body.includes(finding.suggestion.trim())
+  ) {
+    return { shouldUpdate: true, upgradedToBlocker };
+  }
+  if (
+    finding.proof !== undefined &&
+    !prior.body.includes("<summary>Verified repro")
+  ) {
+    return { shouldUpdate: true, upgradedToBlocker };
+  }
+  const newNorm = normalizeFindingBody(finding.body);
+  const oldNorm = normalizeFindingBody(prior.body);
+  if (
+    newNorm.length > 0 &&
+    oldNorm.length > 0 &&
+    bodySimilarity(newNorm, oldNorm) < RECONCILE_MEANINGFUL_CHANGE_SIMILARITY
+  ) {
+    return { shouldUpdate: true, upgradedToBlocker };
+  }
+  if (
+    finding.title &&
+    prior.title &&
+    finding.title.trim() !== prior.title.trim()
+  ) {
+    return { shouldUpdate: true, upgradedToBlocker };
+  }
+  return { shouldUpdate: false, upgradedToBlocker };
+}
+
+/**
+ * Pure stateful reconciliation planner between new inline findings and open
+ * prior Loupe threads on reassessed paths.
+ */
+export function reconcilePriorThreads(input: {
+  readonly inline: readonly Finding[];
+  readonly fingerprints: ReadonlyMap<Finding, string>;
+  readonly priorThreads: readonly PriorThreadSnapshot[];
+  readonly headSha: string;
+  readonly headPaths?: ReadonlySet<string>;
+}): ReconciliationPlan {
+  const { inline, fingerprints, priorThreads, headSha, headPaths } = input;
+  const shortSha = headSha.slice(0, 7).toLowerCase();
+  const claimedThreadIds = new Set<string>();
+  const matchedByFinding = new Map<Finding, PriorThreadSnapshot>();
+
+  const claimThread = (finding: Finding, prior: PriorThreadSnapshot): void => {
+    claimedThreadIds.add(prior.threadId);
+    matchedByFinding.set(finding, prior);
+  };
+
+  // Pass 1: exact stable code-context fingerprint match (survives >15-line shifts and severity/wording changes).
+  for (const finding of inline) {
+    const fp = fingerprints.get(finding);
+    if (!fp) continue;
+    const match = priorThreads.find(
+      (t) =>
+        !claimedThreadIds.has(t.threadId) &&
+        t.path === finding.path &&
+        t.fingerprint === fp,
+    );
+    if (match) claimThread(finding, match);
+  }
+
+  // Pass 2: exact normalized body match on the same path.
+  for (const finding of inline) {
+    if (matchedByFinding.has(finding)) continue;
+    const key = dismissalKey(finding.path, finding.body);
+    const match = priorThreads.find(
+      (t) =>
+        !claimedThreadIds.has(t.threadId) &&
+        dismissalKey(t.path, t.body) === key,
+    );
+    if (match) claimThread(finding, match);
+  }
+
+  // Pass 3: same path + line proximity (<= 15) + body/title trigram similarity (>= 0.45).
+  for (const finding of inline) {
+    if (matchedByFinding.has(finding)) continue;
+    const newNorm = normalizeFindingBody(finding.body);
+    const newTitle = finding.title?.trim().toLowerCase() ?? "";
+    let best: { prior: PriorThreadSnapshot; score: number } | undefined;
+    for (const t of priorThreads) {
+      if (claimedThreadIds.has(t.threadId) || t.path !== finding.path) continue;
+      if (
+        t.line !== null &&
+        Math.abs(finding.line - t.line) > RECONCILE_LINE_PROXIMITY
+      ) {
+        continue;
+      }
+      const oldNorm = normalizeFindingBody(t.body);
+      const bodySim =
+        newNorm.length >= 3 && oldNorm.length >= 3
+          ? bodySimilarity(newNorm, oldNorm)
+          : 0;
+      const oldTitle = t.title?.trim().toLowerCase() ?? "";
+      const titleSim =
+        newTitle.length >= 3 && oldTitle.length >= 3
+          ? bodySimilarity(newTitle, oldTitle)
+          : 0;
+      const score = Math.max(bodySim, titleSim);
+      if (score >= RECONCILE_BODY_SIMILARITY && (!best || score > best.score)) {
+        best = { prior: t, score };
+      }
+    }
+    if (best) claimThread(finding, best.prior);
+  }
+
+  const toPost: Finding[] = [];
+  const kept: KeptPriorThread[] = [];
+  let upgradedToBlocker = false;
+  for (const finding of inline) {
+    const prior = matchedByFinding.get(finding);
+    if (!prior) {
+      toPost.push(finding);
+      continue;
+    }
+    const update = shouldUpdateMatchedThread(finding, prior);
+    if (update.upgradedToBlocker) upgradedToBlocker = true;
+    kept.push({
+      finding,
+      prior,
+      shouldUpdateInPlace: update.shouldUpdate,
+      upgradedToBlocker: update.upgradedToBlocker,
+    });
+  }
+
+  const toVerifyFixedAndResolve: VerifiedFixedThread[] = [];
+  const toResolveStranded: PriorThreadSnapshot[] = [];
+  for (const t of priorThreads) {
+    if (claimedThreadIds.has(t.threadId)) continue;
+    if (!t.viewerCanResolve) continue;
+    const fileStillAtHead = !headPaths || headPaths.has(t.path);
+    if (fileStillAtHead) {
+      const alreadyReplied = t.verifiedFixedShas.some(
+        (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
+      );
+      toVerifyFixedAndResolve.push({
+        prior: t,
+        shouldReplyVerifiedFixed:
+          t.rootCommentId !== undefined && !alreadyReplied,
+      });
+    } else {
+      toResolveStranded.push(t);
+    }
+  }
+
+  return {
+    toPost,
+    kept,
+    toVerifyFixedAndResolve,
+    toResolveStranded,
+    upgradedToBlocker,
+  };
 }
 
 /**
@@ -1126,6 +1587,8 @@ export type FormatInlineCommentOptions = {
   readonly ref?: PullRef;
   readonly headSha?: string;
   readonly knownPaths?: readonly string[];
+  /** Hidden stable code-context fingerprint marker (never hashes severity, title, or prose body). */
+  readonly fp?: string;
   /** Hidden deterministic finding-id marker placed right before the final sha tag for collision-proof URL matching. */
   readonly fid?: string;
   readonly includeAiPrompt?: boolean;
@@ -1241,7 +1704,10 @@ export function formatInlineComment(
     ? `#### ${emoji} ${cleanTitle}\n<sub>**${label}**${reviewerChip}${diffLink}</sub>`
     : `${emoji} **${label}**${reviewerChip}`;
   const minimalHeader = `${emoji} **${label}**`;
-  const footer = `\n\n${opts?.fid ? `${opts.fid}\n` : ""}${tag}`;
+  const fpLine = opts?.fp
+    ? `${opts.fp.startsWith("<!--") ? opts.fp : findingFingerprintMarker(opts.fp)}\n`
+    : "";
+  const footer = `\n\n${fpLine}${opts?.fid ? `${opts.fid}\n` : ""}${tag}`;
 
   const assembleWithHeader = (
     headerPart: string,
@@ -1376,7 +1842,63 @@ export type ReviewDiagnostics = {
    * otherwise, so the summary can flag the review as degraded.
    */
   readonly degradedLegs: readonly string[];
+  /** Optional wall-clock runtime of this reviewer in milliseconds. */
+  readonly durationMs?: number;
+  /** Optional token and cache usage metadata for Run details. */
+  readonly usage?: {
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+    readonly cacheReadTokens?: number;
+    readonly cacheWriteTokens?: number;
+  };
 };
+
+function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return secs === 60 ? `${mins + 1}m 0s` : `${mins}m ${secs}s`;
+}
+
+function formatTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count < 0) return "0";
+  if (count < 1000) return String(Math.round(count));
+  if (count < 1_000_000) return `${(count / 1000).toFixed(1)}k`;
+  return `${(count / 1_000_000).toFixed(2)}M`;
+}
+
+function formatRunMetrics(d: ReviewDiagnostics): string | undefined {
+  const parts: string[] = [];
+  if (d.durationMs !== undefined) {
+    parts.push(formatDurationCompact(d.durationMs));
+  }
+  if (d.usage) {
+    const tokenParts: string[] = [];
+    if (d.usage.inputTokens !== undefined) {
+      tokenParts.push(`${formatTokenCount(d.usage.inputTokens)} in`);
+    }
+    if (d.usage.outputTokens !== undefined) {
+      tokenParts.push(`${formatTokenCount(d.usage.outputTokens)} out`);
+    }
+    if (d.usage.cacheReadTokens !== undefined && d.usage.cacheReadTokens > 0) {
+      tokenParts.push(
+        `${formatTokenCount(d.usage.cacheReadTokens)} cache read`,
+      );
+    }
+    if (
+      d.usage.cacheWriteTokens !== undefined &&
+      d.usage.cacheWriteTokens > 0
+    ) {
+      tokenParts.push(
+        `${formatTokenCount(d.usage.cacheWriteTokens)} cache write`,
+      );
+    }
+    if (tokenParts.length > 0) parts.push(tokenParts.join(" / "));
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
 
 /** True when the run lost or skipped something the reader should know about. */
 export function isDegraded(d: ReviewDiagnostics): boolean {
@@ -1450,6 +1972,10 @@ function renderDiagnostics(
       `- **Ensemble:** ⚠️ degraded (${d.degradedLegs.length} model(s) failed and dropped: ${d.degradedLegs.join(", ")})`,
     );
   }
+  const metrics = formatRunMetrics(d);
+  if (metrics) {
+    rows.push(`- **Runtime:** ${metrics}`);
+  }
   const sections: string[] = [];
   if (checked.length > 0) {
     sections.push(
@@ -1481,6 +2007,8 @@ function renderCompactMetaLine(
     bits.push(`Scope: ${d.incremental}`);
     const filtered = filteredDiagnosticItems(d);
     if (filtered.length > 0) bits.push(`Filtered: ${filtered.join(", ")}`);
+    const metrics = formatRunMetrics(d);
+    if (metrics) bits.push(`Runtime: ${metrics}`);
   }
   bits.push(`Commit: ${commitLink}`);
   return `<sub>${bits.join(" · ")}</sub>`;
@@ -2943,9 +3471,11 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         .join("\n\n")}`,
     );
   }
-  if (inline.length > 0) {
+  // In combined multi-reviewer summaries, the top-level "Findings to address"
+  // Triage Cockpit is the single findings table; omit redundant per-reviewer tables.
+  if (!combined && inline.length > 0) {
     parts.push(renderFindingsTable(inline, ref, headSha, inlineUrls));
-    if (!combined && batchableSuggestions >= 2) {
+    if (batchableSuggestions >= 2) {
       parts.push(
         `<sub>💡 ${batchableSuggestions} committable suggestions can be applied together via <strong>Add suggestion to batch</strong> in Files changed.</sub>`,
       );
@@ -3101,12 +3631,28 @@ export async function cleanupStrandedThreads(
   await cleanupPriorComments(octokit, ref, snapshot, logger);
 }
 
+export type PostedInlineComment = {
+  readonly finding: Finding;
+  readonly commentId?: number;
+  readonly url?: string;
+  readonly fingerprint?: string;
+  readonly fid?: string;
+  readonly keptExisting?: boolean;
+};
+
+export type PostReviewPublishMeta = {
+  readonly postedComments: readonly PostedInlineComment[];
+  readonly requestedChanges: boolean;
+};
+
 /**
  * Post inline findings as an empty-body review and create or update this
  * reviewer's persistent issue-comment summary. Uses REQUEST_CHANGES when any
- * finding is a blocker, otherwise COMMENT — never APPROVE (a bot shouldn't be a
- * required approver). Prior inline comments are cleared before replacements are
- * posted; off-diff findings remain in the summary.
+ * finding is a blocker, otherwise COMMENT (never APPROVE). Under the default
+ * `resolve` policy, prior open threads on reassessed paths are reconciled
+ * statefully: matching unfixed threads stay open (preserving human replies,
+ * editing in place on severity/body upgrades) and fixed threads receive a
+ * `Verified fixed` reply before resolving.
  */
 export type PostReviewOptions = {
   readonly reviewerName?: string;
@@ -3119,8 +3665,8 @@ export type PostReviewOptions = {
   readonly refreshPaths?: ReadonlySet<string>;
   /**
    * Paths that exist at head (the full PR file list). A prior thread anchored
-   * at any other path is stranded — its file was renamed or deleted — and is
-   * swept regardless of scope.
+   * at any other path is stranded (file renamed or deleted) and is swept
+   * regardless of scope.
    */
   readonly headPaths?: ReadonlySet<string>;
   /** Files in scope, for the stat line. */
@@ -3139,6 +3685,12 @@ export type PostReviewOptions = {
   readonly resolvedCount?: number;
   /** Optional deterministic blast-radius Mermaid diagram when the reviewer did not emit one. */
   readonly blastRadius?: BlastRadiusDiagram;
+  /** Working directory for reading HEAD files to compute stable code-context fingerprints. */
+  readonly workdir?: string;
+  /** PR diff files (fallback code context for fingerprints when workdir is absent). */
+  readonly files?: readonly DiffFile[];
+  /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
+  readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
 };
 
 function priorReviewerSection(
@@ -3395,6 +3947,29 @@ export function isOwnPullRequestRejection(err: unknown): boolean {
   );
 }
 
+function readHeadFileSafely(
+  workdir: string,
+  relPath: string,
+  cache: Map<string, string | undefined>,
+): string | undefined {
+  if (cache.has(relPath)) return cache.get(relPath);
+  const absRoot = resolve(workdir);
+  const absTarget = resolve(absRoot, relPath);
+  const rel = relative(absRoot, absTarget);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    cache.set(relPath, undefined);
+    return undefined;
+  }
+  try {
+    const content = readFileSync(absTarget, "utf8");
+    cache.set(relPath, content);
+    return content;
+  } catch {
+    cache.set(relPath, undefined);
+    return undefined;
+  }
+}
+
 export async function postReview(
   octokit: Octokit,
   ref: PullRef,
@@ -3404,11 +3979,12 @@ export async function postReview(
   logger: Logger,
   opts: PostReviewOptions,
 ): Promise<string> {
-  // Snapshot first, post second, clean up last: a failed post must never leave
-  // the PR with its old comments gone and no replacement.
-  // Snapshot first, post second, clean up last: a failed post must never leave
-  // the PR with its old comments gone and no replacement. An empty refresh set
-  // means "clean up nothing" (unknown history) — skip the lookup entirely.
+  const policy = opts.priorComments ?? "resolve";
+
+  // Snapshot first, reconcile/post second, clean up fixed/stale threads last:
+  // a failed post must never leave the PR with its old comments gone and no
+  // replacement. An empty refresh set means "clean up nothing" (unknown
+  // history) so skip the lookup entirely.
   const prior =
     opts.refreshPaths?.size === 0
       ? EMPTY_SNAPSHOT
@@ -3416,16 +3992,52 @@ export async function postReview(
           octokit,
           ref,
           opts.reviewerName,
-          opts.priorComments ?? "resolve",
+          policy,
           logger,
           scopeFor(opts.refreshPaths, opts.headPaths),
         );
 
-  const hasBlocker = [
-    ...inline,
-    ...(opts.overflow ?? []),
-    ...review.concerns,
-  ].some((f) => f.severity === "blocker");
+  const patchByPath = new Map<string, string>();
+  for (const file of opts.files ?? []) {
+    if (file.patch) patchByPath.set(file.path, file.patch);
+  }
+  const fileContentCache = new Map<string, string | undefined>();
+  const fingerprints = new Map<Finding, string>();
+  for (const f of inline) {
+    const fileContent = opts.workdir
+      ? readHeadFileSafely(opts.workdir, f.path, fileContentCache)
+      : undefined;
+    const fp = computeFindingFingerprint({
+      path: f.path,
+      line: f.line,
+      startLine: f.startLine,
+      ...(fileContent !== undefined ? { fileContent } : {}),
+      ...(patchByPath.has(f.path)
+        ? { diffPatch: patchByPath.get(f.path) }
+        : {}),
+    });
+    if (fp) fingerprints.set(f, fp);
+  }
+
+  const reconciliation =
+    policy === "resolve"
+      ? reconcilePriorThreads({
+          inline,
+          fingerprints,
+          priorThreads: prior.threads,
+          headSha: opts.headSha,
+          ...(opts.headPaths ? { headPaths: opts.headPaths } : {}),
+        })
+      : undefined;
+
+  const toPost = reconciliation ? reconciliation.toPost : inline;
+  const overflow = opts.overflow ?? [];
+  const hasBlocker = [...inline, ...overflow, ...review.concerns].some(
+    (f) => f.severity === "blocker",
+  );
+  const hasUnanchoredBlocker = [...overflow, ...review.concerns].some(
+    (f) => f.severity === "blocker",
+  );
   const title = opts.reviewerName
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
@@ -3433,7 +4045,6 @@ export async function postReview(
   const summaryTag = makeSummaryMarker(opts.reviewerName, opts.headSha);
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
   const degraded = opts.diagnostics ? isDegraded(opts.diagnostics) : false;
-  const overflow = opts.overflow ?? [];
   const verdict = verdictLabel(inline, review, degraded, overflow);
   const scope = scopeLabel(opts.fileCount);
   const stats = statLine(inline, review, opts.fileCount, degraded, overflow);
@@ -3448,13 +4059,75 @@ export async function postReview(
   ];
 
   const inlineUrls = new Map<Finding, string>();
-  if (inline.length > 0 || hasBlocker) {
-    const submitted = inline.map((f, index) => {
+  const inlineCommentIds = new Map<Finding, number>();
+  const inlineFids = new Map<Finding, string>();
+  const keptFindings = new Set<Finding>();
+  let requestedChanges = false;
+
+  // Apply in-place updates for kept open threads whose severity/body/suggestion improved.
+  if (reconciliation) {
+    for (const [i, entry] of reconciliation.kept.entries()) {
+      keptFindings.add(entry.finding);
+      if (entry.prior.url) inlineUrls.set(entry.finding, entry.prior.url);
+      if (entry.prior.rootCommentId !== undefined) {
+        inlineCommentIds.set(entry.finding, entry.prior.rootCommentId);
+      }
+      if (
+        entry.shouldUpdateInPlace &&
+        entry.prior.rootCommentId !== undefined &&
+        typeof octokit.pulls?.updateReviewComment === "function"
+      ) {
+        const fp = fingerprints.get(entry.finding) ?? entry.prior.fingerprint;
+        const fid = findingIdMarker(entry.finding, opts.reviewerName, i);
+        inlineFids.set(entry.finding, fid);
+        const updatedBody = formatInlineComment(
+          entry.finding,
+          opts.reviewerName,
+          tag,
+          {
+            ref,
+            headSha: opts.headSha,
+            knownPaths,
+            ...(fp ? { fp: findingFingerprintMarker(fp) } : {}),
+            fid,
+            includeAiPrompt: true,
+            formatFixCallout: true,
+          },
+        );
+        try {
+          await updateReviewComment(
+            octokit,
+            ref,
+            entry.prior.rootCommentId,
+            updatedBody,
+          );
+        } catch (err) {
+          logger.warn("Could not update an existing loupe thread in place", {
+            comment: entry.prior.rootCommentId,
+            path: entry.finding.path,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  }
+
+  const shouldCreateReview =
+    toPost.length > 0 ||
+    hasUnanchoredBlocker ||
+    Boolean(reconciliation?.upgradedToBlocker) ||
+    (!reconciliation && hasBlocker);
+
+  if (shouldCreateReview) {
+    const submitted = toPost.map((f, index) => {
       const fid = findingIdMarker(f, opts.reviewerName, index);
+      inlineFids.set(f, fid);
+      const fp = fingerprints.get(f);
       const body = formatInlineComment(f, opts.reviewerName, tag, {
         ref,
         headSha: opts.headSha,
         knownPaths,
+        ...(fp ? { fp: findingFingerprintMarker(fp) } : {}),
         fid,
         includeAiPrompt: true,
         formatFixCallout: true,
@@ -3478,7 +4151,7 @@ export async function postReview(
       commit_id: opts.headSha,
       // GitHub requires content when a review has no inline comments. Keep that
       // body visually empty while preserving PR-level blocker verdicts.
-      body: inline.length > 0 ? "" : tag,
+      body: toPost.length > 0 ? "" : tag,
       comments: submitted.map((s) => s.comment),
     };
     let createdReviewId: number | undefined;
@@ -3488,6 +4161,7 @@ export async function postReview(
         event: hasBlocker ? "REQUEST_CHANGES" : "COMMENT",
       });
       createdReviewId = created?.data?.id;
+      if (hasBlocker) requestedChanges = true;
     } catch (err) {
       // GitHub rejects REQUEST_CHANGES (422) when the token's identity authored
       // the PR, e.g. bot-opened promotion PRs reviewed with the same
@@ -3498,19 +4172,22 @@ export async function postReview(
       logger.warn(
         "cannot request changes on own pull request; posting blocker findings as a COMMENT review",
       );
-      const created = await octokit.pulls.createReview({
-        ...reviewPayload,
-        event: "COMMENT",
-      });
-      createdReviewId = created?.data?.id;
+      if (toPost.length > 0) {
+        const created = await octokit.pulls.createReview({
+          ...reviewPayload,
+          event: "COMMENT",
+        });
+        createdReviewId = created?.data?.id;
+      }
     }
 
     if (
-      inline.length > 0 &&
+      toPost.length > 0 &&
       typeof createdReviewId === "number" &&
       typeof octokit.paginate === "function"
     ) {
       type PostedReviewComment = {
+        readonly id?: number;
         readonly path?: string;
         readonly body?: string | null;
         readonly line?: number | null;
@@ -3519,35 +4196,51 @@ export async function postReview(
         readonly pull_request_review_id?: number | null;
         readonly in_reply_to_id?: number | null;
       };
-      const claimedUrls = new Set<string>();
+      const claimedKeys = new Set<string>();
       const matchPostedUrls = (
         posted: readonly PostedReviewComment[],
       ): void => {
-        const seenUrls = new Set<string>(claimedUrls);
+        const seenKeys = new Set<string>(claimedKeys);
         const remaining: PostedReviewComment[] = [];
         for (const c of posted) {
-          if (typeof c.html_url !== "string" || c.html_url.length === 0) {
-            continue;
-          }
-          if (seenUrls.has(c.html_url)) continue;
-          seenUrls.add(c.html_url);
+          const key =
+            typeof c.html_url === "string" && c.html_url.length > 0
+              ? c.html_url
+              : typeof c.id === "number"
+                ? `id:${c.id}`
+                : undefined;
+          if (!key) continue;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
           remaining.push(c);
         }
         const claim = (idx: number, f: Finding): boolean => {
           if (idx < 0) return false;
           const [matched] = remaining.splice(idx, 1);
-          if (matched?.html_url) {
-            claimedUrls.add(matched.html_url);
-            inlineUrls.set(f, matched.html_url);
-            return true;
+          if (!matched) return false;
+          const key =
+            typeof matched.html_url === "string" && matched.html_url.length > 0
+              ? matched.html_url
+              : typeof matched.id === "number"
+                ? `id:${matched.id}`
+                : undefined;
+          if (key) claimedKeys.add(key);
+          if (matched.html_url) inlineUrls.set(f, matched.html_url);
+          if (typeof matched.id === "number") {
+            inlineCommentIds.set(f, matched.id);
           }
-          return false;
+          return Boolean(matched.html_url || typeof matched.id === "number");
         };
 
         // Pass 1: exact hidden fid marker match in the comment footer (immune
         // to GitHub's null-line bug and arbitrary fid text in finding bodies).
         for (const item of submitted) {
-          if (inlineUrls.has(item.finding)) continue;
+          if (
+            inlineUrls.has(item.finding) ||
+            inlineCommentIds.has(item.finding)
+          ) {
+            continue;
+          }
           const idx = remaining.findIndex(
             (c) =>
               c.path === item.finding.path &&
@@ -3559,7 +4252,12 @@ export async function postReview(
 
         // Pass 2: exact body match for comments without fid markers.
         for (const item of submitted) {
-          if (inlineUrls.has(item.finding)) continue;
+          if (
+            inlineUrls.has(item.finding) ||
+            inlineCommentIds.has(item.finding)
+          ) {
+            continue;
+          }
           const idx = remaining.findIndex(
             (c) =>
               c.path === item.finding.path &&
@@ -3573,12 +4271,22 @@ export async function postReview(
         // unambiguous among remaining unmatched findings and comments.
         const unmatchedByLoc = new Map<string, number>();
         for (const item of submitted) {
-          if (inlineUrls.has(item.finding)) continue;
+          if (
+            inlineUrls.has(item.finding) ||
+            inlineCommentIds.has(item.finding)
+          ) {
+            continue;
+          }
           const k = `${item.finding.path}\0${item.finding.line}`;
           unmatchedByLoc.set(k, (unmatchedByLoc.get(k) ?? 0) + 1);
         }
         for (const item of submitted) {
-          if (inlineUrls.has(item.finding)) continue;
+          if (
+            inlineUrls.has(item.finding) ||
+            inlineCommentIds.has(item.finding)
+          ) {
+            continue;
+          }
           const k = `${item.finding.path}\0${item.finding.line}`;
           if ((unmatchedByLoc.get(k) ?? 0) !== 1) continue;
           const matches = remaining
@@ -3614,7 +4322,7 @@ export async function postReview(
       // Fallback to PR-wide review comments filtered by pull_request_review_id
       // if listCommentsForReview threw, was unavailable, or returned partial results.
       if (
-        inlineUrls.size < inline.length &&
+        submitted.some((item) => !inlineUrls.has(item.finding)) &&
         typeof octokit.pulls.listReviewComments === "function"
       ) {
         try {
@@ -3696,6 +4404,83 @@ export async function postReview(
     }
   }
 
-  await cleanupPriorComments(octokit, ref, prior, logger);
+  if (reconciliation) {
+    const shortSha = opts.headSha.slice(0, 7);
+    const verifiedById = new Map(
+      reconciliation.toVerifyFixedAndResolve.map((item) => [
+        item.prior.threadId,
+        item,
+      ]),
+    );
+    const strandedIds = new Set(
+      reconciliation.toResolveStranded.map((t) => t.threadId),
+    );
+    for (const priorThread of prior.threads) {
+      const verified = verifiedById.get(priorThread.threadId);
+      if (verified) {
+        if (
+          verified.shouldReplyVerifiedFixed &&
+          verified.prior.rootCommentId !== undefined &&
+          typeof octokit.pulls?.createReplyForReviewComment === "function"
+        ) {
+          try {
+            await replyToReviewComment(
+              octokit,
+              ref,
+              verified.prior.rootCommentId,
+              `✅ Verified fixed in \`${shortSha}\`.`,
+            );
+          } catch (err) {
+            logger.warn(
+              "Could not post verified-fixed reply on resolved thread",
+              {
+                thread: verified.prior.threadId,
+                comment: verified.prior.rootCommentId,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
+          }
+        }
+        try {
+          await resolveReviewThread(octokit, verified.prior.threadId);
+        } catch (err) {
+          logger.warn("Could not resolve a verified-fixed loupe thread", {
+            thread: verified.prior.threadId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else if (strandedIds.has(priorThread.threadId)) {
+        try {
+          await resolveReviewThread(octokit, priorThread.threadId);
+        } catch (err) {
+          logger.warn("Could not resolve a stranded loupe thread", {
+            thread: priorThread.threadId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  } else {
+    await cleanupPriorComments(octokit, ref, prior, logger);
+  }
+
+  if (opts.onPublishMeta) {
+    const postedComments: PostedInlineComment[] = inline.map((f) => {
+      const commentId = inlineCommentIds.get(f);
+      const url = inlineUrls.get(f);
+      const fp = fingerprints.get(f);
+      const fid = inlineFids.get(f);
+      return {
+        finding: f,
+        ...(commentId !== undefined ? { commentId } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(fp !== undefined ? { fingerprint: fp } : {}),
+        ...(fid !== undefined ? { fid } : {}),
+        ...(keptFindings.has(f) ? { keptExisting: true } : {}),
+      };
+    });
+    opts.onPublishMeta({ postedComments, requestedChanges });
+  }
+
   return summaryBody;
 }

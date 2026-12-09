@@ -402,6 +402,90 @@ export function dedupeFindings(
   });
 }
 
+export type PublishedFindingRecord = {
+  readonly reviewer: string;
+  readonly finding: Finding;
+  readonly commentId?: number;
+  readonly url?: string;
+  readonly fingerprint?: string;
+  readonly fid?: string;
+};
+
+export type StreamingUpgradeAction = {
+  readonly existing: PublishedFindingRecord;
+  readonly upgraded: Finding;
+  readonly reviewer: string;
+  readonly upgradedToBlocker: boolean;
+};
+
+export type StreamingDedupPlan = {
+  readonly inline: Finding[];
+  readonly upgrades: StreamingUpgradeAction[];
+  readonly suppressed: number;
+};
+
+/**
+ * Plan streaming cross-reviewer deduplication with in-place severity upgrade.
+ *
+ * Matches each candidate against findings already confirmed published by
+ * earlier reviewers (by stable fingerprint when present, or by
+ * {@link findingsDedupeMatch}). When a later reviewer raises a strictly higher
+ * severity on an already-published finding whose root comment ID is known, it
+ * schedules an in-place comment edit (and flags `upgradedToBlocker` when
+ * raising to `blocker` so the caller also submits a `REQUEST_CHANGES` review)
+ * instead of silently dropping the escalation or posting a duplicate thread.
+ */
+export function planStreamingDedup(
+  candidate: readonly Finding[],
+  candidateReviewer: string,
+  published: readonly PublishedFindingRecord[],
+  proximity = DEDUPE_PROXIMITY,
+  candidateFingerprints?: ReadonlyMap<Finding, string>,
+): StreamingDedupPlan {
+  const byPath = new Map<string, PublishedFindingRecord[]>();
+  for (const record of published) {
+    const list = byPath.get(record.finding.path);
+    if (list) list.push(record);
+    else byPath.set(record.finding.path, [record]);
+  }
+
+  const inline: Finding[] = [];
+  const upgrades: StreamingUpgradeAction[] = [];
+  let suppressed = 0;
+
+  for (const finding of candidate) {
+    const peers = byPath.get(finding.path);
+    const candidateFp = candidateFingerprints?.get(finding);
+    const match = peers?.find(
+      (existing) =>
+        (candidateFp !== undefined &&
+          existing.fingerprint !== undefined &&
+          candidateFp === existing.fingerprint) ||
+        findingsDedupeMatch(existing.finding, finding, proximity),
+    );
+    if (!match) {
+      inline.push(finding);
+      continue;
+    }
+    suppressed++;
+    if (
+      match.commentId !== undefined &&
+      SEV_RANK[finding.severity] > SEV_RANK[match.finding.severity]
+    ) {
+      upgrades.push({
+        existing: match,
+        upgraded: finding,
+        reviewer: candidateReviewer,
+        upgradedToBlocker:
+          finding.severity === "blocker" &&
+          match.finding.severity !== "blocker",
+      });
+    }
+  }
+
+  return { inline, upgrades, suppressed };
+}
+
 /**
  * Suppress candidate findings that match any finding already published by an
  * earlier reviewer in streaming publication mode. Unlike {@link dedupeFindings},
