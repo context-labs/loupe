@@ -1332,6 +1332,46 @@ describe("piHarness in-process loop", () => {
     ).toContain("File: pr.diff (lines 1-3 of");
   });
 
+  it("caps single-line files in read_file at MAX_READ_BYTES on clean UTF-8 boundaries", async () => {
+    const workdir = makeTempDir("loupe-pi-longline-");
+    writeFileSync(
+      join(workdir, "minified.js"),
+      "x".repeat(1024 * 1024),
+      "utf8",
+    );
+    writeFileSync(
+      join(workdir, "utf8.txt"),
+      `${"🦀".repeat(20_000)}\nsecond line`,
+      "utf8",
+    );
+
+    const tools = createPiTools({
+      workdir,
+      agentic: true,
+      readOnly: true,
+    });
+    const readTool = tools.find((t) => t.name === "read_file");
+    expect(readTool).toBeDefined();
+
+    const minRes = await readTool?.execute("min-1", { path: "minified.js" });
+    expect(minRes?.isError).not.toBe(true);
+    const minText =
+      minRes?.content[0]?.type === "text" ? minRes.content[0].text : "";
+    expect(Buffer.byteLength(minText, "utf8")).toBeLessThan(50 * 1024);
+    expect(minText).toContain("File: minified.js (lines 1-1 of 1)");
+    expect(minText).toContain("[truncated; line 1 exceeded 49152 byte cap]");
+
+    const utf8Res = await readTool?.execute("utf8-1", { path: "utf8.txt" });
+    expect(utf8Res?.isError).not.toBe(true);
+    const utf8Text =
+      utf8Res?.content[0]?.type === "text" ? utf8Res.content[0].text : "";
+    expect(Buffer.byteLength(utf8Text, "utf8")).toBeLessThan(50 * 1024);
+    expect(utf8Text).not.toContain("\uFFFD");
+    expect(utf8Text).toContain(
+      "[truncated; line 1 exceeded 49152 byte cap; 1 line(s) remaining]",
+    );
+  });
+
   it("fails loudly with HarnessError when assistant finishes with empty text", async () => {
     const workdir = makeTempDir("loupe-pi-empty-");
     const events: HarnessTraceEvent[] = [];
