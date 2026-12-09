@@ -3434,7 +3434,30 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
       dismissalKey(minorityFinding.path, untitledMinority),
     );
 
-    // Persisted SummaryFindingRow carries consensus into Triage Cockpit and findings table.
+    // Standalone summary renders consensus badges in its findings table.
+    const standaloneSummary = await postReview(
+      octokit() as never,
+      ref,
+      {
+        summary: "Found two issues.",
+        findings: [agreedFinding, minorityFinding],
+        concerns: [],
+        highlights: [],
+      },
+      [agreedFinding, minorityFinding],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 2,
+      },
+    );
+    expect(standaloneSummary).toContain("`🤝 2/2`");
+    expect(standaloneSummary).toContain("`🔎 1/2 · verified`");
+
+    // Combined mode omits the redundant per-reviewer findings table while
+    // persisting consensus in SummaryFindingRow for the unified Triage Cockpit.
     const api = octokit();
     const section = await postReview(
       api as never,
@@ -3455,8 +3478,7 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
         deferSummary: true,
       },
     );
-    expect(section).toContain("`🤝 2/2`");
-    expect(section).toContain("`🔎 1/2 · verified`");
+    expect(section).not.toContain("| Severity | Location | Finding |");
     const parsedRow = parseSummaryRow(section);
     expect(parsedRow?.findings?.[0]?.consensus).toEqual(
       agreedFinding.consensus,
