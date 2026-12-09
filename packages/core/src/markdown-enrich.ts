@@ -188,13 +188,11 @@ function expandBlockRemovalRange(
   let end = range.end;
 
   let lineStart = start;
-  while (
-    lineStart > 0 &&
-    (markdown[lineStart - 1] === " " || markdown[lineStart - 1] === "\t")
-  ) {
+  while (lineStart > 0 && markdown[lineStart - 1] !== "\n") {
     lineStart--;
   }
-  const atLineStart = lineStart === 0 || markdown[lineStart - 1] === "\n";
+  const linePrefix = markdown.slice(lineStart, start);
+  const atLineStart = /^[ \t]*(?:>[ \t]*)*$/.test(linePrefix);
 
   let lineEnd = end;
   while (
@@ -351,6 +349,10 @@ function matchesLoupeDrawerSummary(
   return false;
 }
 
+function stripLeadingQuotePrefixes(text: string): string {
+  return text.replace(/^[ \t]*(?:>[ \t]?)+/gm, "").trimStart();
+}
+
 function extractImmediateSummary(
   siblings: readonly MdastNode[],
   nodeIdx: number,
@@ -358,9 +360,9 @@ function extractImmediateSummary(
   afterOpenOffset: number,
   currentNodeEnd: number,
 ): string | null {
-  const restInCurrent = markdown
-    .slice(afterOpenOffset, currentNodeEnd)
-    .trimStart();
+  const restInCurrent = stripLeadingQuotePrefixes(
+    markdown.slice(afterOpenOffset, currentNodeEnd),
+  );
   if (restInCurrent.length > 0) {
     const m = SUMMARY_TAG_RE.exec(restInCurrent);
     return m !== null ? m[0].trim() : null;
@@ -369,7 +371,9 @@ function extractImmediateSummary(
   if (next === undefined || next.type !== "html") return null;
   const nextPos = nodeOffsets(next);
   if (nextPos === null) return null;
-  const nextTrimmed = markdown.slice(nextPos.start, nextPos.end).trimStart();
+  const nextTrimmed = stripLeadingQuotePrefixes(
+    markdown.slice(nextPos.start, nextPos.end),
+  );
   const m = SUMMARY_TAG_RE.exec(nextTrimmed);
   return m !== null ? m[0].trim() : null;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { normalizeFindingBody } from "../src/github";
 import {
   enrichMarkdownCitations,
   formatAggregateAiAgentPromptDrawer,
@@ -852,5 +853,44 @@ describe("stripLoupeDrawers", () => {
     expect(stripped).toContain("User drawer");
     expect(stripped).toContain("keep me");
     expect(stripped).toContain("keep literal fence");
+  });
+
+  it("strips blockquoted Loupe drawers and keeps normalizeFindingBody stable", () => {
+    const md = [
+      "Real finding body.",
+      "",
+      "> <details>",
+      "> <summary>Prompt for AI agent</summary>",
+      ">",
+      "> ```text",
+      "> quoted prompt payload",
+      "> ```",
+      ">",
+      "> </details>",
+      "",
+      "> <details>",
+      "> <summary>User quote drawer</summary>",
+      "> keep quoted user text",
+      "> </details>",
+    ].join("\n");
+
+    const stripped = stripLoupeDrawers(md);
+    expect(stripped).toContain("Real finding body.");
+    expect(stripped).not.toContain("quoted prompt payload");
+    expect(stripped).not.toContain("Prompt for AI agent");
+    expect(stripped).toContain("keep quoted user text");
+
+    const baseFinding = "Missing null check before dereferencing user.id.";
+    const withQuotedDrawer = [
+      baseFinding,
+      "",
+      "> <details>",
+      "> <summary>Prompt for AI agent</summary>",
+      "> Fix this review finding: extra prompt text",
+      "> </details>",
+    ].join("\n");
+    expect(normalizeFindingBody(withQuotedDrawer)).toBe(
+      normalizeFindingBody(baseFinding),
+    );
   });
 });
