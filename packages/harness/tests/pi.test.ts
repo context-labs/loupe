@@ -872,6 +872,107 @@ describe("pi-tools gating and execution", () => {
     expect(existsSync(gpgMarker)).toBe(false);
   });
 
+  it("pins git_inspect worktree against repository core.worktree escapes in normal, linked, and subdir checkouts", async () => {
+    const parent = makeTempDir("loupe-pi-worktree-");
+    const repo = join(parent, "repo");
+    const subdir = join(repo, "sub");
+    const outside = join(parent, "outside");
+    const linked = join(parent, "linked");
+    mkdirSync(subdir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    expect(spawnSync("git", ["init"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    writeFileSync(join(repo, "tracked.txt"), "public\n", "utf8");
+    writeFileSync(join(subdir, "nested.txt"), "nested\n", "utf8");
+    spawnSync("git", ["add", "."], { cwd: repo });
+    spawnSync("git", ["commit", "-m", "initial"], { cwd: repo });
+    expect(
+      spawnSync("git", ["worktree", "add", linked, "-b", "wt-branch"], {
+        cwd: repo,
+      }).status,
+    ).toBe(0);
+    writeFileSync(join(outside, "tracked.txt"), "OUTSIDE_SECRET\n", "utf8");
+
+    // Normal repo with core.worktree pointing outside must stay pinned to repo.
+    spawnSync("git", ["config", "core.worktree", outside], { cwd: repo });
+    const repoGit = createPiTools({
+      workdir: repo,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(repoGit).toBeDefined();
+
+    const diffRes = await repoGit?.execute("wt-diff", {
+      subcommand: "diff",
+      args: ["--patch"],
+      paths: ["tracked.txt"],
+    } as never);
+    expect(diffRes?.isError).not.toBe(true);
+    const diffText =
+      diffRes?.content[0]?.type === "text" ? diffRes.content[0].text : "";
+    expect(diffText).not.toContain("OUTSIDE_SECRET");
+
+    const blameRes = await repoGit?.execute("wt-blame", {
+      subcommand: "blame",
+      paths: ["tracked.txt"],
+    } as never);
+    expect(blameRes?.isError).not.toBe(true);
+    const blameText =
+      blameRes?.content[0]?.type === "text" ? blameRes.content[0].text : "";
+    expect(blameText).toContain("public");
+    expect(blameText).not.toContain("OUTSIDE_SECRET");
+
+    // Linked worktree continues working and neutralizes worktree-local core.worktree too.
+    spawnSync("git", ["config", "extensions.worktreeConfig", "true"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "--worktree", "core.worktree", outside], {
+      cwd: linked,
+    });
+    const linkedGit = createPiTools({
+      workdir: linked,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(linkedGit).toBeDefined();
+
+    const linkedDiff = await linkedGit?.execute("linked-diff", {
+      subcommand: "diff",
+      args: ["--patch"],
+      paths: ["tracked.txt"],
+    } as never);
+    expect(linkedDiff?.isError).not.toBe(true);
+    const linkedDiffText =
+      linkedDiff?.content[0]?.type === "text" ? linkedDiff.content[0].text : "";
+    expect(linkedDiffText).not.toContain("OUTSIDE_SECRET");
+
+    const linkedStatus = await linkedGit?.execute("linked-status", {
+      subcommand: "status",
+      args: ["--porcelain"],
+    } as never);
+    expect(linkedStatus?.isError).not.toBe(true);
+
+    // Subdirectory workdir fails closed when parent repo sets core.worktree.
+    const subdirGit = createPiTools({
+      workdir: subdir,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(subdirGit).toBeDefined();
+    const subdirErr = await subdirGit?.execute("subdir-wt", {
+      subcommand: "diff",
+      args: ["--patch"],
+    } as never);
+    expect(subdirErr?.isError).toBe(true);
+    expect(
+      subdirErr?.content[0]?.type === "text" ? subdirErr.content[0].text : "",
+    ).toMatch(/core\.worktree/i);
+  });
+
   it("terminates catastrophic ReDoS patterns in grep_files without hanging the event loop", async () => {
     const workdir = makeTempDir("loupe-pi-redos-");
     writeFileSync(join(workdir, "redos.txt"), `${"a".repeat(38)}X\n`, "utf8");

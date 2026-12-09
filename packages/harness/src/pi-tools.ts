@@ -615,6 +615,7 @@ function validateGitFlagArgs(
 function collectRepoGitNeutralizers(
   realBase: string,
   env: Record<string, string>,
+  hasDotGit: boolean,
 ): string[] {
   const res = spawnSync(
     "git",
@@ -628,7 +629,7 @@ function collectRepoGitNeutralizers(
     },
   );
   if (res.error || res.status !== 0) {
-    if (existsSync(join(realBase, ".git"))) {
+    if (hasDotGit) {
       throw new Error(
         `Failed to inspect repository git config before git_inspect: ${res.error?.message ?? (res.stderr.trim() || `exit ${res.status}`)}`,
       );
@@ -647,6 +648,12 @@ function collectRepoGitNeutralizers(
   for (const rawKey of res.stdout.split("\0")) {
     const key = rawKey.trim();
     if (!key || key.includes("\n") || key.includes("\r")) continue;
+
+    if (!hasDotGit && key.toLowerCase() === "core.worktree") {
+      throw new Error(
+        'Disallowed repository "core.worktree" configuration for git_inspect',
+      );
+    }
 
     const filterMatch =
       /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(key);
@@ -816,9 +823,10 @@ function runGitInspect(
     if (val !== undefined) env[key] = val;
   }
 
+  const hasDotGit = existsSync(join(realBase, ".git"));
   let dynamicNeutralizers: string[];
   try {
-    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, env);
+    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, env, hasDotGit);
   } catch (err) {
     return Promise.reject(err instanceof Error ? err : new Error(String(err)));
   }
@@ -833,6 +841,7 @@ function runGitInspect(
   const gitArgs = [
     "-C",
     realBase,
+    ...(hasDotGit ? ["--work-tree", realBase] : []),
     "--no-pager",
     "--no-lazy-fetch",
     "-c",
@@ -865,6 +874,8 @@ function runGitInspect(
     "gpg.ssh.program=/bin/false",
     "-c",
     "credential.helper=",
+    "-c",
+    "mailmap.file=",
     ...dynamicNeutralizers,
     subcommand,
     ...safetyFlags,
