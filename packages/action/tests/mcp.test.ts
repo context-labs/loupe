@@ -615,4 +615,139 @@ describe("runLoupeMcpStdio", () => {
     });
     expect(received[1]).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
   });
+
+  it("drains in-flight tool calls before closing when stdin hits EOF", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stderr = new PassThrough();
+
+    const received: Array<Record<string, unknown>> = [];
+    let pendingLine = "";
+    output.on("data", (chunk) => {
+      pendingLine += chunk.toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          received.push(JSON.parse(trimmed) as Record<string, unknown>);
+        }
+      }
+    });
+
+    const delayedThreads = vi.fn().mockImplementation(
+      () =>
+        new Promise<LoupeThread[]>((resolveThreads) => {
+          setTimeout(() => resolveThreads([]), 40);
+        }),
+    );
+
+    const done = runLoupeMcpStdio({
+      input,
+      output,
+      stderr,
+      resolveToken: () => "tok_test",
+      makeOctokit: () => ({}) as unknown as Octokit,
+      listLoupeThreads: delayedThreads,
+    });
+
+    input.write(
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "stdio-eof-test", version: "1.0.0" },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "loupe_list_threads",
+            arguments: { pr: "acme/app#42" },
+          },
+        }),
+        "",
+      ].join("\n"),
+    );
+    // Close stdin immediately before the delayed tool call can complete.
+    input.end();
+
+    await done;
+
+    expect(delayedThreads).toHaveBeenCalledTimes(1);
+    const ids = received.map((msg) => msg["id"]);
+    expect(ids).toEqual([1, 2]);
+    const toolResponse = received[1] as {
+      id: number;
+      result: CallToolResult;
+    };
+    expect(toolResponse.result.isError).toBe(false);
+    expect(JSON.parse(textContent(toolResponse.result))).toMatchObject({
+      pr: "acme/app#42",
+      total: 0,
+      unresolved: 0,
+    });
+  });
+
+  it("rejects promptly when the stdio transport closes unexpectedly while input stays open", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stderr = new PassThrough();
+    const stderrChunks: string[] = [];
+    stderr.on("data", (chunk) => stderrChunks.push(chunk.toString("utf8")));
+
+    const done = runLoupeMcpStdio({ input, output, stderr });
+
+    // Exceed StdioServerTransport's 10 MiB ReadBuffer limit without closing input;
+    // the transport emits onerror and closes itself while stdin remains open.
+    input.write(Buffer.alloc(10 * 1024 * 1024 + 1, 0x61));
+
+    await expect(done).rejects.toThrow(/ReadBuffer exceeded maximum size/);
+    expect(stderrChunks.join("")).toContain("ReadBuffer exceeded maximum size");
+  });
+
+  it("logs malformed NDJSON errors without wedging subsequent valid requests", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stderr = new PassThrough();
+    const stderrChunks: string[] = [];
+    stderr.on("data", (chunk) => stderrChunks.push(chunk.toString("utf8")));
+
+    const received: Array<Record<string, unknown>> = [];
+    let pendingLine = "";
+    output.on("data", (chunk) => {
+      pendingLine += chunk.toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          received.push(JSON.parse(trimmed) as Record<string, unknown>);
+        }
+      }
+    });
+
+    const done = runLoupeMcpStdio({ input, output, stderr });
+
+    input.write("{malformed json\n");
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" })}\n`,
+    );
+    input.end();
+
+    await done;
+
+    expect(stderrChunks.join("")).toContain("MCP stdio transport error");
+    expect(received).toEqual([{ jsonrpc: "2.0", id: 7, result: {} }]);
+  });
 });

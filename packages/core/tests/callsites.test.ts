@@ -773,4 +773,44 @@ describe("oxc-parser AST export and call-site extraction", () => {
       "pkg/src/broken.ts:2",
     ]);
   });
+
+  it("tracks nested CommonJS require bindings across sibling packages and filters require lines", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-ast-nested-cjs-"));
+    mkdirSync(join(cwd, "packages/core/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/app/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/core/package.json"),
+      '{"name":"@acme/core"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/app/package.json"),
+      '{"name":"@acme/app"}',
+    );
+    writeFileSync(
+      join(cwd, "packages/core/src/index.ts"),
+      "export function target() { return 1; }\n",
+    );
+    const appLines = [
+      "export function run() {",
+      '  const { target } = require("@acme/core");',
+      "  return target();",
+      "}",
+    ];
+    writeFileSync(
+      join(cwd, "packages/app/src/index.ts"),
+      `${appLines.join("\n")}\n`,
+    );
+
+    expect(importsSymbol(appLines, "target")).toBe(true);
+
+    const groups = transitiveCallSites(
+      cwd,
+      [{ name: "target", file: "packages/core/src/index.ts" }],
+      new Set(["packages/core/src/index.ts"]),
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sites.map((s) => `${s.path}:${s.line}`)).toEqual([
+      "packages/app/src/index.ts:3",
+    ]);
+  });
 });

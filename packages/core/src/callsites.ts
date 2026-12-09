@@ -657,6 +657,37 @@ function addLineSpan(
   }
 }
 
+function collectRequireBindingNames(
+  decl: VariableDeclarator,
+  out: Set<string>,
+): void {
+  const bound: string[] = [];
+  collectPatternNames(decl.id, bound);
+  for (const n of bound) out.add(n);
+
+  if (decl.id.type === "ObjectPattern") {
+    for (const prop of decl.id.properties) {
+      if (
+        prop.type === "Property" &&
+        !prop.computed &&
+        (prop.key.type === "Identifier" || prop.key.type === "Literal")
+      ) {
+        const keyName = moduleExportName(prop.key);
+        if (keyName) out.add(keyName);
+      }
+    }
+  }
+
+  if (
+    decl.init &&
+    decl.init.type === "MemberExpression" &&
+    !decl.init.computed &&
+    decl.init.property.type === "Identifier"
+  ) {
+    out.add(decl.init.property.name);
+  }
+}
+
 function collectImportInfo(
   program: Program,
   lineStarts: readonly number[],
@@ -687,26 +718,52 @@ function collectImportInfo(
         const exported = moduleExportName(stmt.exported);
         if (exported) importedNames.add(exported);
       }
-    } else if (stmt.type === "VariableDeclaration") {
-      let hasRequire = false;
-      for (const decl of stmt.declarations) {
-        if (decl.init && isRequireExpression(decl.init)) {
-          hasRequire = true;
-          const bound: string[] = [];
-          collectPatternNames(decl.id, bound);
-          for (const n of bound) importedNames.add(n);
-        }
-      }
-      if (hasRequire) {
-        addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
-      }
-    } else if (
-      stmt.type === "ExpressionStatement" &&
-      isRequireExpression(stmt.expression)
-    ) {
-      addLineSpan(importLines, lineStarts, stmt.start, stmt.end);
     }
   }
+
+  // Walk the entire AST so nested CommonJS `require(...)` statements inside
+  // functions, conditionals, or try/catch blocks record imported names and
+  // spans identically to top-level requires.
+  const visitRequires = (node: AstNode): void => {
+    if (node.type === "VariableDeclaration") {
+      const declarations = node["declarations"];
+      if (Array.isArray(declarations)) {
+        let requireCount = 0;
+        for (const elem of declarations) {
+          if (!isAstNode(elem) || elem.type !== "VariableDeclarator") continue;
+          const decl = elem as unknown as VariableDeclarator;
+          if (decl.init && isRequireExpression(decl.init)) {
+            requireCount += 1;
+            collectRequireBindingNames(decl, importedNames);
+            addLineSpan(importLines, lineStarts, decl.start, decl.end);
+          }
+        }
+        if (requireCount > 0 && requireCount === declarations.length) {
+          addLineSpan(importLines, lineStarts, node.start, node.end);
+        }
+      }
+    } else if (
+      node.type === "ExpressionStatement" &&
+      isRequireExpression(node["expression"])
+    ) {
+      addLineSpan(importLines, lineStarts, node.start, node.end);
+    }
+
+    const keys = visitorKeys[node.type];
+    if (!keys) return;
+    for (const key of keys) {
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (const elem of child) {
+          if (isAstNode(elem)) visitRequires(elem);
+        }
+      } else if (isAstNode(child)) {
+        visitRequires(child);
+      }
+    }
+  };
+
+  visitRequires(program as unknown as AstNode);
 
   return { importLines, importedNames };
 }

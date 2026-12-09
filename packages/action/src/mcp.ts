@@ -32,7 +32,15 @@ import type { Harness } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type {
+  Transport,
+  TransportSendOptions,
+} from "@modelcontextprotocol/sdk/shared/transport.js";
+import type {
+  CallToolResult,
+  JSONRPCMessage,
+  MessageExtraInfo,
+} from "@modelcontextprotocol/sdk/types.js";
 import type { Octokit } from "@octokit/rest";
 import { z } from "zod";
 
@@ -664,9 +672,128 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
   return server;
 }
 
+class DrainableTransport implements Transport {
+  private readonly inner: Transport;
+  private readonly onValidMessage: () => void;
+  private readonly inFlightRequests = new Map<string | number, number>();
+  private pendingSends = 0;
+  private drainResolvers: Array<() => void> = [];
+
+  onclose?: () => void;
+  onerror?: (error: Error) => void;
+  onmessage?: <T extends JSONRPCMessage>(
+    message: T,
+    extra?: MessageExtraInfo,
+  ) => void;
+
+  constructor(inner: Transport, onValidMessage: () => void) {
+    this.inner = inner;
+    this.onValidMessage = onValidMessage;
+  }
+
+  private checkDrained(): void {
+    if (this.inFlightRequests.size === 0 && this.pendingSends === 0) {
+      const resolvers = this.drainResolvers;
+      this.drainResolvers = [];
+      for (const resolve of resolvers) {
+        resolve();
+      }
+    }
+  }
+
+  private releaseRequestId(id: string | number): void {
+    const count = this.inFlightRequests.get(id);
+    if (count === undefined) return;
+    if (count <= 1) {
+      this.inFlightRequests.delete(id);
+    } else {
+      this.inFlightRequests.set(id, count - 1);
+    }
+    this.checkDrained();
+  }
+
+  private trackIncoming(message: JSONRPCMessage): void {
+    if ("method" in message && "id" in message) {
+      const id = message.id;
+      this.inFlightRequests.set(id, (this.inFlightRequests.get(id) ?? 0) + 1);
+      return;
+    }
+    if (
+      "method" in message &&
+      message.method === "notifications/cancelled" &&
+      message.params &&
+      typeof message.params === "object" &&
+      "requestId" in message.params
+    ) {
+      const requestId = (message.params as { requestId?: unknown }).requestId;
+      if (typeof requestId === "string" || typeof requestId === "number") {
+        this.releaseRequestId(requestId);
+      }
+    }
+  }
+
+  async start(): Promise<void> {
+    this.inner.onclose = () => {
+      this.onclose?.();
+    };
+    this.inner.onerror = (error) => {
+      this.onerror?.(error);
+    };
+    this.inner.onmessage = (message, extra) => {
+      this.onValidMessage();
+      this.trackIncoming(message);
+      this.onmessage?.(message, extra);
+    };
+    await this.inner.start();
+  }
+
+  async send(
+    message: JSONRPCMessage,
+    options?: TransportSendOptions,
+  ): Promise<void> {
+    this.pendingSends += 1;
+    try {
+      await this.inner.send(message, options);
+    } finally {
+      this.pendingSends -= 1;
+      if (
+        "id" in message &&
+        !("method" in message) &&
+        message.id !== undefined
+      ) {
+        this.releaseRequestId(message.id);
+      } else {
+        this.checkDrained();
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.inner.close();
+  }
+
+  drain(): Promise<void> {
+    if (this.inFlightRequests.size === 0 && this.pendingSends === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.drainResolvers.push(resolve);
+    });
+  }
+
+  abortDrain(): void {
+    const resolvers = this.drainResolvers;
+    this.drainResolvers = [];
+    for (const resolve of resolvers) {
+      resolve();
+    }
+  }
+}
+
 /**
  * Run the Loupe MCP server over stdio using the official MCP SDK transport.
- * Resolves cleanly after `input` closes.
+ * Drains in-flight requests on stdin EOF before closing, and rejects if the
+ * transport shuts down unexpectedly while stdin is still open.
  */
 export async function runLoupeMcpStdio(
   deps: RunLoupeMcpStdioDeps = {},
@@ -676,34 +803,81 @@ export async function runLoupeMcpStdio(
   const stderr: NodeJS.WritableStream = deps.stderr ?? process.stderr;
   const logger = deps.logger ?? createMcpStderrLogger(stderr);
   const server = createLoupeMcpServer({ ...deps, logger });
-  const transport = new StdioServerTransport(input, output);
+
+  let lastTransportError: Error | undefined;
+  let phase: "open" | "draining" | "closing" | "settled" = "open";
+  let resolveDone!: () => void;
+  let rejectDone!: (err: unknown) => void;
+  const done = new Promise<void>((resolve, reject) => {
+    resolveDone = resolve;
+    rejectDone = reject;
+  });
+
+  const transport = new DrainableTransport(
+    new StdioServerTransport(input, output),
+    () => {
+      lastTransportError = undefined;
+    },
+  );
+
+  const cleanup = (): void => {
+    input.off("end", onEnd);
+    input.off("close", onEnd);
+    input.off("error", onError);
+  };
+  const onEnd = (): void => {
+    if (phase !== "open") return;
+    phase = "draining";
+    cleanup();
+    void transport
+      .drain()
+      .then(() => {
+        if (phase !== "draining") return;
+        phase = "closing";
+        return server.close().then(() => {
+          if (phase === "closing") {
+            phase = "settled";
+            resolveDone();
+          }
+        });
+      })
+      .catch((err: unknown) => {
+        if (phase !== "settled") {
+          phase = "settled";
+          rejectDone(err);
+        }
+      });
+  };
+  const onError = (err: Error): void => {
+    if (phase === "closing" || phase === "settled") return;
+    phase = "closing";
+    cleanup();
+    transport.abortDrain();
+    void server.close().finally(() => {
+      phase = "settled";
+      rejectDone(err);
+    });
+  };
 
   server.server.onerror = (err: Error) => {
+    lastTransportError = err;
     logger.error("MCP stdio transport error", { error: err.message });
+  };
+
+  server.server.onclose = () => {
+    if (phase === "closing" || phase === "settled") return;
+    phase = "settled";
+    cleanup();
+    transport.abortDrain();
+    rejectDone(
+      lastTransportError ??
+        new Error("MCP stdio transport closed unexpectedly"),
+    );
   };
 
   await server.connect(transport);
 
-  await new Promise<void>((resolveDone, rejectDone) => {
-    let settled = false;
-    const cleanup = (): void => {
-      input.off("end", onEnd);
-      input.off("close", onEnd);
-      input.off("error", onError);
-    };
-    const onEnd = (): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      void server.close().then(resolveDone, rejectDone);
-    };
-    const onError = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      void server.close().finally(() => rejectDone(err));
-    };
-
+  if (phase === "open") {
     input.once("end", onEnd);
     input.once("close", onEnd);
     input.once("error", onError);
@@ -711,5 +885,7 @@ export async function runLoupeMcpStdio(
     if (input.readableEnded || input.destroyed) {
       onEnd();
     }
-  });
+  }
+
+  await done;
 }
