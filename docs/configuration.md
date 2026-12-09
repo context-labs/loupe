@@ -163,21 +163,22 @@ true|false`), may optionally suggest a lower `severity` (downgrade-only:
   under `chill`. Set `verifyModel` /
   `verifyReasoning` (or the `verify-model` / `verify-reasoning` Action inputs)
   to run verification on a second model family (cross-model verification)
-  instead of reusing the reviewer's own `model` / `reasoning`. When the review
-  is agentic and a checkout exists, the verifier runs agentic too: each
-  candidate finding is warmed with its diff hunk, +/-30 lines of head-file
-  context, and matching call sites, and the verifier reads the surrounding code
-  along with `pr.diff`, type-check diagnostics, `everystate` model-checker
-  results, path-scoped learned precedents, and prior resolved discussions to
-  confirm or refute each item (e.g. whether an early return makes a crash
-  unreachable, whether a caller nulls a value), so outside-diff claims are
-  checked against the real code instead of acquitting them. When 4 or more
-  inline findings reach verification, loupe shards them into parallel batches of
-  up to 3 findings (concurrency 3) using global finding IDs and per-shard
-  fail-open isolation (a failing or invalid shard preserves its own items and
-  marks verification `failed`/`invalid` without discarding other shards'
-  verdicts). In one-shot mode it judges from the diff alone and rejects claims
-  that depend on code it can't see. Turn off with `verify: false` /
+  instead of reusing the reviewer's own `model` / `reasoning`. Whenever a real
+  checkout exists (independent of whether the primary review ran agentic or
+  headless), the verifier runs agentic: each candidate finding is warmed with
+  its diff hunk, +/-30 lines of head-file context, and matching call sites, and
+  the verifier reads the surrounding code along with `pr.diff`, type-check
+  diagnostics, `everystate` model-checker results, path-scoped learned
+  precedents, and prior resolved discussions to confirm or refute each item
+  (e.g. whether an early return makes a crash unreachable, whether a caller
+  nulls a value), so outside-diff claims are checked against the real code
+  instead of acquitting them. When 4 or more inline findings reach
+  verification, loupe shards them into parallel batches of up to 3 findings
+  (concurrency 3) using global finding IDs and per-shard fail-open isolation (a
+  failing or invalid shard preserves its own items and marks verification
+  `failed`/`invalid` without discarding other shards' verdicts). When no real
+  checkout exists, verification runs headless from the diff alone and rejects
+  claims that depend on code it can't see. Turn off with `verify: false` /
   `--no-verify`.
 - **Ensemble** — run the review across several models (`ensemble` /
   `--ensemble`); only findings a majority agree on are posted, the rest go to a
