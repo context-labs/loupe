@@ -13,21 +13,28 @@ import {
   fetchPullContext,
   fetchPullHistory,
   filterScopedPaths,
+  findingFingerprintMarker,
+  formatInlineComment,
   isDegraded,
   isDismissedFinding,
   listResolvedLoupeFindings,
+  makeMarker,
   makeOctokit,
   parseSummaryRow,
+  planStreamingDedup,
   postIssueComment,
   shouldRunVerifyCommand,
+  submitRequestChangesReview,
   summaryTakeaway,
-  suppressPublishedDuplicates,
+  updateReviewComment,
   upsertCombinedSummary,
   type CombinedSectionEntry,
   type CombinedSummaryRow,
   type Finding,
   type OpenLoupeFinding,
+  type PostReviewPublishMeta,
   type ProducedReview,
+  type PublishedFindingRecord,
   type PullContext,
   type PullHistory,
   type PullRef,
@@ -35,6 +42,7 @@ import {
   type ReviewResult,
   type ReviewerFindings,
   type SkipReason,
+  type StreamingUpgradeAction,
 } from "@loupe/core";
 import { HarnessError, type HarnessErrorKind } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
@@ -906,7 +914,13 @@ export async function runReviews(
     const traceSlots: (ReviewerTrace | undefined)[] = inputs.map(
       () => undefined,
     );
-    const publishedEntries: ReviewerFindings[] = [];
+    const dedupState: {
+      readonly entries: PublishedFindingRecord[];
+      requestedChangesSubmitted: boolean;
+    } = {
+      entries: [],
+      requestedChangesSubmitted: false,
+    };
     let publishChain: Promise<void> = Promise.resolve();
 
     const enqueuePublish = (
@@ -971,24 +985,170 @@ export async function runReviews(
                   : prefetchedResolved;
 
               let inline: readonly Finding[] = producedReview.inline;
+              let upgrades: readonly StreamingUpgradeAction[] = [];
               let suppressed = 0;
               if (
                 config.crossReviewerDedup &&
-                publishedEntries.length > 0 &&
+                dedupState.entries.length > 0 &&
                 producedReview.inline.length > 0
               ) {
-                const deduped = suppressPublishedDuplicates(
+                const plan = planStreamingDedup(
                   producedReview.inline,
-                  publishedEntries,
+                  label,
+                  dedupState.entries,
                 );
-                inline = deduped.inline;
-                suppressed = deduped.suppressed;
+                inline = plan.inline;
+                upgrades = plan.upgrades;
+                suppressed = plan.suppressed;
                 logger.info("Cross-reviewer dedupe (streaming)", {
                   reviewer: label,
                   inline: inline.length,
+                  upgrades: upgrades.length,
                   suppressed,
                 });
               }
+
+              const keptInlineSet = new Set(inline);
+              const suppressedFindings = producedReview.inline.filter(
+                (f) => !keptInlineSet.has(f),
+              );
+
+              const isResolvedMidRun = (
+                entry: PublishedFindingRecord,
+              ): boolean => {
+                if (!publishResolved || publishResolved.length === 0) {
+                  return false;
+                }
+                if (
+                  entry.url &&
+                  publishResolved.some((r) => r.url === entry.url)
+                ) {
+                  return true;
+                }
+                return isDismissedFinding(
+                  {
+                    ...entry.finding,
+                    ...(entry.fingerprint
+                      ? { fingerprint: entry.fingerprint }
+                      : {}),
+                  },
+                  publishResolved,
+                );
+              };
+
+              let anyUpgradedToBlocker = false;
+              const knownPaths = [...producedReview.headPaths];
+              for (const upgrade of upgrades) {
+                if (
+                  upgrade.existing.commentId === undefined ||
+                  typeof sharedOctokit.pulls?.updateReviewComment !== "function"
+                ) {
+                  continue;
+                }
+                if (isResolvedMidRun(upgrade.existing)) {
+                  logger.info(
+                    "Skipping streaming upgrade for thread resolved mid-run",
+                    {
+                      reviewer: label,
+                      commentId: upgrade.existing.commentId,
+                      path: upgrade.upgraded.path,
+                    },
+                  );
+                  continue;
+                }
+                const upgradedBody = formatInlineComment(
+                  upgrade.upgraded,
+                  upgrade.reviewer,
+                  makeMarker(upgrade.existing.reviewer, producedReview.headSha),
+                  {
+                    ref,
+                    headSha: producedReview.headSha,
+                    knownPaths,
+                    ...(upgrade.existing.fingerprint
+                      ? {
+                          fp: findingFingerprintMarker(
+                            upgrade.existing.fingerprint,
+                          ),
+                        }
+                      : {}),
+                    ...(upgrade.existing.fid
+                      ? { fid: upgrade.existing.fid }
+                      : {}),
+                    includeAiPrompt: true,
+                    formatFixCallout: true,
+                  },
+                );
+                try {
+                  await updateReviewComment(
+                    sharedOctokit,
+                    ref,
+                    upgrade.existing.commentId,
+                    upgradedBody,
+                  );
+                  const idx = dedupState.entries.indexOf(upgrade.existing);
+                  if (idx >= 0) {
+                    dedupState.entries[idx] = {
+                      ...upgrade.existing,
+                      finding: upgrade.upgraded,
+                    };
+                  }
+                  if (upgrade.upgradedToBlocker) {
+                    anyUpgradedToBlocker = true;
+                  }
+                  logger.info(
+                    "Upgraded existing streaming finding comment in place",
+                    {
+                      reviewer: label,
+                      commentId: upgrade.existing.commentId,
+                      path: upgrade.upgraded.path,
+                      from: upgrade.existing.finding.severity,
+                      to: upgrade.upgraded.severity,
+                    },
+                  );
+                } catch (err: unknown) {
+                  logger.warn(
+                    "Could not upgrade existing streaming finding comment in place",
+                    {
+                      reviewer: label,
+                      commentId: upgrade.existing.commentId,
+                      error: err instanceof Error ? err.message : String(err),
+                    },
+                  );
+                }
+              }
+
+              const ensureUpgradeRequestChanges =
+                async (): Promise<boolean> => {
+                  if (
+                    !anyUpgradedToBlocker ||
+                    dedupState.requestedChangesSubmitted ||
+                    typeof sharedOctokit.pulls?.createReview !== "function"
+                  ) {
+                    return false;
+                  }
+                  try {
+                    const sent = await submitRequestChangesReview(
+                      sharedOctokit,
+                      ref,
+                      producedReview.headSha,
+                      makeMarker(label, producedReview.headSha),
+                      logger,
+                    );
+                    if (sent) {
+                      dedupState.requestedChangesSubmitted = true;
+                    }
+                    return sent;
+                  } catch (err: unknown) {
+                    logger.warn(
+                      "Could not submit REQUEST_CHANGES after in-place blocker upgrade",
+                      {
+                        reviewer: label,
+                        error: err instanceof Error ? err.message : String(err),
+                      },
+                    );
+                    return false;
+                  }
+                };
 
               const diagnostics: ReviewDiagnostics = {
                 ...producedReview.diagnostics,
@@ -999,9 +1159,16 @@ export async function runReviews(
                 inline,
                 diagnostics,
               );
+              let publishMeta: PostReviewPublishMeta | undefined;
               const publishInput: RunInput = {
                 ...input,
                 prefetchedResolved: publishResolved,
+                ...(suppressedFindings.length > 0
+                  ? { suppressedFindings }
+                  : {}),
+                onPublishMeta: (meta) => {
+                  publishMeta = meta;
+                },
               };
 
               try {
@@ -1015,32 +1182,73 @@ export async function runReviews(
                 // and post-comment-cap) after publishReviewPullRequest succeeds
                 // so a skipped, failed, dismissed, or overflow finding never
                 // suppresses a peer reviewer's inline comment.
-                const afterDismissal =
-                  publishResolved && publishResolved.length > 0
-                    ? inline.filter(
-                        (f) => !isDismissedFinding(f, publishResolved),
-                      )
-                    : inline;
-                const postedInline = resultFromProduced(
-                  producedReview,
-                  afterDismissal,
-                  diagnostics,
-                ).inline;
-                publishedEntries.push({
-                  reviewer: label,
-                  findings: [...postedInline],
-                });
+                if (publishMeta) {
+                  for (const posted of publishMeta.postedComments) {
+                    dedupState.entries.push({
+                      reviewer: label,
+                      finding: posted.finding,
+                      ...(posted.commentId !== undefined
+                        ? { commentId: posted.commentId }
+                        : {}),
+                      ...(posted.url !== undefined ? { url: posted.url } : {}),
+                      ...(posted.fingerprint !== undefined
+                        ? { fingerprint: posted.fingerprint }
+                        : {}),
+                      ...(posted.fid !== undefined ? { fid: posted.fid } : {}),
+                    });
+                  }
+                  if (publishMeta.requestedChanges) {
+                    dedupState.requestedChangesSubmitted = true;
+                  }
+                } else {
+                  const afterDismissal =
+                    publishResolved && publishResolved.length > 0
+                      ? inline.filter(
+                          (f) => !isDismissedFinding(f, publishResolved),
+                        )
+                      : inline;
+                  const postedInline = resultFromProduced(
+                    producedReview,
+                    afterDismissal,
+                    diagnostics,
+                  ).inline;
+                  for (const finding of postedInline) {
+                    dedupState.entries.push({
+                      reviewer: label,
+                      finding,
+                    });
+                  }
+                  if (result.requestedChanges) {
+                    dedupState.requestedChangesSubmitted = true;
+                  }
+                }
+
+                // Editing an existing COMMENT review comment cannot upgrade the
+                // GitHub review event to REQUEST_CHANGES. Submit a body-only
+                // REQUEST_CHANGES review if an in-place upgrade raised severity
+                // to blocker and no REQUEST_CHANGES was submitted yet for this head.
+                const requestChangesFromUpgrade =
+                  await ensureUpgradeRequestChanges();
+
                 logger.info(`[${label}] ${formatResult(result)}`);
                 finalOutcome = {
                   name: producedOutcome.name,
                   ok: true,
                   result: {
                     ...result,
+                    requestedChanges:
+                      (publishMeta
+                        ? publishMeta.requestedChanges
+                        : result.requestedChanges) || requestChangesFromUpgrade,
                     summaryBody,
                     reviewedHeadSha: producedReview.headSha,
                   },
                 };
               } catch (err: unknown) {
+                // If an earlier in-place comment edit already upgraded a peer
+                // thread to blocker, still submit REQUEST_CHANGES even though
+                // this reviewer's own publish threw.
+                await ensureUpgradeRequestChanges();
                 const reason = err instanceof Error ? err.message : String(err);
                 logger.error(`[${label}] review post failed`, {
                   error: reason,
@@ -1303,6 +1511,10 @@ export async function runReviews(
             ? (deduped.find((d) => d.reviewer === p.label)?.inline ??
               producedReview.inline)
             : producedReview.inline;
+          const keptInlineSet = new Set(inline);
+          const suppressedFindings = producedReview.inline.filter(
+            (f) => !keptInlineSet.has(f),
+          );
           const suppressed = suppressedBy.get(p.label) ?? 0;
           const diagnostics: ReviewDiagnostics = {
             ...producedReview.diagnostics,
@@ -1336,6 +1548,7 @@ export async function runReviews(
           const publishInput: RunInput = {
             ...p.input,
             prefetchedResolved: publishResolved,
+            ...(suppressedFindings.length > 0 ? { suppressedFindings } : {}),
           };
           return publishReviewPullRequest(
             publishInput,

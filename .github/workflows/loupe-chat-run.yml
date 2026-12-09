@@ -252,6 +252,17 @@ jobs:
               issue: { number: pullNumber },
               pull_request: { number: pullNumber },
               comment: {
+                id: comment.id,
+                ...(comment.in_reply_to_id != null
+                  ? { in_reply_to_id: comment.in_reply_to_id }
+                  : {}),
+                ...(comment.path ? { path: comment.path } : {}),
+                ...(comment.line != null ? { line: comment.line } : {}),
+                ...(comment.original_line != null
+                  ? { original_line: comment.original_line }
+                  : {}),
+                ...(comment.diff_hunk ? { diff_hunk: comment.diff_hunk } : {}),
+                ...(comment.html_url ? { html_url: comment.html_url } : {}),
                 body: comment.body ?? "",
                 author_association: comment.author_association ?? "NONE",
                 user: { login: comment.user?.login ?? "" },
@@ -295,6 +306,7 @@ jobs:
           sudo -k
       - name: Respond
         continue-on-error: true
+        # Inline review-comment payload fields above take effect once pinned to v0.24.0.
         uses: context-labs/loupe@5eb28740f76255a51965bbb04285b87d447cce34 # v0.23.0
         with:
           config: .loupe/config.json

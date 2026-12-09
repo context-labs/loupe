@@ -19,6 +19,7 @@ const producedCalls: { label: string; input: RunInput }[] = [];
 const publishCalls: {
   reviewer: string;
   inline: readonly Finding[];
+  suppressedFindings?: readonly Finding[];
   diagnostics: ReviewDiagnostics;
 }[] = [];
 const summaryCalls: string[] = [];
@@ -94,8 +95,25 @@ const mockPublish = vi.fn(
     publishCalls.push({
       reviewer,
       inline,
+      ...(input.suppressedFindings
+        ? { suppressedFindings: input.suppressedFindings }
+        : {}),
       diagnostics,
     });
+    if (input.onPublishMeta) {
+      const cap = _p.commentCap ?? 10;
+      const postedInline = inline.slice(0, cap);
+      input.onPublishMeta({
+        postedComments: postedInline.map((finding, idx) => ({
+          finding,
+          commentId: 1000 + publishCalls.length * 100 + idx,
+          url: `https://github.com/acme/app/pull/7#discussion_r${1000 + publishCalls.length * 100 + idx}`,
+        })),
+        requestedChanges: inline.some(
+          (finding) => finding.severity === "blocker",
+        ),
+      });
+    }
     return `summary body ${input.reviewerName}`;
   },
 );
@@ -132,6 +150,17 @@ const core = (await vi.importActual("@loupe/core")) as Record<string, unknown>;
 let mockPullTitle: string | undefined;
 let mockPullFiles: string[] = ["svc/billing.ts"];
 const mockPostIssueComment = vi.fn(async () => {});
+const mockUpdateReviewComment = vi.fn(async () => {});
+const mockSubmitRequestChangesReview = vi.fn(async () => true);
+let mockResolvedFindings: Array<{
+  path: string;
+  line?: number;
+  reviewer: string;
+  body: string;
+  url?: string;
+  resolvedBy?: string;
+}> = [];
+const mockListResolvedLoupeFindings = vi.fn(async () => mockResolvedFindings);
 const mockUpsertCombinedSummary = vi.fn(
   async (_octokit: unknown, _ref: unknown, body: string) => {
     summaryCalls.push(body);
@@ -147,7 +176,12 @@ const mockCheckPrOpen = vi.fn(async () =>
 );
 vi.mock("@loupe/core", () => ({
   ...core,
-  makeOctokit: () => ({}),
+  makeOctokit: () => ({
+    pulls: {
+      updateReviewComment: vi.fn(async () => ({})),
+      createReview: vi.fn(async () => ({})),
+    },
+  }),
   fetchPullContext: vi.fn(async () => {
     if (mockPullTitle === undefined) throw new Error("no mock pull");
     return {
@@ -161,6 +195,9 @@ vi.mock("@loupe/core", () => ({
   checkPublishable: mockCheckPublishable,
   checkPrOpen: mockCheckPrOpen,
   postIssueComment: mockPostIssueComment,
+  updateReviewComment: mockUpdateReviewComment,
+  submitRequestChangesReview: mockSubmitRequestChangesReview,
+  listResolvedLoupeFindings: mockListResolvedLoupeFindings,
   upsertCombinedSummary: mockUpsertCombinedSummary,
 }));
 
@@ -241,6 +278,11 @@ function reset() {
   mockCheckPublishable.mockClear();
   mockCheckPrOpen.mockClear();
   mockPostIssueComment.mockClear();
+  mockUpdateReviewComment.mockClear();
+  mockSubmitRequestChangesReview.mockClear();
+  mockSubmitRequestChangesReview.mockResolvedValue(true);
+  mockResolvedFindings = [];
+  mockListResolvedLoupeFindings.mockClear();
   mockUpsertCombinedSummary.mockClear();
 }
 
@@ -802,9 +844,9 @@ describe("runReviews streamingPublication mode", () => {
     expect(slowPub!.diagnostics.crossReviewerDropped).toBe(0);
   });
 
-  it("suppresses a slower blocker when a fast reviewer already published a matching warning (no duplicate post)", async () => {
+  it("upgrades an already-published warning in place and fires REQUEST_CHANGES when a slower reviewer emits a matching blocker (no duplicate post)", async () => {
     reset();
-    mockPullTitle = "feat: streaming no rep migration";
+    mockPullTitle = "feat: streaming upgrade in place";
     findingsScript = {
       tests: [
         f(
@@ -863,9 +905,265 @@ describe("runReviews streamingPublication mode", () => {
     expect(fastPub.inline).toHaveLength(1);
     expect(fastPub.inline[0]!.severity).toBe("warning");
     expect(fastPub.diagnostics.crossReviewerDropped).toBe(0);
-    // Slow reviewer's matching blocker must be suppressed, posting 0 duplicates.
+    // Slow reviewer's matching blocker upgrades the existing comment in place with 0 duplicate inline posts.
     expect(slowPub.inline).toHaveLength(0);
     expect(slowPub.diagnostics.crossReviewerDropped).toBe(1);
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    expect(mockUpdateReviewComment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      1100,
+      expect.stringContaining("**Blocker**"),
+    );
+    // Critical: editing a COMMENT review cannot upgrade its verdict; must fire REQUEST_CHANGES.
+    expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fire a redundant REQUEST_CHANGES when an earlier reviewer already submitted REQUEST_CHANGES on the same head", async () => {
+    reset();
+    mockPullTitle = "feat: streaming upgrade already blocking";
+    findingsScript = {
+      tests: [
+        f("svc/billing.ts", 10, "blocker", "Existing blocker on line 10"),
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") {
+        await slowGate;
+      }
+    };
+    publishHook = async (name) => {
+      if (name === "tests") {
+        fastPublished();
+      }
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    await runPromise;
+
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    expect(mockSubmitRequestChangesReview).not.toHaveBeenCalled();
+  });
+
+  it("still submits REQUEST_CHANGES after upgrading a peer warning to blocker even when the second reviewer publish throws, and forwards suppressedFindings", async () => {
+    reset();
+    mockPullTitle = "feat: streaming upgrade publish throw";
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") {
+        fastPublished();
+      }
+      if (name === "backend-critical") {
+        throw new Error("GitHub 502 during second reviewer publish");
+      }
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true, false]);
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    // Even though backend-critical's publish threw, REQUEST_CHANGES MUST still have fired.
+    expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports requestedChanges=false when submitRequestChangesReview returns false (own-PR rejection) and forwards suppressedFindings", async () => {
+    reset();
+    mockPullTitle = "feat: streaming upgrade own-PR 422";
+    mockSubmitRequestChangesReview.mockResolvedValueOnce(false);
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") fastPublished();
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    const outcomes = await runPromise;
+
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+    const second = outcomes[1]!;
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.result.requestedChanges).toBe(false);
+    }
+    const slowPub = publishCalls.find(
+      (c) => c.reviewer === "backend-critical",
+    )!;
+    expect(slowPub.suppressedFindings).toHaveLength(1);
+  });
+
+  it("skips editing and does not request changes when a peer streaming thread was resolved mid-run", async () => {
+    reset();
+    mockPullTitle = "feat: streaming upgrade mid-run resolved";
+    findingsScript = {
+      tests: [
+        f(
+          "svc/billing.ts",
+          42,
+          "warning",
+          "concurrent index build will fail on existing duplicate rows",
+        ),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          43,
+          "blocker",
+          "concurrent index build will fail on existing duplicate rows in prod",
+        ),
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") {
+        // Simulate human resolving the peer thread right after reviewer A published it.
+        mockResolvedFindings = [
+          {
+            path: "svc/billing.ts",
+            line: 42,
+            reviewer: "tests",
+            body: "concurrent index build will fail on existing duplicate rows",
+            url: "https://github.com/acme/app/pull/7#discussion_r1100",
+            resolvedBy: "maintainer-alice",
+          },
+        ];
+        fastPublished();
+      }
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    await runPromise;
+
+    expect(mockUpdateReviewComment).not.toHaveBeenCalled();
+    expect(mockSubmitRequestChangesReview).not.toHaveBeenCalled();
   });
 
   it("ignores PR-head precedents and incidentMemory when the PR modifies .loupe.json", async () => {

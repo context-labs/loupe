@@ -11,15 +11,22 @@ import {
   buildFixUserPrompt,
   checkPrOpen,
   fetchPullContext,
+  formatDismissalMarker,
+  listLoupeThreads,
   listOpenLoupeFindings,
   makeOctokit,
   postIssueComment,
   removeDiffFile,
+  replyToReviewComment,
+  resolveReviewThread,
   updateIssueComment,
+  updateReviewComment,
   writeDiffFile,
+  type LoupeThread,
   type OpenLoupeFinding,
   type PullRef,
   type ReviewResult,
+  type ThreadPromptContext,
 } from "@loupe/core";
 import { resolveCredentials } from "@loupe/credentials";
 import { getHarness } from "@loupe/harness";
@@ -38,24 +45,54 @@ import { loadReviewers } from "./reviewers";
 
 const MENTION = /@loupe\b/i;
 
+type ReplySink = {
+  readonly post: (body: string) => Promise<number>;
+  readonly update: (commentId: number, body: string) => Promise<void>;
+};
+
+function makeReplySink(
+  octokit: Octokit,
+  ref: PullRef,
+  replyRootCommentId?: number,
+): ReplySink {
+  if (
+    replyRootCommentId !== undefined &&
+    typeof octokit.pulls?.createReplyForReviewComment === "function"
+  ) {
+    return {
+      post: (body) =>
+        replyToReviewComment(octokit, ref, replyRootCommentId, body),
+      update: async (commentId, body) => {
+        if (typeof octokit.pulls?.updateReviewComment === "function") {
+          await updateReviewComment(octokit, ref, commentId, body);
+        } else {
+          await replyToReviewComment(octokit, ref, replyRootCommentId, body);
+        }
+      },
+    };
+  }
+  return {
+    post: (body) => postIssueComment(octokit, ref, body),
+    update: (commentId, body) =>
+      updateIssueComment(octokit, ref, commentId, body),
+  };
+}
+
 /**
  * Post a visible failure comment so a command that throws after its ack never
  * reads as silence. The full stack lives in the Actions run logs; the comment
  * carries the short reason so a maintainer knows it errored (and where to look).
  */
 async function postFailure(
-  octokit: Octokit,
-  ref: PullRef,
+  reply: ReplySink,
   what: string,
   err: unknown,
   logger: Logger,
 ): Promise<void> {
   const reason = err instanceof Error ? err.message : String(err);
   logger.error(`Chat command failed: ${what}`, { error: reason });
-  await postIssueComment(
-    octokit,
-    ref,
-    `⚠️ I couldn't complete the ${what} — ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
+  await reply.post(
+    `⚠️ I couldn't complete the ${what}: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
   );
 }
 
@@ -153,11 +190,12 @@ export function renderReviewCompletion(
 }
 
 const HELP = `**loupe commands** (mention \`@loupe\`):
-- \`@loupe review\` — re-review the whole PR now.
-- \`@loupe fix\` — fix all open Loupe findings and push one commit.
-- \`@loupe fix <what to change>\` — make a specific change and push a commit.
-- \`@loupe <question>\` — ask about this PR (e.g. "is the retry loop safe?").
-- \`@loupe help\` — this message.`;
+- \`@loupe review\` - re-review the whole PR now.
+- \`@loupe fix\` - fix all open Loupe findings (or only this thread when invoked inside a review thread) and push one commit.
+- \`@loupe fix <what to change>\` - make a specific change and push a commit.
+- \`@loupe dismiss [reason]\` - dismiss and resolve a Loupe review thread so it is not re-raised on this PR.
+- \`@loupe <question>\` - ask about this PR or this review thread.
+- \`@loupe help\` - this message.`;
 
 /** Run a git command in the checkout; returns trimmed stdout ("" on failure). */
 function git(cwd: string, args: readonly string[]): string {
@@ -472,12 +510,16 @@ async function runFix(
   logger: Logger,
   findings?: readonly OpenLoupeFinding[],
   expectedHead?: string,
+  opts?: {
+    readonly reply?: ReplySink;
+    readonly threadContext?: ThreadPromptContext;
+    readonly extraInstruction?: string;
+  },
 ): Promise<void> {
+  const reply = opts?.reply ?? makeReplySink(octokit, ref);
   const { data: pr } = await octokit.pulls.get(ref);
   if (pr.merged || pr.state === "closed") {
-    await postIssueComment(
-      octokit,
-      ref,
+    await reply.post(
       "⏸️ This PR is no longer open, so I did not apply or push a fix.",
     );
     return;
@@ -488,9 +530,7 @@ async function runFix(
     );
   }
   if (!isSameRepoPull(pr, `${ref.owner}/${ref.repo}`)) {
-    await postIssueComment(
-      octokit,
-      ref,
+    await reply.post(
       "I can't push fixes to a fork's branch. Please pull the change in yourself.",
     );
     return;
@@ -540,8 +580,21 @@ async function runFix(
     await harness.review({
       systemPrompt: buildFixSystemPrompt(),
       userPrompt: findings
-        ? buildFixFindingsUserPrompt(findings, pull.files, { diffPath })
-        : buildFixUserPrompt(instruction, pull.files, { diffPath }),
+        ? buildFixFindingsUserPrompt(findings, pull.files, {
+            diffPath,
+            ...(opts?.threadContext
+              ? { threadContext: opts.threadContext }
+              : {}),
+            ...(opts?.extraInstruction
+              ? { instruction: opts.extraInstruction }
+              : {}),
+          })
+        : buildFixUserPrompt(instruction, pull.files, {
+            diffPath,
+            ...(opts?.threadContext
+              ? { threadContext: opts.threadContext }
+              : {}),
+          }),
       model: config.model,
       agentic: true,
       readOnly: false,
@@ -559,10 +612,8 @@ async function runFix(
     });
 
     if (!git(cwd, ["status", "--porcelain"])) {
-      await postIssueComment(
-        octokit,
-        ref,
-        "I looked at it but didn't make any changes — nothing to fix, or I wasn't sure how.",
+      await reply.post(
+        "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
       );
       return;
     }
@@ -609,10 +660,8 @@ async function runFix(
   }
 
   if (!git(cwd, ["status", "--porcelain"])) {
-    await postIssueComment(
-      octokit,
-      ref,
-      "I looked at it but didn't make any changes — nothing to fix, or I wasn't sure how.",
+    await reply.post(
+      "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
     );
     return;
   }
@@ -621,9 +670,7 @@ async function runFix(
     () => ({ open: true }) as const,
   );
   if (!open.open) {
-    await postIssueComment(
-      octokit,
-      ref,
+    await reply.post(
       `⏸️ The PR ${open.reason} while I was working, so I did not push the fix.`,
     );
     return;
@@ -642,9 +689,7 @@ async function runFix(
     );
   }
   if (git(cwd, ["rev-parse", "FETCH_HEAD"]) !== originalHead) {
-    await postIssueComment(
-      octokit,
-      ref,
+    await reply.post(
       "I made the change, but the PR branch changed while I was working. I did not push over the newer commit; run `@loupe fix` again.",
     );
     return;
@@ -675,34 +720,43 @@ async function runFix(
   if (push.status !== 0) {
     const stderr = redactGitAuth(push.stderr, token).slice(0, 500);
     logger.warn("Fix push failed", { stderr });
-    await postIssueComment(
-      octokit,
-      ref,
+    await reply.post(
       "I made the change but couldn't push it (branch protection or permissions). The job needs `contents: write`.",
     );
     return;
   }
   const sha = git(cwd, ["rev-parse", "--short", "HEAD"]);
-  await postIssueComment(
-    octokit,
-    ref,
+  await reply.post(
     `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`)${verifyNote}. Re-review with \`@loupe review\`.`,
   );
 }
 
-/** The triggering comment plus the actor, read from the GitHub event payload. */
+/** The triggering comment plus the actor and optional inline review thread fields. */
 interface CommentEvent {
+  id?: number;
+  inReplyToId?: number;
+  path?: string;
+  line?: number | null;
+  originalLine?: number | null;
+  diffHunk?: string;
+  htmlUrl?: string;
   body: string;
   authorAssociation: string;
   login: string;
 }
 
+type InlineThreadResolution = {
+  readonly replyRootCommentId?: number;
+  readonly loupeThread?: LoupeThread;
+  readonly promptContext?: ThreadPromptContext;
+};
+
 /**
  * Cheap pre-filter before the authoritative permission check: these author
  * tiers *may* have push access, so they are worth an API round-trip. Everyone
  * else is denied without one. `author_association` is not itself an authz
- * signal — MEMBER is any org member and COLLABORATOR includes read/triage-only
- * users — so it never stands in for the real repository permission level.
+ * signal (MEMBER is any org member and COLLABORATOR includes read/triage-only
+ * users), so it never stands in for the real repository permission level.
  */
 const MAYBE_TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
@@ -712,8 +766,8 @@ const PUSH_PERMISSIONS = new Set(["admin", "write"]);
 /**
  * Authoritative authz for chat: the command reaches agent execution, the full
  * job secret set, and a branch push, so the actor must hold real push access
- * (`admin`/`write`) on the repo — not merely an org membership or a read-only
- * collaborator slot. Fails closed: any API error denies.
+ * (`admin`/`write`) on the repo (not merely org membership or read-only
+ * collaborator access). Fails closed: any API error denies.
  */
 async function hasPushAccess(
   octokit: Octokit,
@@ -738,13 +792,20 @@ async function hasPushAccess(
   }
 }
 
-/** Extract the triggering comment and its actor from the GitHub event payload. */
+/** Extract the triggering comment, actor, and inline thread metadata from the GitHub event payload. */
 function readCommentEvent(eventPath: string): CommentEvent | undefined {
   const event: unknown = JSON.parse(readFileSync(eventPath, "utf8"));
   const parsed = z
     .object({
       comment: z
         .object({
+          id: z.number().int().positive().optional(),
+          in_reply_to_id: z.number().int().positive().nullish(),
+          path: z.string().optional(),
+          line: z.number().int().positive().nullish(),
+          original_line: z.number().int().positive().nullish(),
+          diff_hunk: z.string().optional(),
+          html_url: z.string().optional(),
           body: z.string(),
           author_association: z.string(),
           user: z.object({ login: z.string() }),
@@ -753,14 +814,165 @@ function readCommentEvent(eventPath: string): CommentEvent | undefined {
     })
     .safeParse(event);
   if (!parsed.success || !parsed.data.comment) return undefined;
-  const { body, author_association, user } = parsed.data.comment;
-  return { body, authorAssociation: author_association, login: user.login };
+  const c = parsed.data.comment;
+  return {
+    ...(c.id !== undefined ? { id: c.id } : {}),
+    ...(typeof c.in_reply_to_id === "number"
+      ? { inReplyToId: c.in_reply_to_id }
+      : {}),
+    ...(c.path ? { path: c.path } : {}),
+    ...(c.line !== undefined ? { line: c.line } : {}),
+    ...(c.original_line !== undefined ? { originalLine: c.original_line } : {}),
+    ...(c.diff_hunk ? { diffHunk: c.diff_hunk } : {}),
+    ...(c.html_url ? { htmlUrl: c.html_url } : {}),
+    body: c.body,
+    authorAssociation: c.author_association,
+    login: c.user.login,
+  };
 }
 
 /**
- * Handle an `@loupe` mention on a PR comment: dispatch a command
- * (`review` / `help`) or answer a free-form question grounded in the diff.
- * A comment without the mention is ignored.
+ * Resolve full inline review thread context for a `pull_request_review_comment`
+ * trigger: locates the matching Loupe thread (if Loupe-authored) and collects
+ * thread comment history + root comment ID for in-thread replies.
+ */
+async function resolveInlineThreadContext(
+  octokit: Octokit,
+  ref: PullRef,
+  comment: CommentEvent,
+  logger: Logger,
+): Promise<InlineThreadResolution> {
+  let replyRootCommentId = comment.inReplyToId ?? comment.id;
+  let loupeThread: LoupeThread | undefined;
+
+  if (typeof octokit.graphql === "function") {
+    try {
+      const threads = await listLoupeThreads(octokit, ref);
+      loupeThread = threads.find(
+        (t) =>
+          (replyRootCommentId !== undefined &&
+            t.rootCommentId === replyRootCommentId) ||
+          (comment.id !== undefined &&
+            (t.rootCommentId === comment.id ||
+              t.replies.some((r) => r.id === comment.id))) ||
+          (comment.htmlUrl !== undefined &&
+            (t.url === comment.htmlUrl ||
+              t.replies.some((r) => r.url === comment.htmlUrl))),
+      );
+      if (loupeThread?.rootCommentId !== undefined) {
+        replyRootCommentId = loupeThread.rootCommentId;
+      }
+    } catch (err) {
+      logger.warn("Could not list Loupe threads for inline review reply", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  let restRootBody: string | undefined;
+  let restReplies: { readonly author: string; readonly body: string }[] = [];
+  if (
+    !loupeThread &&
+    replyRootCommentId !== undefined &&
+    typeof octokit.paginate === "function" &&
+    typeof octokit.pulls?.listReviewComments === "function"
+  ) {
+    try {
+      const all = (await octokit.paginate(octokit.pulls.listReviewComments, {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        per_page: 100,
+      })) as ReadonlyArray<{
+        readonly id: number;
+        readonly in_reply_to_id?: number | null;
+        readonly body?: string | null;
+        readonly user?: { readonly login?: string | null } | null;
+      }>;
+      const byId = new Map(all.map((c) => [c.id, c]));
+      // Walk up `in_reply_to_id` in case the webhook pointed to a nested reply.
+      let rootId = replyRootCommentId;
+      const visited = new Set<number>([rootId]);
+      while (true) {
+        const parent = byId.get(rootId)?.in_reply_to_id;
+        if (typeof parent !== "number" || visited.has(parent)) break;
+        visited.add(parent);
+        rootId = parent;
+      }
+      replyRootCommentId = rootId;
+      const rootComment = byId.get(rootId);
+      if (rootComment?.body) restRootBody = rootComment.body;
+      restReplies = all
+        .filter((c) => c.in_reply_to_id === rootId && Boolean(c.body?.trim()))
+        .map((c) => ({
+          author: c.user?.login ?? "unknown",
+          body: (c.body ?? "").trim(),
+        }));
+    } catch (err) {
+      logger.debug("Could not fetch REST review comments for thread context", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const path = loupeThread?.path ?? comment.path;
+  const line =
+    loupeThread?.line ?? comment.line ?? comment.originalLine ?? null;
+  const replies = loupeThread
+    ? loupeThread.replies.map((r) => ({ author: r.author, body: r.body }))
+    : restReplies;
+  const findingBody = loupeThread
+    ? [loupeThread.title, loupeThread.body].filter(Boolean).join("\n\n")
+    : restRootBody;
+
+  const promptContext: ThreadPromptContext | undefined = path
+    ? {
+        path,
+        ...(line !== null ? { line } : {}),
+        ...(comment.originalLine !== undefined
+          ? { originalLine: comment.originalLine }
+          : {}),
+        ...(comment.diffHunk ? { diffHunk: comment.diffHunk } : {}),
+        ...(findingBody ? { findingBody } : {}),
+        ...(loupeThread?.reviewer ? { reviewer: loupeThread.reviewer } : {}),
+        ...(replies.length > 0 ? { replies } : {}),
+      }
+    : undefined;
+
+  return {
+    ...(replyRootCommentId !== undefined ? { replyRootCommentId } : {}),
+    ...(loupeThread ? { loupeThread } : {}),
+    ...(promptContext ? { promptContext } : {}),
+  };
+}
+
+/**
+ * Strip hidden Loupe control markers (`<!-- loupe:... -->` / `<!-- loupe-review... -->`)
+ * and reserved lifecycle confirmation prefixes (`✅ Dismissed by @...`,
+ * `✅ Verified fixed in ...`) from model-generated chat output so prompt
+ * injection in PR comments cannot forge dismissal or verification records.
+ */
+export function sanitizeChatOutput(text: string): string {
+  let out = text;
+  let prev: string;
+  do {
+    prev = out;
+    out = out.replace(/<!--\s*loupe\b[\s\S]*?-->/gi, "");
+  } while (out !== prev);
+  return out
+    .replace(
+      /^[ \t>*-]*(?:[#*_`]+[ \t]*)*✅[ \t]*(?:Dismissed by @|Verified fixed in\b).*$/gim,
+      "",
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Handle an `@loupe` mention on a PR comment or inline review thread reply:
+ * dispatch a command (`review` / `fix` / `dismiss` / `help`) or answer a
+ * free-form question grounded in the diff (and thread context when invoked
+ * inside an inline review thread). A comment without the mention is ignored.
  */
 export async function handleComment(
   config: Config,
@@ -774,7 +986,7 @@ export async function handleComment(
   // hold real push access on the repo, since the command reaches agent
   // execution, the job secrets, and a branch push. `author_association` is only
   // a cheap pre-filter; the repository permission level is the authoritative
-  // gate. Ignore silently — a comment reply here is an unauth-triggerable write.
+  // gate. Ignore silently so unauthorized actors cannot trigger writes.
   const octokit = makeOctokit(config.token, logger);
   if (
     !MAYBE_TRUSTED_ASSOCIATIONS.has(comment.authorAssociation) ||
@@ -806,15 +1018,28 @@ export async function handleComment(
     pull_number: config.pullNumber,
   };
 
+  const isReviewThread =
+    config.eventName === "pull_request_review_comment" ||
+    comment.inReplyToId !== undefined ||
+    Boolean(comment.path);
+  const threadCtx = isReviewThread
+    ? await resolveInlineThreadContext(octokit, ref, comment, logger)
+    : undefined;
+  const reply = makeReplySink(octokit, ref, threadCtx?.replyRootCommentId);
+
   if (/^help\b/i.test(instruction) || instruction.length === 0) {
-    await postIssueComment(octokit, ref, HELP);
+    await reply.post(HELP);
     return;
   }
 
   const isReviewCommand = /^(full\s+)?review\b/i.test(instruction);
-  const fixMatch = isReviewCommand
+  const dismissMatch = isReviewCommand
     ? null
-    : /^fix\b[:\s]*(.*)/is.exec(instruction);
+    : /^dismiss(?:\b[:\s]*(.*))?$/is.exec(instruction);
+  const fixMatch =
+    isReviewCommand || dismissMatch
+      ? null
+      : /^fix\b[:\s]*(.*)/is.exec(instruction);
   const expectedRepo = `${config.owner}/${config.repo}`;
 
   // Fail closed before any ack, reviewer preload, credential resolution, or
@@ -826,10 +1051,16 @@ export async function handleComment(
   try {
     ({ data: initialPr } = await octokit.pulls.get(ref));
   } catch (err) {
-    const what = isReviewCommand ? "re-review" : fixMatch ? "fix" : "answer";
+    const what = isReviewCommand
+      ? "re-review"
+      : dismissMatch
+        ? "dismissal"
+        : fixMatch
+          ? "fix"
+          : "answer";
     if (isReviewCommand) process.exitCode = 1;
     try {
-      await postFailure(octokit, ref, what, err, logger);
+      await postFailure(reply, what, err, logger);
     } catch (postErr) {
       logger.warn("Could not post chat failure comment", {
         what,
@@ -842,14 +1073,18 @@ export async function handleComment(
 
   if (!isSameRepoPull(initialPr, expectedRepo)) {
     logger.warn("Refusing @loupe command on fork PR", {
-      command: isReviewCommand ? "review" : fixMatch ? "fix" : "question",
+      command: isReviewCommand
+        ? "review"
+        : dismissMatch
+          ? "dismiss"
+          : fixMatch
+            ? "fix"
+            : "question",
       headRepo: initialPr.head?.repo?.full_name ?? null,
       baseRepo: initialPr.base?.repo?.full_name ?? null,
       expectedRepo,
     });
-    await postIssueComment(
-      octokit,
-      ref,
+    await reply.post(
       fixMatch
         ? "I can't push fixes to a fork's branch. Please pull the change in yourself."
         : FORK_CHAT_REFUSAL,
@@ -857,13 +1092,47 @@ export async function handleComment(
     return;
   }
 
+  if (dismissMatch) {
+    logger.info("Chat command: dismiss", {
+      inThread: isReviewThread,
+      actor: comment.login,
+    });
+    if (!isReviewThread) {
+      await reply.post(
+        "`@loupe dismiss` can only be used inside a Loupe review thread. Reply directly on the finding thread you want to dismiss.",
+      );
+      return;
+    }
+    if (!threadCtx?.loupeThread) {
+      await reply.post("I can only dismiss Loupe-authored review threads.");
+      return;
+    }
+    if (threadCtx.loupeThread.isResolved) {
+      await reply.post("This Loupe review thread is already resolved.");
+      return;
+    }
+    const rawReason = dismissMatch[1]?.trim() || undefined;
+    const cleanReason = rawReason
+      ?.replace(/<!--|-->/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 200);
+    const marker = formatDismissalMarker(comment.login, cleanReason);
+    const confirmation = cleanReason
+      ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
+      : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+    try {
+      await reply.post(confirmation);
+      await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+    } catch (err) {
+      await postFailure(reply, "dismissal", err, logger);
+    }
+    return;
+  }
+
   if (isReviewCommand) {
     logger.info("Chat command: review");
-    const ackId = await postIssueComment(
-      octokit,
-      ref,
-      "🔍 On it — re-reviewing this PR.",
-    );
+    const ackId = await reply.post("🔍 On it: re-reviewing this PR.");
     let outcomes: readonly ReviewerOutcome[] | undefined;
     try {
       const initialClosure = closureMessageIfPrNotOpen({
@@ -871,11 +1140,11 @@ export async function handleComment(
         state: initialPr.state,
       });
       if (initialClosure) {
-        logger.warn("Skipping re-review — PR no longer open", {
+        logger.warn("Skipping re-review: PR no longer open", {
           merged: Boolean(initialPr.merged),
           state: initialPr.state,
         });
-        await updateIssueComment(octokit, ref, ackId, initialClosure);
+        await reply.update(ackId, initialClosure);
         return [];
       }
       // Load reviewers from the trusted base checkout BEFORE switching workdir
@@ -917,28 +1186,24 @@ export async function handleComment(
       if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
       const { data: pr } = await octokit.pulls.get(ref);
       // Apply the same freshness rule as the combined-summary gate (issue #39):
-      // the re-review was an explicit request, so the ack should still resolve —
+      // the re-review was an explicit request, so the ack should still resolve,
       // but if the PR merged or closed while the reviewers ran, do not post the
-      // verdict summary onto a dead PR. A short closure message resolves the ack
-      // without carrying findings. This reuses the fetch already needed for the
-      // header SHA, so it adds no API call.
+      // verdict summary onto a dead PR.
       const closure = closureMessageIfPrNotOpen({
         merged: Boolean(pr.merged),
         state: pr.state,
       });
       if (closure) {
         logger.warn(
-          "Skipping re-review completion verdict — PR no longer open",
+          "Skipping re-review completion verdict: PR no longer open",
           {
             merged: Boolean(pr.merged),
             state: pr.state,
           },
         );
-        await updateIssueComment(octokit, ref, ackId, closure);
+        await reply.update(ackId, closure);
       } else {
-        await updateIssueComment(
-          octokit,
-          ref,
+        await reply.update(
           ackId,
           renderReviewCompletion(outcomes, pr.head.sha, config.dirs),
         );
@@ -947,36 +1212,27 @@ export async function handleComment(
       const reason = err instanceof Error ? err.message : String(err);
       logger.error("Chat command failed: review", { error: reason });
       process.exitCode = 1;
-      await updateIssueComment(
-        octokit,
-        ref,
+      await reply.update(
         ackId,
         err instanceof CombinedSummaryPublicationError
-          ? `⚠️ Re-review finished, but Loupe could not publish the combined summary — ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`
-          : `⚠️ Loupe could not complete the re-review — ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
+          ? `⚠️ Re-review finished, but Loupe could not publish the combined summary: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`
+          : `⚠️ Loupe could not complete the re-review: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
       );
-      // Re-throw so main()'s .catch writes status (failed, or the recovered
-      // reviewer kind for a quota/rate-limit failure whose summary post threw).
-      // Without this, a chat review that fails to start leaves status empty —
-      // the same silent-green gap this PR targets, since exitCode=1 is masked
-      // by the default continue-on-error: true.
       throw err;
     }
     return outcomes;
   }
 
   if (fixMatch) {
-    logger.info("Chat command: fix");
-    const ackId = await postIssueComment(
-      octokit,
-      ref,
-      "🔧 Got it — preparing the fix and collecting the current findings.",
+    logger.info("Chat command: fix", { inThread: isReviewThread });
+    const ackId = await reply.post(
+      isReviewThread
+        ? "🔧 Got it: preparing the fix for this review thread."
+        : "🔧 Got it: preparing the fix and collecting the current findings.",
     );
     try {
       if (initialPr.merged || initialPr.state === "closed") {
-        await updateIssueComment(
-          octokit,
-          ref,
+        await reply.update(
           ackId,
           "⏸️ This PR is no longer open, so I did not apply or push a fix.",
         );
@@ -985,6 +1241,58 @@ export async function handleComment(
       const requested = fixMatch[1]?.trim() ?? "";
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
+      let extraInstruction: string | undefined;
+
+      if (isReviewThread && threadCtx?.promptContext) {
+        // Thread-scoped fix: target ONLY this single review thread's finding.
+        findingsHead = initialPr.head.sha;
+        if (threadCtx.loupeThread) {
+          const t = threadCtx.loupeThread;
+          findings = [
+            {
+              reviewer: t.reviewer,
+              path: t.path,
+              ...(t.line !== null ? { line: t.line } : {}),
+              body: [t.title, t.body].filter(Boolean).join("\n\n"),
+              sha: t.sha,
+              url: t.url,
+              ...(t.fingerprint ? { fingerprint: t.fingerprint } : {}),
+            },
+          ];
+          if (requested && !/^all$/i.test(requested)) {
+            extraInstruction = requested;
+          }
+          const loc = t.line !== null ? `${t.path}:${t.line}` : t.path;
+          await reply.update(
+            ackId,
+            `🔧 Fixing this thread finding on \`${loc}\`. I'll reply here when the commit is pushed.`,
+          );
+        } else {
+          await reply.update(
+            ackId,
+            `🔧 Working on the fix for this review thread on \`${threadCtx.promptContext.path}\`. I'll reply here when the commit is pushed.`,
+          );
+        }
+        await runFix(
+          config,
+          octokit,
+          ref,
+          findings
+            ? `fix finding on ${threadCtx.promptContext.path}`
+            : requested ||
+                `fix review thread on ${threadCtx.promptContext.path}`,
+          logger,
+          findings,
+          findingsHead,
+          {
+            reply,
+            threadContext: threadCtx.promptContext,
+            ...(extraInstruction ? { extraInstruction } : {}),
+          },
+        );
+        return;
+      }
+
       if (!requested || /^all$/i.test(requested)) {
         findingsHead = initialPr.head.sha;
         const configured = config.configPath
@@ -1003,22 +1311,18 @@ export async function handleComment(
           new Set(configured),
         );
         if (findings.length === 0) {
-          await updateIssueComment(
-            octokit,
-            ref,
+          await reply.update(
             ackId,
             "✅ There are no open Loupe findings for the current PR head.",
           );
           return;
         }
       }
-      await updateIssueComment(
-        octokit,
-        ref,
+      await reply.update(
         ackId,
         findings
-          ? `🔧 Fixing ${findings.length} open finding${findings.length === 1 ? "" : "s"} from ${new Set(findings.map((finding) => finding.reviewer)).size} reviewer${new Set(findings.map((finding) => finding.reviewer)).size === 1 ? "" : "s"}. I’ll update this PR when the commit is pushed.`
-          : "🔧 Working on the requested change now. I’ll update this PR when the commit is pushed.",
+          ? `🔧 Fixing ${findings.length} open finding${findings.length === 1 ? "" : "s"} from ${new Set(findings.map((finding) => finding.reviewer)).size} reviewer${new Set(findings.map((finding) => finding.reviewer)).size === 1 ? "" : "s"}. I'll update this PR when the commit is pushed.`
+          : "🔧 Working on the requested change now. I'll update this PR when the commit is pushed.",
       );
       await runFix(
         config,
@@ -1028,24 +1332,26 @@ export async function handleComment(
         logger,
         findings,
         findingsHead,
+        { reply },
       );
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       logger.error("Chat command failed: fix", { error: reason });
-      await updateIssueComment(
-        octokit,
-        ref,
+      await reply.update(
         ackId,
-        `⚠️ I couldn't complete the fix — ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
+        `⚠️ I couldn't complete the fix: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
       );
     }
     return;
   }
 
-  // Free-form question → answer agentically with checkout access when
+  // Free-form question -> answer agentically with checkout access when
   // available, falling back to a bounded inline diff in an isolated temp dir
   // otherwise (so a failed PR-head checkout can never expose stale base files).
-  logger.info("Chat question", { chars: instruction.length });
+  logger.info("Chat question", {
+    chars: instruction.length,
+    inThread: isReviewThread,
+  });
   let chatDiffPath: string | undefined;
   let headlessWorkdir: string | undefined;
   try {
@@ -1073,6 +1379,9 @@ export async function handleComment(
       systemPrompt: buildChatSystemPrompt({ agentic: agenticChat }),
       userPrompt: buildChatUserPrompt(instruction, pull.files, {
         diffPath: chatDiffPath,
+        ...(threadCtx?.promptContext
+          ? { threadContext: threadCtx.promptContext }
+          : {}),
       }),
       model: config.model,
       agentic: agenticChat,
@@ -1088,10 +1397,11 @@ export async function handleComment(
           : undefined,
       logger,
     });
-    const answer = stdout.trim() || "I couldn't produce an answer for that.";
-    await postIssueComment(octokit, ref, answer);
+    const sanitized = sanitizeChatOutput(stdout);
+    const answer = sanitized || "I couldn't produce an answer for that.";
+    await reply.post(answer);
   } catch (err) {
-    await postFailure(octokit, ref, "answer", err, logger);
+    await postFailure(reply, "answer", err, logger);
   } finally {
     removeDiffFile(chatDiffPath);
     if (headlessWorkdir) {

@@ -55,7 +55,7 @@ whose globs match a changed file and posts each as its own labeled review
 | `streamingPublication`   | no       | Top-level boolean (default `false`; also `streaming-publication` Action input / `LOUPE_STREAMING_PUBLICATION`). When `true` with 2+ active reviewers, each reviewer publishes its inline comments as soon as it finishes and updates the combined summary progressively (`⏳ Running` rows for peers still in flight), with serialized post-publish cross-reviewer dedup so fast reviewers are never blocked behind a slow straggler. Formally verified in `formal/streaming-publish/Spec.tla`.                                                                                                                                                                                                                              |
 | `procedure`              | no       | `false` drops the always-on review procedure (caller check, wrapper rule) from this reviewer's prompt. Also a top-level default.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `promptCache`            | no       | `false` (default `true`) suppresses the stable prompt-cache key loupe sends so the provider reuses the cached system prefix. Set `false` for a reviewer whose model rejects `prompt_cache_key` as an unrecognized argument (e.g. some OpenAI-compatible endpoints strict-validate unknown fields); those models cache the prefix automatically by match, so the key adds nothing and its presence can 400. Also a top-level default and the `prompt-cache` Action input / `--no-prompt-cache` flag. The whip harness also self-heals a cache-key 400 by retrying without the key, so this flag only skips that wasted round-trip.                                                                                            |
-| `priorComments`          | no       | What happens to this reviewer's earlier inline comments on a re-review: `resolve` (default: resolve the thread, history kept) \| `delete` \| `keep` (leave them, new comments accumulate). Also a top-level default and the `prior-comments` Action input / `--prior-comments` flag.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `priorComments`          | no       | What happens to this reviewer's earlier inline threads on a re-review: `resolve` (default: stateful thread reconciliation that keeps matching still-unfixed open discussions intact, edits kept root comments in place only on genuine upgrades, and resolves fixed threads with history preserved) \| `delete` (opt-in: delete prior comments before re-posting) \| `keep` (leave prior threads untouched so new comments accumulate). Also a top-level default and the `prior-comments` Action input / `--prior-comments` flag. |
 | `maxComments`            | no       | Max inline comments posted (default 10). Extras are ranked out by severity and listed in a collapsed "Additional findings" section of the summary; a demoted blocker still requests changes. Also a top-level default and the `max-comments` Action input / `--max-comments` flag.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `crossReviewerDedup`     | no       | `false` lets the same finding post from multiple reviewers (no dedup). Default `true`: before posting, findings from different reviewers on the same file within +/-8 lines are deduplicated when bodies match (`bodySimilarity >= 0.45`, or `>= 0.10` within +/-3 lines) or both titles match with corroborating body overlap (or highly specific 4+ word titles). Higher severity wins (`blocker` > `warning` > `nit`); on equal severity, specialized reviewers beat generic `"code"`/`"default"`. Also a top-level default and the `cross-reviewer-dedup` Action input.                                                                                                                                                  |
 
@@ -161,8 +161,8 @@ Two scopes:
 ## Signal-to-noise features
 
 - **Verification pass** (on by default): after inline findings and PR-level
-  `concerns` are produced (and after any already-human-resolved findings are
-  filtered out), a second inference judges each one real or not (`real:
+  `concerns` are produced (and after findings matching human-resolved or
+  authorized `@loupe dismiss` threads are filtered out), a second inference judges each one real or not (`real:
 true|false`), may optionally suggest a lower `severity` (downgrade-only:
   `blocker → warning|nit`, `warning → nit`; never escalates), can synthesize
   a committable `suggestion` block for kept findings that lack one (re-validated
@@ -247,14 +247,16 @@ maintain one persistent summary comment per reviewer.
   non-overlapping suggestions exist. Below the cockpit sit expanded sections for
   any non-clean-collapsible reviewer (findings, concerns, off-diff or dropped
   notes, failures, degraded runs, or model diagrams/details), with
-  severity-matched Alert callouts for **PR-level concerns**, clickable findings
-  table, optional **Highlights**, model Mermaid diagram or deterministic **Blast
-  radius map** (when external callers, `elevated`/`high` churn hotspots, or 4+
-  changed files exist; auto-opened for blocker+caller/`elevated`/`high`-hotspot
-  maps), **Other notes**, and
-  `Run details`, followed by one shared collapsed drawer for passed reviewers, a
-  copyable aggregate **Prompt for AI agent** drawer, and a quiet footer with
-  `Not run` reviewers and `<kbd>@loupe</kbd>` command hints. See
+  severity-matched Alert callouts for **PR-level concerns**, optional
+  **Highlights**, model Mermaid diagram or deterministic **Blast radius map**
+  (when external callers, `elevated`/`high` churn hotspots, or 4+ changed files
+  exist; auto-opened for blocker+caller/`elevated`/`high`-hotspot maps), **Other
+  notes**, and `Run details` (combined summaries use the unified **Findings to
+  address** table at the top instead of repeating a per-reviewer findings table;
+  standalone single-reviewer summaries keep their clickable findings table),
+  followed by one shared collapsed drawer for passed reviewers, a copyable
+  aggregate **Prompt for AI agent** drawer, and a quiet footer with `Not run`
+  reviewers and `<kbd>@loupe</kbd>` command hints. See
   [GitHub objects](./how-it-works/github-objects.md#summary-comment-body) for
   the full layout.
 - **Inline comments**: one per `finding`, on the exact diff line, rendered with
