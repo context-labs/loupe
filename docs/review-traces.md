@@ -22,8 +22,9 @@ reviewer at a glance.
 For every reviewer (or the single default review), the summary gets one section
 (`### \`<reviewer>\``) containing:
 
-- **metadata** — the harness (`whip`, `claude`, …), model, and phase labels
-  (`primary`, `fallback`, `ensemble:<model>`, `verify`) carried on the events,
+- **metadata**: the harness (`whip`, `claude`, ...), model, and phase labels
+  (`primary`, `fallback`, `ensemble:<model>`, `verify`,
+  `verify-minority/<harness>:<model>[:shard-N]`) carried on the events,
   when present;
 - **reasoning** — a collapsed `<details>` block with the total reasoning char
   count and the head of the aggregated reasoning text (bounded);
@@ -106,9 +107,10 @@ bun run test
   mapped to the normalized `HarnessTraceEvent` union and emitted through the
   optional `HarnessContext.trace` callback. It also scrubs the run's known
   credential values from every emitted payload. Nothing here knows about GitHub.
-- `@loupe/core` owns **threading** — the trace callback is forwarded through
+- `@loupe/core` owns **threading**: the trace callback is forwarded through
   `ReviewRequest` into every harness call (the primary agentic run, the one-shot
-  fallback, each ensemble model, and the verification pass), with a `phase`
+  fallback, each ensemble model, the verification pass, and ensemble minority
+  verification `verify-minority/<harness>:<model>[:shard-N]`), with a `phase`
   label on each. Nothing here knows about Actions either.
 - `@loupe/action` owns **rendering/writing** — `packages/action/src/trace.ts`
   collects per-reviewer events into per-reviewer arrays (safe with parallel

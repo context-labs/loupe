@@ -2889,6 +2889,55 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(postedInline).toContain("🤝 2/2");
   });
 
+  it("reaches 2/2 consensus when two legs share a canonical model across different harnesses", async () => {
+    const api = fakeOctokit({});
+    const bug = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker" as const,
+      title: "Unchecked dereference in handler",
+      body: "Handler dereferences nullable payload without checking.",
+    };
+    const claudeHarness: Harness = {
+      name: "claude",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) =>
+        ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ? verifyAll(1)
+          : reviewJson([bug]),
+    };
+    const piHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () => reviewJson([bug]),
+    };
+
+    const produced = await produceReview(
+      request(api, claudeHarness, checkout(), {
+        ensembleModels: [
+          { model: "claude-sonnet-4-6", harness: claudeHarness },
+          { model: "anthropic/claude-sonnet-4-6", harness: piHarness },
+        ],
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    expect(produced.uncertain).toEqual([]);
+    expect(produced.inline[0]?.consensus).toEqual({
+      agreedModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      panelModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      agreement: 1,
+    });
+  });
+
   it("promotes high-severity minority findings ONLY on explicit real:true verdict using a cross-family panel verifier and drops refuted ones", async () => {
     const api = fakeOctokit({});
     const verifyCalls: HarnessContext[] = [];
@@ -3021,6 +3070,24 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(produced.uncertain).toEqual([]);
     expect(produced.diagnostics.profileDropped).toBe(1);
     expect(produced.diagnostics.verify).toBe("passed");
+
+    // Under assertive (which keeps nits), a minority finding downgraded to nit
+    // is NOT promoted inline and remains in uncertain with its calibrated severity.
+    const assertiveProduced = await produceReview(
+      request(api, harness, checkout(), {
+        profile: "assertive",
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      }),
+    );
+    expect(assertiveProduced.inline).toEqual([]);
+    expect(assertiveProduced.uncertain).toHaveLength(1);
+    expect(assertiveProduced.uncertain[0]?.severity).toBe("nit");
+    expect(assertiveProduced.uncertain[0]?.title).toBe("Overstated warning");
+    expect(
+      assertiveProduced.uncertain[0]?.consensus?.verifiedMinority,
+    ).toBeUndefined();
+    expect(assertiveProduced.diagnostics.profileDropped).toBe(0);
+    expect(assertiveProduced.diagnostics.verify).toBe("passed");
   });
 
   it("NEVER promotes minority findings when verification fails, returns invalid output, is skipped, or omits the verdict ID (fail-closed)", async () => {

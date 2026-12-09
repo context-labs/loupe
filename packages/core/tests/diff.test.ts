@@ -1066,4 +1066,174 @@ describe("ensemble v2: canonical model vote dedup, fixed denominator, clustering
     // verifiedMinority is cleared once >= 2 distinct models agreed.
     expect(rSec?.inline[0]?.consensus?.verifiedMinority).toBeUndefined();
   });
+
+  it("does not merge unrelated findings citing `leg.harness` 10 lines apart from the same model or across two models", () => {
+    const bugA = {
+      path: "packages/core/src/index.ts",
+      line: 100,
+      severity: "warning" as const,
+      title: "Missing null check before provider lookup",
+      body: "Dereferencing `leg.harness` before verifying resolution throws when credentials are absent.",
+    };
+    const bugB = {
+      path: "packages/core/src/index.ts",
+      line: 110,
+      severity: "warning" as const,
+      title: "Telemetry logs raw object reference",
+      body: "Passing `leg.harness` directly to structured logs prints an unserialized instance instead of its string label.",
+    };
+
+    expect(findingsAgree(bugA, bugB)).toBe(false);
+
+    // Same model raising two distinct bugs 10 lines apart: neither is dropped.
+    const sameModel = mergeEnsemble(
+      [
+        { model: "openai/gpt-5.4", findings: [bugA, bugB] },
+        { model: "anthropic/claude-opus-4-6", findings: [] },
+      ],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"] },
+    );
+    expect(sameModel.confirmed).toEqual([]);
+    expect(sameModel.uncertain).toHaveLength(2);
+
+    // Two different models raising unrelated bugs citing `leg.harness` 10 lines apart: no false 2/2 confirmation.
+    const twoModels = mergeEnsemble(
+      [
+        { model: "openai/gpt-5.4", findings: [bugA] },
+        { model: "anthropic/claude-opus-4-6", findings: [bugB] },
+      ],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"] },
+    );
+    expect(twoModels.confirmed).toEqual([]);
+    expect(twoModels.uncertain).toHaveLength(2);
+
+    // Same model raising two findings 10 lines apart even with matching titles never collapses beyond the 5-line window.
+    const sameModelMatchingTitle = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          findings: [
+            {
+              path: "src/webhook.ts",
+              line: 10,
+              severity: "blocker" as const,
+              title: "Missing signature check on webhook payload",
+              body: "First endpoint parses JSON before checking signature.",
+            },
+            {
+              path: "src/webhook.ts",
+              line: 20,
+              severity: "blocker" as const,
+              title: "Missing signature check on webhook payload",
+              body: "Second endpoint parses JSON before checking signature.",
+            },
+          ],
+        },
+        { model: "anthropic/claude-opus-4-6", findings: [] },
+      ],
+      undefined,
+      { panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"] },
+    );
+    expect(sameModelMatchingTitle.confirmed).toEqual([]);
+    expect(sameModelMatchingTitle.uncertain).toHaveLength(2);
+  });
+
+  it("distinguishes same-model legs by differing harness or reasoning while collapsing exact duplicates", () => {
+    const bug = {
+      path: "src/auth.ts",
+      line: 14,
+      severity: "blocker" as const,
+      title: "Unchecked token expiry",
+      body: "Session verification accepts expired tokens without checking `exp`.",
+    };
+
+    // Mixed-harness panel on the same canonical model reaches 2/2 consensus.
+    const mixedHarness = mergeEnsemble(
+      [
+        { model: "claude-sonnet-4-6", harness: "claude", findings: [bug] },
+        {
+          model: "anthropic/claude-sonnet-4-6",
+          harness: "pi",
+          findings: [bug],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          { model: "claude-sonnet-4-6", harness: "claude" },
+          { model: "anthropic/claude-sonnet-4-6", harness: "pi" },
+        ],
+      },
+    );
+    expect(mixedHarness.confirmed).toHaveLength(1);
+    expect(mixedHarness.uncertain).toEqual([]);
+    expect(mixedHarness.confirmed[0]?.consensus).toEqual({
+      agreedModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      panelModels: [
+        "anthropic/claude-sonnet-4-6@claude",
+        "anthropic/claude-sonnet-4-6@pi",
+      ],
+      agreement: 1,
+    });
+
+    // Mixed-reasoning panel on the same canonical model and harness reaches 2/2 consensus.
+    const mixedReasoning = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          harness: "whip",
+          reasoning: "low",
+          findings: [bug],
+        },
+        {
+          model: "gpt-5.4",
+          harness: "whip",
+          reasoning: "high",
+          findings: [bug],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          { model: "openai/gpt-5.4", harness: "whip", reasoning: "low" },
+          { model: "gpt-5.4", harness: "whip", reasoning: "high" },
+        ],
+      },
+    );
+    expect(mixedReasoning.confirmed).toHaveLength(1);
+    expect(mixedReasoning.confirmed[0]?.consensus).toEqual({
+      agreedModels: ["openai/gpt-5.4@low", "openai/gpt-5.4@high"],
+      panelModels: ["openai/gpt-5.4@low", "openai/gpt-5.4@high"],
+      agreement: 1,
+    });
+
+    // Identical (model, harness, reasoning) tuple still collapses to 1 voter and cannot confirm.
+    const exactDup = mergeEnsemble(
+      [
+        { model: "claude-sonnet-4-6", harness: "claude", findings: [bug] },
+        {
+          model: "anthropic/claude-sonnet-4-6",
+          harness: "claude",
+          findings: [bug],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          { model: "claude-sonnet-4-6", harness: "claude" },
+          { model: "anthropic/claude-sonnet-4-6", harness: "claude" },
+        ],
+      },
+    );
+    expect(exactDup.confirmed).toEqual([]);
+    expect(exactDup.uncertain).toHaveLength(1);
+    expect(exactDup.uncertain[0]?.consensus?.panelModels).toEqual([
+      "anthropic/claude-sonnet-4-6",
+    ]);
+  });
 });

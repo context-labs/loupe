@@ -1295,6 +1295,13 @@ program
             concurrency: opts.concurrency,
             harness,
             harnessEnv,
+            resolveHarness: (name) =>
+              resolveHarness({
+                harnessName: name,
+                providers,
+                whipConfig: settings.whip,
+                logger,
+              }),
             whipConfig: settings.whip,
             model: modelOverride,
             reasoning: reasoningOverride,

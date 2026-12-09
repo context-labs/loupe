@@ -1,7 +1,8 @@
 {
   "harness": "whip",
   "model": "moonshotai/kimi-k3.1-pro",
-  "verifyModel": "gpt-5.6-luna",
+  "verifyHarness": "pi",
+  "verifyModel": "anthropic/claude-sonnet-4-6",
   "verifyReasoning": "high",
   "timezone": "PST",
   "dir": "inference",
@@ -30,7 +31,16 @@
       "include": ["**/*.ts", "**/*.tsx"],
       "exclude": ["**/*.test.ts", "**/tests/**"],
       "skipTitlePatterns": ["^Promote development to main"],
-      "reasoning": "medium"
+      "reasoning": "medium",
+      "ensemble": [
+        "moonshotai/kimi-k3.1-pro",
+        {
+          "model": "anthropic/claude-sonnet-4-6",
+          "harness": "pi",
+          "reasoning": "high",
+          "maxTurns": 15
+        }
+      ]
     },
     {
       "name": "migrations",

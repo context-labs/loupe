@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 
 import {
+  findDuplicateEnsembleLeg,
   resolveWithin,
   type EnsembleLegSpec,
   type HarnessName,
@@ -50,7 +51,19 @@ const ensembleEntrySchema = z.union([
   ensembleLegObjectSchema,
 ]);
 
-const ensembleSchema = z.array(ensembleEntrySchema).min(2);
+const ensembleSchema = z
+  .array(ensembleEntrySchema)
+  .min(2)
+  .superRefine((entries, ctx) => {
+    const dup = findDuplicateEnsembleLeg(entries);
+    if (dup) {
+      ctx.addIssue({
+        code: "custom",
+        path: [dup.index],
+        message: `duplicate ensemble leg "${dup.canonicalModel}" (matches index ${dup.firstIndex} with identical model, harness, and reasoning); differentiate harness or reasoning or use distinct models`,
+      });
+    }
+  });
 
 const reviewerSchema = z
   .object({
@@ -223,43 +236,74 @@ function mergePrecedentsTexts(texts: readonly string[]): string | undefined {
   return nonEmpty.length > 0 ? nonEmpty.join("\n\n") : undefined;
 }
 
-const configSchema = z.object({
-  reviewers: z.array(reviewerSchema).min(1),
-  /** Skills applied to every reviewer (merged with each reviewer's own). */
-  skills: z.array(z.string()).optional(),
-  /** Optional path to a learned-precedents Markdown file shared across reviewers. */
-  precedentsFile: z.string().min(1).optional(),
-  /** Compute git churn hotspots for changed files (default true). */
-  hotspots: z.boolean().optional(),
-  /** Optional path to an incident-memory Markdown file shared across reviewers. */
-  incidentMemoryFile: z.string().min(1).optional(),
-  /** PR title regexes that fast-skip non-full runs before invoking any harness. */
-  skipTitlePatterns: z.array(regexPatternSchema).optional(),
-  // Top-level review defaults. Action inputs / CLI flags override these; these
-  // in turn override loupe's built-in defaults. Keeps harness/model/timezone/dir
-  // with the repo's review policy instead of duplicated across workflow files.
-  harness: z.string().optional(),
-  model: z.string().optional(),
-  reasoning: z.enum(["low", "medium", "high"]).optional(),
-  verifyHarness: reviewerHarnessSchema.optional(),
-  verifyModel: z.string().optional(),
-  verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
-  ensemble: ensembleSchema.optional(),
-  profile: z.enum(["quiet", "chill", "assertive"]).optional(),
-  timezone: z.string().optional(),
-  /** One directory or several; several are reviewed together from the repo root. */
-  dir: z.union([z.string(), z.array(z.string())]).optional(),
-  maxTurns: z.number().int().positive().optional(),
-  maxComments: z.number().int().positive().optional(),
-  priorComments: z.enum(["resolve", "delete", "keep"]).optional(),
-  procedure: z.boolean().optional(),
-  /** false = let the same finding post from multiple reviewers (no dedup). */
-  crossReviewerDedup: z.boolean().optional(),
-  /** true = publish each reviewer as it finishes with post-publish dedup and progressive summary updates. */
-  streamingPublication: z.boolean().optional(),
-  promptCache: z.boolean().optional(),
-  whip: whipConfigSchema.optional(),
-});
+const configSchema = z
+  .object({
+    reviewers: z.array(reviewerSchema).min(1),
+    /** Skills applied to every reviewer (merged with each reviewer's own). */
+    skills: z.array(z.string()).optional(),
+    /** Optional path to a learned-precedents Markdown file shared across reviewers. */
+    precedentsFile: z.string().min(1).optional(),
+    /** Compute git churn hotspots for changed files (default true). */
+    hotspots: z.boolean().optional(),
+    /** Optional path to an incident-memory Markdown file shared across reviewers. */
+    incidentMemoryFile: z.string().min(1).optional(),
+    /** PR title regexes that fast-skip non-full runs before invoking any harness. */
+    skipTitlePatterns: z.array(regexPatternSchema).optional(),
+    // Top-level review defaults. Action inputs / CLI flags override these; these
+    // in turn override loupe's built-in defaults. Keeps harness/model/timezone/dir
+    // with the repo's review policy instead of duplicated across workflow files.
+    harness: z.string().optional(),
+    model: z.string().optional(),
+    reasoning: z.enum(["low", "medium", "high"]).optional(),
+    verifyHarness: reviewerHarnessSchema.optional(),
+    verifyModel: z.string().optional(),
+    verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+    ensemble: ensembleSchema.optional(),
+    profile: z.enum(["quiet", "chill", "assertive"]).optional(),
+    timezone: z.string().optional(),
+    /** One directory or several; several are reviewed together from the repo root. */
+    dir: z.union([z.string(), z.array(z.string())]).optional(),
+    maxTurns: z.number().int().positive().optional(),
+    maxComments: z.number().int().positive().optional(),
+    priorComments: z.enum(["resolve", "delete", "keep"]).optional(),
+    procedure: z.boolean().optional(),
+    /** false = let the same finding post from multiple reviewers (no dedup). */
+    crossReviewerDedup: z.boolean().optional(),
+    /** true = publish each reviewer as it finishes with post-publish dedup and progressive summary updates. */
+    streamingPublication: z.boolean().optional(),
+    promptCache: z.boolean().optional(),
+    whip: whipConfigSchema.optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.ensemble && !findDuplicateEnsembleLeg(cfg.ensemble)) {
+      const dup = findDuplicateEnsembleLeg(cfg.ensemble, {
+        harness: cfg.harness,
+        reasoning: cfg.reasoning,
+      });
+      if (dup) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["ensemble", dup.index],
+          message: `duplicate ensemble leg "${dup.canonicalModel}" after inheriting top-level harness/reasoning (matches index ${dup.firstIndex})`,
+        });
+      }
+    }
+    cfg.reviewers.forEach((r, idx) => {
+      if (r.ensemble && !findDuplicateEnsembleLeg(r.ensemble)) {
+        const dup = findDuplicateEnsembleLeg(r.ensemble, {
+          harness: r.harness ?? cfg.harness,
+          reasoning: r.reasoning ?? cfg.reasoning,
+        });
+        if (dup) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["reviewers", idx, "ensemble", dup.index],
+            message: `duplicate ensemble leg "${dup.canonicalModel}" after inheriting reviewer harness/reasoning (matches index ${dup.firstIndex})`,
+          });
+        }
+      }
+    });
+  });
 
 /** The top-level, non-reviewer settings from a .loupe.json — review defaults a
  * repo declares once instead of repeating them in every workflow file. */

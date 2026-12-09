@@ -649,4 +649,74 @@ describe("heterogeneous ensemble v2 schema and verifyHarness", () => {
       KEY_FOR: "codex",
     });
   });
+
+  it("allows same-model legs with distinct harness or reasoning and rejects identical duplicate legs", () => {
+    const validMixedHarness = config({
+      ensemble: [
+        { model: "claude-sonnet-4-6", harness: "claude" },
+        { model: "anthropic/claude-sonnet-4-6", harness: "pi" },
+      ],
+      reviewers: [
+        {
+          name: "a",
+          prompt: "x",
+          ensemble: [
+            { model: "openai/gpt-5.4", reasoning: "low" },
+            { model: "gpt-5.4", reasoning: "high" },
+          ],
+        },
+      ],
+    });
+    expect(loadSettings(validMixedHarness).ensemble).toHaveLength(2);
+    expect(loadReviewers(validMixedHarness)[0]?.ensemble).toHaveLength(2);
+
+    const duplicateCases: object[] = [
+      // Duplicate canonical model aliases with identical implicit harness/reasoning.
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            ensemble: ["openai/gpt-5.4", "OpenAI:GPT-5.4"],
+          },
+        ],
+      },
+      // Duplicate canonical model + identical explicit harness.
+      {
+        ensemble: [
+          { model: "claude-sonnet-4-6", harness: "claude" },
+          { model: "anthropic/claude-sonnet-4-6", harness: "claude" },
+        ],
+        reviewers: [{ name: "a", prompt: "x" }],
+      },
+      // Duplicate after inheriting top-level harness.
+      {
+        harness: "claude",
+        ensemble: [
+          "claude-sonnet-4-6",
+          { model: "anthropic/claude-sonnet-4-6", harness: "claude" },
+        ],
+        reviewers: [{ name: "a", prompt: "x" }],
+      },
+      // Duplicate after inheriting reviewer reasoning.
+      {
+        reviewers: [
+          {
+            name: "a",
+            prompt: "x",
+            reasoning: "high",
+            ensemble: [
+              "openai/gpt-5.4",
+              { model: "gpt-5.4", reasoning: "high" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    for (const c of duplicateCases) {
+      const path = config(c);
+      expect(() => loadReviewers(path)).toThrow(/duplicate ensemble leg/i);
+    }
+  });
 });

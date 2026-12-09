@@ -515,7 +515,10 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           defaultHarnessName: harnessName,
           verifyHarnessName:
             reviewerProfile?.verifyHarness ?? settings.verifyHarness,
-          ensembleModels: reviewerProfile?.ensemble ?? settings.ensemble,
+          ensembleModels:
+            input.model === undefined
+              ? (reviewerProfile?.ensemble ?? settings.ensemble)
+              : undefined,
           resolveOne: (name) =>
             resolveHarnessFn({
               harnessName: name,

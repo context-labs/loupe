@@ -216,6 +216,13 @@ describe("loadConfig default model with whip provider", () => {
 
       vi.stubEnv("LOUPE_VERIFY_HARNESS", "bogus");
       expect(() => loadConfig()).toThrow(/Invalid verify-harness/);
+
+      vi.stubEnv("LOUPE_VERIFY_HARNESS", "pi");
+      vi.stubEnv("LOUPE_ENSEMBLE", "openai/gpt-5.4");
+      expect(() => loadConfig()).toThrow(/at least 2 models/i);
+
+      vi.stubEnv("LOUPE_ENSEMBLE", "openai/gpt-5.4,OpenAI:GPT-5.4");
+      expect(() => loadConfig()).toThrow(/duplicate canonical model/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -61,6 +61,7 @@ import {
   mergeEnsemble,
   modelFamily,
   normalizeModelId,
+  resolveEnsembleVoterIds,
   SIMILARITY_THRESHOLD,
 } from "./ensemble";
 import {
@@ -2254,13 +2255,24 @@ async function produceReviewCore(input: {
       };
       dropped = dedupeNotes(runs.map((r) => r.dropped));
       // Keep the majority threshold relative to the full configured panel of
-      // distinct canonical models, not surviving legs or duplicate model entries:
-      // a lone survivor or duplicated model stays below quorum and lands in
+      // distinct voters, not surviving legs or duplicate entries: a lone
+      // survivor or identical duplicate stays below quorum and lands in
       // uncertain rather than falsely claiming majority consensus.
       const merged = mergeEnsemble(
-        runs.map((r) => ({ model: r.leg.model, findings: r.inline })),
+        runs.map((r) => ({
+          model: r.leg.model,
+          harness: r.leg.harness.name,
+          reasoning: r.leg.reasoning,
+          findings: r.inline,
+        })),
         undefined,
-        { panelModels: ensembleLegs.map((l) => l.model) },
+        {
+          panelModels: ensembleLegs.map((l) => ({
+            model: l.model,
+            harness: l.harness.name,
+            reasoning: l.reasoning,
+          })),
+        },
       );
       inline = [...merged.confirmed];
       uncertain = [...merged.uncertain];
@@ -2406,10 +2418,33 @@ async function produceReviewCore(input: {
           maxTurns: req.maxTurns,
         };
 
+        const panelVoterIds = resolveEnsembleVoterIds(
+          ensembleLegs.map((l) => ({
+            model: l.model,
+            harness: l.harness.name,
+            reasoning: l.reasoning,
+          })),
+        );
+        const legVoterIdMap = new Map<
+          ResolvedLeg & { readonly model: string },
+          string
+        >();
+        ensembleLegs.forEach((leg, i) => {
+          legVoterIdMap.set(
+            leg,
+            panelVoterIds[i] ?? normalizeModelId(leg.model),
+          );
+        });
+
         const pickMinorityVerifier = (f: Finding): MinorityVerifierTarget => {
           if (hasExplicitVerifier) return defaultVerifier;
+          const authorVoters = new Set(f.consensus?.agreedModels ?? []);
           const authorModels = new Set(
-            (f.consensus?.agreedModels ?? []).map(normalizeModelId),
+            [...authorVoters].map((m) =>
+              normalizeModelId(
+                m.includes("@") ? m.slice(0, m.indexOf("@")) : m,
+              ),
+            ),
           );
           const authorFamilies = new Set([...authorModels].map(modelFamily));
           const diffFamilyLeg = survivingLegs.find(
@@ -2420,14 +2455,20 @@ async function produceReviewCore(input: {
             survivingLegs.find(
               (leg) => !authorModels.has(normalizeModelId(leg.model)),
             );
-          if (!diffModelLeg) return defaultVerifier;
+          const diffVoterLeg =
+            diffModelLeg ??
+            survivingLegs.find((leg) => {
+              const voterId = legVoterIdMap.get(leg);
+              return voterId !== undefined && !authorVoters.has(voterId);
+            });
+          if (!diffVoterLeg) return defaultVerifier;
           return {
-            key: `leg:${diffModelLeg.harness.name}:${diffModelLeg.model}`,
-            harness: diffModelLeg.harness,
-            harnessEnv: diffModelLeg.harnessEnv,
-            model: diffModelLeg.model,
-            reasoning: req.verifyReasoning ?? diffModelLeg.reasoning,
-            maxTurns: diffModelLeg.maxTurns,
+            key: `leg:${diffVoterLeg.harness.name}:${diffVoterLeg.model}:${diffVoterLeg.reasoning ?? ""}`,
+            harness: diffVoterLeg.harness,
+            harnessEnv: diffVoterLeg.harnessEnv,
+            model: diffVoterLeg.model,
+            reasoning: req.verifyReasoning ?? diffVoterLeg.reasoning,
+            maxTurns: diffVoterLeg.maxTurns,
           };
         };
 
@@ -2481,11 +2522,22 @@ async function produceReviewCore(input: {
             if (mv.confirmedIds.has(localIdx)) {
               const calibrated = mv.keptByIdx.get(localIdx);
               if (!calibrated) return;
-              removedFromUncertain.add(uncertainIdx);
               if (!keep.has(calibrated.severity)) {
+                removedFromUncertain.add(uncertainIdx);
                 counts.profileDropped++;
                 return;
               }
+              // Only promote a verified minority finding inline when its
+              // calibrated severity remains blocker or warning; if downgraded
+              // to nit, keep the calibrated finding in uncertain.
+              if (
+                calibrated.severity !== "blocker" &&
+                calibrated.severity !== "warning"
+              ) {
+                uncertain[uncertainIdx] = calibrated;
+                return;
+              }
+              removedFromUncertain.add(uncertainIdx);
               const baseConsensus = calibrated.consensus ?? {
                 agreedModels: [],
                 panelModels: [],

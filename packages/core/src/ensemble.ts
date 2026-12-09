@@ -28,6 +28,10 @@ const BARE_MODEL_PROVIDERS: readonly (readonly [RegExp, string])[] = [
 export function normalizeModelId(raw: string): string {
   let id = raw.trim().toLowerCase();
   if (!id) return "";
+  // Preserve any voter-disambiguation suffix (`@harness`, `@reasoning`, `@harness:reasoning`).
+  const atIdx = id.indexOf("@");
+  const suffix = atIdx > 0 ? id.slice(atIdx) : "";
+  if (atIdx > 0) id = id.slice(0, atIdx);
   // Convert `provider:model` into `provider/model` when no slash precedes `:`.
   if (!id.includes("/") && /^[a-z0-9._-]+:[^/\s]+$/.test(id)) {
     const colon = id.indexOf(":");
@@ -43,34 +47,166 @@ export function normalizeModelId(raw: string): string {
     const rawProvider = id.slice(0, slash);
     const model = id.slice(slash + 1);
     const provider = PROVIDER_ALIASES[rawProvider] ?? rawProvider;
-    return `${provider}/${model}`;
+    return `${provider}/${model}${suffix}`;
   }
   for (const [pattern, provider] of BARE_MODEL_PROVIDERS) {
-    if (pattern.test(id)) return `${provider}/${id}`;
+    if (pattern.test(id)) return `${provider}/${id}${suffix}`;
   }
-  return id;
+  return `${id}${suffix}`;
 }
 
 /** Return the provider/family prefix of a model id (e.g. "openai", "anthropic"). */
 export function modelFamily(raw: string): string {
   const canonical = normalizeModelId(raw);
-  const slash = canonical.indexOf("/");
-  return slash > 0 ? canonical.slice(0, slash) : canonical;
+  const atIdx = canonical.indexOf("@");
+  const base = atIdx > 0 ? canonical.slice(0, atIdx) : canonical;
+  const slash = base.indexOf("/");
+  return slash > 0 ? base.slice(0, slash) : base;
 }
+
+export type EnsemblePanelMember =
+  | string
+  | {
+      readonly model: string;
+      readonly harness?: string;
+      readonly reasoning?: string;
+    };
 
 export type EnsembleLegFindings = {
   readonly model: string;
+  readonly harness?: string;
+  readonly reasoning?: string;
   readonly findings: readonly Finding[];
 };
 
 export type MergeEnsembleOptions = {
   /**
-   * Full configured panel of model ids (including legs that failed or timed
-   * out). Deduplicated canonically so the quorum denominator reflects distinct
-   * configured models rather than surviving legs or duplicate entries.
+   * Full configured panel of legs or model ids (including legs that failed or
+   * timed out). Deduplicated by voter identity so the quorum denominator
+   * reflects distinct configured voters rather than surviving legs or
+   * duplicate entries.
    */
-  readonly panelModels?: readonly string[];
+  readonly panelModels?: readonly EnsemblePanelMember[];
 };
+
+type NormalizedPanelMember = {
+  readonly canonicalModel: string;
+  readonly harness: string;
+  readonly reasoning: string;
+};
+
+type ModelVariantSummary = {
+  readonly harnesses: Set<string>;
+  readonly reasonings: Set<string>;
+};
+
+function normalizePanelMember(
+  member: EnsemblePanelMember,
+): NormalizedPanelMember | undefined {
+  const rawModel = typeof member === "string" ? member : member.model;
+  const canonicalModel = normalizeModelId(rawModel);
+  if (!canonicalModel) return undefined;
+  const harness =
+    typeof member === "string"
+      ? ""
+      : (member.harness?.trim().toLowerCase() ?? "");
+  const reasoning =
+    typeof member === "string"
+      ? ""
+      : (member.reasoning?.trim().toLowerCase() ?? "");
+  return { canonicalModel, harness, reasoning };
+}
+
+function buildModelVariantMap(
+  members: readonly NormalizedPanelMember[],
+): Map<string, ModelVariantSummary> {
+  const variants = new Map<string, ModelVariantSummary>();
+  for (const m of members) {
+    let entry = variants.get(m.canonicalModel);
+    if (!entry) {
+      entry = { harnesses: new Set(), reasonings: new Set() };
+      variants.set(m.canonicalModel, entry);
+    }
+    entry.harnesses.add(m.harness);
+    entry.reasonings.add(m.reasoning);
+  }
+  return variants;
+}
+
+function formatVoterId(
+  member: NormalizedPanelMember,
+  variants: ReadonlyMap<string, ModelVariantSummary>,
+): string {
+  const summary = variants.get(member.canonicalModel);
+  const multiHarness = (summary?.harnesses.size ?? 0) > 1;
+  const multiReasoning = (summary?.reasonings.size ?? 0) > 1;
+  if (!multiHarness && !multiReasoning) {
+    return member.canonicalModel;
+  }
+  const qualifiers: string[] = [];
+  if (multiHarness) qualifiers.push(member.harness || "default");
+  if (multiReasoning) qualifiers.push(member.reasoning || "default");
+  return `${member.canonicalModel}@${qualifiers.join(":")}`;
+}
+
+/**
+ * Resolve one voter identity string per panel entry. When every leg uses a
+ * distinct canonical model (or only repeats identical `(model, harness,
+ * reasoning)` tuples), the voter id is the plain canonical `provider/model`.
+ * When multiple legs share a canonical model with different `harness` or
+ * `reasoning`, the differing dimensions are appended (`@<harness>`,
+ * `@<reasoning>`, or `@<harness>:<reasoning>`) so mixed-harness /
+ * mixed-reasoning panels can reach quorum while exact duplicates still collapse
+ * to one voter.
+ */
+export function resolveEnsembleVoterIds(
+  members: readonly EnsemblePanelMember[],
+): string[] {
+  const normalized = members.map(normalizePanelMember);
+  const variants = buildModelVariantMap(
+    normalized.filter((m): m is NormalizedPanelMember => m !== undefined),
+  );
+  return normalized.map((m) => (m ? formatVoterId(m, variants) : ""));
+}
+
+/**
+ * Find the first duplicate ensemble leg whose effective
+ * `(canonicalModel, harness, reasoning)` tuple matches an earlier entry.
+ * Returns `undefined` when every leg is a distinct voter.
+ */
+export function findDuplicateEnsembleLeg(
+  entries: readonly EnsemblePanelMember[],
+  defaults?: { readonly harness?: string; readonly reasoning?: string },
+):
+  | {
+      readonly index: number;
+      readonly firstIndex: number;
+      readonly canonicalModel: string;
+    }
+  | undefined {
+  const defaultHarness = defaults?.harness?.trim().toLowerCase() ?? "";
+  const defaultReasoning = defaults?.reasoning?.trim().toLowerCase() ?? "";
+  const seen = new Map<string, number>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    const norm = normalizePanelMember(entry);
+    if (!norm) continue;
+    const effHarness = norm.harness || defaultHarness;
+    const effReasoning = norm.reasoning || defaultReasoning;
+    const tupleKey = `${norm.canonicalModel}\0${effHarness}\0${effReasoning}`;
+    const prev = seen.get(tupleKey);
+    if (prev !== undefined) {
+      return {
+        index: i,
+        firstIndex: prev,
+        canonicalModel: norm.canonicalModel,
+      };
+    }
+    seen.set(tupleKey, i);
+  }
+  return undefined;
+}
 
 export type EnsembleResult = {
   /** Findings a majority of models agreed on (high confidence). */
@@ -102,12 +238,26 @@ function dedupeCanonicalModels(models: readonly string[]): string[] {
   return out;
 }
 
+function dedupeVoterIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
 /**
  * Merge the findings from several models into agreement clusters. Two findings
  * agree when they are on the same file within a small line window AND their
  * bodies, titles, or backticked code identifiers match (see {@link findingsAgree}).
- * Votes are deduplicated by normalized canonical `provider/model` string (never
- * by leg index) so listing the same model twice cannot manufacture a majority.
+ * Votes are deduplicated by voter identity (canonical `provider/model`,
+ * disambiguated by differing `harness`/`reasoning` only when multiple legs
+ * intentionally share a canonical model) so identical duplicate entries cannot
+ * manufacture a majority while mixed-harness/mixed-reasoning panels can reach
+ * consensus.
  *
  * The union is sorted by (path, line) and clustered in a single left-to-right
  * pass using a fixed anchor (the earliest member), preventing transitive
@@ -122,28 +272,47 @@ export function mergeEnsemble(
     perModel,
   )
     ? perModel
-    : perModel.map((findings, i) => ({
-        model: options?.panelModels?.[i] ?? `model-${i + 1}`,
-        findings,
-      }));
+    : perModel.map((findings, i) => {
+        const entry = options?.panelModels?.[i];
+        if (typeof entry === "string") {
+          return { model: entry, findings };
+        }
+        if (entry) {
+          return {
+            model: entry.model,
+            harness: entry.harness,
+            reasoning: entry.reasoning,
+            findings,
+          };
+        }
+        return { model: `model-${i + 1}`, findings };
+      });
 
-  const panelModels = dedupeCanonicalModels([
-    ...(options?.panelModels ?? []),
-    ...legs.map((l) => l.model),
-  ]);
+  const panelInput: readonly EnsemblePanelMember[] = options?.panelModels ?? [];
+  const allMembers: readonly EnsemblePanelMember[] = [
+    ...panelInput,
+    ...legs.map((l) => ({
+      model: l.model,
+      harness: l.harness,
+      reasoning: l.reasoning,
+    })),
+  ];
+  const allVoterIds = resolveEnsembleVoterIds(allMembers);
+  const panelModels = dedupeVoterIds(allVoterIds);
+  const legVoterIds = allVoterIds.slice(panelInput.length);
   const effectiveThreshold =
     threshold ?? majority(Math.max(2, panelModels.length));
 
-  // Flatten into one stream tagged with normalized canonical model id, then sort by (path, line).
-  type Member = { canonicalModel: string; finding: Finding };
+  // Flatten into one stream tagged with voter id, then sort by (path, line).
+  type Member = { voterId: string; finding: Finding };
   const flat: Member[] = [];
-  for (const leg of legs) {
-    const canonicalModel = normalizeModelId(leg.model);
-    if (!canonicalModel) continue;
+  legs.forEach((leg, i) => {
+    const voterId = legVoterIds[i];
+    if (!voterId) return;
     for (const finding of leg.findings) {
-      flat.push({ canonicalModel, finding });
+      flat.push({ voterId, finding });
     }
-  }
+  });
   flat.sort((a, b) =>
     a.finding.path < b.finding.path
       ? -1
@@ -166,13 +335,16 @@ export function mergeEnsemble(
       const c = clusters[i];
       if (!c) break;
       if (c.anchor.finding.path !== member.finding.path) break;
+      const lineDelta = member.finding.line - c.anchor.finding.line;
       // Anchors are sorted by line, so the first one beyond the extended
       // clustering window marks the end of the scan.
-      if (
-        member.finding.line - c.anchor.finding.line >
-        ENSEMBLE_EXTENDED_PROXIMITY
-      ) {
+      if (lineDelta > ENSEMBLE_EXTENDED_PROXIMITY) {
         break;
+      }
+      // Never cluster two findings from the same voter beyond the tight
+      // 5-line window; extended matching is only for cross-voter anchoring drift.
+      if (lineDelta > ENSEMBLE_PROXIMITY && c.models.has(member.voterId)) {
+        continue;
       }
       if (findingsAgree(c.anchor.finding, member.finding)) {
         target = c;
@@ -180,7 +352,7 @@ export function mergeEnsemble(
       }
     }
     if (target) {
-      target.models.add(member.canonicalModel);
+      target.models.add(member.voterId);
       target.members.push(member);
       if (isStronger(member.finding, target.rep.finding)) target.rep = member;
     } else {
@@ -188,7 +360,7 @@ export function mergeEnsemble(
         anchor: member,
         rep: member,
         members: [member],
-        models: new Set([member.canonicalModel]),
+        models: new Set([member.voterId]),
       });
     }
   }
@@ -372,6 +544,9 @@ const CODE_IDENTIFIER_STOPWORDS = new Set([
   "key",
 ]);
 
+const MIN_CODE_IDENTIFIER_LENGTH = 6;
+const IDENTIFIER_SIMILARITY_FLOOR = 0.5 * SIMILARITY_THRESHOLD;
+
 function extractCodeIdentifiers(finding: Finding): Set<string> {
   const text = `${finding.title ?? ""} ${finding.body}`;
   const ids = new Set<string>();
@@ -380,11 +555,17 @@ function extractCodeIdentifiers(finding: Finding): Set<string> {
   while ((match = backtickRe.exec(text)) !== null) {
     const span = match[1]?.trim();
     if (!span) continue;
-    const tokenRe = /[A-Za-z_$][A-Za-z0-9_$]{2,}/g;
+    // Match dotted member expressions as a single identifier so one access like
+    // `leg.harness` does not split into two separate tokens (`leg` + `harness`),
+    // and require >= 6 chars to exclude short local/receiver names.
+    const tokenRe = /[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*/g;
     let tok: RegExpExecArray | null;
     while ((tok = tokenRe.exec(span)) !== null) {
-      const normalized = tok[0].toLowerCase();
-      if (!CODE_IDENTIFIER_STOPWORDS.has(normalized)) {
+      const normalized = tok[0].toLowerCase().replace(/^this\./, "");
+      if (
+        normalized.length >= MIN_CODE_IDENTIFIER_LENGTH &&
+        !CODE_IDENTIFIER_STOPWORDS.has(normalized)
+      ) {
         ids.add(normalized);
       }
     }
@@ -412,7 +593,9 @@ function sharedCodeIdentifierCount(a: Finding, b: Finding): number {
  * (default 5) and their bodies are textually similar. When using the default
  * window (`proximity >= 5`), findings up to `ENSEMBLE_EXTENDED_PROXIMITY` (12)
  * lines apart also agree when they share a strong title match ({@link titlesMatch})
- * or at least 2 distinctive backticked code identifiers on the same file.
+ * or at least 2 distinctive backticked code identifiers (>= 6 chars, keeping
+ * dotted member expressions intact) backed by minimal body overlap
+ * (`bodySimilarity >= 0.5 * SIMILARITY_THRESHOLD`).
  * Degenerate (one-liner) bodies fall back to position-only agreement within 3 lines.
  */
 export function findingsAgree(
@@ -437,7 +620,12 @@ export function findingsAgree(
     return true;
   }
   if (titlesMatch(a, b, bodySim)) return true;
-  if (sharedCodeIdentifierCount(a, b) >= 2) return true;
+  if (
+    bodySim >= IDENTIFIER_SIMILARITY_FLOOR &&
+    sharedCodeIdentifierCount(a, b) >= 2
+  ) {
+    return true;
+  }
   return false;
 }
 

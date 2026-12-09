@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import type {
-  EnsembleLegSpec,
-  HarnessName,
-  PriorComments,
-  Profile,
-  ReasoningEffort,
+import {
+  findDuplicateEnsembleLeg,
+  type EnsembleLegSpec,
+  type HarnessName,
+  type PriorComments,
+  type Profile,
+  type ReasoningEffort,
 } from "@loupe/core";
 import {
   dotenvProvider,
@@ -306,7 +307,21 @@ export function loadConfig(
       const fromEnv = env.LOUPE_ENSEMBLE.split(",")
         .map((m) => m.trim())
         .filter(Boolean);
-      return fromEnv.length > 0 ? fromEnv : (file.ensemble ?? []);
+      if (fromEnv.length === 1) {
+        throw new Error(
+          `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": at least 2 models are required`,
+        );
+      }
+      if (fromEnv.length >= 2) {
+        const dup = findDuplicateEnsembleLeg(fromEnv);
+        if (dup) {
+          throw new Error(
+            `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": duplicate canonical model "${dup.canonicalModel}"`,
+          );
+        }
+        return fromEnv;
+      }
+      return file.ensemble ?? [];
     })(),
     skills: env.LOUPE_SKILLS.split(",")
       .map((s) => s.trim())
