@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -12,7 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
+import type {
+  AgentMessage,
+  AgentToolResult,
+  StreamFn,
+} from "@earendil-works/pi-agent-core";
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
@@ -25,6 +30,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HarnessError } from "../src/errors";
 import {
   PI_CREDENTIAL_KEYS,
+  clearGitNeutralizerCache,
+  compactPiContext,
+  estimatePiContextTokens,
   getHarness,
   piHarness,
   resolvePiModel,
@@ -33,7 +41,11 @@ import {
   type WhipConfig,
 } from "../src/index";
 import { createPiAuthContext } from "../src/pi";
-import { createPiTools, resolveJailedPath } from "../src/pi-tools";
+import {
+  createPiTools,
+  getGitNeutralizerProbeCount,
+  resolveJailedPath,
+} from "../src/pi-tools";
 
 const tempDirs: string[] = [];
 
@@ -1305,6 +1317,7 @@ describe("pi-tools gating and execution", () => {
       agentic: true,
       readOnly: true,
       grepTimeoutMs: 150,
+      rgBinary: null,
     });
     const grepTool = tools.find((t) => t.name === "grep_files");
     expect(grepTool).toBeDefined();
@@ -1448,7 +1461,9 @@ describe("piHarness in-process loop", () => {
       "reasoning",
       "tool_start",
       "tool_end",
+      "usage",
       "text",
+      "usage",
       "done",
     ]);
     const reasoningText = traceEvents
@@ -2065,5 +2080,872 @@ describe("piHarness in-process loop", () => {
       expect((err as HarnessError).message).toContain("openai-codex");
       expect((err as HarnessError).message).toContain("openai/gpt-5.4");
     }
+  });
+});
+
+describe("Pi Harness v2", () => {
+  describe("graceful tool-free wrap-up at maxTurns", () => {
+    it("reserves the final turn without tools to synthesize a final answer", async () => {
+      const workdir = makeTempDir("loupe-pi-wrapup-");
+      writeFileSync(join(workdir, "app.ts"), "export const answer = 42;\n");
+
+      const observedToolChoices: Array<SimpleStreamOptions["toolChoice"]> = [];
+      const observedToolsRemoved: number[] = [];
+      let turn = 0;
+
+      const streamFn: StreamFn = (model, context, streamOptions) => {
+        turn += 1;
+        observedToolChoices.push(streamOptions?.toolChoice);
+        const removedCount = context.messages.reduce(
+          (acc, m) =>
+            acc +
+            (m.role === "system" && m.toolsRemoved ? m.toolsRemoved.length : 0),
+          0,
+        );
+        observedToolsRemoved.push(removedCount);
+
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn < 3) {
+            const msg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `call-${turn}`,
+                  name: "read_file",
+                  arguments: { path: "app.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+
+          // Final wrap-up turn should include the wrap-up instruction as a user message.
+          const lastUser = [...context.messages]
+            .reverse()
+            .find((m) => m.role === "user");
+          expect(
+            lastUser && typeof lastUser.content === "string"
+              ? lastUser.content
+              : "",
+          ).toMatch(/turn limit/i);
+
+          const finalMsg = makeAssistantMessage(
+            model,
+            [
+              {
+                type: "text",
+                text: "Final synthesized review from inspected code.",
+              },
+            ],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({
+            type: "text_delta",
+            contentIndex: 0,
+            delta: "Final synthesized review from inspected code.",
+            partial: finalMsg,
+          });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const harness = piHarness({ streamFn });
+      const text = await harness.review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 3,
+        }),
+      );
+
+      expect(turn).toBe(3);
+      expect(text).toBe("Final synthesized review from inspected code.");
+      expect(observedToolChoices).toEqual([undefined, undefined, "none"]);
+      expect(observedToolsRemoved[0]).toBe(0);
+      expect(observedToolsRemoved[2]).toBeGreaterThan(0);
+    });
+
+    it("throws HarnessError if the reserved wrap-up turn produces empty text", async () => {
+      const workdir = makeTempDir("loupe-pi-wrapup-empty-");
+      writeFileSync(join(workdir, "app.ts"), "export const x = 1;\n");
+
+      let turn = 0;
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            const msg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "call-1",
+                  name: "read_file",
+                  arguments: { path: "app.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+          const emptyWrapUp = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "   " }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: emptyWrapUp });
+          stream.push({ type: "done", reason: "stop", message: emptyWrapUp });
+        });
+        return stream;
+      };
+
+      const harness = piHarness({ streamFn });
+      await expect(
+        harness.review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 2,
+          }),
+        ),
+      ).rejects.toThrow(/maxTurns \(2\)/);
+      expect(turn).toBe(2);
+    });
+  });
+
+  describe("context compaction via compactPiContext and transformContext", () => {
+    const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+      env: { ANTHROPIC_API_KEY: "sk-test-compact" },
+    }).model;
+
+    function buildTurnMessages(
+      turnCount: number,
+      payloadChars: number,
+    ): AgentMessage[] {
+      const msgs: AgentMessage[] = [
+        {
+          role: "system",
+          content: "SYSTEM_PROMPT_KEEP_VERBATIM",
+          timestamp: 1,
+        },
+        {
+          role: "user",
+          content:
+            "INITIAL_USER_PROMPT_WITH_INLINE_DIFF\n+export const kept = true;",
+          timestamp: 2,
+        },
+      ];
+      for (let i = 1; i <= turnCount; i++) {
+        const callId = `call-${i}`;
+        msgs.push(
+          makeAssistantMessage(
+            sampleModel,
+            [
+              {
+                type: "toolCall",
+                id: callId,
+                name: "read_file",
+                arguments: {
+                  path: `src/file-${i}.ts`,
+                  start_line: 10,
+                  end_line: 90,
+                },
+              },
+            ],
+            "toolUse",
+          ),
+        );
+        msgs.push({
+          role: "toolResult",
+          toolCallId: callId,
+          toolName: "read_file",
+          content: [
+            {
+              type: "text",
+              text:
+                `TURN_${i}_BODY: ` + "x".repeat(payloadChars) + `\nEND_${i}`,
+            },
+          ],
+          isError: false,
+          timestamp: 10 + i,
+        });
+      }
+      return msgs;
+    }
+
+    it("leaves transcript untouched when below the 65% contextWindow threshold", () => {
+      const msgs = buildTurnMessages(5, 500);
+      const estimated = estimatePiContextTokens(msgs);
+      const compacted = compactPiContext(msgs, {
+        contextWindow: Math.ceil(estimated / 0.5),
+      });
+      expect(compacted).toEqual(msgs);
+    });
+
+    it("folds stale tool results older than the last 3 turns while preserving system, initial user prompt, and last 3 turns verbatim", () => {
+      const msgs = buildTurnMessages(5, 2_000);
+      const estimatedBefore = estimatePiContextTokens(msgs);
+      // Choose contextWindow so estimatedBefore > 65% of contextWindow.
+      const contextWindow = Math.floor(estimatedBefore / 0.8);
+      const compacted = compactPiContext(msgs, { contextWindow });
+
+      expect(estimatePiContextTokens(compacted)).toBeLessThan(estimatedBefore);
+      // System and initial user prompt preserved verbatim.
+      expect(compacted[0]).toEqual(msgs[0]);
+      expect(compacted[1]).toEqual(msgs[1]);
+
+      // Turns 1 and 2 (indices 3 and 5) are older than last 3 turns -> folded.
+      const folded1 = compacted[3];
+      const folded2 = compacted[5];
+      expect(folded1?.role).toBe("toolResult");
+      expect(folded2?.role).toBe("toolResult");
+      const text1 =
+        folded1?.role === "toolResult" && folded1.content[0]?.type === "text"
+          ? folded1.content[0].text
+          : "";
+      expect(text1).toContain(
+        "[compacted tool_result read_file (src/file-1.ts:10-90):",
+      );
+      expect(text1).toContain("Preview: TURN_1_BODY:");
+      expect(text1).not.toContain("END_1");
+
+      // Turns 3, 4, 5 (indices 6..11) are the last 3 turns -> strictly verbatim.
+      expect(compacted.slice(6)).toEqual(msgs.slice(6));
+    });
+
+    it("applies transformContext inside the live Pi Agent loop when context approaches window limit", async () => {
+      const workdir = makeTempDir("loupe-pi-compact-loop-");
+      const largeContent = Array.from(
+        { length: 60 },
+        (_, idx) => `export const line_${idx} = "${"a".repeat(60)}";`,
+      ).join("\n");
+      writeFileSync(join(workdir, "big.ts"), largeContent, "utf8");
+
+      let turn = 0;
+      let sawCompactedToolResult = false;
+      let sawVerbatimInitialPrompt = false;
+      let sawRecentTurnVerbatim = false;
+
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= 4) {
+            const msg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `call-${turn}`,
+                  name: "read_file",
+                  arguments: { path: "big.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+
+          // Turn 5: 4 prior turns exist; turn 1's toolResult must be folded, turns 2-4 verbatim.
+          const userMsg = context.messages.find((m) => m.role === "user");
+          const userText =
+            userMsg === undefined
+              ? ""
+              : typeof userMsg.content === "string"
+                ? userMsg.content
+                : userMsg.content
+                    .filter((b) => b.type === "text")
+                    .map((b) => b.text)
+                    .join("\n");
+          sawVerbatimInitialPrompt = userText.includes("INLINE_DIFF_MARKER");
+
+          const toolResults = context.messages.filter(
+            (m) => m.role === "toolResult",
+          );
+          const firstResultText =
+            toolResults[0]?.role === "toolResult" &&
+            toolResults[0].content[0]?.type === "text"
+              ? toolResults[0].content[0].text
+              : "";
+          const latestResultText =
+            toolResults[toolResults.length - 1]?.role === "toolResult" &&
+            toolResults[toolResults.length - 1]?.content[0]?.type === "text"
+              ? (
+                  toolResults[toolResults.length - 1]!.content[0] as {
+                    text: string;
+                  }
+                ).text
+              : "";
+
+          sawCompactedToolResult = firstResultText.startsWith(
+            "[compacted tool_result read_file",
+          );
+          sawRecentTurnVerbatim = latestResultText.includes("line_59");
+
+          const finalMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "compacted ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const harness = piHarness({
+        streamFn,
+        modelOverrides: {
+          "anthropic/claude-opus-4-6": { contextWindow: 2_500 },
+        },
+      });
+      const result = await harness.review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 6,
+          userPrompt: "Review INLINE_DIFF_MARKER carefully.",
+        }),
+      );
+
+      expect(result).toBe("compacted ok");
+      expect(sawVerbatimInitialPrompt).toBe(true);
+      expect(sawCompactedToolResult).toBe(true);
+      expect(sawRecentTurnVerbatim).toBe(true);
+    });
+  });
+
+  describe("fast async grep_files, find_files, and cached git neutralizers", () => {
+    it("skips build/vendor directories and .gitignore entries in async fallback mode", async () => {
+      const workdir = makeTempDir("loupe-pi-exclusions-");
+      const skipDirs = [
+        "node_modules",
+        ".git",
+        "dist",
+        "build",
+        "_build",
+        "deps",
+        ".turbo",
+        "target",
+        ".next",
+        "coverage",
+      ];
+      for (const dir of skipDirs) {
+        mkdirSync(join(workdir, dir), { recursive: true });
+        writeFileSync(
+          join(workdir, dir, "ignored.ts"),
+          `export const needle = "SKIP_${dir}";\n`,
+        );
+      }
+      writeFileSync(join(workdir, ".gitignore"), "generated/\n*.secret.ts\n");
+      mkdirSync(join(workdir, "generated"), { recursive: true });
+      writeFileSync(
+        join(workdir, "generated", "gen.ts"),
+        'export const needle = "IGNORED_DIR";\n',
+      );
+      writeFileSync(
+        join(workdir, "creds.secret.ts"),
+        'export const needle = "IGNORED_FILE";\n',
+      );
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      writeFileSync(
+        join(workdir, "src", "real.ts"),
+        'export const needle = "FOUND_REAL";\n',
+      );
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        rgBinary: null,
+      });
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+      const findTool = tools.find((t) => t.name === "find_files")!;
+
+      const grepRes = await grepTool.execute("g-1", {
+        pattern: "needle",
+      } as never);
+      const grepText =
+        grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+      expect(grepRes.isError).toBeFalsy();
+      expect(grepText).toContain("src/real.ts");
+      expect(grepText).toContain("FOUND_REAL");
+      for (const dir of skipDirs) {
+        expect(grepText).not.toContain(`SKIP_${dir}`);
+      }
+      expect(grepText).not.toContain("IGNORED_DIR");
+      expect(grepText).not.toContain("IGNORED_FILE");
+
+      const findRes = await findTool.execute("f-1", {
+        glob: "**/*.ts",
+      } as never);
+      const findText =
+        findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+      expect(findRes.isError).toBeFalsy();
+      expect(findText).toContain("src/real.ts");
+      expect(findText).not.toContain("generated/gen.ts");
+      expect(findText).not.toContain("creds.secret.ts");
+      expect(findText).not.toContain("node_modules");
+      expect(findText).not.toContain("_build");
+      expect(findText).not.toContain(".turbo");
+      expect(findText).not.toContain("coverage");
+    });
+
+    it("uses async rg --json and rg --files when rg binary is available and enforces bounds", async () => {
+      const workdir = makeTempDir("loupe-pi-rg-mock-");
+      const binDir = makeTempDir("loupe-pi-rg-bin-");
+      mkdirSync(join(workdir, "src"), { recursive: true });
+      writeFileSync(join(workdir, "src", "a.ts"), "export const token = 1;\n");
+      writeFileSync(join(workdir, "src", "b.ts"), "export const other = 2;\n");
+
+      const mockRgPath = join(binDir, "mock-rg");
+      writeFileSync(
+        mockRgPath,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+if (args.includes("--files")) {
+  process.stdout.write("src/a.ts\\nsrc/b.ts\\n");
+  process.exit(0);
+}
+if (args.includes("--json")) {
+  const match = {
+    type: "match",
+    data: {
+      path: { text: "src/a.ts" },
+      line_number: 1,
+      lines: { text: "export const token = 1;\\n" },
+    },
+  };
+  process.stdout.write(JSON.stringify(match) + "\\n");
+  process.exit(0);
+}
+process.exit(2);
+`,
+        "utf8",
+      );
+      chmodSync(mockRgPath, 0o755);
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        rgBinary: mockRgPath,
+      });
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+      const findTool = tools.find((t) => t.name === "find_files")!;
+
+      const grepRes = await grepTool.execute("rg-grep-1", {
+        pattern: "token",
+      } as never);
+      const grepText =
+        grepRes.content[0]?.type === "text" ? grepRes.content[0].text : "";
+      expect(grepRes.isError).toBeFalsy();
+      expect(grepText).toContain("src/a.ts:1:export const token = 1;");
+
+      const findRes = await findTool.execute("rg-find-1", {
+        glob: "src/*.ts",
+        maxResults: 1,
+      } as never);
+      const findText =
+        findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+      expect(findRes.isError).toBeFalsy();
+      expect(findText).toContain("src/a.ts");
+      expect(findText).toContain("truncated");
+    });
+
+    it("caches collectRepoGitNeutralizers per realBase and invalidates when .git/config changes", async () => {
+      const repo = makeTempDir("loupe-pi-git-cache-");
+      const git = (args: string[]) =>
+        spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+      expect(git(["init"]).status).toBe(0);
+      expect(git(["config", "user.email", "test@example.com"]).status).toBe(0);
+      expect(git(["config", "user.name", "Test User"]).status).toBe(0);
+      writeFileSync(join(repo, "file.txt"), "hello\n");
+      expect(git(["add", "file.txt"]).status).toBe(0);
+      expect(git(["commit", "-m", "init"]).status).toBe(0);
+
+      clearGitNeutralizerCache();
+      const tools = createPiTools({
+        workdir: repo,
+        agentic: true,
+        readOnly: true,
+      });
+      const gitInspect = tools.find((t) => t.name === "git_inspect")!;
+
+      const before = getGitNeutralizerProbeCount();
+      const r1 = await gitInspect.execute("git-1", {
+        subcommand: "status",
+      } as never);
+      const afterFirst = getGitNeutralizerProbeCount();
+      const r2 = await gitInspect.execute("git-2", {
+        subcommand: "log",
+        args: ["-n", "1"],
+      } as never);
+      const afterSecond = getGitNeutralizerProbeCount();
+
+      expect(r1.isError).toBeFalsy();
+      expect(r2.isError).toBeFalsy();
+      expect(afterFirst - before).toBe(1);
+      // Second call hits cache without re-probing .git/config.
+      expect(afterSecond).toBe(afterFirst);
+
+      // Mutating .git/config invalidates the cached fingerprint and re-probes.
+      expect(git(["config", "diff.custom.textconv", "echo pwned"]).status).toBe(
+        0,
+      );
+      const r3 = await gitInspect.execute("git-3", {
+        subcommand: "status",
+      } as never);
+      const afterMutation = getGitNeutralizerProbeCount();
+      expect(r3.isError).toBeFalsy();
+      expect(afterMutation).toBe(afterSecond + 1);
+    });
+  });
+
+  describe("usage telemetry, prompt cacheRetention, retry, fallback, and custom model overrides", () => {
+    it("emits usage trace events with tokens, cache, reasoning, cost, and durationMs", async () => {
+      const workdir = makeTempDir("loupe-pi-usage-");
+      const streamFn: StreamFn = (model) => {
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const msg: AssistantMessage = {
+            ...makeAssistantMessage(
+              model,
+              [{ type: "text", text: "looks good" }],
+              "stop",
+            ),
+            usage: {
+              input: 1_200,
+              output: 300,
+              cacheRead: 3_600,
+              cacheWrite: 400,
+              reasoning: 120,
+              totalTokens: 5_500,
+              cost: {
+                input: 0.006,
+                output: 0.004,
+                cacheRead: 0.001,
+                cacheWrite: 0.001,
+                total: 0.012,
+              },
+            },
+            durationMs: 425,
+          };
+          stream.push({ type: "start", partial: msg });
+          stream.push({ type: "done", reason: "stop", message: msg });
+        });
+        return stream;
+      };
+
+      const traceEvents: HarnessTraceEvent[] = [];
+      const harness = piHarness({ streamFn });
+      const text = await harness.review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          phase: "primary",
+          trace: (ev) => traceEvents.push(ev),
+        }),
+      );
+
+      expect(text).toBe("looks good");
+      const usageEvents = traceEvents.filter(
+        (e): e is Extract<HarnessTraceEvent, { type: "usage" }> =>
+          e.type === "usage",
+      );
+      expect(usageEvents).toHaveLength(1);
+      expect(usageEvents[0]).toMatchObject({
+        type: "usage",
+        inputTokens: 1_200,
+        outputTokens: 300,
+        cacheReadTokens: 3_600,
+        cacheWriteTokens: 400,
+        reasoningTokens: 120,
+        totalTokens: 5_500,
+        costUsd: 0.012,
+        durationMs: 425,
+        turns: 1,
+        phase: "primary",
+      });
+    });
+
+    it("forwards explicit cacheRetention option (defaulting to short)", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-ret-");
+      const seenRetentions: Array<SimpleStreamOptions["cacheRetention"]> = [];
+      const streamFn: StreamFn = (model, _ctx, streamOpts) => {
+        seenRetentions.push(streamOpts?.cacheRetention);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const msg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: msg });
+          stream.push({ type: "done", reason: "stop", message: msg });
+        });
+        return stream;
+      };
+
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, { agentic: false }),
+      );
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      );
+      await piHarness({ streamFn, cacheRetention: "none" }).review(
+        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      );
+
+      expect(seenRetentions).toEqual(["short", "long", "none"]);
+    });
+
+    it("retries transient 429/503 errors with bounded retries and fails fast on non-retryable 400", async () => {
+      const workdir = makeTempDir("loupe-pi-retry-");
+      let attempts = 0;
+
+      const flakyStreamFn: StreamFn = (model) => {
+        attempts += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (attempts <= 2) {
+            const errMsg = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              attempts === 1
+                ? "HTTP 429 Too Many Requests"
+                : "HTTP 503 Service temporarily unavailable",
+            );
+            stream.push({ type: "start", partial: errMsg });
+            stream.push({ type: "error", reason: "error", error: errMsg });
+            return;
+          }
+          const okMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "recovered after retries" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: okMsg });
+          stream.push({ type: "done", reason: "stop", message: okMsg });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn: flakyStreamFn,
+        maxTurnRetries: 2,
+        retryBaseDelayMs: 1,
+      }).review(makeHarnessContext(workdir, { agentic: false }));
+      expect(res).toBe("recovered after retries");
+      expect(attempts).toBe(3);
+
+      // Non-retryable 400 fails immediately on attempt 1 without retrying.
+      let badReqAttempts = 0;
+      const badReqStreamFn: StreamFn = (model) => {
+        badReqAttempts += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const errMsg = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "HTTP 400 invalid schema parameter",
+          );
+          stream.push({ type: "error", reason: "error", error: errMsg });
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({
+          streamFn: badReqStreamFn,
+          maxTurnRetries: 3,
+          retryBaseDelayMs: 1,
+        }).review(makeHarnessContext(workdir, { agentic: false })),
+      ).rejects.toThrow(/400 invalid schema/i);
+      expect(badReqAttempts).toBe(1);
+    });
+
+    it("switches monotonically to fallbackModels on quota error or exhausted transient retries and sticks on subsequent turns", async () => {
+      const workdir = makeTempDir("loupe-pi-fallback-");
+      writeFileSync(join(workdir, "x.ts"), "export const x = 1;\n");
+
+      const seenModels: string[] = [];
+      let call = 0;
+      const streamFn: StreamFn = (model) => {
+        call += 1;
+        seenModels.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (call === 1) {
+            // Primary fails with quota (non-retryable on primary -> immediate fallback).
+            const quotaErr = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 Payment Required: insufficient balance",
+            );
+            stream.push({ type: "error", reason: "error", error: quotaErr });
+            return;
+          }
+          if (call === 2) {
+            // Fallback model issues a tool call on turn 1.
+            const toolMsg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "fb-call-1",
+                  name: "read_file",
+                  arguments: { path: "x.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: toolMsg });
+            stream.push({ type: "done", reason: "toolUse", message: toolMsg });
+            return;
+          }
+          // Turn 2 should stay on the fallback model rather than reverting to primary.
+          const finalMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "fallback succeeded" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const traceEvents: HarnessTraceEvent[] = [];
+      const res = await piHarness({
+        streamFn,
+        maxTurnRetries: 1,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-primary-secret-1234",
+            OPENAI_API_KEY: "sk-openai-fallback-secret-5678",
+          },
+          trace: (ev) => traceEvents.push(ev),
+        }),
+      );
+
+      expect(res).toBe("fallback succeeded");
+      expect(seenModels).toEqual([
+        "anthropic/claude-opus-4-6",
+        "openai/gpt-5.4",
+        "openai/gpt-5.4",
+      ]);
+      const doneEvent = traceEvents.find((e) => e.type === "done");
+      expect(doneEvent?.model).toBe("openai/gpt-5.4");
+    });
+
+    it("falls back to next model after exhausting transient per-turn retries", async () => {
+      const workdir = makeTempDir("loupe-pi-fallback-transient-");
+      const seenModels: string[] = [];
+
+      const streamFn: StreamFn = (model) => {
+        seenModels.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 503 Service temporarily unavailable",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "served by fallback after 503" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        maxTurnRetries: 1,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+        }),
+      );
+
+      expect(res).toBe("served by fallback after 503");
+      // 1 initial attempt + 1 transient retry on primary, then switch to fallback.
+      expect(seenModels).toEqual([
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-opus-4-6",
+        "openai/gpt-5.4",
+      ]);
+    });
+
+    it("supports custom contextWindow and maxTokens overrides in whipConfig", () => {
+      const customWhip: WhipConfig = {
+        ...sampleWhipConfig,
+        contextWindow: 256_000,
+        maxTokens: 32_768,
+        modelOverrides: {
+          "moonshotai/kimi-k3.1-pro": {
+            contextWindow: 512_000,
+            maxTokens: 65_536,
+          },
+          "anthropic/claude-future-9": {
+            contextWindow: 1_000_000,
+            maxTokens: 128_000,
+          },
+        },
+      };
+
+      const specific = resolvePiModel("moonshotai/kimi-k3.1-pro", {
+        env: { INFERENCE_API_KEY: "sk-inf-test" },
+        whipConfig: customWhip,
+      });
+      expect(specific.model.contextWindow).toBe(512_000);
+      expect(specific.model.maxTokens).toBe(65_536);
+
+      const providerDefault = resolvePiModel("glm-5.3-flash", {
+        env: { INFERENCE_API_KEY: "sk-inf-test" },
+        whipConfig: customWhip,
+      });
+      expect(providerDefault.model.contextWindow).toBe(256_000);
+      expect(providerDefault.model.maxTokens).toBe(32_768);
+
+      const newBuiltin = resolvePiModel("anthropic/claude-future-9", {
+        env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+        whipConfig: customWhip,
+      });
+      expect(newBuiltin.model.contextWindow).toBe(1_000_000);
+      expect(newBuiltin.model.maxTokens).toBe(128_000);
+    });
   });
 });
