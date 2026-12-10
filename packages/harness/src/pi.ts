@@ -1648,6 +1648,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         sessionReasoningTokens += usageEvent.reasoningTokens ?? 0;
         sessionTotalTokens += usageEvent.totalTokens;
         sessionCostUsd += usageEvent.costUsd ?? 0;
+        const attemptDurationMs = usageEvent.durationMs ?? 0;
+        if (attemptDurationMs > maxTurnDurationMs) {
+          maxTurnDurationMs = attemptDurationMs;
+        }
         emit({ ...usageEvent, turns: 0 });
       };
 

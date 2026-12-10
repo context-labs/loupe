@@ -6177,6 +6177,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
                 "error",
                 "HTTP 503 Service Unavailable",
               ),
+              durationMs: 900,
               usage: {
                 input: 70,
                 output: 20,
@@ -6298,6 +6299,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       );
       expect(sessionLog?.[1]).toMatchObject({
         turns: 2,
+        maxTurnDurationMs: 900,
         inputTokens: 220,
         outputTokens: 75,
         cacheReadTokens: 100,

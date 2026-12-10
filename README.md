@@ -227,6 +227,14 @@ under `CI=true`. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to also export logs to an
 OTLP collector; otherwise logs stay stdout-only, so no collector is needed to
 run.
 
+In-process `pi` runs emit per-turn `pi turn usage` logs (`turn`, `model`,
+`thinkingLevel`, `durationMs`, token counts, `cacheHitPct`, executed
+`toolCalls`, and `isWrapUp`) and an end-of-run `pi session usage` summary
+(totals, `cacheHitPct`, `durationMs`, `maxTurnDurationMs`, `costUsd`,
+`readFileCalls`, `readFilesCalls`, `readFilesSlices`, `readDedupHits`,
+`repoPrefixFallbacks`, and `compactions`) in job/OTLP logs without changing
+the GitHub Actions step-summary table columns.
+
 ## Dev
 
 ```bash
