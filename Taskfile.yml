@@ -29,6 +29,63 @@ tasks:
   audit:
     cmds:
       - bun audit --audit-level=moderate
+  formal:
+    desc: Verify all TLA+ specs with everystate (SpecFixed passes; counterexample configs fail with exit 12)
+    cmds:
+      - |
+        set -euo pipefail
+        everystate_bin="${EVERYSTATE_BIN:-$(command -v everystate || true)}"
+        if [ -z "$everystate_bin" ] && [ -x /home/linuxbrew/.linuxbrew/bin/everystate ]; then
+          everystate_bin="/home/linuxbrew/.linuxbrew/bin/everystate"
+        fi
+        if [ -z "$everystate_bin" ]; then
+          echo "everystate not found on PATH. Install v0.4.6 from https://github.com/mattzcarey/everystate/releases/tag/v0.4.6" >&2
+          exit 1
+        fi
+        fixed_count=0
+        broken_count=0
+        for spec in formal/*/Spec.tla; do
+          dir="$(dirname "$spec")"
+          fixed_cfg="$dir/SpecFixed.cfg"
+          if [ ! -f "$fixed_cfg" ]; then
+            echo "FAIL: missing $fixed_cfg for $spec" >&2
+            exit 1
+          fi
+          echo "PASS check: $fixed_cfg"
+          set +e
+          output="$("$everystate_bin" -deadlock -config "$fixed_cfg" "$spec" 2>&1)"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "$output" >&2
+            echo "FAIL: expected exit 0 for $fixed_cfg, got exit $rc" >&2
+            exit 1
+          fi
+          fixed_count=$((fixed_count + 1))
+
+          for cfg in "$dir"/*.cfg; do
+            base="$(basename "$cfg")"
+            if [ "$base" = "SpecFixed.cfg" ]; then
+              continue
+            fi
+            echo "FAIL check (expect counterexample exit 12): $cfg"
+            set +e
+            output="$("$everystate_bin" -deadlock -config "$cfg" "$spec" 2>&1)"
+            rc=$?
+            set -e
+            if [ "$rc" -ne 12 ]; then
+              echo "$output" >&2
+              echo "FAIL: expected counterexample exit 12 for $cfg, got exit $rc" >&2
+              exit 1
+            fi
+            broken_count=$((broken_count + 1))
+          done
+        done
+        if [ "$fixed_count" -eq 0 ] || [ "$broken_count" -eq 0 ]; then
+          echo "FAIL: expected >=1 fixed and >=1 counterexample configs (found fixed=$fixed_count broken=$broken_count)" >&2
+          exit 1
+        fi
+        echo "Formal verification OK: $fixed_count SpecFixed passed, $broken_count counterexample configs failed with exit 12."
   check:
     cmds:
       - task: format
