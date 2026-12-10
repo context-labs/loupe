@@ -3714,5 +3714,103 @@ process.exit(2);
       expect(newBuiltin.model.contextWindow).toBe(1_000_000);
       expect(newBuiltin.model.maxTokens).toBe(128_000);
     });
+
+    it("resolves models across multiple custom providers with LiteLLM compat defaults", () => {
+      const multiWhip: WhipConfig = {
+        ...sampleWhipConfig,
+        providers: [
+          {
+            name: "litellm",
+            label: "LiteLLM",
+            baseUrl: "https://lllm.inference.net/v1",
+            apiKeyEnv: "LITELLM_API_KEY",
+            models: ["gemini-4-neon"],
+            contextWindow: 1_000_000,
+            maxTokens: 65_536,
+            compat: { promptCacheKeyMode: "disabled" },
+          },
+          {
+            name: "openai-direct",
+            baseUrl: "https://api.openai.com/v1",
+            apiKeyEnv: "OPENAI_API_KEY",
+            models: ["gpt-5.4-custom"],
+          },
+        ],
+      };
+      const env = {
+        INFERENCE_API_KEY: "inf-key-1",
+        LITELLM_API_KEY: "lite-key-2",
+        OPENAI_API_KEY: "oa-key-3",
+      };
+
+      // Explicit litellm:gemini-4-neon routes to LiteLLM with safe non-OpenAI compat defaults.
+      const geminiExplicit = resolvePiModel("litellm:gemini-4-neon", {
+        env,
+        whipConfig: multiWhip,
+      });
+      expect(geminiExplicit.model.provider).toBe("litellm");
+      expect(geminiExplicit.model.id).toBe("gemini-4-neon");
+      expect(geminiExplicit.model.baseUrl).toBe(
+        "https://lllm.inference.net/v1",
+      );
+      expect(geminiExplicit.model.contextWindow).toBe(1_000_000);
+      expect(geminiExplicit.model.maxTokens).toBe(65_536);
+      expect(geminiExplicit.apiKey).toBe("lite-key-2");
+      expect(
+        (geminiExplicit.model as { compat?: Record<string, unknown> }).compat,
+      ).toMatchObject({
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        promptCacheKeyMode: "disabled",
+      });
+      // Leave supportsReasoningEffort unset by default so pi-ai's host detector remains active.
+      expect(
+        (geminiExplicit.model as { compat?: Record<string, unknown> }).compat?.[
+          "supportsReasoningEffort"
+        ],
+      ).toBeUndefined();
+
+      // Plain gemini-4-neon declared under litellm.models routes to LiteLLM (not built-in Google).
+      const geminiPlain = resolvePiModel("gemini-4-neon", {
+        env,
+        whipConfig: multiWhip,
+      });
+      expect(geminiPlain.model.provider).toBe("litellm");
+      expect(geminiPlain.apiKey).toBe("lite-key-2");
+
+      // Primary provider model still routes to inference-net with its own key.
+      const kimi = resolvePiModel("moonshotai/kimi-k3.1-pro", {
+        env,
+        whipConfig: multiWhip,
+      });
+      expect(kimi.model.provider).toBe("inference-net");
+      expect(kimi.apiKey).toBe("inf-key-1");
+
+      // Direct api.openai.com custom provider does not override OpenAI store/developer defaults.
+      const oaDirect = resolvePiModel("openai-direct:gpt-5.4-custom", {
+        env,
+        whipConfig: multiWhip,
+      });
+      expect(
+        (oaDirect.model as { compat?: Record<string, unknown> }).compat,
+      ).toBeUndefined();
+
+      // Secondary-provider defaultModel routes to that secondary provider when modelSpec is omitted.
+      const defaultPlainSecondary = resolvePiModel(undefined, {
+        env,
+        whipConfig: { ...multiWhip, defaultModel: "gemini-4-neon" },
+      });
+      expect(defaultPlainSecondary.model.provider).toBe("litellm");
+      expect(defaultPlainSecondary.model.id).toBe("gemini-4-neon");
+      expect(defaultPlainSecondary.apiKey).toBe("lite-key-2");
+
+      const defaultPrefixedSecondary = resolvePiModel(undefined, {
+        env,
+        whipConfig: { ...multiWhip, defaultModel: "litellm:gemini-4-neon" },
+      });
+      expect(defaultPrefixedSecondary.model.provider).toBe("litellm");
+      expect(defaultPrefixedSecondary.model.id).toBe("gemini-4-neon");
+      expect(defaultPrefixedSecondary.apiKey).toBe("lite-key-2");
+    });
   });
 });

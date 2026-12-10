@@ -29,7 +29,7 @@ import {
   type ThreadPromptContext,
 } from "@loupe/core";
 import { resolveCredentials } from "@loupe/credentials";
-import { getHarness } from "@loupe/harness";
+import { getHarness, whipApiKeyEnvs } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
 import { z } from "zod";
@@ -565,11 +565,11 @@ async function runFix(
   git(cwd, ["checkout", "-B", headRef, originalHead]);
 
   const harness = getHarness(config.harnessName);
-  const customApiKeyEnv =
-    harness.name === "pi" ? config.whipConfig?.provider.apiKeyEnv : undefined;
+  const customApiKeyEnvs =
+    harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
   const credentialKeys =
-    customApiKeyEnv && !harness.credentialKeys.includes(customApiKeyEnv)
-      ? [...harness.credentialKeys, customApiKeyEnv]
+    customApiKeyEnvs.length > 0
+      ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
       : harness.credentialKeys;
   const env = await resolveCredentials(credentialKeys, config.providers);
   const pull = await fetchPullContext(octokit, ref);
@@ -1356,11 +1356,11 @@ export async function handleComment(
   let headlessWorkdir: string | undefined;
   try {
     const harness = getHarness(config.harnessName);
-    const customApiKeyEnv =
-      harness.name === "pi" ? config.whipConfig?.provider.apiKeyEnv : undefined;
+    const customApiKeyEnvs =
+      harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
     const credentialKeys =
-      customApiKeyEnv && !harness.credentialKeys.includes(customApiKeyEnv)
-        ? [...harness.credentialKeys, customApiKeyEnv]
+      customApiKeyEnvs.length > 0
+        ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
         : harness.credentialKeys;
     const env = await resolveCredentials(credentialKeys, config.providers);
     const pull = await fetchPullContext(octokit, ref);

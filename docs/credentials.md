@@ -25,8 +25,8 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 
 | Harness | Keys | Notes |
 |---|---|---|
-| `whip` | (none) | With a `.loupe.json` `whip` block, loupe forwards the one env var its `provider.apiKeyEnv` names (e.g. `INFERENCE_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
-| `pi` | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (21 built-in env vars + `whip.provider.apiKeyEnv`) | In-process multi-provider harness (no CLI install). Also forwards `whip.provider.apiKeyEnv` when a `.loupe.json` `whip` provider block is configured (subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
+| `whip` | (none) | With a `.loupe.json` `whip` block, loupe forwards each env var named by `provider.apiKeyEnv` and `providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
+| `pi` | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (22 built-in env vars + custom `whip` `apiKeyEnv` vars) | In-process multi-provider harness (no CLI install). Also forwards every `apiKeyEnv` declared on `whip.provider` and `whip.providers[]` (subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
 | `claude` | `ANTHROPIC_API_KEY` | Falls back to the local `claude` login if the key is absent. |
 | `codex` | `OPENAI_API_KEY` | — |
 
@@ -49,16 +49,16 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 | `moonshotai` | `MOONSHOT_API_KEY`, `MOONSHOTAI_API_KEY` |
 | `cerebras` | `CEREBRAS_API_KEY` |
 | `amazon-bedrock` (alias `bedrock`) | `AWS_BEARER_TOKEN_BEDROCK` (bearer auth), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (SigV4 IAM auth) |
-| Custom (`whip.provider`) | `INFERENCE_API_KEY` (and any env var named by `whip.provider.apiKeyEnv`) |
+| Custom (`whip.provider` / `whip.providers`) | `INFERENCE_API_KEY`, `LITELLM_API_KEY` (and any env var named by `whip.provider.apiKeyEnv` or `whip.providers[].apiKeyEnv`) |
 
 ### Pi model routing (`harness: "pi"`)
 
 `pi` resolves each model spec independently so `ensemble` and `verifyModel` can mix providers in a single review:
 
-- **Custom provider panel (`whip` block):** if a model matches `whip.models` or uses `<whip.provider.name>:<model>` / `<whip.provider.name>/<model>`, Pi routes it to `whip.provider.baseUrl` using `whip.provider.apiKeyEnv`.
+- **Custom provider panel (`whip` block):** if a model uses `<provider>:<model>` or `<provider>/<model>` matching `whip.provider` or any entry in `whip.providers[]`, or matches a plain model ID declared in `whip.models`, `whip.provider.models`, or `whip.providers[].models`, Pi routes it to that custom provider's `baseUrl` using its `apiKeyEnv` (custom providers take precedence over built-in inference for declared model IDs).
 - **Built-in providers (`provider:model` or `provider/model`):** routes directly to `anthropic`, `openai`, `google` (alias `gemini`), `openrouter`, `xai`, `amazon-bedrock` (alias `bedrock`), etc. using that provider's forwarded API key.
-- **Plain model IDs (e.g. `claude-sonnet-4-6`, `gpt-5.4`):** matched against built-in providers first, falling back to `whip.provider` when configured.
-- **Optional `whip` tuning fields for `pi`:** `.loupe.json` `whip` accepts `fallbackModels` (ordered list of fallback model specs Pi switches to monotonically after bounded per-turn transient 429/5xx/network retries), `modelOverrides` (map of model ID to `{ contextWindow?, maxTokens? }`), and provider-wide `contextWindow` / `maxTokens` defaults for newly released or custom models. Programmatic callers can also pass `fallbackModels` and `cacheRetention` (`"none" | "short" | "long"`) on `HarnessContext` or configure retries and timeouts via `PiHarnessOptions`.
+- **Plain model IDs (e.g. `claude-sonnet-4-6`, `gpt-5.4`):** matched against declared custom providers first, then built-in providers, falling back to `whip.provider` when configured.
+- **Optional `whip` tuning fields for `pi`:** `.loupe.json` `whip` accepts `providers` (additional custom OpenAI-compatible providers), `fallbackModels` (ordered list of fallback model specs Pi switches to monotonically after bounded per-turn transient 429/5xx/network retries), `compat` (default OpenAI-completions compatibility overrides), `modelOverrides` (map of model ID to `{ contextWindow?, maxTokens?, compat? }`), and provider-wide `contextWindow` / `maxTokens` defaults for newly released or custom models. Programmatic callers can also pass `fallbackModels` and `cacheRetention` (`"none" | "short" | "long"`) on `HarnessContext` or configure retries and timeouts via `PiHarnessOptions`.
 
 Resolution is **best-effort**: loupe forwards whatever keys the chain can supply
 and does not hard-fail on a missing one — a locally-logged-in harness self-auths,
@@ -68,11 +68,14 @@ and a genuinely missing key surfaces as the harness's own auth error (visible at
 ## In CI
 
 The harness runs on the runner, so its key must reach the job env. With a whip
-provider block, expose the var its `apiKeyEnv` names (e.g. `INFERENCE_API_KEY`,
-via Infisical or a plain secret) to the job; loupe forwards exactly that one var
-into the whip subprocess (other harnesses get the keys in their `credentialKeys`).
-A whip provider block also needs `LOUPE_ALLOWED_PROVIDER_HOSTS` set to its host
-(fail closed; see below). See [github-action.md](github-action.md).
+provider block, expose every var named by `whip.provider.apiKeyEnv` and
+`whip.providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`, via
+Infisical or plain secrets) to the job; loupe forwards all configured provider
+`apiKeyEnv` vars into the whip subprocess and `pi` (other harnesses get the keys
+in their `credentialKeys`).
+A whip provider block also needs `LOUPE_ALLOWED_PROVIDER_HOSTS` set to list
+every configured provider host (comma-separated, fail closed; see below). See
+[github-action.md](github-action.md).
 
 ## Repo-supplied provider block (`.loupe.json` `whip`)
 

@@ -8,8 +8,12 @@ import {
   buildCodexArgs,
   buildWhipArgs,
   materializeWhipHome,
+  resolveWhipModelForCli,
+  resolveWhipTargetForCli,
   shouldRetryWithoutCacheKey,
   shouldRetryWithoutSystemFile,
+  whipApiKeyEnvs,
+  whipProviderModels,
   type WhipConfig,
 } from "../src/index";
 
@@ -244,5 +248,127 @@ describe("buildClaudeArgs and buildCodexArgs readOnly mode", () => {
       "model_reasoning_effort=high",
       "-",
     ]);
+  });
+});
+
+describe("multi-provider whip config", () => {
+  const multi: WhipConfig = {
+    ...base,
+    providers: [
+      {
+        name: "litellm",
+        label: "LiteLLM",
+        baseUrl: "https://lllm.inference.net/v1",
+        apiKeyEnv: "LITELLM_API_KEY",
+        models: ["gemini-4-neon"],
+      },
+    ],
+  };
+
+  it("materializes every provider and forwards every provider apiKeyEnv", () => {
+    const prevInf = process.env["INFERENCE_API_KEY"];
+    const prevLite = process.env["LITELLM_API_KEY"];
+    process.env["INFERENCE_API_KEY"] = "inf-secret-123456";
+    process.env["LITELLM_API_KEY"] = "litellm-secret-789012";
+    try {
+      const { env, config } = writtenConfig(multi);
+      expect(env["INFERENCE_API_KEY"]).toBe("inf-secret-123456");
+      expect(env["LITELLM_API_KEY"]).toBe("litellm-secret-789012");
+      expect(whipApiKeyEnvs(multi)).toEqual([
+        "INFERENCE_API_KEY",
+        "LITELLM_API_KEY",
+      ]);
+      expect(config["providers"]).toEqual({
+        "inference-net": {
+          name: "Inference.net",
+          baseUrl: "https://api.inference.net/v1",
+          api: "openai-completions",
+          apiKeyEnv: "INFERENCE_API_KEY",
+        },
+        litellm: {
+          name: "LiteLLM",
+          baseUrl: "https://lllm.inference.net/v1",
+          api: "openai-completions",
+          apiKeyEnv: "LITELLM_API_KEY",
+        },
+      });
+      expect(config["models"]).toEqual({
+        "moonshotai/kimi-k3.1-pro": { providers: ["inference-net"] },
+        "glm-5.3-flash": { providers: ["inference-net"] },
+        "gpt-5.6-luna": { providers: ["inference-net"] },
+        "gemini-4-neon": { providers: ["litellm"] },
+      });
+    } finally {
+      if (prevInf === undefined) delete process.env["INFERENCE_API_KEY"];
+      else process.env["INFERENCE_API_KEY"] = prevInf;
+      if (prevLite === undefined) delete process.env["LITELLM_API_KEY"];
+      else process.env["LITELLM_API_KEY"] = prevLite;
+    }
+  });
+
+  it("resolves explicit provider prefix and secondary-provider plain models to -m + -p for whip CLI", () => {
+    expect(resolveWhipModelForCli("litellm:gemini-4-neon", multi)).toBe(
+      "gemini-4-neon",
+    );
+    expect(resolveWhipTargetForCli("litellm:gemini-4-neon", multi)).toEqual({
+      model: "gemini-4-neon",
+      provider: "litellm",
+    });
+    expect(resolveWhipTargetForCli("gemini-4-neon", multi)).toEqual({
+      model: "gemini-4-neon",
+      provider: "litellm",
+    });
+    expect(
+      resolveWhipTargetForCli("inference-net:moonshotai/kimi-k3.1-pro", multi),
+    ).toEqual({
+      model: "moonshotai/kimi-k3.1-pro",
+      provider: "inference-net",
+    });
+    expect(resolveWhipTargetForCli("moonshotai/kimi-k3.1-pro", multi)).toEqual({
+      model: "moonshotai/kimi-k3.1-pro",
+    });
+    expect(resolveWhipTargetForCli("openai:gpt-5.4", multi)).toEqual({
+      model: "openai:gpt-5.4",
+    });
+    expect(
+      buildWhipArgs({
+        maxTurns: "10",
+        systemFile: "/tmp/sys.txt",
+        model: "gemini-4-neon",
+        provider: "litellm",
+      }),
+    ).toContain("-p");
+  });
+
+  it("merges primary provider.models with top-level models without dropping either", () => {
+    const mergedCfg: WhipConfig = {
+      ...base,
+      provider: {
+        ...base.provider,
+        models: ["extra-primary-model"],
+      },
+    };
+    expect(whipProviderModels(mergedCfg, mergedCfg.provider)).toEqual([
+      "extra-primary-model",
+      "moonshotai/kimi-k3.1-pro",
+      "glm-5.3-flash",
+      "gpt-5.6-luna",
+    ]);
+  });
+
+  it("derives defaultProvider from secondary-provider defaultModel (plain or prefixed)", () => {
+    const plainSecondary = writtenConfig({
+      ...multi,
+      defaultModel: "gemini-4-neon",
+    });
+    expect(plainSecondary.config["defaultModel"]).toBe("gemini-4-neon");
+    expect(plainSecondary.config["defaultProvider"]).toBe("litellm");
+
+    const prefixedSecondary = writtenConfig({
+      ...multi,
+      defaultModel: "litellm:gemini-4-neon",
+    });
+    expect(prefixedSecondary.config["defaultModel"]).toBe("gemini-4-neon");
+    expect(prefixedSecondary.config["defaultProvider"]).toBe("litellm");
   });
 });
