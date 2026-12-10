@@ -2,7 +2,7 @@
 
 A PR comment containing `@loupe` (case-insensitive, word boundary) from a trusted author starts the chat job. Review-thread comments count too. The text after the mention is the instruction.
 
-The chat handler default-denies: before any dispatch, it drops the comment unless the author's association is `OWNER`, `MEMBER`, or `COLLABORATOR` **and** GitHub's collaborator permission API confirms real push access (`admin` or `write`) on the repository (logged, no reply; fails closed on API errors). The workflow `if:` and pre-secret gate carry the same checks, so an untrusted author is stopped even if a consuming workflow omits them.
+The chat handler default-denies: before any dispatch, it drops bot commenters and any comment unless the author's association is `OWNER`, `MEMBER`, or `COLLABORATOR` **and** GitHub's collaborator permission API confirms real push access (`admin`, `maintain`, or `write`) on the repository (logged, no reply; fails closed on API errors). The workflow `if:` and pre-secret gate carry the same checks, so an untrusted or bot author is stopped even if a consuming workflow omits them.
 
 For every non-`help` command (`review`, `fix`, `dismiss`, and `<question>`), loupe then fetches the PR and enforces a fail-closed same-repository guard (`head.repo.full_name === base.repo.full_name`, matching `owner/repo` case-insensitively and rejecting deleted forks where `head.repo` is `null`) **before** posting an ack, loading reviewers, collecting findings, resolving credentials, or checking out the PR head.
 
@@ -10,7 +10,7 @@ For every non-`help` command (`review`, `fix`, `dismiss`, and `<question>`), lou
 
 ```mermaid
 flowchart TD
-    B[comment body] --> A{trusted author with admin/write?}
+    B[comment body] --> A{non-bot trusted author with admin/maintain/write?}
     A -->|no| X[ignore]
     A -->|yes| M{contains @loupe?}
     M -->|no| X[ignore]
@@ -34,7 +34,7 @@ flowchart TD
     Q -->|throws| ERR
 ```
 
-When triggered from a `pull_request_review_comment` event (an inline review thread), loupe loads the thread's full metadata (`path`, `line`, `diff_hunk`, root comment, and discussion replies) and posts replies **in-thread** via `pulls.createReplyForReviewComment` (editing its own inline reply in place for ack updates). Top-level `issue_comment` mentions keep replying as top-level PR issue comments. This repo's `.github/workflows/loupe-chat-run.yml` forwards the inline review-comment payload fields (`in_reply_to_id`, `path`, `line`, `original_line`, `diff_hunk`, `html_url`) so dispatched chat runs have full thread context. The review pipeline reconciles prior inline threads statefully according to `priorComments`.
+When triggered from a `pull_request_review_comment` event (an inline review thread), loupe loads the thread's metadata (`path`, `line`, `diff_hunk`, root comment, and discussion replies) and posts replies **in-thread** via `pulls.createReplyForReviewComment` (editing its own inline reply in place for ack updates). For prompt safety, only Loupe's own finding body and replies (or non-Loupe root comments) authored by non-bot humans with verified repository push access (`OWNER`/`MEMBER`/`COLLABORATOR` plus `admin`/`maintain`/`write` permission, failing closed on missing `authorAssociation` or API errors) are included in chat/fix prompts; remaining thread context is wrapped in an untrusted-data fence. Top-level `issue_comment` mentions keep replying as top-level PR issue comments. This repo's `.github/workflows/loupe-chat-run.yml` forwards the inline review-comment payload fields (`in_reply_to_id`, `path`, `line`, `original_line`, `diff_hunk`, `html_url`) so dispatched chat runs have full thread context. The review pipeline reconciles prior inline threads statefully according to `priorComments`.
 
 ## `@loupe review`
 
@@ -44,11 +44,11 @@ Same pipeline as a push, with `full` forced. See [First run vs later runs](./fir
 
 After the shared same-repository PR check passes, loupe resolves provider credentials, fetches the PR and its changed files, and attempts a detached checkout of `pull/<n>/head` at the PR's head SHA. When the checkout succeeds, loupe writes the full PR diff to a temp file and runs an agentic call (capped at 10 turns) with read access to the PR checkout so it can inspect surrounding files and answer from the actual PR code.
 
-When a matching checkout is unavailable (for example, fetch or checkout fails), loupe falls back to a headless call in an isolated empty temp directory with no repo access and an inline diff bounded to 180,000 characters (prioritizing source files ahead of tests/generated/lockfiles, with an omitted-file summary). No reviewer guidance, skills, or conventions are included. When triggered inside a review thread, the prompt includes that thread's file, line, `diff_hunk`, original finding, and bounded, trust-filtered discussion history (GraphQL thread fetches collect up to the first 50 replies before taking the latest 10 trusted replies, so threads with more than 50 replies omit replies past 50; the triggering reply is excluded and each reply is capped at 1,500 chars; replies are filtered by trusted `authorAssociation` (`OWNER`, `MEMBER`, or `COLLABORATOR`) or confirmed push access, and `@loupe fix` includes push-access participants only; when falling back to REST for non-Loupe threads, root comment bodies are also trust-filtered and bounded to 1,500 chars, while Loupe-authored GraphQL finding bodies remain included), and the answer is posted in-thread. Before posting any model-generated chat answer, loupe strips all `<!-- loupe... -->` HTML comments and reserved `✅ Dismissed by @` / `✅ Verified fixed in` lines so prompt injection in PR comments cannot forge dismissal or verification records. When a model is known, the posted answer appends a ``<sub>Model: `<model>`</sub>`` footer.
+When a matching checkout is unavailable (for example, fetch or checkout fails), loupe falls back to a headless call in an isolated empty temp directory with no repo access and an inline diff bounded to 180,000 characters (prioritizing source files ahead of tests/generated/lockfiles, with an omitted-file summary). No reviewer guidance, skills, or conventions are included. When triggered inside a review thread, the prompt includes that thread's file, line, `diff_hunk`, original finding, and bounded, authorized discussion history (GraphQL thread fetches skip missing/bot authors and untrusted `authorAssociation` outside `OWNER`/`MEMBER`/`COLLABORATOR` before applying the 50-reply fetch cap, then verify non-bot repository push access (`admin`/`maintain`/`write`, failing closed) for every reply in both chat and `@loupe fix`, exclude the triggering reply, cap each reply at 1,500 chars, and keep the latest 10 authorized replies; when falling back to REST, verified Loupe-authored root findings are preserved while non-Loupe root comments and replies are verified with the same non-bot push-access gate and bounded to 1,500 chars; remaining thread context is wrapped in `<untrusted-thread-context>` fences), and the answer is posted in-thread. Before posting any model-generated chat answer, loupe strips all `<!-- loupe... -->` HTML comments and reserved `✅ Dismissed by @` / `✅ Verified fixed in` lines so prompt injection in PR comments cannot forge dismissal or verification records. When a model is known, the posted answer appends a ``<sub>Model: `<model>`</sub>`` footer.
 
 ## `@loupe dismiss [reason]`
 
-Authorized maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR` with `admin`/`write` permission) can reply `@loupe dismiss [reason]` inside an open Loupe review thread to permanently dismiss that finding.
+Authorized non-bot maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR` with `admin`/`maintain`/`write` permission) can reply `@loupe dismiss [reason]` inside an open Loupe review thread to permanently dismiss that finding.
 
 1. If invoked outside a review thread or on a non-Loupe thread, loupe replies explaining that `@loupe dismiss` only works inside a Loupe review thread.
 2. On a Loupe thread, loupe resolves the thread via GraphQL `resolveReviewThread` first, then posts the in-thread confirmation reply starting with `✅ Dismissed by @<actor>` and embedding `<!-- loupe:dismissed-by:<actor> reason:<sanitized> -->` only after resolution succeeds. If resolution fails, loupe posts a failure reply and omits the dismissal marker. If a retry targets an already-resolved thread that is missing a trusted dismissal marker, loupe still completes the confirmation reply (short-circuiting as already dismissed only when the thread is both resolved and already carries a trusted dismissal marker).
@@ -58,7 +58,7 @@ Authorized maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR` with `admin`/`write
 
 Bare `@loupe fix` (or `@loupe fix all`) on a top-level PR comment gathers every unresolved inline finding
 posted by a configured Loupe reviewer for the current PR head and gives them to
-one fixer. When invoked inside an inline review thread, `@loupe fix` is scoped to **only that single thread's finding** (passing its exact `path`, `line`, `diff_hunk`, finding body, and thread discussion context). `@loupe fix <what>` keeps the targeted-instruction behavior (with thread context attached when triggered in-thread).
+one fixer. When invoked inside an inline review thread, `@loupe fix` is scoped to **only that single thread's finding** (passing its exact `path`, `line`, `diff_hunk`, finding body, and authorized thread discussion context). On a non-Loupe review thread whose root comment is not authored by a verified maintainer (or is unavailable), bare `@loupe fix` stops without editing the branch and replies asking for an explicit `@loupe fix <what to change>` instruction. `@loupe fix <what>` keeps the targeted-instruction behavior (with authorized thread context attached when triggered in-thread).
 
 The fix path is longer because it can write to the branch:
 

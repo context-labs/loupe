@@ -46,7 +46,7 @@ variants.
 ## Chat: `@loupe` in PR comments
 
 Add a comment-triggered workflow with an unprivileged gate job that verifies
-both (a) `admin`/`write` repository permission and (b) same-repo PR head (never
+both (a) non-bot `admin`/`maintain`/`write` repository permission and (b) same-repo PR head (never
 forks) **before** loading secrets or running Loupe:
 
 ```yaml
@@ -78,7 +78,13 @@ jobs:
             const pullNumber =
               context.payload.issue?.number ??
               context.payload.pull_request?.number;
-            if (!login || !pullNumber) {
+            if (
+              !login ||
+              !pullNumber ||
+              context.payload.comment?.user?.type?.toLowerCase() === "bot" ||
+              /\[bot\]$/i.test(login) ||
+              login.toLowerCase() === "github-actions"
+            ) {
               core.setOutput("allowed", "false");
               return;
             }
@@ -88,7 +94,7 @@ jobs:
                 repo,
                 username: login,
               });
-            if (!["admin", "write"].includes(perm.permission)) {
+            if (!["admin", "maintain", "write"].includes(perm.permission)) {
               core.setOutput("allowed", "false");
               return;
             }
@@ -134,8 +140,8 @@ the PR branch), `@loupe dismiss [reason]` (inside a Loupe review thread, record
 a permanent dismissal and resolve it), `@loupe <question>` (answer grounded in
 the diff and thread context), `@loupe help`. loupe auto-detects the comment
 event and switches to chat mode; a comment without `@loupe` is ignored. As
-defense in depth, loupe itself verifies both `admin`/`write` repository
-permission and that the PR head comes from the base repository
+defense in depth, loupe itself rejects bot commenters and verifies both
+`admin`/`maintain`/`write` repository permission and that the PR head comes from the base repository
 (`head.repo.full_name === base.repo.full_name`) before resolving credentials or
 checking out PR head across `@loupe review`, `@loupe fix`, `@loupe dismiss`,
 and `@loupe <question>`: fork PRs are refused regardless of whether the calling

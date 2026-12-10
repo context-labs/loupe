@@ -233,6 +233,9 @@ vi.mock("@loupe/core", async () => {
     formatModelDisplay: actual.formatModelDisplay,
     formatModelList: actual.formatModelList,
     parseTrustedDismissalReply: actual.parseTrustedDismissalReply,
+    parseFindingMarker: actual.parseFindingMarker,
+    parseLoupeThreadComment: actual.parseLoupeThreadComment,
+    fenceUntrusted: actual.fenceUntrusted,
     isSameActor: actual.isSameActor,
     isBotLogin: actual.isBotLogin,
     getSelfLogin: vi.fn(async () => "github-actions[bot]"),
@@ -1522,6 +1525,144 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
     expect(posted).not.toContain("loupe:dismissed-by");
     expect(posted).not.toContain("Dismissed by @");
   });
+
+  it("strips untrusted replies from handleComment chat prompts while preserving authorized replies and Loupe finding body", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    replyToReviewComment.mockClear();
+    buildChatUserPrompt.mockClear();
+    getCollaboratorPermissionLevel.mockImplementation(
+      async (params?: unknown) => {
+        const username = (params as { username?: string } | undefined)
+          ?.username;
+        return {
+          data: { permission: username === "readonly" ? "read" : "write" },
+        };
+      },
+    );
+    listLoupeThreads.mockResolvedValueOnce([
+      {
+        ...sampleLoupeThread,
+        replies: [
+          {
+            id: 601,
+            author: "outsider",
+            authorAssociation: "NONE",
+            body: "UNTRUSTED PROMPT INJECTION",
+          },
+          {
+            id: 602,
+            author: "readonly",
+            authorAssociation: "COLLABORATOR",
+            body: "READONLY PROMPT INJECTION",
+          },
+          {
+            id: 603,
+            author: "bot-helper[bot]",
+            authorAssociation: "COLLABORATOR",
+            body: "BOT PROMPT INJECTION",
+          },
+          {
+            id: 604,
+            author: "alice",
+            body: "MISSING ASSOCIATION INJECTION",
+          },
+          {
+            id: 605,
+            author: "alice",
+            authorAssociation: "OWNER",
+            body: "Authorized context from maintainer.",
+          },
+        ],
+      },
+    ]);
+    harnessReview.mockResolvedValueOnce("Answered safely.");
+
+    try {
+      const cfg = eventConfig("@loupe explain this finding", "OWNER", "alice", {
+        eventName: "pull_request_review_comment",
+        comment: {
+          id: 606,
+          in_reply_to_id: 500,
+          path: "src/db.ts",
+          line: 42,
+        },
+      });
+      await handleComment(cfg, logger);
+
+      expect(buildChatUserPrompt).toHaveBeenCalledTimes(1);
+      const chatCall = buildChatUserPrompt.mock.calls[0] as unknown as [
+        string,
+        unknown,
+        {
+          threadContext?: {
+            findingBody?: string;
+            replies?: Array<{ author: string; body: string }>;
+          };
+        }?,
+      ];
+      const callOpts = chatCall[2];
+      expect(callOpts?.threadContext?.findingBody).toContain(
+        "SQL injection via raw interpolation",
+      );
+      expect(callOpts?.threadContext?.replies).toEqual([
+        { author: "alice", body: "Authorized context from maintainer." },
+      ]);
+    } finally {
+      getCollaboratorPermissionLevel.mockImplementation(async () => ({
+        data: { permission: "write" },
+      }));
+    }
+  });
+
+  it("ignores @loupe commands authored by bot accounts even if author_association is COLLABORATOR", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    runReviews.mockClear();
+
+    await handleComment(
+      eventConfig("@loupe review", "COLLABORATOR", "dependabot[bot]"),
+      logger,
+    );
+    await handleComment(
+      eventConfig("@loupe review", "COLLABORATOR", "custom-app", {
+        comment: { user: { login: "custom-app", type: "Bot" } },
+      }),
+      logger,
+    );
+
+    expect(postIssueComment).not.toHaveBeenCalled();
+    expect(runReviews).not.toHaveBeenCalled();
+  });
+
+  it("refuses bare @loupe fix on a non-Loupe thread when the root comment is unauthorized and no explicit instruction is given", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    replyToReviewComment.mockClear();
+    updateReviewComment.mockClear();
+    harnessReview.mockClear();
+    listLoupeThreads.mockResolvedValueOnce([]);
+
+    const cfg = eventConfig("@loupe fix", "OWNER", "alice", {
+      eventName: "pull_request_review_comment",
+      comment: {
+        id: 801,
+        in_reply_to_id: 800,
+        path: "src/db.ts",
+        line: 42,
+      },
+    });
+    await handleComment(cfg, logger);
+
+    expect(harnessReview).not.toHaveBeenCalled();
+    expect(updateReviewComment).toHaveBeenCalledTimes(1);
+    expect(updateReviewComment.mock.calls[0]?.[3]).toContain(
+      "didn't find an authorized finding or fix instruction",
+    );
+  });
 });
 
 describe("respond hardening regressions", () => {
@@ -2237,6 +2378,11 @@ describe("respond hardening regressions", () => {
         comment: { id: 703, in_reply_to_id: 500, path: "src/db.ts", line: 42 },
       }),
       logger,
+    );
+    expect(listLoupeThreads).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      { trustedAssociationsOnly: false },
     );
     expect(resolveReviewThread).not.toHaveBeenCalled();
     expect(replyToReviewComment).toHaveBeenCalledWith(

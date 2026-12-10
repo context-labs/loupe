@@ -6,8 +6,8 @@ name: "loupe chat"
 #
 # loupe is PUBLIC: this issue_comment / pull_request_review_comment workflow
 # NEVER requests id-token: write, contents: write, pull-requests: write, or any
-# secrets (INF-8987). It verifies (a) admin/write collaborator permission and
-# (b) same-repo PR head (never forks), then dispatches loupe-chat-run.yml on
+# secrets. It verifies (a) non-bot admin/maintain/write collaborator permission
+# and (b) same-repo PR head (never forks), then dispatches loupe-chat-run.yml on
 # main with only validated numeric IDs and the event kind.
 
 on:
@@ -56,15 +56,23 @@ jobs:
               core.info("Missing or invalid comment/PR metadata; skipping.");
               return;
             }
+            if (
+              context.payload.comment?.user?.type?.toLowerCase() === "bot" ||
+              /\[bot\]$/i.test(login) ||
+              login.toLowerCase() === "github-actions"
+            ) {
+              core.info(`Commenter ${login} is a bot account; skipping.`);
+              return;
+            }
             const { data: perm } =
               await github.rest.repos.getCollaboratorPermissionLevel({
                 owner,
                 repo,
                 username: login,
               });
-            if (!["admin", "write"].includes(perm.permission)) {
+            if (!["admin", "maintain", "write"].includes(perm.permission)) {
               core.info(
-                `Commenter ${login} has permission '${perm.permission}' (need admin/write); skipping.`,
+                `Commenter ${login} has permission '${perm.permission}' (need admin/maintain/write); skipping.`,
               );
               return;
             }

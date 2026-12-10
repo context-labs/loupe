@@ -50,6 +50,8 @@ export type LoupeThreadReply = {
   readonly id?: number;
   readonly author: string;
   readonly authorAssociation?: string;
+  readonly isBot?: boolean;
+  readonly authorMissing?: boolean;
   readonly body: string;
   readonly url?: string;
   readonly createdAt?: string;
@@ -75,7 +77,20 @@ export type LoupeThread = {
 export type ListLoupeThreadsOptions = {
   readonly unresolvedOnly?: boolean;
   readonly reviewer?: string;
+  /**
+   * When true, skip replies with missing/bot authors or untrusted
+   * `authorAssociation` (outside OWNER/MEMBER/COLLABORATOR) before applying
+   * the per-thread reply cap, so unauthorized spam cannot evict later
+   * maintainer replies. Callers must still verify repository push permission.
+   */
+  readonly trustedAssociationsOnly?: boolean;
 };
+
+const MAYBE_TRUSTED_REPLY_ASSOCIATIONS = new Set([
+  "OWNER",
+  "MEMBER",
+  "COLLABORATOR",
+]);
 
 type ThreadsGraphqlCommentNode = {
   databaseId?: number | null;
@@ -186,7 +201,7 @@ const FINDING_MARKER_RE =
 const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
 const FINDING_MODEL_MARKER_RE = /\n*\s*<!-- loupe:model:[^\n]*? -->\s*/gi;
 
-function parseFindingMarker(
+export function parseFindingMarker(
   body: string,
 ): { readonly reviewer: string; readonly sha: string } | undefined {
   const match = FINDING_MARKER_RE.exec(body);
@@ -369,11 +384,28 @@ export async function listLoupeThreads(
           trimmed.length > MAX_REPLY_BODY_CHARS
             ? `${trimmed.slice(0, MAX_REPLY_BODY_CHARS - REPLY_TRUNCATION_SUFFIX.length)}${REPLY_TRUNCATION_SUFFIX}`
             : trimmed;
+        const rawLogin = comment.author?.login?.trim();
+        const replyIsBot =
+          comment.author?.__typename === "Bot" ||
+          (rawLogin ? isBotLogin(rawLogin) : false);
+        if (opts.trustedAssociationsOnly) {
+          const assoc = comment.authorAssociation?.trim().toUpperCase();
+          if (
+            !rawLogin ||
+            replyIsBot ||
+            !assoc ||
+            !MAYBE_TRUSTED_REPLY_ASSOCIATIONS.has(assoc)
+          ) {
+            continue;
+          }
+        }
         replies.push({
           ...(typeof comment.databaseId === "number"
             ? { id: comment.databaseId }
             : {}),
-          author: comment.author?.login ?? "unknown",
+          author: rawLogin || "unknown",
+          ...(!rawLogin ? { authorMissing: true } : {}),
+          ...(replyIsBot ? { isBot: true } : {}),
           ...(comment.authorAssociation
             ? { authorAssociation: comment.authorAssociation }
             : {}),

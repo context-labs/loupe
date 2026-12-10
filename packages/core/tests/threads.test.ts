@@ -690,6 +690,127 @@ describe("listLoupeThreads", () => {
     expect(threads[0]?.replies[0]?.body).toContain("... (truncated)");
     expect(threads[0]?.replies[1]?.authorAssociation).toBe("NONE");
   });
+
+  it("marks GraphQL Bot replies without [bot] suffix as isBot and deleted authors as authorMissing", async () => {
+    const { octokit } = makeMockOctokit(
+      [
+        {
+          hasNextPage: false,
+          endCursor: null,
+          nodes: [
+            {
+              id: "PRRT_BOTS",
+              path: "src/a.ts",
+              line: 5,
+              isResolved: false,
+              comments: {
+                nodes: [
+                  {
+                    databaseId: 10,
+                    body: `🟡 **Warning** · \`code\`\n\nCheck input.\n\n<!-- loupe:code sha=${SHA} -->`,
+                    url: "https://example.test/10",
+                    author: { __typename: "Bot", login: "github-actions" },
+                    replyTo: null,
+                  },
+                  {
+                    databaseId: 11,
+                    body: "Automated app comment",
+                    url: "https://example.test/11",
+                    author: { __typename: "Bot", login: "codecov" },
+                    authorAssociation: "COLLABORATOR",
+                    replyTo: { id: "C_10" },
+                  },
+                  {
+                    databaseId: 12,
+                    body: "Ghost account comment",
+                    url: "https://example.test/12",
+                    author: null,
+                    authorAssociation: "NONE",
+                    replyTo: { id: "C_10" },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      "github-actions[bot]",
+    );
+
+    const threads = await listLoupeThreads(octokit, REF);
+    expect(threads).toHaveLength(1);
+    expect(threads[0]?.replies[0]).toMatchObject({
+      author: "codecov",
+      isBot: true,
+      authorAssociation: "COLLABORATOR",
+    });
+    expect(threads[0]?.replies[1]).toMatchObject({
+      author: "unknown",
+      authorMissing: true,
+      authorAssociation: "NONE",
+    });
+  });
+
+  it("filters untrusted/bot replies before applying the 50-reply cap when trustedAssociationsOnly is enabled", async () => {
+    const spamReplies = Array.from({ length: 60 }, (_, idx) => ({
+      databaseId: 200 + idx,
+      body: `Untrusted spam #${idx}`,
+      url: `https://example.test/spam/${idx}`,
+      author: { __typename: "User", login: "spammer" },
+      authorAssociation: "NONE",
+      replyTo: { id: "C_ROOT" },
+    }));
+    const maintainerReply = {
+      databaseId: 999,
+      body: "Maintainer decision after spam",
+      url: "https://example.test/maintainer",
+      author: { __typename: "User", login: "alice" },
+      authorAssociation: "OWNER",
+      replyTo: { id: "C_ROOT" },
+    };
+
+    const { octokit } = makeMockOctokit(
+      [
+        {
+          hasNextPage: false,
+          endCursor: null,
+          nodes: [
+            {
+              id: "PRRT_FLOOD",
+              path: "src/a.ts",
+              line: 5,
+              isResolved: false,
+              comments: {
+                nodes: [
+                  {
+                    databaseId: 100,
+                    body: `🟡 **Warning** · \`code\`\n\nCheck input.\n\n<!-- loupe:code sha=${SHA} -->`,
+                    url: "https://example.test/root",
+                    author: { __typename: "Bot", login: "github-actions" },
+                    replyTo: null,
+                  },
+                  ...spamReplies,
+                  maintainerReply,
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      "github-actions[bot]",
+    );
+
+    const filtered = await listLoupeThreads(octokit, REF, {
+      trustedAssociationsOnly: true,
+    });
+    expect(filtered[0]?.replies).toHaveLength(1);
+    expect(filtered[0]?.replies[0]).toMatchObject({
+      id: 999,
+      author: "alice",
+      authorAssociation: "OWNER",
+      body: "Maintainer decision after spam",
+    });
+  });
 });
 
 describe("formatThreadsText", () => {

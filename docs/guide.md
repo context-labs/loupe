@@ -146,7 +146,7 @@ bun run packages/action/src/cli.ts mcp
 Exposed tools:
 
 - `loupe_review_local`: run a shift-left local review and return structured findings and verdict.
-- `loupe_list_threads`: list Loupe review threads on a GitHub PR with resolution status and `replyCount`. Participant reply bodies are omitted by default (`includeReplies: false`; pass `includeReplies: true` to opt in), and returned thread/reply bodies are marked with untrusted-data metadata (`untrustedDataNotice`, `contentTrust: "untrusted_external_comment"`) because external PR comments are untrusted input.
+- `loupe_list_threads`: list Loupe review threads on a GitHub PR. Returns safe metadata only by default (`threadId`, `rootCommentId`, `reviewer`, `severity`, `path`, `line`, `isResolved`, `isOutdated`, `url`, `sha`, `fingerprint`, `replyCount`, `replyAuthors`), omitting `title`, `body`, and `replies[].body` so untrusted PR comment text does not enter the agent context by default. Pass `includeUntrustedContent: true` to opt in to `title`, `body`, and `replies` (with `authorAssociation`), explicitly framed as untrusted data with fence tags and an untrusted-data warning.
 - `loupe_scorecard`: harvest recent PR review outcomes and compute a precision scorecard.
 - `loupe_hotspots`: compute git churn, fix, and revert risk hotspots for changed or specified files.
 
