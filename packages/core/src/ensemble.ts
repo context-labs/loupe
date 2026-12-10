@@ -1055,6 +1055,8 @@ export type PublishedFindingRecord = {
 export type StreamingUpgradeAction = {
   readonly existing: PublishedFindingRecord;
   readonly upgraded: Finding;
+  /** The candidate finding from the current reviewer that triggered this upgrade. */
+  readonly sourceFinding?: Finding;
   readonly reviewer: string;
   readonly upgradedToBlocker: boolean;
 };
@@ -1100,19 +1102,30 @@ export function planStreamingDedup(
     const peers = byPath.get(finding.path);
     const candidateFp = candidateFingerprints?.get(finding);
     const match = peers?.find((existing) => {
-      if (
-        candidateFp !== undefined &&
-        existing.fingerprint !== undefined &&
-        candidateFp === existing.fingerprint
-      ) {
-        return true;
-      }
       const tracked =
         existing.commentId !== undefined
           ? (upgradesByCommentId.get(existing.commentId)?.upgraded ??
             effectiveByRecord.get(existing) ??
             existing.finding)
           : (effectiveByRecord.get(existing) ?? existing.finding);
+      if (
+        candidateFp !== undefined &&
+        existing.fingerprint !== undefined &&
+        candidateFp === existing.fingerprint
+      ) {
+        // A matching code fingerprint proves identical code context even across
+        // line shifts beyond `proximity`, but two unrelated findings on the
+        // same line share a code fingerprint. Require semantic match as well.
+        return (
+          findingsDedupeMatch(
+            { ...existing.finding, line: finding.line },
+            finding,
+            0,
+          ) ||
+          (tracked !== existing.finding &&
+            findingsDedupeMatch({ ...tracked, line: finding.line }, finding, 0))
+        );
+      }
       return (
         findingsDedupeMatch(existing.finding, finding, proximity) ||
         (tracked !== existing.finding &&
@@ -1121,6 +1134,18 @@ export function planStreamingDedup(
     });
     if (!match) {
       inline.push(finding);
+      continue;
+    }
+    if (match.commentId === undefined) {
+      const currentFinding = effectiveByRecord.get(match) ?? match.finding;
+      if (SEV_RANK[finding.severity] > SEV_RANK[currentFinding.severity]) {
+        // Without a known commentId we cannot edit the lower-severity thread in
+        // place; keep the higher-severity finding inline so escalation is not lost.
+        effectiveByRecord.set(match, finding);
+        inline.push(finding);
+        continue;
+      }
+      suppressed++;
       continue;
     }
     suppressed++;
@@ -1147,6 +1172,7 @@ export function planStreamingDedup(
         upgradesByCommentId.set(match.commentId, {
           existing: baseExisting,
           upgraded,
+          sourceFinding: finding,
           reviewer: candidateReviewer,
           upgradedToBlocker:
             (prevUpgrade?.upgradedToBlocker ?? false) ||
@@ -1195,6 +1221,7 @@ export function planStreamingDedup(
           upgradesByCommentId.set(match.commentId, {
             existing: baseExisting,
             upgraded,
+            sourceFinding: prevUpgrade?.sourceFinding ?? finding,
             reviewer: currentReviewer,
             upgradedToBlocker: prevUpgrade?.upgradedToBlocker ?? false,
           });

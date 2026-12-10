@@ -66,7 +66,25 @@ describe("annotateFailure", () => {
       process.stdout.write = orig;
     }
     expect(writes.join("")).toBe(
-      "::error title=loupe review failed::code (quota) second line\n",
+      "::error title=loupe review failed::code (quota)%0Asecond line\n",
+    );
+  });
+
+  it("escapes %, CR, and LF before emitting workflow commands", () => {
+    process.env["GITHUB_ACTIONS"] = "true";
+    const writes: string[] = [];
+    const orig = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((s: string) => (
+      writes.push(s),
+      true
+    )) as typeof process.stdout.write;
+    try {
+      annotateFailure("100% failed%0A::set-env::bad\r\nnext");
+    } finally {
+      process.stdout.write = orig;
+    }
+    expect(writes.join("")).toBe(
+      "::error title=loupe review failed::100%25 failed%250A::set-env::bad%0D%0Anext\n",
     );
   });
 

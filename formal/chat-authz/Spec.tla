@@ -4,7 +4,7 @@
  * credential resolution, and PR-head checkout state machine:
  *   - `.github/workflows/loupe-chat.yml` (unprivileged public comment gate)
  *   - `.github/workflows/loupe-chat-run.yml` (workflow_dispatch runner)
- *   - `packages/action/src/config.ts` (`resolveEventOverride`)
+ *   - `packages/action/src/config.ts` (`resolveEventContext`)
  *   - `packages/action/src/respond.ts` (`handleComment`, `isSameRepoPull`)
  *
  * Models both:

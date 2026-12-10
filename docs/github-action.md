@@ -147,7 +147,9 @@ and only works on same-repo branches, not forks.
 ## Inputs
 
 `harness`, `model`, `reasoning`, `verify-harness`, `verify-model`, `verify-reasoning`, `profile`,
-`verify`, `full`, `prompt-file`, `config`, `reviewer`, `dir`,
+`verify`, `full`, `prompt-file`, `config`, `reviewer` (runs only the named
+reviewer from `config`; fails with an error listing available reviewers if it
+matches none), `dir`,
 `convention-paths`, `credential-providers`, `ensemble`, `skills`, `timezone`,
 `max-turns`, `verify-command`, `max-comments`, `cross-reviewer-dedup` (default
 `true`), `streaming-publication` (default empty / `false`; overrides

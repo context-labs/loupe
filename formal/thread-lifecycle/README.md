@@ -13,7 +13,7 @@ Model of `snapshotPriorComments`, `listResolvedLoupeFindings` (`packages/core/sr
 
 | Action / Guard | Code |
 | --- | --- |
-| `MatchGraphqlBotLogin` | `isSelfGraphqlAuthor` in `packages/core/src/github.ts` (`snapshotPriorComments`) |
+| `MatchGraphqlBotLogin` | `isSameActor` in `packages/core/src/github.ts` (`snapshotPriorComments`) |
 | `ExcludeBotResolved` | `resolvedBy` filter in `listLoupeFindingsByResolution` (`packages/core/src/github.ts`) |
 | `RunReview` dismissal filter | `applyDismissals` / pre-verify dismissal filter in `packages/core/src/index.ts` |
 

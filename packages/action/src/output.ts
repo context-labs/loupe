@@ -24,8 +24,14 @@ export function setOutput(name: string, value: string): void {
  */
 export function annotateFailure(message: string): void {
   if (!process.env["GITHUB_ACTIONS"]) return;
-  // Workflow commands are newline-delimited; keep the whole message on one line.
-  const oneLine = message.replace(/\r?\n/g, " ").slice(0, 800);
+  // Escape GitHub Actions workflow-command control characters so untrusted
+  // error strings cannot forge extra commands (% first so %0A/%0D are never
+  // double-decoded or split by truncation).
+  const oneLine = message
+    .slice(0, 800)
+    .replace(/%/g, "%25")
+    .replace(/\r/g, "%0D")
+    .replace(/\n/g, "%0A");
   process.stdout.write(`::error title=loupe review failed::${oneLine}\n`);
 }
 

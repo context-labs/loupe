@@ -41,6 +41,7 @@ async function main(): Promise<void> {
     // failure surfaces as status too, closing the same silent-green gap.
     const outcomes = await handleComment(config, logger);
     if (outcomes) {
+      if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
       annotateFailures(outcomes);
       setOutput("status", statusForOutcomes(outcomes));
     }

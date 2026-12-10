@@ -502,4 +502,65 @@ describe("planStreamingDedup consensus and provenance merging", () => {
     expect(sameModelPlan.suppressed).toBe(1);
     expect(sameModelPlan.upgrades).toHaveLength(0);
   });
+
+  it("does not dedupe two unrelated findings on the same line that share a code fingerprint", () => {
+    const sharedFp = "abcdef0123456789";
+    const published: PublishedFindingRecord[] = [
+      {
+        reviewer: "security",
+        commentId: 910,
+        fingerprint: sharedFp,
+        finding: {
+          path: "src/db.ts",
+          line: 25,
+          severity: "blocker",
+          title: "SQL injection via interpolated user input",
+          body: "User-controlled filter is interpolated straight into the SQL query string without parameterization.",
+        },
+      },
+    ];
+    const unrelatedCandidate: Finding = {
+      path: "src/db.ts",
+      line: 25,
+      severity: "warning",
+      title: "Leaked database connection on early return",
+      body: "Connection borrowed from the pool is never released when the validation branch returns early.",
+    };
+    const plan = planStreamingDedup(
+      [unrelatedCandidate],
+      "code",
+      published,
+      undefined,
+      new Map([[unrelatedCandidate, sharedFp]]),
+    );
+    expect(plan.inline).toEqual([unrelatedCandidate]);
+    expect(plan.suppressed).toBe(0);
+    expect(plan.upgrades).toHaveLength(0);
+  });
+
+  it("keeps higher-severity escalations inline when published record lacks a commentId", () => {
+    const published: PublishedFindingRecord[] = [
+      {
+        reviewer: "code",
+        finding: {
+          path: "src/auth.ts",
+          line: 10,
+          severity: "warning",
+          title: "Missing CSRF token check",
+          body: "POST handler mutates account email without validating the CSRF token header.",
+        },
+      },
+    ];
+    const blockerCandidate: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing CSRF token check",
+      body: "POST handler mutates account email without validating the CSRF token header.",
+    };
+    const plan = planStreamingDedup([blockerCandidate], "security", published);
+    expect(plan.inline).toEqual([blockerCandidate]);
+    expect(plan.suppressed).toBe(0);
+    expect(plan.upgrades).toHaveLength(0);
+  });
 });

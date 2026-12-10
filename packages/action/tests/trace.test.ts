@@ -504,4 +504,25 @@ describe("summarizeTrace and usage telemetry rendering", () => {
       "| **docs** | ✅ Done | `whip` | `moonshotai/kimi-k3.1-pro` | 1 |",
     );
   });
+
+  it("escapes pipe characters in Markdown summary table cells", () => {
+    const rendered = renderReviewsTrace([
+      {
+        reviewer: "a|b",
+        harness: "whip|v2",
+        events: [
+          {
+            type: "done",
+            text: "ok",
+            model: "provider|model-1",
+            phase: "primary",
+          },
+        ],
+      },
+      { reviewer: "other", harness: "pi", events: [] },
+    ]);
+    expect(rendered).toContain(
+      "| **a\\|b** | ✅ Done | `whip\\|v2` | `provider\\|model-1` | 0 |",
+    );
+  });
 });
