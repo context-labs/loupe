@@ -11,6 +11,7 @@ import type {
 import { describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../src/config";
+import type { ReviewerOutcome } from "../src/orchestrate";
 import type { RunInput } from "../src/run";
 
 // Capture every produce and publish so we can assert the dedupe wired the
@@ -1788,5 +1789,80 @@ describe("streaming upgrade model and consensus threading", () => {
     } finally {
       diagnosticsScript = {};
     }
+  });
+
+  it("counts PR-level concerns and synthesizes filtered-clean takeaways in fallback overview rows", () => {
+    const baseDiag = {
+      mode: "agentic" as const,
+      verify: "passed" as const,
+      incremental: "full" as const,
+      malformedDropped: { findings: 0, concerns: 0 },
+      outOfScopeDropped: 0,
+      profileDropped: 0,
+      verifyDropped: 0,
+      dismissedDropped: 0,
+      crossReviewerDropped: 0,
+      offDiff: 0,
+      cappedDropped: 0,
+      salvagedFindings: 0,
+      degradedLegs: [],
+    };
+    const concernOnlyOutcome: ReviewerOutcome = {
+      name: "architecture",
+      ok: true,
+      result: {
+        inlineCount: 0,
+        droppedCount: 0,
+        requestedChanges: false,
+        summary: "Missing migration rollback plan.",
+        inline: [],
+        overflow: [],
+        concerns: [
+          {
+            title: "No rollback migration",
+            detail: "Drops column without backfill.",
+            severity: "warning",
+          },
+        ],
+        dropped: [],
+        diagnostics: baseDiag,
+        // summaryBody without encoded loupe:row forces fallbackRowForResult.
+        summaryBody: "### architecture\n\nMissing migration rollback plan.",
+      },
+    };
+    const filteredCleanOutcome: ReviewerOutcome = {
+      name: "side-effects",
+      ok: true,
+      result: {
+        inlineCount: 0,
+        droppedCount: 0,
+        requestedChanges: false,
+        summary: "Stale pre-filter bug summary that should not appear.",
+        inline: [],
+        overflow: [],
+        concerns: [],
+        dropped: [],
+        diagnostics: {
+          ...baseDiag,
+          crossReviewerDropped: 1,
+        },
+        summaryBody:
+          "### side-effects\n\nStale pre-filter bug summary that should not appear.",
+      },
+    };
+
+    const body = renderProgressiveCombinedSummary(
+      [
+        { label: "architecture", input: {} },
+        { label: "side-effects", input: {} },
+      ],
+      [concernOnlyOutcome, filteredCleanOutcome],
+    );
+
+    expect(body).toContain("| **architecture** | 🟡 1 |");
+    expect(body).not.toContain("| **architecture** | ✅ No issues |");
+    expect(body).toContain(
+      "| **side-effects** | ✅ No issues | — | No remaining issues (1 duplicate covered by another reviewer). |",
+    );
   });
 });

@@ -6,6 +6,7 @@ import {
   assembleCombinedSummary,
   checkPrOpen,
   checkPublishable,
+  countSeverities,
   createReviewRunCache,
   dedupeFindings,
   encodeSummaryRow,
@@ -29,6 +30,7 @@ import {
   shouldRunVerifyCommand,
   submitRequestChangesReview,
   summaryTakeaway,
+  synthesizeFilteredCleanSummary,
   updateReviewComment,
   upsertCombinedSummary,
   type CombinedSectionEntry,
@@ -221,12 +223,14 @@ function rowModelsFromInput(
 }
 
 function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
-  const all = [...(result.inline ?? []), ...(result.overflow ?? [])];
-  const n = (s: Finding["severity"]): number =>
-    all.filter((f) => f.severity === s).length;
-  const blockers = n("blocker") || (result.requestedChanges ? 1 : 0);
-  const warnings = n("warning");
-  const nits = n("nit");
+  const counts = countSeverities(
+    result.inline ?? [],
+    { concerns: result.concerns ?? [] },
+    result.overflow ?? [],
+  );
+  const blockers = counts.blockers || (result.requestedChanges ? 1 : 0);
+  const warnings = counts.warnings;
+  const nits = counts.nits;
   const degraded = Boolean(
     result.diagnostics && isDegraded(result.diagnostics),
   );
@@ -236,7 +240,15 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
   if (nits) bits.push(`🔵 ${nits}`);
   if (bits.length === 0) bits.push("✅ No issues");
   if (degraded) bits.push("⚠️ degraded run");
-  const takeaway = result.summary ? summaryTakeaway(result.summary) : undefined;
+  const filteredCleanSummary =
+    blockers + warnings + nits === 0 && (result.dropped?.length ?? 0) === 0
+      ? synthesizeFilteredCleanSummary(result.diagnostics)
+      : undefined;
+  const takeaway = filteredCleanSummary
+    ? (summaryTakeaway(filteredCleanSummary) ?? filteredCleanSummary)
+    : result.summary
+      ? summaryTakeaway(result.summary)
+      : undefined;
   return {
     verdict: bits.join(" · "),
     scope: "—",

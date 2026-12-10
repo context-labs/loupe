@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -61,6 +62,8 @@ const SKIP_DIR_RG_GLOBS: readonly string[] = [...SKIP_DIRS].flatMap((dir) => [
 
 const MAX_READ_LINES = 400;
 const MAX_READ_BYTES = 48 * 1024;
+export const MAX_READ_FILES_BATCH = 8;
+export const MAX_READ_FILES_BATCH_BYTES = MAX_READ_BYTES * 2;
 const MAX_GREP_MATCHES = 200;
 const DEFAULT_GREP_MATCHES = 50;
 const MAX_GREP_LINE_CHARS = 300;
@@ -2218,6 +2221,32 @@ const readFileSchema = obj({
   ),
 });
 
+const readFilesSchema = obj({
+  files: arr(
+    obj({
+      path: str({
+        description: "File path relative to the repository workdir.",
+      }),
+      startLine: opt(
+        int({
+          minimum: 1,
+          description: "1-based start line number (default 1).",
+        }),
+      ),
+      endLine: opt(
+        int({
+          minimum: 1,
+          description:
+            "1-based inclusive end line number (max 400 lines per file).",
+        }),
+      ),
+    }),
+    {
+      description: `Files (or line ranges) to read in one call (1-${MAX_READ_FILES_BATCH} entries).`,
+    },
+  ),
+});
+
 const grepFilesSchema = obj({
   pattern: str({ description: "Regular expression pattern to search for." }),
   path: opt(
@@ -2375,12 +2404,60 @@ export type CreatePiToolsOptions = {
   readonly maxGrepCandidateFiles?: number;
   /** Override ripgrep binary path; pass `null` to force the async JS fallback. */
   readonly rgBinary?: string | null;
+  /**
+   * Monotonic epoch from the harness. When it changes (for example after
+   * context compaction drops earlier reads), the identical-read dedup cache is
+   * cleared so files can be fetched fresh.
+   */
+  readonly readCacheEpoch?: () => number;
+};
+
+type ReadCacheEntry = {
+  readonly contentHash: string;
+  readonly displayPath: string;
+  readonly totalLines: number;
+};
+
+const MIN_BATCH_TRUNCATION_NOTE_BYTES = 128;
+
+function formatBatchTruncationNote(
+  remainingPaths: readonly string[],
+  budgetBytes: number,
+): string {
+  if (budgetBytes <= 0) return "";
+  const count = remainingPaths.length;
+  const suffix = "; request them in a follow-up call]";
+  const shortNote = `... [batch truncated at ${MAX_READ_FILES_BATCH_BYTES} byte cap; ${count} file(s) not read${suffix}`;
+  if (Buffer.byteLength(shortNote, "utf8") > budgetBytes) {
+    return truncateUtf8Bytes(shortNote, budgetBytes);
+  }
+  const fullNote = `... [batch truncated at ${MAX_READ_FILES_BATCH_BYTES} byte cap; ${count} file(s) not read: ${remainingPaths.join(", ")}${suffix}`;
+  if (Buffer.byteLength(fullNote, "utf8") <= budgetBytes) {
+    return fullNote;
+  }
+  const prefix = `... [batch truncated at ${MAX_READ_FILES_BATCH_BYTES} byte cap; ${count} file(s) not read: `;
+  const listed: string[] = [];
+  for (const path of remainingPaths) {
+    const candidate = `${prefix}${[...listed, path].join(", ")}, ...${suffix}`;
+    if (Buffer.byteLength(candidate, "utf8") > budgetBytes) break;
+    listed.push(path);
+  }
+  if (listed.length > 0) {
+    return `${prefix}${listed.join(", ")}, ...${suffix}`;
+  }
+  return shortNote;
+}
+
+type ReadSliceResult = {
+  readonly text: string;
+  readonly isError: boolean;
+  readonly commitCache?: () => void;
 };
 
 /**
  * Build the path-jailed Pi tool set for a run:
  * - non-agentic (`agentic: false`): no tools
- * - read-only agentic (`readOnly: true`): read_file, grep_files, find_files, git_inspect
+ * - read-only agentic (`readOnly: true`): read_file, read_files, grep_files, find_files, git_inspect
  * - writable agentic (`readOnly: false`): read-only tools plus write_file and edit_file
  */
 export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
@@ -2391,6 +2468,160 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   const secrets = opts.secrets ?? [];
   const allowedReadSet = canonicalizeAllowedReadFiles(opts.allowedReadPaths);
 
+  // Session-local identical-read dedup cache shared by read_file and
+  // read_files. Keyed by `${resolved}\0${start}\0${lastLine}`.
+  const readCache = new Map<string, ReadCacheEntry>();
+  let lastReadCacheEpoch = opts.readCacheEpoch?.();
+  const syncReadCacheEpoch = (): void => {
+    if (!opts.readCacheEpoch) return;
+    const epoch = opts.readCacheEpoch();
+    if (epoch !== lastReadCacheEpoch) {
+      readCache.clear();
+      lastReadCacheEpoch = epoch;
+    }
+  };
+  const invalidateReadCache = (resolved: string): void => {
+    const prefix = `${resolved}\0`;
+    for (const key of readCache.keys()) {
+      if (key.startsWith(prefix)) readCache.delete(key);
+    }
+  };
+
+  /**
+   * Shared single-file slice reader. Enforces path jailing (or exact
+   * allowlist), regular-file, max-size, and binary guards, clamps the line
+   * window to MAX_READ_LINES and MAX_READ_BYTES, dedups identical unchanged
+   * reads, and redacts secrets in the returned text.
+   */
+  const readSingleFileSlice = (
+    path: string,
+    startLine: number | undefined,
+    endLine: number | undefined,
+  ): ReadSliceResult => {
+    const fail = (text: string): ReadSliceResult => ({
+      text: redactSecrets(text, secrets),
+      isError: true,
+    });
+    try {
+      const { resolved, external } = resolveReadablePath(
+        realBase,
+        path,
+        allowedReadSet,
+      );
+      if (!existsSync(resolved)) {
+        return fail(`File not found: ${path}`);
+      }
+      const st = statSync(resolved);
+      if (!st.isFile()) {
+        return fail(`Not a regular file: ${path}`);
+      }
+      const maxFileBytes = external
+        ? MAX_ALLOWED_EXTERNAL_GREP_BYTES
+        : MAX_GREP_FILE_BYTES;
+      if (st.size > maxFileBytes) {
+        return fail(
+          `File too large to read: ${path} (${st.size} bytes; max ${maxFileBytes} bytes)`,
+        );
+      }
+      const buf = readFileSync(resolved);
+      if (isBinaryBuffer(buf)) {
+        return fail(
+          `Refusing to read binary file: ${path} (${buf.byteLength} bytes)`,
+        );
+      }
+      const lines = buf.toString("utf8").split(/\r?\n/);
+      const totalLines = lines.length;
+      const start = Math.max(1, startLine ?? 1);
+      const requestedEnd =
+        endLine !== undefined
+          ? Math.max(start, endLine)
+          : start + MAX_READ_LINES - 1;
+      const cappedEnd = Math.min(
+        totalLines,
+        requestedEnd,
+        start + MAX_READ_LINES - 1,
+      );
+
+      if (start > totalLines) {
+        return fail(
+          `startLine ${start} is past end of ${path} (${totalLines} lines)`,
+        );
+      }
+
+      const out: string[] = [];
+      let bytes = 0;
+      let lastLine = start - 1;
+      let clippedByBytes = false;
+      let lineClipped = false;
+      for (let lineNum = start; lineNum <= cappedEnd; lineNum++) {
+        const formatted = `${lineNum}: ${lines[lineNum - 1] ?? ""}`;
+        const nextBytes = Buffer.byteLength(formatted, "utf8") + 1;
+        if (bytes + nextBytes > MAX_READ_BYTES) {
+          if (out.length === 0) {
+            out.push(truncateUtf8Bytes(formatted, MAX_READ_BYTES));
+            lastLine = lineNum;
+            lineClipped = true;
+          }
+          clippedByBytes = true;
+          break;
+        }
+        out.push(formatted);
+        bytes += nextBytes;
+        lastLine = lineNum;
+      }
+
+      const displayPath = external
+        ? basename(resolved)
+        : relative(realBase, resolved).replace(/\\/g, "/");
+      const header = `File: ${displayPath} (lines ${start}-${lastLine} of ${totalLines})`;
+
+      syncReadCacheEpoch();
+      const sliceBody = out.join("\n");
+      const contentHash = createHash("sha256").update(sliceBody).digest("hex");
+      const cacheKey = `${resolved}\0${start}\0${lastLine}`;
+      const cached = readCache.get(cacheKey);
+      if (
+        cached &&
+        cached.contentHash === contentHash &&
+        cached.totalLines === totalLines
+      ) {
+        return {
+          text: redactSecrets(
+            `File: ${cached.displayPath} (lines ${start}-${lastLine} of ${cached.totalLines}) [unchanged; already read earlier in this session. Reuse the earlier content instead of re-reading.]`,
+            secrets,
+          ),
+          isError: false,
+        };
+      }
+      const commitCache = (): void => {
+        readCache.set(cacheKey, {
+          contentHash,
+          displayPath,
+          totalLines,
+        });
+      };
+
+      const remaining = totalLines - lastLine;
+      let footer = "";
+      if (lineClipped) {
+        footer =
+          remaining > 0
+            ? `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap; ${remaining} line(s) remaining]`
+            : `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap]`;
+      } else if (clippedByBytes || remaining > 0) {
+        footer = `\n... [truncated; ${remaining} line(s) remaining]`;
+      }
+      return {
+        text: redactSecrets(`${header}\n${sliceBody}${footer}`, secrets),
+        isError: false,
+        commitCache,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return fail(msg);
+    }
+  };
+
   const readFileTool: AgentTool<typeof readFileSchema, undefined> = {
     name: "read_file",
     label: "Read file",
@@ -2399,103 +2630,76 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     parameters: readFileSchema,
     executionMode: "parallel",
     execute: async (_id, params) => {
-      try {
-        const { resolved, external } = resolveReadablePath(
-          realBase,
-          params.path,
-          allowedReadSet,
+      const res = readSingleFileSlice(
+        params.path,
+        params.startLine,
+        params.endLine,
+      );
+      res.commitCache?.();
+      return textResult(res.text, secrets, res.isError);
+    },
+  };
+
+  const readFilesTool: AgentTool<typeof readFilesSchema, undefined> = {
+    name: "read_files",
+    label: "Read files",
+    description: `Read line-numbered slices of up to ${MAX_READ_FILES_BATCH} files in one call (same rules and per-file caps as read_file). Prefer this over many sequential read_file calls.`,
+    parameters: readFilesSchema,
+    executionMode: "parallel",
+    execute: async (_id, params) => {
+      const files = params.files ?? [];
+      if (files.length === 0) {
+        return textResult(
+          "read_files requires at least one file entry",
+          secrets,
+          true,
         );
-        if (!existsSync(resolved)) {
-          return textResult(`File not found: ${params.path}`, secrets, true);
-        }
-        const st = statSync(resolved);
-        if (!st.isFile()) {
-          return textResult(
-            `Not a regular file: ${params.path}`,
-            secrets,
-            true,
-          );
-        }
-        const maxFileBytes = external
-          ? MAX_ALLOWED_EXTERNAL_GREP_BYTES
-          : MAX_GREP_FILE_BYTES;
-        if (st.size > maxFileBytes) {
-          return textResult(
-            `File too large to read: ${params.path} (${st.size} bytes; max ${maxFileBytes} bytes)`,
-            secrets,
-            true,
-          );
-        }
-        const buf = readFileSync(resolved);
-        if (isBinaryBuffer(buf)) {
-          return textResult(
-            `Refusing to read binary file: ${params.path} (${buf.byteLength} bytes)`,
-            secrets,
-            true,
-          );
-        }
-        const lines = buf.toString("utf8").split(/\r?\n/);
-        const totalLines = lines.length;
-        const start = Math.max(1, params.startLine ?? 1);
-        const requestedEnd =
-          params.endLine !== undefined
-            ? Math.max(start, params.endLine)
-            : start + MAX_READ_LINES - 1;
-        const cappedEnd = Math.min(
-          totalLines,
-          requestedEnd,
-          start + MAX_READ_LINES - 1,
-        );
-
-        if (start > totalLines) {
-          return textResult(
-            `startLine ${start} is past end of ${params.path} (${totalLines} lines)`,
-            secrets,
-            true,
-          );
-        }
-
-        const out: string[] = [];
-        let bytes = 0;
-        let lastLine = start - 1;
-        let clippedByBytes = false;
-        let lineClipped = false;
-        for (let lineNum = start; lineNum <= cappedEnd; lineNum++) {
-          const formatted = `${lineNum}: ${lines[lineNum - 1] ?? ""}`;
-          const nextBytes = Buffer.byteLength(formatted, "utf8") + 1;
-          if (bytes + nextBytes > MAX_READ_BYTES) {
-            if (out.length === 0) {
-              out.push(truncateUtf8Bytes(formatted, MAX_READ_BYTES));
-              lastLine = lineNum;
-              lineClipped = true;
-            }
-            clippedByBytes = true;
-            break;
-          }
-          out.push(formatted);
-          bytes += nextBytes;
-          lastLine = lineNum;
-        }
-
-        const displayPath = external
-          ? basename(resolved)
-          : relative(realBase, resolved).replace(/\\/g, "/");
-        const header = `File: ${displayPath} (lines ${start}-${lastLine} of ${totalLines})`;
-        const remaining = totalLines - lastLine;
-        let footer = "";
-        if (lineClipped) {
-          footer =
-            remaining > 0
-              ? `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap; ${remaining} line(s) remaining]`
-              : `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap]`;
-        } else if (clippedByBytes || remaining > 0) {
-          footer = `\n... [truncated; ${remaining} line(s) remaining]`;
-        }
-        return textResult(`${header}\n${out.join("\n")}${footer}`, secrets);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return textResult(msg, secrets, true);
       }
+      if (files.length > MAX_READ_FILES_BATCH) {
+        return textResult(
+          `read_files accepts at most ${MAX_READ_FILES_BATCH} files per call (got ${files.length}); split the batch`,
+          secrets,
+          true,
+        );
+      }
+      const parts: string[] = [];
+      let bytes = 0;
+      let errors = 0;
+      for (let i = 0; i < files.length; i++) {
+        const entry = files[i];
+        if (!entry) continue;
+        const res = readSingleFileSlice(
+          entry.path,
+          entry.startLine,
+          entry.endLine,
+        );
+        const part = res.isError
+          ? `Error reading ${entry.path}: ${res.text}`
+          : res.text;
+        const sepBytes = parts.length > 0 ? 2 : 0;
+        const partBytes = Buffer.byteLength(part, "utf8") + sepBytes;
+        const hasMore = i + 1 < files.length;
+        const reserveForNote = hasMore ? MIN_BATCH_TRUNCATION_NOTE_BYTES : 0;
+        if (bytes + partBytes + reserveForNote > MAX_READ_FILES_BATCH_BYTES) {
+          const remainingPaths = files
+            .slice(i)
+            .map((f) => f?.path)
+            .filter((p): p is string => typeof p === "string");
+          const budget = MAX_READ_FILES_BATCH_BYTES - bytes - sepBytes;
+          const note = formatBatchTruncationNote(remainingPaths, budget);
+          if (note) parts.push(note);
+          break;
+        }
+        if (res.isError) errors++;
+        res.commitCache?.();
+        parts.push(part);
+        bytes += partBytes;
+      }
+      return textResult(
+        parts.join("\n\n"),
+        secrets,
+        errors > 0 && errors === files.length,
+      );
     },
   };
 
@@ -2861,6 +3065,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
 
   const tools: PiTool[] = [
     asPiTool(readFileTool),
+    asPiTool(readFilesTool),
     asPiTool(grepFilesTool),
     asPiTool(findFilesTool),
     asPiTool(gitInspectTool),
@@ -2883,6 +3088,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         assertNotGitDir(realBase, resolved, params.path);
         mkdirSync(dirname(resolved), { recursive: true });
         writeFileSync(resolved, params.content, "utf8");
+        invalidateReadCache(resolved);
         const rel = relative(realBase, resolved).replace(/\\/g, "/");
         const lines = params.content.split(/\r?\n/).length;
         const bytes = Buffer.byteLength(params.content, "utf8");
@@ -2941,6 +3147,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           ? original.split(params.oldText).join(params.newText)
           : original.replace(params.oldText, () => params.newText);
         writeFileSync(resolved, updated, "utf8");
+        invalidateReadCache(resolved);
         const rel = relative(realBase, resolved).replace(/\\/g, "/");
         const replaced = params.replaceAll ? occurrences : 1;
         return textResult(
