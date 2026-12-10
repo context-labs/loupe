@@ -26,8 +26,8 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
 2. **Fetch** (parallel) — `fetchPullContext` (PR + changed files with patches)
    and `fetchConventions` (repo docs at the PR head). Octokit's own logging is
    routed to `logger.debug` so expected 404s (probing optional docs) stay quiet.
-3. **Filter** — keep files under `subdir` and matching `include`/`exclude`
-   (`Bun.Glob`). No files in scope → return early (reviewer skipped).
+3. **Filter** - keep files under `subdir` and matching `include`/`exclude`
+   (`picomatch`). No files in scope -> return early (reviewer skipped).
 4. **Prompt** — `agentic = req.agentic ?? true`. `buildSystemPrompt` layers
    guidance + reasoning note + tool directive (headless vs agentic) + output
    contract; `buildUserPrompt` is PR metadata + conventions + rendered diff.
@@ -38,16 +38,19 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
 7. **Validate** — `validateFindings` splits findings into `inline` (their
    `path:line` is in the diff) and `dropped` (off-diff → summary notes). This is
    what prevents a hallucinated line from 422-ing the whole review.
-8. **Post** — dry-run logs and returns; otherwise a pre-publish freshness check
+8. **Post** - dry-run logs and returns; otherwise a pre-publish freshness check
    re-reads the PR and skips the per-reviewer publish if it has merged, closed,
    or had its head move since that reviewer fetched the PR (findings were computed
    but are not posted onto a diff nobody can act on; issue #39). `postReview` then
-   deletes this reviewer's prior inline comments, creates an empty-body review
-   containing the new inline findings, and creates or updates the reviewer's
-   marker-identified summary issue comment. Blockers produce `REQUEST_CHANGES`;
-   other inline reviews use `COMMENT`. After all parallel reviewers finish, a
-   lighter check gates the combined summary against only a merge or close (a head
-   move is already handled per reviewer and needs no separate anchor).
+   reconciles this reviewer's prior inline threads according to `priorComments`
+   (default `resolve`: keeps still-unfixed open threads intact, resolves fixed
+   threads, and respects permanently dismissed findings; `delete` and `keep` are
+   opt-in), creates an empty-body review containing only new inline findings, and
+   creates or updates the reviewer's marker-identified summary issue comment.
+   Blockers produce `REQUEST_CHANGES`; other inline reviews use `COMMENT`. After
+   all parallel reviewers finish, a lighter check gates the combined summary
+   against only a merge or close (a head move is already handled per reviewer and
+   needs no separate anchor).
 
 ### core files
 
@@ -75,8 +78,11 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
 - `runWhipStreaming` runs `whip run --format json` and consumes the NDJSON event
   stream live: `reasoning`/`text` deltas become throttled `thinking` /
   `streaming reply` logs, `tool_start`/`tool_end` become `tool call` logs; it
-  reassembles the assistant text from the stream. whip uses `-max-turns 40`
-  agentic / `10` one-shot as a safety cap, `-system`, and `-m <model>`.
+  reassembles the assistant text from the stream. whip uses `-max-turns`
+  (default `20` agentic, configurable via `maxTurns` / `--max-turns`, or `10`
+  one-shot as a safety cap), `-system-file <path>` (with automatic fallback to
+  `-system` for older whip binaries), `-m <model>`, optional `-p <provider>`,
+  and optional `-cache-key` (with automatic retry without it if rejected).
 - `registry()` maps name → harness; `getHarness(name)` throws with the known set.
 
 ## action files
@@ -102,6 +108,7 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
 
 ## Tests
 
-Vitest, beside the code (`packages/core/tests`). The load-bearing logic covered:
-hunk→commentable-line parsing, off-diff finding rejection, JSON extraction,
-empty-output error, severity normalization. Run `task test` (or `task check`).
+Vitest, beside the code (`packages/*/tests`). Run `task test` (or `task check`
+for format + lint + tsc + test + audit). Formal TLA+ specs for stateful
+workflows live under `formal/` and are verified with `task formal`
+(`everystate`).

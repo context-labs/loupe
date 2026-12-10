@@ -133,7 +133,7 @@ its env-var name is in the config.
   "harness": "whip",
   "model": "moonshotai/kimi-k3.1-pro",
   "timezone": "PST",
-  "dir": "inference",
+  "dir": "packages/api",
   "whip": {
     "provider": {
       "name": "inference-net",
@@ -184,17 +184,20 @@ specific edit and push it), `@loupe dismiss [reason]` (inside a Loupe review
 thread, record a permanent dismissal and resolve it), `@loupe <question>` (Q&A
 grounded in the diff and thread context), and `@loupe help`. Inputs mirror
 the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
-`prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`, `full`,
-`convention-paths`, `credential-providers`, `github-token`.
+`prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`,
+`verify-harness`, `verify-model`, `verify-reasoning`, `full`, `max-turns`,
+`verify-command`, `max-comments`, `prompt-cache`, `prior-comments`,
+`cross-reviewer-dedup`, `streaming-publication`, `convention-paths`,
+`credential-providers`, `github-token`.
 
 ## Scope to a subdirectory
 
-For a monorepo, restrict the review to one folder — only changed files under it
-are reviewed, conventions are read from it (`inference/AGENTS.md`), and the
+For a monorepo, restrict the review to one folder: only changed files under it
+are reviewed, conventions are read from it (`packages/api/AGENTS.md`), and the
 harness runs there:
 
 ```bash
-loupe review context-labs/monorepo#6046 --harness whip --dir inference
+loupe review owner/repo#123 --harness whip --dir packages/api
 ```
 
 In the Action, set the `dir` input (or `LOUPE_DIR`).
@@ -215,18 +218,20 @@ Add your own by implementing `CredentialProvider` from `@loupe/credentials`.
 
 ## Logging
 
-Structured logging via winston. `LOG_LEVEL` (`debug|info|warn|error`, default
-`info`); pretty locally, JSON under `CI=true`. Set `OTEL_EXPORTER_OTLP_ENDPOINT`
-to also export logs to an OTLP collector — otherwise logs stay stdout-only, so no
-collector is needed to run.
+Structured logging via `@loupe/logger` (zero-dependency structured JSON logger).
+`LOG_LEVEL` (`debug|info|warn|error`, default `info`); pretty locally, JSON
+under `CI=true`. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to also export logs to an
+OTLP collector; otherwise logs stay stdout-only, so no collector is needed to
+run.
 
 ## Dev
 
-```
+```bash
 bun install
-task check   # format + lint + tsc + test
+task check   # format + lint + tsc + test + audit
+task formal  # verify TLA+ specs with everystate
 ```
 
 Bun workspace monorepo: `@loupe/credentials`, `@loupe/harness`, `@loupe/logger`,
-`@loupe/core`, `@loupe/action`. Tooling mirrors the inference monorepo
-(oxlint / oxfmt / typescript-7 / Taskfile).
+`@loupe/core`, `@loupe/action`. Tooling uses oxlint, oxfmt, `typescript-7`,
+vitest, and Taskfile.
