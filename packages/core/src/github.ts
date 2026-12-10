@@ -2043,11 +2043,9 @@ export function reconcilePriorThreads(input: {
       // Never resolve unmatched live prior threads or claim Verified fixed on
       // a degraded/partial run.
       if (degraded) continue;
-      const alreadyReplied =
-        (!t.viewerCanResolve && t.verifiedFixedShas.length > 0) ||
-        t.verifiedFixedShas.some(
-          (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
-        );
+      const alreadyReplied = t.verifiedFixedShas.some(
+        (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
+      );
       const sameHeadRerun =
         t.sha !== undefined &&
         (headSha.toLowerCase().startsWith(t.sha.toLowerCase()) ||
@@ -2905,8 +2903,9 @@ export function countSeverities(
   inline: readonly Finding[],
   review: Pick<ReviewOutput, "concerns">,
   overflow: readonly Finding[] = [],
+  extraFindings: readonly Finding[] = [],
 ): SeverityCounts {
-  const all = [...inline, ...overflow, ...review.concerns];
+  const all = [...inline, ...overflow, ...extraFindings, ...review.concerns];
   let blockers = 0;
   let warnings = 0;
   let nits = 0;
@@ -2959,17 +2958,19 @@ export function synthesizeFilteredCleanSummary(
   return `No remaining issues (${total} filtered: ${reasons.join(", ")}).`;
 }
 
-/** Concise verdict string across inline findings, overflow, and PR-level concerns. */
+/** Concise verdict string across inline findings, overflow, 422-demoted findings, and PR-level concerns. */
 function verdictLabel(
   inline: readonly Finding[],
   review: ReviewOutput,
   degraded: boolean,
   overflow: readonly Finding[] = [],
+  demotedBy422: readonly Finding[] = [],
 ): string {
   const { blockers, warnings, nits } = countSeverities(
     inline,
     review,
     overflow,
+    demotedBy422,
   );
   const bits: string[] = [];
   if (blockers) bits.push(`🔴 ${blockers}`);
@@ -2991,8 +2992,9 @@ function statLine(
   fileCount: number,
   degraded: boolean,
   overflow: readonly Finding[] = [],
+  demotedBy422: readonly Finding[] = [],
 ): string {
-  return `${verdictLabel(inline, review, degraded, overflow)} · ${scopeLabel(fileCount)}`;
+  return `${verdictLabel(inline, review, degraded, overflow, demotedBy422)} · ${scopeLabel(fileCount)}`;
 }
 
 function pluralize(count: number, word: string): string {
@@ -4268,6 +4270,7 @@ type RenderReviewBodyInput = {
   readonly inlineUrls: ReadonlyMap<Finding, string>;
   readonly overflow: readonly Finding[];
   readonly dropped: readonly Note[];
+  readonly demotedBy422?: readonly Finding[];
   readonly diagnostics: ReviewDiagnostics | undefined;
   readonly degraded: boolean;
   readonly headSha: string;
@@ -4304,6 +4307,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     inlineUrls,
     overflow,
     dropped,
+    demotedBy422 = [],
     diagnostics,
     degraded,
     headSha,
@@ -4318,7 +4322,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const shortSha = headSha.slice(0, 7);
   const commitLink = `[\`${shortSha}\`](${commitUrl})`;
   const checked = review.checked ?? [];
-  const counts = countSeverities(inline, review, overflow);
+  const counts = countSeverities(inline, review, overflow, demotedBy422);
   const filteredCleanSummary =
     counts.blockers + counts.warnings + counts.nits === 0 &&
     dropped.length === 0
@@ -4328,7 +4332,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     ? truncateCleanly(filteredCleanSummary, SUMMARY_TAKEAWAY_MAX_CHARS)
     : summaryTakeaway(review.summary);
 
-  const sortedInline = inline
+  const sortedInline = [...inline, ...demotedBy422]
     .map((finding, index) => ({ finding, index }))
     .sort(
       (a, b) =>
@@ -4342,6 +4346,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     !(diagnostics.panelModels && diagnostics.panelModels.length >= 2)
       ? diagnostics.model
       : undefined;
+  const demotedSet = new Set(demotedBy422);
   const persistedFindings: SummaryFindingRow[] = sortedInline
     .slice(0, MAX_PERSISTED_FINDINGS_PER_ROW)
     .map((f) => {
@@ -4360,7 +4365,9 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         title: truncateCleanly(f.title?.trim() || findingLead(f.body), 200),
         ...(threadUrl ? { url: threadUrl } : {}),
         diffUrl: diffAnchorUrl(ref, f.path, f.line),
-        ...(f.suggestion !== undefined ? { hasSuggestion: true } : {}),
+        ...(!demotedSet.has(f) && f.suggestion !== undefined
+          ? { hasSuggestion: true }
+          : {}),
         ...(f.proof !== undefined ? { hasProof: true } : {}),
         ...(brief ? { bodyBrief: brief } : {}),
         ...(f.consensus !== undefined ? { consensus: f.consensus } : {}),
@@ -4499,7 +4506,10 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
           content: "",
         },
       ],
-      inline.length + overflow.length + review.concerns.length,
+      inline.length +
+        overflow.length +
+        demotedBy422.length +
+        review.concerns.length,
       ref,
     );
     if (singleProgress) parts.push(singleProgress);
@@ -5204,6 +5214,7 @@ export async function postReview(
     : [...inline];
   let effectiveInline: readonly Finding[] = inline;
   let effectiveDropped: readonly Note[] = dropped;
+  let demotedBy422: readonly Finding[] = [];
   const hasBlocker = [...inline, ...overflow, ...review.concerns].some(
     (f) => f.severity === "blocker",
   );
@@ -5504,10 +5515,8 @@ export async function postReview(
         },
       );
       effectiveInline = inline.filter((f) => !rejectedFindings.has(f));
-      effectiveDropped = [
-        ...dropped,
-        ...toPost.filter((f) => rejectedFindings.has(f)),
-      ];
+      demotedBy422 = toPost.filter((f) => rejectedFindings.has(f));
+      effectiveDropped = [...dropped, ...demotedBy422];
       // If all inline batches failed or no sub-batch succeeded with
       // REQUEST_CHANGES while blockers remain, preserve the blocker verdict.
       if (hasBlocker && !requestedChanges && !ownPrRejected) {
@@ -5732,13 +5741,20 @@ export async function postReview(
     }
   }
 
-  const verdict = verdictLabel(effectiveInline, review, degraded, overflow);
+  const verdict = verdictLabel(
+    effectiveInline,
+    review,
+    degraded,
+    overflow,
+    demotedBy422,
+  );
   const stats = statLine(
     effectiveInline,
     review,
     opts.fileCount,
     degraded,
     overflow,
+    demotedBy422,
   );
 
   const effectiveDiagnostics =
@@ -5758,6 +5774,7 @@ export async function postReview(
     inlineUrls,
     overflow,
     dropped: effectiveDropped,
+    ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     diagnostics: effectiveDiagnostics,
     degraded,
     headSha: opts.headSha,

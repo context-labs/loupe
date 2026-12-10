@@ -3713,6 +3713,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
   });
 
   return {
+    ...result,
     inlineCount: published.inline.length,
     droppedCount: published.dropped.length,
     requestedChanges: published.requestedChanges,

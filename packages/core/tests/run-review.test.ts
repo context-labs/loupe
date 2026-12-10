@@ -3973,4 +3973,45 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(result.inlineCount).toBe(1);
     expect(result.requestedChanges).toBe(false);
   });
+
+  it("preserves PR-level concerns on the returned ReviewResult from runReview", async () => {
+    const api = fakeOctokit({
+      files: [
+        {
+          filename: "svc/a.ts",
+          patch: "@@ -1,2 +1,3 @@\n const a = 1;\n+const b = 2;\n",
+        },
+      ],
+    });
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () =>
+        JSON.stringify({
+          summary: "Architectural concern found.",
+          findings: [],
+          concerns: [
+            {
+              title: "Missing rollback plan",
+              detail: "Missing migration rollback plan for the new column.",
+              severity: "warning",
+            },
+          ],
+          highlights: [],
+        }),
+    };
+
+    const result = await runReview(
+      request(api, harness, checkout(), { verify: false }),
+    );
+
+    expect(result.concerns).toEqual([
+      {
+        title: "Missing rollback plan",
+        detail: "Missing migration rollback plan for the new column.",
+        severity: "warning",
+      },
+    ]);
+  });
 });

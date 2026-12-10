@@ -6200,6 +6200,141 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     expect(api.issues.createComment).not.toHaveBeenCalled();
   });
 
+  it("includes 422-demoted blockers in summary verdict, stat line, and persisted row counts while rendering under Other notes", async () => {
+    const sha = "e".repeat(40);
+    const demotedBlocker: Finding = {
+      path: "src/auth.ts",
+      line: 18,
+      severity: "blocker",
+      title: "Auth bypass",
+      body: "Session token is accepted without signature verification.",
+    };
+    api = octokit();
+    const events: string[] = [];
+    const createReviewMock = api.pulls.createReview as unknown as ReturnType<
+      typeof vi.fn
+    >;
+    createReviewMock.mockImplementation(
+      async (params: {
+        readonly event?: string;
+        readonly comments?: readonly unknown[];
+      }) => {
+        if ((params.comments ?? []).length > 0) {
+          throw Object.assign(new Error("Validation Failed"), {
+            status: 422,
+            response: {
+              data: {
+                message: "Validation Failed",
+                errors: [
+                  "pull_request_review_thread.line could not be resolved",
+                ],
+              },
+            },
+          });
+        }
+        events.push(String(params.event ?? ""));
+        return { data: { id: 8901 } };
+      },
+    );
+
+    const standaloneBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Auth bypass found.",
+        findings: [demotedBlocker],
+        concerns: [],
+        highlights: [],
+      },
+      [demotedBlocker],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+      },
+    );
+
+    expect(events).toEqual(["REQUEST_CHANGES"]);
+    expect(standaloneBody).toContain("🔴 1");
+    expect(standaloneBody).not.toContain("✅ No issues");
+    expect(standaloneBody).toContain("Other notes");
+    expect(standaloneBody).toContain(
+      "Session token is accepted without signature verification.",
+    );
+
+    const deferredBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Auth bypass found.",
+        findings: [demotedBlocker],
+        concerns: [],
+        highlights: [],
+      },
+      [demotedBlocker],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: true,
+      },
+    );
+
+    expect(deferredBody).toContain("🔴 1");
+    expect(deferredBody).not.toContain("✅ No issues");
+    expect(deferredBody).toContain("Other notes");
+    const row = parseSummaryRow(deferredBody);
+    expect(row?.blockers).toBe(1);
+    expect(row?.verdict).toBe("🔴 1");
+    expect(row?.findings).toHaveLength(1);
+    expect(row?.findings?.[0]?.severity).toBe("blocker");
+  });
+
+  it("uses per-SHA dedup for verifiedFixedShas on unresolvable threads so a later touched commit still posts Verified fixed", () => {
+    const shaA = "a".repeat(40);
+    const shaC = "c".repeat(40);
+    const unresolvablePrior = {
+      threadId: "PRRT_UNRESOLVABLE_REFIX",
+      rootCommentId: 777,
+      path: "src/a.ts",
+      line: 12,
+      isOutdated: false,
+      viewerCanResolve: false,
+      sha: "0".repeat(40),
+      body: "Old bug",
+      verifiedFixedShas: [shaA.slice(0, 7)],
+      hasPriorDismissalMarker: false,
+    };
+
+    const sameShaPlan = reconcilePriorThreads({
+      inline: [],
+      fingerprints: new Map(),
+      priorThreads: [unresolvablePrior],
+      headSha: shaA,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([12])]]),
+    });
+    expect(
+      sameShaPlan.toVerifyFixedAndResolve[0]?.shouldReplyVerifiedFixed,
+    ).toBe(false);
+
+    const newShaPlan = reconcilePriorThreads({
+      inline: [],
+      fingerprints: new Map(),
+      priorThreads: [unresolvablePrior],
+      headSha: shaC,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([12])]]),
+    });
+    expect(
+      newShaPlan.toVerifyFixedAndResolve[0]?.shouldReplyVerifiedFixed,
+    ).toBe(true);
+  });
+
   it("forcePostFindings posts restored failed-upgrade blockers inline instead of collapsing into kept prior threads", async () => {
     const priorWarningBody = formatInlineComment(
       {
