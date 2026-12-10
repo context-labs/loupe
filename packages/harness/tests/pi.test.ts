@@ -3009,7 +3009,11 @@ process.exit(2);
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as string[]);
-      const findCalls = loggedCalls.filter((argv) => argv.includes("--files"));
+      const findCalls = loggedCalls.filter(
+        (argv) =>
+          argv.includes("--files") &&
+          argv[argv.lastIndexOf("--glob") + 1] !== "**/.gitignore",
+      );
       expect(findCalls.length).toBe(2);
       for (const argv of findCalls) {
         const lastGlob = argv[argv.lastIndexOf("--glob") + 1];
@@ -5021,6 +5025,124 @@ process.stdin.on("end", () => {
         logRes.content[0]?.type === "text" ? logRes.content[0].text : "";
       expect(logText).toContain("café 🚀 utf8");
       expect(logText).not.toContain("\uFFFD");
+    });
+
+    it("ignores .gitignore above realBase while honoring in-jail root and intermediate .gitignore rules on subdirectory searches", async () => {
+      const outer = makeTempDir("loupe-pi-sub-outer-");
+      const workdir = join(outer, "repo");
+      mkdirSync(join(workdir, "sub", "deep"), { recursive: true });
+
+      // Outside-jail parent .gitignore must NOT affect subdirectory searches inside realBase.
+      writeFileSync(join(outer, ".gitignore"), "above-ignored.ts\n", "utf8");
+      // Root .gitignore inside realBase MUST still ignore matching files under sub/ and sub/deep/.
+      writeFileSync(
+        join(workdir, ".gitignore"),
+        "ignored-by-root.ts\n*.log\n",
+        "utf8",
+      );
+      // Intermediate sub/.gitignore MUST still apply anchored and negation rules under sub/deep/.
+      writeFileSync(
+        join(workdir, "sub", ".gitignore"),
+        "/deep/anchored-in-sub.ts\n!keep.log\n",
+        "utf8",
+      );
+
+      for (const rel of [
+        "sub/above-ignored.ts",
+        "sub/ignored-by-root.ts",
+        "sub/visible.ts",
+        "sub/deep/above-ignored.ts",
+        "sub/deep/ignored-by-root.ts",
+        "sub/deep/anchored-in-sub.ts",
+        "sub/deep/keep.log",
+        "sub/deep/drop.log",
+        "sub/deep/visible.ts",
+      ]) {
+        writeFileSync(join(workdir, rel), `marker ${rel}\n`, "utf8");
+      }
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        secrets: [],
+      });
+      const findTool = tools.find((t) => t.name === "find_files")!;
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+      const subFind = await findTool.execute("find-sub", {
+        path: "sub",
+      } as never);
+      expect(subFind.isError).toBeFalsy();
+      const subFiles = (
+        subFind.content[0]?.type === "text" ? subFind.content[0].text : ""
+      ).split("\n");
+      expect(subFiles).toContain("sub/above-ignored.ts");
+      expect(subFiles).toContain("sub/visible.ts");
+      expect(subFiles).not.toContain("sub/ignored-by-root.ts");
+      expect(subFiles).not.toContain("sub/deep/ignored-by-root.ts");
+      expect(subFiles).not.toContain("sub/deep/anchored-in-sub.ts");
+      expect(subFiles).toContain("sub/deep/keep.log");
+      expect(subFiles).not.toContain("sub/deep/drop.log");
+
+      const deepFind = await findTool.execute("find-deep", {
+        path: "sub/deep",
+      } as never);
+      expect(deepFind.isError).toBeFalsy();
+      const deepFiles = (
+        deepFind.content[0]?.type === "text" ? deepFind.content[0].text : ""
+      ).split("\n");
+      expect(deepFiles).toContain("sub/deep/above-ignored.ts");
+      expect(deepFiles).toContain("sub/deep/visible.ts");
+      expect(deepFiles).toContain("sub/deep/keep.log");
+      expect(deepFiles).not.toContain("sub/deep/ignored-by-root.ts");
+      expect(deepFiles).not.toContain("sub/deep/anchored-in-sub.ts");
+      expect(deepFiles).not.toContain("sub/deep/drop.log");
+
+      const deepGrep = await grepTool.execute("grep-deep", {
+        path: "sub/deep",
+        pattern: "marker",
+      } as never);
+      expect(deepGrep.isError).toBeFalsy();
+      const deepGrepText =
+        deepGrep.content[0]?.type === "text" ? deepGrep.content[0].text : "";
+      expect(deepGrepText).toContain("sub/deep/above-ignored.ts");
+      expect(deepGrepText).toContain("sub/deep/visible.ts");
+      expect(deepGrepText).toContain("sub/deep/keep.log");
+      expect(deepGrepText).not.toContain("sub/deep/ignored-by-root.ts");
+      expect(deepGrepText).not.toContain("sub/deep/anchored-in-sub.ts");
+      expect(deepGrepText).not.toContain("sub/deep/drop.log");
+    });
+
+    it("detects nested POSIX character-class .gitignore rules even when find_files uses a narrow glob and small limit", async () => {
+      const workdir = makeTempDir("loupe-pi-nested-posix-");
+      mkdirSync(join(workdir, "sub"), { recursive: true });
+      writeFileSync(
+        join(workdir, "sub", ".gitignore"),
+        "[[:digit:]]*.ts\n",
+        "utf8",
+      );
+      writeFileSync(join(workdir, "sub", "123.ts"), "ignored\n", "utf8");
+      writeFileSync(join(workdir, "sub", "abc.ts"), "kept\n", "utf8");
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        secrets: [],
+      });
+      const findTool = tools.find((t) => t.name === "find_files")!;
+
+      const res = await findTool.execute("find-nested-posix-glob", {
+        pattern: "**/*.ts",
+        maxResults: 5,
+      } as never);
+      expect(res.isError).toBeFalsy();
+      const files = (
+        res.content[0]?.type === "text" ? res.content[0].text : ""
+      ).split("\n");
+      expect(files).toContain("sub/abc.ts");
+      expect(files).not.toContain("sub/123.ts");
     });
   });
 });

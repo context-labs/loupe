@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  createStreamingRedactor,
   envSecretValues,
   redactSecrets,
   REDACTION_MARK,
@@ -158,6 +159,22 @@ describe("redactSecrets", () => {
     const endResult = end[0]?.type === "tool_end" ? end[0].result : "";
     expect(endResult).toContain(REDACTION_MARK);
     expect(endResult).not.toContain(secret.slice(0, 10));
+  });
+
+  it("createStreamingRedactor scrubs secrets split across arbitrary chunk boundaries and prefers longest match", () => {
+    const shortSecret = "sk-stream-1234";
+    const longSecret = "sk-stream-1234-longer-suffix";
+    const redactor = createStreamingRedactor([shortSecret, longSecret]);
+    const input = `head ${longSecret} mid ${shortSecret} tail`;
+    let assembled = "";
+    for (let i = 0; i < input.length; i += 3) {
+      const piece = redactor.push(input.slice(i, i + 3));
+      expect(piece).not.toContain(shortSecret);
+      expect(piece).not.toContain("longer-suffix");
+      assembled += piece;
+    }
+    assembled += redactor.flush();
+    expect(assembled).toBe(`head ${REDACTION_MARK} mid ${REDACTION_MARK} tail`);
   });
 });
 

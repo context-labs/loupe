@@ -8,7 +8,12 @@ import type { Logger } from "@loupe/logger";
 import { HarnessError, classifyHarnessError } from "./errors";
 import { piHarness } from "./pi";
 import type { HarnessTraceEvent } from "./trace";
-import { envSecretValues, forwardedSecretValues, redactSecrets } from "./trace";
+import {
+  createStreamingRedactor,
+  envSecretValues,
+  forwardedSecretValues,
+  redactSecrets,
+} from "./trace";
 import { resolveWhipBinary } from "./whip-binary";
 
 export {
@@ -551,17 +556,28 @@ export function runCli(
     const clearTimer = armTimeout(child, cmd, settleReject, detached);
     let stdout = "";
     let stderr = "";
+    const stdoutLogRedactor = createStreamingRedactor(secrets);
+    const stderrLogRedactor = createStreamingRedactor(secrets);
+    const flushDebugLogs = (): void => {
+      const stdoutTail = stdoutLogRedactor.flush().trimEnd();
+      if (stdoutTail) log.debug(stdoutTail);
+      const stderrTail = stderrLogRedactor.flush().trimEnd();
+      if (stderrTail) log.debug(stderrTail);
+    };
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       stdout += chunk;
-      log.debug(redactSecrets(chunk.trimEnd(), secrets));
+      const scrubbed = stdoutLogRedactor.push(chunk).trimEnd();
+      if (scrubbed) log.debug(scrubbed);
     });
     child.stderr.on("data", (chunk: string) => {
       stderr += chunk;
-      log.debug(redactSecrets(chunk.trimEnd(), secrets));
+      const scrubbed = stderrLogRedactor.push(chunk).trimEnd();
+      if (scrubbed) log.debug(scrubbed);
     });
     child.on("error", (err) => {
+      flushDebugLogs();
       const msg = redactSecrets(
         err instanceof Error ? err.message : String(err),
         secrets,
@@ -570,6 +586,7 @@ export function runCli(
       settleReject(new HarnessError(msg));
     });
     child.on("close", (code) => {
+      flushDebugLogs();
       const scrubbedStdout = redactSecrets(stdout, secrets);
       log.debug("Harness exited", { code, stdoutChars: stdout.length });
       log.debug("Harness stdout", { stdout: scrubbedStdout });
@@ -739,6 +756,14 @@ export function runWhipStreaming(
     let thinkingLogged = 0; // reasoning chars already flushed to the log
     let stderr = "";
     let final: string | undefined;
+    const stderrLogRedactor = createStreamingRedactor(secrets);
+    const nonJsonLogRedactor = createStreamingRedactor(secrets);
+    const flushDebugLogs = (): void => {
+      const nonJsonTail = nonJsonLogRedactor.flush().trimEnd();
+      if (nonJsonTail) log.debug(nonJsonTail);
+      const stderrTail = stderrLogRedactor.flush().trimEnd();
+      if (stderrTail) log.debug(stderrTail);
+    };
 
     const handle = (line: string): void => {
       if (settled) return;
@@ -748,7 +773,8 @@ export function runWhipStreaming(
       try {
         event = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
-        log.debug(scrub(trimmed) ?? "");
+        const scrubbed = nonJsonLogRedactor.push(`${trimmed}\n`).trimEnd();
+        if (scrubbed) log.debug(scrubbed);
         return;
       }
       for (const t of whipEventToTrace(event, secrets)) emit(t);
@@ -841,9 +867,11 @@ export function runWhipStreaming(
       if (settled) return;
       idleTimer.touch();
       stderr += chunk;
-      log.debug(scrub(chunk.trimEnd()) ?? "");
+      const scrubbed = stderrLogRedactor.push(chunk).trimEnd();
+      if (scrubbed) log.debug(scrubbed);
     });
     child.on("error", (e) => {
+      flushDebugLogs();
       settleReject(
         new HarnessError(
           scrub(e instanceof Error ? e.message : String(e)) ?? "",
@@ -851,9 +879,13 @@ export function runWhipStreaming(
       );
     });
     child.on("close", (code) => {
-      if (settled) return;
+      if (settled) {
+        flushDebugLogs();
+        return;
+      }
       clearAllTimers();
       if (buffer.trim()) handle(buffer);
+      flushDebugLogs();
       if (settled) return;
       const out = scrub(final ?? text) ?? "";
       log.debug("Harness exited", { code, replyChars: out.length });
