@@ -43,7 +43,13 @@ import {
   type HarnessTraceEvent,
   type WhipConfig,
 } from "../src/index";
-import { createPiAuthContext } from "../src/pi";
+import {
+  DEFAULT_COMPACTION_MAX_TOKENS,
+  clearPiPromptCacheKeyMemo,
+  createPiAuthContext,
+  isCompleteJsonObjectText,
+  wrapUpThinkingLevel,
+} from "../src/pi";
 import {
   createPiTools,
   getGitNeutralizerProbeCount,
@@ -59,6 +65,7 @@ function makeTempDir(prefix = "loupe-pi-test-"): string {
 }
 
 afterEach(() => {
+  clearPiPromptCacheKeyMemo();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -524,6 +531,7 @@ describe("pi-tools gating and execution", () => {
     });
     expect(readOnly.map((t) => t.name)).toEqual([
       "read_file",
+      "read_files",
       "grep_files",
       "find_files",
       "git_inspect",
@@ -537,6 +545,7 @@ describe("pi-tools gating and execution", () => {
     });
     expect(readWrite.map((t) => t.name)).toEqual([
       "read_file",
+      "read_files",
       "grep_files",
       "find_files",
       "git_inspect",
@@ -1451,6 +1460,7 @@ describe("piHarness in-process loop", () => {
     expect(callIndex).toBe(2);
     expect(seenToolNames).toEqual([
       "read_file",
+      "read_files",
       "grep_files",
       "find_files",
       "git_inspect",
@@ -1522,6 +1532,7 @@ describe("piHarness in-process loop", () => {
     expect(observedToolSets[0]).toEqual([]);
     expect(observedToolSets[1]).toEqual([
       "read_file",
+      "read_files",
       "grep_files",
       "find_files",
       "git_inspect",
@@ -2344,7 +2355,10 @@ describe("Pi Harness v2", () => {
         { length: 60 },
         (_, idx) => `export const line_${idx} = "${"a".repeat(60)}";`,
       ).join("\n");
-      writeFileSync(join(workdir, "big.ts"), largeContent, "utf8");
+      // Distinct identical files so per-session read dedup does not shrink results.
+      for (let i = 1; i <= 4; i++) {
+        writeFileSync(join(workdir, `big${i}.ts`), largeContent, "utf8");
+      }
 
       let turn = 0;
       let sawCompactedToolResult = false;
@@ -2363,7 +2377,7 @@ describe("Pi Harness v2", () => {
                   type: "toolCall",
                   id: `call-${turn}`,
                   name: "read_file",
-                  arguments: { path: "big.ts" },
+                  arguments: { path: `big${turn}.ts` },
                 },
               ],
               "toolUse",
@@ -2503,7 +2517,10 @@ describe("Pi Harness v2", () => {
         { length: 20 },
         (_, idx) => `export const row_${idx} = "${"b".repeat(45)}";`,
       ).join("\n");
-      writeFileSync(join(workdir, "part.ts"), chunk, "utf8");
+      // Distinct identical files so per-session read dedup does not shrink results.
+      for (let i = 1; i <= 6; i++) {
+        writeFileSync(join(workdir, `par${i}.ts`), chunk, "utf8");
+      }
 
       const snapshots: AgentMessage[][] = [];
       let turn = 0;
@@ -2521,7 +2538,7 @@ describe("Pi Harness v2", () => {
                   type: "toolCall",
                   id: `call-${turn}`,
                   name: "read_file",
-                  arguments: { path: "part.ts" },
+                  arguments: { path: `par${turn}.ts` },
                 },
               ],
               "toolUse",
@@ -2545,7 +2562,8 @@ describe("Pi Harness v2", () => {
         streamFn,
         compactionKeepRecentTurns: 1,
         modelOverrides: {
-          "anthropic/claude-opus-4-6": { contextWindow: 3_000 },
+          // Sized for the read_files tool schema plus turn-budget notices.
+          "anthropic/claude-opus-4-6": { contextWindow: 3_400 },
         },
       }).review(
         makeHarnessContext(workdir, {
@@ -5143,6 +5161,825 @@ process.stdin.on("end", () => {
       ).split("\n");
       expect(files).toContain("sub/abc.ts");
       expect(files).not.toContain("sub/123.ts");
+    });
+  });
+});
+
+describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgrades", () => {
+  afterEach(() => {
+    clearPiPromptCacheKeyMemo();
+  });
+
+  function toolCallTurn(
+    model: Model<string>,
+    calls: ReadonlyArray<{ id: string; path: string }>,
+    text?: string,
+  ): AssistantMessage {
+    return makeAssistantMessage(
+      model,
+      [
+        ...(text ? [{ type: "text" as const, text }] : []),
+        ...calls.map((c) => ({
+          type: "toolCall" as const,
+          id: c.id,
+          name: "read_file",
+          arguments: { path: c.path },
+        })),
+      ],
+      "toolUse",
+    );
+  }
+
+  function pushDone(
+    stream: ReturnType<typeof createAssistantMessageEventStream>,
+    msg: AssistantMessage,
+  ): void {
+    stream.push({ type: "start", partial: msg });
+    stream.push({
+      type: "done",
+      reason: msg.stopReason === "toolUse" ? "toolUse" : "stop",
+      message: msg,
+    });
+  }
+
+  function toolResultTexts(context: TranscriptContext): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const m of context.messages) {
+      if (m.role !== "toolResult") continue;
+      out.set(
+        m.toolCallId,
+        m.content.map((b) => (b.type === "text" ? b.text : "")).join(""),
+      );
+    }
+    return out;
+  }
+
+  describe("wrapUpThinkingLevel", () => {
+    it("steps reasoning down one notch unless overridden", () => {
+      expect(wrapUpThinkingLevel("xhigh")).toBe("medium");
+      expect(wrapUpThinkingLevel("high")).toBe("medium");
+      expect(wrapUpThinkingLevel("medium")).toBe("low");
+      expect(wrapUpThinkingLevel("low")).toBe("low");
+      expect(wrapUpThinkingLevel("minimal")).toBe("minimal");
+      expect(wrapUpThinkingLevel("off")).toBe("off");
+      expect(wrapUpThinkingLevel("high", "high")).toBe("high");
+      expect(wrapUpThinkingLevel("low", "medium")).toBe("medium");
+    });
+
+    it("steps down on wrap-up for non-Anthropic APIs while preserving Anthropic cache-sensitive thinking by default", async () => {
+      const workdir = makeTempDir("loupe-pi-wrapup-reasoning-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+
+      const run = async (opts: {
+        model: string;
+        env: Record<string, string>;
+        wrapUpReasoning?: "low" | "medium" | "high";
+      }) => {
+        const seen: Array<string | undefined> = [];
+        let turn = 0;
+        const streamFn: StreamFn = (model, _context, streamOptions) => {
+          turn += 1;
+          seen.push(streamOptions?.reasoning);
+          const stream = createAssistantMessageEventStream();
+          queueMicrotask(() => {
+            if (turn < 3) {
+              pushDone(
+                stream,
+                toolCallTurn(model, [{ id: `c${turn}`, path: "a.ts" }]),
+              );
+              return;
+            }
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "text", text: "done" }],
+                "stop",
+              ),
+            );
+          });
+          return stream;
+        };
+        const res = await piHarness({
+          streamFn,
+          ...(opts.wrapUpReasoning
+            ? { wrapUpReasoning: opts.wrapUpReasoning }
+            : {}),
+        }).review(
+          makeHarnessContext(workdir, {
+            model: opts.model,
+            env: opts.env,
+            agentic: true,
+            maxTurns: 3,
+            reasoning: "high",
+          }),
+        );
+        expect(res).toBe("done");
+        return seen;
+      };
+
+      // Non-Anthropic models step down on wrap-up by default.
+      expect(
+        await run({
+          model: "openai/gpt-5.4",
+          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
+        }),
+      ).toEqual(["high", "high", "medium"]);
+      expect(
+        await run({
+          model: "openai/gpt-5.4",
+          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
+          wrapUpReasoning: "low",
+        }),
+      ).toEqual(["high", "high", "low"]);
+
+      // Anthropic models keep thinking level stable by default to avoid
+      // invalidating message prompt-cache breakpoints, unless explicitly overridden.
+      expect(
+        await run({
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+        }),
+      ).toEqual(["high", "high", "high"]);
+      expect(
+        await run({
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+          wrapUpReasoning: "low",
+        }),
+      ).toEqual(["high", "high", "low"]);
+    });
+  });
+
+  describe("turn budget notices", () => {
+    it("appends one compact notice to the last tool result of each of the final tool turns", async () => {
+      const workdir = makeTempDir("loupe-pi-turn-budget-");
+      for (const name of ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"]) {
+        writeFileSync(join(workdir, name), `export const ${name[0]} = 1;\n`);
+      }
+
+      let turn = 0;
+      let finalResults = new Map<string, string>();
+      const systemPrompts: string[] = [];
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        const sys = context.messages.find((m) => m.role === "system");
+        systemPrompts.push(JSON.stringify(sys ?? null));
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(stream, toolCallTurn(model, [{ id: "t1", path: "a.ts" }]));
+          } else if (turn === 2) {
+            pushDone(
+              stream,
+              toolCallTurn(model, [
+                { id: "t2a", path: "b.ts" },
+                { id: "t2b", path: "c.ts" },
+              ]),
+            );
+          } else if (turn === 3) {
+            pushDone(stream, toolCallTurn(model, [{ id: "t3", path: "d.ts" }]));
+          } else if (turn === 4) {
+            pushDone(stream, toolCallTurn(model, [{ id: "t4", path: "e.ts" }]));
+          } else {
+            finalResults = toolResultTexts(context);
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "text", text: "budget ok" }],
+                "stop",
+              ),
+            );
+          }
+        });
+        return stream;
+      };
+
+      const res = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, { agentic: true, maxTurns: 5 }),
+      );
+      expect(res).toBe("budget ok");
+      expect(turn).toBe(5);
+
+      expect(finalResults.get("t1")).not.toContain("[turn budget:");
+      expect(finalResults.get("t2a")).not.toContain("[turn budget:");
+      expect(finalResults.get("t2b")).toMatch(
+        /\n\n\[turn budget: turn 2\/5 \(2 tool turns left before final wrap-up\); batch remaining reads with read_files or parallel calls and conclude when ready\]$/,
+      );
+      expect(finalResults.get("t3")).toMatch(
+        /\n\n\[turn budget: turn 3\/5 \(1 tool turn left before final wrap-up\); run any final check now or emit your final response next\]$/,
+      );
+      expect(finalResults.get("t4")).toMatch(
+        /\n\n\[turn budget: turn 4\/5 \(final tool batch completed\); emit your final response next without calling more tools\]$/,
+      );
+      for (const text of finalResults.values()) {
+        expect(text.split("[turn budget:").length).toBeLessThanOrEqual(2);
+      }
+      // System prompt / tool declarations stay byte-identical (no cache busting).
+      expect(new Set(systemPrompts).size).toBe(1);
+    });
+
+    it("emits no notices when maxTurns is below 4", async () => {
+      const workdir = makeTempDir("loupe-pi-turn-budget-small-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+      let turn = 0;
+      let finalResults = new Map<string, string>();
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn < 3) {
+            pushDone(
+              stream,
+              toolCallTurn(model, [{ id: `c${turn}`, path: "a.ts" }]),
+            );
+            return;
+          }
+          finalResults = toolResultTexts(context);
+          pushDone(
+            stream,
+            makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+          );
+        });
+        return stream;
+      };
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, { agentic: true, maxTurns: 3 }),
+      );
+      expect(finalResults.size).toBe(2);
+      for (const text of finalResults.values()) {
+        expect(text).not.toContain("[turn budget:");
+      }
+    });
+  });
+
+  describe("wrap-up turn with stray tool calls", () => {
+    it("detects complete JSON object text with optional fences", () => {
+      expect(isCompleteJsonObjectText('{"summary":"ok","findings":[]}')).toBe(
+        true,
+      );
+      expect(isCompleteJsonObjectText('```json\n{"summary":"ok"}\n```')).toBe(
+        true,
+      );
+      expect(isCompleteJsonObjectText('```\n{"a":1}\n```')).toBe(true);
+      expect(isCompleteJsonObjectText('  {"a":1}  ')).toBe(true);
+      expect(isCompleteJsonObjectText("[1,2]")).toBe(false);
+      expect(isCompleteJsonObjectText("null")).toBe(false);
+      expect(isCompleteJsonObjectText('{"a":')).toBe(false);
+      expect(isCompleteJsonObjectText("Let me check foo.ts")).toBe(false);
+      expect(isCompleteJsonObjectText("")).toBe(false);
+    });
+
+    const runWrapUp = async (wrapUpText: string) => {
+      const workdir = makeTempDir("loupe-pi-wrapup-stray-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+      writeFileSync(join(workdir, "foo.ts"), "export const foo = 1;\n");
+      let turn = 0;
+      const executedTools: string[] = [];
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(stream, toolCallTurn(model, [{ id: "c1", path: "a.ts" }]));
+            return;
+          }
+          // Provider ignored toolChoice "none" and emitted a stray tool call.
+          pushDone(
+            stream,
+            toolCallTurn(
+              model,
+              [{ id: "stray", path: "foo.ts" }],
+              wrapUpText || undefined,
+            ),
+          );
+        });
+        return stream;
+      };
+      const promise = piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          trace: (event) => {
+            if (event.type === "tool_end" && event.result?.includes("foo")) {
+              executedTools.push(event.name);
+            }
+          },
+        }),
+      );
+      return { promise, executedTools, turns: () => turn };
+    };
+
+    it("keeps a valid JSON final answer and never executes the stray tool", async () => {
+      const json = '{"summary":"looks good","findings":[]}';
+      const { promise, executedTools, turns } = await runWrapUp(json);
+      await expect(promise).resolves.toBe(json);
+      expect(turns()).toBe(2);
+      expect(executedTools).toEqual([]);
+    });
+
+    it("keeps a fenced JSON final answer", async () => {
+      const fenced = '```json\n{"summary":"ok","findings":[]}\n```';
+      const { promise } = await runWrapUp(fenced);
+      await expect(promise).resolves.toBe(fenced);
+    });
+
+    it("still fails maxTurns when the stray tool call accompanies prose or empty text", async () => {
+      const prose = await runWrapUp("Let me check foo.ts");
+      await expect(prose.promise).rejects.toThrow(/maxTurns \(2\)/);
+      expect(prose.executedTools).toEqual([]);
+
+      const empty = await runWrapUp("");
+      await expect(empty.promise).rejects.toThrow(/maxTurns \(2\)/);
+    });
+  });
+
+  describe("prompt_cache_key rejection retry and memoization", () => {
+    const rejectingStreamFn = (seenModes: Array<string | undefined>) => {
+      const streamFn: StreamFn = (model) => {
+        const compat = (model as { compat?: Record<string, unknown> }).compat;
+        const mode = compat?.["promptCacheKeyMode"] as string | undefined;
+        seenModes.push(mode);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (mode === "enabled") {
+            const errMsg = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "400 Unrecognized request argument supplied: prompt_cache_key",
+            );
+            stream.push({ type: "error", reason: "error", error: errMsg });
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: "cached-ok" }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+      return streamFn;
+    };
+
+    const customCtx = (
+      workdir: string,
+      whipConfig: WhipConfig = sampleWhipConfig,
+    ): HarnessContext =>
+      makeHarnessContext(workdir, {
+        agentic: false,
+        model: "moonshotai/kimi-k3.1-pro",
+        whipConfig,
+        cacheKey: "loupe/repo/code",
+        env: { INFERENCE_API_KEY: "sk-inf-test-cachekey" },
+      });
+
+    it("retries the turn immediately with prompt_cache_key disabled, then memoizes across runs", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-key-retry-");
+      const seenModes: Array<string | undefined> = [];
+      const ctx = customCtx(workdir);
+      const res = await piHarness({
+        streamFn: rejectingStreamFn(seenModes),
+        maxTurnRetries: 0,
+        maxTotalRetries: 0,
+        retryBaseDelayMs: 0,
+      }).review(ctx);
+      expect(res).toBe("cached-ok");
+      expect(seenModes).toEqual(["enabled", "disabled"]);
+      const warnCalls = (ctx.logger as unknown as ReturnType<typeof makeLogger>)
+        .warn.mock.calls;
+      expect(
+        warnCalls.filter((c) => String(c[0]).includes("prompt_cache_key"))
+          .length,
+      ).toBe(1);
+
+      const secondModes: Array<string | undefined> = [];
+      await piHarness({ streamFn: rejectingStreamFn(secondModes) }).review(
+        customCtx(workdir),
+      );
+      expect(secondModes).toEqual(["disabled"]);
+
+      clearPiPromptCacheKeyMemo();
+      const thirdModes: Array<string | undefined> = [];
+      await piHarness({ streamFn: rejectingStreamFn(thirdModes) }).review(
+        customCtx(workdir),
+      );
+      expect(thirdModes).toEqual(["enabled", "disabled"]);
+    });
+
+    it("does not override an explicitly configured promptCacheKeyMode", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-key-explicit-");
+      const seenModes: Array<string | undefined> = [];
+      const explicitWhip: WhipConfig = {
+        ...sampleWhipConfig,
+        provider: {
+          ...sampleWhipConfig.provider,
+          compat: { promptCacheKeyMode: "enabled" },
+        },
+      };
+      await expect(
+        piHarness({
+          streamFn: rejectingStreamFn(seenModes),
+          maxTurnRetries: 0,
+          maxTotalRetries: 0,
+        }).review(customCtx(workdir, explicitWhip)),
+      ).rejects.toThrow(/prompt_cache_key/);
+      expect(seenModes).toEqual(["enabled"]);
+
+      // An explicit "enabled" run must not poison the memo for default runs.
+      const defaultModes: Array<string | undefined> = [];
+      await piHarness({ streamFn: rejectingStreamFn(defaultModes) }).review(
+        customCtx(workdir),
+      );
+      expect(defaultModes).toEqual(["enabled", "disabled"]);
+    });
+
+    it("does not treat transient errors that mention prompt_cache_key as a cache-key rejection", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-key-transient-");
+      const seenModes: Array<string | undefined> = [];
+      const streamFn: StreamFn = (model) => {
+        const compat = (model as { compat?: Record<string, unknown> }).compat;
+        seenModes.push(compat?.["promptCacheKeyMode"] as string | undefined);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const errMsg = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "429 rate limit exceeded (prompt_cache_key bucket)",
+          );
+          stream.push({ type: "error", reason: "error", error: errMsg });
+        });
+        return stream;
+      };
+      await expect(
+        piHarness({
+          streamFn,
+          maxTurnRetries: 0,
+          maxTotalRetries: 0,
+        }).review(customCtx(workdir)),
+      ).rejects.toThrow();
+      expect(seenModes).toEqual(["enabled"]);
+    });
+
+    it("does not retry or memoize prompt_cache_key rejection after streaming activity has started", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-key-post-stream-");
+      const seenModes: Array<string | undefined> = [];
+      const streamFn: StreamFn = (model) => {
+        const compat = (model as { compat?: Record<string, unknown> }).compat;
+        seenModes.push(compat?.["promptCacheKeyMode"] as string | undefined);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const partial = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "partial" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial });
+          const errMsg = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "400 invalid prompt_cache_key echoed after stream start",
+          );
+          stream.push({ type: "error", reason: "error", error: errMsg });
+        });
+        return stream;
+      };
+      await expect(
+        piHarness({
+          streamFn,
+          maxTurnRetries: 0,
+          maxTotalRetries: 0,
+        }).review(customCtx(workdir)),
+      ).rejects.toThrow(/prompt_cache_key/);
+      expect(seenModes).toEqual(["enabled"]);
+
+      // A subsequent run on the same model must still send prompt_cache_key.
+      const nextModes: Array<string | undefined> = [];
+      await piHarness({
+        streamFn: (model) => {
+          const compat = (model as { compat?: Record<string, unknown> }).compat;
+          nextModes.push(compat?.["promptCacheKeyMode"] as string | undefined);
+          const stream = createAssistantMessageEventStream();
+          queueMicrotask(() => {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "text", text: "still-enabled" }],
+                "stop",
+              ),
+            );
+          });
+          return stream;
+        },
+      }).review(customCtx(workdir));
+      expect(nextModes).toEqual(["enabled"]);
+    });
+  });
+
+  describe("absolute compaction ceiling and read dedup epoch", () => {
+    const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+      env: { ANTHROPIC_API_KEY: "sk-test-compact-ceiling" },
+    }).model;
+
+    function bigTurns(turns: number, chars: number): AgentMessage[] {
+      const msgs: AgentMessage[] = [
+        { role: "user", content: "review", timestamp: 1 },
+      ];
+      for (let i = 0; i < turns; i++) {
+        msgs.push(
+          makeAssistantMessage(
+            sampleModel,
+            [
+              {
+                type: "toolCall",
+                id: `ceil-${i}`,
+                name: "read_file",
+                arguments: { path: `f${i}.ts` },
+              },
+            ],
+            "toolUse",
+          ),
+          {
+            role: "toolResult",
+            toolCallId: `ceil-${i}`,
+            toolName: "read_file",
+            content: [{ type: "text", text: "z".repeat(chars) }],
+            isError: false,
+            timestamp: 2 + i,
+          } as AgentMessage,
+        );
+      }
+      return msgs;
+    }
+
+    it("caps the trigger threshold at maxTokensThreshold for very large windows", () => {
+      expect(DEFAULT_COMPACTION_MAX_TOKENS).toBe(256_000);
+      // ~6 * 200k chars / 3.5 = ~343k tokens: under 0.65 * 1M = 650k, over 256k.
+      const msgs = bigTurns(6, 200_000);
+      const uncapped = compactPiContextWithWatermark(msgs, {
+        contextWindow: 1_000_000,
+        keepRecentTurns: 1,
+      });
+      expect(uncapped.compactedUpToIndex).toBe(0);
+
+      const capped = compactPiContextWithWatermark(msgs, {
+        contextWindow: 1_000_000,
+        keepRecentTurns: 1,
+        maxTokensThreshold: DEFAULT_COMPACTION_MAX_TOKENS,
+      });
+      expect(capped.compactedUpToIndex).toBeGreaterThan(0);
+
+      // Non-positive ceilings are ignored.
+      const ignored = compactPiContextWithWatermark(msgs, {
+        contextWindow: 1_000_000,
+        keepRecentTurns: 1,
+        maxTokensThreshold: 0,
+      });
+      expect(ignored.compactedUpToIndex).toBe(0);
+    });
+
+    it("applies compactionMaxTokens inside the live harness", async () => {
+      const workdir = makeTempDir("loupe-pi-compact-ceiling-live-");
+      const body = Array.from(
+        { length: 40 },
+        (_, i) => `export const v${i} = "${"c".repeat(40)}";`,
+      ).join("\n");
+      for (let i = 1; i <= 4; i++) {
+        writeFileSync(join(workdir, `c${i}.ts`), body);
+      }
+      let turn = 0;
+      let sawCompacted = false;
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        sawCompacted ||= [...toolResultTexts(context).values()].some((t) =>
+          t.startsWith("[compacted tool_result "),
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= 4) {
+            pushDone(
+              stream,
+              toolCallTurn(model, [{ id: `k${turn}`, path: `c${turn}.ts` }]),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+          );
+        });
+        return stream;
+      };
+      await piHarness({
+        streamFn,
+        compactionKeepRecentTurns: 1,
+        compactionMaxTokens: 1_500,
+      }).review(makeHarnessContext(workdir, { agentic: true, maxTurns: 8 }));
+      expect(sawCompacted).toBe(true);
+    });
+
+    it("re-serves full file content after compaction folds an earlier identical read", async () => {
+      const workdir = makeTempDir("loupe-pi-read-epoch-");
+      const body = Array.from(
+        { length: 40 },
+        (_, i) => `export const r${i} = "${"r".repeat(40)}";`,
+      ).join("\n");
+      writeFileSync(join(workdir, "same.ts"), body);
+      for (let i = 1; i <= 3; i++) {
+        writeFileSync(join(workdir, `pad${i}.ts`), body);
+      }
+
+      // Turn 1 reads same.ts, turns 2-4 pad context until compaction folds
+      // turn 1, turn 5 re-reads same.ts and must get full content back.
+      const paths = ["same.ts", "pad1.ts", "pad2.ts", "pad3.ts", "same.ts"];
+      let turn = 0;
+      let finalResults = new Map<string, string>();
+      let compactedBeforeReread = false;
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        if (turn === 5) {
+          compactedBeforeReread = (
+            toolResultTexts(context).get("e1") ?? ""
+          ).startsWith("[compacted tool_result ");
+        }
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= paths.length) {
+            pushDone(
+              stream,
+              toolCallTurn(model, [
+                { id: `e${turn}`, path: paths[turn - 1] ?? "same.ts" },
+              ]),
+            );
+            return;
+          }
+          finalResults = toolResultTexts(context);
+          pushDone(
+            stream,
+            makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+          );
+        });
+        return stream;
+      };
+      await piHarness({
+        streamFn,
+        compactionKeepRecentTurns: 1,
+        compactionMaxTokens: 1_500,
+      }).review(makeHarnessContext(workdir, { agentic: true, maxTurns: 12 }));
+
+      expect(compactedBeforeReread).toBe(true);
+      const reread = finalResults.get("e5") ?? "";
+      expect(reread).toContain("1: export const r0");
+      expect(reread).not.toContain("[unchanged; already read earlier");
+    });
+
+    it("dedups an identical re-read in the live harness when nothing was compacted", async () => {
+      const workdir = makeTempDir("loupe-pi-read-dedup-live-");
+      writeFileSync(join(workdir, "same.ts"), "export const s = 1;\n");
+      let turn = 0;
+      let finalResults = new Map<string, string>();
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= 2) {
+            pushDone(
+              stream,
+              toolCallTurn(model, [{ id: `d${turn}`, path: "same.ts" }]),
+            );
+            return;
+          }
+          finalResults = toolResultTexts(context);
+          pushDone(
+            stream,
+            makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+          );
+        });
+        return stream;
+      };
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, { agentic: true, maxTurns: 10 }),
+      );
+      expect(finalResults.get("d1")).toContain("1: export const s = 1;");
+      expect(finalResults.get("d2")).toContain(
+        "[unchanged; already read earlier in this session.",
+      );
+    });
+
+    it("invalidates the read dedup epoch when fallback compaction evicts prior tool results", async () => {
+      const workdir = makeTempDir("loupe-pi-fallback-dedup-epoch-");
+      writeFileSync(
+        join(workdir, "big.ts"),
+        "export const v = 1;\n".repeat(80),
+      );
+      let call = 0;
+      let fallbackSawCompacted = false;
+      let rereadResult = "";
+
+      const streamFn: StreamFn = (model, context) => {
+        call += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (call === 1) {
+            const tc = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "fb-r1",
+                  name: "read_file",
+                  arguments: { path: "big.ts", startLine: 1, endLine: 80 },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: tc });
+            stream.push({ type: "done", reason: "toolUse", message: tc });
+            return;
+          }
+          if (call === 2) {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 Payment Required",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          if (call === 3) {
+            fallbackSawCompacted = context.messages.some(
+              (m) =>
+                m.role === "toolResult" &&
+                m.content.some(
+                  (b) =>
+                    b.type === "text" &&
+                    b.text.startsWith(
+                      "[compacted tool_result read_file (big.ts:1-80)",
+                    ),
+                ),
+            );
+            const tc = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "fb-r2",
+                  name: "read_file",
+                  arguments: { path: "big.ts", startLine: 1, endLine: 80 },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: tc });
+            stream.push({ type: "done", reason: "toolUse", message: tc });
+            return;
+          }
+          rereadResult = toolResultTexts(context).get("fb-r2") ?? "";
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "fallback reread ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+        compactionKeepRecentTurns: 0,
+        modelOverrides: {
+          "anthropic/claude-opus-4-6": { contextWindow: 1_000_000 },
+          "openai/gpt-5.4": { contextWindow: 200 },
+        },
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 10,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test",
+            OPENAI_API_KEY: "sk-oai-test",
+          },
+        }),
+      );
+
+      expect(res).toBe("fallback reread ok");
+      expect(fallbackSawCompacted).toBe(true);
+      expect(rereadResult).toContain("1: export const v = 1;");
+      expect(rereadResult).not.toContain("[unchanged; already read earlier");
     });
   });
 });

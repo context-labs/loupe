@@ -931,6 +931,8 @@ export type ReviewResult = {
   readonly inline: readonly Finding[];
   /** Findings ranked out by the comment cap; listed collapsed in the summary. */
   readonly overflow: readonly Finding[];
+  /** PR-level concerns not anchored to a single diff line. */
+  readonly concerns?: readonly Concern[];
   readonly dropped: readonly Note[];
   readonly diagnostics: ReviewDiagnostics;
   /** Rich per-reviewer Markdown used by the action's combined summary. */
@@ -1046,6 +1048,7 @@ export function reviewResultFromProduced(
       summary: produced.empty.summary,
       inline: [],
       overflow: [],
+      concerns: [],
       dropped: [],
       diagnostics,
     };
@@ -1066,6 +1069,7 @@ export function reviewResultFromProduced(
     summary: produced.review.summary,
     inline: capped.inline,
     overflow: capped.overflow,
+    concerns: produced.review.concerns,
     dropped: produced.dropped,
     diagnostics: { ...diagnostics, cappedDropped: capped.overflow.length },
   };
