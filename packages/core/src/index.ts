@@ -27,6 +27,7 @@ import {
   checkPublishable,
   cleanupStrandedThreads,
   dismissalKey,
+  ensureGitCommit,
   fetchConventions,
   fetchPullContext,
   getLastReviewed,
@@ -60,16 +61,22 @@ import {
 } from "./formal";
 import {
   bodySimilarity,
+  DEDUPE_TIGHT_PROXIMITY,
   dedupeNotes,
   formatModelDisplay,
   formatModelList,
+  isStrictDuplicateFinding,
+  mergeConsensus,
   mergeEnsemble,
   modelFamily,
   normalizeModelId,
   resolveEnsembleVoterIds,
   SIMILARITY_THRESHOLD,
+  splitModelVoterSuffix,
 } from "./ensemble";
 import {
+  extractLastJsonObject,
+  hasVerdictsShape,
   parseReviewOutput,
   parseVerification,
   type ParsedReview,
@@ -151,7 +158,8 @@ type RawTypeCheck =
       readonly exit: number | null;
       readonly lines: readonly string[];
     };
-const typeCheckCache = new Map<string, Promise<RawTypeCheck>>();
+/** In-flight-only coalescing when callers do not supply a per-run cache. */
+const inFlightTypeChecks = new Map<string, Promise<RawTypeCheck>>();
 
 /** Run `cmd` asynchronously in `cwd` with a hard timeout; never blocks the event loop. */
 function execTypeCheckRaw(
@@ -280,14 +288,45 @@ export async function runTypeCheck(
   cmd: string,
   changedPaths: readonly string[],
   logger: Logger,
+  cache?: Map<string, Promise<RawTypeCheck>>,
 ): Promise<TypeCheckResult> {
   const key = `${cwd}\0${cmd}`;
-  let pending = typeCheckCache.get(key);
-  if (!pending) {
-    pending = execTypeCheckRaw(cwd, cmd, logger);
-    typeCheckCache.set(key, pending);
+  let raw: RawTypeCheck;
+  if (cache) {
+    let pending = cache.get(key);
+    if (!pending) {
+      pending = execTypeCheckRaw(cwd, cmd, logger);
+      cache.set(key, pending);
+      const tracked = pending;
+      void tracked.then(
+        (res) => {
+          if (
+            (res.status === "skipped" || res.exit === null) &&
+            cache.get(key) === tracked
+          ) {
+            cache.delete(key);
+          }
+        },
+        () => {
+          if (cache.get(key) === tracked) cache.delete(key);
+        },
+      );
+    }
+    raw = await pending;
+  } else {
+    let pending = inFlightTypeChecks.get(key);
+    if (!pending) {
+      pending = execTypeCheckRaw(cwd, cmd, logger);
+      inFlightTypeChecks.set(key, pending);
+      const tracked = pending;
+      void tracked.finally(() => {
+        if (inFlightTypeChecks.get(key) === tracked) {
+          inFlightTypeChecks.delete(key);
+        }
+      });
+    }
+    raw = await pending;
   }
-  const raw = await pending;
   if (raw.status === "skipped") return { status: "skipped" };
   const { report, relevantCount } = formatTypeCheckReport(raw, changedPaths);
   logger.info("Type-check context attached", {
@@ -564,11 +603,23 @@ function computeIncrementalDeltaDiff(
   priorSha: string,
   headSha: string,
   focusPaths: readonly string[],
+  opts?: { readonly token?: string; readonly pullNumber?: number },
 ): string | undefined {
   if (
     !isSafeGitRev(priorSha) ||
     !isSafeGitRev(headSha) ||
     focusPaths.length === 0
+  ) {
+    return undefined;
+  }
+  if (
+    !ensureGitCommit(workdir, priorSha, { token: opts?.token }) ||
+    !ensureGitCommit(workdir, headSha, {
+      token: opts?.token,
+      ...(opts?.pullNumber
+        ? { fallbackRef: `refs/pull/${opts.pullNumber}/head` }
+        : {}),
+    })
   ) {
     return undefined;
   }
@@ -610,6 +661,8 @@ export type ReviewRunCache = {
   /** Per-file and per-symbol callsite cache shared across reviewers with different file globs. */
   readonly callSitesCache?: CallSitesCache;
   readonly formalSpecs: Map<string, Promise<readonly FormalSpecHit[]>>;
+  readonly everystateRuns?: Map<string, Promise<string | undefined>>;
+  readonly typeChecks?: Map<string, Promise<RawTypeCheck>>;
   readonly deltas: Map<string, Promise<Set<string>>>;
   readonly hotspots: Map<string, Promise<string>>;
   readonly hotspotsData?: Map<string, Promise<readonly FileHotspot[]>>;
@@ -621,6 +674,8 @@ export function createReviewRunCache(): ReviewRunCache {
     callSiteData: new Map(),
     callSitesCache: createCallSitesCache(),
     formalSpecs: new Map(),
+    everystateRuns: new Map(),
+    typeChecks: new Map(),
     deltas: new Map(),
     hotspots: new Map(),
     hotspotsData: new Map(),
@@ -1006,6 +1061,10 @@ export type ProducedReview = {
   readonly blastRadius?: BlastRadiusDiagram;
   /** Validated checkout root for reading HEAD files when computing stable finding fingerprints. */
   readonly workdir?: string;
+  /** Resolved Loupe threads fetched during produceReview, reused by publishReview. */
+  readonly resolvedThreads?: readonly OpenLoupeFinding[];
+  /** Findings suppressed by pre-verification dismissal filtering, retained for thread reconciliation. */
+  readonly dismissedFindings?: readonly Finding[];
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: { readonly summary: string };
 };
@@ -1101,6 +1160,8 @@ export type PublishOptions = {
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
   /** Override checkout directory for computing stable code-context fingerprints. */
   readonly workdir?: string;
+  /** Optional GitHub token used for shallow-clone fetches during incremental reconciliation. */
+  readonly gitToken?: string;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
   /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
@@ -1133,7 +1194,7 @@ function isEligibleDismissal(r: OpenLoupeFinding): boolean {
 export function isDismissedFinding(
   finding: {
     readonly path: string;
-    readonly line: number;
+    readonly line?: number;
     readonly body: string;
     readonly title?: string;
     readonly fingerprint?: string;
@@ -1155,6 +1216,7 @@ export function isDismissedFinding(
     }
     if (dismissalKey(r.path, r.body) === key) return true;
     if (
+      finding.line !== undefined &&
       r.line !== undefined &&
       Math.abs(finding.line - r.line) <= DISMISSAL_LINE_WINDOW &&
       bodySimilarity(norm, normalizeFindingBody(r.body)) >=
@@ -1209,11 +1271,12 @@ export function renderPriorDiscussions(
  * posts everything rather than silently dropping the review.
  */
 function fingerprintForDismissal(
-  finding: Finding,
+  finding: Finding | Note,
   workdir: string | undefined,
   files: readonly DiffFile[] | undefined,
   fileCache: Map<string, string | undefined>,
 ): string | undefined {
+  if (finding.line === undefined) return undefined;
   let fileContent: string | undefined;
   if (workdir) {
     if (fileCache.has(finding.path)) {
@@ -1238,100 +1301,174 @@ function fingerprintForDismissal(
   });
 }
 
-async function applyDismissals(
-  octokit: Octokit,
-  ref: PullRef,
-  findings: readonly Finding[],
-  logger: Logger,
-  prefetchedResolved?: readonly OpenLoupeFinding[],
+function notesWithLinesAsFindings(notes: readonly Note[]): Finding[] {
+  const out: Finding[] = [];
+  for (const n of notes) {
+    if (typeof n.line === "number") {
+      out.push({ ...n, line: n.line });
+    }
+  }
+  return out;
+}
+
+function filterDismissedItems<T extends Finding | Note>(
+  items: readonly T[],
+  resolved: readonly OpenLoupeFinding[],
   context?: {
     readonly workdir?: string;
     readonly files?: readonly DiffFile[];
+    readonly fileCache?: Map<string, string | undefined>;
   },
-): Promise<{ kept: readonly Finding[]; dismissedDropped: number }> {
-  if (findings.length === 0) return { kept: findings, dismissedDropped: 0 };
-  try {
-    const resolved =
-      prefetchedResolved ?? (await listResolvedLoupeFindings(octokit, ref));
-    if (resolved.length === 0) return { kept: findings, dismissedDropped: 0 };
-    const hasFingerprintedDismissal = resolved.some((r) =>
-      Boolean(r.fingerprint),
-    );
-    const fileCache = new Map<string, string | undefined>();
-    const kept = findings.filter((f) => {
-      const fingerprint = hasFingerprintedDismissal
-        ? fingerprintForDismissal(
-            f,
-            context?.workdir,
-            context?.files,
-            fileCache,
-          )
-        : undefined;
-      return !isDismissedFinding(
-        fingerprint ? { ...f, fingerprint } : f,
+): {
+  readonly kept: readonly T[];
+  readonly dropped: readonly T[];
+  readonly droppedCount: number;
+} {
+  if (items.length === 0 || resolved.length === 0) {
+    return { kept: items, dropped: [], droppedCount: 0 };
+  }
+  const hasFingerprintedDismissal = resolved.some((r) =>
+    Boolean(r.fingerprint),
+  );
+  const fileCache = context?.fileCache ?? new Map<string, string | undefined>();
+  const kept: T[] = [];
+  const dropped: T[] = [];
+  for (const item of items) {
+    const fingerprint = hasFingerprintedDismissal
+      ? fingerprintForDismissal(
+          item,
+          context?.workdir,
+          context?.files,
+          fileCache,
+        )
+      : undefined;
+    if (
+      isDismissedFinding(
+        fingerprint ? { ...item, fingerprint } : item,
         resolved,
-      );
-    });
-    const dismissedDropped = findings.length - kept.length;
-    if (dismissedDropped > 0) {
-      logger.info("Suppressed findings a human already resolved", {
-        dropped: dismissedDropped,
-      });
+      )
+    ) {
+      dropped.push(item);
+    } else {
+      kept.push(item);
     }
-    return { kept, dismissedDropped };
+  }
+  return { kept, dropped, droppedCount: dropped.length };
+}
+
+async function resolveDismissedThreads(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+  prefetchedResolved?: readonly OpenLoupeFinding[],
+): Promise<readonly OpenLoupeFinding[] | undefined> {
+  if (prefetchedResolved !== undefined) return prefetchedResolved;
+  try {
+    return await listResolvedLoupeFindings(octokit, ref);
   } catch (err) {
     logger.warn("Could not load resolved findings; skipping dismissal filter", {
       error: err instanceof Error ? err.message : String(err),
     });
-    return { kept: findings, dismissedDropped: 0 };
+    return undefined;
   }
 }
 
-export async function publishReview(
+type PublishReviewDetailedResult = {
+  readonly summaryBody: string;
+  readonly inline: readonly Finding[];
+  readonly overflow: readonly Finding[];
+  readonly dropped: readonly Note[];
+  readonly diagnostics: ReviewDiagnostics;
+  readonly requestedChanges: boolean;
+};
+
+async function publishReviewDetailed(
   octokit: Octokit,
   ref: PullRef,
   produced: ProducedReview,
   logger: Logger,
   opts?: PublishOptions,
-): Promise<string> {
+): Promise<PublishReviewDetailedResult> {
   // Apply the comment cap here, on the deduped set, so what posts inline,
   // what renders as the summary's overflow section, and what the caller's
-  // ReviewResult reports are consistent — and unique findings are only demoted
+  // ReviewResult reports are consistent, and unique findings are only demoted
   // after cross-reviewer dedupe has had its chance to free slots. The dismissal
   // filter runs first: a finding a human already resolved should not even
   // compete for a comment slot.
   const baseDiagnostics = opts?.diagnostics ?? produced.diagnostics;
   const effectiveWorkdir = opts?.workdir ?? produced.workdir;
-  const { kept: afterDismissal, dismissedDropped } = await applyDismissals(
-    octokit,
-    ref,
-    opts?.inline ?? produced.inline,
-    logger,
-    opts?.prefetchedResolved,
-    {
-      ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
-      ...(produced.files ? { files: produced.files } : {}),
-    },
-  );
+  const rawInline = opts?.inline ?? produced.inline;
+  const needsLookup =
+    rawInline.length > 0 ||
+    produced.dropped.length > 0 ||
+    produced.uncertain.length > 0;
+  const resolved =
+    opts?.prefetchedResolved !== undefined
+      ? opts.prefetchedResolved
+      : needsLookup
+        ? ((await resolveDismissedThreads(octokit, ref, logger)) ??
+          produced.resolvedThreads)
+        : produced.resolvedThreads;
+  const fileCache = new Map<string, string | undefined>();
+  const dismissalCtx = {
+    ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
+    ...(produced.files ? { files: produced.files } : {}),
+    fileCache,
+  };
+  const inlineFiltered = resolved
+    ? filterDismissedItems(rawInline, resolved, dismissalCtx)
+    : { kept: rawInline, dropped: [] as readonly Finding[], droppedCount: 0 };
+  const droppedFiltered = resolved
+    ? filterDismissedItems(produced.dropped, resolved, dismissalCtx)
+    : {
+        kept: produced.dropped,
+        dropped: [] as readonly Note[],
+        droppedCount: 0,
+      };
+  const uncertainFiltered = resolved
+    ? filterDismissedItems(produced.uncertain, resolved, dismissalCtx)
+    : {
+        kept: produced.uncertain,
+        dropped: [] as readonly Finding[],
+        droppedCount: 0,
+      };
+  const dismissedForReconciliation: readonly Finding[] = [
+    ...(produced.dismissedFindings ?? []),
+    ...inlineFiltered.dropped,
+    ...uncertainFiltered.dropped,
+    ...notesWithLinesAsFindings(droppedFiltered.dropped),
+  ];
+  const suppressedForPost: readonly Finding[] = [
+    ...(opts?.suppressedFindings ?? []),
+    ...dismissedForReconciliation,
+  ];
+  const dismissedDropped =
+    inlineFiltered.droppedCount +
+    droppedFiltered.droppedCount +
+    uncertainFiltered.droppedCount;
+  if (dismissedDropped > 0) {
+    logger.info("Suppressed findings a human already resolved", {
+      dropped: dismissedDropped,
+    });
+  }
   const forcePostSet =
     opts?.forcePostFindings && opts.forcePostFindings.length > 0
       ? new Set(opts.forcePostFindings)
       : undefined;
   const { inline, overflow } = applyCommentCap(
-    afterDismissal,
+    inlineFiltered.kept,
     produced.commentCap ?? DEFAULT_MAX_COMMENTS,
     forcePostSet,
   );
-  const diagnostics =
-    dismissedDropped > 0
-      ? {
-          ...baseDiagnostics,
-          dismissedDropped: baseDiagnostics.dismissedDropped + dismissedDropped,
-        }
-      : baseDiagnostics;
+  const diagnostics: ReviewDiagnostics = {
+    ...baseDiagnostics,
+    dismissedDropped: baseDiagnostics.dismissedDropped + dismissedDropped,
+    offDiff: droppedFiltered.kept.length,
+    cappedDropped: overflow.length,
+  };
   const reviewForPost = reviewForPosting(
     produced.review,
-    produced.uncertain,
+    uncertainFiltered.kept,
     overflow,
     produced.commentCap ?? DEFAULT_MAX_COMMENTS,
   );
@@ -1346,18 +1483,19 @@ export async function publishReview(
         })
       : produced.blastRadius
     : undefined;
-  return postReview(
+  let publishMeta: PostReviewPublishMeta | undefined;
+  const summaryBody = await postReview(
     octokit,
     ref,
     reviewForPost,
     inline,
-    produced.dropped,
+    droppedFiltered.kept,
     logger,
     {
       reviewerName: produced.reviewerName,
       headSha: produced.headSha,
       priorSha: produced.priorSha,
-      resolvedCount: opts?.prefetchedResolved?.length,
+      resolvedCount: resolved?.length,
       blastRadius,
       refreshPaths: produced.refreshPaths,
       headPaths: produced.headPaths,
@@ -1368,15 +1506,57 @@ export async function publishReview(
       deferSummary: opts?.deferSummary,
       ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
       ...(produced.files ? { files: produced.files } : {}),
-      ...(opts?.suppressedFindings
-        ? { suppressedFindings: opts.suppressedFindings }
+      ...(opts?.gitToken ? { gitToken: opts.gitToken } : {}),
+      ...(suppressedForPost.length > 0
+        ? { suppressedFindings: suppressedForPost }
         : {}),
       ...(opts?.forcePostFindings
         ? { forcePostFindings: opts.forcePostFindings }
         : {}),
-      ...(opts?.onPublishMeta ? { onPublishMeta: opts.onPublishMeta } : {}),
+      onPublishMeta: (meta) => {
+        publishMeta = meta;
+        opts?.onPublishMeta?.(meta);
+      },
     },
   );
+  const effectiveInline = publishMeta?.effectiveInline ?? inline;
+  const effectiveDropped =
+    publishMeta?.effectiveDropped ?? droppedFiltered.kept;
+  const effectiveDiagnostics: ReviewDiagnostics =
+    effectiveDropped.length !== diagnostics.offDiff
+      ? { ...diagnostics, offDiff: effectiveDropped.length }
+      : diagnostics;
+  const requestedChanges =
+    publishMeta !== undefined
+      ? publishMeta.requestedChanges
+      : [...inline, ...overflow, ...produced.review.concerns].some(
+          (f) => f.severity === "blocker",
+        );
+  return {
+    summaryBody,
+    inline: effectiveInline,
+    overflow,
+    dropped: effectiveDropped,
+    diagnostics: effectiveDiagnostics,
+    requestedChanges,
+  };
+}
+
+export async function publishReview(
+  octokit: Octokit,
+  ref: PullRef,
+  produced: ProducedReview,
+  logger: Logger,
+  opts?: PublishOptions,
+): Promise<string> {
+  const published = await publishReviewDetailed(
+    octokit,
+    ref,
+    produced,
+    logger,
+    opts,
+  );
+  return published.summaryBody;
 }
 
 function formatDrawerModelSuffix(f: Finding): string {
@@ -1762,6 +1942,21 @@ export async function produceReview(
     }
   }
 
+  let prefetchedResolved = req.prefetchedResolved;
+  if (
+    prefetchedResolved === undefined &&
+    typeof octokit.graphql === "function"
+  ) {
+    try {
+      prefetchedResolved = await listResolvedLoupeFindings(octokit, req.ref);
+    } catch (err) {
+      logger.warn(
+        "Could not preload resolved findings; continuing without prior-discussion context",
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+    }
+  }
+
   return produceReviewCore({
     req,
     pull,
@@ -1773,7 +1968,9 @@ export async function produceReview(
     incremental,
     priorSha,
     cacheKeyPrefix: `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}`,
-    prefetchedResolved: req.prefetchedResolved,
+    prefetchedResolved,
+    gitToken: req.gitToken,
+    pullNumber: req.ref.pull_number,
   });
 }
 
@@ -1881,6 +2078,8 @@ async function produceReviewCore(input: {
   readonly priorSha?: string;
   readonly cacheKeyPrefix: string;
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
+  readonly gitToken?: string;
+  readonly pullNumber?: number;
 }): Promise<ProducedReview> {
   const {
     req,
@@ -1894,6 +2093,8 @@ async function produceReviewCore(input: {
     priorSha,
     cacheKeyPrefix,
     prefetchedResolved,
+    gitToken,
+    pullNumber,
   } = input;
   const runStartMs = Date.now();
   const usageTotals = {
@@ -2001,7 +2202,7 @@ async function produceReviewCore(input: {
     everystateAvailable,
   };
   const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
-  const diffPath = treeMode ? writeDiffFile(scopedFiles, logger) : undefined;
+  let diffPath = treeMode ? writeDiffFile(scopedFiles, logger) : undefined;
   try {
     const scopedCwdPaths = scopedFiles.map((f) => f.path.slice(prefix.length));
     const scopeCacheKey = `${harnessCwd}\0${prefix}\0${scopedCwdPaths.join("\0")}`;
@@ -2186,10 +2387,18 @@ async function produceReviewCore(input: {
       callSiteDataPromise,
       formalSpecsPromise,
       runVerifyCmd && req.verifyCommand
-        ? runTypeCheck(harnessCwd, req.verifyCommand, scopedCwdPaths, logger)
+        ? runTypeCheck(
+            harnessCwd,
+            req.verifyCommand,
+            scopedCwdPaths,
+            logger,
+            req.runCache?.typeChecks,
+          )
         : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
       treeMode
-        ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger)
+        ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger, {
+            cache: req.runCache?.everystateRuns,
+          })
         : Promise.resolve(undefined),
       hotspotsPromise,
       hotspotsDataPromise,
@@ -2242,6 +2451,10 @@ async function produceReviewCore(input: {
             priorSha,
             pull.headSha,
             focusPaths,
+            {
+              ...(gitToken ? { token: gitToken } : {}),
+              ...(pullNumber !== undefined ? { pullNumber } : {}),
+            },
           )
         : undefined;
     const commonPrompt = {
@@ -2606,18 +2819,25 @@ async function produceReviewCore(input: {
         ? filteredInline.map((f) => ({ ...f, model: actualModel }))
         : filteredInline;
       const rawDropped: Note[] = [...validated.dropped, ...salvaged];
+      const filteredDropped = rawDropped.filter((n) => keep.has(n.severity));
+      counts.profileDropped += rawDropped.length - filteredDropped.length;
       const stampedDropped = actualModel
-        ? rawDropped.map((n) => ({ ...n, model: actualModel }))
-        : rawDropped;
-      const stampedReview: ReviewOutput = actualModel
-        ? {
-            ...parsed.review,
-            concerns: parsed.review.concerns.map((c) => ({
+        ? filteredDropped.map((n) => ({ ...n, model: actualModel }))
+        : filteredDropped;
+      const filteredConcerns = parsed.review.concerns.filter((c) =>
+        keep.has(c.severity),
+      );
+      counts.profileDropped +=
+        parsed.review.concerns.length - filteredConcerns.length;
+      const stampedReview: ReviewOutput = {
+        ...parsed.review,
+        concerns: actualModel
+          ? filteredConcerns.map((c) => ({
               ...c,
               model: actualModel,
-            })),
-          }
-        : parsed.review;
+            }))
+          : filteredConcerns,
+      };
       return {
         inline: stampedInline,
         review: stampedReview,
@@ -2796,31 +3016,41 @@ async function produceReviewCore(input: {
 
     // Filter findings already resolved by a human BEFORE running the
     // verification pass so we never spend a second-opinion model call on a
-    // finding that will immediately be dropped at publish time.
+    // finding that will immediately be dropped at publish time. Apply the same
+    // fingerprinted dismissal check to uncertain (minority) and dropped notes so
+    // dismissed findings never leak into "Lower-confidence findings" or off-diff
+    // notes.
+    let preVerifyDismissedFindings: Finding[] = [];
     if (
       prefetchedResolved &&
       prefetchedResolved.length > 0 &&
-      inline.length > 0
+      (inline.length > 0 || uncertain.length > 0 || dropped.length > 0)
     ) {
-      const hasFingerprintedDismissal = prefetchedResolved.some((r) =>
-        Boolean(r.fingerprint),
-      );
       const fpFileCache = new Map<string, string | undefined>();
-      const remaining = inline.filter((f) => {
-        const fingerprint = hasFingerprintedDismissal
-          ? fingerprintForDismissal(
-              f,
-              checkoutValid ? req.workdir : undefined,
-              scopedFiles,
-              fpFileCache,
-            )
-          : undefined;
-        return !isDismissedFinding(
-          fingerprint ? { ...f, fingerprint } : f,
-          prefetchedResolved,
-        );
-      });
-      preVerifyDismissed = inline.length - remaining.length;
+      const dismissalCtx = {
+        ...(checkoutValid ? { workdir: req.workdir } : {}),
+        files: scopedFiles,
+        fileCache: fpFileCache,
+      };
+      const inlineFiltered = filterDismissedItems(
+        inline,
+        prefetchedResolved,
+        dismissalCtx,
+      );
+      const uncertainFiltered = filterDismissedItems(
+        uncertain,
+        prefetchedResolved,
+        dismissalCtx,
+      );
+      const droppedFiltered = filterDismissedItems(
+        dropped,
+        prefetchedResolved,
+        dismissalCtx,
+      );
+      preVerifyDismissed =
+        inlineFiltered.droppedCount +
+        uncertainFiltered.droppedCount +
+        droppedFiltered.droppedCount;
       if (preVerifyDismissed > 0) {
         logger.info(
           "Suppressed already-resolved findings before verification",
@@ -2828,7 +3058,14 @@ async function produceReviewCore(input: {
             dropped: preVerifyDismissed,
           },
         );
-        inline = remaining;
+        preVerifyDismissedFindings = [
+          ...inlineFiltered.dropped,
+          ...uncertainFiltered.dropped,
+          ...notesWithLinesAsFindings(droppedFiltered.dropped),
+        ];
+        inline = [...inlineFiltered.kept];
+        uncertain = [...uncertainFiltered.kept];
+        dropped = [...droppedFiltered.kept];
       }
     }
 
@@ -2921,7 +3158,7 @@ async function produceReviewCore(input: {
       const authorVoters = new Set(authorVotersInput);
       const authorModels = new Set(
         [...authorVoters].map((m) =>
-          normalizeModelId(m.includes("@") ? m.slice(0, m.indexOf("@")) : m),
+          normalizeModelId(splitModelVoterSuffix(m).base),
         ),
       );
       const authorFamilies = new Set([...authorModels].map(modelFamily));
@@ -2975,87 +3212,164 @@ async function produceReviewCore(input: {
 
     // Verification pass: a second opinion that drops false positives and
     // calibrates over-inflated severities. Runs after both a single-model
-    // review and an ensemble merge.
+    // review and an ensemble merge. Majority verification and ensemble minority
+    // verification run concurrently via Promise.all to halve wall-clock latency.
+    const shouldVerifyMajority =
+      req.verify !== false && (inline.length > 0 || review.concerns.length > 0);
+    const minorityCandidateIndices: number[] = [];
+    if (ensembleLegs && req.verify !== false && uncertain.length > 0) {
+      uncertain.forEach((f, idx) => {
+        if (f.severity !== "blocker" && f.severity !== "warning") return;
+        minorityCandidateIndices.push(idx);
+      });
+    }
+    const shouldVerifyMinority = minorityCandidateIndices.length > 0;
+
     if (
-      req.verify !== false &&
-      (inline.length > 0 || review.concerns.length > 0)
+      (shouldVerifyMajority || shouldVerifyMinority) &&
+      hasCheckout &&
+      !diffPath
     ) {
-      const majorityGroups = new Map<
-        string,
-        {
-          target: EnsembleVerifierTarget;
-          findingIndices: number[];
-          concernIndices: number[];
-        }
-      >();
-      const addToMajorityGroup = (
-        target: EnsembleVerifierTarget,
-        findingIdx?: number,
-        concernIdx?: number,
-      ): void => {
-        let group = majorityGroups.get(target.key);
-        if (!group) {
-          group = { target, findingIndices: [], concernIndices: [] };
-          majorityGroups.set(target.key, group);
-        }
-        if (findingIdx !== undefined) group.findingIndices.push(findingIdx);
-        if (concernIdx !== undefined) group.concernIndices.push(concernIdx);
-      };
+      diffPath = writeDiffFile(scopedFiles, logger);
+    }
 
-      inline.forEach((f, idx) => {
-        const target = pickNonAuthorVerifier(findingAuthorVoters(f), true);
-        addToMajorityGroup(target, idx, undefined);
-      });
-      review.concerns.forEach((c, idx) => {
-        const concernAuthors = c.model ? [normalizeModelId(c.model)] : [];
-        const target = pickNonAuthorVerifier(concernAuthors, true);
-        addToMajorityGroup(target, undefined, idx);
-      });
+    const effectiveVerifyOpts =
+      diffPath !== baseVerifyOpts.diffPath
+        ? { ...baseVerifyOpts, diffPath }
+        : baseVerifyOpts;
 
-      const multiGroup = majorityGroups.size > 1;
-      const groupOutcomes = await Promise.all(
-        [...majorityGroups.values()].map(
-          async ({ target, findingIndices, concernIndices }) => {
-            const batchFindings = findingIndices
-              .map((i) => inline[i])
-              .filter((f): f is Finding => f !== undefined);
-            const batchConcerns = concernIndices
-              .map((i) => review.concerns[i])
-              .filter((c): c is Concern => c !== undefined);
-            const v = await verifyInline(
-              req,
-              cacheKeyPrefix,
-              files,
-              batchFindings,
-              batchConcerns,
-              harnessCwd,
-              hasCheckout,
-              {
-                ...baseVerifyOpts,
-                ...(target !== defaultVerifier
-                  ? {
-                      harness: target.harness,
-                      harnessEnv: target.harnessEnv,
-                      model: target.model,
-                      reasoning: target.reasoning,
-                      maxTurns: target.maxTurns,
-                    }
-                  : {}),
-                ...(multiGroup
-                  ? { cacheSuffix: `majority/${target.harness.name}` }
-                  : {}),
+    const majorityPromise = shouldVerifyMajority
+      ? (() => {
+          const majorityGroups = new Map<
+            string,
+            {
+              target: EnsembleVerifierTarget;
+              findingIndices: number[];
+              concernIndices: number[];
+            }
+          >();
+          const addToMajorityGroup = (
+            target: EnsembleVerifierTarget,
+            findingIdx?: number,
+            concernIdx?: number,
+          ): void => {
+            let group = majorityGroups.get(target.key);
+            if (!group) {
+              group = { target, findingIndices: [], concernIndices: [] };
+              majorityGroups.set(target.key, group);
+            }
+            if (findingIdx !== undefined) group.findingIndices.push(findingIdx);
+            if (concernIdx !== undefined) group.concernIndices.push(concernIdx);
+          };
+
+          inline.forEach((f, idx) => {
+            const target = pickNonAuthorVerifier(findingAuthorVoters(f), true);
+            addToMajorityGroup(target, idx, undefined);
+          });
+          review.concerns.forEach((c, idx) => {
+            const concernAuthors = c.model ? [normalizeModelId(c.model)] : [];
+            const target = pickNonAuthorVerifier(concernAuthors, true);
+            addToMajorityGroup(target, undefined, idx);
+          });
+
+          const multiGroup = majorityGroups.size > 1;
+          return Promise.all(
+            [...majorityGroups.values()].map(
+              async ({ target, findingIndices, concernIndices }) => {
+                const batchFindings = findingIndices
+                  .map((i) => inline[i])
+                  .filter((f): f is Finding => f !== undefined);
+                const batchConcerns = concernIndices
+                  .map((i) => review.concerns[i])
+                  .filter((c): c is Concern => c !== undefined);
+                const v = await verifyInline(
+                  req,
+                  cacheKeyPrefix,
+                  files,
+                  batchFindings,
+                  batchConcerns,
+                  harnessCwd,
+                  hasCheckout,
+                  {
+                    ...effectiveVerifyOpts,
+                    ...(target !== defaultVerifier
+                      ? {
+                          harness: target.harness,
+                          harnessEnv: target.harnessEnv,
+                          model: target.model,
+                          reasoning: target.reasoning,
+                          maxTurns: target.maxTurns,
+                        }
+                      : {}),
+                    ...(multiGroup
+                      ? { cacheSuffix: `majority/${target.harness.name}` }
+                      : {}),
+                  },
+                );
+                return { findingIndices, concernIndices, v };
               },
-            );
-            return { findingIndices, concernIndices, v };
-          },
-        ),
-      );
+            ),
+          );
+        })()
+      : Promise.resolve(undefined);
 
+    const minorityPromise = shouldVerifyMinority
+      ? (() => {
+          const groups = new Map<
+            string,
+            { target: EnsembleVerifierTarget; indices: number[] }
+          >();
+          for (const uncertainIdx of minorityCandidateIndices) {
+            const finding = uncertain[uncertainIdx];
+            if (!finding) continue;
+            const target = pickNonAuthorVerifier(
+              findingAuthorVoters(finding),
+              false,
+            );
+            const group = groups.get(target.key);
+            if (group) group.indices.push(uncertainIdx);
+            else groups.set(target.key, { target, indices: [uncertainIdx] });
+          }
+          return Promise.all(
+            [...groups.values()].map(async ({ target, indices }) => {
+              const batchFindings = indices
+                .map((i) => uncertain[i])
+                .filter((f): f is Finding => f !== undefined);
+              const mv = await verifyInline(
+                req,
+                cacheKeyPrefix,
+                files,
+                batchFindings,
+                [],
+                harnessCwd,
+                hasCheckout,
+                {
+                  ...effectiveVerifyOpts,
+                  harness: target.harness,
+                  harnessEnv: target.harnessEnv,
+                  model: target.model,
+                  reasoning: target.reasoning,
+                  maxTurns: target.maxTurns,
+                  cacheSuffix: `minority/${target.harness.name}`,
+                },
+              );
+              return { indices, mv };
+            }),
+          );
+        })()
+      : Promise.resolve(undefined);
+
+    const [majorityOutcomes, minorityOutcomes] = await Promise.all([
+      majorityPromise,
+      minorityPromise,
+    ]);
+
+    if (majorityOutcomes) {
       const keptFindingsByIdx = new Map<number, Finding>();
       const keptConcernsByIdx = new Map<number, Concern>();
       let anyCalibratedConcerns = false;
 
-      for (const { findingIndices, concernIndices, v } of groupOutcomes) {
+      for (const { findingIndices, concernIndices, v } of majorityOutcomes) {
         verify = mergeVerifyStatus(verify, v.status);
         recordVerifyAttribution(
           v.verifyModels.length > 0
@@ -3092,145 +3406,175 @@ async function produceReviewCore(input: {
         keptInline.length +
         (review.concerns.length - keptConcerns.length);
       // Re-apply the noise profile in case the verifier calibrated a finding
-      // down below this reviewer's minimum severity (e.g. warning -> nit under chill).
+      // or concern down below this reviewer's minimum severity (e.g. warning -> nit under chill).
       const afterProfile = keptInline.filter((f) => keep.has(f.severity));
       counts.profileDropped += keptInline.length - afterProfile.length;
       inline = afterProfile;
+      const afterProfileConcerns = keptConcerns.filter((c) =>
+        keep.has(c.severity),
+      );
+      counts.profileDropped +=
+        keptConcerns.length - afterProfileConcerns.length;
       if (
-        keptConcerns.length !== review.concerns.length ||
+        afterProfileConcerns.length !== review.concerns.length ||
         anyCalibratedConcerns
       ) {
-        review = { ...review, concerns: keptConcerns };
+        review = { ...review, concerns: afterProfileConcerns };
       }
     }
 
-    // Verified high-severity minority promotion: in ensemble mode, verify
-    // blocker/warning findings that landed in `uncertain`. Promote ONLY on an
-    // explicit positive verdict (`real: true` from a valid verification pass),
-    // never on failed/invalid/skipped/missing verdicts. Explicitly refuted
-    // minority findings (`real: false`) are dropped from `uncertain` too.
-    if (ensembleLegs && req.verify !== false && uncertain.length > 0) {
-      const candidateIndices: number[] = [];
-      uncertain.forEach((f, idx) => {
-        if (f.severity !== "blocker" && f.severity !== "warning") return;
-        if (
-          prefetchedResolved &&
-          prefetchedResolved.length > 0 &&
-          isDismissedFinding(f, prefetchedResolved)
-        ) {
-          return;
-        }
-        candidateIndices.push(idx);
-      });
+    // Verified high-severity minority promotion: promote ONLY on an explicit
+    // positive verdict (`real: true` from a valid verification pass), never on
+    // failed/invalid/skipped/missing verdicts. Explicitly refuted minority
+    // findings (`real: false`) are dropped from `uncertain` too.
+    let totalMinorityDeduped = 0;
+    if (minorityOutcomes) {
+      const promoted: Finding[] = [];
+      const mergedInline = [...inline];
+      const removedFromUncertain = new Set<number>();
 
-      if (candidateIndices.length > 0) {
-        const groups = new Map<
-          string,
-          { target: EnsembleVerifierTarget; indices: number[] }
-        >();
-        for (const uncertainIdx of candidateIndices) {
-          const finding = uncertain[uncertainIdx];
-          if (!finding) continue;
-          const target = pickNonAuthorVerifier(
-            findingAuthorVoters(finding),
-            false,
-          );
-          const group = groups.get(target.key);
-          if (group) group.indices.push(uncertainIdx);
-          else groups.set(target.key, { target, indices: [uncertainIdx] });
-        }
+      const mergePromotedIntoExisting = (
+        existing: Finding,
+        candidate: Finding,
+      ): Finding => {
+        const mergedConsensus = mergeConsensus([existing, candidate]);
+        const upgradeSeverity =
+          severityRank(candidate.severity) < severityRank(existing.severity);
+        const adoptSuggestion =
+          existing.suggestion === undefined &&
+          candidate.suggestion !== undefined &&
+          candidate.path === existing.path &&
+          candidate.line === existing.line &&
+          (existing.startLine === undefined ||
+            candidate.startLine === existing.startLine);
+        return {
+          ...existing,
+          ...(upgradeSeverity ? { severity: candidate.severity } : {}),
+          ...(!existing.title && candidate.title
+            ? { title: candidate.title }
+            : {}),
+          ...(upgradeSeverity
+            ? { verifiedBy: candidate.verifiedBy ?? existing.verifiedBy }
+            : !existing.verifiedBy && candidate.verifiedBy
+              ? { verifiedBy: candidate.verifiedBy }
+              : {}),
+          ...(!existing.proof && candidate.proof
+            ? { proof: candidate.proof }
+            : {}),
+          ...(adoptSuggestion
+            ? {
+                suggestion: candidate.suggestion,
+                ...(candidate.startLine !== undefined
+                  ? { startLine: candidate.startLine }
+                  : {}),
+              }
+            : {}),
+          ...(mergedConsensus ? { consensus: mergedConsensus } : {}),
+        };
+      };
 
-        const promoted: Finding[] = [];
-        const removedFromUncertain = new Set<number>();
-
-        const groupOutcomes = await Promise.all(
-          [...groups.values()].map(async ({ target, indices }) => {
-            const batchFindings = indices
-              .map((i) => uncertain[i])
-              .filter((f): f is Finding => f !== undefined);
-            const mv = await verifyInline(
-              req,
-              cacheKeyPrefix,
-              files,
-              batchFindings,
-              [],
-              harnessCwd,
-              hasCheckout,
-              {
-                ...baseVerifyOpts,
-                harness: target.harness,
-                harnessEnv: target.harnessEnv,
-                model: target.model,
-                reasoning: target.reasoning,
-                maxTurns: target.maxTurns,
-                cacheSuffix: `minority/${target.harness.name}`,
-              },
-            );
-            return { indices, mv };
-          }),
+      for (const { indices, mv } of minorityOutcomes) {
+        verify = mergeVerifyStatus(verify, mv.status);
+        recordVerifyAttribution(
+          mv.verifyModels.length > 0
+            ? mv.verifyModels
+            : mv.verifyModel
+              ? [mv.verifyModel]
+              : [],
+          mv.verifyHarness,
         );
 
-        for (const { indices, mv } of groupOutcomes) {
-          verify = mergeVerifyStatus(verify, mv.status);
-          recordVerifyAttribution(
-            mv.verifyModels.length > 0
-              ? mv.verifyModels
-              : mv.verifyModel
-                ? [mv.verifyModel]
-                : [],
-            mv.verifyHarness,
-          );
-
-          indices.forEach((uncertainIdx, localIdx) => {
-            if (mv.confirmedIds.has(localIdx)) {
-              const calibrated = mv.keptByIdx.get(localIdx);
-              if (!calibrated) return;
-              if (!keep.has(calibrated.severity)) {
-                removedFromUncertain.add(uncertainIdx);
-                counts.profileDropped++;
-                return;
-              }
-              // Only promote a verified minority finding inline when its
-              // calibrated severity remains blocker or warning; if downgraded
-              // to nit, keep the calibrated finding in uncertain.
-              if (
-                calibrated.severity !== "blocker" &&
-                calibrated.severity !== "warning"
-              ) {
-                uncertain[uncertainIdx] = calibrated;
-                return;
-              }
+        indices.forEach((uncertainIdx, localIdx) => {
+          if (mv.confirmedIds.has(localIdx)) {
+            const calibrated = mv.keptByIdx.get(localIdx);
+            if (!calibrated) return;
+            if (!keep.has(calibrated.severity)) {
               removedFromUncertain.add(uncertainIdx);
-              const baseConsensus = calibrated.consensus ?? {
-                agreedModels: [],
-                panelModels: [],
-                agreement: 0,
-              };
-              const verifiedBy = calibrated.verifiedBy ?? mv.verifyModel;
-              promoted.push({
-                ...calibrated,
-                ...(verifiedBy ? { verifiedBy } : {}),
-                consensus: {
-                  ...baseConsensus,
-                  verifiedMinority: true,
-                },
-              });
-            } else if (mv.rejectedIds.has(localIdx)) {
-              removedFromUncertain.add(uncertainIdx);
-              verifyDropped++;
+              counts.profileDropped++;
+              return;
             }
-          });
-        }
+            // Only promote a verified minority finding inline when its
+            // calibrated severity remains blocker or warning; if downgraded
+            // to nit, keep the calibrated finding in uncertain.
+            if (
+              calibrated.severity !== "blocker" &&
+              calibrated.severity !== "warning"
+            ) {
+              uncertain[uncertainIdx] = calibrated;
+              return;
+            }
+            removedFromUncertain.add(uncertainIdx);
+            const baseConsensus = calibrated.consensus ?? {
+              agreedModels: [],
+              panelModels: [],
+              agreement: 0,
+            };
+            const verifiedBy = calibrated.verifiedBy ?? mv.verifyModel;
+            const candidate: Finding = {
+              ...calibrated,
+              ...(verifiedBy ? { verifiedBy } : {}),
+              consensus: {
+                ...baseConsensus,
+                verifiedMinority: true,
+              },
+            };
+            const inlineMatchIdx = mergedInline.findIndex((existing) =>
+              isStrictDuplicateFinding(
+                existing,
+                candidate,
+                DEDUPE_TIGHT_PROXIMITY,
+              ),
+            );
+            if (inlineMatchIdx >= 0) {
+              const existing = mergedInline[inlineMatchIdx];
+              if (existing) {
+                mergedInline[inlineMatchIdx] = mergePromotedIntoExisting(
+                  existing,
+                  candidate,
+                );
+              }
+              totalMinorityDeduped++;
+              return;
+            }
+            const promotedMatchIdx = promoted.findIndex((existing) =>
+              isStrictDuplicateFinding(
+                existing,
+                candidate,
+                DEDUPE_TIGHT_PROXIMITY,
+              ),
+            );
+            if (promotedMatchIdx >= 0) {
+              const existing = promoted[promotedMatchIdx];
+              if (existing) {
+                promoted[promotedMatchIdx] = mergePromotedIntoExisting(
+                  existing,
+                  candidate,
+                );
+              }
+              totalMinorityDeduped++;
+              return;
+            }
+            promoted.push(candidate);
+          } else if (mv.rejectedIds.has(localIdx)) {
+            removedFromUncertain.add(uncertainIdx);
+            verifyDropped++;
+          }
+        });
+      }
 
-        if (promoted.length > 0 || removedFromUncertain.size > 0) {
-          inline = [...inline, ...promoted];
-          uncertain = uncertain.filter((_, i) => !removedFromUncertain.has(i));
-          logger.info("Minority verification complete", {
-            candidates: candidateIndices.length,
-            promoted: promoted.length,
-            removedFromUncertain: removedFromUncertain.size,
-          });
-        }
+      if (
+        promoted.length > 0 ||
+        totalMinorityDeduped > 0 ||
+        removedFromUncertain.size > 0
+      ) {
+        inline = [...mergedInline, ...promoted];
+        uncertain = uncertain.filter((_, i) => !removedFromUncertain.has(i));
+        logger.info("Minority verification complete", {
+          candidates: minorityCandidateIndices.length,
+          promoted: promoted.length,
+          deduped: totalMinorityDeduped,
+          removedFromUncertain: removedFromUncertain.size,
+        });
       }
     }
 
@@ -3264,6 +3608,9 @@ async function produceReviewCore(input: {
       dismissedDropped: preVerifyDismissed,
       ...(typeCheck.status === "ran" ? { typeCheck: "ran" as const } : {}),
       crossReviewerDropped: 0,
+      ...(totalMinorityDeduped > 0
+        ? { minorityDeduped: totalMinorityDeduped }
+        : {}),
       offDiff: dropped.length,
       cappedDropped: 0,
       salvagedFindings: counts.salvagedFindings,
@@ -3319,6 +3666,12 @@ async function produceReviewCore(input: {
       ...(rawHotspots.length > 0 ? { hotspots: rawHotspots } : {}),
       ...(blastRadius ? { blastRadius } : {}),
       ...(checkoutValid ? { workdir: req.workdir } : {}),
+      ...(prefetchedResolved !== undefined
+        ? { resolvedThreads: prefetchedResolved }
+        : {}),
+      ...(preVerifyDismissedFindings.length > 0
+        ? { dismissedFindings: preVerifyDismissedFindings }
+        : {}),
     };
 
     logger.info("Review produced", {
@@ -3391,7 +3744,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     return { ...result, skipped: { reason: publishable.reason } };
   }
 
-  const summaryBody = await publishReview(
+  const published = await publishReviewDetailed(
     req.octokit,
     req.ref,
     produced,
@@ -3400,16 +3753,29 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
       priorComments: req.priorComments,
       deferSummary: req.deferSummary,
       prefetchedResolved: req.prefetchedResolved,
+      gitToken: req.gitToken,
     },
   );
   logger.info("Posted review", {
     reviewer: req.reviewerName ?? "default",
-    inline: produced.inline.length,
-    dropped: produced.dropped.length,
-    diagnostics: produced.diagnostics,
+    inline: published.inline.length,
+    dropped: published.dropped.length,
+    diagnostics: published.diagnostics,
   });
 
-  return { ...result, summaryBody, reviewedHeadSha: produced.headSha };
+  return {
+    ...result,
+    inlineCount: published.inline.length,
+    droppedCount: published.dropped.length,
+    requestedChanges: published.requestedChanges,
+    summary: produced.review.summary,
+    inline: published.inline,
+    overflow: published.overflow,
+    dropped: published.dropped,
+    diagnostics: published.diagnostics,
+    summaryBody: published.summaryBody,
+    reviewedHeadSha: produced.headSha,
+  };
 }
 
 /** Downgrade-only severity calibration: the verifier can lower an inflated
@@ -3422,32 +3788,6 @@ export function calibrateSeverity(
     return suggested;
   }
   return original;
-}
-
-function extractLastJsonObject(text: string): string | undefined {
-  let depth = 0;
-  let start = -1;
-  let inString = false;
-  let escaped = false;
-  let last: string | undefined;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === "{") {
-      if (depth === 0) start = i;
-      depth++;
-    } else if (ch === "}") {
-      depth--;
-      if (depth === 0 && start !== -1) last = text.slice(start, i + 1);
-    }
-  }
-  return last;
 }
 
 /**
@@ -3479,7 +3819,9 @@ function parseShardVerification(
     }
   }
 
-  const candidate = extractLastJsonObject(stdout);
+  const candidate =
+    extractLastJsonObject(stdout, hasVerdictsShape) ??
+    extractLastJsonObject(stdout);
   if (!candidate) return { valid: false, reasons: ["no JSON object"] };
   let parsed: unknown;
   try {

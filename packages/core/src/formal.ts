@@ -326,20 +326,26 @@ function summarizeEverystateOutput(
   return `exit ${exit ?? "err"}${statesLine ? ` (${statesLine})` : ""}:\n  ${summary}`;
 }
 
-const everystateRunCache = new Map<string, Promise<string | undefined>>();
+const inFlightEverystateRuns = new Map<string, Promise<string | undefined>>();
 
 /**
  * When the PR itself edits `.tla` or `.cfg` files and `everystate` is installed,
  * run `everystate` on the touched spec configs and return a compact ground-truth
  * report. Purely read-only static model checking (everystate executes TLA+ in a
  * sandboxed Rust evaluator with no shell/FS execution from specs). Memoized
- * per checkout + touched spec set so concurrent reviewers share one run.
+ * per run via `opts.cache` (or in-flight only when omitted) so concurrent
+ * reviewers share one run without leaking stale results across commits or
+ * caching timed-out/failed runs.
  */
 export function runEverystateOnChangedSpecs(
   cwd: string,
   changedPaths: readonly string[],
   logger: Logger,
-  opts: { timeoutMs?: number; maxConfigs?: number } = {},
+  opts: {
+    timeoutMs?: number;
+    maxConfigs?: number;
+    cache?: Map<string, Promise<string | undefined>>;
+  } = {},
 ): Promise<string | undefined> {
   const touchedSpecs = changedPaths
     .filter((p) => p.endsWith(".tla") || p.endsWith(".cfg"))
@@ -348,10 +354,33 @@ export function runEverystateOnChangedSpecs(
     return Promise.resolve(undefined);
   }
   const cacheKey = `${cwd}\0${touchedSpecs.join("\0")}\0${opts.timeoutMs ?? DEFAULT_SPEC_TIMEOUT_MS}\0${opts.maxConfigs ?? DEFAULT_MAX_CONFIGS}`;
-  const cached = everystateRunCache.get(cacheKey);
-  if (cached) return cached;
-  const pending = runEverystateUncached(cwd, touchedSpecs, logger, opts);
-  everystateRunCache.set(cacheKey, pending);
+  if (opts.cache) {
+    const cached = opts.cache.get(cacheKey);
+    if (cached) return cached;
+    const cache = opts.cache;
+    const rawPending = runEverystateUncached(cwd, touchedSpecs, logger, opts);
+    const pending = rawPending.then((res) => {
+      if (res.report === undefined || !res.cacheable) {
+        if (cache.get(cacheKey) === pending) cache.delete(cacheKey);
+      }
+      return res.report;
+    });
+    cache.set(cacheKey, pending);
+    pending.catch(() => {
+      if (cache.get(cacheKey) === pending) cache.delete(cacheKey);
+    });
+    return pending;
+  }
+  const existing = inFlightEverystateRuns.get(cacheKey);
+  if (existing) return existing;
+  const pending = runEverystateUncached(cwd, touchedSpecs, logger, opts)
+    .then((res) => res.report)
+    .finally(() => {
+      if (inFlightEverystateRuns.get(cacheKey) === pending) {
+        inFlightEverystateRuns.delete(cacheKey);
+      }
+    });
+  inFlightEverystateRuns.set(cacheKey, pending);
   return pending;
 }
 
@@ -360,7 +389,10 @@ async function runEverystateUncached(
   touchedSpecs: readonly string[],
   logger: Logger,
   opts: { timeoutMs?: number; maxConfigs?: number },
-): Promise<string | undefined> {
+): Promise<{
+  readonly report: string | undefined;
+  readonly cacheable: boolean;
+}> {
   const pairs: { dir: string; tla: string; cfg: string }[] = [];
   const seen = new Set<string>();
   const addPair = (dir: string, tla: string, cfg: string): void => {
@@ -423,7 +455,7 @@ async function runEverystateUncached(
   }
 
   const capped = pairs.slice(0, opts.maxConfigs ?? DEFAULT_MAX_CONFIGS);
-  if (capped.length === 0) return undefined;
+  if (capped.length === 0) return { report: undefined, cacheable: false };
 
   const timeoutMs = opts.timeoutMs ?? DEFAULT_SPEC_TIMEOUT_MS;
   const settled = await Promise.all(
@@ -436,13 +468,14 @@ async function runEverystateUncached(
       return {
         label: `${p.dir}/${p.cfg} (${p.tla})`,
         summary: summarizeEverystateOutput(r.out, r.exit, r.timedOut),
+        timedOutOrError: r.timedOut || r.exit === null,
       };
     }),
   );
   const results = settled.filter(
     (item): item is NonNullable<(typeof settled)[number]> => item !== undefined,
   );
-  if (results.length === 0) return undefined;
+  if (results.length === 0) return { report: undefined, cacheable: false };
 
   logger.info("Everystate checked modified TLA+ specs", {
     checked: results.length,
@@ -454,5 +487,6 @@ async function runEverystateUncached(
     ...results.map((r) => `- \`${r.label}\`: ${r.summary}`),
   ].join("\n");
 
-  return body.slice(0, MAX_REPORT_CHARS);
+  const cacheable = results.every((r) => !r.timedOutOrError);
+  return { report: body.slice(0, MAX_REPORT_CHARS), cacheable };
 }

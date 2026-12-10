@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { parseReviewOutput } from "../src/parse";
+import {
+  extractLastJsonObject,
+  hasVerdictsShape,
+  parseReviewOutput,
+  parseVerification,
+} from "../src/parse";
 import { verificationSchema } from "../src/types";
 
 describe("parseReviewOutput — recognizable review", () => {
@@ -190,5 +195,69 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
       false,
     );
     expect(r.salvagedFindings[0]?.title).toBe("Multi- line title");
+  });
+
+  it("extracts valid review and verification JSON despite unmatched quotes, stray braces, and trailing prose objects", () => {
+    const withLeadingNoise = [
+      'Here is my "unclosed quote and stray } brace before the answer:',
+      JSON.stringify({
+        summary: "Clean review after messy prose.",
+        findings: [
+          {
+            path: "src/a.ts",
+            line: 5,
+            severity: "warning",
+            body: "Unchecked error return.",
+          },
+        ],
+        concerns: [],
+        highlights: [],
+      }),
+      'Trailing note with code example: {not: "valid" json} and {"meta":"ignored"}',
+    ].join("\n");
+
+    const parsed = parseReviewOutput(withLeadingNoise);
+    expect(parsed.review.summary).toBe("Clean review after messy prose.");
+    expect(parsed.review.findings).toHaveLength(1);
+    expect(parsed.review.findings[0]?.line).toBe(5);
+
+    const verifyNoise = [
+      'Notes with unmatched " quote and stray }:',
+      JSON.stringify({
+        verdicts: [{ index: 0, real: true, reason: "Verified in source." }],
+      }),
+      'Trailing object {"unrelated": true} and {broken',
+    ].join("\n");
+
+    const verified = parseVerification(verifyNoise, 1);
+    expect(verified.valid).toBe(true);
+    if (verified.valid) {
+      expect(verified.verdicts.get(0)?.real).toBe(true);
+    }
+
+    expect(extractLastJsonObject(verifyNoise, hasVerdictsShape)).toContain(
+      '"verdicts"',
+    );
+    expect(
+      extractLastJsonObject('stray } and " quote then {"a":1} then {"b":2}'),
+    ).toBe('{"b":2}');
+  });
+
+  it("extracts valid JSON objects after a stray quoted opening brace in leading prose without descending into nested objects", () => {
+    const quotedBraceProse =
+      'The parser saw the "{" token earlier in stdout.\n{"summary":"ok","findings":[]}';
+    expect(extractLastJsonObject(quotedBraceProse)).toBe(
+      '{"summary":"ok","findings":[]}',
+    );
+    const parsed = parseReviewOutput(quotedBraceProse);
+    expect(parsed.review.summary).toBe("ok");
+    expect(parsed.review.findings).toEqual([]);
+
+    // Without a predicate, returns the outermost valid object, not an inner child object.
+    const nestedAfterQuotedBrace =
+      'Note the "{" character before output:\n{"outer":{"inner":1}}';
+    expect(extractLastJsonObject(nestedAfterQuotedBrace)).toBe(
+      '{"outer":{"inner":1}}',
+    );
   });
 });

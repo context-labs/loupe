@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import type {
   Finding,
+  Note,
   ProducedReview,
   ReviewDiagnostics,
   ReviewResult,
@@ -85,12 +86,12 @@ const mockProduce = vi.fn(async (input: RunInput): Promise<ProducedReview> => {
       highlights: [],
     },
     inline,
-    uncertain: [],
+    uncertain: uncertainScript[name] ?? [],
     overflow: [],
     ...(input.maxComments !== undefined
       ? { commentCap: input.maxComments }
       : {}),
-    dropped: [],
+    dropped: droppedScript[name] ?? [],
     diagnostics: clean,
     headSha: "b".repeat(40),
     refreshPaths: new Set(["svc/billing.ts"]),
@@ -240,6 +241,8 @@ const f = (
 // Findings each reviewer produces. backend-critical and tests raise the same
 // claim (same file, within 3 lines, different wording) — the issue's pattern.
 let findingsScript: Record<string, Finding[]> = {};
+let uncertainScript: Record<string, Finding[]> = {};
+let droppedScript: Record<string, Note[]> = {};
 let diagnosticsScript: Record<string, Partial<ReviewDiagnostics>> = {};
 
 function baseConfig(
@@ -290,6 +293,10 @@ const logger = {
 logger.child.mockReturnValue(logger);
 
 function reset() {
+  findingsScript = {};
+  uncertainScript = {};
+  droppedScript = {};
+  diagnosticsScript = {};
   producedCalls.length = 0;
   publishCalls.length = 0;
   summaryCalls.length = 0;
@@ -2821,5 +2828,53 @@ describe("streaming upgrade model and consensus threading", () => {
     expect(body).toContain(
       "| **side-effects** | ✅ No issues | — | No remaining issues (1 duplicate covered by another reviewer). |",
     );
+  });
+
+  it("refreshes resolved threads at publish time for minority-only and off-diff-only reviews in batch and streaming modes", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+    for (const streamingPublication of [false, true]) {
+      for (const kind of ["uncertain", "dropped"] as const) {
+        reset();
+        mockPullTitle = `feat: refresh dismissals on ${kind} only`;
+        if (kind === "uncertain") {
+          uncertainScript = {
+            alpha: [
+              f("svc/billing.ts", 20, "warning", "Minority finding only."),
+            ],
+          };
+        } else {
+          droppedScript = {
+            alpha: [
+              {
+                path: "svc/billing.ts",
+                line: 20,
+                severity: "warning",
+                body: "Off-diff note only.",
+              },
+            ],
+          };
+        }
+
+        const cfg: Config = {
+          ...baseConfig(cfgPath, true),
+          streamingPublication,
+        };
+        const outcomes = await runReviews(cfg, logger as any);
+        expect(outcomes.every((o) => o.ok)).toBe(true);
+        // 1 initial pre-review fetch + 1 publish-time refresh for alpha (beta has no items).
+        expect(mockListResolvedLoupeFindings).toHaveBeenCalledTimes(2);
+      }
+
+      // Baseline: when no reviewer has inline, minority, or off-diff items, reuse the initial snapshot.
+      reset();
+      mockPullTitle = "feat: skip publish-time dismissal refresh when empty";
+      const cfg: Config = {
+        ...baseConfig(cfgPath, true),
+        streamingPublication,
+      };
+      const outcomes = await runReviews(cfg, logger as any);
+      expect(outcomes.every((o) => o.ok)).toBe(true);
+      expect(mockListResolvedLoupeFindings).toHaveBeenCalledTimes(1);
+    }
   });
 });

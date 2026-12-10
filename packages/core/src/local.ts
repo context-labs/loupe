@@ -34,7 +34,7 @@ export type LocalDiffContext = {
 };
 
 /** Decode git's C-style double-quoted path escapes (octal UTF-8 and standard escapes). */
-function unquoteGitPath(raw: string): string {
+export function unquoteGitPath(raw: string): string {
   const trimmed = raw.trimEnd();
   if (
     !trimmed.startsWith('"') ||
@@ -102,7 +102,7 @@ function unquoteGitPath(raw: string): string {
   return Buffer.from(bytes).toString("utf8");
 }
 
-function stripDiffPrefix(raw: string, prefix: "a/" | "b/"): string {
+export function stripDiffPrefix(raw: string, prefix: "a/" | "b/"): string {
   // Strip optional tab-separated timestamp outside quotes if present.
   const withoutTab = raw.startsWith('"') ? raw : (raw.split("\t")[0] ?? raw);
   const unquoted = unquoteGitPath(withoutTab);

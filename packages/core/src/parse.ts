@@ -97,54 +97,24 @@ export function parseReviewOutput(stdout: string): ParsedReview {
         "LOG_LEVEL=debug to see the harness stdout/stderr.",
     );
   }
-  // Prefer the last balanced {...}; if none closes (truncated output), fall back
-  // to everything from the first "{" so jsonrepair can complete it.
+  // Prefer the last balanced {...} matching a recognizable review object; if
+  // none matches and an unclosed tail exists (truncated output), repair that
+  // tail; otherwise fall back to the last balanced object or first "{" so the
+  // error message surfaces what the harness actually emitted.
   const start = stdout.indexOf("{");
   if (start === -1) {
     throw new Error(
       `No JSON object found in harness output:\n${stdout.slice(0, 1000)}`,
     );
   }
-  const candidate = extractLastJsonObject(stdout) ?? stdout.slice(start);
+  const { unclosedTail } = scanJsonObjects(stdout);
+  const candidate =
+    extractLastJsonObject(stdout, isReviewShape) ??
+    unclosedTail ??
+    extractLastJsonObject(stdout) ??
+    stdout.slice(start);
   const parsed: unknown = parseLenient(candidate);
-  const shape = parsed as {
-    summary?: unknown;
-    findings?: unknown;
-    concerns?: unknown;
-    highlights?: unknown;
-    checked?: unknown;
-    diagram?: unknown;
-  } | null;
-  const isArrayOrAbsent = (v: unknown): boolean =>
-    v === undefined || v === null || Array.isArray(v);
-  // "Recognizable review" = an object carrying at least one review key. A model
-  // that has nothing to report may emit a minimal object (e.g.
-  // `{"highlights":[],"diagram":""}` or `{"checked":["..."]}`) with no
-  // `summary` — that is an empty clean review, not a failure (schema defaults
-  // summary to "" and the arrays to []). Unrelated JSON like
-  // `{"status":"done"}` or `{"checked":true}` carries no valid review shape
-  // and still fails.
-  const reviewKeys = [
-    "summary",
-    "findings",
-    "concerns",
-    "highlights",
-    "checked",
-    "diagram",
-  ];
-  const hasReviewKey =
-    typeof shape === "object" &&
-    shape !== null &&
-    reviewKeys.some((k) => k in shape);
-  if (
-    !hasReviewKey ||
-    (shape?.summary !== undefined &&
-      shape.summary !== null &&
-      typeof shape.summary !== "string") ||
-    !isArrayOrAbsent(shape?.findings) ||
-    !isArrayOrAbsent(shape?.concerns) ||
-    !isArrayOrAbsent(shape?.checked)
-  ) {
+  if (!isReviewShape(parsed)) {
     throw new Error(
       `Harness output is not a review (expected an object with a "summary"/"findings"/"concerns"/"highlights"/"checked"/"diagram" key; "summary" a string and "findings"/"concerns"/"checked" arrays when present):\n${candidate.slice(0, 1000)}`,
     );
@@ -245,7 +215,9 @@ export function parseVerification(
   stdout: string,
   expectedCount: number,
 ): VerificationResult {
-  const candidate = extractLastJsonObject(stdout);
+  const candidate =
+    extractLastJsonObject(stdout, hasVerdictsShape) ??
+    extractLastJsonObject(stdout);
   if (!candidate) return { valid: false, reasons: ["no JSON object"] };
   let parsed: unknown;
   try {
@@ -258,12 +230,7 @@ export function parseVerification(
       ],
     };
   }
-  const hasVerdictsArray =
-    typeof parsed === "object" &&
-    parsed !== null &&
-    "verdicts" in parsed &&
-    Array.isArray((parsed as { verdicts?: unknown }).verdicts);
-  if (!hasVerdictsArray) {
+  if (!hasVerdictsShape(parsed)) {
     return { valid: false, reasons: ["schema mismatch"] };
   }
   const result = verificationSchema.safeParse(parsed);
@@ -300,13 +267,72 @@ export function parseVerification(
     : { valid: true, verdicts };
 }
 
-/** Scan for the last top-level {...} by brace-depth, ignoring string contents. */
-function extractLastJsonObject(text: string): string | undefined {
+const REVIEW_KEYS = [
+  "summary",
+  "findings",
+  "concerns",
+  "highlights",
+  "checked",
+  "diagram",
+] as const;
+
+function isArrayOrAbsent(v: unknown): boolean {
+  return v === undefined || v === null || Array.isArray(v);
+}
+
+/**
+ * Recognizable review object: carries at least one review key, with string
+ * `summary` and array `findings`/`concerns`/`checked` when present.
+ */
+function isReviewShape(parsed: unknown): boolean {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return false;
+  }
+  const shape = parsed as {
+    summary?: unknown;
+    findings?: unknown;
+    concerns?: unknown;
+    highlights?: unknown;
+    checked?: unknown;
+    diagram?: unknown;
+  };
+  return (
+    REVIEW_KEYS.some((k) => k in shape) &&
+    (shape.summary === undefined ||
+      shape.summary === null ||
+      typeof shape.summary === "string") &&
+    isArrayOrAbsent(shape.findings) &&
+    isArrayOrAbsent(shape.concerns) &&
+    isArrayOrAbsent(shape.checked)
+  );
+}
+
+/** True when `parsed` is an object carrying a `verdicts` array. */
+export function hasVerdictsShape(parsed: unknown): boolean {
+  return (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    "verdicts" in parsed &&
+    Array.isArray((parsed as { verdicts?: unknown }).verdicts)
+  );
+}
+
+/**
+ * Collect all balanced top-level `{...}` spans plus any trailing unclosed `{`
+ * tail. String tracking is active only inside an object (`depth > 0`) and stray
+ * `}` at `depth === 0` are ignored so leading prose with unmatched quotes or
+ * closing braces cannot corrupt scanning.
+ */
+function scanJsonObjects(text: string): {
+  readonly spans: readonly string[];
+  readonly unclosedTail?: string;
+} {
+  const spans: string[] = [];
   let depth = 0;
   let start = -1;
   let inString = false;
   let escaped = false;
-  let last: string | undefined;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (inString) {
@@ -315,14 +341,135 @@ function extractLastJsonObject(text: string): string | undefined {
       else if (ch === '"') inString = false;
       continue;
     }
-    if (ch === '"') inString = true;
-    else if (ch === "{") {
+    if (ch === "{") {
       if (depth === 0) start = i;
       depth++;
     } else if (ch === "}") {
+      if (depth === 0) continue;
       depth--;
-      if (depth === 0 && start !== -1) last = text.slice(start, i + 1);
+      if (depth === 0 && start !== -1) {
+        spans.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    } else if (ch === '"' && depth > 0) {
+      inString = true;
     }
   }
-  return last;
+  const unclosedTail =
+    depth > 0 && start !== -1 ? text.slice(start) : undefined;
+  return unclosedTail !== undefined ? { spans, unclosedTail } : { spans };
+}
+
+/**
+ * Find the matching closing `}` for an opening `{` at `start`, tracking JSON
+ * string literals and escape sequences from `start`. Returns `-1` when
+ * unclosed or when `maxChars` is exceeded.
+ */
+function findBalancedJsonEnd(
+  text: string,
+  start: number,
+  maxChars: number,
+): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  const limit = Math.min(text.length, start + maxChars);
+  for (let i = start; i < limit; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    } else if (ch === '"') {
+      inString = true;
+    }
+  }
+  return -1;
+}
+
+const MAX_FALLBACK_SCAN_CHARS = 2_000_000;
+
+/**
+ * Scan for top-level `{...}` spans and return the last valid JSON object
+ * (optionally matching `predicate`). Testing from last to first prevents
+ * trailing prose braces (e.g. `{note}`) from hijacking valid JSON output.
+ * When leading prose contains a quoted or stray `{` (such as `the "{" token`)
+ * that prevents the fast top-level scan from closing on the real JSON object,
+ * falls back to a bounded left-to-right candidate scan that skips non-JSON `{`
+ * tokens without descending into inner nested objects of matched spans.
+ */
+export function extractLastJsonObject(
+  text: string,
+  predicate?: (parsed: unknown) => boolean,
+): string | undefined {
+  const matches = (candidate: string): boolean => {
+    try {
+      const parsed: unknown = parseLenient(candidate);
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        return false;
+      }
+      return !predicate || predicate(parsed);
+    } catch {
+      return false;
+    }
+  };
+
+  const { spans } = scanJsonObjects(text);
+  for (let i = spans.length - 1; i >= 0; i--) {
+    const span = spans[i];
+    if (span && matches(span)) {
+      return span;
+    }
+  }
+
+  let pos = 0;
+  let remainingBudget = MAX_FALLBACK_SCAN_CHARS;
+  let lastMatch: string | undefined;
+  while (pos < text.length && remainingBudget > 0) {
+    const start = text.indexOf("{", pos);
+    if (start === -1) break;
+    // Skip `{` not plausibly starting a JSON object (whitespace then `"`, `}`,
+    // or lenient key identifier character) to keep adversarial inputs fast.
+    let probe = start + 1;
+    while (probe < text.length && /\s/.test(text[probe] ?? "")) probe++;
+    const nextCh = text[probe];
+    if (
+      nextCh === undefined ||
+      (nextCh !== '"' &&
+        nextCh !== "}" &&
+        nextCh !== "'" &&
+        !/[A-Za-z0-9_$]/.test(nextCh))
+    ) {
+      pos = start + 1;
+      continue;
+    }
+    const end = findBalancedJsonEnd(text, start, remainingBudget);
+    const scanned =
+      end === -1
+        ? Math.min(text.length - start, remainingBudget)
+        : end - start + 1;
+    remainingBudget -= scanned;
+    if (end !== -1) {
+      const candidate = text.slice(start, end + 1);
+      if (matches(candidate)) {
+        lastMatch = candidate;
+        pos = end + 1;
+        continue;
+      }
+    }
+    pos = start + 1;
+  }
+  if (lastMatch !== undefined) return lastMatch;
+  return predicate ? undefined : spans[spans.length - 1];
 }

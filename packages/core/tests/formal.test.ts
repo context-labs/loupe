@@ -280,4 +280,70 @@ describe("runEverystateOnChangedSpecs", () => {
       else process.env["PATH"] = savedPath;
     }
   });
+
+  it("uses per-run everystate caches and does not cache empty/skipped results across runs", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-formal-cache-"));
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-everystate-cache-bin-"));
+    const callLog = join(binDir, "calls.log");
+    mkdirSync(join(cwd, "formal/queue"), { recursive: true });
+    writeFileSync(
+      join(cwd, "formal/queue/Queue.tla"),
+      "---- MODULE Queue ----\n====\n",
+    );
+    writeFileSync(join(cwd, "formal/queue/Queue.cfg"), "INIT Init\n");
+
+    const fakeBin = join(binDir, "everystate");
+    writeFileSync(
+      fakeBin,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> "${callLog}"`,
+        'if [ "$1" = "--version" ]; then echo "everystate 0.4.6"; exit 0; fi',
+        'echo "PASS Queue"',
+        "exit 0",
+      ].join("\n"),
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const savedPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}${delimiter}${savedPath ?? ""}`;
+    try {
+      vi.resetModules();
+      const fresh = await import("../src/formal");
+      const run1Cache = new Map<string, Promise<string | undefined>>();
+      const r1a = await fresh.runEverystateOnChangedSpecs(
+        cwd,
+        ["formal/queue/Queue.tla"],
+        logger,
+        { cache: run1Cache },
+      );
+      const r1b = await fresh.runEverystateOnChangedSpecs(
+        cwd,
+        ["formal/queue/Queue.tla"],
+        logger,
+        { cache: run1Cache },
+      );
+      expect(r1a).toContain("exit 0");
+      expect(r1b).toBe(r1a);
+
+      // Fresh per-run cache re-runs instead of leaking across runs.
+      const run2Cache = new Map<string, Promise<string | undefined>>();
+      const r2 = await fresh.runEverystateOnChangedSpecs(
+        cwd,
+        ["formal/queue/Queue.tla"],
+        logger,
+        { cache: run2Cache },
+      );
+      expect(r2).toContain("exit 0");
+
+      const calls = readFileSync(callLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line !== "--version");
+      expect(calls).toHaveLength(2);
+    } finally {
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
 });

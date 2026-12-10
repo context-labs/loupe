@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { runTypeCheck } from "../src/index";
+import { createReviewRunCache, runTypeCheck } from "../src/index";
 
 const logger = {
   debug: vi.fn(),
@@ -121,5 +121,33 @@ describe("runTypeCheck", () => {
         else process.env[k] = v;
       }
     }
+  });
+
+  it("isolates per-run caches across runs and never caches skipped results", async () => {
+    const cwd = tmp();
+    const marker = join(cwd, "runs.log");
+    const cmd = `printf x >> ${marker}; printf 'src/a.ts(1,1): error TS2322 bad\\n'`;
+
+    const run1 = createReviewRunCache();
+    await runTypeCheck(cwd, cmd, ["src/a.ts"], logger, run1.typeChecks);
+    await runTypeCheck(cwd, cmd, ["src/a.ts"], logger, run1.typeChecks);
+    expect(readFileSync(marker, "utf8")).toBe("x");
+
+    // A separate run with a fresh ReviewRunCache re-executes instead of reading stale results.
+    const run2 = createReviewRunCache();
+    await runTypeCheck(cwd, cmd, ["src/a.ts"], logger, run2.typeChecks);
+    expect(readFileSync(marker, "utf8")).toBe("xx");
+
+    // Skipped results (missing cwd) are never cached even within the same cache.
+    const missingDir = join(cwd, "does-not-exist");
+    const r1 = await runTypeCheck(
+      missingDir,
+      "echo hi",
+      ["src/a.ts"],
+      logger,
+      run2.typeChecks,
+    );
+    expect(r1.status).toBe("skipped");
+    expect(run2.typeChecks?.has(`${missingDir}\0echo hi`)).toBe(false);
   });
 });
