@@ -4014,4 +4014,112 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       },
     ]);
   });
+
+  it("retains pre-verify and publish-time dismissed findings for reconciliation so duplicate open threads are not falsely resolved", async () => {
+    for (const timing of ["pre-verify", "publish-time"] as const) {
+      const api = fakeOctokit({});
+      const resolvedIds: string[] = [];
+      const replyBodies: string[] = [];
+      Object.assign(api.pulls, {
+        createReplyForReviewComment: vi.fn(
+          async (params?: { readonly body?: string }) => {
+            if (params?.body) replyBodies.push(params.body);
+            return {};
+          },
+        ),
+      });
+      let lookupCount = 0;
+      const origGraphql = api.graphql.getMockImplementation();
+      api.graphql.mockImplementation(
+        async (query: string, vars?: Record<string, unknown>) => {
+          if (query.includes("resolveReviewThread")) {
+            const id = vars?.["threadId"];
+            resolvedIds.push(typeof id === "string" ? id : "");
+            return {};
+          }
+          if (query.includes("query LoupeReviewThreads")) {
+            lookupCount++;
+            const openDuplicateThread = {
+              id: `t-open-dup-${timing}`,
+              isResolved: false,
+              isOutdated: false,
+              viewerCanResolve: true,
+              path: "svc/a.ts",
+              line: 2,
+              originalLine: 2,
+              resolvedBy: null,
+              comments: {
+                nodes: [
+                  {
+                    databaseId: 801,
+                    author: { login: "bot" },
+                    authorAssociation: "COLLABORATOR",
+                    body: `🔴 **Blocker** · \`code\`\n\nDuplicate blocker already dismissed on another thread.\n\n<!-- loupe:code sha=${SHA_A} -->`,
+                    url: `https://example.test/open-dup-${timing}`,
+                    replyTo: null,
+                  },
+                ],
+              },
+            };
+            const humanDismissedThread = {
+              id: `t-resolved-${timing}`,
+              isResolved: true,
+              isOutdated: false,
+              viewerCanResolve: true,
+              path: "svc/a.ts",
+              line: 2,
+              originalLine: 2,
+              resolvedBy: { login: "alice" },
+              comments: {
+                nodes: [
+                  {
+                    databaseId: 802,
+                    author: { login: "bot" },
+                    authorAssociation: "COLLABORATOR",
+                    body: `🔴 **Blocker** · \`code\`\n\nDuplicate blocker already dismissed on another thread.\n\n<!-- loupe:code sha=${SHA_A} -->`,
+                    url: `https://example.test/resolved-${timing}`,
+                    replyTo: null,
+                  },
+                ],
+              },
+            };
+            const includeResolved =
+              timing === "pre-verify" ? true : lookupCount >= 2;
+            return {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: includeResolved
+                      ? [openDuplicateThread, humanDismissedThread]
+                      : [openDuplicateThread],
+                  },
+                },
+              },
+            };
+          }
+          return origGraphql ? origGraphql(query, vars) : {};
+        },
+      );
+
+      const { harness } = fakeHarness({
+        agentic: reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "blocker",
+            body: "Duplicate blocker already dismissed on another thread.",
+          },
+        ]),
+        verify: verifyAll(1),
+      });
+
+      const result = await runReview(request(api, harness, checkout()));
+      expect(result.inlineCount).toBe(0);
+      expect(result.diagnostics.dismissedDropped).toBe(1);
+      expect(resolvedIds).toEqual([]);
+      expect(replyBodies).toEqual([]);
+      expect(api.pulls.createReview).not.toHaveBeenCalled();
+    }
+  });
 });

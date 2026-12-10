@@ -1063,6 +1063,8 @@ export type ProducedReview = {
   readonly workdir?: string;
   /** Resolved Loupe threads fetched during produceReview, reused by publishReview. */
   readonly resolvedThreads?: readonly OpenLoupeFinding[];
+  /** Findings suppressed by pre-verification dismissal filtering, retained for thread reconciliation. */
+  readonly dismissedFindings?: readonly Finding[];
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: { readonly summary: string };
 };
@@ -1299,6 +1301,16 @@ function fingerprintForDismissal(
   });
 }
 
+function notesWithLinesAsFindings(notes: readonly Note[]): Finding[] {
+  const out: Finding[] = [];
+  for (const n of notes) {
+    if (typeof n.line === "number") {
+      out.push({ ...n, line: n.line });
+    }
+  }
+  return out;
+}
+
 function filterDismissedItems<T extends Finding | Note>(
   items: readonly T[],
   resolved: readonly OpenLoupeFinding[],
@@ -1307,15 +1319,21 @@ function filterDismissedItems<T extends Finding | Note>(
     readonly files?: readonly DiffFile[];
     readonly fileCache?: Map<string, string | undefined>;
   },
-): { readonly kept: readonly T[]; readonly droppedCount: number } {
+): {
+  readonly kept: readonly T[];
+  readonly dropped: readonly T[];
+  readonly droppedCount: number;
+} {
   if (items.length === 0 || resolved.length === 0) {
-    return { kept: items, droppedCount: 0 };
+    return { kept: items, dropped: [], droppedCount: 0 };
   }
   const hasFingerprintedDismissal = resolved.some((r) =>
     Boolean(r.fingerprint),
   );
   const fileCache = context?.fileCache ?? new Map<string, string | undefined>();
-  const kept = items.filter((item) => {
+  const kept: T[] = [];
+  const dropped: T[] = [];
+  for (const item of items) {
     const fingerprint = hasFingerprintedDismissal
       ? fingerprintForDismissal(
           item,
@@ -1324,12 +1342,18 @@ function filterDismissedItems<T extends Finding | Note>(
           fileCache,
         )
       : undefined;
-    return !isDismissedFinding(
-      fingerprint ? { ...item, fingerprint } : item,
-      resolved,
-    );
-  });
-  return { kept, droppedCount: items.length - kept.length };
+    if (
+      isDismissedFinding(
+        fingerprint ? { ...item, fingerprint } : item,
+        resolved,
+      )
+    ) {
+      dropped.push(item);
+    } else {
+      kept.push(item);
+    }
+  }
+  return { kept, dropped, droppedCount: dropped.length };
 }
 
 async function resolveDismissedThreads(
@@ -1393,13 +1417,31 @@ async function publishReviewDetailed(
   };
   const inlineFiltered = resolved
     ? filterDismissedItems(rawInline, resolved, dismissalCtx)
-    : { kept: rawInline, droppedCount: 0 };
+    : { kept: rawInline, dropped: [] as readonly Finding[], droppedCount: 0 };
   const droppedFiltered = resolved
     ? filterDismissedItems(produced.dropped, resolved, dismissalCtx)
-    : { kept: produced.dropped, droppedCount: 0 };
+    : {
+        kept: produced.dropped,
+        dropped: [] as readonly Note[],
+        droppedCount: 0,
+      };
   const uncertainFiltered = resolved
     ? filterDismissedItems(produced.uncertain, resolved, dismissalCtx)
-    : { kept: produced.uncertain, droppedCount: 0 };
+    : {
+        kept: produced.uncertain,
+        dropped: [] as readonly Finding[],
+        droppedCount: 0,
+      };
+  const dismissedForReconciliation: readonly Finding[] = [
+    ...(produced.dismissedFindings ?? []),
+    ...inlineFiltered.dropped,
+    ...uncertainFiltered.dropped,
+    ...notesWithLinesAsFindings(droppedFiltered.dropped),
+  ];
+  const suppressedForPost: readonly Finding[] = [
+    ...(opts?.suppressedFindings ?? []),
+    ...dismissedForReconciliation,
+  ];
   const dismissedDropped =
     inlineFiltered.droppedCount +
     droppedFiltered.droppedCount +
@@ -1465,8 +1507,8 @@ async function publishReviewDetailed(
       ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
       ...(produced.files ? { files: produced.files } : {}),
       ...(opts?.gitToken ? { gitToken: opts.gitToken } : {}),
-      ...(opts?.suppressedFindings
-        ? { suppressedFindings: opts.suppressedFindings }
+      ...(suppressedForPost.length > 0
+        ? { suppressedFindings: suppressedForPost }
         : {}),
       ...(opts?.forcePostFindings
         ? { forcePostFindings: opts.forcePostFindings }
@@ -2978,6 +3020,7 @@ async function produceReviewCore(input: {
     // fingerprinted dismissal check to uncertain (minority) and dropped notes so
     // dismissed findings never leak into "Lower-confidence findings" or off-diff
     // notes.
+    let preVerifyDismissedFindings: Finding[] = [];
     if (
       prefetchedResolved &&
       prefetchedResolved.length > 0 &&
@@ -3015,6 +3058,11 @@ async function produceReviewCore(input: {
             dropped: preVerifyDismissed,
           },
         );
+        preVerifyDismissedFindings = [
+          ...inlineFiltered.dropped,
+          ...uncertainFiltered.dropped,
+          ...notesWithLinesAsFindings(droppedFiltered.dropped),
+        ];
         inline = [...inlineFiltered.kept];
         uncertain = [...uncertainFiltered.kept];
         dropped = [...droppedFiltered.kept];
@@ -3620,6 +3668,9 @@ async function produceReviewCore(input: {
       ...(checkoutValid ? { workdir: req.workdir } : {}),
       ...(prefetchedResolved !== undefined
         ? { resolvedThreads: prefetchedResolved }
+        : {}),
+      ...(preVerifyDismissedFindings.length > 0
+        ? { dismissedFindings: preVerifyDismissedFindings }
         : {}),
     };
 
