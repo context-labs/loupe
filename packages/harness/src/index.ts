@@ -263,9 +263,11 @@ export type HarnessContext = {
   /**
    * Optional label for which pass or phase this context belongs to (e.g.
    * "primary", "fallback", "ensemble:model", "verify"). Carried onto emitted
-   * trace events so downstream renderers can group them; purely informational.
+   * trace events and structured harness logs; purely informational.
    */
   readonly phase?: string;
+  /** Optional reviewer name (e.g. "code", "migrations") bound onto structured harness logs. */
+  readonly reviewer?: string;
   /**
    * Optional callback invoked with the actual resolved model identifier (and
    * again if the harness switches to a fallback model) so callers can record
@@ -274,6 +276,16 @@ export type HarnessContext = {
   readonly onResolvedModel?: (model: string) => void;
   readonly logger: Logger;
 };
+
+/** Create a child logger bound with `reviewer` and `phase` context when present. */
+export function harnessChildLogger(ctx: HarnessContext, name: string): Logger {
+  const bound: Record<string, unknown> = {};
+  if (ctx.reviewer) bound["reviewer"] = ctx.reviewer;
+  if (ctx.phase) bound["phase"] = ctx.phase;
+  return Object.keys(bound).length > 0
+    ? ctx.logger.child(name, bound)
+    : ctx.logger.child(name);
+}
 
 /** Optional capability flags declared by a harness for prompt tailoring. */
 export type HarnessCapabilities = {
@@ -518,7 +530,7 @@ export function runCli(
   stdin: string,
   ctx: HarnessContext,
 ): Promise<string> {
-  const log = ctx.logger.child(cmd);
+  const log = harnessChildLogger(ctx, cmd);
   const secrets = [
     ...envSecretValues(process.env),
     ...forwardedSecretValues(ctx.env),
@@ -684,7 +696,7 @@ export function runWhipStreaming(
   onFirstActivity?: () => void,
   timeoutMs = HARNESS_TIMEOUT_MS,
 ): Promise<string> {
-  const log = ctx.logger.child("whip");
+  const log = harnessChildLogger(ctx, "whip");
   // Known secrets (resolved credential values handed to the subprocess via env)
   // are scrubbed from every trace payload downstream so an API key that happens
   // to surface in a tool result or reasoning chunk never lands in the summary.
@@ -1262,11 +1274,9 @@ export function whipHarness(options?: {
         ? materializeWhipHome(ctx.whipConfig, ctx.reasoning)
         : {};
       if (ctx.reasoning && !ctx.whipConfig) {
-        ctx.logger
-          .child("whip")
-          .warn(
-            "reasoning is set but no whip config block is materialized; whip's own default effort applies",
-          );
+        harnessChildLogger(ctx, "whip").warn(
+          "reasoning is set but no whip config block is materialized; whip's own default effort applies",
+        );
       }
       const runCtx = {
         ...ctx,
@@ -1366,11 +1376,9 @@ export function whipHarness(options?: {
           } catch (err: unknown) {
             if (shouldRetryWithoutSystemFile(err, useSystemFile)) {
               unsupportedSystemFileBinaries.add(binary);
-              ctx.logger
-                .child("whip")
-                .warn(
-                  "whip binary does not support -system-file; retrying with -system",
-                );
+              harnessChildLogger(ctx, "whip").warn(
+                "whip binary does not support -system-file; retrying with -system",
+              );
               useSystemFile = false;
               continue;
             }
@@ -1384,12 +1392,10 @@ export function whipHarness(options?: {
                 settledUnsupported = true;
               }
               releaseProbe(settledUnsupported ? "unsupported" : "inconclusive");
-              ctx.logger
-                .child("whip")
-                .warn(
-                  "prompt cache key rejected; retrying without it. " +
-                    "Set promptCache:false to skip this retry.",
-                );
+              harnessChildLogger(ctx, "whip").warn(
+                "prompt cache key rejected; retrying without it. " +
+                  "Set promptCache:false to skip this retry.",
+              );
               cacheKey = undefined;
               continue;
             }

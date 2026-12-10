@@ -762,5 +762,55 @@ describe("git_inspect show revision-count flags", () => {
     });
     expect(badShortEq.isError).toBe(true);
     expect(textOf(badShortEq)).toMatch(/Disallowed git flag/i);
+
+    // Shallow / missing-history errors append actionable guidance (mentioning
+    // pr.diff only when allowedReadPaths includes a .diff file).
+    const badRev = await gitInspect.execute("log-bad-rev", {
+      subcommand: "log",
+      args: ["HEAD~1..HEAD"],
+    });
+    expect(badRev.isError).toBe(true);
+    expect(textOf(badRev)).toMatch(/bad revision|ambiguous argument/i);
+    expect(textOf(badRev)).toContain("shallow or partial clone");
+    expect(textOf(badRev)).not.toContain("pr.diff");
+
+    const missingSha = await gitInspect.execute("show-missing-sha", {
+      subcommand: "show",
+      args: ["0000000000000000000000000000000000000000"],
+    });
+    expect(missingSha.isError).toBe(true);
+    expect(textOf(missingSha)).toMatch(/bad object/i);
+    expect(textOf(missingSha)).toContain("shallow or partial clone");
+
+    const gitInspectWithDiff = getTool(
+      toolsFor(repo, {
+        readOnly: true,
+        allowedReadPaths: ["/tmp/loupe-diff-test/pr.diff"],
+      }),
+      "git_inspect",
+    );
+    const badRevWithDiff = await gitInspectWithDiff.execute("log-with-diff", {
+      subcommand: "log",
+      args: ["HEAD~1..HEAD"],
+    });
+    expect(badRevWithDiff.isError).toBe(true);
+    expect(textOf(badRevWithDiff)).toContain("shallow or partial clone");
+    expect(textOf(badRevWithDiff)).toContain("pr.diff");
+
+    // Ordinary missing-file path and typo ref errors must NOT falsely trigger
+    // the shallow-clone hint (even though git's footer includes `[<revision>...]`).
+    const missingFile = await gitInspect.execute("blame-missing-file", {
+      subcommand: "blame",
+      paths: ["does-not-exist.ts"],
+    });
+    expect(missingFile.isError).toBe(true);
+    expect(textOf(missingFile)).not.toContain("shallow or partial clone");
+
+    const typoArg = await gitInspect.execute("diff-typo-arg", {
+      subcommand: "diff",
+      args: ["does-not-exist.ts"],
+    });
+    expect(typoArg.isError).toBe(true);
+    expect(textOf(typoArg)).not.toContain("shallow or partial clone");
   });
 });

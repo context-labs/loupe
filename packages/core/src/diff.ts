@@ -111,20 +111,82 @@ function patchStats(patch: string | undefined): {
   return { added, removed };
 }
 
+/** 1-based inclusive line range of a file's section inside the unbounded `renderDiff(files)` output (`pr.diff`). */
+export type DiffLineRange = {
+  readonly startLine: number;
+  readonly endLine: number;
+};
+
 /**
- * A compact tree of just the changed files with their line counts — what an
- * AGENTIC reviewer gets instead of the full inline diff. The agent then reads
- * each file's hunks (and the surrounding code) with its own tools, so a large
- * PR's diff isn't re-sent in every turn's prompt.
+ * Per-path `pr.diff` line ranges. Accepts either a single range or an ordered
+ * list of ranges for duplicate paths (such as git typechanges that emit both
+ * deletion and addition sections for the same path).
  */
-export function renderFileTree(files: readonly DiffFile[]): string {
+export type DiffLineRangeMap = ReadonlyMap<
+  string,
+  DiffLineRange | readonly DiffLineRange[]
+>;
+
+function formatDiffFile(f: DiffFile): string {
+  return f.patch
+    ? `### ${f.path}\n${f.patch}`
+    : `### ${f.path}\n(no textual diff — binary or too large)`;
+}
+
+/**
+ * Compute the exact 1-based inclusive `[startLine, endLine]` range(s) of each
+ * file's `### <path>` section in the unbounded `renderDiff(files)` output
+ * written to `pr.diff`. Returns an ordered array per path so duplicate paths
+ * (such as typechange deletion + addition blocks) keep distinct ranges.
+ */
+export function diffLineRanges(
+  files: readonly DiffFile[],
+): Map<string, readonly DiffLineRange[]> {
+  const ranges = new Map<string, DiffLineRange[]>();
+  let lineCursor = 1;
+  for (const file of files) {
+    const block = formatDiffFile(file);
+    const lineCount = block.split(/\r?\n/).length;
+    const startLine = lineCursor;
+    const endLine = startLine + lineCount - 1;
+    const existing = ranges.get(file.path);
+    if (existing) existing.push({ startLine, endLine });
+    else ranges.set(file.path, [{ startLine, endLine }]);
+    // Unbounded `renderDiff` joins blocks with "\n\n", leaving one blank line
+    // between sections so the next section begins at `endLine + 2`.
+    lineCursor = endLine + 2;
+  }
+  return ranges;
+}
+
+/**
+ * A compact tree of just the changed files with their line counts (and optional
+ * `pr.diff` line ranges): what an AGENTIC reviewer gets instead of the full
+ * inline diff. The agent then reads each file's hunks (and the surrounding
+ * code) with its own tools, so a large PR's diff isn't re-sent in every turn's
+ * prompt.
+ */
+export function renderFileTree(
+  files: readonly DiffFile[],
+  opts?: { readonly diffLineRanges?: DiffLineRangeMap },
+): string {
+  const seenByPath = new Map<string, number>();
   return files
     .map((f) => {
       const { added, removed } = patchStats(f.patch);
       const counts = f.patch
         ? ` (+${added} −${removed})`
         : " (binary/too large)";
-      return `- ${f.path}${counts}`;
+      const occurrence = seenByPath.get(f.path) ?? 0;
+      seenByPath.set(f.path, occurrence + 1);
+      const entry = opts?.diffLineRanges?.get(f.path);
+      const range = Array.isArray(entry)
+        ? entry[occurrence]
+        : (entry as DiffLineRange | undefined);
+      const rangeSuffix = range
+        ? ` [diff L${range.startLine}-${range.endLine}]`
+        : "";
+      return `- ${f.path}${counts}${rangeSuffix}`;
     })
     .join("\n");
 }
@@ -141,14 +203,9 @@ export function renderDiff(
   files: readonly DiffFile[],
   opts?: { readonly maxChars?: number },
 ): string {
-  const formatFile = (f: DiffFile): string =>
-    f.patch
-      ? `### ${f.path}\n${f.patch}`
-      : `### ${f.path}\n(no textual diff — binary or too large)`;
-
   const maxChars = opts?.maxChars;
   if (maxChars === undefined || maxChars <= 0) {
-    return files.map(formatFile).join("\n\n");
+    return files.map(formatDiffFile).join("\n\n");
   }
 
   // Keep relative order within each priority tier so small/medium PRs render
@@ -163,7 +220,7 @@ export function renderDiff(
   let used = 0;
 
   for (const f of ordered) {
-    const block = formatFile(f);
+    const block = formatDiffFile(f);
     const sepLen = included.length > 0 ? 2 : 0;
     if (used + sepLen + block.length <= maxChars) {
       included.push(block);

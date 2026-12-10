@@ -1581,7 +1581,7 @@ describe("piHarness in-process loop", () => {
       ),
     ).rejects.toThrow(/maxTurns \(2\)/);
 
-    expect(turns).toBe(2);
+    expect(turns).toBe(3);
     expect(traceEvents.some((e) => e.type === "error")).toBe(true);
   });
 
@@ -2105,7 +2105,7 @@ describe("piHarness in-process loop", () => {
 
 describe("Pi Harness v2", () => {
   describe("graceful tool-free wrap-up at maxTurns", () => {
-    it("reserves the final turn with intact tools and toolChoice none to synthesize a final answer", async () => {
+    it("reserves the final turn with intact tools and cache-safe unset toolChoice to synthesize a final answer", async () => {
       const workdir = makeTempDir("loupe-pi-wrapup-");
       writeFileSync(join(workdir, "app.ts"), "export const answer = 42;\n");
 
@@ -2194,7 +2194,7 @@ describe("Pi Harness v2", () => {
 
       expect(turn).toBe(3);
       expect(text).toBe("Final synthesized review from inspected code.");
-      expect(observedToolChoices).toEqual([undefined, undefined, "none"]);
+      expect(observedToolChoices).toEqual([undefined, undefined, undefined]);
       expect(observedToolsRemoved).toEqual([0, 0, 0]);
       expect(observedToolsAdded[0]).toBeGreaterThan(0);
       expect(observedToolsAdded[2]).toBe(observedToolsAdded[0]);
@@ -5216,18 +5216,18 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
   }
 
   describe("wrapUpThinkingLevel", () => {
-    it("steps reasoning down one notch unless overridden", () => {
-      expect(wrapUpThinkingLevel("xhigh")).toBe("medium");
-      expect(wrapUpThinkingLevel("high")).toBe("medium");
-      expect(wrapUpThinkingLevel("medium")).toBe("low");
+    it("preserves reasoning level by default unless overridden", () => {
+      expect(wrapUpThinkingLevel("xhigh")).toBe("xhigh");
+      expect(wrapUpThinkingLevel("high")).toBe("high");
+      expect(wrapUpThinkingLevel("medium")).toBe("medium");
       expect(wrapUpThinkingLevel("low")).toBe("low");
       expect(wrapUpThinkingLevel("minimal")).toBe("minimal");
       expect(wrapUpThinkingLevel("off")).toBe("off");
-      expect(wrapUpThinkingLevel("high", "high")).toBe("high");
+      expect(wrapUpThinkingLevel("high", "medium")).toBe("medium");
       expect(wrapUpThinkingLevel("low", "medium")).toBe("medium");
     });
 
-    it("steps down on wrap-up for non-Anthropic APIs while preserving Anthropic cache-sensitive thinking by default", async () => {
+    it("preserves thinking level across all APIs on wrap-up by default to keep KV prompt caches warm, while honoring explicit wrapUpReasoning", async () => {
       const workdir = makeTempDir("loupe-pi-wrapup-reasoning-");
       writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
 
@@ -5279,13 +5279,14 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         return seen;
       };
 
-      // Non-Anthropic models step down on wrap-up by default.
+      // All providers preserve thinking level on wrap-up by default to avoid
+      // busting KV prompt caches, unless wrapUpReasoning is explicitly overridden.
       expect(
         await run({
           model: "openai/gpt-5.4",
           env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
         }),
-      ).toEqual(["high", "high", "medium"]);
+      ).toEqual(["high", "high", "high"]);
       expect(
         await run({
           model: "openai/gpt-5.4",
@@ -5294,8 +5295,6 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         }),
       ).toEqual(["high", "high", "low"]);
 
-      // Anthropic models keep thinking level stable by default to avoid
-      // invalidating message prompt-cache breakpoints, unless explicitly overridden.
       expect(
         await run({
           model: "anthropic/claude-opus-4-6",
@@ -6138,7 +6137,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       });
       expect(turnLogs[2]?.[1]).toMatchObject({
         turn: 3,
-        thinkingLevel: "medium",
+        thinkingLevel: "high",
         durationMs: 210,
         cacheHitPct: 90,
         toolCalls: 0,
@@ -6308,6 +6307,315 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(
         (sessionLog?.[1] as { costUsd?: number } | undefined)?.costUsd,
       ).toBeCloseTo(0.13, 6);
+    });
+
+    it("promotes once to a hard toolChoice=none fallback when Stage 1 wrap-up emits tool calls without complete JSON", async () => {
+      const workdir = makeTempDir("loupe-pi-wrapup-hard-fallback-");
+      writeFileSync(join(workdir, "f.ts"), "export const f = 1;\n");
+
+      const observedToolChoices: (string | undefined)[] = [];
+      let turn = 0;
+      const streamFn: StreamFn = (model, _context, streamOptions) => {
+        turn += 1;
+        observedToolChoices.push(
+          typeof streamOptions?.toolChoice === "string"
+            ? streamOptions.toolChoice
+            : undefined,
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "c1",
+                    name: "read_file",
+                    arguments: { path: "f.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          if (turn === 2) {
+            // Stage 1 (soft wrap-up): model disobeys and emits another tool call without JSON.
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "c2",
+                    name: "read_file",
+                    arguments: { path: "f.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          // Stage 2 (hard wrap-up with toolChoice="none"): model emits final JSON.
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"recovered","findings":[]}' }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const logger = makeLogger();
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          reviewer: "code",
+          phase: "primary:gemini-4-neon",
+          logger,
+        }),
+      );
+
+      expect(out).toBe('{"summary":"recovered","findings":[]}');
+      expect(turn).toBe(3);
+      expect(observedToolChoices).toEqual([undefined, undefined, "none"]);
+
+      // Verify reviewer and phase were bound on the child logger.
+      expect(logger.child).toHaveBeenCalledWith("pi", {
+        reviewer: "code",
+        phase: "primary:gemini-4-neon",
+      });
+
+      const turnLogs = logger.info.mock.calls.filter(
+        (args) => args[0] === "pi turn usage",
+      );
+      expect(turnLogs).toHaveLength(3);
+      expect(turnLogs[1]?.[1]).toMatchObject({
+        turn: 2,
+        toolCalls: 0,
+        isWrapUp: true,
+      });
+      expect(
+        (turnLogs[1]?.[1] as { hardWrapUp?: boolean } | undefined)?.hardWrapUp,
+      ).toBeUndefined();
+      expect(turnLogs[2]?.[1]).toMatchObject({
+        turn: 3,
+        toolCalls: 0,
+        isWrapUp: true,
+        hardWrapUp: true,
+      });
+
+      // Stage 1 blocked tool call must never have executed read_file a second time.
+      const sessionLog = logger.info.mock.calls.find(
+        (args) => args[0] === "pi session usage",
+      );
+      expect(sessionLog?.[1]).toMatchObject({
+        turns: 3,
+        readFileCalls: 1,
+      });
+    });
+
+    it("promotes once to hard wrap-up on unknown tool call in Stage 1 and never promotes on stopReason=length", async () => {
+      const workdir = makeTempDir("loupe-pi-wrapup-edge-");
+      writeFileSync(join(workdir, "f.ts"), "export const f = 1;\n");
+
+      // Case 1: unknown tool call on Stage 1 promotes to Stage 2 and succeeds with toolCalls=0.
+      let unknownTurn = 0;
+      const unknownChoices: (string | undefined)[] = [];
+      const unknownStream: StreamFn = (model, _context, streamOptions) => {
+        unknownTurn += 1;
+        unknownChoices.push(
+          typeof streamOptions?.toolChoice === "string"
+            ? streamOptions.toolChoice
+            : undefined,
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (unknownTurn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "u1",
+                    name: "read_file",
+                    arguments: { path: "f.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          if (unknownTurn === 2) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "u2",
+                    name: "nonexistent_tool",
+                    arguments: {},
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+      const unknownLogger = makeLogger();
+      const res = await piHarness({ streamFn: unknownStream }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          logger: unknownLogger,
+        }),
+      );
+      expect(res).toBe('{"summary":"ok","findings":[]}');
+      expect(unknownChoices).toEqual([undefined, undefined, "none"]);
+      const unknownTurnLogs = unknownLogger.info.mock.calls.filter(
+        (args) => args[0] === "pi turn usage",
+      );
+      expect(unknownTurnLogs[1]?.[1]).toMatchObject({
+        turn: 2,
+        toolCalls: 0,
+        isWrapUp: true,
+      });
+
+      // Case 2: stopReason="length" on Stage 1 fails immediately without promoting to Stage 2.
+      let lengthTurn = 0;
+      const lengthStream: StreamFn = (model) => {
+        lengthTurn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (lengthTurn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "l1",
+                    name: "read_file",
+                    arguments: { path: "f.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "l2",
+                  name: "read_file",
+                  arguments: { path: "f.ts" },
+                },
+              ],
+              "length",
+            ),
+          );
+        });
+        return stream;
+      };
+      await expect(
+        piHarness({ streamFn: lengthStream }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 2,
+          }),
+        ),
+      ).rejects.toThrow(/stopReason=length/);
+      expect(lengthTurn).toBe(2);
+
+      // Case 3: unknown-tool and invalid-args rejections on an inspection turn
+      // never execute a tool and must log toolCalls: 0.
+      let invalidTurn = 0;
+      const invalidStream: StreamFn = (model) => {
+        invalidTurn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (invalidTurn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "bad-1",
+                    name: "nonexistent_tool",
+                    arguments: {},
+                  },
+                  {
+                    type: "toolCall",
+                    id: "bad-2",
+                    name: "read_file",
+                    arguments: {},
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"clean","findings":[]}' }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+      const invalidLogger = makeLogger();
+      const invalidRes = await piHarness({ streamFn: invalidStream }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 4,
+          logger: invalidLogger,
+        }),
+      );
+      expect(invalidRes).toBe('{"summary":"clean","findings":[]}');
+      const invalidTurnLogs = invalidLogger.info.mock.calls.filter(
+        (args) => args[0] === "pi turn usage",
+      );
+      expect(invalidTurnLogs[0]?.[1]).toMatchObject({
+        turn: 1,
+        toolCalls: 0,
+      });
     });
   });
 });

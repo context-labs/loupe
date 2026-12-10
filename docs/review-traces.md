@@ -45,11 +45,12 @@ Output is **bounded**: tool args/results and reply blobs are truncated, reasonin
 is head-only, each reviewer section and the whole file have a character cap. The
 step summary is free of unbounded dumps; "full detail is in the job logs" is
 accurate for CLI harnesses, whose raw stderr/stdout and structured events are
-logged as before; Pi's in-process logger records bounded tool arguments,
-300-character tool-result previews, per-turn `pi turn usage` entries (model,
-thinking level, duration, token/cache-hit metrics, executed tool call count,
-and wrap-up flag), and an end-of-run `pi session usage` summary (totals,
-`cacheHitPct`, `maxTurnDurationMs`, read/dedup/fallback counters, and
+logged as before; Pi's in-process logger binds `reviewer` and `phase` context onto its child
+logger and records bounded tool arguments, 300-character tool-result previews,
+per-turn `pi turn usage` entries (model, thinking level, duration,
+token/cache-hit metrics, executed tool call count, `isWrapUp`, and `hardWrapUp`
+when Stage 2 fallback runs), and an end-of-run `pi session usage` summary
+(totals, `cacheHitPct`, `maxTurnDurationMs`, read/dedup/fallback counters, and
 `compactions`) in job/OTLP logs rather than full reasoning or reply text or
 extra step-summary columns.
 

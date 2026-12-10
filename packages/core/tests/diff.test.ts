@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { commentableLines, renderDiff } from "../src/diff";
+import {
+  commentableLines,
+  diffLineRanges,
+  renderDiff,
+  renderFileTree,
+} from "../src/diff";
 import { buildVerifySystemPrompt } from "../src/prompt";
 import { parseReviewOutput, parseVerification } from "../src/parse";
 import { severitiesForProfile } from "../src/types";
@@ -1252,5 +1257,63 @@ describe("ensemble v2: canonical model vote dedup, fixed denominator, clustering
     expect(exactDup.uncertain[0]?.consensus?.panelModels).toEqual([
       "anthropic/claude-sonnet-4-6",
     ]);
+  });
+});
+
+describe("diffLineRanges and renderFileTree TOC", () => {
+  it("computes exact 1-based inclusive line ranges matching unbounded renderDiff across trailing newlines, CRLF, binary, and duplicate paths", () => {
+    const sample = [
+      { path: "src/a.ts", patch: "@@ -1,1 +1,2 @@\n line1\n+line2\n" },
+      { path: "assets/logo.png", patch: undefined },
+      { path: "src/b.ts", patch: "@@ -1,1 +1,2 @@\r\n crlf1\r\n+crlf2" },
+      { path: "src/dup.ts", patch: "@@ -1,1 +0,0 @@\n-old" },
+      { path: "src/dup.ts", patch: "@@ -0,0 +1,1 @@\n+new" },
+    ];
+    const rendered = renderDiff(sample);
+    const lines = rendered.split(/\r?\n/);
+    const ranges = diffLineRanges(sample);
+
+    expect(ranges.size).toBe(4);
+    expect(ranges.get("src/dup.ts")).toHaveLength(2);
+    const seen = new Map<string, number>();
+    for (const file of sample) {
+      const occ = seen.get(file.path) ?? 0;
+      seen.set(file.path, occ + 1);
+      const range = ranges.get(file.path)?.[occ];
+      expect(range).toBeDefined();
+      const slice = lines.slice(range!.startLine - 1, range!.endLine);
+      expect(slice[0]).toBe(`### ${file.path}`);
+      if (file.patch) {
+        expect(slice.join("\n")).toBe(
+          `### ${file.path}\n${file.patch.replace(/\r\n/g, "\n")}`,
+        );
+      } else {
+        expect(slice).toEqual([
+          `### ${file.path}`,
+          "(no textual diff — binary or too large)",
+        ]);
+      }
+    }
+
+    const tree = renderFileTree(sample, { diffLineRanges: ranges });
+    const rangeA = ranges.get("src/a.ts")![0]!;
+    const rangeLogo = ranges.get("assets/logo.png")![0]!;
+    const rangeB = ranges.get("src/b.ts")![0]!;
+    const [rangeDup1, rangeDup2] = ranges.get("src/dup.ts")!;
+    expect(tree).toContain(
+      `- src/a.ts (+1 −0) [diff L${rangeA.startLine}-${rangeA.endLine}]`,
+    );
+    expect(tree).toContain(
+      `- assets/logo.png (binary/too large) [diff L${rangeLogo.startLine}-${rangeLogo.endLine}]`,
+    );
+    expect(tree).toContain(
+      `- src/b.ts (+1 −0) [diff L${rangeB.startLine}-${rangeB.endLine}]`,
+    );
+    expect(tree).toContain(
+      `- src/dup.ts (+0 −1) [diff L${rangeDup1!.startLine}-${rangeDup1!.endLine}]`,
+    );
+    expect(tree).toContain(
+      `- src/dup.ts (+1 −0) [diff L${rangeDup2!.startLine}-${rangeDup2!.endLine}]`,
+    );
   });
 });

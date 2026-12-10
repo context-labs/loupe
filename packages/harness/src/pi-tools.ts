@@ -3598,7 +3598,26 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             res.stdout ||
             `git exited ${res.exitCode}`
           ).trim();
-          return textResult(errOut, secrets, true);
+          const firstLine = errOut.split(/\r?\n/, 1)[0] ?? errOut;
+          const isShallowOrMissingHistory =
+            /lazy fetching disabled|promisor remote|bad revision|bad object|invalid revision range|invalid object name|not a valid (?:object|commit) name|does not have any commits yet|no merge base/i.test(
+              errOut,
+            ) ||
+            (/unknown revision or path not in the working tree|ambiguous argument/i.test(
+              firstLine,
+            ) &&
+              /(?:HEAD[~^]|\.\.|origin\/|FETCH_HEAD)/i.test(
+                `${firstLine} ${(params.args ?? []).join(" ")}`,
+              ));
+          const hasDiffFile = (opts.allowedReadPaths ?? []).some((p) =>
+            p.endsWith(".diff"),
+          );
+          const hint = isShallowOrMissingHistory
+            ? hasDiffFile
+              ? "\n[hint: this checkout may be a shallow or partial clone without full git history. Read PR changes from pr.diff and inspect working-tree files with read_files, read_file, or grep_files instead of retrying git history commands.]"
+              : "\n[hint: this checkout may be a shallow or partial clone without full git history. Inspect working-tree files with read_files, read_file, or grep_files instead of retrying git history commands.]"
+            : "";
+          return textResult(`${errOut}${hint}`, secrets, true);
         }
         const combined = res.stdout || res.stderr || "(no output)";
         return textResult(`${combined.trimEnd()}${suffix}`, secrets);
