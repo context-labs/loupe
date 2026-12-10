@@ -13,7 +13,7 @@ import type { Harness, WhipConfig } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import { z } from "zod";
 
-import { findDuplicateEnsembleLeg } from "./ensemble";
+import { dedupeFindings, findDuplicateEnsembleLeg } from "./ensemble";
 import type { LocalReviewRequest, ReviewResult, ReviewRunCache } from "./index";
 import { parseUnifiedDiff, type LocalDiffContext } from "./local";
 import { resolveWithin } from "./paths";
@@ -22,6 +22,7 @@ import type { FindingOutcomeKind, ReplayDatasetEntry } from "./scorecard";
 import type {
   EnsembleLegSpec,
   EnsembleModelInput,
+  Finding,
   HarnessName,
   Profile,
   Severity,
@@ -439,6 +440,7 @@ export type RunReplayEvalOptions = {
 
 type ResolvedEvalReviewer = {
   readonly name: string;
+  readonly harness?: HarnessName;
   readonly guidance?: string;
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
@@ -466,6 +468,8 @@ type ResolvedEvalReviewer = {
 };
 
 type ResolvedEvalReviewerWithHarnesses = ResolvedEvalReviewer & {
+  readonly resolvedHarness?: Harness;
+  readonly resolvedHarnessEnv?: Record<string, string>;
   readonly resolvedVerifyHarness?: Harness;
   readonly resolvedVerifyHarnessEnv?: Record<string, string>;
   readonly resolvedEnsembleModels?: readonly EnsembleModelInput[];
@@ -1575,6 +1579,9 @@ function loadEvalReviewersFromConfig(
 
     return {
       name: r.name,
+      ...((r.harness ?? cfg.harness) !== undefined
+        ? { harness: r.harness ?? cfg.harness }
+        : {}),
       ...(guidance !== undefined ? { guidance } : {}),
       ...(r.include ? { include: r.include } : {}),
       ...(r.exclude ? { exclude: r.exclude } : {}),
@@ -1672,6 +1679,10 @@ async function resolveEvalReviewerHarnesses(
   return Promise.all(
     reviewers.map(
       async (reviewer): Promise<ResolvedEvalReviewerWithHarnesses> => {
+        const primaryResolved =
+          reviewer.harness !== undefined
+            ? await getHarness(reviewer.harness)
+            : undefined;
         const effectiveVerify = opts.verify ?? reviewer.verify;
         const verifyResolved =
           effectiveVerify !== false &&
@@ -1713,6 +1724,12 @@ async function resolveEvalReviewerHarnesses(
 
         return {
           ...reviewer,
+          ...(primaryResolved
+            ? {
+                resolvedHarness: primaryResolved.harness,
+                resolvedHarnessEnv: primaryResolved.harnessEnv,
+              }
+            : {}),
           ...(verifyResolved
             ? {
                 resolvedVerifyHarness: verifyResolved.harness,
@@ -1850,7 +1867,10 @@ async function runSingleReplayCase(
 
     const runCache = runner.createReviewRunCache();
     const conventionPaths = opts.conventionPaths ?? DEFAULT_CONVENTION_PATHS;
-    const predicted: PredictedEvalFinding[] = [];
+    const perReviewerFindings: Array<{
+      readonly reviewer: string;
+      readonly findings: readonly Finding[];
+    }> = [];
 
     for (const reviewer of reviewers) {
       const mergedPrecedents = [opts.precedentsText, reviewer.precedentsText]
@@ -1859,9 +1879,9 @@ async function runSingleReplayCase(
         .join("\n\n");
 
       const req: LocalReviewRequest = {
-        harness: opts.harness,
+        harness: reviewer.resolvedHarness ?? opts.harness,
         workdir: worktreeDir,
-        harnessEnv: opts.harnessEnv ?? {},
+        harnessEnv: reviewer.resolvedHarnessEnv ?? opts.harnessEnv ?? {},
         ...(opts.whipConfig ? { whipConfig: opts.whipConfig } : {}),
         conventionPaths,
         diff: diffContext,
@@ -1956,13 +1976,27 @@ async function runSingleReplayCase(
       };
 
       const reviewResult = await runner.runLocalReview(req);
-      const stampReviewer = Boolean(opts.configPath || opts.reviewerFilter);
-      for (const finding of [
-        ...reviewResult.inline,
-        ...reviewResult.overflow,
-      ]) {
+      perReviewerFindings.push({
+        reviewer: reviewer.name,
+        findings: [...reviewResult.inline, ...reviewResult.overflow],
+      });
+    }
+
+    const dedupedByReviewer =
+      perReviewerFindings.length > 1
+        ? dedupeFindings(perReviewerFindings)
+        : perReviewerFindings.map((r) => ({
+            reviewer: r.reviewer,
+            inline: r.findings,
+            suppressed: 0,
+          }));
+
+    const stampReviewer = Boolean(opts.configPath || opts.reviewerFilter);
+    const predicted: PredictedEvalFinding[] = [];
+    for (const entry of dedupedByReviewer) {
+      for (const finding of entry.inline) {
         predicted.push({
-          ...(stampReviewer ? { reviewer: reviewer.name } : {}),
+          ...(stampReviewer ? { reviewer: entry.reviewer } : {}),
           severity: finding.severity,
           path: finding.path,
           line: finding.line,

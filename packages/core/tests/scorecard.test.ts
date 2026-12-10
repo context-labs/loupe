@@ -1964,4 +1964,57 @@ describe("v0.26.0 model attribution scorecard parsing and rendering", () => {
     expect(md).toContain("| `provider-b/shared` |");
     expect(md).toContain("| `gemini-4-neon` |");
   });
+
+  it("excludes stale legacy summary comments when counting degraded or failed runs", async () => {
+    const sha = "a".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 44,
+              url: "https://github.com/acme/app/pull/44",
+              title: "fix: stale summary check",
+              state: "MERGED",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: "2026-04-02T00:00:00Z",
+              baseRefOid: "1".repeat(40),
+              headRefOid: sha,
+              files: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ path: "src/a.ts" }],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+              comments: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    body: `## 🔍 Loupe · code · ⚠️ degraded run\n<!-- loupe:summary:code sha=${sha} -->\n\n> This legacy reviewer summary is stale.\n\n<!-- loupe:summary:stale -->`,
+                    author: { login: "github-actions" },
+                  },
+                  {
+                    body: `## 🔍 Loupe Review · ✅ Clean\n<!-- loupe:row:{"verdict":"✅ Clean","scope":"1 file","clean":true} -->\n<!-- loupe:summary:code sha=${sha} -->\n<!-- loupe:summary:combined -->`,
+                    author: { login: "github-actions" },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+    const octokit = { graphql } as unknown as Octokit;
+    const harvested = await harvestPullRequestOutcomes(octokit, {
+      owner: "acme",
+      repo: "app",
+    });
+    expect(harvested).toHaveLength(1);
+    expect(harvested[0]?.degradedReviewers).toEqual([]);
+    expect(harvested[0]?.failedReviewers).toEqual([]);
+    expect(harvested[0]?.loupeReviewed).toBe(true);
+  });
 });

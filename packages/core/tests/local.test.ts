@@ -467,7 +467,8 @@ describe("produceLocalReview and runLocalReview", () => {
     });
     expect(result.requestedChanges).toBe(true);
     expect(result.inline).toHaveLength(1);
-    expect(result.diagnostics.profileDropped).toBe(1);
+    expect(result.dropped).toHaveLength(0);
+    expect(result.diagnostics.profileDropped).toBe(2);
   });
 
   it("returns an empty review without invoking the harness when no files match scope", async () => {

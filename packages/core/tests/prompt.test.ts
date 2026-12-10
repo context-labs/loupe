@@ -700,4 +700,28 @@ describe("review procedure and call sites", () => {
     expect(verifyRepairUsr.match(/<\/raw-verify-output>/gi)).toHaveLength(1);
     expect(verifyRepairUsr).toContain("&lt;/raw-verify-output&gt;");
   });
+
+  it("includes finding title in buildVerifyUserPrompt entries", () => {
+    const prompt = buildVerifyUserPrompt(
+      [
+        {
+          path: "src/a.ts",
+          line: 2,
+          severity: "blocker",
+          title: "Missing tenant scope check",
+          body: "Query runs without scoping by tenantId.",
+        },
+      ],
+      [
+        {
+          path: "src/a.ts",
+          patch: "@@ -1,2 +1,3 @@\n line1\n+const x = query();\n line2",
+        },
+      ],
+    );
+    expect(prompt).toContain(
+      "#0 [blocker] src/a.ts:2 - Missing tenant scope check",
+    );
+    expect(prompt).toContain("Query runs without scoping by tenantId.");
+  });
 });

@@ -6,7 +6,11 @@ import {
   formatModelList,
   majority,
   mergeEnsemble,
+  modelFamily,
+  normalizeModelId,
   planStreamingDedup,
+  resolveEnsembleVoterIds,
+  splitModelVoterSuffix,
   type PublishedFindingRecord,
 } from "../src/ensemble";
 import type { Finding } from "../src/types";
@@ -501,5 +505,99 @@ describe("planStreamingDedup consensus and provenance merging", () => {
     );
     expect(sameModelPlan.suppressed).toBe(1);
     expect(sameModelPlan.upgrades).toHaveLength(0);
+  });
+
+  it("does not collapse two distinct findings from the same voter at loose similarity while collapsing verbatim duplicates", () => {
+    const modelAFindings: Finding[] = [
+      {
+        path: "src/handler.ts",
+        line: 20,
+        severity: "blocker",
+        title: "Missing tenant authorization check",
+        body: "Handler reads request record without verifying tenant ownership before returning account data.",
+      },
+      {
+        path: "src/handler.ts",
+        line: 22,
+        severity: "warning",
+        title: "Unclosed database cursor on error",
+        body: "Handler leaks database cursor when returning early on malformed request payload.",
+      },
+    ];
+    const modelBFindings: Finding[] = [
+      {
+        path: "src/handler.ts",
+        line: 20,
+        severity: "blocker",
+        title: "Missing tenant authorization check",
+        body: "Handler reads request record without checking tenant ownership before returning account data.",
+      },
+    ];
+
+    const merged = mergeEnsemble([
+      { model: "openai/gpt-5.4", findings: modelAFindings },
+      { model: "anthropic/claude-opus-4-6", findings: modelBFindings },
+    ]);
+    // Auth bug gets 2/2 confirmed; cursor leak from same voter stays separate in uncertain.
+    expect(merged.confirmed).toHaveLength(1);
+    expect(merged.confirmed[0]?.title).toBe(
+      "Missing tenant authorization check",
+    );
+    expect(merged.uncertain).toHaveLength(1);
+    expect(merged.uncertain[0]?.title).toBe(
+      "Unclosed database cursor on error",
+    );
+
+    // Near-verbatim same-voter duplicate still collapses into one cluster.
+    const dupMerged = mergeEnsemble([
+      {
+        model: "openai/gpt-5.4",
+        findings: [
+          modelAFindings[0]!,
+          {
+            ...modelAFindings[0]!,
+            line: 21,
+            body: "Handler reads request record without verifying tenant ownership before returning account data!",
+          },
+        ],
+      },
+      { model: "anthropic/claude-opus-4-6", findings: [] },
+    ]);
+    expect(dupMerged.confirmed).toHaveLength(0);
+    expect(dupMerged.uncertain).toHaveLength(1);
+  });
+
+  it("preserves versioned @ model IDs while splitting trailing @harness/@reasoning voter suffixes", () => {
+    expect(splitModelVoterSuffix("claude-sonnet-4@20250514")).toEqual({
+      base: "claude-sonnet-4@20250514",
+      suffix: "",
+    });
+    expect(
+      splitModelVoterSuffix("google-vertex/claude-sonnet-4@20250514@pi:high"),
+    ).toEqual({
+      base: "google-vertex/claude-sonnet-4@20250514",
+      suffix: "@pi:high",
+    });
+    expect(normalizeModelId("claude-sonnet-4@20250514")).toBe(
+      "anthropic/claude-sonnet-4@20250514",
+    );
+    expect(
+      normalizeModelId(
+        "openrouter/anthropic/claude-sonnet-4@20250514@codex:medium",
+      ),
+    ).toBe("anthropic/claude-sonnet-4@20250514@codex:medium");
+    expect(modelFamily("claude-sonnet-4@20250514@pi:high")).toBe("anthropic");
+    expect(
+      formatModelDisplay("google-vertex/claude-sonnet-4@20250514@pi:high"),
+    ).toBe("claude-sonnet-4@20250514");
+    expect(
+      resolveEnsembleVoterIds([
+        { model: "google-vertex/claude-sonnet-4@20250514", harness: "pi" },
+        { model: "google-vertex/claude-sonnet-4@20250514", harness: "whip" },
+      ]),
+    ).toEqual([
+      "google-vertex/claude-sonnet-4@20250514@pi",
+      "google-vertex/claude-sonnet-4@20250514@whip",
+    ]);
   });
 });

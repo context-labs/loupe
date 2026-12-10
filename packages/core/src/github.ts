@@ -24,6 +24,7 @@ import {
   findingFingerprintMarker,
   parseFindingFingerprint,
 } from "./fingerprint";
+import { stripDiffPrefix } from "./local";
 import {
   enrichMarkdownCitations,
   formatAggregateAiAgentPromptDrawer,
@@ -420,6 +421,55 @@ function minimalGitEnv(token?: string): Record<string, string> {
 }
 
 /**
+ * Ensure `sha` exists in the local git object store at `cwd`, attempting a
+ * shallow fetch (`git fetch --no-tags --depth=1 origin <sha>`) using ephemeral
+ * `GIT_CONFIG_*` env-var auth (never argv) when missing. Returns true iff the
+ * commit is locally available.
+ */
+export function ensureGitCommit(
+  cwd: string,
+  sha: string,
+  opts?: { readonly token?: string; readonly fallbackRef?: string },
+): boolean {
+  if (!existsSync(cwd) || !GIT_SHA_RE.test(sha)) return false;
+  const gitEnv = minimalGitEnv();
+  const fetchEnv = minimalGitEnv(opts?.token);
+  const runGit = (
+    args: readonly string[],
+    env: Record<string, string> = gitEnv,
+  ) =>
+    spawnSync("git", args, {
+      cwd,
+      env,
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  if (runGit(["rev-parse", "--git-dir"]).status !== 0) return false;
+  if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) return true;
+  const fetchArgs = (refSpec: string): readonly string[] => [
+    "fetch",
+    "--no-tags",
+    "--depth=1",
+    "origin",
+    refSpec,
+  ];
+  if (GIT_FULL_SHA_RE.test(sha)) {
+    runGit(fetchArgs(sha), fetchEnv);
+    if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
+      return true;
+    }
+  }
+  if (opts?.fallbackRef) {
+    runGit(fetchArgs(opts.fallbackRef), fetchEnv);
+    if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Compute the exact set of paths whose content differs between `base` and
  * `head` using local git, bypassing GitHub's 300-file REST compare cap.
  * Fetches missing commits shallowly (`--depth=1`) when `base`/`head` are full
@@ -436,60 +486,26 @@ export function changedFilesBetweenViaGit(
   if (!existsSync(cwd) || !GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) {
     return undefined;
   }
-  const gitEnv = minimalGitEnv();
-  const fetchEnv = minimalGitEnv(token);
-  const runGit = (
-    args: readonly string[],
-    env: Record<string, string> = gitEnv,
-  ) =>
-    spawnSync("git", args, {
-      cwd,
-      env,
-      encoding: "utf8",
-      timeout: GIT_COMPARE_TIMEOUT_MS,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  if (runGit(["rev-parse", "--git-dir"]).status !== 0) return undefined;
-
-  const fetchArgs = (refSpec: string): readonly string[] => [
-    "fetch",
-    "--depth=1",
-    "--no-tags",
-    "origin",
-    refSpec,
-  ];
-
-  const ensureCommit = (sha: string, fallbackRef?: string): boolean => {
-    if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) return true;
-    if (GIT_FULL_SHA_RE.test(sha)) {
-      runGit(fetchArgs(sha), fetchEnv);
-      if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
-        return true;
-      }
-    }
-    if (fallbackRef) {
-      runGit(fetchArgs(fallbackRef), fetchEnv);
-      if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
-        return true;
-      }
-    }
-    return false;
-  };
-
   if (
-    !ensureCommit(base) ||
-    !ensureCommit(head, pullNumber ? `pull/${pullNumber}/head` : undefined)
+    !ensureGitCommit(cwd, base, { token }) ||
+    !ensureGitCommit(cwd, head, {
+      token,
+      ...(pullNumber ? { fallbackRef: `pull/${pullNumber}/head` } : {}),
+    })
   ) {
     return undefined;
   }
-  const diff = runGit([
-    "diff",
-    "--name-only",
-    "--no-renames",
-    "-z",
-    base,
-    head,
-  ]);
+  const diff = spawnSync(
+    "git",
+    ["diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", base, head],
+    {
+      cwd,
+      env: minimalGitEnv(),
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
   if (diff.status !== 0 || diff.error) return undefined;
   return new Set(diff.stdout.split("\0").filter(Boolean));
 }
@@ -498,7 +514,8 @@ export function changedFilesBetweenViaGit(
  * Parse `git diff -U0 --no-renames <base> <head>` output into a map of
  * file path -> touched RIGHT-side line numbers. For pure deletions
  * (`newCount === 0`), records `newStart` as the anchor line so deleting a
- * buggy line still counts as touching that location.
+ * buggy line still counts as touching that location. Unquotes git C-quoted
+ * paths (`+++ "b/..."`).
  */
 export function parseChangedLinesFromDiff(
   diffOutput: string,
@@ -507,13 +524,13 @@ export function parseChangedLinesFromDiff(
   let currentPath: string | undefined;
   for (const raw of diffOutput.split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    if (line.startsWith("+++ b/")) {
-      currentPath = line.slice("+++ b/".length);
-      if (!result.has(currentPath)) result.set(currentPath, new Set());
-      continue;
-    }
     if (line.startsWith("+++ /dev/null")) {
       currentPath = undefined;
+      continue;
+    }
+    if (line.startsWith("+++ b/") || line.startsWith('+++ "b/')) {
+      currentPath = stripDiffPrefix(line.slice("+++ ".length), "b/");
+      if (!result.has(currentPath)) result.set(currentPath, new Set());
       continue;
     }
     if (!currentPath) continue;
@@ -536,34 +553,41 @@ export function parseChangedLinesFromDiff(
 
 /**
  * Compute per-file touched RIGHT-side line numbers between `base` and `head`
- * via local git (`git diff -U0 --no-renames`). Returns `undefined` when `cwd`
- * is not a git repo or either commit is unavailable.
+ * via local git (`git diff --no-ext-diff -U0 --no-renames`). Attempts a shallow
+ * fetch for missing commits when full SHAs are given. Returns `undefined` when
+ * `cwd` is not a git repo or either commit is unavailable.
  */
 export function changedLinesBetweenViaGit(
   cwd: string,
   base: string,
   head: string,
+  opts?: { readonly token?: string; readonly pullNumber?: number },
 ): Map<string, Set<number>> | undefined {
   if (!existsSync(cwd) || !GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) {
     return undefined;
   }
-  const gitEnv = minimalGitEnv();
-  const runGit = (args: readonly string[]) =>
-    spawnSync("git", args, {
-      cwd,
-      env: gitEnv,
-      encoding: "utf8",
-      timeout: GIT_COMPARE_TIMEOUT_MS,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  if (runGit(["rev-parse", "--git-dir"]).status !== 0) return undefined;
   if (
-    runGit(["cat-file", "-e", `${base}^{commit}`]).status !== 0 ||
-    runGit(["cat-file", "-e", `${head}^{commit}`]).status !== 0
+    !ensureGitCommit(cwd, base, { token: opts?.token }) ||
+    !ensureGitCommit(cwd, head, {
+      token: opts?.token,
+      ...(opts?.pullNumber
+        ? { fallbackRef: `pull/${opts.pullNumber}/head` }
+        : {}),
+    })
   ) {
     return undefined;
   }
-  const diff = runGit(["diff", "-U0", "--no-renames", base, head]);
+  const diff = spawnSync(
+    "git",
+    ["diff", "--no-ext-diff", "-U0", "--no-renames", base, head],
+    {
+      cwd,
+      env: minimalGitEnv(),
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
   if (diff.status !== 0 || diff.error) return undefined;
   return parseChangedLinesFromDiff(diff.stdout);
 }
@@ -1659,14 +1683,9 @@ async function snapshotPriorComments(
           verifiedFixedShas,
         };
         threads.push(snap);
-        if (!t.viewerCanResolve) {
-          logger.warn("Cannot resolve a prior loupe thread; leaving it open", {
-            thread: t.id,
-            path: t.path,
-          });
-          continue;
+        if (t.viewerCanResolve) {
+          threadIds.push(t.id);
         }
-        threadIds.push(t.id);
       }
       after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
     } while (after && ++pages < MAX_PAGES);
@@ -1775,6 +1794,25 @@ function priorHasSuggestionBlock(body: string): boolean {
   return /^[ \t]{0,3}`{3,}suggestion\b/m.test(body);
 }
 
+/**
+ * Committable GitHub `suggestion` blocks apply directly to the thread's original
+ * diff anchor line. Only attach/render a suggestion during an in-place edit when
+ * the thread is live (not outdated), anchored to the exact same single line, and
+ * the finding has no multi-line `startLine` range.
+ */
+function canSafelyAttachSuggestionInPlace(
+  finding: Finding,
+  prior: PriorThreadSnapshot,
+): boolean {
+  return (
+    finding.suggestion !== undefined &&
+    !prior.isOutdated &&
+    prior.line !== null &&
+    prior.line === finding.line &&
+    finding.startLine === undefined
+  );
+}
+
 function shouldUpdateMatchedThread(
   finding: Finding,
   prior: PriorThreadSnapshot,
@@ -1789,14 +1827,14 @@ function shouldUpdateMatchedThread(
     return { shouldUpdate: false, upgradedToBlocker };
   }
   // Only edit a live kept thread in place on genuine upgrades (severity
-  // escalation, newly added committable suggestion, or newly attached verified
-  // repro proof). Never rewrite untouched root comments on mere wording
-  // paraphrases, which breaks human discussion context.
+  // escalation, newly added committable suggestion safely anchored to the same
+  // line, or newly attached verified repro proof). Never rewrite untouched root
+  // comments on mere wording paraphrases, which breaks human discussion context.
   if (severityUpgraded) {
     return { shouldUpdate: true, upgradedToBlocker };
   }
   if (
-    finding.suggestion !== undefined &&
+    canSafelyAttachSuggestionInPlace(finding, prior) &&
     !priorHasSuggestionBlock(prior.body)
   ) {
     return { shouldUpdate: true, upgradedToBlocker };
@@ -1995,29 +2033,32 @@ export function reconcilePriorThreads(input: {
   const toResolveStranded: PriorThreadSnapshot[] = [];
   for (const t of priorThreads) {
     if (claimedThreadIds.has(t.threadId)) continue;
-    if (!t.viewerCanResolve) continue;
     const fileStillAtHead = !headPaths || headPaths.has(t.path);
     if (fileStillAtHead) {
       // Never resolve unmatched live prior threads or claim Verified fixed on
       // a degraded/partial run.
       if (degraded) continue;
-      const alreadyReplied = t.verifiedFixedShas.some(
-        (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
-      );
+      const alreadyReplied =
+        (!t.viewerCanResolve && t.verifiedFixedShas.length > 0) ||
+        t.verifiedFixedShas.some(
+          (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
+        );
       const sameHeadRerun =
-        t.sha !== undefined && t.sha.toLowerCase() === headSha.toLowerCase();
+        t.sha !== undefined &&
+        (headSha.toLowerCase().startsWith(t.sha.toLowerCase()) ||
+          t.sha.toLowerCase().startsWith(headSha.toLowerCase()));
       const linesTouched = sameHeadRerun
         ? false
-        : touchedLinesByPath !== undefined
-          ? t.isOutdated ||
-            isLineNearTouched(touchedLinesByPath.get(t.path), t.line)
-          : false;
+        : t.isOutdated ||
+          (touchedLinesByPath !== undefined &&
+            isLineNearTouched(touchedLinesByPath.get(t.path), t.line));
       const shouldReplyVerifiedFixed =
         linesTouched && t.rootCommentId !== undefined && !alreadyReplied;
       toVerifyFixedAndResolve.push({
         prior: t,
         shouldReplyVerifiedFixed,
         needsReopenSupersede:
+          t.viewerCanResolve &&
           !shouldReplyVerifiedFixed &&
           t.hasPriorDismissalMarker &&
           t.rootCommentId !== undefined,
@@ -2035,6 +2076,23 @@ export function reconcilePriorThreads(input: {
     toResolveStranded,
     upgradedToBlocker,
   };
+}
+
+function isResolveForbiddenError(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  if (status === 403) return true;
+  const errors = (err as { errors?: ReadonlyArray<{ type?: unknown }> } | null)
+    ?.errors;
+  if (
+    Array.isArray(errors) &&
+    errors.some((e) => String(e?.type ?? "").toUpperCase() === "FORBIDDEN")
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /forbidden|resource not accessible|viewer does not have permission|not allowed to resolve/i.test(
+    msg,
+  );
 }
 
 /**
@@ -2062,14 +2120,40 @@ async function cleanupPriorComments(
       });
     }
   }
+  let warnedCannotResolve = false;
+  const warnCannotResolveOnce = (
+    threadId: string,
+    path?: string,
+    error?: string,
+  ): void => {
+    if (warnedCannotResolve) return;
+    warnedCannotResolve = true;
+    logger.warn(
+      'Cannot resolve prior loupe review threads; leaving them open. Grant `contents: write` or set `priorComments: "delete"` to enable cleanup.',
+      {
+        thread: threadId,
+        ...(path ? { path } : {}),
+        ...(error ? { error } : {}),
+      },
+    );
+  };
+  const unresolvable = snapshot.threads.find((t) => !t.viewerCanResolve);
+  if (unresolvable) {
+    warnCannotResolveOnce(unresolvable.threadId, unresolvable.path);
+  }
   for (const threadId of snapshot.threadIds) {
     try {
       await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
     } catch (err) {
-      logger.warn("Could not resolve a prior loupe thread", {
-        thread: threadId,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isResolveForbiddenError(err)) {
+        warnCannotResolveOnce(threadId, undefined, msg);
+      } else {
+        logger.warn("Could not resolve a prior loupe thread", {
+          thread: threadId,
+          error: msg,
+        });
+      }
     }
   }
   const n = snapshot.commentIds.length + snapshot.threadIds.length;
@@ -4593,6 +4677,8 @@ export type PostReviewOptions = {
   readonly suppressedFindings?: readonly Finding[];
   /** Per-file touched RIGHT-side lines in the incremental commit range (gates Verified fixed replies). */
   readonly touchedLinesByPath?: ReadonlyMap<string, ReadonlySet<number>>;
+  /** Optional GitHub token used for shallow-clone fetches of priorSha when computing incremental touched lines. */
+  readonly gitToken?: string;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
 };
@@ -4720,7 +4806,7 @@ export async function upsertCombinedSummary(
 ): Promise<void> {
   const self = await getSelfLogin(octokit);
   const comments = await listIssueComments(octokit, ref);
-  const prior = comments
+  const prior = [...comments]
     .reverse()
     .find(
       (comment) =>
@@ -4738,16 +4824,36 @@ export async function upsertCombinedSummary(
       ),
     ].map((match) => match[1]),
   );
-  const retainedMarkers = comments
-    .filter((comment) => comment.user?.login === self)
-    .flatMap((comment) => [
-      ...(comment.body?.matchAll(
-        /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->/g,
-      ) ?? []),
-    ])
-    .filter((match) => match[1] && !currentReviewers.has(match[1]))
-    .map((match) => match[0]);
-  const retainedUnique = [...new Set(retainedMarkers)];
+  // Retain at most one marker per reviewer not present in this run, always
+  // keeping the most recent marker (preferring non-stale comments over stale
+  // legacy comments) so getLastReviewed never regresses to an older SHA.
+  const latestRetainedByReviewer = new Map<string, string>();
+  const selfComments = comments.filter(
+    (comment) => comment.user?.login === self,
+  );
+  const staleSelfComments = selfComments.filter((comment) =>
+    comment.body?.includes("<!-- loupe:summary:stale -->"),
+  );
+  const activeSelfComments = selfComments.filter(
+    (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
+  );
+  for (const comment of [...staleSelfComments, ...activeSelfComments]) {
+    for (const match of comment.body?.matchAll(
+      /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->/g,
+    ) ?? []) {
+      const reviewer = match[1];
+      if (
+        !reviewer ||
+        reviewer === "combined" ||
+        reviewer === "stale" ||
+        currentReviewers.has(reviewer)
+      ) {
+        continue;
+      }
+      latestRetainedByReviewer.set(reviewer, match[0]);
+    }
+  }
+  const retainedUnique = [...latestRetainedByReviewer.values()];
   const trailer = [...retainedUnique, COMBINED_SUMMARY_MARKER].join("\n\n");
   const FINAL_COMBINED_CAP = 65_000;
   const maxMergedChars = Math.max(0, FINAL_COMBINED_CAP - trailer.length - 2);
@@ -4965,7 +5071,10 @@ export async function postReview(
   const touchedLinesByPath =
     opts.touchedLinesByPath ??
     (opts.workdir && opts.priorSha && opts.priorSha !== opts.headSha
-      ? changedLinesBetweenViaGit(opts.workdir, opts.priorSha, opts.headSha)
+      ? changedLinesBetweenViaGit(opts.workdir, opts.priorSha, opts.headSha, {
+          ...(opts.gitToken ? { token: opts.gitToken } : {}),
+          pullNumber: ref.pull_number,
+        })
       : undefined);
 
   const reconciliation =
@@ -4984,6 +5093,8 @@ export async function postReview(
       : undefined;
 
   const toPost = reconciliation ? reconciliation.toPost : inline;
+  let effectiveInline: readonly Finding[] = inline;
+  let effectiveDropped: readonly Note[] = dropped;
   const hasBlocker = [...inline, ...overflow, ...review.concerns].some(
     (f) => f.severity === "blocker",
   );
@@ -4996,9 +5107,7 @@ export async function postReview(
   const tag = makeMarker(opts.reviewerName, opts.headSha);
   const summaryTag = makeSummaryMarker(opts.reviewerName, opts.headSha);
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
-  const verdict = verdictLabel(inline, review, degraded, overflow);
   const scope = scopeLabel(opts.fileCount);
-  const stats = statLine(inline, review, opts.fileCount, degraded, overflow);
 
   const knownPaths = [
     ...new Set([
@@ -5039,10 +5148,22 @@ export async function postReview(
         const fid = findingIdMarker(entry.finding, opts.reviewerName, i);
         inlineFids.set(entry.finding, fid);
         // Preserve the thread's GitHub diff anchor line in the View-in-diff link.
-        const anchoredFinding =
+        // Never render a committable suggestion unless the thread is live at the
+        // exact single target line, so "Commit suggestion" cannot overwrite the
+        // wrong lines.
+        const baseAnchored =
           entry.prior.line !== null
             ? { ...entry.finding, line: entry.prior.line }
             : entry.finding;
+        const anchoredFinding: Finding = canSafelyAttachSuggestionInPlace(
+          entry.finding,
+          entry.prior,
+        )
+          ? baseAnchored
+          : (() => {
+              const { suggestion: _s, startLine: _sl, ...rest } = baseAnchored;
+              return rest;
+            })();
         const updatedBody = formatInlineComment(
           anchoredFinding,
           opts.reviewerName,
@@ -5123,44 +5244,123 @@ export async function postReview(
         },
       };
     });
-    const reviewPayload = {
-      ...ref,
-      commit_id: opts.headSha,
-      // GitHub requires content when a review has no inline comments. Keep that
-      // body visually empty while preserving PR-level blocker verdicts.
-      body: toPost.length > 0 ? "" : tag,
-      comments: submitted.map((s) => s.comment),
-    };
-    let createdReviewId: number | undefined;
-    try {
-      const created = await octokit.pulls.createReview({
-        ...reviewPayload,
-        event: hasBlocker ? "REQUEST_CHANGES" : "COMMENT",
-      });
-      createdReviewId = created?.data?.id;
-      if (hasBlocker) requestedChanges = true;
-    } catch (err) {
-      // GitHub rejects REQUEST_CHANGES (422) when the token's identity authored
-      // the PR, e.g. bot-opened promotion PRs reviewed with the same
-      // github-actions token. Still post the findings as a plain COMMENT
-      // review; the blocker severity stays visible on each comment and in the
-      // summary, only the changes-requested verdict is lost.
-      if (!hasBlocker || !isOwnPullRequestRejection(err)) throw err;
-      logger.warn(
-        "cannot request changes on own pull request; posting blocker findings as a COMMENT review",
+    const isHttp422 = (err: unknown): boolean =>
+      (err as { status?: unknown } | null)?.status === 422;
+    const isPrWideReview422 = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return /commit_id|pull request is (closed|locked)|not part of the pull request|was not found|pending review/i.test(
+        msg,
       );
-      if (toPost.length > 0) {
+    };
+
+    const createdReviewIds: number[] = [];
+    const rejectedFindings = new Set<Finding>();
+    const rejectedReasons: string[] = [];
+    let ownPrRejected = false;
+
+    const submitBatch = async (
+      batch: readonly (typeof submitted)[number][],
+      allowRequestChanges: boolean,
+    ): Promise<void> => {
+      const wantChanges =
+        allowRequestChanges &&
+        hasBlocker &&
+        !ownPrRejected &&
+        !requestedChanges;
+      const payload = {
+        ...ref,
+        commit_id: opts.headSha,
+        // GitHub requires content when a review has no inline comments. Keep that
+        // body visually empty while preserving PR-level blocker verdicts.
+        body: batch.length > 0 ? "" : tag,
+        comments: batch.map((s) => s.comment),
+      };
+      try {
         const created = await octokit.pulls.createReview({
-          ...reviewPayload,
-          event: "COMMENT",
+          ...payload,
+          event: wantChanges ? "REQUEST_CHANGES" : "COMMENT",
         });
-        createdReviewId = created?.data?.id;
+        if (typeof created?.data?.id === "number") {
+          createdReviewIds.push(created.data.id);
+        }
+        if (wantChanges) requestedChanges = true;
+        return;
+      } catch (err) {
+        // GitHub rejects REQUEST_CHANGES (422) when the token's identity authored
+        // the PR, e.g. bot-opened promotion PRs reviewed with the same
+        // github-actions token. Still post the findings as a plain COMMENT
+        // review; the blocker severity stays visible on each comment and in the
+        // summary, only the changes-requested verdict is lost.
+        if (wantChanges && isOwnPullRequestRejection(err)) {
+          ownPrRejected = true;
+          logger.warn(
+            "cannot request changes on own pull request; posting blocker findings as a COMMENT review",
+          );
+          if (batch.length > 0) {
+            await submitBatch(batch, false);
+          }
+          return;
+        }
+        if (batch.length === 0 || !isHttp422(err) || isPrWideReview422(err)) {
+          throw err;
+        }
+        // A comment-level HTTP 422 on a multi-comment batch must not drop all
+        // valid inline comments. Bisect the batch to isolate unanchorable
+        // comment(s) and demote only those into off-diff summary notes.
+        if (batch.length === 1) {
+          const rejected = batch[0];
+          if (rejected) {
+            rejectedFindings.add(rejected.finding);
+            rejectedReasons.push(
+              `${rejected.finding.path}:${rejected.finding.line} (${err instanceof Error ? err.message : String(err)})`,
+            );
+          }
+          return;
+        }
+        const mid = Math.floor(batch.length / 2);
+        await submitBatch(batch.slice(0, mid), allowRequestChanges);
+        await submitBatch(batch.slice(mid), allowRequestChanges);
+      }
+    };
+
+    await submitBatch(submitted, true);
+
+    if (rejectedFindings.size > 0) {
+      logger.warn(
+        "GitHub rejected one or more inline review anchors (HTTP 422); demoting those findings to off-diff summary notes",
+        {
+          rejected: rejectedFindings.size,
+          totalSubmitted: submitted.length,
+          anchors: rejectedReasons.slice(0, 10),
+        },
+      );
+      effectiveInline = inline.filter((f) => !rejectedFindings.has(f));
+      effectiveDropped = [
+        ...dropped,
+        ...toPost.filter((f) => rejectedFindings.has(f)),
+      ];
+      // If all inline batches failed or no sub-batch succeeded with
+      // REQUEST_CHANGES while blockers remain, preserve the blocker verdict.
+      if (hasBlocker && !requestedChanges && !ownPrRejected) {
+        try {
+          await submitBatch([], true);
+        } catch (err) {
+          logger.warn(
+            "Could not submit fallback REQUEST_CHANGES verdict after inline 422 recovery",
+            { error: err instanceof Error ? err.message : String(err) },
+          );
+        }
       }
     }
 
+    const postedSubmitted = submitted.filter(
+      (item) => !rejectedFindings.has(item.finding),
+    );
+    const createdReviewIdSet = new Set(createdReviewIds);
+
     if (
-      toPost.length > 0 &&
-      typeof createdReviewId === "number" &&
+      postedSubmitted.length > 0 &&
+      createdReviewIds.length > 0 &&
       typeof octokit.paginate === "function"
     ) {
       type PostedReviewComment = {
@@ -5211,7 +5411,7 @@ export async function postReview(
 
         // Pass 1: exact hidden fid marker match in the comment footer (immune
         // to GitHub's null-line bug and arbitrary fid text in finding bodies).
-        for (const item of submitted) {
+        for (const item of postedSubmitted) {
           if (
             inlineUrls.has(item.finding) ||
             inlineCommentIds.has(item.finding)
@@ -5228,7 +5428,7 @@ export async function postReview(
         }
 
         // Pass 2: exact body match for comments without fid markers.
-        for (const item of submitted) {
+        for (const item of postedSubmitted) {
           if (
             inlineUrls.has(item.finding) ||
             inlineCommentIds.has(item.finding)
@@ -5247,7 +5447,7 @@ export async function postReview(
         // Pass 3: line/original_line fallback ONLY when (path, line) is
         // unambiguous among remaining unmatched findings and comments.
         const unmatchedByLoc = new Map<string, number>();
-        for (const item of submitted) {
+        for (const item of postedSubmitted) {
           if (
             inlineUrls.has(item.finding) ||
             inlineCommentIds.has(item.finding)
@@ -5257,7 +5457,7 @@ export async function postReview(
           const k = `${item.finding.path}\0${item.finding.line}`;
           unmatchedByLoc.set(k, (unmatchedByLoc.get(k) ?? 0) + 1);
         }
-        for (const item of submitted) {
+        for (const item of postedSubmitted) {
           if (
             inlineUrls.has(item.finding) ||
             inlineCommentIds.has(item.finding)
@@ -5281,25 +5481,27 @@ export async function postReview(
       };
 
       if (typeof octokit.pulls.listCommentsForReview === "function") {
-        try {
-          const posted = (await octokit.paginate(
-            octokit.pulls.listCommentsForReview,
-            { ...ref, review_id: createdReviewId, per_page: 100 },
-            capPages(),
-          )) as readonly PostedReviewComment[];
-          matchPostedUrls(posted);
-        } catch (err) {
-          logger.debug(
-            "listCommentsForReview failed; will attempt listReviewComments fallback",
-            { error: err instanceof Error ? err.message : String(err) },
-          );
+        for (const reviewId of createdReviewIds) {
+          try {
+            const posted = (await octokit.paginate(
+              octokit.pulls.listCommentsForReview,
+              { ...ref, review_id: reviewId, per_page: 100 },
+              capPages(),
+            )) as readonly PostedReviewComment[];
+            matchPostedUrls(posted);
+          } catch (err) {
+            logger.debug(
+              "listCommentsForReview failed; will attempt listReviewComments fallback",
+              { error: err instanceof Error ? err.message : String(err) },
+            );
+          }
         }
       }
 
       // Fallback to PR-wide review comments filtered by pull_request_review_id
       // if listCommentsForReview threw, was unavailable, or returned partial results.
       if (
-        submitted.some((item) => !inlineUrls.has(item.finding)) &&
+        postedSubmitted.some((item) => !inlineUrls.has(item.finding)) &&
         typeof octokit.pulls.listReviewComments === "function"
       ) {
         try {
@@ -5310,7 +5512,8 @@ export async function postReview(
           )) as readonly PostedReviewComment[];
           const scopedToReview = allPrComments.filter(
             (c) =>
-              c.pull_request_review_id === createdReviewId &&
+              typeof c.pull_request_review_id === "number" &&
+              createdReviewIdSet.has(c.pull_request_review_id) &&
               (c.in_reply_to_id === undefined || c.in_reply_to_id === null),
           );
           matchPostedUrls(scopedToReview);
@@ -5324,6 +5527,15 @@ export async function postReview(
     }
   }
 
+  const verdict = verdictLabel(effectiveInline, review, degraded, overflow);
+  const stats = statLine(
+    effectiveInline,
+    review,
+    opts.fileCount,
+    degraded,
+    overflow,
+  );
+
   const summaryBody = renderReviewBody({
     ref,
     title,
@@ -5332,10 +5544,10 @@ export async function postReview(
     scope,
     stats,
     review,
-    inline,
+    inline: effectiveInline,
     inlineUrls,
     overflow,
-    dropped,
+    dropped: effectiveDropped,
     diagnostics: opts.diagnostics,
     degraded,
     headSha: opts.headSha,
@@ -5355,7 +5567,7 @@ export async function postReview(
   if (!opts.deferSummary) {
     const self = await getSelfLogin(octokit);
     const comments = await listIssueComments(octokit, ref);
-    const priorSummary = comments
+    const priorSummary = [...comments]
       .reverse()
       .find(
         (comment) =>
@@ -5395,6 +5607,27 @@ export async function postReview(
     const strandedIds = new Set(
       reconciliation.toResolveStranded.map((t) => t.threadId),
     );
+    let warnedCannotResolve = false;
+    const warnCannotResolveOnce = (threadId: string, err?: unknown): void => {
+      if (warnedCannotResolve) return;
+      warnedCannotResolve = true;
+      logger.warn(
+        'Cannot resolve a prior loupe thread; leaving it open. Grant `contents: write` to allow resolving review threads, or set `priorComments: "delete"`.',
+        {
+          thread: threadId,
+          ...(err !== undefined
+            ? {
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : typeof err === "string"
+                      ? err
+                      : JSON.stringify(err),
+              }
+            : {}),
+        },
+      );
+    };
     const postReopenSupersede = async (
       t: PriorThreadSnapshot,
     ): Promise<void> => {
@@ -5452,36 +5685,60 @@ export async function postReview(
         } else if (verified.needsReopenSupersede) {
           await postReopenSupersede(verified.prior);
         }
+        if (!verified.prior.viewerCanResolve) {
+          warnCannotResolveOnce(verified.prior.threadId);
+          continue;
+        }
         try {
           await resolveReviewThread(octokit, verified.prior.threadId);
         } catch (err) {
-          logger.warn("Could not resolve a verified-fixed loupe thread", {
-            thread: verified.prior.threadId,
-            error: err instanceof Error ? err.message : String(err),
-          });
+          if (isResolveForbiddenError(err)) {
+            warnCannotResolveOnce(verified.prior.threadId, err);
+          } else {
+            logger.warn("Could not resolve a verified-fixed loupe thread", {
+              thread: verified.prior.threadId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       } else if (outdatedIds.has(priorThread.threadId)) {
+        if (!priorThread.viewerCanResolve) {
+          warnCannotResolveOnce(priorThread.threadId);
+          continue;
+        }
         await postReopenSupersede(priorThread);
         try {
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {
-          logger.warn(
-            "Could not resolve an outdated re-anchored loupe thread",
-            {
-              thread: priorThread.threadId,
-              error: err instanceof Error ? err.message : String(err),
-            },
-          );
+          if (isResolveForbiddenError(err)) {
+            warnCannotResolveOnce(priorThread.threadId, err);
+          } else {
+            logger.warn(
+              "Could not resolve an outdated re-anchored loupe thread",
+              {
+                thread: priorThread.threadId,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
+          }
         }
       } else if (strandedIds.has(priorThread.threadId)) {
+        if (!priorThread.viewerCanResolve) {
+          warnCannotResolveOnce(priorThread.threadId);
+          continue;
+        }
         await postReopenSupersede(priorThread);
         try {
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {
-          logger.warn("Could not resolve a stranded loupe thread", {
-            thread: priorThread.threadId,
-            error: err instanceof Error ? err.message : String(err),
-          });
+          if (isResolveForbiddenError(err)) {
+            warnCannotResolveOnce(priorThread.threadId, err);
+          } else {
+            logger.warn("Could not resolve a stranded loupe thread", {
+              thread: priorThread.threadId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       }
     }
@@ -5490,7 +5747,7 @@ export async function postReview(
   }
 
   if (opts.onPublishMeta) {
-    const postedComments: PostedInlineComment[] = inline.map((f) => {
+    const postedComments: PostedInlineComment[] = effectiveInline.map((f) => {
       const commentId = inlineCommentIds.get(f);
       const url = inlineUrls.get(f);
       const fp = fingerprints.get(f);

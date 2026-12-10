@@ -43,12 +43,13 @@ function inferBareModelProvider(modelId: string): string | undefined {
  * omitting a well-known provider prefix.
  */
 export function normalizeModelId(raw: string): string {
-  let id = raw.trim().toLowerCase();
-  if (!id) return "";
-  // Preserve any voter-disambiguation suffix (`@harness`, `@reasoning`, `@harness:reasoning`).
-  const atIdx = id.indexOf("@");
-  const suffix = atIdx > 0 ? id.slice(atIdx) : "";
-  if (atIdx > 0) id = id.slice(0, atIdx);
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  // Preserve any voter-disambiguation suffix (`@harness`, `@reasoning`, `@harness:reasoning`)
+  // without mis-splitting versioned model IDs such as `claude-sonnet-4@20250514`.
+  const split = splitModelVoterSuffix(trimmed);
+  let id = split.base;
+  const suffix = split.suffix;
   // Convert leading `provider:<model>` (including `gateway:org/model`) into `/`.
   if (/^[a-z0-9._-]+:[^\s]+$/.test(id)) {
     const colon = id.indexOf(":");
@@ -79,22 +80,35 @@ export function normalizeModelId(raw: string): string {
 /** Return the provider/family prefix of a model id (e.g. "openai", "anthropic"). */
 export function modelFamily(raw: string): string {
   const canonical = normalizeModelId(raw);
-  const atIdx = canonical.indexOf("@");
-  const base = atIdx > 0 ? canonical.slice(0, atIdx) : canonical;
+  const base = splitModelVoterSuffix(canonical).base;
   const slash = base.indexOf("/");
   return slash > 0 ? base.slice(0, slash) : base;
 }
 
-function splitModelVoterSuffix(raw: string): {
+const KNOWN_VOTER_SUFFIX_RE =
+  /^@(?:(?:whip|pi|claude|codex|default)(?::(?:low|medium|high|default))?|(?:low|medium|high|default)|[a-z][a-z0-9._-]*:(?:low|medium|high|default))$/i;
+
+/**
+ * Split a trailing voter-disambiguation qualifier (`@harness`, `@reasoning`,
+ * `@harness:reasoning`) from a model id using `lastIndexOf("@")` while keeping
+ * version/date pins (e.g. `claude-sonnet-4@20250514`) intact in `base`.
+ */
+export function splitModelVoterSuffix(raw: string): {
   readonly base: string;
   readonly suffix: string;
 } {
   const trimmed = raw.trim();
-  const atIdx = trimmed.indexOf("@");
-  if (atIdx > 0) {
+  const lastAt = trimmed.lastIndexOf("@");
+  if (lastAt <= 0) return { base: trimmed, suffix: "" };
+  const candidate = trimmed.slice(lastAt);
+  const hasEarlierAt = trimmed.indexOf("@") < lastAt;
+  if (
+    KNOWN_VOTER_SUFFIX_RE.test(candidate) ||
+    (hasEarlierAt && !/^@\d/.test(candidate))
+  ) {
     return {
-      base: trimmed.slice(0, atIdx),
-      suffix: trimmed.slice(atIdx),
+      base: trimmed.slice(0, lastAt),
+      suffix: candidate,
     };
   }
   return { base: trimmed, suffix: "" };
@@ -450,9 +464,17 @@ export function mergeEnsemble(
       if (lineDelta > ENSEMBLE_EXTENDED_PROXIMITY) {
         break;
       }
-      // Never cluster two findings from the same voter beyond the tight
-      // 5-line window; extended matching is only for cross-voter anchoring drift.
-      if (lineDelta > ENSEMBLE_PROXIMITY && c.models.has(member.voterId)) {
+      // Never merge two distinct findings from the same voter at the loose
+      // cross-model similarity floor (0.1). Only collapse same-voter entries
+      // when they are near-verbatim duplicates within the tight window.
+      if (c.models.has(member.voterId)) {
+        if (
+          lineDelta <= ENSEMBLE_PROXIMITY &&
+          isSameVoterDuplicate(c.anchor.finding, member.finding)
+        ) {
+          target = c;
+          break;
+        }
         continue;
       }
       if (findingsAgree(c.anchor.finding, member.finding)) {
@@ -824,6 +846,17 @@ export const DEDUPE_TIGHT_PROXIMITY = 3;
 export const DEDUPE_BODY_SIMILARITY_THRESHOLD = 0.45;
 export const DEDUPE_TITLE_SIMILARITY_THRESHOLD = 0.5;
 const SPECIFIC_TITLE_MIN_WORDS = 4;
+
+function isSameVoterDuplicate(a: Finding, b: Finding): boolean {
+  if (a.path !== b.path) return false;
+  if (isDegenerateBody(a.body) || isDegenerateBody(b.body)) {
+    return (
+      Math.abs(a.line - b.line) <= 1 &&
+      a.body.trim().toLowerCase() === b.body.trim().toLowerCase()
+    );
+  }
+  return bodySimilarity(a.body, b.body) >= DEDUPE_BODY_SIMILARITY_THRESHOLD;
+}
 
 const GENERIC_REVIEWERS = new Set(["code", "default"]);
 

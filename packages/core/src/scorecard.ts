@@ -1440,8 +1440,12 @@ function parseIssueCommentsForStatus(
       continue;
     }
 
+    if (body.includes("<!-- loupe:summary:stale -->")) {
+      continue;
+    }
+
     const standaloneMatch =
-      /<!-- loupe:summary:(?!combined\b)([^\s]+) sha=[0-9a-f]{7,40} -->/.exec(
+      /<!-- loupe:summary:(?!combined\b|stale\b)([^\s]+) sha=[0-9a-f]{7,40} -->/.exec(
         body,
       );
     const reviewer = standaloneMatch?.[1];

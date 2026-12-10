@@ -931,7 +931,11 @@ describe("runReview end to end", () => {
 
     expect(contexts[0]!.userPrompt).not.toContain("Files to reassess");
     expect(result.diagnostics.incremental).toBe("unknown");
-    expect(api.graphql).not.toHaveBeenCalled();
+    expect(
+      api.graphql.mock.calls.filter(([q]) =>
+        String(q).includes("resolveReviewThread"),
+      ),
+    ).toEqual([]);
     expect(api.calls).toEqual(["createComment"]);
     expect(api.issues.createComment.mock.calls[0]![0]!.body).toContain(
       "⚠️ degraded run",
@@ -1548,7 +1552,11 @@ describe("runReview end to end", () => {
     const { harness } = fakeHarness({ agentic: reviewJson([]) });
     const result = await runReview(request(api, harness, checkout()));
     expect(result.diagnostics.incremental).toBe("unknown");
-    expect(api.graphql).not.toHaveBeenCalled();
+    expect(
+      api.graphql.mock.calls.filter(([q]) =>
+        String(q).includes("resolveReviewThread"),
+      ),
+    ).toEqual([]);
     expect(api.calls).toEqual(["updateComment"]);
   });
 
@@ -1565,7 +1573,9 @@ describe("runReview end to end", () => {
     );
     expect(result.inlineCount).toBe(1);
     expect(api.calls).toEqual([]);
-    expect(api.graphql).not.toHaveBeenCalled();
+    expect(
+      api.graphql.mock.calls.filter(([q]) => String(q).includes("mutation")),
+    ).toEqual([]);
   });
 
   it("skips publishing when the PR merged before postReview, keeping the findings on the result", async () => {
@@ -1585,7 +1595,9 @@ describe("runReview end to end", () => {
     expect(api.pulls.createReview).not.toHaveBeenCalled();
     expect(api.issues.createComment).not.toHaveBeenCalled();
     expect(api.issues.updateComment).not.toHaveBeenCalled();
-    expect(api.graphql).not.toHaveBeenCalled();
+    expect(
+      api.graphql.mock.calls.filter(([q]) => String(q).includes("mutation")),
+    ).toEqual([]);
     // The skip is reported with the reason, and no head was stamped.
     expect(result.skipped).toEqual({ reason: "merged" });
     expect(result.summaryBody).toBeUndefined();
@@ -3204,5 +3216,321 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       ).toBeUndefined();
       expect(produced.diagnostics.verify, c.label).toBe(c.expectedVerifyDiag);
     }
+  });
+
+  it("runs majority and minority verification concurrently via Promise.all and deduplicates promoted minority findings against inline", async () => {
+    const api = fakeOctokit({});
+    const majorityFinding = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker" as const,
+      title: "Unhandled rejection in selectThing",
+      body: "selectThing rejects without catching upstream errors in caller.",
+    };
+    const minorityDup = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "warning" as const,
+      title: "Unhandled rejection in selectThing",
+      body: "selectThing rejects without catching upstream errors in caller.",
+    };
+    const minorityDistinct = {
+      path: "svc/b.ts",
+      line: 11,
+      severity: "warning" as const,
+      title: "Missing bounds check in B",
+      body: "Array index in B can exceed bounds when empty.",
+    };
+
+    let activeVerifyCalls = 0;
+    let maxConcurrentVerify = 0;
+    let releaseBoth!: () => void;
+    const bothEntered = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          activeVerifyCalls++;
+          maxConcurrentVerify = Math.max(
+            maxConcurrentVerify,
+            activeVerifyCalls,
+          );
+          if (activeVerifyCalls >= 2) releaseBoth();
+          await Promise.race([
+            bothEntered,
+            new Promise((r) => setTimeout(r, 250)),
+          ]);
+          activeVerifyCalls--;
+          const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+            Number(m[1]),
+          );
+          return JSON.stringify({
+            verdicts: ids.map((index) => ({
+              index,
+              real: true,
+              reason: "Confirmed",
+            })),
+          });
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([majorityFinding, minorityDistinct]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([majorityFinding]);
+        }
+        // Third leg raises a differently worded variant on same line that lands
+        // in uncertain or tests promoted dedup when merged against inline.
+        return reviewJson([
+          {
+            ...minorityDup,
+            line: 2,
+            body: "Completely different phrasing for rejection crash in selectThing handler.",
+          },
+        ]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+      }),
+    );
+
+    expect(maxConcurrentVerify).toBeGreaterThanOrEqual(2);
+    // Majority finding + distinct promoted minority finding kept; duplicate promoted finding deduped against inline.
+    expect(produced.inline).toHaveLength(2);
+    expect(produced.inline.map((f) => f.title)).toEqual([
+      "Unhandled rejection in selectThing",
+      "Missing bounds check in B",
+    ]);
+  });
+
+  it("strips dismissed uncertain minority findings via fingerprint and suppresses dismissed off-diff notes", async () => {
+    const dir = checkout();
+    const { computeFindingFingerprint } = await import("../src/fingerprint");
+    const fp = computeFindingFingerprint({
+      path: "svc/b.ts",
+      line: 11,
+      diffPatch: patchB,
+    });
+    const api = fakeOctokit({});
+    const dismissedResolved = [
+      {
+        reviewer: "code",
+        sha: "0".repeat(40),
+        path: "svc/b.ts",
+        line: 11,
+        fingerprint: fp,
+        body: "Intentional behavior on B line eleven.",
+        url: "https://example.test/r1",
+        resolvedBy: "alice",
+      },
+      {
+        reviewer: "code",
+        sha: "0".repeat(40),
+        path: "svc/a.ts",
+        line: 99,
+        body: "Off-diff note already dismissed by human.",
+        url: "https://example.test/r2",
+        resolvedBy: "alice",
+      },
+    ];
+
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return verifyAll(1);
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            {
+              path: "svc/b.ts",
+              line: 11,
+              severity: "warning",
+              body: "Intentional behavior on B line eleven.",
+            },
+            {
+              path: "svc/a.ts",
+              line: 99,
+              severity: "warning",
+              body: "Off-diff note already dismissed by human.",
+            },
+          ]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, dir, {
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        prefetchedResolved: dismissedResolved,
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(0);
+    expect(produced.uncertain).toHaveLength(0);
+    expect(produced.dropped).toHaveLength(0);
+    expect(produced.diagnostics.dismissedDropped).toBe(2);
+  });
+
+  it("enforces noise profile on concerns (pre- and post-verification) and dropped notes", async () => {
+    const api = fakeOctokit({});
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          // Downgrade concern #0 from warning -> nit (must be dropped by chill profile post-verify).
+          return JSON.stringify({
+            verdicts: [
+              {
+                index: 0,
+                real: true,
+                severity: "nit",
+                reason: "Minor style concern",
+              },
+            ],
+          });
+        }
+        return JSON.stringify({
+          summary: "Concerns and notes",
+          findings: [
+            {
+              path: "svc/a.ts",
+              line: 99,
+              severity: "nit",
+              body: "Off-diff nit should be filtered by chill profile.",
+            },
+          ],
+          concerns: [
+            {
+              severity: "nit",
+              title: "Pre-verify nit concern",
+              detail: "Should be dropped before verification under chill.",
+            },
+            {
+              severity: "warning",
+              title: "Downgraded concern",
+              detail: "Verifier downgrades this to nit.",
+            },
+          ],
+          highlights: [],
+        });
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), { profile: "chill" }),
+    );
+    expect(produced.dropped).toHaveLength(0);
+    expect(produced.review.concerns).toHaveLength(0);
+    // 1 off-diff nit + 1 pre-verify nit concern + 1 post-verify downgraded concern = 3.
+    expect(produced.diagnostics.profileDropped).toBe(3);
+  });
+
+  it("prefetches resolved threads once in single-reviewer runReview, passes resolvedCount, and returns updated post-dismissal ReviewResult", async () => {
+    const api = fakeOctokit({
+      priorSummarySha: SHA_A,
+      compare: ["svc/a.ts"],
+      resolvedThreads: [
+        {
+          id: "t-resolved-1",
+          path: "svc/a.ts",
+          line: 2,
+          body: "Old resolved blocker on selectThing.",
+          resolvedBy: { login: "alice" },
+        },
+      ],
+    });
+    const { harness } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Old resolved blocker on selectThing.",
+        },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const result = await runReview(request(api, harness, checkout()));
+
+    // GraphQL query for resolved threads ran once in produceReview and was reused
+    // by publishReview (plus snapshotPriorComments in postReview = 2 total reads, not 3).
+    const readQueries = api.graphql.mock.calls.filter(([q]) =>
+      String(q).includes("query LoupeReviewThreads"),
+    );
+    expect(readQueries.length).toBeLessThanOrEqual(2);
+    expect(result.inlineCount).toBe(0);
+    expect(result.inline).toEqual([]);
+    expect(result.requestedChanges).toBe(false);
+    expect(result.diagnostics.dismissedDropped).toBe(1);
+    expect(result.summaryBody).toContain("1 resolved");
+  });
+
+  it("lazily writes diffPath for agentic verification when primary ran with agentic: false", async () => {
+    const api = fakeOctokit({});
+    let verifyPrompt = "";
+    let diffExistedDuringVerify = false;
+    let capturedDiffPath: string | undefined;
+
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyPrompt = ctx.userPrompt;
+          const m = /Full unified diff path:\s+`([^`]+)`/.exec(ctx.userPrompt);
+          capturedDiffPath = m?.[1];
+          diffExistedDuringVerify = Boolean(
+            capturedDiffPath && existsSync(capturedDiffPath),
+          );
+          return verifyAll(1);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Headless primary finding",
+            body: "Needs agentic verification with diff file.",
+          },
+        ]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), { agentic: false }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    expect(verifyPrompt).toContain("Full unified diff path:");
+    expect(diffExistedDuringVerify).toBe(true);
+    // Cleaned up by finally block after produceReview finishes.
+    expect(capturedDiffPath && existsSync(capturedDiffPath)).toBe(false);
   });
 });

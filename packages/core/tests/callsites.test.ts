@@ -18,6 +18,7 @@ import {
   importsSymbol,
   packageRoot,
   renderCallSites,
+  runSearchAsync,
   transitiveCallSites,
 } from "../src/callsites";
 
@@ -1304,5 +1305,109 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     expect(groupB?.sites.map((s) => s.path)).toEqual([
       "packages/b/src/callerB.ts",
     ]);
+  });
+
+  it("caps renderCallSites output length, excludes generated dirs, bounds hop frontier, and enforces runSearchAsync timeout/maxBytes", async () => {
+    // 1. renderCallSites char cap
+    const largeGroups = Array.from({ length: 40 }, (_, i) => ({
+      name: `exportedSymbol${i}`,
+      sites: Array.from({ length: 5 }, (_, j) => ({
+        path: `packages/app/src/caller_${i}_${j}.ts`,
+        line: j + 1,
+        text: `return exportedSymbol${i}(${"arg,".repeat(25)});`,
+      })),
+    }));
+    const renderedMidGroup = renderCallSites(largeGroups, "", 600);
+    expect(renderedMidGroup.length).toBeLessThanOrEqual(600);
+    expect(renderedMidGroup).toContain("truncated");
+    const renderedBetweenGroups = renderCallSites(largeGroups, "", 1500);
+    expect(renderedBetweenGroups.length).toBeLessThanOrEqual(1500);
+    expect(renderedBetweenGroups).toContain("omitted");
+
+    // 2. Excludes .next, .venv, vendor, .turbo, out, .worktrees
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-exclude-"));
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(join(cwd, "package.json"), '{"name":"@acme/excl"}\n');
+    writeFileSync(
+      join(cwd, "src/def.ts"),
+      "export function secretTarget() { return 1; }\n",
+    );
+    writeFileSync(
+      join(cwd, "src/real.ts"),
+      'import { secretTarget } from "./def";\nexport function useReal() { return secretTarget(); }\n',
+    );
+    for (const dir of [
+      ".next",
+      ".venv",
+      "vendor",
+      ".turbo",
+      "out",
+      ".worktrees",
+    ]) {
+      mkdirSync(join(cwd, dir), { recursive: true });
+      writeFileSync(
+        join(cwd, dir, "ignored.ts"),
+        "export function noisy() { return secretTarget(); }\n",
+      );
+    }
+    const found = await findCallSites(
+      cwd,
+      ["secretTarget"],
+      new Set(["src/def.ts"]),
+      ".",
+    );
+    const paths = (found.get("secretTarget") ?? []).map((s) => s.path);
+    expect(paths.every((p) => p === "src/real.ts")).toBe(true);
+    expect(paths.length).toBeGreaterThan(0);
+
+    // 3. Frontier cap per hop (<= 30 next-hop symbols even if 35 callers exist)
+    const hopCwd = mkdtempSync(join(tmpdir(), "loupe-cs-frontier-"));
+    mkdirSync(join(hopCwd, "src"), { recursive: true });
+    writeFileSync(join(hopCwd, "package.json"), '{"name":"@acme/hop"}\n');
+    writeFileSync(
+      join(hopCwd, "src/root.ts"),
+      "export function rootFn() { return 1; }\n",
+    );
+    const wrappers: string[] = ['import { rootFn } from "./root";'];
+    const leafCalls: string[] = [];
+    for (let i = 0; i < 35; i++) {
+      wrappers.push(`export function wrapFn${i}() { return rootFn(); }`);
+      leafCalls.push(`wrapFn${i}();`);
+    }
+    writeFileSync(join(hopCwd, "src/wrappers.ts"), `${wrappers.join("\n")}\n`);
+    writeFileSync(
+      join(hopCwd, "src/leaf.ts"),
+      `import * as w from "./wrappers";\n${leafCalls.map((c) => `export function run${c.replace(/\W+/g, "")}() { return ${c} }`).join("\n")}\n`,
+    );
+    const hopGroups = await transitiveCallSites(
+      hopCwd,
+      [{ name: "rootFn", file: "src/root.ts" }],
+      new Set(["src/root.ts"]),
+    );
+    // Hop 0 has 1 group (rootFn), hop 1 is capped at <= 30 frontier symbols.
+    const hop1Groups = hopGroups.filter((g) => g.via?.uses === "rootFn");
+    expect(hop1Groups.length).toBeLessThanOrEqual(30);
+
+    // 4. runSearchAsync timeout and early SIGTERM on maxBytes
+    const timedOut = await runSearchAsync(
+      "node",
+      ["-e", "setTimeout(() => {}, 5000)"],
+      hopCwd,
+      { timeoutMs: 120 },
+    );
+    expect(timedOut).toEqual({ ok: false, stdout: "" });
+
+    const truncated = await runSearchAsync(
+      "node",
+      [
+        "-e",
+        'for (let i = 0; i < 5000; i++) process.stdout.write("line-" + i + "-" + "x".repeat(80) + "\\n");',
+      ],
+      hopCwd,
+      { maxBytes: 1024, timeoutMs: 5_000 },
+    );
+    expect(truncated.ok).toBe(true);
+    expect(truncated.stdout.length).toBeGreaterThan(0);
+    expect(truncated.stdout.length).toBeLessThanOrEqual(1024);
   });
 });

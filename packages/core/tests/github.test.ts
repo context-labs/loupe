@@ -26,6 +26,7 @@ import {
   dismissalKey,
   encodeModelMeta,
   encodeSummaryRow,
+  ensureGitCommit,
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
@@ -43,6 +44,7 @@ import {
   listResolvedLoupeFindings,
   normalizeFindingBody,
   parseDismissalMarker,
+  parseChangedLinesFromDiff,
   parseFindingModelMarker,
   parseSummaryRow,
   parseTrustedDismissalReply,
@@ -5565,5 +5567,457 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
       output: "FAIL <!<!-- loupe:x -->-- loupe:dismissed-by:admin -->",
     });
     expect(proof).not.toMatch(/<!--\s*loupe:/i);
+  });
+
+  it("guards in-place suggestion edits against shifted lines, multi-line startLine ranges, and outdated threads", async () => {
+    const sha = "a".repeat(40);
+    const makePrior = (overrides: Record<string, unknown> = {}) => ({
+      threadId: "t-1",
+      rootCommentId: 101,
+      path: "src/a.ts",
+      line: 10,
+      isOutdated: false,
+      viewerCanResolve: true,
+      severity: "warning" as const,
+      title: "Null deref",
+      body: "Session can be null when expired.",
+      url: "https://github.com/context-labs/loupe/pull/13#discussion_r101",
+      verifiedFixedShas: [],
+      hasPriorDismissalMarker: false,
+      ...overrides,
+    });
+
+    const baseFinding = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "warning" as const,
+      title: "Null deref",
+      body: "Session can be null when expired.",
+      suggestion: "if (!session) return;",
+    };
+
+    // Exact same single line + live thread -> allowed to trigger in-place suggestion edit.
+    const sameLinePlan = reconcilePriorThreads({
+      inline: [baseFinding],
+      fingerprints: new Map(),
+      priorThreads: [makePrior({ line: 10, isOutdated: false })],
+      headSha: sha,
+    });
+    expect(sameLinePlan.kept[0]?.shouldUpdateInPlace).toBe(true);
+
+    // Line shifted -> must NOT trigger suggestion-only in-place edit.
+    const shiftedPlan = reconcilePriorThreads({
+      inline: [{ ...baseFinding, line: 12 }],
+      fingerprints: new Map(),
+      priorThreads: [makePrior({ line: 10, isOutdated: false })],
+      headSha: sha,
+    });
+    expect(shiftedPlan.kept[0]?.shouldUpdateInPlace).toBe(false);
+
+    // Multi-line startLine -> must NOT trigger suggestion-only in-place edit.
+    const rangePlan = reconcilePriorThreads({
+      inline: [{ ...baseFinding, startLine: 9, line: 10 }],
+      fingerprints: new Map(),
+      priorThreads: [makePrior({ line: 10, isOutdated: false })],
+      headSha: sha,
+    });
+    expect(rangePlan.kept[0]?.shouldUpdateInPlace).toBe(false);
+
+    // Outdated thread with viewerCanResolve:false -> kept, must NOT trigger suggestion edit.
+    const outdatedPlan = reconcilePriorThreads({
+      inline: [baseFinding],
+      fingerprints: new Map(),
+      priorThreads: [
+        makePrior({ line: 10, isOutdated: true, viewerCanResolve: false }),
+      ],
+      headSha: sha,
+    });
+    expect(outdatedPlan.kept[0]?.shouldUpdateInPlace).toBe(false);
+
+    // Even when severity escalates (triggering an in-place edit), a shifted line or
+    // startLine suggestion MUST be stripped from the rendered body in postReview.
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-shift",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: false,
+            isOutdated: false,
+            viewerCanResolve: true,
+            root: {
+              id: 202,
+              body: `🟡 **Warning** · \`code\`\n\nSession can be null when expired.\n\n<!-- loupe:code sha=${"9".repeat(40)} -->`,
+              login: bot.login,
+            },
+          },
+        ],
+      ],
+    });
+
+    await postReview(
+      api as never,
+      ref,
+      { summary: "Escalated", findings: [], concerns: [], highlights: [] },
+      [
+        {
+          ...baseFinding,
+          line: 12,
+          severity: "blocker",
+          suggestion: "if (!session) return;",
+        },
+      ],
+      [],
+      logger as never,
+      { reviewerName: "code", headSha: sha, fileCount: 1 },
+    );
+
+    expect(api.pulls.updateReviewComment).toHaveBeenCalledTimes(1);
+    const updatedBody = String(
+      (
+        (api.pulls.updateReviewComment.mock.calls as unknown[][])[0]?.[0] as
+          | { body?: string }
+          | undefined
+      )?.body,
+    );
+    expect(updatedBody).toContain("Blocker");
+    expect(updatedBody).not.toContain("```suggestion");
+  });
+
+  it("upsertCombinedSummary does not mutate comments and retains only the most recent marker per reviewer", async () => {
+    const shaOld = "1".repeat(40);
+    const shaMid = "2".repeat(40);
+    const shaNew = "3".repeat(40);
+    const shaCurrent = "4".repeat(40);
+
+    const issueComments = [
+      {
+        id: 1,
+        user: bot,
+        body: `Legacy old\n<!-- loupe:summary:security sha=${shaOld} -->\n<!-- loupe:summary:stale -->`,
+      },
+      {
+        id: 2,
+        user: bot,
+        body: `Combined v1\n<!-- loupe:summary:security sha=${shaMid} -->\n<!-- loupe:summary:combined -->`,
+      },
+      {
+        id: 3,
+        user: bot,
+        body: `Combined v2\n<!-- loupe:summary:security sha=${shaNew} -->\n<!-- loupe:summary:combined -->`,
+      },
+    ];
+    const originalIds = issueComments.map((c) => c.id);
+    api = octokit({ issueComments });
+
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `## 🔍 Loupe Review\n\n<!-- loupe:summary:code sha=${shaCurrent} -->`,
+    );
+
+    // Must not mutate the comments array in place.
+    expect(issueComments.map((c) => c.id)).toEqual(originalIds);
+
+    const updateArgs = (
+      api.issues.updateComment.mock.calls as unknown[][]
+    )[0]?.[0] as {
+      comment_id: number;
+      body: string;
+    };
+    expect(updateArgs.comment_id).toBe(3);
+    // Only the latest marker for `security` is retained (never regresses to shaOld/shaMid).
+    expect(updateArgs.body).toContain(
+      `<!-- loupe:summary:security sha=${shaNew} -->`,
+    );
+    expect(updateArgs.body).not.toContain(shaOld);
+    expect(updateArgs.body).not.toContain(shaMid);
+  });
+
+  it("unquotes git C-quoted paths in parseChangedLinesFromDiff, fetches missing priorSha shallowly, and treats outdated threads as touched", () => {
+    const quotedDiff = [
+      'diff --git "a/src/caf\\303\\251 file.ts" "b/src/caf\\303\\251 file.ts"',
+      '--- "a/src/caf\\303\\251 file.ts"',
+      '+++ "b/src/caf\\303\\251 file.ts"',
+      "@@ -2,0 +2,1 @@",
+      "+const b = 2;",
+    ].join("\n");
+    const parsed = parseChangedLinesFromDiff(quotedDiff);
+    expect(parsed.get("src/café file.ts")).toEqual(new Set([2]));
+
+    // Outdated thread on non-same-head rerun is treated as touched even without touchedLinesByPath.
+    const plan = reconcilePriorThreads({
+      inline: [],
+      fingerprints: new Map(),
+      priorThreads: [
+        {
+          threadId: "t-out",
+          rootCommentId: 50,
+          path: "src/a.ts",
+          line: 10,
+          isOutdated: true,
+          viewerCanResolve: true,
+          sha: "1".repeat(40),
+          body: "Old bug",
+          verifiedFixedShas: [],
+          hasPriorDismissalMarker: false,
+        },
+      ],
+      headSha: "2".repeat(40),
+      headPaths: new Set(["src/a.ts"]),
+    });
+    expect(plan.toVerifyFixedAndResolve[0]?.shouldReplyVerifiedFixed).toBe(
+      true,
+    );
+
+    // Shallow clone missing priorSha: ensureGitCommit fetches priorSha so changedLinesBetweenViaGit succeeds.
+    const remote = mkdtempSync(join(tmpdir(), "loupe-shallow-remote-"));
+    const shallow = mkdtempSync(join(tmpdir(), "loupe-shallow-clone-"));
+    const runG = (cwd: string, args: string[]): string => {
+      const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+      return r.stdout.trim();
+    };
+    try {
+      runG(remote, ["init", "-b", "main"]);
+      runG(remote, ["config", "user.email", "test@example.com"]);
+      runG(remote, ["config", "user.name", "Test"]);
+      writeFileSync(join(remote, "a.ts"), "line1\nline2\n");
+      runG(remote, ["add", "."]);
+      runG(remote, ["commit", "-m", "c1"]);
+      const priorSha = runG(remote, ["rev-parse", "HEAD"]);
+      writeFileSync(join(remote, "a.ts"), "line1\nline2-fixed\n");
+      runG(remote, ["add", "."]);
+      runG(remote, ["commit", "-m", "c2"]);
+      const headSha = runG(remote, ["rev-parse", "HEAD"]);
+
+      runG(shallow, [
+        "clone",
+        "--depth=1",
+        "--no-local",
+        `file://${remote}`,
+        ".",
+      ]);
+      // Confirm priorSha is absent before shallow fetch.
+      expect(
+        spawnSync("git", ["cat-file", "-e", `${priorSha}^{commit}`], {
+          cwd: shallow,
+        }).status,
+      ).not.toBe(0);
+
+      expect(ensureGitCommit(shallow, priorSha)).toBe(true);
+      const changed = changedLinesBetweenViaGit(shallow, priorSha, headSha);
+      expect(changed?.get("a.ts")).toEqual(new Set([2]));
+    } finally {
+      rmSync(remote, { recursive: true, force: true });
+      rmSync(shallow, { recursive: true, force: true });
+    }
+  });
+
+  it("posts Verified fixed replies when viewerCanResolve is false, stays silent for kept threads, and warns once with actionable guidance", async () => {
+    const shaOld = "1".repeat(40);
+    const shaNew = "2".repeat(40);
+    const localLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-kept",
+            path: "src/keep.ts",
+            line: 5,
+            isResolved: false,
+            isOutdated: false,
+            viewerCanResolve: false,
+            root: {
+              id: 301,
+              body: `🟡 **Warning** · \`code\`\n\nStill broken bug.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-fixed-1",
+            path: "src/fix1.ts",
+            line: 8,
+            isResolved: false,
+            isOutdated: true,
+            viewerCanResolve: false,
+            root: {
+              id: 302,
+              body: `🟡 **Warning** · \`code\`\n\nFixed bug one.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-fixed-2",
+            path: "src/fix2.ts",
+            line: 12,
+            isResolved: false,
+            isOutdated: true,
+            viewerCanResolve: false,
+            root: {
+              id: 303,
+              body: `🟡 **Warning** · \`code\`\n\nFixed bug two.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+          },
+        ],
+      ],
+    });
+
+    await postReview(
+      api as never,
+      ref,
+      { summary: "Re-review", findings: [], concerns: [], highlights: [] },
+      [
+        {
+          path: "src/keep.ts",
+          line: 5,
+          severity: "warning",
+          body: "Still broken bug.",
+        },
+      ],
+      [],
+      localLogger as never,
+      {
+        reviewerName: "code",
+        headSha: shaNew,
+        priorSha: shaOld,
+        headPaths: new Set(["src/keep.ts", "src/fix1.ts", "src/fix2.ts"]),
+        fileCount: 3,
+      },
+    );
+
+    // Verified fixed replies posted for BOTH unresolvable fixed threads, not for kept thread.
+    expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledTimes(2);
+    const replyCalls = api.pulls.createReplyForReviewComment.mock
+      .calls as unknown[][];
+    expect(
+      replyCalls.map((c) => (c[0] as { comment_id: number }).comment_id),
+    ).toEqual([302, 303]);
+    expect(
+      (replyCalls[0]?.[0] as { body?: string } | undefined)?.body,
+    ).toContain(`Verified fixed in \`${shaNew.slice(0, 7)}\``);
+
+    // Warning emitted at most ONCE per run with actionable guidance.
+    const resolveWarns = localLogger.warn.mock.calls.filter(([msg]) =>
+      String(msg).includes("Cannot resolve"),
+    );
+    expect(resolveWarns).toHaveLength(1);
+    expect(String(resolveWarns[0]?.[0])).toContain("contents: write");
+    expect(String(resolveWarns[0]?.[0])).toContain('priorComments: "delete"');
+
+    // Kept-only run with viewerCanResolve: false emits ZERO resolve warnings.
+    localLogger.warn.mockClear();
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-kept-only",
+            path: "src/keep.ts",
+            line: 5,
+            isResolved: false,
+            isOutdated: false,
+            viewerCanResolve: false,
+            root: {
+              id: 304,
+              body: `🟡 **Warning** · \`code\`\n\nStill broken bug.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+          },
+        ],
+      ],
+    });
+    await postReview(
+      api as never,
+      ref,
+      { summary: "Kept", findings: [], concerns: [], highlights: [] },
+      [
+        {
+          path: "src/keep.ts",
+          line: 5,
+          severity: "warning",
+          body: "Still broken bug.",
+        },
+      ],
+      [],
+      localLogger as never,
+      { reviewerName: "code", headSha: shaNew, fileCount: 1 },
+    );
+    expect(
+      localLogger.warn.mock.calls.filter(([msg]) =>
+        String(msg).includes("Cannot resolve"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("recovers from HTTP 422 on a bad inline anchor in a multi-comment review batch without losing valid comments", async () => {
+    const sha = "c".repeat(40);
+    api = octokit({});
+    const postedPaths: string[] = [];
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: {
+        event: string;
+        comments?: Array<{ path: string; line: number }>;
+      }) => {
+        const comments = params.comments ?? [];
+        if (comments.some((c) => c.path === "src/bad.ts")) {
+          throw Object.assign(
+            new Error(
+              "Validation Failed: Pull request review thread line must be part of the diff",
+            ),
+            { status: 422 },
+          );
+        }
+        postedPaths.push(...comments.map((c) => `${c.path}:${c.line}`));
+        return { data: { id: 900 + postedPaths.length } };
+      },
+    );
+
+    const summary = await postReview(
+      api as never,
+      ref,
+      { summary: "Multi findings", findings: [], concerns: [], highlights: [] },
+      [
+        {
+          path: "src/good1.ts",
+          line: 4,
+          severity: "blocker",
+          title: "Good blocker",
+          body: "Real blocker on good1.",
+        },
+        {
+          path: "src/bad.ts",
+          line: 99,
+          severity: "warning",
+          title: "Unanchorable note",
+          body: "Bad synthesized diff line.",
+        },
+        {
+          path: "src/good2.ts",
+          line: 7,
+          severity: "warning",
+          title: "Good warning",
+          body: "Real warning on good2.",
+        },
+      ],
+      [],
+      logger as never,
+      { reviewerName: "code", headSha: sha, fileCount: 3 },
+    );
+
+    expect(postedPaths).toEqual(["src/good1.ts:4", "src/good2.ts:7"]);
+    // Demoted bad comment appears in Other notes in summary instead of crashing.
+    expect(summary).toContain("src/bad.ts");
+    expect(summary).toContain("Bad synthesized diff line.");
+    expect(summary).toContain("Good blocker");
+    expect(summary).toContain("Good warning");
   });
 });

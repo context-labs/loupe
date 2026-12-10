@@ -659,6 +659,12 @@ const EXCLUDE_DIRS = [
   "target",
   "_build",
   "deps",
+  ".next",
+  ".venv",
+  "vendor",
+  ".turbo",
+  "out",
+  ".worktrees",
 ];
 /** Test code calls everything and breaks nothing at runtime; it only crowds out real callers. */
 const TEST_PATH =
@@ -1546,7 +1552,10 @@ function findAstReferences(
 }
 
 const SEARCH_MAX_BYTES = 16 * 1024 * 1024;
+const SEARCH_TIMEOUT_MS = 15_000;
 const MAX_CACHED_SITES_PER_SYMBOL = 200;
+const MAX_FRONTIER_PER_HOP = 30;
+export const MAX_CALL_SITES_CHARS = 12_000;
 
 /**
  * Shared per-file and per-symbol call-site cache. Keyed by file content and
@@ -1586,11 +1595,14 @@ function hasRg(): Promise<boolean> {
   return rgAvailablePromise;
 }
 
-function runSearchAsync(
+export function runSearchAsync(
   cmd: string,
   args: readonly string[],
   cwd: string,
+  opts?: { readonly timeoutMs?: number; readonly maxBytes?: number },
 ): Promise<{ readonly ok: boolean; readonly stdout: string }> {
+  const timeoutMs = opts?.timeoutMs ?? SEARCH_TIMEOUT_MS;
+  const maxBytes = opts?.maxBytes ?? SEARCH_MAX_BYTES;
   return new Promise((resolvePromise) => {
     const child = spawn(cmd, args, {
       cwd,
@@ -1600,24 +1612,59 @@ function runSearchAsync(
     const chunks: Buffer[] = [];
     let bytes = 0;
     let settled = false;
+    let timedOut = false;
+    let truncated = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopChild = (): void => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process may already have exited.
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process may already have exited.
+          }
+        }, 1_000);
+        killTimer.unref();
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, timeoutMs);
+    timer.unref();
     const finish = (ok: boolean): void => {
       if (settled) return;
       settled = true;
-      resolvePromise({
-        ok,
-        stdout: ok ? Buffer.concat(chunks).toString("utf8") : "",
-      });
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      let stdout = ok ? Buffer.concat(chunks).toString("utf8") : "";
+      if (ok && truncated) {
+        const lastNewline = stdout.lastIndexOf("\n");
+        if (lastNewline >= 0) stdout = stdout.slice(0, lastNewline + 1);
+      }
+      resolvePromise({ ok, stdout });
     };
     child.stdout.on("data", (chunk: Buffer) => {
-      if (bytes >= SEARCH_MAX_BYTES) return;
-      const remaining = SEARCH_MAX_BYTES - bytes;
+      if (bytes >= maxBytes) return;
+      const remaining = maxBytes - bytes;
       const slice =
         chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
       chunks.push(slice);
       bytes += slice.length;
+      if (bytes >= maxBytes && !truncated) {
+        truncated = true;
+        stopChild();
+      }
     });
     child.on("error", () => finish(false));
-    child.on("close", (code) => finish(code === 0 || code === 1));
+    child.on("close", (code) =>
+      finish(!timedOut && (truncated || code === 0 || code === 1)),
+    );
   });
 }
 
@@ -2003,7 +2050,7 @@ export async function transitiveCallSites(
   const rootKey = (exp: ChangedExport): string => `${exp.file}\0${exp.name}`;
   const seen = new Set(changed.map((c) => rootKey(c)));
   // Functions to look up next: name -> where it is defined, what it calls, and which changed export it belongs to.
-  let frontier = changed.map((c) => ({
+  let frontier = changed.slice(0, MAX_FRONTIER_PER_HOP).map((c) => ({
     name: c.name,
     file: c.file,
     uses: "",
@@ -2011,9 +2058,10 @@ export async function transitiveCallSites(
   }));
 
   for (let hop = 1; hop <= MAX_HOPS && frontier.length > 0; hop++) {
+    const hopFrontier = frontier.slice(0, MAX_FRONTIER_PER_HOP);
     const next: typeof frontier = [];
     const byRoot = new Map<string, typeof frontier>();
-    for (const f of frontier) {
+    for (const f of hopFrontier) {
       const root = packageRoot(cwd, f.file);
       byRoot.set(root, [...(byRoot.get(root) ?? []), f]);
     }
@@ -2052,6 +2100,7 @@ export async function transitiveCallSites(
           sites,
         });
         for (const s of sites) {
+          if (next.length >= MAX_FRONTIER_PER_HOP) break;
           const enclosing = enclosingFunction(
             fileEntryOf(fileCache, cwd, s.path),
             s.line,
@@ -2142,22 +2191,58 @@ export async function transitiveCallSites(
   return merged;
 }
 
-/** Prompt section: one block per export with its callers outside the diff. */
+/** Prompt section: one block per export with its callers outside the diff, capped at `maxChars`. */
 export function renderCallSites(
   groups: readonly CallSiteGroup[],
   pathPrefix = "",
+  maxChars = MAX_CALL_SITES_CHARS,
 ): string {
-  return groups
-    .map((g) => {
-      const head = g.via
-        ? `\`${g.name}\` (${pathPrefix}${g.via.file}) calls \`${g.via.uses}\`, so its callers inherit the change:`
-        : `\`${g.name}\` (changed in this diff) is called from:`;
-      return `${head}\n${g.sites
-        .map((s) => {
-          const ctx = (s.context ?? []).map((c) => `      | ${c}`).join("\n");
-          return `${ctx ? `${ctx}\n` : ""}- ${pathPrefix}${s.path}:${s.line}  ${s.text}`;
-        })
-        .join("\n")}`;
-    })
-    .join("\n\n");
+  const blocks = groups.map((g) => {
+    const head = g.via
+      ? `\`${g.name}\` (${pathPrefix}${g.via.file}) calls \`${g.via.uses}\`, so its callers inherit the change:`
+      : `\`${g.name}\` (changed in this diff) is called from:`;
+    return `${head}\n${g.sites
+      .map((s) => {
+        const ctx = (s.context ?? []).map((c) => `      | ${c}`).join("\n");
+        return `${ctx ? `${ctx}\n` : ""}- ${pathPrefix}${s.path}:${s.line}  ${s.text}`;
+      })
+      .join("\n")}`;
+  });
+  if (blocks.length === 0 || maxChars <= 0) return "";
+  const full = blocks.join("\n\n");
+  if (full.length <= maxChars) return full;
+
+  const kept: string[] = [];
+  let length = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i] ?? "";
+    const remaining = blocks.length - i;
+    const omitSuffix = `\n\n... (${remaining} more call-site ${remaining === 1 ? "group" : "groups"} omitted)`;
+    const sepLen = kept.length > 0 ? 2 : 0;
+    const nextRemaining = blocks.length - (i + 1);
+    const nextSuffixLen =
+      nextRemaining > 0
+        ? `\n\n... (${nextRemaining} more call-site ${nextRemaining === 1 ? "group" : "groups"} omitted)`
+            .length
+        : 0;
+    if (length + sepLen + block.length + nextSuffixLen <= maxChars) {
+      kept.push(block);
+      length += sepLen + block.length;
+      continue;
+    }
+    if (kept.length === 0) {
+      const truncSuffix = "\n... (call sites truncated)";
+      const budget = Math.max(0, maxChars - truncSuffix.length);
+      if (budget === 0) return block.slice(0, maxChars);
+      const cut = block.slice(0, budget);
+      const lastNl = cut.lastIndexOf("\n");
+      const trimmed = lastNl > 0 ? cut.slice(0, lastNl) : cut;
+      return `${trimmed}${truncSuffix}`.slice(0, maxChars);
+    }
+    const base = kept.join("\n\n");
+    return base.length + omitSuffix.length <= maxChars
+      ? `${base}${omitSuffix}`
+      : base.slice(0, maxChars);
+  }
+  return kept.join("\n\n").slice(0, maxChars);
 }

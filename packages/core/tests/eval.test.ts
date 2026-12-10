@@ -1617,4 +1617,104 @@ describe("runReplayEval (live git worktree replay)", () => {
       }),
     ).rejects.toThrow(/no resolveHarness callback was supplied/i);
   });
+
+  it("preserves reviewer/config harness and deduplicates overlapping findings across multi-reviewer eval runs", async () => {
+    const repoDir = initGitRepo();
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "src/calc.ts"),
+      "export function add(a: number, b: number) { return a + b; }\n",
+    );
+    git(repoDir, ["add", "src/calc.ts"]);
+    git(repoDir, ["commit", "-m", "init"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(
+      join(repoDir, "src/calc.ts"),
+      "export function add(a: number, b: number) { return a - b; }\n",
+    );
+    git(repoDir, ["add", "src/calc.ts"]);
+    git(repoDir, ["commit", "-m", "break add"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const configDir = makeTempDir("loupe-eval-multirev-");
+    const configPath = join(configDir, ".loupe.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        harness: "pi",
+        reviewers: [
+          { name: "code", model: "openai/gpt-5.4", verify: false },
+          {
+            name: "security",
+            harness: "claude",
+            model: "anthropic/claude-opus-4-6",
+            verify: false,
+          },
+        ],
+      }),
+    );
+
+    const dupFinding = {
+      path: "src/calc.ts",
+      line: 1,
+      severity: "blocker" as const,
+      title: "Wrong subtraction operator in add",
+      body: "add subtracts b from a instead of adding them together.",
+    };
+    const piCalls: HarnessContext[] = [];
+    const claudeCalls: HarnessContext[] = [];
+    const defaultCalls: HarnessContext[] = [];
+
+    const makeStub = (name: string, sink: HarnessContext[]): Harness => ({
+      name,
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        sink.push(ctx);
+        return JSON.stringify({
+          summary: "Found bug",
+          findings: [dupFinding],
+          concerns: [],
+          highlights: [],
+        });
+      },
+    });
+
+    const defaultHarness = makeStub("whip", defaultCalls);
+    const piHarness = makeStub("pi", piCalls);
+    const claudeHarness = makeStub("claude", claudeCalls);
+
+    const report = await runReplayEval({
+      repoDir,
+      entries: [
+        makeEntry({
+          pr: 108,
+          baseSha,
+          headSha,
+          reviewer: "code",
+          path: "src/calc.ts",
+          line: 1,
+          title: "Wrong subtraction operator in add",
+          body: "add subtracts b from a instead of adding them together.",
+          outcome: "fixed",
+        }),
+      ],
+      harness: defaultHarness,
+      resolveHarness: async (name) => {
+        if (name === "pi") return { harness: piHarness, harnessEnv: {} };
+        if (name === "claude")
+          return { harness: claudeHarness, harnessEnv: {} };
+        throw new Error(`Unexpected harness ${name}`);
+      },
+      configPath,
+      logger: makeLogger(),
+    });
+
+    expect(defaultCalls).toHaveLength(0);
+    expect(piCalls).toHaveLength(1);
+    expect(claudeCalls).toHaveLength(1);
+    expect(report.completedCases).toBe(1);
+    // Both reviewers emitted the same finding; dedupeFindings collapses it to 1 prediction.
+    expect(report.cases[0]?.predicted).toHaveLength(1);
+  });
 });

@@ -1159,7 +1159,8 @@ export function buildVerifyUserPrompt(
     );
     const callSiteNote = callSiteSnippet ? `\n${callSiteSnippet}` : "";
     const displayIdx = opts?.findingIndices?.[i] ?? i;
-    return `#${displayIdx} [${f.severity}] ${loc}\n${f.body}${suggestionNote}${proofNote}${hunkNote}${headContextNote}${callSiteNote}`;
+    const titlePart = f.title?.trim() ? ` - ${f.title.trim()}` : "";
+    return `#${displayIdx} [${f.severity}] ${loc}${titlePart}\n${f.body}${suggestionNote}${proofNote}${hunkNote}${headContextNote}${callSiteNote}`;
   });
   const concernLines = (opts?.concerns ?? []).map(
     (c, j) =>
