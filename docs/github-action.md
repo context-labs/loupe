@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install whip
         run: |
-          curl -fsSL -o whip https://github.com/context-labs/whip/releases/download/v0.4.1/whip-linux-x64
+          curl -fsSL -o whip https://github.com/context-labs/whip/releases/download/v0.6.5/whip-linux-x64
           chmod +x whip && sudo mv whip /usr/local/bin/whip
       - uses: context-labs/loupe@v0
         with:
@@ -41,8 +41,7 @@ jobs:
 ```
 
 See `examples/review.example.yml` for whip / claude / custom-prompt
-variants. The live monorepo wiring is `inference/.loupe/` + the
-`inference--loupe-review.yml` workflow.
+variants.
 
 ## Chat: `@loupe` in PR comments
 
@@ -228,16 +227,6 @@ calls/results, reply text, and final result/error. It is automatic (the action
 already sets `GITHUB_STEP_SUMMARY`), offline (no model calls), and writes
 nothing into the repo. For local verification, set
 `GITHUB_STEP_SUMMARY=/tmp/loupe-summary.md`. See [Review traces](review-traces.md).
-
-## Private-repo action access
-
-To use the private `context-labs/loupe` action from another org repo without
-publishing it, set loupe's Actions access to the org:
-
-```bash
-gh api -X PUT repos/context-labs/loupe/actions/permissions/access \
-  -f access_level=organization
-```
 
 ## Recommended posture
 

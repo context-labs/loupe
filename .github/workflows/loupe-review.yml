@@ -1,9 +1,9 @@
 name: "loupe self-review"
 
 # loupe dogfooding loupe: reviews its own PRs with the config in .loupe/config.json
-# (whip, kimi-k3 + panel, maxTurns 5). Advisory and non-blocking — the required
-# check is CI (ci.yml); this never gates a merge. @loupe chat lives in
-# loupe-chat.yml.
+# (whip, moonshotai/kimi-k3.1-pro, verifyModel gpt-5.6-luna, maxTurns 15,
+# streamingPublication true). Advisory and non-blocking: the required check is
+# CI (ci.yml); this never gates a merge. @loupe chat lives in loupe-chat.yml.
 #
 # loupe is PUBLIC: this job is gated to same-repo branch PRs (fork PRs get no
 # OIDC/secrets), so untrusted fork code never runs with the inference key.
@@ -52,7 +52,6 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/everystate" --version || true
       - name: Load loupe secrets from Infisical
-        continue-on-error: true
         uses: Infisical/secrets-action@8802effbe453d0576cd923567dcc2c97a1f54058 # v1.0.15
         with:
           method: "oidc"
