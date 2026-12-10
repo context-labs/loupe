@@ -20,6 +20,7 @@ const publishCalls: {
   reviewer: string;
   inline: readonly Finding[];
   suppressedFindings?: readonly Finding[];
+  forcePostFindings?: readonly Finding[];
   diagnostics: ReviewDiagnostics;
 }[] = [];
 const summaryCalls: string[] = [];
@@ -110,6 +111,9 @@ const mockPublish = vi.fn(
       inline,
       ...(input.suppressedFindings
         ? { suppressedFindings: input.suppressedFindings }
+        : {}),
+      ...(input.forcePostFindings
+        ? { forcePostFindings: input.forcePostFindings }
         : {}),
       diagnostics,
     });
@@ -1899,6 +1903,7 @@ describe("streaming upgrade model and consensus threading", () => {
     const sha = "b".repeat(40);
     publishBodyScript = {
       tests: `### tests · 🟡 1 · 1 file\n\nSummary.\n\n<!-- loupe:row:{"verdict":"🟡 1","scope":"1 file","takeaway":"Summary.","sha":"${sha}","blockers":0,"warnings":1,"nits":0,"clean":false,"findings":[{"path":"svc/billing.ts","line":42,"severity":"warning","title":"Duplicate row crash","url":"https://github.com/acme/app/pull/7#discussion_r1100"}]} -->`,
+      "backend-critical": `### backend-critical · ✅ No issues · 1 file\n\nSummary.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"1 file","takeaway":"Summary.","sha":"${sha}","blockers":0,"warnings":0,"nits":0,"clean":true} -->`,
     };
     findingsScript = {
       tests: [
@@ -2117,5 +2122,362 @@ describe("streaming upgrade model and consensus threading", () => {
     );
     // Failure comment for security was NOT posted because PR is closed.
     expect(mockPostIssueComment).not.toHaveBeenCalled();
+  });
+
+  it("does not dedupe two distinct findings on the same line sharing a code fingerprint in streaming mode", async () => {
+    reset();
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-fp-distinct-"));
+    try {
+      mkdirSync(join(workdir, "svc"), { recursive: true });
+      writeFileSync(
+        join(workdir, "svc/billing.ts"),
+        [
+          "export async function run(db: any, userId: string) {",
+          "  const conn = await db.connect();",
+          "  const res = await conn.query(`SELECT * FROM users WHERE id = ${userId}`);",
+          "  return res;",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+
+      mockPullTitle = "feat: distinct findings same line";
+      findingsScript = {
+        tests: [
+          {
+            ...f(
+              "svc/billing.ts",
+              3,
+              "blocker",
+              "Raw userId interpolation allows attacker-controlled SQL execution.",
+            ),
+            title: "SQL injection via raw interpolation",
+          },
+        ],
+        "backend-critical": [
+          {
+            ...f(
+              "svc/billing.ts",
+              3,
+              "warning",
+              "Call release() in finally so busy handles never exhaust sockets.",
+            ),
+            title: "Missing pool handle cleanup",
+          },
+        ],
+      };
+
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let fastPublished!: () => void;
+      const fastPublishedReady = new Promise<void>((resolve) => {
+        fastPublished = resolve;
+      });
+
+      produceHook = async (name) => {
+        if (name === "backend-critical") await slowGate;
+      };
+      publishHook = async (name) => {
+        if (name === "tests") fastPublished();
+      };
+
+      const cfgPath = writeConfig([
+        { name: "tests" },
+        { name: "backend-critical" },
+      ]);
+      const cfg: Config = {
+        ...baseConfig(cfgPath, true),
+        workdir,
+        streamingPublication: true,
+      };
+
+      const runPromise = runReviews(cfg, logger as any);
+      await fastPublishedReady;
+      releaseSlow();
+      await runPromise;
+
+      const backendPublish = publishCalls.find(
+        (c) => c.reviewer === "backend-critical",
+      );
+      expect(backendPublish?.inline).toHaveLength(1);
+      expect(backendPublish?.inline[0]?.title).toBe(
+        "Missing pool handle cleanup",
+      );
+      expect(backendPublish?.diagnostics.crossReviewerDropped).toBe(0);
+      expect(mockUpdateReviewComment).not.toHaveBeenCalled();
+    } finally {
+      rmSync(workdir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks REQUEST_CHANGES accurately on streaming upgrade acceptance vs rejection and passes forcePostFindings on failed edit fallback", async () => {
+    reset();
+    mockPullTitle = "feat: upgrade rc tracking";
+    // Case 1: submitRequestChangesReview returns false (e.g. own-PR 422 rejection).
+    mockSubmitRequestChangesReview.mockResolvedValueOnce(false);
+    findingsScript = {
+      tests: [
+        {
+          ...f("svc/billing.ts", 42, "warning", "duplicate row crash on index"),
+          title: "Duplicate row crash",
+        },
+      ],
+      "backend-critical": [
+        {
+          ...f(
+            "svc/billing.ts",
+            42,
+            "blocker",
+            "duplicate row crash on index in prod",
+          ),
+          title: "Duplicate row crash",
+        },
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    let slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    let fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") fastPublished();
+    };
+
+    const cfgPath = writeConfig([
+      { name: "tests" },
+      { name: "backend-critical" },
+    ]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      streamingPublication: true,
+    };
+
+    let runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    let outcomes = await runPromise;
+
+    const ownerOnReject = outcomes.find((o) => o.name === "tests");
+    const upgraderOnReject = outcomes.find(
+      (o) => o.name === "backend-critical",
+    );
+    expect(ownerOnReject?.ok && ownerOnReject.result.requestedChanges).toBe(
+      false,
+    );
+    expect(
+      upgraderOnReject?.ok && upgraderOnReject.result.requestedChanges,
+    ).toBe(false);
+
+    // Case 2: submitRequestChangesReview returns true -> both owner and upgrader outcomes report requestedChanges: true.
+    reset();
+    mockSubmitRequestChangesReview.mockResolvedValueOnce(true);
+    findingsScript = {
+      tests: [
+        {
+          ...f("svc/billing.ts", 42, "warning", "duplicate row crash on index"),
+          title: "Duplicate row crash",
+        },
+      ],
+      "backend-critical": [
+        {
+          ...f(
+            "svc/billing.ts",
+            42,
+            "blocker",
+            "duplicate row crash on index in prod",
+          ),
+          title: "Duplicate row crash",
+        },
+      ],
+    };
+    slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") fastPublished();
+    };
+    runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    outcomes = await runPromise;
+    const ownerOnAccept = outcomes.find((o) => o.name === "tests");
+    const upgraderOnAccept = outcomes.find(
+      (o) => o.name === "backend-critical",
+    );
+    expect(ownerOnAccept?.ok && ownerOnAccept.result.requestedChanges).toBe(
+      true,
+    );
+    expect(
+      upgraderOnAccept?.ok && upgraderOnAccept.result.requestedChanges,
+    ).toBe(true);
+
+    // Case 3: failed streaming upgrade passes forcePostFindings so core will not collapse it into kept.
+    reset();
+    mockUpdateReviewComment.mockRejectedValueOnce(new Error("404 gone"));
+    findingsScript = {
+      tests: [
+        f("svc/billing.ts", 42, "warning", "duplicate row crash on index"),
+      ],
+      "backend-critical": [
+        f(
+          "svc/billing.ts",
+          42,
+          "blocker",
+          "duplicate row crash on index in prod",
+        ),
+      ],
+    };
+    slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") fastPublished();
+    };
+    runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    await runPromise;
+    const backendFallback = publishCalls.find(
+      (c) => c.reviewer === "backend-critical",
+    );
+    expect(backendFallback?.forcePostFindings).toHaveLength(1);
+    expect(backendFallback?.forcePostFindings?.[0]?.severity).toBe("blocker");
+  });
+
+  it("executes batch wave upgrades in place and preserves findings when cyclic peer fails to publish", async () => {
+    // 1. Cyclic dedup: alpha wins group 1 (line 10 blocker vs warning), beta wins group 2 (line 60 blocker vs warning).
+    // If beta fails to publish, group 2 must NOT be lost (alpha already published both without suppressing against unconfirmed beta).
+    reset();
+    mockPullTitle = "feat: batch cyclic partial failure";
+    findingsScript = {
+      alpha: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "blocker",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+        },
+        {
+          ...f(
+            "svc/billing.ts",
+            60,
+            "warning",
+            "Unhandled timeout exception during webhook dispatch.",
+          ),
+          title: "Unhandled webhook timeout",
+        },
+      ],
+      beta: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "warning",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+        },
+        {
+          ...f(
+            "svc/billing.ts",
+            60,
+            "blocker",
+            "Unhandled timeout exception during webhook dispatch.",
+          ),
+          title: "Unhandled webhook timeout",
+        },
+      ],
+    };
+    publishHook = async (name) => {
+      if (name === "beta") throw new Error("502 beta publish error");
+    };
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      streamingPublication: false,
+    };
+
+    const failOutcomes = await runReviews(cfg, logger as any);
+    expect(failOutcomes.find((o) => o.name === "beta")?.ok).toBe(false);
+    const alphaPublish = publishCalls.find((c) => c.reviewer === "alpha");
+    expect(
+      alphaPublish?.inline.map((x) => x.line).sort((a, b) => a - b),
+    ).toEqual([10, 60]);
+
+    // 2. When beta succeeds in wave 2, beta upgrades alpha's line 60 warning to blocker in place instead of discarding plan.upgrades.
+    reset();
+    mockPullTitle = "feat: batch cyclic upgrade in place";
+    findingsScript = {
+      alpha: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "blocker",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+        },
+        {
+          ...f(
+            "svc/billing.ts",
+            60,
+            "warning",
+            "Unhandled timeout exception during webhook dispatch.",
+          ),
+          title: "Unhandled webhook timeout",
+        },
+      ],
+      beta: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "warning",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+        },
+        {
+          ...f(
+            "svc/billing.ts",
+            60,
+            "blocker",
+            "Unhandled timeout exception during webhook dispatch.",
+          ),
+          title: "Unhandled webhook timeout",
+        },
+      ],
+    };
+    const okOutcomes = await runReviews(cfg, logger as any);
+    expect(okOutcomes.every((o) => o.ok)).toBe(true);
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    const betaPublish = publishCalls.find((c) => c.reviewer === "beta");
+    expect(betaPublish?.inline).toHaveLength(0);
+    expect(betaPublish?.diagnostics.crossReviewerDropped).toBe(2);
   });
 });

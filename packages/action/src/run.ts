@@ -91,6 +91,8 @@ export type RunInput = {
   readonly deferSummary?: boolean;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
+  /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
+  readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /** Optional trace sink forwarded to every harness call this review makes. */
@@ -326,6 +328,9 @@ export async function publishReviewPullRequest(
       prefetchedResolved: input.prefetchedResolved,
       ...(input.suppressedFindings
         ? { suppressedFindings: input.suppressedFindings }
+        : {}),
+      ...(input.forcePostFindings
+        ? { forcePostFindings: input.forcePostFindings }
         : {}),
       ...(input.onPublishMeta ? { onPublishMeta: input.onPublishMeta } : {}),
     },

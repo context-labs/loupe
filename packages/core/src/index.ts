@@ -1087,6 +1087,8 @@ export type PublishOptions = {
   readonly workdir?: string;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
+  /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
+  readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
 };
@@ -1347,6 +1349,9 @@ export async function publishReview(
       ...(produced.files ? { files: produced.files } : {}),
       ...(opts?.suppressedFindings
         ? { suppressedFindings: opts.suppressedFindings }
+        : {}),
+      ...(opts?.forcePostFindings
+        ? { forcePostFindings: opts.forcePostFindings }
         : {}),
       ...(opts?.onPublishMeta ? { onPublishMeta: opts.onPublishMeta } : {}),
     },

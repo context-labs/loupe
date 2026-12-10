@@ -17,11 +17,15 @@ describe("CLI helpers", () => {
     vi.unstubAllEnvs();
   });
 
-  it("reads version dynamically from packages/action/package.json", () => {
+  it("reads release version dynamically from packages/action/package.json (not 0.1.0 placeholder)", () => {
     const pkg = JSON.parse(
       readFileSync(join(__dirname, "..", "package.json"), "utf8"),
     ) as { version: string };
-    expect(readPackageVersion()).toBe(pkg.version);
+    const version = readPackageVersion();
+    expect(version).toBe(pkg.version);
+    expect(version).not.toBe("0.1.0");
+    const [major = 0, minor = 0] = version.split(".").map(Number);
+    expect(major > 0 || minor >= 27).toBe(true);
   });
 
   it("trims parsePr input and rejects pullNumber <= 0", () => {

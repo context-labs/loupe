@@ -342,11 +342,27 @@ function applyUpgradeToReviewerOutcome(
     result: {
       ...outcome.result,
       inline: nextInline,
-      requestedChanges:
-        outcome.result.requestedChanges || nextSev === "blocker",
+      // Do not flip requestedChanges synchronously before GitHub accepts a
+      // REQUEST_CHANGES review (e.g. own-PR 422 rejections keep it false).
+      requestedChanges: outcome.result.requestedChanges,
       ...(nextSummaryBody !== undefined
         ? { summaryBody: nextSummaryBody }
         : {}),
+    },
+  };
+}
+
+function markOutcomeRequestedChanges(
+  outcome: ReviewerOutcome | undefined,
+): ReviewerOutcome | undefined {
+  if (!outcome || !outcome.ok || outcome.result.requestedChanges) {
+    return outcome;
+  }
+  return {
+    ...outcome,
+    result: {
+      ...outcome.result,
+      requestedChanges: true,
     },
   };
 }
@@ -1437,6 +1453,7 @@ export async function runReviews(
               const keptInlineSet = new Set(mutableInline);
               const mutableSuppressedFindings: Finding[] =
                 producedReview.inline.filter((f) => !keptInlineSet.has(f));
+              const restoredUpgradeFindings: Finding[] = [];
               let suppressedCount = suppressed;
 
               const restoreFailedUpgrade = (
@@ -1462,6 +1479,9 @@ export async function runReviews(
                       upgrade.upgraded);
                 if (!mutableInline.includes(fallbackFinding)) {
                   mutableInline.push(fallbackFinding);
+                }
+                if (!restoredUpgradeFindings.includes(fallbackFinding)) {
+                  restoredUpgradeFindings.push(fallbackFinding);
                 }
                 if (matchedIdx >= 0) {
                   mutableSuppressedFindings.splice(matchedIdx, 1);
@@ -1493,6 +1513,7 @@ export async function runReviews(
               };
 
               let anyUpgradedToBlocker = false;
+              const upgradedToBlockerOwnerSlots = new Set<number>();
               const knownPaths = [...producedReview.headPaths];
               for (const upgrade of upgrades) {
                 if (isResolvedMidRun(upgrade.existing)) {
@@ -1576,6 +1597,11 @@ export async function runReviews(
                           currentEntry.url,
                         );
                     }
+                    if (upgrade.upgradedToBlocker) {
+                      upgradedToBlockerOwnerSlots.add(
+                        currentEntry.ownerSlotIndex,
+                      );
+                    }
                   }
                   if (upgrade.upgradedToBlocker) {
                     anyUpgradedToBlocker = true;
@@ -1651,6 +1677,9 @@ export async function runReviews(
                 prefetchedResolved: publishResolved,
                 ...(mutableSuppressedFindings.length > 0
                   ? { suppressedFindings: mutableSuppressedFindings }
+                  : {}),
+                ...(restoredUpgradeFindings.length > 0
+                  ? { forcePostFindings: restoredUpgradeFindings }
                   : {}),
                 onPublishMeta: (meta) => {
                   publishMeta = meta;
@@ -1746,11 +1775,24 @@ export async function runReviews(
                 // GitHub review event to REQUEST_CHANGES. Submit a body-only
                 // REQUEST_CHANGES review if an in-place upgrade raised severity
                 // to blocker and no REQUEST_CHANGES was submitted yet for this head.
-                await ensureUpgradeRequestChanges();
+                const requestChangesFromUpgrade =
+                  await ensureUpgradeRequestChanges();
+                if (
+                  requestChangesFromUpgrade ||
+                  Boolean(publishMeta?.requestedChanges) ||
+                  dedupState.requestedChangesSubmitted
+                ) {
+                  for (const slotIdx of upgradedToBlockerOwnerSlots) {
+                    outcomeSlots[slotIdx] = markOutcomeRequestedChanges(
+                      outcomeSlots[slotIdx],
+                    );
+                  }
+                }
 
                 const reconciledResult = reconcileResultWithPublishMeta(
                   result,
                   publishMeta,
+                  requestChangesFromUpgrade,
                 );
                 logger.info(`[${label}] ${formatResult(reconciledResult)}`);
                 finalOutcome = {
@@ -1766,7 +1808,18 @@ export async function runReviews(
                 // If an earlier in-place comment edit already upgraded a peer
                 // thread to blocker, still submit REQUEST_CHANGES even though
                 // this reviewer's own publish threw.
-                await ensureUpgradeRequestChanges();
+                const requestChangesFromUpgrade =
+                  await ensureUpgradeRequestChanges();
+                if (
+                  requestChangesFromUpgrade ||
+                  dedupState.requestedChangesSubmitted
+                ) {
+                  for (const slotIdx of upgradedToBlockerOwnerSlots) {
+                    outcomeSlots[slotIdx] = markOutcomeRequestedChanges(
+                      outcomeSlots[slotIdx],
+                    );
+                  }
+                }
                 const reason = err instanceof Error ? err.message : String(err);
                 logger.error(`[${label}] review post failed`, {
                   error: reason,
@@ -2056,10 +2109,12 @@ export async function runReviews(
       p: (typeof activeProduced)[number],
       inline: readonly Finding[],
       suppressed: number,
+      forcePostFindings?: readonly Finding[],
     ): Promise<{
       readonly index: number;
       readonly outcome: ReviewerOutcome;
       readonly confirmedPosted: readonly Finding[];
+      readonly publishMeta?: PostReviewPublishMeta;
     }> => {
       const producedReview = p.outcome.produced;
       const keptInlineSet = new Set(inline);
@@ -2076,6 +2131,9 @@ export async function runReviews(
         ...p.input,
         prefetchedResolved: publishResolved,
         ...(suppressedFindings.length > 0 ? { suppressedFindings } : {}),
+        ...(forcePostFindings && forcePostFindings.length > 0
+          ? { forcePostFindings }
+          : {}),
         onPublishMeta: (meta) => {
           publishMeta = meta;
         },
@@ -2109,6 +2167,7 @@ export async function runReviews(
             },
           },
           confirmedPosted,
+          ...(publishMeta ? { publishMeta } : {}),
         };
       } catch (err: unknown) {
         // Publishing failed after a successful produce. Report it as a failed
@@ -2134,45 +2193,166 @@ export async function runReviews(
 
     if (config.crossReviewerDedup && publishableActive.length >= 2) {
       // Publish in dedup-safe waves: reviewers with zero suppressed findings
-      // (dedup winners and disjoint reviewers) publish first in parallel. If a
-      // winner fails to publish, its findings never enter `confirmedPublished`,
-      // so subsequent waves re-dedupe remaining reviewers and automatically
-      // restore any finding that was suppressed solely by the failed winner.
+      // (dedup winners and disjoint reviewers) publish first in parallel. When
+      // reviewers have mutual/cyclic dedup dependencies (no reviewer has 0
+      // peer-suppressed findings), publish one reviewer with its post-confirmed
+      // findings unsuppressed against unconfirmed peers so a later peer's
+      // publish failure can never silently lose findings; the later peer then
+      // suppresses duplicates or upgrades severities in place.
       const remaining = [...publishableActive];
-      const confirmedPublished: PublishedFindingRecord[] = [];
+      const batchOutcomeSlots = new Map<number, ReviewerOutcome>();
+      const batchDedupState: {
+        readonly entries: (PublishedFindingRecord & {
+          readonly ownerSlotIndex: number;
+        })[];
+        requestedChangesSubmitted: boolean;
+      } = { entries: [], requestedChangesSubmitted: false };
       let loggedInitialDedup = false;
+
+      const isBatchResolvedMidRun = (
+        entry: PublishedFindingRecord,
+      ): boolean => {
+        if (!publishResolved || publishResolved.length === 0) return false;
+        if (entry.url && publishResolved.some((r) => r.url === entry.url)) {
+          return true;
+        }
+        return isDismissedFinding(
+          {
+            ...entry.finding,
+            ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}),
+          },
+          publishResolved,
+        );
+      };
+
+      const recordBatchPublished = (
+        entry: (typeof activeProduced)[number],
+        res: Awaited<ReturnType<typeof publishOneBatch>>,
+      ): void => {
+        if (!res.outcome.ok) return;
+        const producedReview = entry.outcome.produced;
+        const publishedFallbackModel =
+          producedReview.diagnostics.model &&
+          !(
+            producedReview.diagnostics.panelModels &&
+            producedReview.diagnostics.panelModels.length >= 2
+          )
+            ? producedReview.diagnostics.model
+            : undefined;
+        if (res.publishMeta) {
+          const missingFpFindings = res.publishMeta.postedComments
+            .filter((posted) => posted.fingerprint === undefined)
+            .map((posted) => posted.finding);
+          const fallbackFps = computeCandidateFingerprints(
+            producedReview,
+            missingFpFindings,
+            entry.input.workdir,
+          );
+          for (const posted of res.publishMeta.postedComments) {
+            const storedFinding =
+              !posted.finding.model && publishedFallbackModel
+                ? { ...posted.finding, model: publishedFallbackModel }
+                : posted.finding;
+            const fp = posted.fingerprint ?? fallbackFps.get(posted.finding);
+            batchDedupState.entries.push({
+              reviewer: entry.label,
+              ownerSlotIndex: entry.index,
+              finding: storedFinding,
+              ...(posted.commentId !== undefined
+                ? { commentId: posted.commentId }
+                : {}),
+              ...(posted.url !== undefined ? { url: posted.url } : {}),
+              ...(fp !== undefined ? { fingerprint: fp } : {}),
+              ...(posted.fid !== undefined ? { fid: posted.fid } : {}),
+            });
+          }
+          if (res.publishMeta.requestedChanges) {
+            batchDedupState.requestedChangesSubmitted = true;
+          }
+        } else {
+          const postedFps = computeCandidateFingerprints(
+            producedReview,
+            res.confirmedPosted,
+            entry.input.workdir,
+          );
+          for (const finding of res.confirmedPosted) {
+            const storedFinding =
+              !finding.model && publishedFallbackModel
+                ? { ...finding, model: publishedFallbackModel }
+                : finding;
+            const fp = postedFps.get(finding);
+            batchDedupState.entries.push({
+              reviewer: entry.label,
+              ownerSlotIndex: entry.index,
+              finding: storedFinding,
+              ...(fp !== undefined ? { fingerprint: fp } : {}),
+            });
+          }
+          if (res.outcome.result.requestedChanges) {
+            batchDedupState.requestedChangesSubmitted = true;
+          }
+        }
+      };
 
       while (remaining.length > 0) {
         const afterPublished = new Map<
           string,
-          { readonly inline: readonly Finding[]; readonly suppressed: number }
+          {
+            readonly inline: readonly Finding[];
+            readonly upgrades: readonly StreamingUpgradeAction[];
+            readonly suppressed: number;
+            readonly candidateToOriginal: ReadonlyMap<Finding, Finding>;
+          }
         >();
         for (const p of remaining) {
+          const producedReview = p.outcome.produced;
+          const singleReviewerModel =
+            producedReview.diagnostics.model &&
+            !(
+              producedReview.diagnostics.panelModels &&
+              producedReview.diagnostics.panelModels.length >= 2
+            )
+              ? producedReview.diagnostics.model
+              : undefined;
+          const candidateToOriginal = new Map<Finding, Finding>();
           if (
-            confirmedPublished.length > 0 &&
-            p.outcome.produced.inline.length > 0
+            batchDedupState.entries.length > 0 &&
+            producedReview.inline.length > 0
           ) {
+            const dedupCandidates = producedReview.inline.map((f) => {
+              const tagged =
+                !f.model && singleReviewerModel
+                  ? { ...f, model: singleReviewerModel }
+                  : f;
+              candidateToOriginal.set(tagged, f);
+              return tagged;
+            });
             const candidateFingerprints = computeCandidateFingerprints(
-              p.outcome.produced,
-              p.outcome.produced.inline,
+              producedReview,
+              dedupCandidates,
+              p.input.workdir,
             );
             const plan = planStreamingDedup(
-              p.outcome.produced.inline,
+              dedupCandidates,
               p.label,
-              confirmedPublished,
+              batchDedupState.entries,
               undefined,
               candidateFingerprints.size > 0
                 ? candidateFingerprints
                 : undefined,
             );
             afterPublished.set(p.label, {
-              inline: plan.inline,
+              inline: plan.inline.map((f) => candidateToOriginal.get(f) ?? f),
+              upgrades: plan.upgrades,
               suppressed: plan.suppressed,
+              candidateToOriginal,
             });
           } else {
             afterPublished.set(p.label, {
-              inline: p.outcome.produced.inline,
+              inline: producedReview.inline,
+              upgrades: [],
               suppressed: 0,
+              candidateToOriginal,
             });
           }
         }
@@ -2194,20 +2374,26 @@ export async function runReviews(
           string,
           {
             readonly inline: readonly Finding[];
+            readonly upgrades: readonly StreamingUpgradeAction[];
             readonly suppressed: number;
             readonly peerSuppressed: number;
+            readonly candidateToOriginal: ReadonlyMap<Finding, Finding>;
           }
         >();
         for (const p of remaining) {
           const prior = afterPublished.get(p.label) ?? {
             inline: p.outcome.produced.inline,
+            upgrades: [],
             suppressed: 0,
+            candidateToOriginal: new Map<Finding, Finding>(),
           };
           const peerEntry = waveDeduped?.find((d) => d.reviewer === p.label);
           planByReviewer.set(p.label, {
             inline: peerEntry ? peerEntry.inline : prior.inline,
+            upgrades: prior.upgrades,
             suppressed: prior.suppressed + (peerEntry?.suppressed ?? 0),
             peerSuppressed: peerEntry?.suppressed ?? 0,
+            candidateToOriginal: prior.candidateToOriginal,
           });
         }
 
@@ -2227,45 +2413,253 @@ export async function runReviews(
         );
         const firstRemaining = remaining[0];
         if (!firstRemaining) break;
-        const wave = independent.length > 0 ? independent : [firstRemaining];
-        const waveResults = await Promise.all(
-          wave.map((p) => {
-            const plan = planByReviewer.get(p.label);
-            return publishOneBatch(
-              p,
-              plan?.inline ?? p.outcome.produced.inline,
-              plan?.suppressed ?? 0,
+        const cyclicFallback = independent.length === 0;
+        const wave = cyclicFallback ? [firstRemaining] : independent;
+
+        const executeBatchEntry = async (
+          p: (typeof activeProduced)[number],
+        ): Promise<void> => {
+          const producedReview = p.outcome.produced;
+          const priorPlan = afterPublished.get(p.label);
+          const fullPlan = planByReviewer.get(p.label);
+          // In a cyclic dependency where no peer has 0 suppressed findings,
+          // publish this wave's chosen reviewer without suppressing against
+          // unconfirmed peers so a later peer's publish failure cannot lose
+          // findings; the later peer will suppress or upgrade in place.
+          const baseInline = cyclicFallback
+            ? (priorPlan?.inline ?? producedReview.inline)
+            : (fullPlan?.inline ?? producedReview.inline);
+          const baseSuppressed = cyclicFallback
+            ? (priorPlan?.suppressed ?? 0)
+            : (fullPlan?.suppressed ?? 0);
+          const upgrades = priorPlan?.upgrades ?? [];
+          const candidateToOriginal =
+            priorPlan?.candidateToOriginal ?? new Map<Finding, Finding>();
+
+          const mutableInline: Finding[] = [...baseInline];
+          const restoredUpgradeFindings: Finding[] = [];
+          let suppressedCount = baseSuppressed;
+          const singleReviewerModel =
+            producedReview.diagnostics.model &&
+            !(
+              producedReview.diagnostics.panelModels &&
+              producedReview.diagnostics.panelModels.length >= 2
+            )
+              ? producedReview.diagnostics.model
+              : undefined;
+
+          const restoreBatchFailedUpgrade = (
+            upgrade: StreamingUpgradeAction,
+          ): void => {
+            const isSeverityEscalation =
+              upgrade.upgradedToBlocker ||
+              severityRank(upgrade.upgraded.severity) <
+                severityRank(upgrade.existing.finding.severity);
+            if (!isSeverityEscalation) return;
+            const fallbackFinding =
+              candidateToOriginal.get(upgrade.upgraded) ?? upgrade.upgraded;
+            if (!mutableInline.includes(fallbackFinding)) {
+              mutableInline.push(fallbackFinding);
+            }
+            if (!restoredUpgradeFindings.includes(fallbackFinding)) {
+              restoredUpgradeFindings.push(fallbackFinding);
+            }
+            suppressedCount = Math.max(0, suppressedCount - 1);
+          };
+
+          let anyUpgradedToBlocker = false;
+          const upgradedToBlockerOwnerSlots = new Set<number>();
+          const knownPaths = [...producedReview.headPaths];
+
+          for (const upgrade of upgrades) {
+            if (isBatchResolvedMidRun(upgrade.existing)) {
+              logger.info(
+                "Skipping batch upgrade for thread resolved mid-run",
+                {
+                  reviewer: p.label,
+                  commentId: upgrade.existing.commentId,
+                  path: upgrade.upgraded.path,
+                },
+              );
+              continue;
+            }
+            if (
+              upgrade.existing.commentId === undefined ||
+              typeof sharedOctokit.pulls?.updateReviewComment !== "function"
+            ) {
+              restoreBatchFailedUpgrade(upgrade);
+              continue;
+            }
+            const upgradeModel =
+              upgrade.upgraded.model ??
+              (upgrade.reviewer === p.label
+                ? (singleReviewerModel ?? upgrade.existing.finding.model)
+                : upgrade.existing.finding.model);
+            const upgradedBody = formatInlineComment(
+              upgrade.upgraded,
+              upgrade.reviewer,
+              makeMarker(upgrade.existing.reviewer, producedReview.headSha),
+              {
+                ref,
+                headSha: producedReview.headSha,
+                knownPaths,
+                ...(upgradeModel ? { model: upgradeModel } : {}),
+                ...(upgrade.existing.fingerprint
+                  ? {
+                      fp: findingFingerprintMarker(
+                        upgrade.existing.fingerprint,
+                      ),
+                    }
+                  : {}),
+                ...(upgrade.existing.fid ? { fid: upgrade.existing.fid } : {}),
+                includeAiPrompt: true,
+                formatFixCallout: true,
+              },
             );
-          }),
-        );
-        const waveSet = new Set(wave);
-        for (let wIdx = 0; wIdx < wave.length; wIdx++) {
-          const entry = wave[wIdx];
-          const res = waveResults[wIdx];
-          if (!entry || !res) continue;
-          activeOutcomes.push({ index: res.index, outcome: res.outcome });
-          if (res.outcome.ok) {
-            const postedFps = computeCandidateFingerprints(
-              entry.outcome.produced,
-              res.confirmedPosted,
-              entry.input.workdir,
-            );
-            for (const finding of res.confirmedPosted) {
-              const fp = postedFps.get(finding);
-              confirmedPublished.push({
-                reviewer: entry.label,
-                finding,
-                ...(fp ? { fingerprint: fp } : {}),
-              });
+            try {
+              await updateReviewComment(
+                sharedOctokit,
+                ref,
+                upgrade.existing.commentId,
+                upgradedBody,
+              );
+              const idx = batchDedupState.entries.findIndex(
+                (entry) =>
+                  entry === upgrade.existing ||
+                  (upgrade.existing.commentId !== undefined &&
+                    entry.commentId === upgrade.existing.commentId),
+              );
+              const currentEntry =
+                idx >= 0 ? batchDedupState.entries[idx] : undefined;
+              if (currentEntry) {
+                const updatedFinding =
+                  !upgrade.upgraded.model && upgradeModel
+                    ? { ...upgrade.upgraded, model: upgradeModel }
+                    : upgrade.upgraded;
+                batchDedupState.entries[idx] = {
+                  ...currentEntry,
+                  reviewer: upgrade.reviewer,
+                  finding: updatedFinding,
+                };
+                const ownerSlot = batchOutcomeSlots.get(
+                  currentEntry.ownerSlotIndex,
+                );
+                if (ownerSlot) {
+                  batchOutcomeSlots.set(
+                    currentEntry.ownerSlotIndex,
+                    applyUpgradeToReviewerOutcome(
+                      ownerSlot,
+                      currentEntry.finding,
+                      updatedFinding,
+                      currentEntry.url,
+                    ),
+                  );
+                }
+                if (upgrade.upgradedToBlocker) {
+                  upgradedToBlockerOwnerSlots.add(currentEntry.ownerSlotIndex);
+                }
+              }
+              if (upgrade.upgradedToBlocker) {
+                anyUpgradedToBlocker = true;
+              }
+            } catch (err: unknown) {
+              logger.warn(
+                "Could not upgrade existing batch finding comment in place; keeping escalated finding inline",
+                {
+                  reviewer: p.label,
+                  commentId: upgrade.existing.commentId,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+              restoreBatchFailedUpgrade(upgrade);
             }
           }
+
+          const ensureBatchUpgradeRequestChanges =
+            async (): Promise<boolean> => {
+              if (
+                !anyUpgradedToBlocker ||
+                batchDedupState.requestedChangesSubmitted ||
+                typeof sharedOctokit.pulls?.createReview !== "function"
+              ) {
+                return false;
+              }
+              try {
+                const sent = await submitRequestChangesReview(
+                  sharedOctokit,
+                  ref,
+                  producedReview.headSha,
+                  makeMarker(p.label, producedReview.headSha),
+                  logger,
+                );
+                if (sent) {
+                  batchDedupState.requestedChangesSubmitted = true;
+                }
+                return sent;
+              } catch (err: unknown) {
+                logger.warn(
+                  "Could not submit REQUEST_CHANGES after batch in-place blocker upgrade",
+                  {
+                    reviewer: p.label,
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                );
+                return false;
+              }
+            };
+
+          const res = await publishOneBatch(
+            p,
+            mutableInline,
+            suppressedCount,
+            restoredUpgradeFindings.length > 0
+              ? restoredUpgradeFindings
+              : undefined,
+          );
+          recordBatchPublished(p, res);
+          const requestChangesFromUpgrade =
+            await ensureBatchUpgradeRequestChanges();
+          if (
+            requestChangesFromUpgrade ||
+            Boolean(res.publishMeta?.requestedChanges) ||
+            batchDedupState.requestedChangesSubmitted
+          ) {
+            for (const slotIdx of upgradedToBlockerOwnerSlots) {
+              const updatedSlot = markOutcomeRequestedChanges(
+                batchOutcomeSlots.get(slotIdx),
+              );
+              if (updatedSlot) batchOutcomeSlots.set(slotIdx, updatedSlot);
+            }
+          }
+          const finalBatchOutcome =
+            res.outcome.ok && requestChangesFromUpgrade
+              ? (markOutcomeRequestedChanges(res.outcome) ?? res.outcome)
+              : res.outcome;
+          batchOutcomeSlots.set(res.index, finalBatchOutcome);
+        };
+
+        const waveHasUpgrades = wave.some(
+          (p) => (afterPublished.get(p.label)?.upgrades.length ?? 0) > 0,
+        );
+        if (waveHasUpgrades) {
+          for (const p of wave) {
+            await executeBatchEntry(p);
+          }
+        } else {
+          await Promise.all(wave.map((p) => executeBatchEntry(p)));
         }
+
+        const waveSet = new Set(wave);
         for (let idx = remaining.length - 1; idx >= 0; idx--) {
           const item = remaining[idx];
           if (item && waveSet.has(item)) {
             remaining.splice(idx, 1);
           }
         }
+      }
+
+      for (const [index, outcome] of batchOutcomeSlots) {
+        activeOutcomes.push({ index, outcome });
       }
     } else {
       const settledBatch = await Promise.all(

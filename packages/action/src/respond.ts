@@ -1,5 +1,12 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,9 +21,13 @@ import {
   formatDismissalMarker,
   formatModelDisplay,
   formatModelList,
+  getSelfLogin,
+  isBotLogin,
+  isSameActor,
   listLoupeThreads,
   listOpenLoupeFindings,
   makeOctokit,
+  parseTrustedDismissalReply,
   postIssueComment,
   removeDiffFile,
   replyToReviewComment,
@@ -298,6 +309,41 @@ function listUntrackedFiles(cwd: string): Set<string> {
   );
   if (res.status !== 0 || !res.stdout) return new Set();
   return new Set(res.stdout.split("\0").filter((p) => p.length > 0));
+}
+
+/** Snapshot current untracked, non-ignored repo-relative files with content digests. */
+function snapshotUntrackedFiles(cwd: string): Map<string, string> {
+  const snapshot = new Map<string, string>();
+  for (const relPath of listUntrackedFiles(cwd)) {
+    const absPath = join(cwd, relPath);
+    try {
+      const digest = createHash("sha256")
+        .update(readFileSync(absPath))
+        .digest("hex");
+      snapshot.set(relPath, digest);
+    } catch {
+      try {
+        const st = lstatSync(absPath);
+        snapshot.set(relPath, `stat:${st.size}:${st.mtimeMs}`);
+      } catch {
+        snapshot.set(relPath, "unreadable");
+      }
+    }
+  }
+  return snapshot;
+}
+
+/** Remove paths from an exclusion snapshot if deleted or rewritten by the agent. */
+function pruneTouchedExclusions(
+  exclusions: Map<string, string>,
+  current: ReadonlyMap<string, string>,
+): void {
+  for (const [path, recordedDigest] of [...exclusions.entries()]) {
+    const currentDigest = current.get(path);
+    if (currentDigest === undefined || currentDigest !== recordedDigest) {
+      exclusions.delete(path);
+    }
+  }
 }
 
 /** True when tracked files changed or new non-ignored files were created beyond `excludedUntracked`. */
@@ -674,8 +720,8 @@ async function runFix(
     );
   }
   gitOrThrow(cwd, ["checkout", "-B", headRef, originalHead], config.token);
-  const preExistingUntracked = listUntrackedFiles(cwd);
-  const verifyArtifacts = new Set<string>();
+  const preExistingUntracked = snapshotUntrackedFiles(cwd);
+  const verifyArtifacts = new Map<string, string>();
 
   const harness = getHarness(config.harnessName);
   const customApiKeyEnvs =
@@ -730,7 +776,8 @@ async function runFix(
       logger,
     });
 
-    if (!hasFixWorktreeChanges(cwd, preExistingUntracked)) {
+    pruneTouchedExclusions(preExistingUntracked, snapshotUntrackedFiles(cwd));
+    if (!hasFixWorktreeChanges(cwd, new Set(preExistingUntracked.keys()))) {
       await reply.post(
         "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
       );
@@ -745,10 +792,11 @@ async function runFix(
         readonly ok: boolean;
         readonly output: string;
       }> => {
-        const beforeVerify = listUntrackedFiles(cwd);
+        const beforeVerify = snapshotUntrackedFiles(cwd);
         const res = await runFixVerify(cwd, verifyCommand, config.token);
-        for (const p of listUntrackedFiles(cwd)) {
-          if (!beforeVerify.has(p)) verifyArtifacts.add(p);
+        const afterVerify = snapshotUntrackedFiles(cwd);
+        for (const [p, digest] of afterVerify) {
+          if (!beforeVerify.has(p)) verifyArtifacts.set(p, digest);
         }
         return res;
       };
@@ -799,7 +847,16 @@ async function runFix(
           },
           logger,
         });
+        // If the repair pass modified or rewrote a path previously observed
+        // during verification, treat it as an intentional fix file rather than
+        // a disposable verify artifact.
+        const afterRepair = snapshotUntrackedFiles(cwd);
+        pruneTouchedExclusions(verifyArtifacts, afterRepair);
+        pruneTouchedExclusions(preExistingUntracked, afterRepair);
         check = await runTrackedVerify();
+      }
+      if (!check.ok) {
+        process.exitCode = 1;
       }
       verifyNote = check.ok
         ? " (`verify-command` passed)"
@@ -817,8 +874,8 @@ async function runFix(
   }
 
   const excludedUntracked = new Set<string>([
-    ...preExistingUntracked,
-    ...verifyArtifacts,
+    ...preExistingUntracked.keys(),
+    ...verifyArtifacts.keys(),
   ]);
   if (!hasFixWorktreeChanges(cwd, excludedUntracked)) {
     await reply.post(
@@ -911,6 +968,7 @@ async function runFix(
   if (push.status !== 0) {
     const stderr = redactGitAuth(push.stderr, token).slice(0, 500);
     logger.warn("Fix push failed", { stderr });
+    process.exitCode = 1;
     await reply.post(
       "I made the change but couldn't push it (branch protection or permissions). The job needs `contents: write`.",
     );
@@ -1078,7 +1136,7 @@ async function resolveInlineThreadContext(
     return allowed;
   };
 
-  const isTrustedRestAuthor = async (
+  const isTrustedThreadAuthor = async (
     login: string | null | undefined,
     authorAssociation: string | null | undefined,
   ): Promise<boolean> => {
@@ -1165,7 +1223,7 @@ async function resolveInlineThreadContext(
       const rootComment = byId.get(rootId);
       if (
         rootComment?.body &&
-        (await isTrustedRestAuthor(
+        (await isTrustedThreadAuthor(
           rootComment.user?.login,
           rootComment.author_association,
         ))
@@ -1184,7 +1242,9 @@ async function resolveInlineThreadContext(
         readonly body: string;
       }[] = [];
       for (const c of candidates) {
-        if (!(await isTrustedRestAuthor(c.user?.login, c.author_association))) {
+        if (
+          !(await isTrustedThreadAuthor(c.user?.login, c.author_association))
+        ) {
           continue;
         }
         trustedRestReplies.push({
@@ -1210,26 +1270,19 @@ async function resolveInlineThreadContext(
         (comment.id === undefined || r.id !== comment.id) &&
         (comment.htmlUrl === undefined || r.url !== comment.htmlUrl),
     );
-    if (isFix) {
-      const trustedGraphql: {
-        readonly author: string;
-        readonly body: string;
-      }[] = [];
-      for (const r of filteredGraphql) {
-        if (await hasCachedPushAccess(r.author)) {
-          trustedGraphql.push({
-            author: r.author,
-            body: truncateThreadReply(r.body),
-          });
-        }
+    const trustedGraphql: {
+      readonly author: string;
+      readonly body: string;
+    }[] = [];
+    for (const r of filteredGraphql) {
+      if (await isTrustedThreadAuthor(r.author, r.authorAssociation)) {
+        trustedGraphql.push({
+          author: r.author,
+          body: truncateThreadReply(r.body),
+        });
       }
-      replies = trustedGraphql;
-    } else {
-      replies = filteredGraphql.map((r) => ({
-        author: r.author,
-        body: truncateThreadReply(r.body),
-      }));
     }
+    replies = trustedGraphql;
   } else {
     replies = restReplies;
   }
@@ -1427,8 +1480,30 @@ export async function handleComment(
       await reply.post("I can only dismiss Loupe-authored review threads.");
       return;
     }
-    if (threadCtx.loupeThread.isResolved) {
-      await reply.post("This Loupe review thread is already resolved.");
+    const priorReplies = threadCtx.loupeThread.replies.filter(
+      (r) =>
+        (comment.id === undefined || r.id !== comment.id) &&
+        (comment.htmlUrl === undefined || r.url !== comment.htmlUrl),
+    );
+    let selfLogin: string | undefined;
+    if (
+      threadCtx.loupeThread.isResolved &&
+      priorReplies.length > 0 &&
+      typeof getSelfLogin === "function"
+    ) {
+      try {
+        selfLogin = await getSelfLogin(octokit);
+      } catch {
+        selfLogin = undefined;
+      }
+    }
+    const alreadyHasDismissalMarker = priorReplies.some(
+      (r) =>
+        Boolean(parseTrustedDismissalReply(r.body)) &&
+        (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
+    );
+    if (threadCtx.loupeThread.isResolved && alreadyHasDismissalMarker) {
+      await reply.post("This Loupe review thread is already dismissed.");
       return;
     }
     const rawReason = dismissMatch[1]?.trim() || undefined;
@@ -1442,7 +1517,9 @@ export async function handleComment(
       ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
       : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
     try {
-      await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+      if (!threadCtx.loupeThread.isResolved) {
+        await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+      }
       await reply.post(confirmation);
     } catch (err) {
       await postFailure(reply, "dismissal", err, logger);
@@ -1672,10 +1749,8 @@ export async function handleComment(
           error: postErr instanceof Error ? postErr.message : String(postErr),
         });
       }
-      if (err instanceof HarnessError) {
-        process.exitCode = 1;
-        throw err;
-      }
+      process.exitCode = 1;
+      throw err;
     }
     return;
   }

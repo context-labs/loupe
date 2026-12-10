@@ -146,13 +146,13 @@ bun run packages/action/src/cli.ts mcp
 Exposed tools:
 
 - `loupe_review_local`: run a shift-left local review and return structured findings and verdict.
-- `loupe_list_threads`: list Loupe review threads on a GitHub PR with resolution status and replies.
+- `loupe_list_threads`: list Loupe review threads on a GitHub PR with resolution status and `replyCount`. Participant reply bodies are omitted by default (`includeReplies: false`; pass `includeReplies: true` to opt in), and returned thread/reply bodies are marked with untrusted-data metadata (`untrustedDataNotice`, `contentTrust: "untrusted_external_comment"`) because external PR comments are untrusted input.
 - `loupe_scorecard`: harvest recent PR review outcomes and compute a precision scorecard.
 - `loupe_hotspots`: compute git churn, fix, and revert risk hotspots for changed or specified files.
 
 ## GitHub token
 
-Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs
+Resolved in order: `--token` -> `GITHUB_TOKEN` -> `GH_TOKEN` -> `gh auth token`. Needs
 `pull-requests: write` to post.
 
 ## CLI flags
@@ -174,7 +174,7 @@ Resolved in order: `--token` → `GITHUB_TOKEN` → `gh auth token`. Needs
 | `--full`                                 | off                                             | Whole-PR review instead of the incremental delta.                                               |
 | `-d, --dir <dirs>`                       | -                                               | Restrict to one or more directories, comma-separated (e.g. `packages/api,services/worker`).     |
 | `--config <path>`                        | —                                               | `.loupe.json` reviewer profiles; runs each match.                                               |
-| `--reviewer <name>`                      | —                                               | Run only one named reviewer from `--config`.                                                    |
+| `--reviewer <name>`                      | -                                               | Run only one named reviewer from `--config`; fails with an error listing available reviewers if the name does not match. |
 | `--prompt-file <path>`                   | —                                               | Custom reviewer guidance (single-reviewer mode).                                                |
 | `-c, --conventions <paths>`              | `CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md` | Repo docs to enforce.                                                                           |
 | `-p, --providers <spec>`                 | `env,dotenv`                                    | Credential provider chain.                                                                      |

@@ -25,6 +25,9 @@
  *   SyncSummaryOnUpgrade    - when an in-place upgrade succeeds, synchronize the
  *                             combined summary slot so final combined summary
  *                             reflects the active blocker
+ *   CheckRequestChangesAccepted - only mark requestedChanges = TRUE after GitHub
+ *                             accepts the REQUEST_CHANGES submission (never
+ *                             synchronously before own-PR / API rejection checks)
  *)
 EXTENDS Naturals
 
@@ -34,7 +37,8 @@ CONSTANTS
   PreventRepMigration,
   GuardProgressiveSummary,
   FallbackOnUpgradeFail,
-  SyncSummaryOnUpgrade
+  SyncSummaryOnUpgrade,
+  CheckRequestChangesAccepted
 
 Reviewers == {"r1", "r2"}
 PoolSeverities == {"none", "warning", "blocker"}
@@ -47,6 +51,7 @@ MaxSev(a, b) == IF SevRank(a) >= SevRank(b) THEN a ELSE b
 VARIABLES
   prHead,            \* current PR head SHA (1 or 2)
   prOpen,            \* TRUE while PR is open
+  ownPr,             \* TRUE if token identity authored the PR (GitHub rejects REQUEST_CHANGES with 422)
   rState,            \* [r \in Reviewers |-> "producing" | "produced" | "upgrading" | "ready_to_publish" | "posted" | "skipped" | "failed"]
   publishLock,       \* "none" or the reviewer holding the serialized publish queue
   dedupPool,         \* highest severity of finding F in the dedup pool ("none" | "warning" | "blocker")
@@ -55,18 +60,20 @@ VARIABLES
   upgradeEditFailed, \* TRUE if updateReviewComment failed during an in-place upgrade
   postedCount,       \* number of times finding F was actually posted to GitHub
   publishedSev,      \* highest severity of F currently visible on GitHub ("none" | "warning" | "blocker")
-  requestedChanges,  \* TRUE if a REQUEST_CHANGES review was submitted
+  rcAccepted,        \* TRUE if GitHub actually accepted a REQUEST_CHANGES review submission
+  requestedChanges,  \* TRUE if Loupe's recorded outcome reports requestedChanges = TRUE
   summaryBlocker,    \* TRUE if the combined summary reports an active blocker
   summaryState,      \* "prior_valid" | "progressive_running" | "fresh" | "clobbered_skipped"
   finalized          \* TRUE after final combined summary check completes
 
-vars == <<prHead, prOpen, rState, publishLock, dedupPool, keptFinding,
+vars == <<prHead, prOpen, ownPr, rState, publishLock, dedupPool, keptFinding,
           upgradeDone, upgradeEditFailed, postedCount, publishedSev,
-          requestedChanges, summaryBlocker, summaryState, finalized>>
+          rcAccepted, requestedChanges, summaryBlocker, summaryState, finalized>>
 
 TypeOK ==
   /\ prHead \in Heads
   /\ prOpen \in BOOLEAN
+  /\ ownPr \in BOOLEAN
   /\ rState \in [Reviewers -> {"producing", "produced", "upgrading", "ready_to_publish", "posted", "skipped", "failed"}]
   /\ publishLock \in {"none"} \union Reviewers
   /\ dedupPool \in PoolSeverities
@@ -75,6 +82,7 @@ TypeOK ==
   /\ upgradeEditFailed \in BOOLEAN
   /\ postedCount \in 0..2
   /\ publishedSev \in PoolSeverities
+  /\ rcAccepted \in BOOLEAN
   /\ requestedChanges \in BOOLEAN
   /\ summaryBlocker \in BOOLEAN
   /\ summaryState \in {"prior_valid", "progressive_running", "fresh", "clobbered_skipped"}
@@ -83,6 +91,7 @@ TypeOK ==
 Init ==
   /\ prHead = 1
   /\ prOpen = TRUE
+  /\ ownPr \in BOOLEAN
   /\ rState = [r \in Reviewers |-> "producing"]
   /\ publishLock = "none"
   /\ dedupPool = "none"
@@ -91,6 +100,7 @@ Init ==
   /\ upgradeEditFailed = FALSE
   /\ postedCount = 0
   /\ publishedSev = "none"
+  /\ rcAccepted = FALSE
   /\ requestedChanges = FALSE
   /\ summaryBlocker = FALSE
   /\ summaryState = "prior_valid"
@@ -102,26 +112,26 @@ PushCommit ==
   /\ prHead = 1
   /\ ~finalized
   /\ prHead' = 2
-  /\ UNCHANGED <<prOpen, rState, publishLock, dedupPool, keptFinding,
+  /\ UNCHANGED <<prOpen, ownPr, rState, publishLock, dedupPool, keptFinding,
                  upgradeDone, upgradeEditFailed, postedCount, publishedSev,
-                 requestedChanges, summaryBlocker, summaryState, finalized>>
+                 rcAccepted, requestedChanges, summaryBlocker, summaryState, finalized>>
 
 ClosePr ==
   /\ prOpen = TRUE
   /\ ~finalized
   /\ prOpen' = FALSE
-  /\ UNCHANGED <<prHead, rState, publishLock, dedupPool, keptFinding,
+  /\ UNCHANGED <<prHead, ownPr, rState, publishLock, dedupPool, keptFinding,
                  upgradeDone, upgradeEditFailed, postedCount, publishedSev,
-                 requestedChanges, summaryBlocker, summaryState, finalized>>
+                 rcAccepted, requestedChanges, summaryBlocker, summaryState, finalized>>
 
 \* Reviewers finish producing findings concurrently in arbitrary order.
 FinishProduce(r) ==
   /\ ~finalized
   /\ rState[r] = "producing"
   /\ rState' = [rState EXCEPT ![r] = "produced"]
-  /\ UNCHANGED <<prHead, prOpen, publishLock, dedupPool, keptFinding,
+  /\ UNCHANGED <<prHead, prOpen, ownPr, publishLock, dedupPool, keptFinding,
                  upgradeDone, upgradeEditFailed, postedCount, publishedSev,
-                 requestedChanges, summaryBlocker, summaryState, finalized>>
+                 rcAccepted, requestedChanges, summaryBlocker, summaryState, finalized>>
 
 \* Enter publish and deduplicate against dedupPool.
 \* When PreventRepMigration = TRUE and r raises a higher severity than an
@@ -146,8 +156,8 @@ EnterPublishAndDedupe(r) ==
                         THEN dedupPool
                         ELSE MaxSev(dedupPool, rSev)
         /\ rState' = [rState EXCEPT ![r] = IF needsUpgrade THEN "upgrading" ELSE "ready_to_publish"]
-  /\ UNCHANGED <<prHead, prOpen, upgradeDone, upgradeEditFailed, postedCount,
-                 publishedSev, requestedChanges, summaryBlocker, summaryState, finalized>>
+  /\ UNCHANGED <<prHead, prOpen, ownPr, upgradeDone, upgradeEditFailed, postedCount,
+                 publishedSev, rcAccepted, requestedChanges, summaryBlocker, summaryState, finalized>>
 
 NextSummaryAfterStep(nextState) ==
   LET anyPending == \E x \in Reviewers : nextState[x] \in {"producing", "produced", "upgrading", "ready_to_publish"}
@@ -173,13 +183,14 @@ UpgradeSkipped(r) ==
      IN /\ rState' = nextState
         /\ summaryState' = NextSummaryAfterStep(nextState)
   /\ publishLock' = IF SerializedPublish THEN "none" ELSE publishLock
-  /\ UNCHANGED <<prHead, prOpen, dedupPool, keptFinding, upgradeDone,
-                 upgradeEditFailed, postedCount, publishedSev, requestedChanges,
-                 summaryBlocker, finalized>>
+  /\ UNCHANGED <<prHead, prOpen, ownPr, dedupPool, keptFinding, upgradeDone,
+                 upgradeEditFailed, postedCount, publishedSev, rcAccepted,
+                 requestedChanges, summaryBlocker, finalized>>
 
 \* updateReviewComment succeeds: upgrade existing published comment to blocker
 \* in place, update dedup pool, and (when SyncSummaryOnUpgrade) sync the
-\* combined summary slot.
+\* combined summary slot. Only mark requestedChanges after GitHub accepts the
+\* REQUEST_CHANGES review when CheckRequestChangesAccepted = TRUE.
 UpgradeSucceed(r) ==
   /\ ~finalized
   /\ rState[r] = "upgrading"
@@ -189,9 +200,12 @@ UpgradeSucceed(r) ==
   /\ dedupPool' = MaxSev(dedupPool, ReviewerSeverity(r))
   /\ upgradeDone' = [upgradeDone EXCEPT ![r] = TRUE]
   /\ summaryBlocker' = IF SyncSummaryOnUpgrade THEN TRUE ELSE summaryBlocker
+  /\ requestedChanges' = IF ~CheckRequestChangesAccepted /\ ReviewerSeverity(r) = "blocker"
+                         THEN TRUE
+                         ELSE requestedChanges
   /\ rState' = [rState EXCEPT ![r] = "ready_to_publish"]
-  /\ UNCHANGED <<prHead, prOpen, publishLock, keptFinding, upgradeEditFailed,
-                 postedCount, requestedChanges, summaryState, finalized>>
+  /\ UNCHANGED <<prHead, prOpen, ownPr, publishLock, keptFinding, upgradeEditFailed,
+                 postedCount, rcAccepted, summaryState, finalized>>
 
 \* updateReviewComment fails: when FallbackOnUpgradeFail = TRUE, restore F
 \* into inline so r posts the blocker comment and submits REQUEST_CHANGES.
@@ -206,9 +220,9 @@ UpgradeFail(r) ==
                     THEN [keptFinding EXCEPT ![r] = TRUE]
                     ELSE keptFinding
   /\ rState' = [rState EXCEPT ![r] = "ready_to_publish"]
-  /\ UNCHANGED <<prHead, prOpen, publishLock, dedupPool, upgradeDone,
-                 postedCount, publishedSev, requestedChanges, summaryBlocker,
-                 summaryState, finalized>>
+  /\ UNCHANGED <<prHead, prOpen, ownPr, publishLock, dedupPool, upgradeDone,
+                 postedCount, publishedSev, rcAccepted, requestedChanges,
+                 summaryBlocker, summaryState, finalized>>
 
 \* checkPublishable returns false because PR closed or head moved from shared runHead (1).
 PublishSkipped(r) ==
@@ -220,12 +234,14 @@ PublishSkipped(r) ==
      IN /\ rState' = nextState
         /\ summaryState' = NextSummaryAfterStep(nextState)
   /\ publishLock' = IF SerializedPublish THEN "none" ELSE publishLock
-  /\ UNCHANGED <<prHead, prOpen, dedupPool, keptFinding, upgradeDone,
-                 upgradeEditFailed, postedCount, publishedSev, requestedChanges,
-                 summaryBlocker, finalized>>
+  /\ UNCHANGED <<prHead, prOpen, ownPr, dedupPool, keptFinding, upgradeDone,
+                 upgradeEditFailed, postedCount, publishedSev, rcAccepted,
+                 requestedChanges, summaryBlocker, finalized>>
 
 \* checkPublishable returns true and publishReviewPullRequest succeeds.
 \* Under PostPublishDedup = TRUE, finding F enters dedupPool ONLY here.
+\* On own-PR (ownPr = TRUE), GitHub rejects REQUEST_CHANGES with 422 while
+\* still accepting inline COMMENT reviews.
 PublishSucceed(r) ==
   /\ ~finalized
   /\ rState[r] = "ready_to_publish"
@@ -234,6 +250,8 @@ PublishSucceed(r) ==
   /\ LET nextState == [rState EXCEPT ![r] = "posted"]
          rSev == ReviewerSeverity(r)
          postedBlocker == keptFinding[r] /\ (rSev = "blocker")
+         wantsRc == postedBlocker \/ upgradeDone[r]
+         acceptedNow == wantsRc /\ ~ownPr
      IN /\ rState' = nextState
         /\ summaryState' = NextSummaryAfterStep(nextState)
         /\ postedCount' = IF keptFinding[r] THEN postedCount + 1 ELSE postedCount
@@ -241,23 +259,28 @@ PublishSucceed(r) ==
         /\ dedupPool' = IF PostPublishDedup /\ keptFinding[r]
                         THEN MaxSev(dedupPool, rSev)
                         ELSE dedupPool
-        /\ requestedChanges' = (requestedChanges \/ postedBlocker \/ upgradeDone[r])
+        /\ rcAccepted' = (rcAccepted \/ acceptedNow)
+        /\ requestedChanges' = (requestedChanges \/ acceptedNow)
         /\ summaryBlocker' = (summaryBlocker \/ postedBlocker)
   /\ publishLock' = IF SerializedPublish THEN "none" ELSE publishLock
-  /\ UNCHANGED <<prHead, prOpen, keptFinding, upgradeDone, upgradeEditFailed, finalized>>
+  /\ UNCHANGED <<prHead, prOpen, ownPr, keptFinding, upgradeDone, upgradeEditFailed, finalized>>
 
 \* checkPublishable returns true, but publishReviewPullRequest fails with an API error.
+\* If an in-place upgrade already succeeded for r, ensureUpgradeRequestChanges still runs.
 PublishFail(r) ==
   /\ ~finalized
   /\ rState[r] = "ready_to_publish"
   /\ IF SerializedPublish THEN publishLock = r ELSE TRUE
   /\ prOpen /\ prHead = 1
   /\ LET nextState == [rState EXCEPT ![r] = "failed"]
+         acceptedNow == upgradeDone[r] /\ ~ownPr
      IN /\ rState' = nextState
         /\ summaryState' = NextSummaryAfterStep(nextState)
+        /\ rcAccepted' = (rcAccepted \/ acceptedNow)
+        /\ requestedChanges' = (requestedChanges \/ acceptedNow)
   /\ publishLock' = IF SerializedPublish THEN "none" ELSE publishLock
-  /\ UNCHANGED <<prHead, prOpen, dedupPool, keptFinding, upgradeDone,
-                 upgradeEditFailed, postedCount, publishedSev, requestedChanges,
+  /\ UNCHANGED <<prHead, prOpen, ownPr, dedupPool, keptFinding, upgradeDone,
+                 upgradeEditFailed, postedCount, publishedSev,
                  summaryBlocker, finalized>>
 
 \* After all reviewers settle, perform the final combined summary check and upsert.
@@ -274,9 +297,9 @@ FinalSummary ==
                   ELSE summaryState' = "clobbered_skipped"
              ELSE summaryState' = "fresh"
   /\ finalized' = TRUE
-  /\ UNCHANGED <<prHead, prOpen, rState, publishLock, dedupPool, keptFinding,
+  /\ UNCHANGED <<prHead, prOpen, ownPr, rState, publishLock, dedupPool, keptFinding,
                  upgradeDone, upgradeEditFailed, postedCount, publishedSev,
-                 requestedChanges, summaryBlocker>>
+                 rcAccepted, requestedChanges, summaryBlocker>>
 
 Done ==
   /\ finalized
@@ -320,12 +343,21 @@ NoDuplicatePublish ==
 (*
  * Invariant 3 (NoLostBlockerEscalation):
  * Whenever r2 (the blocker reviewer) succeeds in publishing, a blocker must be
- * visible on GitHub AND REQUEST_CHANGES must have been submitted, even if an
- * in-place updateReviewComment edit failed.
+ * visible on GitHub AND (unless GitHub rejects REQUEST_CHANGES on own-PR)
+ * REQUEST_CHANGES must have been accepted and reported, even if an in-place
+ * updateReviewComment edit failed.
  *)
 NoLostBlockerEscalation ==
   (finalized /\ rState["r2"] = "posted")
-    => (publishedSev = "blocker" /\ requestedChanges)
+    => (publishedSev = "blocker" /\ (ownPr \/ (rcAccepted /\ requestedChanges)))
+
+(*
+ * Invariant 4 (RequestedChangesMatchesAccepted):
+ * Loupe never reports requestedChanges = TRUE unless GitHub actually accepted
+ * a REQUEST_CHANGES review submission (e.g. own-PR 422 rejections keep it FALSE).
+ *)
+RequestedChangesMatchesAccepted ==
+  requestedChanges => rcAccepted
 
 (*
  * Invariant 4 (SummaryMatchesActiveBlocker):

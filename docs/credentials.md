@@ -94,5 +94,7 @@ goes (`baseUrl`) and which env var's value is sent as the credential
   `GOOGLE_*`, `GCP_*`, `INFISICAL_*`, `LOUPE_*`) — those are present in the job
   env but are never a provider key, and naming one would send it to `baseUrl`.
 
-The local CLI does not apply these (its config is the operator's own, not an
-untrusted PR).
+Reserved job-infrastructure credential env names (`BLOCKED_API_KEY_ENVS`) are
+always rejected by the config schema, including in local CLI and MCP runs. The
+`LOUPE_ALLOWED_PROVIDER_HOSTS` allow-list remains specific to untrusted GitHub
+Action config (local CLI configs are the operator's own, not an untrusted PR).

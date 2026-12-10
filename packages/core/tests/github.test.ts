@@ -56,6 +56,7 @@ import {
 } from "../src/github";
 import { computeFindingFingerprint } from "../src/fingerprint";
 import { isDismissedFinding } from "../src/index";
+import type { Finding } from "../src/types";
 
 const ref = { owner: "context-labs", repo: "loupe", pull_number: 13 };
 const logger = {
@@ -5565,5 +5566,76 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
       output: "FAIL <!<!-- loupe:x -->-- loupe:dismissed-by:admin -->",
     });
     expect(proof).not.toMatch(/<!--\s*loupe:/i);
+  });
+
+  it("forcePostFindings posts restored failed-upgrade blockers inline instead of collapsing into kept prior threads", async () => {
+    const priorWarningBody = formatInlineComment(
+      {
+        path: "src/billing.ts",
+        line: 42,
+        severity: "warning",
+        title: "Duplicate row crash",
+        body: "Duplicate row insert crashes on unique index.",
+      },
+      "code",
+      `<!-- loupe:code sha=${"a".repeat(40)} -->`,
+    );
+    const localApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_PRIOR_WARN",
+            path: "src/billing.ts",
+            line: 42,
+            root: { id: 1401, body: priorWarningBody, login: "loupe-bot" },
+          },
+        ],
+      ],
+    });
+    const escalatedBlocker: Finding = {
+      path: "src/billing.ts",
+      line: 42,
+      severity: "blocker",
+      title: "Duplicate row crash",
+      body: "Duplicate row insert crashes on unique index in production.",
+    };
+    await postReview(
+      localApi as never,
+      ref,
+      {
+        summary: "Escalated blocker.",
+        findings: [escalatedBlocker],
+        concerns: [],
+        highlights: [],
+      },
+      [escalatedBlocker],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: "b".repeat(40),
+        fileCount: 1,
+        priorComments: "resolve",
+        refreshPaths: new Set(["src/billing.ts"]),
+        forcePostFindings: [escalatedBlocker],
+      },
+    );
+
+    expect(localApi.pulls.updateReviewComment).not.toHaveBeenCalled();
+    expect(localApi.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        comments: [
+          expect.objectContaining({
+            path: "src/billing.ts",
+            line: 42,
+          }),
+        ],
+      }),
+    );
+    const resolveCalls = localApi.graphql.mock.calls.filter(([q]) =>
+      String(q).includes("resolveReviewThread"),
+    );
+    expect(resolveCalls).toHaveLength(0);
   });
 });

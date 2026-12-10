@@ -4591,6 +4591,8 @@ export type PostReviewOptions = {
   readonly files?: readonly DiffFile[];
   /** Findings suppressed by cross-reviewer dedup so prior threads for them are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
+  /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
+  readonly forcePostFindings?: readonly Finding[];
   /** Per-file touched RIGHT-side lines in the incremental commit range (gates Verified fixed replies). */
   readonly touchedLinesByPath?: ReadonlyMap<string, ReadonlySet<number>>;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
@@ -4935,9 +4937,15 @@ export async function postReview(
         );
 
   const overflow = opts.overflow ?? [];
+  const forcePostSet = new Set(opts.forcePostFindings ?? []);
+  const reconcileInline =
+    forcePostSet.size > 0 ? inline.filter((f) => !forcePostSet.has(f)) : inline;
+  const forcedToPost =
+    forcePostSet.size > 0 ? inline.filter((f) => forcePostSet.has(f)) : [];
   const retainedFindings: readonly Finding[] = [
     ...overflow,
     ...(opts.suppressedFindings ?? []),
+    ...forcedToPost,
   ];
   const patchByPath = new Map<string, string>();
   for (const file of opts.files ?? []) {
@@ -4971,7 +4979,7 @@ export async function postReview(
   const reconciliation =
     policy === "resolve"
       ? reconcilePriorThreads({
-          inline,
+          inline: reconcileInline,
           fingerprints,
           priorThreads: prior.threads,
           headSha: opts.headSha,
@@ -4983,7 +4991,9 @@ export async function postReview(
         })
       : undefined;
 
-  const toPost = reconciliation ? reconciliation.toPost : inline;
+  const toPost: Finding[] = reconciliation
+    ? [...reconciliation.toPost, ...forcedToPost]
+    : [...inline];
   const hasBlocker = [...inline, ...overflow, ...review.concerns].some(
     (f) => f.severity === "blocker",
   );
@@ -5071,6 +5081,17 @@ export async function postReview(
             path: entry.finding.path,
             error: err instanceof Error ? err.message : String(err),
           });
+          const escalatedSeverity =
+            entry.prior.severity === undefined ||
+            severityRank(entry.finding.severity) <
+              severityRank(entry.prior.severity);
+          if (escalatedSeverity && !toPost.includes(entry.finding)) {
+            keptFindings.delete(entry.finding);
+            inlineUrls.delete(entry.finding);
+            inlineCommentIds.delete(entry.finding);
+            inlineFids.delete(entry.finding);
+            toPost.push(entry.finding);
+          }
         }
       }
     }

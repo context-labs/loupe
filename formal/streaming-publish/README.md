@@ -17,8 +17,12 @@ the same shared finding `F` and race to publish while external PR mutations
   when a slower reviewer raises the same finding at higher severity (`"blocker"`
   after an already-published `"warning"`).
 - `NoLostBlockerEscalation`: whenever `r2` (the blocker reviewer) finishes
-  publishing, a blocker is visible on GitHub and `REQUEST_CHANGES` has been
-  submitted, even if `updateReviewComment` fails during an in-place upgrade.
+  publishing, a blocker is visible on GitHub and (unless GitHub rejects
+  `REQUEST_CHANGES` on an own-PR) `REQUEST_CHANGES` has been accepted and
+  reported, even if `updateReviewComment` fails during an in-place upgrade.
+- `RequestedChangesMatchesAccepted`: Loupe never reports `requestedChanges = TRUE`
+  unless GitHub actually accepted a `REQUEST_CHANGES` review submission (e.g.
+  own-PR 422 rejections leave `requestedChanges = FALSE`).
 - `SummaryMatchesActiveBlocker`: once finalized on an open PR, if an active
   blocker is published (directly or via in-place upgrade), the combined summary
   reflects that blocker instead of claiming 0 blockers while `REQUEST_CHANGES`
@@ -44,8 +48,9 @@ the same shared finding `F` and race to publish while external PR mutations
 ## Checking
 
 ```sh
-everystate -deadlock -config SpecBroken.cfg Spec.tla             # exit 12 (NoLostBlockerEscalation / SummaryMatchesActiveBlocker violated)
-everystate -deadlock -config SpecBrokenUpgradeFail.cfg Spec.tla  # exit 12 (NoLostBlockerEscalation violated)
-everystate -deadlock -config SpecBrokenSummarySync.cfg Spec.tla  # exit 12 (SummaryMatchesActiveBlocker violated)
-everystate -deadlock -config SpecFixed.cfg Spec.tla              # exit 0
+everystate -deadlock -config SpecBroken.cfg Spec.tla                        # exit 12 (NoLostBlockerEscalation / SummaryMatchesActiveBlocker / RequestedChangesMatchesAccepted violated)
+everystate -deadlock -config SpecBrokenUpgradeFail.cfg Spec.tla             # exit 12 (NoLostBlockerEscalation violated)
+everystate -deadlock -config SpecBrokenSummarySync.cfg Spec.tla             # exit 12 (SummaryMatchesActiveBlocker violated)
+everystate -deadlock -config SpecBrokenRequestChangesRejection.cfg Spec.tla # exit 12 (RequestedChangesMatchesAccepted violated)
+everystate -deadlock -config SpecFixed.cfg Spec.tla                         # exit 0
 ```
