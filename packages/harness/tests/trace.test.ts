@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  createStreamingRedactor,
   envSecretValues,
   redactSecrets,
   REDACTION_MARK,
@@ -130,6 +131,50 @@ describe("redactSecrets", () => {
     expect(
       redactSecrets("short", ["this-secret-is-much-longer-than-the-text"]),
     ).toBe("short");
+  });
+
+  it("sorts secrets longest-first so shorter prefixes do not leak suffixes of longer secrets", () => {
+    const shortSecret = "sk-prefix-1234";
+    const longSecret = "sk-prefix-1234-super-sensitive-suffix";
+    const out = redactSecrets(`token=${longSecret}`, [shortSecret, longSecret]);
+    expect(out).toBe(`token=${REDACTION_MARK}`);
+    expect(out).not.toContain("super-sensitive-suffix");
+  });
+
+  it("redacts secrets in whipEventToTrace before truncating tool args and results", () => {
+    const secret = "sk-boundary-secret-9876543210";
+    const padded = "a".repeat(1990) + secret + "tail";
+    const start = whipEventToTrace(
+      { type: "tool_start", name: "read", args: padded },
+      [secret],
+    );
+    const startArgs = start[0]?.type === "tool_start" ? start[0].args : "";
+    expect(startArgs).toContain(REDACTION_MARK);
+    expect(startArgs).not.toContain(secret.slice(0, 10));
+
+    const end = whipEventToTrace(
+      { type: "tool_end", name: "read", result: padded },
+      [secret],
+    );
+    const endResult = end[0]?.type === "tool_end" ? end[0].result : "";
+    expect(endResult).toContain(REDACTION_MARK);
+    expect(endResult).not.toContain(secret.slice(0, 10));
+  });
+
+  it("createStreamingRedactor scrubs secrets split across arbitrary chunk boundaries and prefers longest match", () => {
+    const shortSecret = "sk-stream-1234";
+    const longSecret = "sk-stream-1234-longer-suffix";
+    const redactor = createStreamingRedactor([shortSecret, longSecret]);
+    const input = `head ${longSecret} mid ${shortSecret} tail`;
+    let assembled = "";
+    for (let i = 0; i < input.length; i += 3) {
+      const piece = redactor.push(input.slice(i, i + 3));
+      expect(piece).not.toContain(shortSecret);
+      expect(piece).not.toContain("longer-suffix");
+      assembled += piece;
+    }
+    assembled += redactor.flush();
+    expect(assembled).toBe(`head ${REDACTION_MARK} mid ${REDACTION_MARK} tail`);
   });
 });
 

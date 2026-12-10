@@ -47,6 +47,14 @@ export class HarnessError extends Error {
  * errors as human-readable text rather than structured fields, so we match on
  * common substrings. Anything unmatched falls back to "unknown".
  */
+const HARD_QUOTA_RE =
+  /(?<![a-z0-9_-])402(?![a-z0-9_-])|\b(?:payment required|insufficient balance|insufficient_quota|billing)\b/;
+const TRANSIENT_RATE_WINDOW_RE =
+  /\b(?:per\s+(?:minute|second|min|sec)|requests?\s+per\s+(?:minute|second)|tokens?\s+per\s+(?:minute|second)|rpm|tpm|qpm|qps)\b/;
+const QUOTA_TEXT_RE = /\b(?:quota|quota_exceeded)\b/;
+const RATE_LIMIT_RE =
+  /(?<![a-z0-9_-])429(?![a-z0-9_-])|\b(?:rate limit|rate_limit_exceeded|too many requests)\b/;
+
 export function classifyHarnessError(
   message: string,
   status?: number,
@@ -54,12 +62,19 @@ export function classifyHarnessError(
   const text = (
     status != null ? `${message} ${status}` : message
   ).toLowerCase();
-  if (
-    /\b(402|payment required|insufficient balance|quota|billing)\b/.test(text)
-  ) {
+  if (HARD_QUOTA_RE.test(text)) {
     return "quota";
   }
-  if (/\b(429|rate limit|too many requests)\b/.test(text)) {
+  if (
+    TRANSIENT_RATE_WINDOW_RE.test(text) &&
+    (QUOTA_TEXT_RE.test(text) || RATE_LIMIT_RE.test(text))
+  ) {
+    return "rate-limit";
+  }
+  if (QUOTA_TEXT_RE.test(text)) {
+    return "quota";
+  }
+  if (RATE_LIMIT_RE.test(text)) {
     return "rate-limit";
   }
   return "unknown";

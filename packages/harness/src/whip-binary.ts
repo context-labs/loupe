@@ -87,14 +87,38 @@ const noLogger: WhipLogger = {
  * config dir and rejects loupe's model panel:
  *   whipcode: unknown model "glm-5.3" (models: ...)
  */
-export function isGenuineWhipOnPath(): Promise<boolean> {
+const PATH_PROBE_TIMEOUT_MS = 5_000;
+const DOWNLOAD_TIMEOUT_MS = 135_000;
+
+export function isGenuineWhipOnPath(
+  timeoutMs = PATH_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
   return new Promise((resolve) => {
-    const p = spawn("whip", ["--version"]);
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const p = spawn("whip", ["--version"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
     let stdout = "";
-    p.on("error", () => resolve(false));
-    p.on("close", () => resolve(/^\s*whip v/i.test(stdout)));
-    p.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+    const timer = setTimeout(() => {
+      try {
+        p.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      finish(false);
+    }, timeoutMs);
+    timer.unref?.();
+    p.on("error", () => finish(false));
+    p.on("close", () => finish(/^\s*whip v/i.test(stdout)));
+    p.stdout?.setEncoding("utf8");
+    p.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
     });
   });
 }
@@ -188,20 +212,32 @@ export function installPinnedWhip(
  * destination holds a valid binary and we return it.
  */
 function downloadPinnedWhip(log: WhipLogger): Promise<string | null> {
-  const dest = pinnedWhipPath();
-  const key = pinnedKey();
-  const binDir = join(dest, "..");
-  mkdirSync(binDir, { recursive: true });
-  // Verify, not just presence: a file at the cache path is trusted only when
-  // its digest matches, so a planted binary can't short-circuit the download.
-  if (verified(dest, key)) return Promise.resolve(dest);
+  let dest: string;
+  let key: string;
+  let binDir: string;
+  let stagingDir: string;
+  try {
+    dest = pinnedWhipPath();
+    key = pinnedKey();
+    binDir = join(dest, "..");
+    mkdirSync(binDir, { recursive: true });
+    // Verify, not just presence: a file at the cache path is trusted only when
+    // its digest matches, so a planted binary can't short-circuit the download.
+    if (verified(dest, key)) return Promise.resolve(dest);
+    // Unique staging dir per attempt: safe against same-process concurrency and
+    // a same-machine second process. Inside binDir so rename stays on one fs.
+    stagingDir = mkdtempSync(join(binDir, ".download-"));
+  } catch (err) {
+    log.warn("failed to prepare pinned whip cache directory", {
+      error: String(err),
+    });
+    return Promise.resolve(null);
+  }
   const mode = pinnedMode();
   const url = `https://github.com/context-labs/whip/releases/download/${PINNED_WHIP_TAG}/whip-${mode}`;
-  // Unique staging dir per attempt: safe against same-process concurrency and
-  // a same-machine second process. Inside binDir so rename stays on one fs.
-  const stagingDir = mkdtempSync(join(binDir, ".download-"));
   const staging = join(stagingDir, "whip");
   return new Promise((resolve) => {
+    let settled = false;
     const cleanup = (): void => {
       try {
         rmSync(stagingDir, { recursive: true, force: true });
@@ -209,18 +245,49 @@ function downloadPinnedWhip(log: WhipLogger): Promise<string | null> {
         // best-effort; an orphaned .download-* temp dir is harmless
       }
     };
-    const child = spawn("curl", ["-fsSL", "--retry", "2", "-o", staging, url]);
-    child.on("error", (err) => {
+    const finish = (result: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       cleanup();
+      resolve(result);
+    };
+    const child = spawn(
+      "curl",
+      [
+        "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "120",
+        "--retry",
+        "2",
+        "-o",
+        staging,
+        url,
+      ],
+      { stdio: "ignore" },
+    );
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      log.warn("pinned whip download timed out", { url });
+      finish(verified(dest, key) ? dest : null);
+    }, DOWNLOAD_TIMEOUT_MS);
+    timer.unref?.();
+    child.on("error", (err) => {
       log.warn("pinned whip download failed to start", { error: String(err) });
-      resolve(null);
+      finish(null);
     });
     child.on("close", (code) => {
+      if (settled) return;
       if (code !== 0) {
         // A concurrent winner may have finished while we were downloading.
-        cleanup();
         log.warn("pinned whip download failed", { code, url });
-        resolve(verified(dest, key) ? dest : null);
+        finish(verified(dest, key) ? dest : null);
         return;
       }
       try {
@@ -232,7 +299,7 @@ function downloadPinnedWhip(log: WhipLogger): Promise<string | null> {
             url,
             key,
           });
-          resolve(null);
+          finish(null);
           return;
         }
         chmodSync(staging, 0o755);
@@ -244,12 +311,10 @@ function downloadPinnedWhip(log: WhipLogger): Promise<string | null> {
           if (!verified(dest, key))
             throw new Error("rename failed and no dest");
         }
-        resolve(dest);
+        finish(dest);
       } catch (err) {
         log.warn("failed to stage pinned whip", { error: String(err) });
-        resolve(verified(dest, key) ? dest : null);
-      } finally {
-        cleanup();
+        finish(verified(dest, key) ? dest : null);
       }
     });
   });
