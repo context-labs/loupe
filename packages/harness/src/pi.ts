@@ -15,11 +15,13 @@ import {
   createProvider,
   envApiKeyAuth,
   isRetryableAssistantError,
+  normalizeContext,
   type Api,
   type AssistantMessage,
   type AssistantMessageEvent,
   type AuthContext,
   type CacheRetention,
+  type Message,
   type Model,
   type Models,
   type SimpleStreamOptions,
@@ -308,12 +310,51 @@ function normalizeProviderId(raw: string): string {
   return PROVIDER_ALIASES[lower] ?? lower;
 }
 
+const PI_NON_SECRET_ENV_SAFELIST = new Set<string>([
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+  "AWS_PROFILE",
+  "AWS_DEFAULT_PROFILE",
+  "AWS_SHARED_CREDENTIALS_FILE",
+  "AWS_CONFIG_FILE",
+  "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AWS_ROLE_ARN",
+  "AWS_ROLE_SESSION_NAME",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "AWS_EC2_METADATA_DISABLED",
+  "GOOGLE_CLOUD_PROJECT",
+  "GCLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "CLOUD_ML_REGION",
+  "VERTEX_LOCATION",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "AZURE_OPENAI_ENDPOINT",
+  "AZURE_OPENAI_API_VERSION",
+  "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+]);
+
 function lookupEnvValue(
   key: string,
-  ctxEnv: Record<string, string>,
+  ctxEnv: Record<string, string> | undefined,
 ): string | undefined {
-  const fromCtx = ctxEnv[key];
-  if (fromCtx && fromCtx.length > 0) return fromCtx;
+  if (ctxEnv !== undefined) {
+    const fromCtx = ctxEnv[key];
+    if (fromCtx && fromCtx.length > 0) return fromCtx;
+    if (!PI_NON_SECRET_ENV_SAFELIST.has(key)) return undefined;
+  }
   const fromProc = process.env[key];
   if (fromProc && fromProc.length > 0) return fromProc;
   return undefined;
@@ -321,7 +362,7 @@ function lookupEnvValue(
 
 function resolveProviderApiKey(
   providerId: string,
-  ctxEnv: Record<string, string>,
+  ctxEnv: Record<string, string> | undefined,
 ): string | undefined {
   // pi-ai maps ANTHROPIC_AUTH_TOKEN to `Authorization: Bearer` with higher
   // priority than API keys; returning undefined lets pi-ai's auth context
@@ -391,7 +432,7 @@ function buildCustomModel(
 function resolveBuiltinModel(
   providerId: string,
   modelId: string,
-  ctxEnv: Record<string, string>,
+  ctxEnv: Record<string, string> | undefined,
 ): ResolvedPiModel {
   const catalog = getCatalog();
   const provider = catalog.getProvider(providerId);
@@ -409,14 +450,38 @@ function resolveBuiltinModel(
     };
   }
 
-  const template = catalog.getModels(providerId)[0];
+  const providerModels = catalog.getModels(providerId);
+  let template: Model<Api> | undefined;
+  if (providerId === "openrouter") {
+    const preferredApi: Api = /^~?anthropic\//i.test(modelId)
+      ? "anthropic-messages"
+      : "openai-completions";
+    template =
+      providerModels.find(
+        (m) => m.api === preferredApi && !m.id.startsWith("~"),
+      ) ?? providerModels.find((m) => m.api === preferredApi);
+  }
+  if (!template) {
+    template =
+      providerModels.find(
+        (m) => !m.id.startsWith("~") && !m.compat && !m.thinkingLevelMap,
+      ) ??
+      providerModels.find((m) => !m.id.startsWith("~")) ??
+      providerModels[0];
+  }
   if (template) {
+    const {
+      compat: _compat,
+      thinkingLevelMap: _thinkingLevelMap,
+      ...neutralTemplate
+    } = template;
     return {
       model: {
-        ...template,
+        ...neutralTemplate,
         id: modelId,
         name: modelId,
-      },
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      } as Model<Api>,
       apiKey: resolveProviderApiKey(providerId, ctxEnv),
     };
   }
@@ -441,7 +506,7 @@ function resolveBuiltinModel(
 function resolveCustomModel(
   provider: WhipProvider,
   modelId: string,
-  ctxEnv: Record<string, string>,
+  ctxEnv: Record<string, string> | undefined,
   whip?: WhipConfig,
 ): ResolvedPiModel {
   return {
@@ -460,7 +525,7 @@ function inferBuiltinProviderFromPlainId(modelId: string): string | undefined {
   return undefined;
 }
 
-function pickDefaultBuiltinSpec(ctxEnv: Record<string, string>): {
+function pickDefaultBuiltinSpec(ctxEnv: Record<string, string> | undefined): {
   readonly provider: string;
   readonly modelId: string;
 } {
@@ -498,7 +563,9 @@ function pickDefaultBuiltinSpec(ctxEnv: Record<string, string>): {
  */
 export function resolvePiModel(
   modelSpec: string | undefined,
-  ctx: Pick<HarnessContext, "env" | "whipConfig">,
+  ctx: Pick<HarnessContext, "whipConfig"> & {
+    readonly env?: Record<string, string>;
+  },
   extraOverrides?: Readonly<Record<string, WhipModelOverride>>,
 ): ResolvedPiModel {
   const catalog = getCatalog();
@@ -683,17 +750,21 @@ function summarizeToolCallTarget(call: ToolCall | undefined): string {
 
   const path = typeof args["path"] === "string" ? args["path"] : undefined;
   const startLine =
-    typeof args["start_line"] === "number"
-      ? args["start_line"]
-      : typeof args["offset"] === "number"
-        ? args["offset"]
-        : undefined;
+    typeof args["startLine"] === "number"
+      ? args["startLine"]
+      : typeof args["start_line"] === "number"
+        ? args["start_line"]
+        : typeof args["offset"] === "number"
+          ? args["offset"]
+          : undefined;
   const endLine =
-    typeof args["end_line"] === "number"
-      ? args["end_line"]
-      : typeof args["limit"] === "number" && startLine !== undefined
-        ? startLine + args["limit"] - 1
-        : undefined;
+    typeof args["endLine"] === "number"
+      ? args["endLine"]
+      : typeof args["end_line"] === "number"
+        ? args["end_line"]
+        : typeof args["limit"] === "number" && startLine !== undefined
+          ? startLine + args["limit"] - 1
+          : undefined;
 
   if (path) {
     if (startLine !== undefined && endLine !== undefined) {
@@ -912,7 +983,7 @@ function expandHomePath(filePath: string): string {
 }
 
 export function createPiAuthContext(
-  ctxEnv: Record<string, string>,
+  ctxEnv?: Record<string, string>,
 ): AuthContext {
   return {
     env: (name) => Promise.resolve(lookupEnvValue(name, ctxEnv)),
@@ -1168,21 +1239,31 @@ function makeSyntheticErrorMessage(
   };
 }
 
-const PERMANENT_TURN_ERROR_RE =
-  /\b(401|402|403|404|insufficient_quota|quota_exceeded|billing|payment.?required|invalid_api_key|unauthorized|forbidden|permission.?denied|model.?not.?found|not_found)\b/i;
+const HARD_PERMANENT_TURN_ERROR_RE =
+  /(?<![a-z0-9_-])(?:401|402|403|404)(?![a-z0-9_-])|\b(?:insufficient_quota|billing|payment.?required|invalid_api_key|unauthorized|forbidden|permission.?denied|model.?not.?found|not_found)\b/i;
+
+const QUOTA_EXCEEDED_RE = /\bquota_exceeded\b/i;
 
 const TRANSIENT_TURN_ERROR_RE =
-  /\b(429|502|503|504|unavailable|service.?unavailable|overloaded|resource.?exhausted|bad.?gateway|gateway.?timeout|rate.?limit|econnreset|etimedout|socket hang up)\b|ServiceUnavailableError|Vertex_ai_betaException/i;
+  /(?<![a-z0-9_-])(?:429|502|503|504)(?![a-z0-9_-])|\b(?:unavailable|service.?unavailable|overloaded|resource.?exhausted|bad.?gateway|gateway.?timeout|rate.?limit|econnreset|etimedout|socket hang up)\b|ServiceUnavailableError|Vertex_ai_betaException/i;
 
 export function isRetryableTurnError(message: AssistantMessage): boolean {
   if (message.stopReason !== "error") return false;
   const errText = message.errorMessage ?? "";
+  if (HARD_PERMANENT_TURN_ERROR_RE.test(errText)) {
+    return false;
+  }
   const kind = classifyHarnessError(errText);
-  if (kind === "quota" || PERMANENT_TURN_ERROR_RE.test(errText)) {
+  if (kind === "quota") {
+    return false;
+  }
+  if (kind === "rate-limit") {
+    return true;
+  }
+  if (QUOTA_EXCEEDED_RE.test(errText)) {
     return false;
   }
   if (isRetryableAssistantError(message)) return true;
-  if (kind === "rate-limit") return true;
   return TRANSIENT_TURN_ERROR_RE.test(errText);
 }
 
@@ -1207,7 +1288,7 @@ function isFallbackEligibleError(message: AssistantMessage): boolean {
   const errText = message.errorMessage ?? "";
   const kind = classifyHarnessError(errText);
   if (kind === "quota" || kind === "rate-limit") return true;
-  return /\b(401|402|403|404|429|5\d\d|unauthorized|forbidden|permission.?denied|invalid_api_key|model.?not.?found|not.?found|unavailable|overloaded|capacity|quota|billing|payment.?required|insufficient)\b/i.test(
+  return /(?<![a-z0-9_-])(?:401|402|403|404|429|5\d\d)(?![a-z0-9_-])|\b(?:unauthorized|forbidden|permission.?denied|invalid_api_key|model.?not.?found|not.?found|unavailable|overloaded|capacity|quota|billing|payment.?required|insufficient)\b/i.test(
     errText,
   );
 }
@@ -1355,6 +1436,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       );
       const primary = primaryCandidate.resolved;
       const candidates: PiCandidate[] = [primaryCandidate];
+      const disabledCacheKeyCandidates = new Set<number>();
       const seenCandidateKeys = new Set<string>([
         `${primary.model.provider}/${primary.model.id}`,
       ]);
@@ -1550,6 +1632,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
 
         void (async () => {
           let turnRetriesForModel = 0;
+          let activeContext = context;
+          let activeContextWindow = getActiveResolved().model.contextWindow;
 
           while (true) {
             const currentResolved = getActiveResolved();
@@ -1558,7 +1642,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             );
             const effectiveOptions: SimpleStreamOptions = {
               ...streamOptions,
-              apiKey: currentResolved.apiKey ?? streamOptions?.apiKey,
+              apiKey: currentResolved.apiKey,
               cacheRetention,
               ...(inWrapUpTurn ? { toolChoice: "none" as const } : {}),
               reasoning:
@@ -1566,51 +1650,42 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               signal: combinedSignal,
             };
 
-            let pendingStart:
-              | Extract<AssistantMessageEvent, { type: "start" }>
-              | undefined;
-            let flushed = false;
+            // Buffer non-terminal events for this attempt until a terminal
+            // `done` arrives. Tool calls only execute after `done`, so holding
+            // attempt events lets mid-stream transient errors (e.g. UNAVAILABLE
+            // or ECONNRESET after thinking/text deltas) retry cleanly in-turn
+            // without duplicating events or discarding prior turns.
+            const attemptEvents: AssistantMessageEvent[] = [];
             let attemptError: AssistantMessage | undefined;
             let completed = false;
+
+            const flushAttemptEvents = (): void => {
+              for (const ev of attemptEvents) {
+                outerStream.push(ev);
+              }
+              attemptEvents.length = 0;
+            };
 
             try {
               const innerStream = await baseStreamFn(
                 currentResolved.model,
-                context,
+                activeContext,
                 effectiveOptions,
               );
               for await (const event of innerStream) {
                 resetIdleTimer();
-                if (event.type === "start") {
-                  pendingStart = event;
-                  continue;
-                }
                 if (event.type === "done") {
-                  if (!flushed && pendingStart) {
-                    outerStream.push(pendingStart);
-                    flushed = true;
-                  }
+                  flushAttemptEvents();
                   outerStream.push(event);
                   outerStream.end(event.message);
                   completed = true;
                   break;
                 }
                 if (event.type === "error") {
-                  if (flushed) {
-                    outerStream.push(event);
-                    outerStream.end(event.error);
-                    completed = true;
-                    break;
-                  }
                   attemptError = event.error;
                   break;
                 }
-                // Content delta or block boundary: commit the buffered start event.
-                if (!flushed && pendingStart) {
-                  outerStream.push(pendingStart);
-                  flushed = true;
-                }
-                outerStream.push(event);
+                attemptEvents.push(event);
               }
 
               if (completed) return;
@@ -1620,7 +1695,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 if (settled.stopReason === "error") {
                   attemptError = settled;
                 } else if (settled.stopReason === "aborted") {
-                  if (!flushed && pendingStart) outerStream.push(pendingStart);
                   outerStream.push({
                     type: "error",
                     reason: "aborted",
@@ -1629,7 +1703,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                   outerStream.end(settled);
                   return;
                 } else {
-                  if (!flushed && pendingStart) outerStream.push(pendingStart);
+                  flushAttemptEvents();
                   outerStream.push({
                     type: "done",
                     reason:
@@ -1651,7 +1725,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 errMsg,
                 stopReason,
               );
-              if (flushed || stopReason === "aborted") {
+              if (stopReason === "aborted") {
                 outerStream.push({
                   type: "error",
                   reason: stopReason,
@@ -1684,10 +1758,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             const attemptErrorKind = classifyHarnessError(attemptErrorText);
             if (
               activeModel.api === "openai-completions" &&
-              activeCandidate.resolved.customProvider &&
               !activeCandidate.explicitPromptCacheKeyMode &&
-              (activeModel as Model<"openai-completions">).compat
-                ?.promptCacheKeyMode === "enabled" &&
+              !disabledCacheKeyCandidates.has(activeCandidateIndex) &&
               /prompt_cache_key/i.test(attemptErrorText) &&
               /\b(?:400|422|unrecognized|unknown|unsupported|invalid|unexpected|extra_forbidden|additional properties|not (?:allowed|supported|permitted|recognized)|bad request)\b/i.test(
                 attemptErrorText,
@@ -1699,28 +1771,37 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               !/\b(?:timed?\s*out|timeout)\b/i.test(attemptErrorText)
             ) {
               const openaiModel = activeModel as Model<"openai-completions">;
-              promptCacheKeyRejectedModels.add(
-                promptCacheKeyMemoKey(openaiModel),
-              );
-              activeCandidate.resolved = {
-                ...activeCandidate.resolved,
-                model: {
-                  ...openaiModel,
-                  compat: {
-                    ...openaiModel.compat,
-                    promptCacheKeyMode: "disabled",
+              const mode = openaiModel.compat?.promptCacheKeyMode;
+              if (
+                mode !== "disabled" &&
+                (ctx.cacheKey !== undefined || mode === "enabled")
+              ) {
+                disabledCacheKeyCandidates.add(activeCandidateIndex);
+                if (activeCandidate.resolved.customProvider) {
+                  promptCacheKeyRejectedModels.add(
+                    promptCacheKeyMemoKey(openaiModel),
+                  );
+                }
+                activeCandidate.resolved = {
+                  ...activeCandidate.resolved,
+                  model: {
+                    ...openaiModel,
+                    compat: {
+                      ...openaiModel.compat,
+                      promptCacheKeyMode: "disabled",
+                    },
                   },
-                },
-              };
-              log.warn(
-                "provider rejected prompt_cache_key; disabling it for this model and retrying",
-                {
-                  model: getActiveTraceModel(),
-                  error: scrub(attemptErrorText),
-                },
-              );
-              resetIdleTimer();
-              continue;
+                };
+                log.warn(
+                  "provider rejected prompt_cache_key; retrying without it. Set promptCache:false to skip this retry.",
+                  {
+                    model: getActiveTraceModel(),
+                    error: scrub(attemptErrorText),
+                  },
+                );
+                resetIdleTimer();
+                continue;
+              }
             }
 
             const transient = isRetryableTurnError(attemptError);
@@ -1771,6 +1852,32 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               activeCandidateIndex += 1;
               turnRetriesForModel = 0;
               reportResolvedModel();
+              const nextModel = getActiveResolved().model;
+              if (nextModel.contextWindow < activeContextWindow) {
+                try {
+                  const compacted = compactPiContextWithWatermark(
+                    activeContext.messages,
+                    {
+                      contextWindow: nextModel.contextWindow,
+                      thresholdRatio: compactionThresholdRatio,
+                      keepRecentTurns: compactionKeepRecentTurns,
+                      minCompactedUpToIndex: compactedUpToIndex,
+                    },
+                  );
+                  compactedUpToIndex = compacted.compactedUpToIndex;
+                  activeContext = normalizeContext({
+                    messages: compacted.messages as Message[],
+                  });
+                  activeContextWindow = nextModel.contextWindow;
+                } catch (err) {
+                  log.warn(
+                    "fallback context compaction failed; keeping current messages",
+                    {
+                      error: err instanceof Error ? err.message : String(err),
+                    },
+                  );
+                }
+              }
               log.warn("switching pi harness to fallback model", {
                 from: previousModel,
                 to: getActiveTraceModel(),

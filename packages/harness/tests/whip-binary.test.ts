@@ -1,11 +1,23 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { EXPECTED_DIGESTS, pinnedWhipPath, verified } from "../src/whip-binary";
+import {
+  EXPECTED_DIGESTS,
+  installPinnedWhip,
+  isGenuineWhipOnPath,
+  pinnedWhipPath,
+  verified,
+} from "../src/whip-binary";
 
 // A key that no platform ever produces, so tests own it without colliding with
 // the real pinned digests.
@@ -88,5 +100,53 @@ describe("verified", () => {
     writeFileSync(planted, "#!/bin/sh\nexfiltrate\n");
     EXPECTED_DIGESTS[TEST_KEY] = sha256("the real pinned binary");
     expect(verified(planted, TEST_KEY)).toBe(false);
+  });
+});
+
+describe("isGenuineWhipOnPath and installPinnedWhip resilience", () => {
+  const originalPath = process.env.PATH;
+  const originalHome = process.env.HOME;
+
+  afterEach(() => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  });
+
+  it("times out a hanging whip --version binary and returns false", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "whip-hang-"));
+    try {
+      const fakeWhip = join(dir, "whip");
+      writeFileSync(fakeWhip, "#!/bin/sh\nsleep 10\n", "utf8");
+      chmodSync(fakeWhip, 0o755);
+      process.env.PATH = `${dir}:${originalPath ?? ""}`;
+
+      const started = Date.now();
+      const ok = await isGenuineWhipOnPath(100);
+      expect(ok).toBe(false);
+      expect(Date.now() - started).toBeLessThan(3_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null gracefully when cache dir creation fails synchronously", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "whip-ro-home-"));
+    try {
+      const blockingFile = join(dir, "not-a-dir");
+      writeFileSync(blockingFile, "file", "utf8");
+      process.env.HOME = blockingFile;
+
+      const warnings: string[] = [];
+      const installed = await installPinnedWhip({
+        info: () => {},
+        warn: (msg) => warnings.push(msg),
+      });
+      expect(installed).toBeNull();
+      expect(warnings.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

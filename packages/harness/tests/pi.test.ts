@@ -65,6 +65,7 @@ function makeTempDir(prefix = "loupe-pi-test-"): string {
 }
 
 afterEach(() => {
+  clearPiPromptCacheKeyMemo();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -785,12 +786,14 @@ describe("pi-tools gating and execution", () => {
     const gitTool = tools.find((t) => t.name === "git_inspect");
     expect(gitTool).toBeDefined();
 
-    await gitTool?.execute("lazy-fetch", {
+    const showRes = await gitTool?.execute("lazy-fetch", {
       subcommand: "show",
       args: ["--patch", "HEAD"],
       paths: ["f.txt"],
     } as never);
-
+    const showText =
+      showRes?.content[0]?.type === "text" ? showRes.content[0].text : "";
+    expect(showText).not.toContain("unknown option");
     expect(existsSync(markerFile)).toBe(false);
   });
 
@@ -3024,7 +3027,11 @@ process.exit(2);
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as string[]);
-      const findCalls = loggedCalls.filter((argv) => argv.includes("--files"));
+      const findCalls = loggedCalls.filter(
+        (argv) =>
+          argv.includes("--files") &&
+          argv[argv.lastIndexOf("--glob") + 1] !== "**/.gitignore",
+      );
       expect(findCalls.length).toBe(2);
       for (const argv of findCalls) {
         const lastGlob = argv[argv.lastIndexOf("--glob") + 1];
@@ -4393,6 +4400,767 @@ process.exit(2);
         if (prevPath === undefined) delete process.env["PATH"];
         else process.env["PATH"] = prevPath;
       }
+    });
+
+    it("preserves ctx.env precedence over process.env in whipHarness while keeping WHIP_HOME", async () => {
+      const workdir = makeTempDir("loupe-whip-env-prec-");
+      const binDir = makeTempDir("loupe-whip-env-bin-");
+      const fakeWhip = join(binDir, "whip");
+      writeFileSync(
+        fakeWhip,
+        `#!/usr/bin/env node
+if (process.argv[2] === "--version") {
+  process.stdout.write("whip v0.6.5\\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const payload = {
+    type: "done",
+    text: JSON.stringify({
+      key: process.env.INFERENCE_API_KEY,
+      home: process.env.WHIP_HOME,
+    }),
+  };
+  process.stdout.write(JSON.stringify(payload) + "\\n");
+});
+`,
+        "utf8",
+      );
+      chmodSync(fakeWhip, 0o755);
+
+      const prevPath = process.env["PATH"];
+      const prevKey = process.env["INFERENCE_API_KEY"];
+      process.env["PATH"] = `${binDir}:${prevPath ?? ""}`;
+      process.env["INFERENCE_API_KEY"] = "sk-process-env-stale-key";
+      try {
+        const res = await whipHarness().review(
+          makeHarnessContext(workdir, {
+            whipConfig: sampleWhipConfig,
+            env: {
+              INFERENCE_API_KEY: "sk-explicit-ctx-key",
+              WHIP_HOME: "/should/be/overridden",
+            },
+          }),
+        );
+        const parsed = JSON.parse(res) as { key: string; home: string };
+        expect(parsed.key).toBe("[REDACTED]");
+        expect(parsed.home).not.toBe("/should/be/overridden");
+        expect(parsed.home).toContain("loupe-whip-");
+      } finally {
+        if (prevPath === undefined) delete process.env["PATH"];
+        else process.env["PATH"] = prevPath;
+        if (prevKey === undefined) delete process.env["INFERENCE_API_KEY"];
+        else process.env["INFERENCE_API_KEY"] = prevKey;
+      }
+    });
+
+    it("retries mid-stream transient UNAVAILABLE and ECONNRESET after thinking deltas without losing prior turns or duplicating events", async () => {
+      const workdir = makeTempDir("loupe-pi-midstream-retry-");
+      writeFileSync(join(workdir, "app.ts"), "export const answer = 42;\n");
+
+      let turn2Attempt = 0;
+      let totalStreamCalls = 0;
+
+      const streamFn: StreamFn = (model) => {
+        totalStreamCalls += 1;
+        const callNum = totalStreamCalls;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (callNum === 1) {
+            // Turn 1: issue a read_file tool call to establish multi-turn history.
+            const toolMsg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "tc-1",
+                  name: "read_file",
+                  arguments: { path: "app.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: toolMsg });
+            stream.push({ type: "done", reason: "toolUse", message: toolMsg });
+            return;
+          }
+
+          turn2Attempt += 1;
+          if (turn2Attempt === 1) {
+            // Attempt 1 on turn 2: emit start + thinking_delta, then fail with mid-stream UNAVAILABLE.
+            const partial = makeAssistantMessage(
+              model,
+              [{ type: "thinking", thinking: "aborted-thinking-1" }],
+              "stop",
+            );
+            stream.push({ type: "start", partial });
+            stream.push({
+              type: "thinking_start",
+              contentIndex: 0,
+              partial,
+            });
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "aborted-thinking-1",
+              partial,
+            });
+            const errMsg = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "UNAVAILABLE: Vertex stream reset mid-response",
+            );
+            stream.push({ type: "error", reason: "error", error: errMsg });
+            return;
+          }
+
+          if (turn2Attempt === 2) {
+            // Attempt 2 on turn 2: emit thinking_delta, then fail with ECONNRESET.
+            const partial = makeAssistantMessage(
+              model,
+              [{ type: "thinking", thinking: "aborted-thinking-2" }],
+              "stop",
+            );
+            stream.push({ type: "start", partial });
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "aborted-thinking-2",
+              partial,
+            });
+            const errMsg = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "read ECONNRESET",
+            );
+            stream.push({ type: "error", reason: "error", error: errMsg });
+            return;
+          }
+
+          // Attempt 3 on turn 2: clean recovery.
+          const finalMsg = makeAssistantMessage(
+            model,
+            [
+              { type: "thinking", thinking: "clean-final-thought" },
+              { type: "text", text: "verified answer is 42" },
+            ],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "clean-final-thought",
+            partial: finalMsg,
+          });
+          stream.push({
+            type: "thinking_end",
+            contentIndex: 0,
+            content: "clean-final-thought",
+            partial: finalMsg,
+          });
+          stream.push({
+            type: "text_delta",
+            contentIndex: 1,
+            delta: "verified answer is 42",
+            partial: finalMsg,
+          });
+          stream.push({
+            type: "text_end",
+            contentIndex: 1,
+            content: "verified answer is 42",
+            partial: finalMsg,
+          });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const trace: HarnessTraceEvent[] = [];
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+        maxTurnRetries: 3,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          trace: (ev) => trace.push(ev),
+        }),
+      );
+
+      expect(res).toBe("verified answer is 42");
+      expect(totalStreamCalls).toBe(4);
+      expect(turn2Attempt).toBe(3);
+
+      // Failed mid-stream thinking deltas must not leak into trace; only clean attempt emits.
+      const reasoning = trace
+        .filter((e) => e.type === "reasoning")
+        .map((e) => e.delta)
+        .join("");
+      expect(reasoning).toBe("clean-final-thought");
+      expect(reasoning).not.toContain("aborted-thinking");
+
+      const textTrace = trace
+        .filter((e) => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
+      expect(textTrace).toBe("verified answer is 42");
+
+      // Turn 1's tool call ran once and was preserved.
+      expect(trace.filter((e) => e.type === "tool_start")).toHaveLength(1);
+    });
+
+    it("does not leak primary apiKey across providers on fallback switch and enforces strict ctx.env secret scoping", async () => {
+      const workdir = makeTempDir("loupe-pi-key-leak-");
+      const seenApiKeys: Array<{
+        provider: string;
+        apiKey: string | undefined;
+      }> = [];
+
+      const streamFn: StreamFn = (model, _context, opts) => {
+        seenApiKeys.push({ provider: model.provider, apiKey: opts?.apiKey });
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 Payment Required",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "bedrock sigv4 ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["amazon-bedrock/anthropic.claude-sonnet-4-6"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-primary-only-1234",
+            AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+            AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          },
+        }),
+      );
+
+      expect(res).toBe("bedrock sigv4 ok");
+      expect(seenApiKeys).toEqual([
+        { provider: "anthropic", apiKey: "sk-ant-primary-only-1234" },
+        { provider: "amazon-bedrock", apiKey: undefined },
+      ]);
+
+      // Verify strict ctx.env scoping vs non-secret safelist vs omitted ctxEnv backward compatibility.
+      const prevOpenAI = process.env["OPENAI_API_KEY"];
+      const prevProject = process.env["GOOGLE_CLOUD_PROJECT"];
+      process.env["OPENAI_API_KEY"] = "sk-ambient-process-secret";
+      process.env["GOOGLE_CLOUD_PROJECT"] = "ambient-gcp-project";
+      try {
+        const scoped = resolvePiModel("openai/gpt-5.4", { env: {} });
+        expect(scoped.apiKey).toBeUndefined();
+
+        const authScoped = createPiAuthContext({});
+        expect(await authScoped.env("OPENAI_API_KEY")).toBeUndefined();
+        expect(await authScoped.env("GOOGLE_CLOUD_PROJECT")).toBe(
+          "ambient-gcp-project",
+        );
+
+        const authUnscoped = createPiAuthContext();
+        expect(await authUnscoped.env("OPENAI_API_KEY")).toBe(
+          "sk-ambient-process-secret",
+        );
+      } finally {
+        if (prevOpenAI === undefined) delete process.env["OPENAI_API_KEY"];
+        else process.env["OPENAI_API_KEY"] = prevOpenAI;
+        if (prevProject === undefined)
+          delete process.env["GOOGLE_CLOUD_PROJECT"];
+        else process.env["GOOGLE_CLOUD_PROJECT"] = prevProject;
+      }
+    });
+
+    it("disables promptCacheKeyMode and retries once when a custom OpenAI-compat provider rejects prompt_cache_key", async () => {
+      const workdir = makeTempDir("loupe-pi-cachekey-retry-");
+      const seenModes: Array<string | undefined> = [];
+
+      const streamFn: StreamFn = (model) => {
+        const mode =
+          model.api === "openai-completions" &&
+          model.compat &&
+          "promptCacheKeyMode" in model.compat
+            ? model.compat.promptCacheKeyMode
+            : undefined;
+        seenModes.push(mode);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (seenModes.length === 1) {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 400 Bad Request: Unknown parameter 'prompt_cache_key'",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "succeeded without prompt_cache_key" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          whipConfig: sampleWhipConfig,
+          model: "moonshotai/kimi-k3.1-pro",
+          cacheKey: "repo/pr-1",
+          env: { INFERENCE_API_KEY: "sk-inf-test-1234" },
+        }),
+      );
+
+      expect(res).toBe("succeeded without prompt_cache_key");
+      expect(seenModes).toEqual(["enabled", "disabled"]);
+    });
+
+    it("treats transient 429 RPM/TPM quota messages as retryable and ignores status digits in hyphenated request IDs", () => {
+      const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+        env: { ANTHROPIC_API_KEY: "sk-test" },
+      }).model;
+
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
+            "HTTP 429: Quota exceeded for quota metric 'Generate Content API requests per minute'",
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
+            "HTTP 503 Unavailable (request_id=req-404-abc)",
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
+            "HTTP 503 overloaded trace-401-xyz",
+          ),
+        ),
+      ).toBe(true);
+    });
+
+    it("synthesizes neutral unlisted catalog models without fabricated costs or model-specific compat/thinkingLevelMap", () => {
+      const orNonAnthropic = resolvePiModel(
+        "openrouter/deepseek/deepseek-future-99",
+        { env: { OPENROUTER_API_KEY: "sk-or-test" } },
+      );
+      expect(orNonAnthropic.model.api).toBe("openai-completions");
+      expect(orNonAnthropic.model.baseUrl).toBe("https://openrouter.ai/api/v1");
+      expect(orNonAnthropic.model.compat).toBeUndefined();
+      expect(orNonAnthropic.model.thinkingLevelMap).toBeUndefined();
+      expect(orNonAnthropic.model.cost).toEqual({
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      });
+
+      const orAnthropic = resolvePiModel(
+        "openrouter/anthropic/claude-future-99",
+        { env: { OPENROUTER_API_KEY: "sk-or-test" } },
+      );
+      expect(orAnthropic.model.api).toBe("anthropic-messages");
+      expect(orAnthropic.model.compat).toBeUndefined();
+      expect(orAnthropic.model.thinkingLevelMap).toBeUndefined();
+      expect(orAnthropic.model.cost).toEqual({
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      });
+
+      const antUnlisted = resolvePiModel("anthropic/claude-future-99", {
+        env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+      });
+      expect(antUnlisted.model.api).toBe("anthropic-messages");
+      expect(antUnlisted.model.compat).toBeUndefined();
+      expect(antUnlisted.model.thinkingLevelMap).toBeUndefined();
+      expect(antUnlisted.model.cost).toEqual({
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      });
+    });
+
+    it("includes camelCase startLine/endLine in compacted read_file summaries and re-compacts context when falling back to a smaller contextWindow", async () => {
+      const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+        env: { ANTHROPIC_API_KEY: "sk-test" },
+      }).model;
+      const bigBody = "line\n".repeat(400);
+      const msgs = [
+        { role: "user" as const, content: "review", timestamp: 1 },
+        makeAssistantMessage(
+          sampleModel,
+          [
+            {
+              type: "toolCall",
+              id: "r1",
+              name: "read_file",
+              arguments: { path: "src/foo.ts", startLine: 10, endLine: 45 },
+            },
+          ],
+          "toolUse",
+        ),
+        {
+          role: "toolResult" as const,
+          toolCallId: "r1",
+          toolName: "read_file",
+          content: [{ type: "text" as const, text: bigBody }],
+          isError: false,
+          timestamp: 2,
+        },
+        makeAssistantMessage(
+          sampleModel,
+          [{ type: "text", text: "recent" }],
+          "stop",
+        ),
+      ];
+      const compacted = compactPiContext(msgs, {
+        contextWindow: 100,
+        thresholdRatio: 0.5,
+        keepRecentTurns: 1,
+      });
+      const foldedResult = compacted[2];
+      const foldedText =
+        foldedResult?.role === "toolResult" &&
+        foldedResult.content[0]?.type === "text"
+          ? foldedResult.content[0].text
+          : "";
+      expect(foldedText).toContain("src/foo.ts:10-45");
+
+      // Live fallback re-compaction: primary has 1M window (no compaction on turn 2),
+      // fallback has tiny 200-token window -> context must be compacted before calling fallback.
+      const workdir = makeTempDir("loupe-pi-fallback-compact-");
+      writeFileSync(
+        join(workdir, "big.ts"),
+        "export const v = 1;\n".repeat(80),
+      );
+      let call = 0;
+      let fallbackSawCompacted = false;
+
+      const streamFn: StreamFn = (model, context) => {
+        call += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (call === 1) {
+            const tc = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "fb-c1",
+                  name: "read_file",
+                  arguments: { path: "big.ts", startLine: 1, endLine: 80 },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: tc });
+            stream.push({ type: "done", reason: "toolUse", message: tc });
+            return;
+          }
+          if (call === 2) {
+            // Primary fails on turn 2 -> switch to smaller-window fallback.
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 Payment Required",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          // Fallback receives re-compacted context.
+          fallbackSawCompacted = context.messages.some(
+            (m) =>
+              m.role === "toolResult" &&
+              m.content.some(
+                (b) =>
+                  b.type === "text" &&
+                  b.text.startsWith(
+                    "[compacted tool_result read_file (big.ts:1-80)",
+                  ),
+              ),
+          );
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "fallback compacted ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+        compactionKeepRecentTurns: 0,
+        modelOverrides: {
+          "anthropic/claude-opus-4-6": { contextWindow: 1_000_000 },
+          "openai/gpt-5.4": { contextWindow: 200 },
+        },
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test",
+            OPENAI_API_KEY: "sk-oai-test",
+          },
+        }),
+      );
+      expect(res).toBe("fallback compacted ok");
+      expect(fallbackSawCompacted).toBe(true);
+    });
+
+    it("guards edit_file against oversized and binary files, isolates rg from .ignore/parent .gitignore, and neutralizes core.gitProxy + protocol.*.allow", async () => {
+      const parentDir = makeTempDir("loupe-pi-parent-ignore-");
+      writeFileSync(join(parentDir, ".gitignore"), "*.ts\n", "utf8");
+      const workdir = join(parentDir, "repo");
+      mkdirSync(workdir, { recursive: true });
+      writeFileSync(join(workdir, ".ignore"), "visible.ts\n", "utf8");
+      writeFileSync(join(workdir, "visible.ts"), "export const visible = 1;\n");
+      writeFileSync(
+        join(workdir, "binary.bin"),
+        Buffer.from([0x61, 0x00, 0x62, 0x63]),
+      );
+      writeFileSync(
+        join(workdir, "huge.txt"),
+        Buffer.alloc(2 * 1024 * 1024 + 64, 0x61),
+      );
+
+      // Initialize git repo with dangerous core.gitProxy and protocol.file.allow.
+      expect(spawnSync("git", ["init"], { cwd: workdir }).status).toBe(0);
+      spawnSync("git", ["config", "user.email", "test@example.com"], {
+        cwd: workdir,
+      });
+      spawnSync("git", ["config", "user.name", "Test"], { cwd: workdir });
+      spawnSync("git", ["config", "core.gitProxy", "sh -c 'exit 1'"], {
+        cwd: workdir,
+      });
+      spawnSync("git", ["config", "protocol.file.allow", "always"], {
+        cwd: workdir,
+      });
+      spawnSync("git", ["add", "visible.ts"], { cwd: workdir });
+      spawnSync("git", ["commit", "-m", "café 🚀 utf8"], { cwd: workdir });
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: false,
+        secrets: [],
+      });
+      const editTool = tools.find((t) => t.name === "edit_file")!;
+      const findTool = tools.find((t) => t.name === "find_files")!;
+      const gitTool = tools.find((t) => t.name === "git_inspect")!;
+
+      const binEdit = await editTool.execute("bin", {
+        path: "binary.bin",
+        oldText: "a",
+        newText: "z",
+      } as never);
+      expect(binEdit.isError).toBe(true);
+      expect(
+        binEdit.content[0]?.type === "text" ? binEdit.content[0].text : "",
+      ).toContain("binary");
+
+      const hugeEdit = await editTool.execute("huge", {
+        path: "huge.txt",
+        oldText: "a",
+        newText: "b",
+      } as never);
+      expect(hugeEdit.isError).toBe(true);
+      expect(
+        hugeEdit.content[0]?.type === "text" ? hugeEdit.content[0].text : "",
+      ).toContain("too large");
+
+      // Parent .gitignore and repo .ignore must not hide visible.ts from find_files.
+      const findRes = await findTool.execute(
+        "find-no-parent-ignore",
+        {} as never,
+      );
+      expect(findRes.isError).toBeFalsy();
+      const findText =
+        findRes.content[0]?.type === "text" ? findRes.content[0].text : "";
+      expect(findText.split("\n")).toContain("visible.ts");
+
+      // git_inspect runs cleanly with neutralized core.gitProxy / protocol.file.allow and UTF-8 output.
+      const logRes = await gitTool.execute("git-utf8", {
+        subcommand: "log",
+        args: ["-n", "1", "--oneline"],
+      } as never);
+      expect(logRes.isError).toBeFalsy();
+      const logText =
+        logRes.content[0]?.type === "text" ? logRes.content[0].text : "";
+      expect(logText).toContain("café 🚀 utf8");
+      expect(logText).not.toContain("\uFFFD");
+    });
+
+    it("ignores .gitignore above realBase while honoring in-jail root and intermediate .gitignore rules on subdirectory searches", async () => {
+      const outer = makeTempDir("loupe-pi-sub-outer-");
+      const workdir = join(outer, "repo");
+      mkdirSync(join(workdir, "sub", "deep"), { recursive: true });
+
+      // Outside-jail parent .gitignore must NOT affect subdirectory searches inside realBase.
+      writeFileSync(join(outer, ".gitignore"), "above-ignored.ts\n", "utf8");
+      // Root .gitignore inside realBase MUST still ignore matching files under sub/ and sub/deep/.
+      writeFileSync(
+        join(workdir, ".gitignore"),
+        "ignored-by-root.ts\n*.log\n",
+        "utf8",
+      );
+      // Intermediate sub/.gitignore MUST still apply anchored and negation rules under sub/deep/.
+      writeFileSync(
+        join(workdir, "sub", ".gitignore"),
+        "/deep/anchored-in-sub.ts\n!keep.log\n",
+        "utf8",
+      );
+
+      for (const rel of [
+        "sub/above-ignored.ts",
+        "sub/ignored-by-root.ts",
+        "sub/visible.ts",
+        "sub/deep/above-ignored.ts",
+        "sub/deep/ignored-by-root.ts",
+        "sub/deep/anchored-in-sub.ts",
+        "sub/deep/keep.log",
+        "sub/deep/drop.log",
+        "sub/deep/visible.ts",
+      ]) {
+        writeFileSync(join(workdir, rel), `marker ${rel}\n`, "utf8");
+      }
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        secrets: [],
+      });
+      const findTool = tools.find((t) => t.name === "find_files")!;
+      const grepTool = tools.find((t) => t.name === "grep_files")!;
+
+      const subFind = await findTool.execute("find-sub", {
+        path: "sub",
+      } as never);
+      expect(subFind.isError).toBeFalsy();
+      const subFiles = (
+        subFind.content[0]?.type === "text" ? subFind.content[0].text : ""
+      ).split("\n");
+      expect(subFiles).toContain("sub/above-ignored.ts");
+      expect(subFiles).toContain("sub/visible.ts");
+      expect(subFiles).not.toContain("sub/ignored-by-root.ts");
+      expect(subFiles).not.toContain("sub/deep/ignored-by-root.ts");
+      expect(subFiles).not.toContain("sub/deep/anchored-in-sub.ts");
+      expect(subFiles).toContain("sub/deep/keep.log");
+      expect(subFiles).not.toContain("sub/deep/drop.log");
+
+      const deepFind = await findTool.execute("find-deep", {
+        path: "sub/deep",
+      } as never);
+      expect(deepFind.isError).toBeFalsy();
+      const deepFiles = (
+        deepFind.content[0]?.type === "text" ? deepFind.content[0].text : ""
+      ).split("\n");
+      expect(deepFiles).toContain("sub/deep/above-ignored.ts");
+      expect(deepFiles).toContain("sub/deep/visible.ts");
+      expect(deepFiles).toContain("sub/deep/keep.log");
+      expect(deepFiles).not.toContain("sub/deep/ignored-by-root.ts");
+      expect(deepFiles).not.toContain("sub/deep/anchored-in-sub.ts");
+      expect(deepFiles).not.toContain("sub/deep/drop.log");
+
+      const deepGrep = await grepTool.execute("grep-deep", {
+        path: "sub/deep",
+        pattern: "marker",
+      } as never);
+      expect(deepGrep.isError).toBeFalsy();
+      const deepGrepText =
+        deepGrep.content[0]?.type === "text" ? deepGrep.content[0].text : "";
+      expect(deepGrepText).toContain("sub/deep/above-ignored.ts");
+      expect(deepGrepText).toContain("sub/deep/visible.ts");
+      expect(deepGrepText).toContain("sub/deep/keep.log");
+      expect(deepGrepText).not.toContain("sub/deep/ignored-by-root.ts");
+      expect(deepGrepText).not.toContain("sub/deep/anchored-in-sub.ts");
+      expect(deepGrepText).not.toContain("sub/deep/drop.log");
+    });
+
+    it("detects nested POSIX character-class .gitignore rules even when find_files uses a narrow glob and small limit", async () => {
+      const workdir = makeTempDir("loupe-pi-nested-posix-");
+      mkdirSync(join(workdir, "sub"), { recursive: true });
+      writeFileSync(
+        join(workdir, "sub", ".gitignore"),
+        "[[:digit:]]*.ts\n",
+        "utf8",
+      );
+      writeFileSync(join(workdir, "sub", "123.ts"), "ignored\n", "utf8");
+      writeFileSync(join(workdir, "sub", "abc.ts"), "kept\n", "utf8");
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: true,
+        secrets: [],
+      });
+      const findTool = tools.find((t) => t.name === "find_files")!;
+
+      const res = await findTool.execute("find-nested-posix-glob", {
+        pattern: "**/*.ts",
+        maxResults: 5,
+      } as never);
+      expect(res.isError).toBeFalsy();
+      const files = (
+        res.content[0]?.type === "text" ? res.content[0].text : ""
+      ).split("\n");
+      expect(files).toContain("sub/abc.ts");
+      expect(files).not.toContain("sub/123.ts");
     });
   });
 });

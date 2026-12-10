@@ -263,12 +263,7 @@ read `steps.<id>.outputs.status`:
 
 `status` is one of `ok | quota | rate-limit | failed`:
 
-- `ok` — review completed and was posted.
-- `quota` — the provider rejected the call for a billing reason (HTTP 402,
-  insufficient balance, quota exceeded). The one-shot fallback is **not**
-  retried for this kind, so it costs one call per reviewer, not two.
-- `rate-limit` — the provider throttled the call (HTTP 429, rate limit
-  exceeded). Also not retried via the mode-switch fallback.
-- `failed` — any other failure (harness crash, wall-clock or idle timeout,
-  transient error, etc.). The agentic→one-shot fallback still runs for
-  unclassified errors.
+- `ok`: review completed and was posted.
+- `quota`: the provider rejected the call for a permanent billing or account quota reason (HTTP 402, payment required, insufficient balance, `insufficient_quota`, account billing limit). Per-minute/per-second transient quota messages (RPM/TPM/QPM/QPS) classify as `rate-limit`, not `quota`. The one-shot fallback is **not** retried for this kind, so it costs one call per reviewer, not two.
+- `rate-limit`: the provider throttled the call (HTTP 429, rate limit exceeded, or transient per-minute/per-second RPM/TPM/QPM/QPS quota limits). Also not retried via the mode-switch fallback.
+- `failed`: any other failure (harness crash, wall-clock or idle timeout, transient error, etc.). The agentic-to-one-shot fallback still runs for unclassified errors.

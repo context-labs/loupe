@@ -129,10 +129,15 @@ describe("materializeWhipHome forwards the declared provider key (N4 regression)
     expect(env.TEST_PROVIDER_KEY).toBe("sk-provider-value");
   });
 
-  it("omits the key when it is not present in the parent env", () => {
+  it("omits the key when it is not present in the parent env or is empty", () => {
     const env = materializeWhipHome(whipCfg);
     expect(env.WHIP_HOME).toBeTruthy();
     expect("TEST_PROVIDER_KEY" in env).toBe(false);
+
+    process.env.TEST_PROVIDER_KEY = "";
+    const envWithEmpty = materializeWhipHome(whipCfg);
+    expect(envWithEmpty.WHIP_HOME).toBeTruthy();
+    expect("TEST_PROVIDER_KEY" in envWithEmpty).toBe(false);
   });
 });
 
