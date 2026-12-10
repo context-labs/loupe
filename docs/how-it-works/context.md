@@ -47,7 +47,7 @@ Both skills and conventions are read from the PR head, so on an untrusted PR the
 
 ## What is in the diff file
 
-Every in-scope PR file's current patch, on every run. On an incremental run the prompt narrows the *target* to the reassessed files; the rest is context. See [First run vs later runs](./first-vs-incremental.md).
+Every in-scope PR file's current patch, written in full on disk (`pr.diff` itself is not truncated), on every run. When GitHub `pulls.listFiles` omits a text file's `patch` (typically large text files) and a local git checkout is available, loupe runs a best-effort local recovery via `git merge-base` and `git --literal-pathspecs diff --no-ext-diff -U3` (using `-M` with old and new paths for renames), skipping binaries, failing open on shallow clones or missing git history, and capping each synthesized patch at 200,000 characters. On an incremental run the prompt narrows the *target* to the reassessed files; the rest is context. See [First run vs later runs](./first-vs-incremental.md).
 
 ## What is not there
 

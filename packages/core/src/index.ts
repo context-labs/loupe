@@ -2462,6 +2462,12 @@ async function produceReviewCore(input: {
                 cacheKey: legCacheKey ? `${legCacheKey}/repair` : undefined,
                 phase: model ? `repair:${model}` : "repair",
                 onResolvedModel: (resolved) => {
+                  // Keep the primary model's attribution when known: this one-shot
+                  // repair call only reformats JSON syntax from `rawPrimary` (it
+                  // never sees the diff or repo), so findings and concerns remain
+                  // authored by `resolvedPrimaryModel`. If repair fails and the
+                  // headless diff fallback runs below, `resolvedFallbackModel`
+                  // replaces `actualModel`.
                   const clean = resolved.trim();
                   if (clean && !resolvedPrimaryModel) {
                     resolvedPrimaryModel = clean;
