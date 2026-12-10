@@ -1862,8 +1862,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                       thresholdRatio: compactionThresholdRatio,
                       keepRecentTurns: compactionKeepRecentTurns,
                       minCompactedUpToIndex: compactedUpToIndex,
+                      maxTokensThreshold: compactionMaxTokens,
                     },
                   );
+                  if (compacted.compactedUpToIndex > compactedUpToIndex) {
+                    readCacheEpoch += 1;
+                  }
                   compactedUpToIndex = compacted.compactedUpToIndex;
                   activeContext = normalizeContext({
                     messages: compacted.messages as Message[],

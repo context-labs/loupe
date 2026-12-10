@@ -5817,5 +5817,113 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         "[unchanged; already read earlier in this session.",
       );
     });
+
+    it("invalidates the read dedup epoch when fallback compaction evicts prior tool results", async () => {
+      const workdir = makeTempDir("loupe-pi-fallback-dedup-epoch-");
+      writeFileSync(
+        join(workdir, "big.ts"),
+        "export const v = 1;\n".repeat(80),
+      );
+      let call = 0;
+      let fallbackSawCompacted = false;
+      let rereadResult = "";
+
+      const streamFn: StreamFn = (model, context) => {
+        call += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (call === 1) {
+            const tc = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "fb-r1",
+                  name: "read_file",
+                  arguments: { path: "big.ts", startLine: 1, endLine: 80 },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: tc });
+            stream.push({ type: "done", reason: "toolUse", message: tc });
+            return;
+          }
+          if (call === 2) {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 Payment Required",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          if (call === 3) {
+            fallbackSawCompacted = context.messages.some(
+              (m) =>
+                m.role === "toolResult" &&
+                m.content.some(
+                  (b) =>
+                    b.type === "text" &&
+                    b.text.startsWith(
+                      "[compacted tool_result read_file (big.ts:1-80)",
+                    ),
+                ),
+            );
+            const tc = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "fb-r2",
+                  name: "read_file",
+                  arguments: { path: "big.ts", startLine: 1, endLine: 80 },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: tc });
+            stream.push({ type: "done", reason: "toolUse", message: tc });
+            return;
+          }
+          rereadResult = toolResultTexts(context).get("fb-r2") ?? "";
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "fallback reread ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+        compactionKeepRecentTurns: 0,
+        modelOverrides: {
+          "anthropic/claude-opus-4-6": { contextWindow: 1_000_000 },
+          "openai/gpt-5.4": { contextWindow: 200 },
+        },
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 10,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test",
+            OPENAI_API_KEY: "sk-oai-test",
+          },
+        }),
+      );
+
+      expect(res).toBe("fallback reread ok");
+      expect(fallbackSawCompacted).toBe(true);
+      expect(rereadResult).toContain("1: export const v = 1;");
+      expect(rereadResult).not.toContain("[unchanged; already read earlier");
+    });
   });
 });
