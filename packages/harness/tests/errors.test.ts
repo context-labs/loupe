@@ -15,17 +15,31 @@ describe("classifyHarnessError", () => {
     expect(classifyHarnessError("error", 402)).toBe("quota");
   });
 
-  it("maps throttle messages to 'rate-limit'", () => {
+  it("maps throttle messages (including transient per-minute quota limits) to 'rate-limit'", () => {
     expect(classifyHarnessError("429 Too Many Requests")).toBe("rate-limit");
     expect(classifyHarnessError("rate limit exceeded")).toBe("rate-limit");
     expect(classifyHarnessError("error", 429)).toBe("rate-limit");
+    expect(
+      classifyHarnessError(
+        "429 Quota exceeded for quota metric 'Generate Content API requests per minute'",
+      ),
+    ).toBe("rate-limit");
+    expect(
+      classifyHarnessError("Quota exceeded for tokens per minute (TPM)"),
+    ).toBe("rate-limit");
   });
 
-  it("maps unclassified messages to 'unknown'", () => {
+  it("maps unclassified messages to 'unknown' and ignores status digits inside hyphenated IDs", () => {
     expect(classifyHarnessError("exited 1: syntax error")).toBe("unknown");
     expect(classifyHarnessError("whip error: boom")).toBe("unknown");
     expect(classifyHarnessError("Error: connection reset")).toBe("unknown");
     expect(classifyHarnessError("error", 500)).toBe("unknown");
+    expect(
+      classifyHarnessError("HTTP 503 unavailable (request id: req-402-abc)"),
+    ).toBe("unknown");
+    expect(
+      classifyHarnessError("HTTP 503 unavailable (request id: req-429-abc)"),
+    ).toBe("unknown");
   });
 });
 

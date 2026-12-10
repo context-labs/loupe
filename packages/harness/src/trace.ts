@@ -102,15 +102,92 @@ export function redactSecrets(
   text: string,
   secrets: readonly string[],
 ): string {
-  if (secrets.length === 0) return text;
+  if (secrets.length === 0 || text.length < MIN_SECRET_LENGTH) return text;
+  const ordered = [
+    ...new Set(secrets.filter((s) => s.length >= MIN_SECRET_LENGTH)),
+  ].sort((a, b) => b.length - a.length);
+  if (ordered.length === 0) return text;
   let out = text;
-  for (const secret of secrets) {
-    if (!secret || secret.length < MIN_SECRET_LENGTH) continue;
+  for (const secret of ordered) {
     if (secret.length > out.length) continue;
-    const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    out = out.replace(new RegExp(escaped, "g"), REDACTION_MARK);
+    out = out.replaceAll(secret, REDACTION_MARK);
   }
   return out;
+}
+
+export interface StreamingRedactor {
+  push(chunk: string): string;
+  flush(): string;
+}
+
+/**
+ * Stateful streaming redactor that holds back up to `maxSecretLength - 1`
+ * trailing characters between chunks so secrets split across chunk boundaries
+ * never leak into incremental log output. Call `flush()` when the stream ends.
+ */
+export function createStreamingRedactor(
+  secrets: readonly string[],
+): StreamingRedactor {
+  const ordered = [
+    ...new Set(secrets.filter((s) => s.length >= MIN_SECRET_LENGTH)),
+  ].sort((a, b) => b.length - a.length);
+  const longest = ordered[0];
+  if (!longest) {
+    return {
+      push: (chunk: string) => chunk,
+      flush: () => "",
+    };
+  }
+  const maxLen = longest.length;
+  let carry = "";
+
+  const drain = (final: boolean): string => {
+    if (carry.length === 0) return "";
+    if (final) {
+      const out = redactSecrets(carry, ordered);
+      carry = "";
+      return out;
+    }
+    const safeLimit = carry.length - maxLen + 1;
+    if (safeLimit <= 0) return "";
+
+    let out = "";
+    let cursor = 0;
+    while (cursor < safeLimit) {
+      let bestIdx = -1;
+      let bestLen = 0;
+      for (const secret of ordered) {
+        const idx = carry.indexOf(secret, cursor);
+        if (idx === -1 || idx >= safeLimit) continue;
+        if (
+          bestIdx === -1 ||
+          idx < bestIdx ||
+          (idx === bestIdx && secret.length > bestLen)
+        ) {
+          bestIdx = idx;
+          bestLen = secret.length;
+        }
+      }
+      if (bestIdx === -1) {
+        out += carry.slice(cursor, safeLimit);
+        cursor = safeLimit;
+        break;
+      }
+      out += carry.slice(cursor, bestIdx) + REDACTION_MARK;
+      cursor = bestIdx + bestLen;
+    }
+    carry = carry.slice(cursor);
+    return out;
+  };
+
+  return {
+    push: (chunk: string) => {
+      if (chunk.length === 0) return "";
+      carry += chunk;
+      return drain(false);
+    },
+    flush: () => drain(true),
+  };
 }
 
 /**
