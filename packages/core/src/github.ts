@@ -16,6 +16,7 @@ import {
   bodySimilarity,
   formatModelDisplay,
   formatModelList,
+  normalizeModelId,
 } from "./ensemble";
 export { formatModelDisplay, formatModelList } from "./ensemble";
 import {
@@ -69,6 +70,8 @@ export type PullContext = {
   readonly title: string;
   readonly description: string;
   readonly files: readonly DiffFile[];
+  /** The PR base commit SHA (target branch tip when fetched). */
+  readonly baseSha?: string;
   /** The PR head commit SHA (what this review is of). */
   readonly headSha: string;
   /** Every file path that exists at `head` (the full PR file list). */
@@ -149,7 +152,12 @@ export async function fetchPullContext(
   return {
     title: pr.title,
     description: pr.body ?? "",
-    files: files.map((f) => ({ path: f.filename, patch: f.patch })),
+    files: files.map((f) => ({
+      path: f.filename,
+      patch: f.patch,
+      ...(f.previous_filename ? { previousPath: f.previous_filename } : {}),
+    })),
+    ...(pr.base?.sha ? { baseSha: pr.base.sha } : {}),
     headSha: pr.head.sha,
     headPaths: new Set(files.map((f) => f.filename)),
   };
@@ -1966,17 +1974,25 @@ function sanitizeModelMetaToken(token: string): string {
   return token.replace(/[^a-zA-Z0-9._:@/+-]/g, "").replace(/--+/g, "-");
 }
 
-/** Encode flagged model(s) and optional verifier model for a hidden `loupe:model:` comment marker. */
+function canonicalModelMetaToken(raw: string): string {
+  const canonical = normalizeModelId(raw);
+  return sanitizeModelMetaToken(canonical);
+}
+
+/** Encode canonical flagged model(s) and optional verifier model for a hidden `loupe:model:` comment marker. */
 export function encodeModelMeta(
   flaggedModels: readonly string[],
   verifiedBy?: string,
 ): string {
-  const cleanFlagged = formatModelList(flaggedModels)
-    .map(sanitizeModelMetaToken)
-    .filter(Boolean);
-  const cleanVerified = verifiedBy
-    ? sanitizeModelMetaToken(formatModelDisplay(verifiedBy))
-    : "";
+  const seen = new Set<string>();
+  const cleanFlagged: string[] = [];
+  for (const raw of flaggedModels) {
+    const token = canonicalModelMetaToken(raw);
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    cleanFlagged.push(token);
+  }
+  const cleanVerified = verifiedBy ? canonicalModelMetaToken(verifiedBy) : "";
   const parts: string[] = [];
   if (cleanFlagged.length > 0) {
     parts.push(`flagged=${cleanFlagged.join(",")}`);

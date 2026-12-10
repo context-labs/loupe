@@ -1063,14 +1063,21 @@ function makeSyntheticErrorMessage(
   };
 }
 
+const PERMANENT_TURN_ERROR_RE =
+  /\b(401|402|403|404|insufficient_quota|quota_exceeded|billing|payment.?required|invalid_api_key|unauthorized|forbidden|permission.?denied|model.?not.?found|not_found)\b/i;
+
 const TRANSIENT_TURN_ERROR_RE =
   /\b(429|502|503|504|unavailable|service.?unavailable|overloaded|resource.?exhausted|bad.?gateway|gateway.?timeout|rate.?limit|econnreset|etimedout|socket hang up)\b|ServiceUnavailableError|Vertex_ai_betaException/i;
 
 export function isRetryableTurnError(message: AssistantMessage): boolean {
   if (message.stopReason !== "error") return false;
-  if (isRetryableAssistantError(message)) return true;
   const errText = message.errorMessage ?? "";
-  if (classifyHarnessError(errText) === "rate-limit") return true;
+  const kind = classifyHarnessError(errText);
+  if (kind === "quota" || PERMANENT_TURN_ERROR_RE.test(errText)) {
+    return false;
+  }
+  if (isRetryableAssistantError(message)) return true;
+  if (kind === "rate-limit") return true;
   return TRANSIENT_TURN_ERROR_RE.test(errText);
 }
 
@@ -1095,7 +1102,7 @@ function isFallbackEligibleError(message: AssistantMessage): boolean {
   const errText = message.errorMessage ?? "";
   const kind = classifyHarnessError(errText);
   if (kind === "quota" || kind === "rate-limit") return true;
-  return /\b(401|402|403|404|429|5\d\d|unauthorized|forbidden|model.?not.?found|not found|unavailable|overloaded|capacity|quota|billing|payment required|insufficient)\b/i.test(
+  return /\b(401|402|403|404|429|5\d\d|unauthorized|forbidden|permission.?denied|invalid_api_key|model.?not.?found|not.?found|unavailable|overloaded|capacity|quota|billing|payment.?required|insufficient)\b/i.test(
     errText,
   );
 }

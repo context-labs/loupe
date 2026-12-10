@@ -3497,7 +3497,7 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
       "<sub>**Blocker** · `code` · 🤝 2/2 (`gpt-5.4`, `claude-opus-4-6`) · ",
     );
     expect(agreedComment).toContain(
-      "<!-- loupe:model:flagged=gpt-5.4,claude-opus-4-6 -->",
+      "<!-- loupe:model:flagged=openai/gpt-5.4,anthropic/claude-opus-4-6 -->",
     );
     expect(agreedComment).not.toContain("🔎");
 
@@ -3507,7 +3507,9 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
     expect(minorityComment).toContain(
       "<sub>**Warning** · `code` · 🔎 1/2 (`gpt-5.4`) · verified · ",
     );
-    expect(minorityComment).toContain("<!-- loupe:model:flagged=gpt-5.4 -->");
+    expect(minorityComment).toContain(
+      "<!-- loupe:model:flagged=openai/gpt-5.4 -->",
+    );
     expect(minorityComment).not.toContain("🤝");
 
     // Untitled comments also carry badges and normalize to identical dismissal keys.
@@ -4804,11 +4806,11 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     );
     expect(singleComment).not.toContain("litellm:");
     expect(singleComment).toContain(
-      "<!-- loupe:model:flagged=gemini-4-neon;verified=gpt-5.6-luna -->\n<!-- loupe:fid:0123456789ab -->\n",
+      "<!-- loupe:model:flagged=google/gemini-4-neon;verified=openai/gpt-5.6-luna -->\n<!-- loupe:fid:0123456789ab -->\n",
     );
     expect(parseFindingModelMarker(singleComment)).toEqual({
-      models: ["gemini-4-neon"],
-      verifiedBy: "gpt-5.6-luna",
+      models: ["google/gemini-4-neon"],
+      verifiedBy: "openai/gpt-5.6-luna",
     });
 
     // Fallback opts.model applies when finding.model and consensus are absent.
@@ -4827,10 +4829,19 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
       "🟡 **Warning** · `security` · `kimi-k3.1-pro`",
     );
     expect(fallbackComment).toContain(
-      "<!-- loupe:model:flagged=kimi-k3.1-pro -->",
+      "<!-- loupe:model:flagged=moonshotai/kimi-k3.1-pro -->",
     );
     expect(dismissalKey("src/db.ts", body)).toBe(
       dismissalKey("src/db.ts", fallbackComment),
+    );
+
+    // Distinct providers sharing a short model name stay distinct in canonical hidden markers.
+    const distinctProvidersMarker = findingModelMarker(
+      ["litellm:provider-a/shared", "inference:provider-b/shared"],
+      "litellm:provider-c/shared",
+    );
+    expect(distinctProvidersMarker).toBe(
+      "<!-- loupe:model:flagged=provider-a/shared,provider-b/shared;verified=provider-c/shared -->",
     );
 
     // Untitled ensemble + verifiedBy comment preserves dismissalKey.
@@ -4881,7 +4892,7 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     expect(encoded).not.toContain(">");
     const marker = findingModelMarker(["google/gemini-4-neon"], "gpt-5.6-luna");
     expect(marker).toBe(
-      "<!-- loupe:model:flagged=gemini-4-neon;verified=gpt-5.6-luna -->",
+      "<!-- loupe:model:flagged=google/gemini-4-neon;verified=openai/gpt-5.6-luna -->",
     );
   });
 
@@ -5108,5 +5119,47 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     expect(parsedLegacy?.panelModels).toBeUndefined();
     expect(parsedLegacy?.findings?.[0]?.model).toBeUndefined();
     expect(parsedLegacy?.findings?.[0]?.verifiedBy).toBeUndefined();
+  });
+
+  it("populates baseSha and previousPath in fetchPullContext from PR metadata and listFiles", async () => {
+    const octokit = {
+      pulls: {
+        get: vi.fn(async () => ({
+          data: {
+            title: "feat: rename large file",
+            body: "Moves file and edits one line.",
+            base: { sha: "1".repeat(40) },
+            head: { sha: "2".repeat(40) },
+          },
+        })),
+        listFiles: vi.fn(),
+      },
+      paginate: vi.fn(async () => [
+        {
+          filename: "src/new-name.ts",
+          previous_filename: "src/old-name.ts",
+          patch: undefined,
+        },
+        {
+          filename: "src/other.ts",
+          patch: "@@ -1 +1 @@\n-a\n+b",
+        },
+      ]),
+    };
+
+    const pull = await fetchPullContext(octokit as never, ref);
+    expect(pull.baseSha).toBe("1".repeat(40));
+    expect(pull.headSha).toBe("2".repeat(40));
+    expect(pull.files).toEqual([
+      {
+        path: "src/new-name.ts",
+        previousPath: "src/old-name.ts",
+        patch: undefined,
+      },
+      {
+        path: "src/other.ts",
+        patch: "@@ -1 +1 @@\n-a\n+b",
+      },
+    ]);
   });
 });

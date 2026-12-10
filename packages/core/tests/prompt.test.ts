@@ -641,12 +641,14 @@ describe("review procedure and call sites", () => {
     expect(truncated).not.toContain("+".repeat(DELTA_DIFF_MAX_CHARS + 10));
   });
 
-  it("builds strict verifier JSON repair prompts scoped to expected IDs without tool access", () => {
+  it("builds strict verifier JSON repair prompts scoped to expected IDs without tool access or verdict invention", () => {
     const sys = buildVerifyJsonRepairSystemPrompt([0, 2]);
     expect(sys).toContain("NO repository access");
     expect(sys).toContain("Do NOT call tools");
     expect(sys).toContain("(#0, #2)");
     expect(sys).toContain('"verdicts"');
+    expect(sys).toMatch(/NEVER invent|fabricate/i);
+    expect(sys).toMatch(/omit any unjudged index/i);
     const usr = buildVerifyJsonRepairUserPrompt(
       "Finding #0 is real, #2 is false positive.",
       [0, 2],
@@ -654,5 +656,6 @@ describe("review procedure and call sites", () => {
     expect(usr).toContain("<raw-verify-output>");
     expect(usr).toContain("Finding #0 is real");
     expect(usr).toContain("#0, #2");
+    expect(usr).toMatch(/Omit any index without a clear verdict/i);
   });
 });

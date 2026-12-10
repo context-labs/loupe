@@ -783,8 +783,8 @@ export function buildVerifyJsonRepairSystemPrompt(
     "You are a strict JSON formatter for code-review verification verdicts.",
     "You are running headless with NO repository access. Do NOT call tools or invent new findings.",
     "Extract and reformat the prior verifier output into ONE valid JSON object matching the required verdicts schema.",
-    `Include exactly one verdict for each expected finding index (${idList}).`,
-    "Preserve each finding's real (true/false) verdict, optional severity downgrade (warning or nit), optional startLine/suggestion, optional proof, and short reason from the prior output.",
+    `Expected finding indices are (${idList}). Include a verdict ONLY for indices that are clearly judged in the prior output. NEVER invent, guess, or fabricate a real: true/false verdict for any finding index that is missing or not clearly judged in the original text; omit any unjudged index.`,
+    "Preserve each clearly judged finding's real (true/false) verdict, optional severity downgrade (warning or nit), optional startLine/suggestion, optional proof, and short reason from the prior output.",
     'Schema: { "verdicts": [ { "index": <number>, "real": true|false, "severity": "<optional: warning|nit>", "startLine": <optional positive int>, "suggestion": "<optional exact replacement code>", "proof": { "command": "<optional>", "output": "<optional>" }, "reason": "<short>" } ] }',
     "Respond with ONE JSON object and NOTHING else.",
   ].join("\n\n");
@@ -801,7 +801,7 @@ export function buildVerifyJsonRepairUserPrompt(
       : trimmed;
   const idList = expectedIds.map((id) => `#${id}`).join(", ");
   return [
-    `Reformat the prior verifier output below into ONE valid JSON object with verdicts for indices [${idList}]. Respond with ONLY the JSON object.`,
+    `Reformat the prior verifier output below into ONE valid JSON object with verdicts ONLY for indices in [${idList}] that are clearly judged in the text. Omit any index without a clear verdict rather than fabricating real: true/false. Respond with ONLY the JSON object.`,
     `<raw-verify-output>\n${clipped}\n</raw-verify-output>`,
   ].join("\n\n");
 }

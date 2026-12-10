@@ -1609,7 +1609,7 @@ describe("streaming upgrade model and consensus threading", () => {
     expect(updatedBody).toContain("🤝 2/2 (`kimi-k3.1-pro`, `gemini-4-neon`)");
     expect(updatedBody).toContain("verified by `claude-opus-4-6`");
     expect(updatedBody).toContain(
-      "<!-- loupe:model:flagged=kimi-k3.1-pro,gemini-4-neon;verified=claude-opus-4-6 -->",
+      "<!-- loupe:model:flagged=moonshotai/kimi-k3.1-pro,google/gemini-4-neon;verified=anthropic/claude-opus-4-6 -->",
     );
   });
 
@@ -1680,9 +1680,110 @@ describe("streaming upgrade model and consensus threading", () => {
         ]
       )[3];
       expect(updatedBody).toContain("**Blocker**");
-      expect(updatedBody).toContain("`gemini-4-neon`");
       expect(updatedBody).toContain(
-        "<!-- loupe:model:flagged=gemini-4-neon -->",
+        "🤝 2/2 (`kimi-k3.1-pro`, `gemini-4-neon`)",
+      );
+      expect(updatedBody).toContain(
+        "<!-- loupe:model:flagged=moonshotai/kimi-k3.1-pro,google/gemini-4-neon -->",
+      );
+    } finally {
+      diagnosticsScript = {};
+    }
+  });
+
+  it("coalesces multiple streaming candidates matching one commentId into a single highest-severity edit", async () => {
+    reset();
+    try {
+      mockPullTitle = "feat: streaming multi-candidate coalescing";
+      findingsScript = {
+        tests: [
+          {
+            ...f(
+              "svc/billing.ts",
+              42,
+              "warning",
+              "concurrent index build will fail on existing duplicate rows",
+            ),
+            title: "Duplicate row crash on concurrent index",
+            model: "moonshotai/kimi-k3.1-pro",
+          },
+        ],
+        "backend-critical": [
+          {
+            ...f(
+              "svc/billing.ts",
+              42,
+              "blocker",
+              "concurrent index build will fail on existing duplicate rows in prod",
+            ),
+            title: "Duplicate row crash on concurrent index",
+            model: "google/gemini-4-neon",
+          },
+          {
+            ...f(
+              "svc/billing.ts",
+              42,
+              "warning",
+              "concurrent index build will fail on existing duplicate rows during rollout",
+            ),
+            title: "Duplicate row crash on concurrent index",
+            model: "openai/gpt-5.4",
+            verifiedBy: "anthropic/claude-opus-4-6",
+            proof: {
+              command: "bun test svc/billing.test.ts",
+              output: "FAIL duplicate index key",
+            },
+          },
+        ],
+      };
+
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let fastPublished!: () => void;
+      const fastPublishedReady = new Promise<void>((resolve) => {
+        fastPublished = resolve;
+      });
+
+      produceHook = async (name) => {
+        if (name === "backend-critical") await slowGate;
+      };
+      publishHook = async (name) => {
+        if (name === "tests") fastPublished();
+      };
+
+      const path = writeConfig([
+        { name: "tests" },
+        { name: "backend-critical" },
+      ]);
+      const cfg: Config = {
+        ...baseConfig(path, true),
+        streamingPublication: true,
+      };
+
+      const runPromise = runReviews(cfg, logger as any);
+      await fastPublishedReady;
+      releaseSlow();
+      await runPromise;
+
+      expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+      const updatedBody = (
+        mockUpdateReviewComment.mock.calls[0] as unknown as [
+          unknown,
+          unknown,
+          number,
+          string,
+        ]
+      )[3];
+      expect(updatedBody).toContain("**Blocker**");
+      expect(updatedBody).toContain(
+        "🤝 3/3 (`kimi-k3.1-pro`, `gemini-4-neon`, `gpt-5.4`)",
+      );
+      expect(updatedBody).toContain("verified by `claude-opus-4-6`");
+      expect(updatedBody).toContain("bun test svc/billing.test.ts");
+      expect(updatedBody).toContain(
+        "<!-- loupe:model:flagged=moonshotai/kimi-k3.1-pro,google/gemini-4-neon,openai/gpt-5.4;verified=anthropic/claude-opus-4-6 -->",
       );
     } finally {
       diagnosticsScript = {};

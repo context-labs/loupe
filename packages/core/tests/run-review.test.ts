@@ -3039,7 +3039,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       "🔎 1/2 (`gpt-5.4`) · verified by `claude-opus-4-6`",
     );
     expect(postedInline).toContain(
-      "<!-- loupe:model:flagged=gpt-5.4;verified=claude-opus-4-6 -->",
+      "<!-- loupe:model:flagged=openai/gpt-5.4;verified=anthropic/claude-opus-4-6 -->",
     );
     expect(postedInline).not.toContain("🤝");
   });

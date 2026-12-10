@@ -232,6 +232,7 @@ describe("synthesizeMissingPatches", () => {
         baseSha: repo.baseSha,
         headSha: repo.headSha,
         runGit: (args) => {
+          if (args[0] === "merge-base") return repo.baseSha;
           const file = args[args.length - 1];
           if (file === "assets/logo.png") {
             return "diff --git a/assets/logo.png b/assets/logo.png\nBinary files a/assets/logo.png and b/assets/logo.png differ\n";
@@ -250,11 +251,218 @@ describe("synthesizeMissingPatches", () => {
         workdir: repo.dir,
         baseSha: repo.baseSha,
         headSha: repo.headSha,
-        runGit: () =>
-          `diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n@@ -1,1 +1,2 @@\n+${"a".repeat(MAX_SYNTHESIZED_PATCH_CHARS + 10)}`,
+        runGit: (args) => {
+          if (args[0] === "merge-base") return repo.baseSha;
+          return `diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n@@ -1,1 +1,2 @@\n+${"a".repeat(MAX_SYNTHESIZED_PATCH_CHARS + 10)}`;
+        },
       },
     );
     expect(oversized[0]!.patch).toBeUndefined();
+  });
+
+  it("uses git merge-base against baseSha so diverged base commits do not leak, and skips cleanly on shallow clones without guessing branches", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-mergebase-repo-"));
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.name", "Test User"]);
+    git(dir, ["config", "user.email", "test@example.com"]);
+    mkdirSync(join(dir, "src"), { recursive: true });
+
+    writeFileSync(
+      join(dir, "src/shared.ts"),
+      "export const a = 1;\nexport const b = 2;\n",
+    );
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "fork point"]);
+
+    // Feature branch edits line 2.
+    git(dir, ["checkout", "-b", "feat/branch"]);
+    writeFileSync(
+      join(dir, "src/shared.ts"),
+      "export const a = 1;\nexport const b = 200;\n",
+    );
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "feat edit"]);
+    const headSha = git(dir, ["rev-parse", "HEAD"]);
+
+    // Base branch advances independently with a different edit on line 1.
+    git(dir, ["checkout", "main"]);
+    writeFileSync(
+      join(dir, "src/shared.ts"),
+      "export const a = 999;\nexport const b = 2;\n",
+    );
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "base advance"]);
+    const divergedBaseSha = git(dir, ["rev-parse", "HEAD"]);
+    git(dir, ["checkout", "feat/branch"]);
+
+    const result = synthesizeMissingPatches(
+      [{ path: "src/shared.ts", patch: undefined }],
+      {
+        workdir: dir,
+        baseSha: divergedBaseSha,
+        headSha,
+      },
+    );
+    expect(result[0]!.patch).toContain("+export const b = 200;");
+    expect(result[0]!.patch).not.toContain("999");
+
+    // When merge-base fails (e.g. shallow clone), skip cleanly without guessing origin/main or origin/development.
+    const calls: (readonly string[])[] = [];
+    const shallow = synthesizeMissingPatches(
+      [{ path: "src/shared.ts", patch: undefined }],
+      {
+        workdir: dir,
+        baseSha: "deadbeef".repeat(5),
+        headSha,
+        runGit: (args) => {
+          calls.push(args);
+          return undefined;
+        },
+      },
+    );
+    expect(shallow[0]!.patch).toBeUndefined();
+    expect(calls).toEqual([["merge-base", "deadbeef".repeat(5), headSha]]);
+
+    // Without baseSha and without GITHUB_BASE_REF, never guess main/development.
+    const prevBaseRef = process.env["GITHUB_BASE_REF"];
+    delete process.env["GITHUB_BASE_REF"];
+    try {
+      const noBaseCalls: (readonly string[])[] = [];
+      const skipped = synthesizeMissingPatches(
+        [{ path: "src/shared.ts", patch: undefined }],
+        {
+          workdir: dir,
+          headSha,
+          runGit: (args) => {
+            noBaseCalls.push(args);
+            return undefined;
+          },
+        },
+      );
+      expect(skipped[0]!.patch).toBeUndefined();
+      expect(noBaseCalls).toHaveLength(0);
+    } finally {
+      if (prevBaseRef !== undefined) {
+        process.env["GITHUB_BASE_REF"] = prevBaseRef;
+      }
+    }
+  });
+
+  it("uses --literal-pathspecs for glob-character paths and -M rename-aware diffs when previousPath is set", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-literal-rename-repo-"));
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.name", "Test User"]);
+    git(dir, ["config", "user.email", "test@example.com"]);
+    mkdirSync(join(dir, "app/users"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+
+    const originalLarge = Array.from(
+      { length: 40 },
+      (_, i) => `export const line${i + 1} = ${i + 1};`,
+    ).join("\n");
+    writeFileSync(join(dir, "src/old-large.ts"), `${originalLarge}\n`);
+    writeFileSync(
+      join(dir, "app/users/[id].tsx"),
+      "export function UserPage() {\n  return 'v1';\n}\n",
+    );
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "base"]);
+    const baseSha = git(dir, ["rev-parse", "HEAD"]);
+
+    git(dir, ["checkout", "-b", "feat/glob-rename"]);
+    // Rename old-large.ts -> new-large.ts and edit only line 20.
+    const editedLarge = originalLarge.replace(
+      "export const line20 = 20;",
+      "export const line20 = 200;",
+    );
+    git(dir, ["mv", "src/old-large.ts", "src/new-large.ts"]);
+    writeFileSync(join(dir, "src/new-large.ts"), `${editedLarge}\n`);
+    writeFileSync(
+      join(dir, "app/users/[id].tsx"),
+      "export function UserPage() {\n  return 'v2';\n}\n",
+    );
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "prior"]);
+    const priorSha = git(dir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(
+      join(dir, "app/users/[id].tsx"),
+      "export function UserPage() {\n  return 'v3';\n}\n",
+    );
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "head"]);
+    const headSha = git(dir, ["rev-parse", "HEAD"]);
+
+    // Verify exact git argv passed for literal pathspecs and rename detection.
+    const seenArgs: (readonly string[])[] = [];
+    const synthesized = synthesizeMissingPatches(
+      [
+        { path: "app/users/[id].tsx", patch: undefined },
+        {
+          path: "src/new-large.ts",
+          previousPath: "src/old-large.ts",
+          patch: undefined,
+        },
+      ],
+      {
+        workdir: dir,
+        baseSha,
+        headSha,
+        runGit: (args, cwd) => {
+          seenArgs.push(args);
+          return execFileSync("git", [...args], {
+            cwd,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        },
+      },
+    );
+
+    expect(seenArgs[1]?.[0]).toBe("--literal-pathspecs");
+    expect(seenArgs[1]?.[1]).toBe("diff");
+    expect(seenArgs[2]?.slice(0, 4)).toEqual([
+      "--literal-pathspecs",
+      "diff",
+      "--no-ext-diff",
+      "-M",
+    ]);
+    expect(seenArgs[2]?.slice(-3)).toEqual([
+      "--",
+      "src/old-large.ts",
+      "src/new-large.ts",
+    ]);
+
+    expect(synthesized[0]!.patch).toContain("+  return 'v3';");
+    // Rename diff emits only the changed line around line 20, not all 40 lines as added.
+    expect(synthesized[1]!.patch).toContain("-export const line20 = 20;");
+    expect(synthesized[1]!.patch).toContain("+export const line20 = 200;");
+    expect(synthesized[1]!.patch).not.toContain("+export const line1 = 1;");
+
+    // Incremental delta diff also matches literal `[id].tsx` path via --literal-pathspecs.
+    const api = makeOctokit({
+      headSha,
+      baseSha,
+      priorSummarySha: priorSha,
+      changedSincePrior: ["app/users/[id].tsx"],
+      files: [{ filename: "app/users/[id].tsx", patch: synthesized[0]!.patch }],
+    });
+    const contexts: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        contexts.push(ctx);
+        return reviewJson([]);
+      },
+    };
+    await produceReview(
+      makeReq(api, harness, dir, { model: "openai/gpt-5.4" }),
+    );
+    expect(contexts[0]!.userPrompt).toContain("Changes since prior review");
+    expect(contexts[0]!.userPrompt).toContain("-  return 'v2';");
+    expect(contexts[0]!.userPrompt).toContain("+  return 'v3';");
   });
 });
 
@@ -750,5 +958,251 @@ describe("core review upgrades (v0.26.0)", () => {
       "anthropic/claude-opus-4-6",
     );
     expect(crossFamily.inline[0]!.verifiedBy).toBe("anthropic/claude-opus-4-6");
+  });
+
+  it("skips verify JSON repair when valid JSON omits indices and preserves primary actualVerifyModel when syntax repair runs", async () => {
+    const repo = createTempGitRepo();
+    const api = makeOctokit({
+      headSha: repo.headSha,
+      baseSha: repo.baseSha,
+      files: [
+        {
+          filename: "src/delta.ts",
+          patch:
+            "@@ -1,3 +1,3 @@\n export function greet(name: string) {\n-  return `hi ${name}`;\n+  return `hey ${name.trim()}`;\n }",
+        },
+        {
+          filename: "src/large.ts",
+          patch:
+            "@@ -1,3 +1,4 @@\n export function compute(x: number) {\n+  const doubled = x * 2;\n   return doubled;\n }",
+        },
+      ],
+    });
+
+    // 1) Valid JSON that omits index #1 must NOT invoke headless JSON repair.
+    let repairCalledForMissingIndex = false;
+    const missingIndexHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.endsWith(":repair")) {
+          repairCalledForMissingIndex = true;
+          return JSON.stringify({
+            verdicts: [
+              { index: 0, real: true, reason: "kept" },
+              { index: 1, real: false, reason: "invented" },
+            ],
+          });
+        }
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return JSON.stringify({
+            verdicts: [{ index: 0, real: true, reason: "confirmed" }],
+          });
+        }
+        return reviewJson([
+          {
+            path: "src/delta.ts",
+            line: 2,
+            severity: "warning",
+            body: "Issue one",
+          },
+          {
+            path: "src/large.ts",
+            line: 2,
+            severity: "warning",
+            body: "Issue two",
+          },
+        ]);
+      },
+    };
+    const missingIndexResult = await produceReview(
+      makeReq(api, missingIndexHarness, repo.dir, {
+        model: "openai/gpt-5.4",
+      }),
+    );
+    expect(repairCalledForMissingIndex).toBe(false);
+    expect(missingIndexResult.diagnostics.verify).toBe("invalid");
+    expect(missingIndexResult.inline).toHaveLength(2);
+
+    // 2) Syntax failure triggers repair and keeps primary verifier resolved model over repair's model.
+    const primaryWinsHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.endsWith(":repair")) {
+          ctx.onResolvedModel?.("google/gemini-2.5-flash");
+          return JSON.stringify({
+            verdicts: [{ index: 0, real: true, reason: "reformatted" }],
+          });
+        }
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          ctx.onResolvedModel?.("anthropic/claude-opus-4-6");
+          return "Finding #0 is definitely real.";
+        }
+        return reviewJson([
+          {
+            path: "src/delta.ts",
+            line: 2,
+            severity: "warning",
+            body: "Real issue",
+          },
+        ]);
+      },
+    };
+    const primaryWins = await produceReview(
+      makeReq(api, primaryWinsHarness, repo.dir, {
+        model: "openai/gpt-5.4",
+        verifyModel: "anthropic/claude-sonnet-4-6",
+      }),
+    );
+    expect(primaryWins.diagnostics.verify).toBe("passed");
+    expect(primaryWins.diagnostics.verifyModel).toBe(
+      "anthropic/claude-opus-4-6",
+    );
+    expect(primaryWins.inline[0]!.verifiedBy).toBe("anthropic/claude-opus-4-6");
+
+    // 3) When primary verifier did not report a resolved model, fall back to repair's resolved model.
+    const repairFallbackHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.endsWith(":repair")) {
+          ctx.onResolvedModel?.("anthropic/claude-sonnet-4-6");
+          return JSON.stringify({
+            verdicts: [{ index: 0, real: true, reason: "reformatted" }],
+          });
+        }
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return "Finding #0 is real.";
+        }
+        return reviewJson([
+          {
+            path: "src/delta.ts",
+            line: 2,
+            severity: "warning",
+            body: "Real issue",
+          },
+        ]);
+      },
+    };
+    const repairFallback = await produceReview(
+      makeReq(api, repairFallbackHarness, repo.dir, {
+        model: "openai/gpt-5.4",
+      }),
+    );
+    expect(repairFallback.diagnostics.verify).toBe("passed");
+    expect(repairFallback.diagnostics.verifyModel).toBe(
+      "anthropic/claude-sonnet-4-6",
+    );
+    expect(repairFallback.inline[0]!.verifiedBy).toBe(
+      "anthropic/claude-sonnet-4-6",
+    );
+  });
+
+  it("batches majority ensemble verification per finding using a non-author family verifier", async () => {
+    const repo = createTempGitRepo();
+    const api = makeOctokit({
+      headSha: repo.headSha,
+      baseSha: repo.baseSha,
+      files: [
+        {
+          filename: "src/delta.ts",
+          patch:
+            "@@ -1,3 +1,3 @@\n export function greet(name: string) {\n-  return `hi ${name}`;\n+  return `hey ${name.trim()}`;\n }",
+        },
+        {
+          filename: "src/large.ts",
+          patch:
+            "@@ -1,3 +1,4 @@\n export function compute(x: number) {\n+  const doubled = x * 2;\n   return doubled;\n }",
+        },
+      ],
+    });
+
+    const verifyCalls: Array<{ model: string | undefined; prompt: string }> =
+      [];
+    const findingOA = {
+      path: "src/delta.ts",
+      line: 2,
+      severity: "warning" as const,
+      title: "Trim crash on null name",
+      body: "Calling name.trim() throws when name is undefined at runtime.",
+    };
+    const findingAG = {
+      path: "src/large.ts",
+      line: 2,
+      severity: "warning" as const,
+      title: "Doubling arithmetic error",
+      body: "compute multiplies by two instead of adding one to the input.",
+    };
+    const findingOG = {
+      path: "src/large.ts",
+      line: 3,
+      severity: "blocker" as const,
+      title: "Missing overflow guard",
+      body: "Returning doubled without clamping overflows safe integers.",
+    };
+
+    const threeFamilyHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push({ model: ctx.model, prompt: ctx.userPrompt });
+          return JSON.stringify({
+            verdicts: [{ index: 0, real: true, reason: "confirmed" }],
+          });
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([findingOA, findingOG]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([findingOA, findingAG]);
+        }
+        if (ctx.model === "google/gemini-2.5-pro") {
+          return reviewJson([findingAG, findingOG]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeReq(api, threeFamilyHarness, repo.dir, {
+        model: "openai/gpt-5.4",
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(3);
+    expect(verifyCalls).toHaveLength(3);
+
+    const byTitle = new Map(produced.inline.map((f) => [f.title, f]));
+    // OpenAI + Anthropic finding -> verified by Google
+    expect(byTitle.get("Trim crash on null name")?.verifiedBy).toBe(
+      "google/gemini-2.5-pro",
+    );
+    // Anthropic + Google finding -> verified by OpenAI
+    expect(byTitle.get("Doubling arithmetic error")?.verifiedBy).toBe(
+      "openai/gpt-5.4",
+    );
+    // OpenAI + Google finding -> verified by Anthropic
+    expect(byTitle.get("Missing overflow guard")?.verifiedBy).toBe(
+      "anthropic/claude-opus-4-6",
+    );
   });
 });

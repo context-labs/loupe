@@ -2,6 +2,7 @@ import type { Octokit } from "@octokit/rest";
 
 import type { Severity } from "./types";
 import { sanitizeMermaidLabel } from "./diagram";
+import { formatModelDisplay, normalizeModelId } from "./ensemble";
 import { stripLoupeDrawers } from "./markdown-enrich";
 import {
   getSelfLogin,
@@ -668,7 +669,7 @@ export function buildScorecard(
       if (finding.models && finding.models.length > 0) {
         const seenModels = new Set<string>();
         for (const rawModel of finding.models) {
-          const model = rawModel.trim();
+          const model = normalizeModelId(rawModel) || rawModel.trim();
           if (!model || seenModels.has(model)) continue;
           seenModels.add(model);
           let bucket = modelCounts.get(model);
@@ -912,6 +913,14 @@ export function renderScorecardMarkdown(report: ScorecardReport): string {
 
   const modelEntries = Object.entries(report.byModel);
   if (modelEntries.length > 0) {
+    const shortDisplayCounts = new Map<string, number>();
+    for (const [model] of modelEntries) {
+      const shortName = formatModelDisplay(model).toLowerCase();
+      shortDisplayCounts.set(
+        shortName,
+        (shortDisplayCounts.get(shortName) ?? 0) + 1,
+      );
+    }
     lines.push("### Precision by model");
     lines.push("");
     lines.push(
@@ -919,8 +928,13 @@ export function renderScorecardMarkdown(report: ScorecardReport): string {
     );
     lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (const [model, m] of modelEntries) {
+      const shortName = formatModelDisplay(model);
+      const displayModel =
+        shortName && (shortDisplayCounts.get(shortName.toLowerCase()) ?? 0) <= 1
+          ? shortName
+          : model;
       lines.push(
-        `| \`${escapeCell(model)}\` | ${m.totalFindings} | ${m.fixed} | ${m.dismissed} | ${m.ignored} | ${m.open} | ${formatRatio(m.precision, m.fixed, m.precisionDenominator)} | ${formatRatio(m.actionRate, m.fixed, m.actionRateDenominator)} |`,
+        `| \`${escapeCell(displayModel)}\` | ${m.totalFindings} | ${m.fixed} | ${m.dismissed} | ${m.ignored} | ${m.open} | ${formatRatio(m.precision, m.fixed, m.precisionDenominator)} | ${formatRatio(m.actionRate, m.fixed, m.actionRateDenominator)} |`,
       );
     }
     lines.push("");

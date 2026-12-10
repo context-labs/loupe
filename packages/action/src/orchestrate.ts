@@ -1233,14 +1233,21 @@ export async function runReviews(
                     upgrade.existing.commentId,
                     upgradedBody,
                   );
-                  const idx = dedupState.entries.indexOf(upgrade.existing);
-                  if (idx >= 0) {
+                  const idx = dedupState.entries.findIndex(
+                    (entry) =>
+                      entry === upgrade.existing ||
+                      (upgrade.existing.commentId !== undefined &&
+                        entry.commentId === upgrade.existing.commentId),
+                  );
+                  const currentEntry =
+                    idx >= 0 ? dedupState.entries[idx] : undefined;
+                  if (currentEntry) {
                     const updatedFinding =
                       !upgrade.upgraded.model && upgradeModel
                         ? { ...upgrade.upgraded, model: upgradeModel }
                         : upgrade.upgraded;
                     dedupState.entries[idx] = {
-                      ...upgrade.existing,
+                      ...currentEntry,
                       finding: updatedFinding,
                     };
                   }

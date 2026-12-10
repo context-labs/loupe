@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  dedupeFindings,
   formatModelDisplay,
   formatModelList,
   majority,
@@ -335,5 +336,170 @@ describe("planStreamingDedup consensus and provenance merging", () => {
     expect(plan.inline).toHaveLength(0);
     expect(plan.suppressed).toBe(1);
     expect(plan.upgrades).toHaveLength(0);
+  });
+
+  it("coalesces multiple candidates matching the same commentId into one upgrade preserving highest severity, consensus, proof, suggestion, and verifiedBy", () => {
+    const published: PublishedFindingRecord[] = [
+      {
+        reviewer: "code",
+        commentId: 801,
+        finding: {
+          path: "src/billing.ts",
+          line: 42,
+          severity: "warning",
+          title: "Missing idempotency key",
+          body: "Payment retry loop can double-charge the customer when network times out.",
+          model: "google/gemini-4-neon",
+        },
+      },
+    ];
+
+    const blockerCandidate: Finding = {
+      path: "src/billing.ts",
+      line: 42,
+      severity: "blocker",
+      title: "Missing idempotency key",
+      body: "Payment retry loop double-charges customers on network timeout because no idempotency key is sent.",
+      model: "openai/gpt-5.4",
+    };
+    const verifiedWarningCandidate: Finding = {
+      path: "src/billing.ts",
+      line: 42,
+      severity: "warning",
+      title: "Missing idempotency key",
+      body: "Payment retry loop can double-charge the customer when network times out without an idempotency key.",
+      model: "anthropic/claude-opus-4-6",
+      verifiedBy: "moonshotai/kimi-k3.1-pro",
+      proof: {
+        command: "bun test tests/billing.test.ts",
+        output: "FAIL charged twice",
+      },
+      suggestion: "await charge(req, { idempotencyKey: req.id });",
+    };
+
+    // Order A: blocker first, then lower-severity verified warning.
+    const planA = planStreamingDedup(
+      [blockerCandidate, verifiedWarningCandidate],
+      "security",
+      published,
+    );
+    expect(planA.inline).toHaveLength(0);
+    expect(planA.suppressed).toBe(2);
+    expect(planA.upgrades).toHaveLength(1);
+    expect(planA.upgrades[0]!.upgraded.severity).toBe("blocker");
+    expect(planA.upgrades[0]!.upgradedToBlocker).toBe(true);
+    expect(planA.upgrades[0]!.reviewer).toBe("security");
+    expect(planA.upgrades[0]!.upgraded.verifiedBy).toBe(
+      "moonshotai/kimi-k3.1-pro",
+    );
+    expect(planA.upgrades[0]!.upgraded.proof).toEqual({
+      command: "bun test tests/billing.test.ts",
+      output: "FAIL charged twice",
+    });
+    expect(planA.upgrades[0]!.upgraded.suggestion).toBe(
+      "await charge(req, { idempotencyKey: req.id });",
+    );
+    expect(planA.upgrades[0]!.upgraded.consensus?.agreedModels).toEqual([
+      "google/gemini-4-neon",
+      "openai/gpt-5.4",
+      "anthropic/claude-opus-4-6",
+    ]);
+
+    // Order B: verified warning first, then blocker.
+    const planB = planStreamingDedup(
+      [verifiedWarningCandidate, blockerCandidate],
+      "security",
+      published,
+    );
+    expect(planB.upgrades).toHaveLength(1);
+    expect(planB.upgrades[0]!.upgraded.severity).toBe("blocker");
+    expect(planB.upgrades[0]!.upgradedToBlocker).toBe(true);
+    expect(planB.upgrades[0]!.reviewer).toBe("security");
+    expect(planB.upgrades[0]!.upgraded.verifiedBy).toBe(
+      "moonshotai/kimi-k3.1-pro",
+    );
+    expect(planB.upgrades[0]!.upgraded.proof).toEqual({
+      command: "bun test tests/billing.test.ts",
+      output: "FAIL charged twice",
+    });
+    expect(planB.upgrades[0]!.upgraded.suggestion).toBe(
+      "await charge(req, { idempotencyKey: req.id });",
+    );
+    expect(planB.upgrades[0]!.upgraded.consensus?.agreedModels).toEqual([
+      "google/gemini-4-neon",
+      "anthropic/claude-opus-4-6",
+      "openai/gpt-5.4",
+    ]);
+  });
+
+  it("preserves standalone single-model votes in mergeConsensus during cross-reviewer and streaming dedup", () => {
+    const deduped = dedupeFindings([
+      {
+        reviewer: "code",
+        findings: [
+          {
+            path: "src/auth.ts",
+            line: 10,
+            severity: "warning",
+            title: "Missing CSRF token check",
+            body: "POST handler mutates account email without validating the CSRF token header.",
+            model: "litellm:gemini-4-neon",
+          },
+        ],
+      },
+      {
+        reviewer: "security",
+        findings: [
+          {
+            path: "src/auth.ts",
+            line: 11,
+            severity: "blocker",
+            title: "Missing CSRF token check",
+            body: "POST handler mutates account email without validating the CSRF token.",
+            model: "openai/gpt-5.4",
+          },
+        ],
+      },
+    ]);
+
+    const securitySlot = deduped.find((d) => d.reviewer === "security");
+    expect(securitySlot?.inline).toHaveLength(1);
+    expect(securitySlot?.inline[0]?.consensus).toEqual({
+      agreedModels: ["google/gemini-4-neon", "openai/gpt-5.4"],
+      panelModels: ["google/gemini-4-neon", "openai/gpt-5.4"],
+      agreement: 1,
+    });
+
+    // Two standalone findings from the same model do not fabricate a 2-model consensus
+    // or trigger a redundant streaming edit.
+    const sameModelPlan = planStreamingDedup(
+      [
+        {
+          path: "src/auth.ts",
+          line: 10,
+          severity: "warning",
+          title: "Missing CSRF token check",
+          body: "POST handler mutates account email without validating the CSRF token.",
+          model: "openai/gpt-5.4",
+        },
+      ],
+      "security",
+      [
+        {
+          reviewer: "code",
+          commentId: 901,
+          finding: {
+            path: "src/auth.ts",
+            line: 10,
+            severity: "warning",
+            title: "Missing CSRF token check",
+            body: "POST handler mutates account email without validating the CSRF token header.",
+            model: "openai/gpt-5.4",
+          },
+        },
+      ],
+    );
+    expect(sameModelPlan.suppressed).toBe(1);
+    expect(sameModelPlan.upgrades).toHaveLength(0);
   });
 });

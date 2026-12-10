@@ -5,6 +5,8 @@
 export type DiffFile = {
   readonly path: string;
   readonly patch: string | undefined;
+  /** Prior path for renamed or copied files (from GitHub `previous_filename`). */
+  readonly previousPath?: string;
 };
 
 /**

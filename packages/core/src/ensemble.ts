@@ -890,13 +890,27 @@ export function findingsDedupeMatch(
 function mergeConsensus(
   members: readonly Finding[],
 ): FindingConsensus | undefined {
-  const withConsensus = members
-    .map((m) => m.consensus)
-    .filter((c): c is FindingConsensus => c !== undefined);
-  if (withConsensus.length === 0) return undefined;
-  if (withConsensus.length === 1 && members.length === 1) {
-    return withConsensus[0];
+  if (members.length === 0) return undefined;
+  if (members.length === 1) {
+    return members[0]?.consensus;
   }
+  const hasExplicitConsensus = members.some((m) => m.consensus !== undefined);
+  const withConsensus: FindingConsensus[] = [];
+  for (const m of members) {
+    if (m.consensus !== undefined) {
+      withConsensus.push(m.consensus);
+    } else if (m.model) {
+      const canonical = normalizeModelId(m.model);
+      if (canonical) {
+        withConsensus.push({
+          agreedModels: [canonical],
+          panelModels: [canonical],
+          agreement: 1,
+        });
+      }
+    }
+  }
+  if (withConsensus.length === 0) return undefined;
   const panelModels = dedupeCanonicalModels(
     withConsensus.flatMap((c) => [...c.panelModels, ...c.agreedModels]),
   );
@@ -907,6 +921,9 @@ function mergeConsensus(
     ...panelModels.filter((m) => agreedSet.has(m)),
     ...[...agreedSet].filter((m) => !panelModels.includes(m)),
   ];
+  if (!hasExplicitConsensus && panelModels.length < 2) {
+    return undefined;
+  }
   const agreement =
     panelModels.length > 0 ? agreedModels.length / panelModels.length : 0;
   const anyVerifiedMinority = withConsensus.some(
@@ -1074,77 +1091,119 @@ export function planStreamingDedup(
   }
 
   const inline: Finding[] = [];
-  const upgrades: StreamingUpgradeAction[] = [];
+  const upgradesByCommentId = new Map<number, StreamingUpgradeAction>();
+  const effectiveByRecord = new Map<PublishedFindingRecord, Finding>();
+  const reviewerByRecord = new Map<PublishedFindingRecord, string>();
   let suppressed = 0;
 
   for (const finding of candidate) {
     const peers = byPath.get(finding.path);
     const candidateFp = candidateFingerprints?.get(finding);
-    const match = peers?.find(
-      (existing) =>
-        (candidateFp !== undefined &&
-          existing.fingerprint !== undefined &&
-          candidateFp === existing.fingerprint) ||
-        findingsDedupeMatch(existing.finding, finding, proximity),
-    );
+    const match = peers?.find((existing) => {
+      if (
+        candidateFp !== undefined &&
+        existing.fingerprint !== undefined &&
+        candidateFp === existing.fingerprint
+      ) {
+        return true;
+      }
+      const tracked =
+        existing.commentId !== undefined
+          ? (upgradesByCommentId.get(existing.commentId)?.upgraded ??
+            effectiveByRecord.get(existing) ??
+            existing.finding)
+          : (effectiveByRecord.get(existing) ?? existing.finding);
+      return (
+        findingsDedupeMatch(existing.finding, finding, proximity) ||
+        (tracked !== existing.finding &&
+          findingsDedupeMatch(tracked, finding, proximity))
+      );
+    });
     if (!match) {
       inline.push(finding);
       continue;
     }
     suppressed++;
     if (match.commentId !== undefined) {
-      const mergedConsensus = mergeConsensus([match.finding, finding]);
-      if (SEV_RANK[finding.severity] > SEV_RANK[match.finding.severity]) {
+      const prevUpgrade = upgradesByCommentId.get(match.commentId);
+      const currentFinding =
+        prevUpgrade?.upgraded ?? effectiveByRecord.get(match) ?? match.finding;
+      const currentReviewer =
+        prevUpgrade?.reviewer ?? reviewerByRecord.get(match) ?? match.reviewer;
+      const baseExisting = prevUpgrade?.existing ?? match;
+      const mergedConsensus = mergeConsensus([currentFinding, finding]);
+
+      if (SEV_RANK[finding.severity] > SEV_RANK[currentFinding.severity]) {
         const merged = selectClusterRepresentative(finding, [
           finding,
-          match.finding,
+          currentFinding,
         ]);
         const upgraded: Finding =
           mergedConsensus !== undefined
             ? { ...merged, consensus: mergedConsensus }
             : merged;
-        upgrades.push({
-          existing: match,
+        effectiveByRecord.set(match, upgraded);
+        reviewerByRecord.set(match, candidateReviewer);
+        upgradesByCommentId.set(match.commentId, {
+          existing: baseExisting,
           upgraded,
           reviewer: candidateReviewer,
           upgradedToBlocker:
-            finding.severity === "blocker" &&
-            match.finding.severity !== "blocker",
+            (prevUpgrade?.upgradedToBlocker ?? false) ||
+            (upgraded.severity === "blocker" &&
+              baseExisting.finding.severity !== "blocker"),
         });
       } else {
+        const merged = selectClusterRepresentative(currentFinding, [
+          currentFinding,
+          finding,
+        ]);
+        const baselineAgreed =
+          currentFinding.consensus?.agreedModels.length ??
+          (currentFinding.model && normalizeModelId(currentFinding.model)
+            ? 1
+            : 0);
+        const baselinePanel =
+          currentFinding.consensus?.panelModels.length ??
+          (currentFinding.model && normalizeModelId(currentFinding.model)
+            ? 1
+            : 0);
         const consensusGrew =
           mergedConsensus !== undefined &&
-          (match.finding.consensus === undefined ||
-            mergedConsensus.agreedModels.length >
-              match.finding.consensus.agreedModels.length ||
-            mergedConsensus.panelModels.length >
-              match.finding.consensus.panelModels.length);
+          (mergedConsensus.agreedModels.length > baselineAgreed ||
+            mergedConsensus.panelModels.length > baselinePanel);
         const gainedVerifier =
-          match.finding.verifiedBy === undefined &&
-          finding.verifiedBy !== undefined;
+          currentFinding.verifiedBy === undefined &&
+          merged.verifiedBy !== undefined;
         const gainedProof =
-          match.finding.proof === undefined && finding.proof !== undefined;
-        if (consensusGrew || gainedVerifier || gainedProof) {
-          const merged = selectClusterRepresentative(match.finding, [
-            match.finding,
-            finding,
-          ]);
+          currentFinding.proof === undefined && merged.proof !== undefined;
+        const gainedSuggestion =
+          currentFinding.suggestion === undefined &&
+          merged.suggestion !== undefined;
+        if (
+          consensusGrew ||
+          gainedVerifier ||
+          gainedProof ||
+          gainedSuggestion
+        ) {
           const upgraded: Finding =
             mergedConsensus !== undefined
               ? { ...merged, consensus: mergedConsensus }
               : merged;
-          upgrades.push({
-            existing: match,
+          effectiveByRecord.set(match, upgraded);
+          reviewerByRecord.set(match, currentReviewer);
+          upgradesByCommentId.set(match.commentId, {
+            existing: baseExisting,
             upgraded,
-            reviewer: match.reviewer,
-            upgradedToBlocker: false,
+            reviewer: currentReviewer,
+            upgradedToBlocker: prevUpgrade?.upgradedToBlocker ?? false,
           });
         }
       }
     }
   }
 
-  return { inline, upgrades, suppressed };
+  return { inline, upgrades: [...upgradesByCommentId.values()], suppressed };
 }
 
 /**

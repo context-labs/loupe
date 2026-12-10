@@ -4132,6 +4132,99 @@ process.exit(2);
       expect(attempts).toBe(4);
     });
 
+    it("never retries permanent quota, billing, auth, or not-found errors and fails over to fallbackModels on turn 1", async () => {
+      const workdir = makeTempDir("loupe-pi-perm-failover-");
+      const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+        env: { ANTHROPIC_API_KEY: "sk-test" },
+      }).model;
+
+      const permanentErrors = [
+        "HTTP 401 Unauthorized: invalid_api_key",
+        "HTTP 402 Payment Required",
+        "HTTP 403 Forbidden: permission_denied",
+        "HTTP 404 model_not_found",
+        "429 insufficient_quota: You exceeded your current quota, check your billing details",
+        "429 RESOURCE_EXHAUSTED: quota_exceeded for project",
+        "not_found: requested model is unavailable",
+      ];
+      for (const msg of permanentErrors) {
+        expect(
+          isRetryableTurnError(
+            makeAssistantMessage(sampleModel, [], "error", msg),
+          ),
+        ).toBe(false);
+      }
+
+      const transientErrors = [
+        "429 rate_limit_exceeded: try again shortly",
+        "RESOURCE_EXHAUSTED: please retry",
+        "HTTP 502 Bad Gateway",
+        "HTTP 503 ServiceUnavailableError",
+        "HTTP 504 Gateway Timeout",
+        "UNAVAILABLE: backend overloaded",
+        "read ECONNRESET",
+        "connect ETIMEDOUT",
+      ];
+      for (const msg of transientErrors) {
+        expect(
+          isRetryableTurnError(
+            makeAssistantMessage(sampleModel, [], "error", msg),
+          ),
+        ).toBe(true);
+      }
+
+      // Live loop: primary fails with 429 insufficient_quota -> fails over immediately on turn 1 (1 primary call, 0 retries).
+      const calledModels: string[] = [];
+      const streamFn: StreamFn = (model) => {
+        calledModels.push(model.id);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (calledModels.length === 1) {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "429 insufficient_quota: check your plan and billing details",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "handled by fallback on turn 1" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const resolved: string[] = [];
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+        maxTurnRetries: 3,
+        fallbackModels: ["openai/gpt-5.4"],
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test",
+            OPENAI_API_KEY: "sk-openai-test",
+          },
+          onResolvedModel: (m) => resolved.push(m),
+        }),
+      );
+
+      expect(res).toBe("handled by fallback on turn 1");
+      expect(calledModels).toHaveLength(2);
+      expect(calledModels[0]).toBe("claude-opus-4-6");
+      expect(calledModels[1]).toBe("gpt-5.4");
+      expect(resolved[resolved.length - 1]).toBe("openai/gpt-5.4");
+    });
+
     it("invokes onResolvedModel on initial selection and fallback switch and logs aggregated pi session usage", async () => {
       const workdir = makeTempDir("loupe-pi-resolved-usage-");
       writeFileSync(join(workdir, "file.ts"), "export const v = 1;\n");

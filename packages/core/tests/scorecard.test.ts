@@ -1673,13 +1673,15 @@ describe("harvestPullRequestOutcomes", () => {
     expect(prs[0]?.findings[1]?.verifiedBy).toBeUndefined();
 
     const report = buildScorecard(prs);
-    expect(report.byModel["kimi-k3.1-pro"]?.totalFindings).toBe(2);
-    expect(report.byModel["kimi-k3.1-pro"]?.fixed).toBe(1);
-    expect(report.byModel["kimi-k3.1-pro"]?.dismissed).toBe(1);
-    expect(report.byModel["kimi-k3.1-pro"]?.precision).toBeCloseTo(0.5);
-    expect(report.byModel["gemini-4-neon"]?.totalFindings).toBe(1);
-    expect(report.byModel["gemini-4-neon"]?.fixed).toBe(1);
-    expect(report.byModel["gemini-4-neon"]?.precision).toBe(1);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.totalFindings).toBe(2);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.fixed).toBe(1);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.dismissed).toBe(1);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.precision).toBeCloseTo(
+      0.5,
+    );
+    expect(report.byModel["google/gemini-4-neon"]?.totalFindings).toBe(1);
+    expect(report.byModel["google/gemini-4-neon"]?.fixed).toBe(1);
+    expect(report.byModel["google/gemini-4-neon"]?.precision).toBe(1);
 
     const md = renderScorecardMarkdown(report);
     expect(md).toContain("### Precision by model");
@@ -1781,22 +1783,22 @@ describe("v0.26.0 model attribution scorecard parsing and rendering", () => {
     ]);
 
     expect(Object.keys(multiModelReport.byModel)).toEqual([
-      "kimi-k3.1-pro",
-      "gemini-4-neon",
-      "gpt-5.6-luna",
+      "moonshotai/kimi-k3.1-pro",
+      "google/gemini-4-neon",
+      "openai/gpt-5.6-luna",
     ]);
-    expect(multiModelReport.byModel["kimi-k3.1-pro"]).toMatchObject({
+    expect(multiModelReport.byModel["moonshotai/kimi-k3.1-pro"]).toMatchObject({
       totalFindings: 2,
       fixed: 1,
       dismissed: 1,
     });
-    expect(multiModelReport.byModel["gemini-4-neon"]).toMatchObject({
+    expect(multiModelReport.byModel["google/gemini-4-neon"]).toMatchObject({
       totalFindings: 1,
       fixed: 1,
       dismissed: 0,
       precision: 1,
     });
-    expect(multiModelReport.byModel["gpt-5.6-luna"]).toMatchObject({
+    expect(multiModelReport.byModel["openai/gpt-5.6-luna"]).toMatchObject({
       totalFindings: 1,
       fixed: 1,
       precision: 1,
@@ -1814,5 +1816,50 @@ describe("v0.26.0 model attribution scorecard parsing and rendering", () => {
       "| `gemini-4-neon` | 1 | 1 | 0 | 0 | 0 | 100.0% (1/1) | 100.0% (1/1) |",
     );
     expect(md).not.toContain("\u2014");
+  });
+
+  it("keeps distinct providers with the same short model name separate in byModel and disambiguates markdown display", () => {
+    const report = buildScorecard([
+      makePr({
+        number: 32,
+        findings: [
+          makeFinding({
+            outcome: "fixed",
+            models: ["litellm:provider-a/shared"],
+          }),
+          makeFinding({
+            outcome: "dismissed",
+            models: ["inference:provider-b/shared"],
+          }),
+          makeFinding({
+            outcome: "fixed",
+            models: ["google/gemini-4-neon"],
+          }),
+        ],
+      }),
+    ]);
+
+    expect(report.byModel["provider-a/shared"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 1,
+      dismissed: 0,
+      precision: 1,
+    });
+    expect(report.byModel["provider-b/shared"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 0,
+      dismissed: 1,
+      precision: 0,
+    });
+    expect(report.byModel["google/gemini-4-neon"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 1,
+      precision: 1,
+    });
+
+    const md = renderScorecardMarkdown(report);
+    expect(md).toContain("| `provider-a/shared` |");
+    expect(md).toContain("| `provider-b/shared` |");
+    expect(md).toContain("| `gemini-4-neon` |");
   });
 });
