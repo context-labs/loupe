@@ -2620,4 +2620,130 @@ describe("streaming upgrade model and consensus threading", () => {
       expect(testsOutcome.result.requestedChanges).toBe(false);
     }
   });
+
+  it("re-plans serial batch wave upgrades against live dedup state so a peer warning enrichment never erases an accepted blocker escalation", async () => {
+    reset();
+    mockPullTitle = "feat: live batch wave upgrade merge";
+    const sha = "b".repeat(40);
+    publishBodyScript = {
+      alpha: `### alpha · 🔴 1 · 🟡 1 · 1 file\n\nSummary.\n\n<!-- loupe:row:{"verdict":"🔴 1 · 🟡 1","scope":"1 file","takeaway":"Summary.","sha":"${sha}","blockers":1,"warnings":1,"nits":0,"clean":false,"findings":[{"path":"svc/billing.ts","line":10,"severity":"blocker","title":"Missing idempotency key","url":"https://github.com/acme/app/pull/7#discussion_r1100"},{"path":"svc/billing.ts","line":60,"severity":"warning","title":"Unhandled webhook timeout","url":"https://github.com/acme/app/pull/7#discussion_r1101"}]} -->`,
+      beta: `### beta · ✅ No issues · 1 file\n\nSummary.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"1 file","takeaway":"Summary.","sha":"${sha}","blockers":0,"warnings":0,"nits":0,"clean":true} -->`,
+      gamma: `### gamma · ✅ No issues · 1 file\n\nSummary.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"1 file","takeaway":"Summary.","sha":"${sha}","blockers":0,"warnings":0,"nits":0,"clean":true} -->`,
+    };
+    findingsScript = {
+      alpha: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "blocker",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+          model: "openai/model-alpha",
+        },
+        {
+          ...f(
+            "svc/billing.ts",
+            60,
+            "warning",
+            "Unhandled timeout exception during webhook dispatch.",
+          ),
+          title: "Unhandled webhook timeout",
+          model: "openai/model-alpha",
+        },
+      ],
+      beta: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "warning",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+          model: "anthropic/model-beta",
+        },
+        {
+          ...f(
+            "svc/billing.ts",
+            60,
+            "blocker",
+            "Unhandled timeout exception during webhook dispatch.",
+          ),
+          title: "Unhandled webhook timeout",
+          model: "anthropic/model-beta",
+        },
+      ],
+      gamma: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "warning",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+          model: "google/model-gamma",
+        },
+        {
+          ...f(
+            "svc/billing.ts",
+            60,
+            "warning",
+            "Unhandled timeout exception during webhook dispatch.",
+          ),
+          title: "Unhandled webhook timeout",
+          model: "google/model-gamma",
+          proof: {
+            command: "bun test webhook",
+            output: "FAIL unhandled timeout",
+          },
+          suggestion: "await withTimeout(sendWebhook());",
+        },
+      ],
+    };
+
+    const cfgPath = writeConfig([
+      { name: "alpha" },
+      { name: "beta" },
+      { name: "gamma" },
+    ]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      streamingPublication: false,
+    };
+
+    const outcomes = await runReviews(cfg, logger as any);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    // Wave 2 runs beta (warning -> blocker) then gamma (enriches beta's live blocker with proof + suggestion + consensus).
+    const line60Edits = mockUpdateReviewComment.mock.calls.filter(
+      (call) => (call as unknown[])[2] === 1101,
+    );
+    expect(line60Edits).toHaveLength(2);
+    const rawFinalEditBody = (line60Edits[1] as unknown[] | undefined)?.[3];
+    const finalEditBody =
+      typeof rawFinalEditBody === "string" ? rawFinalEditBody : "";
+    expect(finalEditBody).toContain("**Blocker**");
+    expect(finalEditBody).not.toContain("**Warning**");
+    expect(finalEditBody).toContain("`beta`");
+    expect(finalEditBody).toContain("<!-- loupe:alpha sha=");
+    expect(finalEditBody).toContain("FAIL unhandled timeout");
+    expect(finalEditBody).toContain("await withTimeout(sendWebhook());");
+
+    const finalSummary = summaryCalls[summaryCalls.length - 1] ?? "";
+    expect(finalSummary).toContain("## 🔍 Loupe review · 🔴 2 blockers");
+    expect(finalSummary).toContain("### alpha · 🔴 2 · 1 file");
+    expect(finalSummary).not.toContain("### alpha · 🔴 1 · 🟡 1 · 1 file");
+
+    const alphaOutcome = outcomes.find((o) => o.name === "alpha");
+    expect(alphaOutcome?.ok).toBe(true);
+    if (alphaOutcome?.ok) {
+      const line60 = alphaOutcome.result.inline.find((x) => x.line === 60);
+      expect(line60?.severity).toBe("blocker");
+      expect(line60?.proof?.output).toBe("FAIL unhandled timeout");
+      expect(line60?.suggestion).toBe("await withTimeout(sendWebhook());");
+      expect(alphaOutcome.result.requestedChanges).toBe(true);
+    }
+  });
 });

@@ -2319,6 +2319,8 @@ export async function runReviews(
             readonly inline: readonly Finding[];
             readonly upgrades: readonly StreamingUpgradeAction[];
             readonly suppressed: number;
+            readonly suppressedCandidates: readonly Finding[];
+            readonly candidateFingerprints: ReadonlyMap<Finding, string>;
             readonly candidateToOriginal: ReadonlyMap<Finding, Finding>;
           }
         >();
@@ -2359,10 +2361,16 @@ export async function runReviews(
                 ? candidateFingerprints
                 : undefined,
             );
+            const planInlineSet = new Set(plan.inline);
+            const suppressedCandidates = dedupCandidates.filter(
+              (c) => !planInlineSet.has(c),
+            );
             afterPublished.set(p.label, {
               inline: plan.inline.map((f) => candidateToOriginal.get(f) ?? f),
               upgrades: plan.upgrades,
               suppressed: plan.suppressed,
+              suppressedCandidates,
+              candidateFingerprints,
               candidateToOriginal,
             });
           } else {
@@ -2370,6 +2378,8 @@ export async function runReviews(
               inline: producedReview.inline,
               upgrades: [],
               suppressed: 0,
+              suppressedCandidates: [],
+              candidateFingerprints: new Map<Finding, string>(),
               candidateToOriginal,
             });
           }
@@ -2450,7 +2460,25 @@ export async function runReviews(
           const baseSuppressed = cyclicFallback
             ? (priorPlan?.suppressed ?? 0)
             : (fullPlan?.suppressed ?? 0);
-          const upgrades = priorPlan?.upgrades ?? [];
+          const suppressedCandidates = priorPlan?.suppressedCandidates ?? [];
+          const candidateFingerprints =
+            priorPlan?.candidateFingerprints ?? new Map<Finding, string>();
+          // Re-plan upgrades against live batchDedupState right before applying
+          // so an earlier reviewer's in-place upgrade in the same serial wave
+          // is never overwritten by a stale pre-wave snapshot.
+          const upgrades =
+            suppressedCandidates.length > 0 &&
+            batchDedupState.entries.length > 0
+              ? planStreamingDedup(
+                  suppressedCandidates,
+                  p.label,
+                  batchDedupState.entries,
+                  undefined,
+                  candidateFingerprints.size > 0
+                    ? candidateFingerprints
+                    : undefined,
+                ).upgrades
+              : (priorPlan?.upgrades ?? []);
           const candidateToOriginal =
             priorPlan?.candidateToOriginal ?? new Map<Finding, Finding>();
 
@@ -2513,6 +2541,33 @@ export async function runReviews(
               restoreBatchFailedUpgrade(upgrade);
               continue;
             }
+            const liveIdx = batchDedupState.entries.findIndex(
+              (entry) =>
+                entry === upgrade.existing ||
+                (upgrade.existing.commentId !== undefined &&
+                  entry.commentId === upgrade.existing.commentId),
+            );
+            const liveEntry =
+              liveIdx >= 0 ? batchDedupState.entries[liveIdx] : undefined;
+            if (
+              liveEntry &&
+              severityRank(upgrade.upgraded.severity) >
+                severityRank(liveEntry.finding.severity)
+            ) {
+              logger.warn(
+                "Skipping stale batch upgrade that would lower finding severity",
+                {
+                  reviewer: p.label,
+                  commentId: upgrade.existing.commentId,
+                  currentSeverity: liveEntry.finding.severity,
+                  candidateSeverity: upgrade.upgraded.severity,
+                },
+              );
+              continue;
+            }
+            const liveOwnerSlot = liveEntry
+              ? batchOutcomeSlots.get(liveEntry.ownerSlotIndex)
+              : undefined;
             const upgradeModel =
               upgrade.upgraded.model ??
               (upgrade.reviewer === p.label
@@ -2521,7 +2576,10 @@ export async function runReviews(
             const upgradedBody = formatInlineComment(
               upgrade.upgraded,
               upgrade.reviewer,
-              makeMarker(upgrade.existing.reviewer, producedReview.headSha),
+              makeMarker(
+                liveOwnerSlot?.name ?? upgrade.existing.reviewer,
+                producedReview.headSha,
+              ),
               {
                 ref,
                 headSha: producedReview.headSha,
