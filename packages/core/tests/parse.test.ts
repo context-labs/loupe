@@ -242,4 +242,22 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
       extractLastJsonObject('stray } and " quote then {"a":1} then {"b":2}'),
     ).toBe('{"b":2}');
   });
+
+  it("extracts valid JSON objects after a stray quoted opening brace in leading prose without descending into nested objects", () => {
+    const quotedBraceProse =
+      'The parser saw the "{" token earlier in stdout.\n{"summary":"ok","findings":[]}';
+    expect(extractLastJsonObject(quotedBraceProse)).toBe(
+      '{"summary":"ok","findings":[]}',
+    );
+    const parsed = parseReviewOutput(quotedBraceProse);
+    expect(parsed.review.summary).toBe("ok");
+    expect(parsed.review.findings).toEqual([]);
+
+    // Without a predicate, returns the outermost valid object, not an inner child object.
+    const nestedAfterQuotedBrace =
+      'Note the "{" character before output:\n{"outer":{"inner":1}}';
+    expect(extractLastJsonObject(nestedAfterQuotedBrace)).toBe(
+      '{"outer":{"inner":1}}',
+    );
+  });
 });

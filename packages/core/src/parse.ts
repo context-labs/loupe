@@ -361,34 +361,115 @@ function scanJsonObjects(text: string): {
 }
 
 /**
+ * Find the matching closing `}` for an opening `{` at `start`, tracking JSON
+ * string literals and escape sequences from `start`. Returns `-1` when
+ * unclosed or when `maxChars` is exceeded.
+ */
+function findBalancedJsonEnd(
+  text: string,
+  start: number,
+  maxChars: number,
+): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  const limit = Math.min(text.length, start + maxChars);
+  for (let i = start; i < limit; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    } else if (ch === '"') {
+      inString = true;
+    }
+  }
+  return -1;
+}
+
+const MAX_FALLBACK_SCAN_CHARS = 2_000_000;
+
+/**
  * Scan for top-level `{...}` spans and return the last valid JSON object
  * (optionally matching `predicate`). Testing from last to first prevents
  * trailing prose braces (e.g. `{note}`) from hijacking valid JSON output.
+ * When leading prose contains a quoted or stray `{` (such as `the "{" token`)
+ * that prevents the fast top-level scan from closing on the real JSON object,
+ * falls back to a bounded left-to-right candidate scan that skips non-JSON `{`
+ * tokens without descending into inner nested objects of matched spans.
  */
 export function extractLastJsonObject(
   text: string,
   predicate?: (parsed: unknown) => boolean,
 ): string | undefined {
-  const { spans } = scanJsonObjects(text);
-  if (spans.length === 0) return undefined;
-  for (let i = spans.length - 1; i >= 0; i--) {
-    const span = spans[i];
-    if (!span) continue;
+  const matches = (candidate: string): boolean => {
     try {
-      const parsed: unknown = parseLenient(span);
+      const parsed: unknown = parseLenient(candidate);
       if (
         typeof parsed !== "object" ||
         parsed === null ||
         Array.isArray(parsed)
       ) {
-        continue;
+        return false;
       }
-      if (!predicate || predicate(parsed)) {
-        return span;
-      }
+      return !predicate || predicate(parsed);
     } catch {
-      continue;
+      return false;
+    }
+  };
+
+  const { spans } = scanJsonObjects(text);
+  for (let i = spans.length - 1; i >= 0; i--) {
+    const span = spans[i];
+    if (span && matches(span)) {
+      return span;
     }
   }
+
+  let pos = 0;
+  let remainingBudget = MAX_FALLBACK_SCAN_CHARS;
+  let lastMatch: string | undefined;
+  while (pos < text.length && remainingBudget > 0) {
+    const start = text.indexOf("{", pos);
+    if (start === -1) break;
+    // Skip `{` not plausibly starting a JSON object (whitespace then `"`, `}`,
+    // or lenient key identifier character) to keep adversarial inputs fast.
+    let probe = start + 1;
+    while (probe < text.length && /\s/.test(text[probe] ?? "")) probe++;
+    const nextCh = text[probe];
+    if (
+      nextCh === undefined ||
+      (nextCh !== '"' &&
+        nextCh !== "}" &&
+        nextCh !== "'" &&
+        !/[A-Za-z0-9_$]/.test(nextCh))
+    ) {
+      pos = start + 1;
+      continue;
+    }
+    const end = findBalancedJsonEnd(text, start, remainingBudget);
+    const scanned =
+      end === -1
+        ? Math.min(text.length - start, remainingBudget)
+        : end - start + 1;
+    remainingBudget -= scanned;
+    if (end !== -1) {
+      const candidate = text.slice(start, end + 1);
+      if (matches(candidate)) {
+        lastMatch = candidate;
+        pos = end + 1;
+        continue;
+      }
+    }
+    pos = start + 1;
+  }
+  if (lastMatch !== undefined) return lastMatch;
   return predicate ? undefined : spans[spans.length - 1];
 }

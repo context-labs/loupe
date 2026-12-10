@@ -13,19 +13,24 @@ import type { Harness, WhipConfig } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import { z } from "zod";
 
-import { dedupeFindings, findDuplicateEnsembleLeg } from "./ensemble";
+import {
+  dedupeFindings,
+  findDuplicateEnsembleLeg,
+  isStrictDuplicateFinding,
+} from "./ensemble";
 import type { LocalReviewRequest, ReviewResult, ReviewRunCache } from "./index";
 import { parseUnifiedDiff, type LocalDiffContext } from "./local";
 import { resolveWithin } from "./paths";
 import type { ReasoningEffort } from "./prompt";
 import type { FindingOutcomeKind, ReplayDatasetEntry } from "./scorecard";
-import type {
-  EnsembleLegSpec,
-  EnsembleModelInput,
-  Finding,
-  HarnessName,
-  Profile,
-  Severity,
+import {
+  severityRank,
+  type EnsembleLegSpec,
+  type EnsembleModelInput,
+  type Finding,
+  type HarnessName,
+  type Profile,
+  type Severity,
 } from "./types";
 
 const DEFAULT_LINE_TOLERANCE = 15;
@@ -1579,9 +1584,7 @@ function loadEvalReviewersFromConfig(
 
     return {
       name: r.name,
-      ...((r.harness ?? cfg.harness) !== undefined
-        ? { harness: r.harness ?? cfg.harness }
-        : {}),
+      ...(r.harness !== undefined ? { harness: r.harness } : {}),
       ...(guidance !== undefined ? { guidance } : {}),
       ...(r.include ? { include: r.include } : {}),
       ...(r.exclude ? { exclude: r.exclude } : {}),
@@ -1982,16 +1985,44 @@ async function runSingleReplayCase(
       });
     }
 
-    const dedupedByReviewer =
-      perReviewerFindings.length > 1
+    const stampReviewer = Boolean(opts.configPath || opts.reviewerFilter);
+    const dedupeWithinReviewer = (
+      findings: readonly Finding[],
+    ): readonly Finding[] => {
+      const kept: Finding[] = [];
+      for (const f of findings) {
+        const matchIdx = kept.findIndex((existing) =>
+          isStrictDuplicateFinding(existing, f),
+        );
+        if (matchIdx === -1) {
+          kept.push(f);
+        } else {
+          const existing = kept[matchIdx];
+          if (
+            existing &&
+            (severityRank(f.severity) < severityRank(existing.severity) ||
+              (severityRank(f.severity) === severityRank(existing.severity) &&
+                f.body.length > existing.body.length))
+          ) {
+            kept[matchIdx] = f;
+          }
+        }
+      }
+      return kept;
+    };
+    const dedupedByReviewer = stampReviewer
+      ? perReviewerFindings.map((r) => ({
+          reviewer: r.reviewer,
+          inline: dedupeWithinReviewer(r.findings),
+          suppressed: 0,
+        }))
+      : perReviewerFindings.length > 1
         ? dedupeFindings(perReviewerFindings)
         : perReviewerFindings.map((r) => ({
             reviewer: r.reviewer,
             inline: r.findings,
             suppressed: 0,
           }));
-
-    const stampReviewer = Boolean(opts.configPath || opts.reviewerFilter);
     const predicted: PredictedEvalFinding[] = [];
     for (const entry of dedupedByReviewer) {
       for (const finding of entry.inline) {

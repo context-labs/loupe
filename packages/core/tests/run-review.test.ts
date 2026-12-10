@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -98,6 +100,10 @@ type FakeGitHub = {
    * per-reviewer fail-open path: a transient error posts rather than dropping
    * a completed review. */
   failPublishCheck?: boolean;
+  /** Optional custom head SHA (defaults to SHA_B). */
+  headSha?: string;
+  /** Optional custom PR files list (defaults to prFiles). */
+  files?: ReadonlyArray<{ readonly filename: string; readonly patch?: string }>;
 };
 
 function fakeOctokit(gh: FakeGitHub) {
@@ -176,10 +182,11 @@ function fakeOctokit(gh: FakeGitHub) {
         if (pullsGetCalls === 3 && gh.failPublishCheck) {
           throw new Error("transient publish-check failure");
         }
+        const effectiveHeadSha = gh.headSha ?? SHA_B;
         if (pullsGetCalls > 1 && gh.closedAs) {
           // A moved head is an open PR whose head differs from the reviewed
           // SHA; closed/merged are closed. checkPublishable checks merged,
-          // then closed, then head — so "moved" must stay open to reach that.
+          // then closed, then head, so "moved" must stay open to reach that.
           if (gh.closedAs === "moved") {
             return {
               data: {
@@ -193,12 +200,16 @@ function fakeOctokit(gh: FakeGitHub) {
             data: {
               merged: gh.closedAs === "merged",
               state: gh.closedAs === "open" ? "open" : "closed",
-              head: { sha: SHA_B },
+              head: { sha: effectiveHeadSha },
             },
           };
         }
         return {
-          data: { title: "Change A and B", body: "desc", head: { sha: SHA_B } },
+          data: {
+            title: "Change A and B",
+            body: "desc",
+            head: { sha: effectiveHeadSha },
+          },
         };
       }),
       listFiles: vi.fn(),
@@ -241,7 +252,7 @@ function fakeOctokit(gh: FakeGitHub) {
       }),
     },
     paginate: vi.fn(async (method: unknown) => {
-      if (method === api.pulls.listFiles) return prFiles;
+      if (method === api.pulls.listFiles) return gh.files ?? prFiles;
       if (method === api.issues.listComments) {
         if (gh.listCommentsError) {
           const err = gh.listCommentsError;
@@ -3532,5 +3543,295 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(diffExistedDuringVerify).toBe(true);
     // Cleaned up by finally block after produceReview finishes.
     expect(capturedDiffPath && existsSync(capturedDiffPath)).toBe(false);
+  });
+
+  it("keeps distinct adjacent verified minority blockers and upgrades severity when matching a confirmed warning", async () => {
+    const patch41 =
+      "@@ -40,4 +40,5 @@\n line40\n+const a = loadTenant(id);\n+const b = writeRecord(a);\n line43";
+    const makeApi = () =>
+      fakeOctokit({
+        files: [{ filename: "svc/b.ts", patch: patch41 }],
+      });
+
+    // Case A: distinct issues on adjacent lines 41 (confirmed warning) and 42 (verified minority blocker).
+    const harnessDistinct: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return verifyAll(1);
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            {
+              path: "svc/b.ts",
+              line: 41,
+              severity: "warning",
+              title: "Stale cache key on tenant lookup",
+              body: "loadTenant reads from a shared map without cache invalidation on role change.",
+            },
+            {
+              path: "svc/b.ts",
+              line: 42,
+              severity: "blocker",
+              title: "SQL injection in writeRecord",
+              body: "writeRecord interpolates raw user input into SQL statement without parameter binding.",
+            },
+          ]);
+        }
+        return reviewJson([
+          {
+            path: "svc/b.ts",
+            line: 41,
+            severity: "warning",
+            title: "Stale cache key on tenant lookup",
+            body: "loadTenant reads from a shared map without cache invalidation on role change.",
+          },
+        ]);
+      },
+    };
+
+    const distinctRes = await runReview(
+      request(makeApi(), harnessDistinct, checkout(), {
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      }),
+    );
+    expect(distinctRes.inline).toHaveLength(2);
+    expect(distinctRes.inline.map((f) => f.severity)).toEqual([
+      "warning",
+      "blocker",
+    ]);
+    expect(distinctRes.requestedChanges).toBe(true);
+    expect(distinctRes.diagnostics.minorityDeduped).toBeUndefined();
+
+    // Case B: non-transitive ensemble anchor at line 36 + majority rep at line 41 (warning),
+    // while a 3rd model raises a matching minority blocker on line 42 (7 lines from anchor 36
+    // so it lands in uncertain, then passes minority verification and matches inline line 41 at
+    // similarity >= 0.45 within 3 lines -> upgrades the inline finding to blocker!).
+    const patch35To43 = [
+      "@@ -35,9 +35,9 @@",
+      " line35",
+      "+const ctx = initTenant(id);",
+      " line37",
+      " line38",
+      " line39",
+      " line40",
+      "+const a = loadTenant(id);",
+      "+const b = writeRecord(a);",
+      " line43",
+    ].join("\n");
+    const harnessMatching: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return verifyAll(1);
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            {
+              path: "svc/b.ts",
+              line: 36,
+              severity: "warning",
+              title: "Tenant ownership check omitted",
+              body: "Handler fetches account records without verifying caller tenant ownership before returning account data.",
+            },
+          ]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([
+            {
+              path: "svc/b.ts",
+              line: 41,
+              severity: "warning",
+              title: "Tenant ownership check omitted",
+              body: "Handler fetches account records without verifying caller tenant ownership before returning account data to the HTTP caller.",
+            },
+          ]);
+        }
+        // 3rd model raises a minority blocker at line 42 (6 lines from anchor 36, different title,
+        // no shared backticked IDs -> stays in uncertain, then verified minority matches rep on line 41!).
+        return reviewJson([
+          {
+            path: "svc/b.ts",
+            line: 42,
+            severity: "blocker",
+            title: "Cross-account read vulnerability",
+            body: "Handler fetches account records without verifying caller tenant ownership before returning account data to the HTTP caller immediately.",
+          },
+        ]);
+      },
+    };
+
+    const matchingRes = await runReview(
+      request(
+        fakeOctokit({
+          files: [{ filename: "svc/b.ts", patch: patch35To43 }],
+        }),
+        harnessMatching,
+        checkout(),
+        {
+          ensembleModels: [
+            "openai/gpt-5.4",
+            "anthropic/claude-opus-4-6",
+            "google/gemini-3.1-pro",
+          ],
+        },
+      ),
+    );
+    expect(matchingRes.inline).toHaveLength(1);
+    expect(matchingRes.inline[0]?.severity).toBe("blocker");
+    expect(matchingRes.requestedChanges).toBe(true);
+    expect(matchingRes.diagnostics.minorityDeduped).toBe(1);
+  });
+
+  it("refreshes resolved threads at publish time on direct runReview so mid-review human dismissals are honored", async () => {
+    const api = fakeOctokit({});
+    let resolvedLookupCount = 0;
+    const origGraphql = api.graphql.getMockImplementation();
+    api.graphql.mockImplementation(
+      async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("query LoupeReviewThreads")) {
+          resolvedLookupCount++;
+          // First call (pre-review in produceReview): no resolved threads yet.
+          // Second call (publish-time refresh in publishReviewDetailed): human resolved the finding mid-review!
+          if (resolvedLookupCount >= 2) {
+            return {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: "t-mid-review",
+                        isResolved: true,
+                        isOutdated: false,
+                        viewerCanResolve: true,
+                        path: "svc/a.ts",
+                        line: 2,
+                        originalLine: 2,
+                        resolvedBy: { login: "alice" },
+                        comments: {
+                          nodes: [
+                            {
+                              databaseId: 777,
+                              author: { login: "bot" },
+                              authorAssociation: "COLLABORATOR",
+                              body: `🔴 **Blocker** · \`code\`\n\nMid-review dismissed blocker on selectThing.\n\n<!-- loupe:code sha=${SHA_A} -->`,
+                              url: "https://example.test/mid-review",
+                              replyTo: null,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            };
+          }
+        }
+        return origGraphql ? origGraphql(query, vars) : {};
+      },
+    );
+
+    const { harness } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Mid-review dismissed blocker on selectThing.",
+        },
+      ]),
+      verify: verifyAll(1),
+    });
+
+    const result = await runReview(request(api, harness, checkout()));
+    expect(resolvedLookupCount).toBeGreaterThanOrEqual(2);
+    expect(result.inlineCount).toBe(0);
+    expect(result.inline).toEqual([]);
+    expect(result.requestedChanges).toBe(false);
+    expect(result.diagnostics.dismissedDropped).toBe(1);
+    expect(api.pulls.createReview).not.toHaveBeenCalled();
+  });
+
+  it("fetches missing headSha via refs/pull/<N>/head fallbackRef when computing incremental delta diff", async () => {
+    const bare = mkdtempSync(join(tmpdir(), "loupe-pr-ref-bare-"));
+    const seed = mkdtempSync(join(tmpdir(), "loupe-pr-ref-seed-"));
+    const clone = mkdtempSync(join(tmpdir(), "loupe-pr-ref-clone-"));
+    const runG = (cwd: string, args: string[]): string => {
+      const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+      return r.stdout.trim();
+    };
+    try {
+      runG(bare, ["init", "--bare", "-b", "main"]);
+      // Disallow raw SHA fetch so ONLY the refs/pull/7/head fallbackRef can fetch headSha.
+      runG(bare, ["config", "uploadpack.allowAnySHA1InWant", "false"]);
+      runG(bare, ["config", "uploadpack.allowTipSHA1InWant", "false"]);
+      runG(bare, ["config", "uploadpack.allowReachableSHA1InWant", "false"]);
+
+      runG(seed, ["init", "-b", "main"]);
+      runG(seed, ["config", "user.email", "test@example.com"]);
+      runG(seed, ["config", "user.name", "Test"]);
+      mkdirSync(join(seed, "svc"), { recursive: true });
+      writeFileSync(join(seed, "svc/a.ts"), "export const a = 1;\n");
+      runG(seed, ["add", "."]);
+      runG(seed, ["commit", "-m", "prior"]);
+      const priorSha = runG(seed, ["rev-parse", "HEAD"]);
+      runG(seed, ["remote", "add", "origin", bare]);
+      runG(seed, ["push", "origin", "main"]);
+
+      // Clone only `main` (has priorSha, lacks headSha).
+      runG(clone, ["clone", "--depth=1", "--no-local", `file://${bare}`, "."]);
+
+      // Push a new PR head ONLY to refs/pull/7/head (not on main).
+      writeFileSync(
+        join(seed, "svc/a.ts"),
+        "export const a = 1;\nexport const deltaMarker = 42;\n",
+      );
+      runG(seed, ["add", "."]);
+      runG(seed, ["commit", "-m", "pr head"]);
+      const headSha = runG(seed, ["rev-parse", "HEAD"]);
+      runG(seed, ["push", "origin", `HEAD:refs/pull/7/head`]);
+
+      // Confirm headSha is not present in clone before produceReview runs.
+      expect(
+        spawnSync("git", ["cat-file", "-e", `${headSha}^{commit}`], {
+          cwd: clone,
+        }).status,
+      ).not.toBe(0);
+
+      let capturedPrompt = "";
+      const api = fakeOctokit({
+        headSha,
+        priorSummarySha: priorSha,
+        compare: ["svc/a.ts"],
+      });
+      const harness: Harness = {
+        name: "whip",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          capturedPrompt = ctx.userPrompt;
+          return reviewJson([]);
+        },
+      };
+
+      await produceReview(request(api, harness, clone, { verify: false }));
+      expect(capturedPrompt).toContain("Changes since prior review");
+      expect(capturedPrompt).toContain("deltaMarker = 42");
+    } finally {
+      rmSync(bare, { recursive: true, force: true });
+      rmSync(seed, { recursive: true, force: true });
+      rmSync(clone, { recursive: true, force: true });
+    }
   });
 });

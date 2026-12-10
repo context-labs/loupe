@@ -61,10 +61,12 @@ import {
 } from "./formal";
 import {
   bodySimilarity,
+  DEDUPE_TIGHT_PROXIMITY,
   dedupeNotes,
-  findingsDedupeMatch,
   formatModelDisplay,
   formatModelList,
+  isStrictDuplicateFinding,
+  mergeConsensus,
   mergeEnsemble,
   modelFamily,
   normalizeModelId,
@@ -611,8 +613,13 @@ function computeIncrementalDeltaDiff(
     return undefined;
   }
   if (
-    !ensureGitCommit(workdir, priorSha, opts) ||
-    !ensureGitCommit(workdir, headSha, opts)
+    !ensureGitCommit(workdir, priorSha, { token: opts?.token }) ||
+    !ensureGitCommit(workdir, headSha, {
+      token: opts?.token,
+      ...(opts?.pullNumber
+        ? { fallbackRef: `refs/pull/${opts.pullNumber}/head` }
+        : {}),
+    })
   ) {
     return undefined;
   }
@@ -1353,13 +1360,13 @@ async function publishReviewDetailed(
     rawInline.length > 0 ||
     produced.dropped.length > 0 ||
     produced.uncertain.length > 0;
-  const knownResolved = opts?.prefetchedResolved ?? produced.resolvedThreads;
   const resolved =
-    knownResolved !== undefined
-      ? knownResolved
+    opts?.prefetchedResolved !== undefined
+      ? opts.prefetchedResolved
       : needsLookup
-        ? await resolveDismissedThreads(octokit, ref, logger)
-        : undefined;
+        ? ((await resolveDismissedThreads(octokit, ref, logger)) ??
+          produced.resolvedThreads)
+        : produced.resolvedThreads;
   const fileCache = new Map<string, string | undefined>();
   const dismissalCtx = {
     ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
@@ -3334,9 +3341,51 @@ async function produceReviewCore(input: {
     // positive verdict (`real: true` from a valid verification pass), never on
     // failed/invalid/skipped/missing verdicts. Explicitly refuted minority
     // findings (`real: false`) are dropped from `uncertain` too.
+    let totalMinorityDeduped = 0;
     if (minorityOutcomes) {
       const promoted: Finding[] = [];
+      const mergedInline = [...inline];
       const removedFromUncertain = new Set<number>();
+
+      const mergePromotedIntoExisting = (
+        existing: Finding,
+        candidate: Finding,
+      ): Finding => {
+        const mergedConsensus = mergeConsensus([existing, candidate]);
+        const upgradeSeverity =
+          severityRank(candidate.severity) < severityRank(existing.severity);
+        const adoptSuggestion =
+          existing.suggestion === undefined &&
+          candidate.suggestion !== undefined &&
+          candidate.path === existing.path &&
+          candidate.line === existing.line &&
+          (existing.startLine === undefined ||
+            candidate.startLine === existing.startLine);
+        return {
+          ...existing,
+          ...(upgradeSeverity ? { severity: candidate.severity } : {}),
+          ...(!existing.title && candidate.title
+            ? { title: candidate.title }
+            : {}),
+          ...(upgradeSeverity
+            ? { verifiedBy: candidate.verifiedBy ?? existing.verifiedBy }
+            : !existing.verifiedBy && candidate.verifiedBy
+              ? { verifiedBy: candidate.verifiedBy }
+              : {}),
+          ...(!existing.proof && candidate.proof
+            ? { proof: candidate.proof }
+            : {}),
+          ...(adoptSuggestion
+            ? {
+                suggestion: candidate.suggestion,
+                ...(candidate.startLine !== undefined
+                  ? { startLine: candidate.startLine }
+                  : {}),
+              }
+            : {}),
+          ...(mergedConsensus ? { consensus: mergedConsensus } : {}),
+        };
+      };
 
       for (const { indices, mv } of minorityOutcomes) {
         verify = mergeVerifyStatus(verify, mv.status);
@@ -3383,16 +3432,43 @@ async function produceReviewCore(input: {
                 verifiedMinority: true,
               },
             };
-            const duplicatesExisting =
-              inline.some((existing) =>
-                findingsDedupeMatch(existing, candidate),
-              ) ||
-              promoted.some((existing) =>
-                findingsDedupeMatch(existing, candidate),
-              );
-            if (!duplicatesExisting) {
-              promoted.push(candidate);
+            const inlineMatchIdx = mergedInline.findIndex((existing) =>
+              isStrictDuplicateFinding(
+                existing,
+                candidate,
+                DEDUPE_TIGHT_PROXIMITY,
+              ),
+            );
+            if (inlineMatchIdx >= 0) {
+              const existing = mergedInline[inlineMatchIdx];
+              if (existing) {
+                mergedInline[inlineMatchIdx] = mergePromotedIntoExisting(
+                  existing,
+                  candidate,
+                );
+              }
+              totalMinorityDeduped++;
+              return;
             }
+            const promotedMatchIdx = promoted.findIndex((existing) =>
+              isStrictDuplicateFinding(
+                existing,
+                candidate,
+                DEDUPE_TIGHT_PROXIMITY,
+              ),
+            );
+            if (promotedMatchIdx >= 0) {
+              const existing = promoted[promotedMatchIdx];
+              if (existing) {
+                promoted[promotedMatchIdx] = mergePromotedIntoExisting(
+                  existing,
+                  candidate,
+                );
+              }
+              totalMinorityDeduped++;
+              return;
+            }
+            promoted.push(candidate);
           } else if (mv.rejectedIds.has(localIdx)) {
             removedFromUncertain.add(uncertainIdx);
             verifyDropped++;
@@ -3400,12 +3476,17 @@ async function produceReviewCore(input: {
         });
       }
 
-      if (promoted.length > 0 || removedFromUncertain.size > 0) {
-        inline = [...inline, ...promoted];
+      if (
+        promoted.length > 0 ||
+        totalMinorityDeduped > 0 ||
+        removedFromUncertain.size > 0
+      ) {
+        inline = [...mergedInline, ...promoted];
         uncertain = uncertain.filter((_, i) => !removedFromUncertain.has(i));
         logger.info("Minority verification complete", {
           candidates: minorityCandidateIndices.length,
           promoted: promoted.length,
+          deduped: totalMinorityDeduped,
           removedFromUncertain: removedFromUncertain.size,
         });
       }
@@ -3441,6 +3522,9 @@ async function produceReviewCore(input: {
       dismissedDropped: preVerifyDismissed,
       ...(typeCheck.status === "ran" ? { typeCheck: "ran" as const } : {}),
       crossReviewerDropped: 0,
+      ...(totalMinorityDeduped > 0
+        ? { minorityDeduped: totalMinorityDeduped }
+        : {}),
       offDiff: dropped.length,
       cappedDropped: 0,
       salvagedFindings: counts.salvagedFindings,

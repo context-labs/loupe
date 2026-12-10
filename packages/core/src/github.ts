@@ -420,6 +420,11 @@ function minimalGitEnv(token?: string): Record<string, string> {
   };
 }
 
+export type EnsureGitCommitOptions = {
+  readonly token?: string;
+  readonly fallbackRef?: string;
+};
+
 /**
  * Ensure `sha` exists in the local git object store at `cwd`, attempting a
  * shallow fetch (`git fetch --no-tags --depth=1 origin <sha>`) using ephemeral
@@ -429,7 +434,7 @@ function minimalGitEnv(token?: string): Record<string, string> {
 export function ensureGitCommit(
   cwd: string,
   sha: string,
-  opts?: { readonly token?: string; readonly fallbackRef?: string },
+  opts?: EnsureGitCommitOptions,
 ): boolean {
   if (!existsSync(cwd) || !GIT_SHA_RE.test(sha)) return false;
   const gitEnv = minimalGitEnv();
@@ -490,7 +495,7 @@ export function changedFilesBetweenViaGit(
     !ensureGitCommit(cwd, base, { token }) ||
     !ensureGitCommit(cwd, head, {
       token,
-      ...(pullNumber ? { fallbackRef: `pull/${pullNumber}/head` } : {}),
+      ...(pullNumber ? { fallbackRef: `refs/pull/${pullNumber}/head` } : {}),
     })
   ) {
     return undefined;
@@ -571,7 +576,7 @@ export function changedLinesBetweenViaGit(
     !ensureGitCommit(cwd, head, {
       token: opts?.token,
       ...(opts?.pullNumber
-        ? { fallbackRef: `pull/${opts.pullNumber}/head` }
+        ? { fallbackRef: `refs/pull/${opts.pullNumber}/head` }
         : {}),
     })
   ) {
@@ -2049,9 +2054,10 @@ export function reconcilePriorThreads(input: {
           t.sha.toLowerCase().startsWith(headSha.toLowerCase()));
       const linesTouched = sameHeadRerun
         ? false
-        : t.isOutdated ||
-          (touchedLinesByPath !== undefined &&
-            isLineNearTouched(touchedLinesByPath.get(t.path), t.line));
+        : touchedLinesByPath !== undefined
+          ? t.isOutdated ||
+            isLineNearTouched(touchedLinesByPath.get(t.path), t.line)
+          : false;
       const shouldReplyVerifiedFixed =
         linesTouched && t.rootCommentId !== undefined && !alreadyReplied;
       toVerifyFixedAndResolve.push({
@@ -2129,7 +2135,7 @@ async function cleanupPriorComments(
     if (warnedCannotResolve) return;
     warnedCannotResolve = true;
     logger.warn(
-      'Cannot resolve prior loupe review threads; leaving them open. Grant `contents: write` or set `priorComments: "delete"` to enable cleanup.',
+      'Cannot resolve prior loupe review threads; leaving them open. Grant `pull-requests: write` or set `priorComments: "delete"` to enable cleanup.',
       {
         thread: threadId,
         ...(path ? { path } : {}),
@@ -2642,6 +2648,8 @@ export type ReviewDiagnostics = {
   readonly dismissedDropped: number;
   /** Inline findings suppressed as duplicates of a finding another reviewer owns. */
   readonly crossReviewerDropped: number;
+  /** Verified minority findings merged into an existing inline finding instead of duplicated. */
+  readonly minorityDeduped?: number;
   /** Off-diff notes actually published under "Other notes". */
   readonly offDiff: number;
   /** Inline findings demoted to the summary by the comment cap. */
@@ -5246,10 +5254,47 @@ export async function postReview(
     });
     const isHttp422 = (err: unknown): boolean =>
       (err as { status?: unknown } | null)?.status === 422;
-    const isPrWideReview422 = (err: unknown): boolean => {
-      const msg = err instanceof Error ? err.message : String(err);
-      return /commit_id|pull request is (closed|locked)|not part of the pull request|was not found|pending review/i.test(
-        msg,
+    const extractErrorText = (err: unknown): string => {
+      const parts: string[] = [];
+      if (err instanceof Error) parts.push(err.message);
+      else if (typeof err === "string") parts.push(err);
+      const responseData = (
+        err as {
+          response?: {
+            data?: {
+              message?: unknown;
+              errors?: ReadonlyArray<unknown>;
+            };
+          };
+          errors?: ReadonlyArray<unknown>;
+        } | null
+      )?.response?.data;
+      if (typeof responseData?.message === "string") {
+        parts.push(responseData.message);
+      }
+      const errItems =
+        responseData?.errors ??
+        (err as { errors?: ReadonlyArray<unknown> } | null)?.errors;
+      if (Array.isArray(errItems)) {
+        for (const item of errItems) {
+          if (typeof item === "string") parts.push(item);
+          else if (item && typeof item === "object") {
+            parts.push(JSON.stringify(item));
+          }
+        }
+      }
+      return parts.join(" ");
+    };
+    const isPrWideReview422 = (text: string): boolean =>
+      /no commit found for sha|commit_id|pull request is (closed|locked)|pending review|rate limit/i.test(
+        text,
+      );
+    const isCommentAnchor422 = (err: unknown): boolean => {
+      if (!isHttp422(err)) return false;
+      const text = extractErrorText(err);
+      if (!text || isPrWideReview422(text)) return false;
+      return /\b(?:line|start_line|position|path)\b|diff hunk|pull_request_review_thread|pull request review thread|could not be resolved|must be part of the (?:pull request )?diff|could not be found in the diff/i.test(
+        text,
       );
     };
 
@@ -5301,7 +5346,7 @@ export async function postReview(
           }
           return;
         }
-        if (batch.length === 0 || !isHttp422(err) || isPrWideReview422(err)) {
+        if (batch.length === 0 || !isCommentAnchor422(err)) {
           throw err;
         }
         // A comment-level HTTP 422 on a multi-comment batch must not drop all
@@ -5612,7 +5657,7 @@ export async function postReview(
       if (warnedCannotResolve) return;
       warnedCannotResolve = true;
       logger.warn(
-        'Cannot resolve a prior loupe thread; leaving it open. Grant `contents: write` to allow resolving review threads, or set `priorComments: "delete"`.',
+        'Cannot resolve a prior loupe thread; leaving it open. Grant `pull-requests: write` to allow resolving review threads, or set `priorComments: "delete"`.',
         {
           thread: threadId,
           ...(err !== undefined

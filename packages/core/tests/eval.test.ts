@@ -1641,7 +1641,7 @@ describe("runReplayEval (live git worktree replay)", () => {
     writeFileSync(
       configPath,
       JSON.stringify({
-        harness: "pi",
+        harness: "whip",
         reviewers: [
           { name: "code", model: "openai/gpt-5.4", verify: false },
           {
@@ -1663,7 +1663,7 @@ describe("runReplayEval (live git worktree replay)", () => {
     };
     const piCalls: HarnessContext[] = [];
     const claudeCalls: HarnessContext[] = [];
-    const defaultCalls: HarnessContext[] = [];
+    const whipCalls: HarnessContext[] = [];
 
     const makeStub = (name: string, sink: HarnessContext[]): Harness => ({
       name,
@@ -1671,19 +1671,23 @@ describe("runReplayEval (live git worktree replay)", () => {
       available: async () => true,
       review: async (ctx) => {
         sink.push(ctx);
+        // Emit two identical copies within the same reviewer to verify intra-reviewer dedupe
+        // while keeping distinct reviewers' findings intact for reviewer-scoped matching.
         return JSON.stringify({
           summary: "Found bug",
-          findings: [dupFinding],
+          findings: [dupFinding, { ...dupFinding }],
           concerns: [],
           highlights: [],
         });
       },
     });
 
-    const defaultHarness = makeStub("whip", defaultCalls);
+    const whipHarness = makeStub("whip", whipCalls);
     const piHarness = makeStub("pi", piCalls);
     const claudeHarness = makeStub("claude", claudeCalls);
 
+    // Passing harness: piHarness simulates CLI `--harness pi`, which overrides
+    // top-level `"harness": "whip"` while per-reviewer `r.harness: "claude"` wins.
     const report = await runReplayEval({
       repoDir,
       entries: [
@@ -1698,10 +1702,21 @@ describe("runReplayEval (live git worktree replay)", () => {
           body: "add subtracts b from a instead of adding them together.",
           outcome: "fixed",
         }),
+        makeEntry({
+          pr: 108,
+          baseSha,
+          headSha,
+          reviewer: "security",
+          path: "src/calc.ts",
+          line: 1,
+          title: "Wrong subtraction operator in add",
+          body: "add subtracts b from a instead of adding them together.",
+          outcome: "fixed",
+        }),
       ],
-      harness: defaultHarness,
+      harness: piHarness,
       resolveHarness: async (name) => {
-        if (name === "pi") return { harness: piHarness, harnessEnv: {} };
+        if (name === "whip") return { harness: whipHarness, harnessEnv: {} };
         if (name === "claude")
           return { harness: claudeHarness, harnessEnv: {} };
         throw new Error(`Unexpected harness ${name}`);
@@ -1710,11 +1725,15 @@ describe("runReplayEval (live git worktree replay)", () => {
       logger: makeLogger(),
     });
 
-    expect(defaultCalls).toHaveLength(0);
+    expect(whipCalls).toHaveLength(0);
     expect(piCalls).toHaveLength(1);
     expect(claudeCalls).toHaveLength(1);
     expect(report.completedCases).toBe(1);
-    // Both reviewers emitted the same finding; dedupeFindings collapses it to 1 prediction.
-    expect(report.cases[0]?.predicted).toHaveLength(1);
+    // Intra-reviewer duplicates collapse (2 -> 1 per reviewer), while distinct
+    // reviewers preserve their own reviewer-scoped predictions so both match.
+    expect(report.cases[0]?.predicted).toHaveLength(2);
+    expect(report.matchedFixed).toBe(2);
+    expect(report.totalFixed).toBe(2);
+    expect(report.fixedRecall).toBe(1);
   });
 });

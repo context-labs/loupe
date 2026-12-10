@@ -847,8 +847,13 @@ export const DEDUPE_BODY_SIMILARITY_THRESHOLD = 0.45;
 export const DEDUPE_TITLE_SIMILARITY_THRESHOLD = 0.5;
 const SPECIFIC_TITLE_MIN_WORDS = 4;
 
-function isSameVoterDuplicate(a: Finding, b: Finding): boolean {
+export function isStrictDuplicateFinding(
+  a: Finding,
+  b: Finding,
+  maxLines = DEDUPE_TIGHT_PROXIMITY,
+): boolean {
   if (a.path !== b.path) return false;
+  if (Math.abs(a.line - b.line) > maxLines) return false;
   if (isDegenerateBody(a.body) || isDegenerateBody(b.body)) {
     return (
       Math.abs(a.line - b.line) <= 1 &&
@@ -856,6 +861,10 @@ function isSameVoterDuplicate(a: Finding, b: Finding): boolean {
     );
   }
   return bodySimilarity(a.body, b.body) >= DEDUPE_BODY_SIMILARITY_THRESHOLD;
+}
+
+function isSameVoterDuplicate(a: Finding, b: Finding): boolean {
+  return isStrictDuplicateFinding(a, b, ENSEMBLE_PROXIMITY);
 }
 
 const GENERIC_REVIEWERS = new Set(["code", "default"]);
@@ -920,7 +929,7 @@ export function findingsDedupeMatch(
   return false;
 }
 
-function mergeConsensus(
+export function mergeConsensus(
   members: readonly Finding[],
 ): FindingConsensus | undefined {
   if (members.length === 0) return undefined;
