@@ -3545,6 +3545,79 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(capturedDiffPath && existsSync(capturedDiffPath)).toBe(false);
   });
 
+  it("advertises scoped pr.diff line ranges when lazily writing diffPath on an incremental agentic: false run", async () => {
+    const patchA =
+      "@@ -1,2 +1,3 @@\n const a1 = 1;\n+const a2 = 2;\n const a3 = 3;";
+    const patchB =
+      "@@ -1,2 +1,3 @@\n const b1 = 1;\n+const b2 = 2;\n const b3 = 3;";
+    const api = fakeOctokit({
+      files: [
+        { filename: "svc/a.ts", patch: patchA },
+        { filename: "svc/b.ts", patch: patchB },
+      ],
+      compare: ["svc/b.ts"],
+    });
+    const prefetchedHistory = {
+      self: "bot",
+      issueComments: [
+        {
+          id: 1,
+          body: `<!-- loupe:summary:code sha=${SHA_A} -->`,
+          user: { login: "bot" },
+        },
+      ],
+    };
+    let verifyPrompt = "";
+    let diffLinesAtVerify: string[] = [];
+
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyPrompt = ctx.userPrompt;
+          const m = /Full unified diff path:\s+`([^`]+)`/.exec(ctx.userPrompt);
+          if (m?.[1] && existsSync(m[1])) {
+            diffLinesAtVerify = readFileSync(m[1], "utf8").split("\n");
+          }
+          return verifyAll(1);
+        }
+        return reviewJson([
+          {
+            path: "svc/b.ts",
+            line: 2,
+            severity: "warning",
+            title: "Incremental headless finding",
+            body: "Needs exact scoped pr.diff range during lazy verify.",
+          },
+        ]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        reviewerName: "code",
+        agentic: false,
+        prefetchedHistory,
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    const rangeMatch = /- svc\/b\.ts \([^)]+\) \[diff L(\d+)-(\d+)\]/.exec(
+      verifyPrompt,
+    );
+    expect(rangeMatch).not.toBeNull();
+    const start = Number(rangeMatch![1]);
+    const end = Number(rangeMatch![2]);
+    // Preceded by svc/a.ts in pr.diff, so svc/b.ts must not start at line 1.
+    expect(start).toBeGreaterThan(1);
+    expect(diffLinesAtVerify[start - 1]).toBe("### svc/b.ts");
+    expect(end).toBeGreaterThan(start);
+  });
+
   it("keeps distinct adjacent verified minority blockers and upgrades severity when matching a confirmed warning", async () => {
     const patch41 =
       "@@ -40,4 +40,5 @@\n line40\n+const a = loadTenant(id);\n+const b = writeRecord(a);\n line43";

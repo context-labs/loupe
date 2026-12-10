@@ -118,7 +118,12 @@ import {
 } from "./callsites";
 import { buildBlastRadiusDiagram, type BlastRadiusDiagram } from "./diagram";
 import { verifyCommandEnv } from "./env";
-import { renderDiff, type DiffFile } from "./diff";
+import {
+  diffLineRanges,
+  renderDiff,
+  type DiffFile,
+  type DiffLineRangeMap,
+} from "./diff";
 import { resolveWithin } from "./paths";
 import { loadPrecedentsFile, selectPrecedents } from "./precedents";
 import {
@@ -2622,6 +2627,7 @@ async function produceReviewCore(input: {
                 cacheKey: callOpts.cacheKey,
                 trace: tapTrace,
                 phase: callOpts.phase,
+                reviewer: req.reviewerName ?? "default",
                 onResolvedModel: callOpts.onResolvedModel,
                 logger,
               }),
@@ -3072,6 +3078,7 @@ async function produceReviewCore(input: {
     const baseVerifyOpts = {
       cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
       diffPath,
+      diffLineRanges: diffPath ? diffLineRanges(scopedFiles) : undefined,
       workdir: hasCheckout ? req.workdir : undefined,
       callSites: callSites || undefined,
       callSitesByExport: repoCallSites,
@@ -3235,7 +3242,11 @@ async function produceReviewCore(input: {
 
     const effectiveVerifyOpts =
       diffPath !== baseVerifyOpts.diffPath
-        ? { ...baseVerifyOpts, diffPath }
+        ? {
+            ...baseVerifyOpts,
+            diffPath,
+            diffLineRanges: diffPath ? diffLineRanges(scopedFiles) : undefined,
+          }
         : baseVerifyOpts;
 
     const majorityPromise = shouldVerifyMajority
@@ -4003,6 +4014,7 @@ async function verifyInline(
   opts: {
     readonly cwdSubdir?: string;
     readonly diffPath?: string;
+    readonly diffLineRanges?: DiffLineRangeMap;
     readonly workdir?: string;
     readonly callSites?: string;
     readonly callSitesByExport?: ReadonlyMap<string, readonly CallSite[]>;
@@ -4132,6 +4144,7 @@ async function verifyInline(
             userPrompt: buildVerifyUserPrompt(shard.findings, files, {
               cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
               diffPath: verifyAgentic ? opts.diffPath : undefined,
+              diffLineRanges: verifyAgentic ? opts.diffLineRanges : undefined,
               workdir: verifyAgentic ? opts.workdir : undefined,
               shell: hasShell,
               typeCheck: opts.typeCheck,
@@ -4157,6 +4170,7 @@ async function verifyInline(
             cacheKey: shardCacheKey,
             trace: verifyTrace,
             phase: shardPhase,
+            reviewer: req.reviewerName ?? "default",
             logger: req.logger,
             onResolvedModel: (m) => {
               shardResolvedModel = m;
@@ -4213,6 +4227,7 @@ async function verifyInline(
                 cacheKey: shardCacheKey ? `${shardCacheKey}/repair` : undefined,
                 trace: verifyTrace,
                 phase: `${shardPhase}:repair`,
+                reviewer: req.reviewerName ?? "default",
                 logger: req.logger,
                 onResolvedModel: (m) => {
                   repairResolvedModel = m;

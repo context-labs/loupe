@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import type { ReasoningEffort } from "@loupe/harness";
 
 import type { CallSite, ChangedExport } from "./callsites";
-import { renderDiff, renderFileTree, type DiffFile } from "./diff";
+import {
+  diffLineRanges,
+  renderDiff,
+  renderFileTree,
+  type DiffFile,
+  type DiffLineRangeMap,
+} from "./diff";
 import {
   EVERYSTATE_REVIEW_GUIDANCE,
   EVERYSTATE_VERIFY_GUIDANCE,
@@ -499,8 +505,8 @@ export function buildUserPrompt(input: UserPromptInput): string {
       : "";
   const diffReadHint =
     input.shell === false
-      ? "using grep_files and read_file by the `### <path>` header"
-      : "e.g. with grep/sed by the `### <path>` header";
+      ? "using read_files or read_file with the [diff L<start>-<end>] line ranges above (slice in ~400-line chunks for large sections, or grep_files by the `### <path>` header)"
+      : "using the [diff L<start>-<end>] line ranges above (e.g. `sed -n '<start>,<end>p'` or grep by the `### <path>` header)";
   const inlineLimit = input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
   const fullUnifiedDiff =
     input.diffPath && inlineLimit > 0 ? renderDiff(input.files) : "";
@@ -518,7 +524,9 @@ export function buildUserPrompt(input: UserPromptInput): string {
         ].join("\n\n")
       : [
           "Changed files (the full diff is NOT inlined; explore it yourself):",
-          renderFileTree(input.files),
+          renderFileTree(input.files, {
+            diffLineRanges: diffLineRanges(input.files),
+          }),
           `The complete unified diff is written to \`${input.diffPath}\`. For each file you review, read its hunks from that file (${diffReadHint}) and inspect the surrounding code in the checkout. Read only what the change touches; do not read the whole diff up front.`,
         ].join("\n\n")
     : [
@@ -688,8 +696,8 @@ export function buildChatUserPrompt(
   const diffSection = opts?.diffPath
     ? [
         "Changed files in this PR:",
-        renderFileTree(files),
-        `The full unified diff is written to \`${opts.diffPath}\`. Read only the hunks and repo files relevant to the question.`,
+        renderFileTree(files, { diffLineRanges: diffLineRanges(files) }),
+        `The full unified diff is written to \`${opts.diffPath}\`. Read only the hunks (using the \`[diff L<start>-<end>]\` line ranges above) and repo files relevant to the question.`,
       ].join("\n\n")
     : ["PR diff:", renderDiff(files, { maxChars: 180_000 })].join("\n\n");
   const threadSection = opts?.threadContext
@@ -735,7 +743,7 @@ export function buildFixFindingsUserPrompt(
   const diffSection = opts?.diffPath
     ? [
         "Changed files in this PR:",
-        renderFileTree(files),
+        renderFileTree(files, { diffLineRanges: diffLineRanges(files) }),
         `Full unified diff path: \`${opts.diffPath}\``,
       ].join("\n\n")
     : ["PR diff for context:", renderDiff(files, { maxChars: 180_000 })].join(
@@ -763,7 +771,7 @@ export function buildFixUserPrompt(
   const diffSection = opts?.diffPath
     ? [
         "Changed files in this PR:",
-        renderFileTree(files),
+        renderFileTree(files, { diffLineRanges: diffLineRanges(files) }),
         `Full unified diff path: \`${opts.diffPath}\``,
       ].join("\n\n")
     : ["PR diff for context:", renderDiff(files, { maxChars: 180_000 })].join(
@@ -1074,6 +1082,8 @@ export function buildVerifyUserPrompt(
   opts?: {
     cwdSubdir?: string;
     diffPath?: string;
+    /** Exact line ranges inside `diffPath` when `diffPath` contains a superset of `files` (e.g. incremental delta runs). */
+    diffLineRanges?: DiffLineRangeMap;
     workdir?: string;
     shell?: boolean;
     typeCheck?: string;
@@ -1117,7 +1127,9 @@ export function buildVerifyUserPrompt(
   const diffSection = opts?.diffPath
     ? [
         "Changed files (each finding below includes its matching diff hunk and surrounding context when available; inspect the checkout only for extra context beyond those snippets):",
-        renderFileTree(files),
+        renderFileTree(files, {
+          diffLineRanges: opts.diffLineRanges ?? diffLineRanges(files),
+        }),
         `Full unified diff path: \`${opts.diffPath}\``,
       ].join("\n\n")
     : ["Diff:", renderDiff(files, { maxChars: 180_000 })].join("\n\n");

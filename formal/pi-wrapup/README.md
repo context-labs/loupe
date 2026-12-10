@@ -1,0 +1,30 @@
+# Pi Two-Stage Cache-Safe Wrap-Up (TLA+)
+
+Models the two-stage wrap-up state machine in `piHarness` (`maxTurns >= 2`). Stage 1 keeps tools, thinking level (unless an explicit `wrapUpReasoning` override is configured), and `toolChoice` unchanged so provider KV prompt caches stay warm. If a model disobeys `WRAP_UP_PROMPT` and emits tool calls without a complete JSON object, valid tool calls are blocked by `beforeToolCall` (and unknown/invalid-arg tool calls are rejected in `prepareToolCall` before execution), zero tools execute, and the loop promotes once to Stage 2 with `toolChoice: "none"`.
+
+## Invariants
+
+- `NoToolExecutionInWrapUp` ensures zero tool calls execute during Stage 1 or Stage 2 wrap-up.
+- `SoftWrapUpPreservesCache` ensures Stage 1 preserves cache-sensitive request parameters by default (when no explicit `wrapUpReasoning` override is set).
+- `HardWrapUpAtMostOnce` bounds Stage 2 fallback execution to at most one turn.
+- `BoundedTurns` guarantees the session never exceeds `MaxTurns + 1` total turns.
+- `TerminalConsistency` ensures `done` and `failed` phases always match valid terminal outcomes.
+
+## Code mapping
+
+| Model | `packages/harness/src/pi.ts` |
+| --- | --- |
+| `InspectToolTurn`, `InspectTruncatedToolTurn` -> `soft_wrapup` | `prepareNextTurnWithContext` sets `inWrapUpTurn = true` at `turnCount >= maxTurns - 1` |
+| `SoftWrapUpPreservesCache` | `wrapUpThinkingLevel` preserves `level` by default; `effectiveOptions` omits `toolChoice` when `!inHardWrapUpTurn` |
+| `SoftWrapUpToolOnlyPromote` | `beforeToolCall` blocks valid tools without `terminate: true` (`prepareToolCall` rejects unknown/invalid-arg calls before execution); `finishTurn` sets `promoteToHardWrapUp = true` and returns `{ action: "continue" }` |
+| `HardWrapUpSuccess`, `HardWrapUpStubbornTool` | `prepareNextTurnWithContext` flips `inHardWrapUpTurn = true`; `effectiveOptions` sets `toolChoice: "none"`; `finishTurn` always ends |
+
+## Checking
+
+```sh
+# From formal/pi-wrapup
+everystate -deadlock -config SpecFixed.cfg Spec.tla                      # exit 0
+everystate -deadlock -config SpecBrokenCacheBust.cfg Spec.tla            # exit 12
+everystate -deadlock -config SpecBrokenNoHardCap.cfg Spec.tla            # exit 12
+everystate -deadlock -config SpecBrokenExecutesToolOnWrapUp.cfg Spec.tla # exit 12
+```

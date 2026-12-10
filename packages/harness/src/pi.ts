@@ -33,6 +33,7 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 
 import { HarnessError, classifyHarnessError } from "./errors";
 import {
+  harnessChildLogger,
   listWhipProviders,
   whipProviderModels,
   type Harness,
@@ -159,8 +160,9 @@ export type PiHarnessOptions = {
    */
   readonly compactionMaxTokens?: number;
   /**
-   * Reasoning effort for the forced tool-free wrap-up turn. Defaults to one
-   * notch below the run's reasoning level (see `wrapUpThinkingLevel`).
+   * Optional reasoning effort override for wrap-up turns. Defaults to
+   * preserving the run's reasoning level so provider prompt caches stay warm
+   * across the final synthesis turn.
    */
   readonly wrapUpReasoning?: ReasoningEffort;
 };
@@ -1155,30 +1157,15 @@ export function isCompleteJsonObjectText(text: string): boolean {
 }
 
 /**
- * Thinking level for the forced tool-free wrap-up turn. An explicit override
- * wins; otherwise step down one notch since synthesis needs less exploration.
+ * Thinking level for wrap-up turns. Preserves the run's thinking level by
+ * default so provider KV prompt caches stay warm across the final synthesis
+ * turn; honors an explicit `override` when supplied.
  */
 export function wrapUpThinkingLevel(
   level: ThinkingLevel,
   override?: ReasoningEffort,
 ): ThinkingLevel {
-  if (override) return override;
-  switch (level) {
-    case "max":
-    case "xhigh":
-    case "high":
-      return "medium";
-    case "medium":
-      return "low";
-    case "low":
-      return "low";
-    case "minimal":
-      return "minimal";
-    case "off":
-      return "off";
-    default:
-      return level;
-  }
+  return override ?? level;
 }
 
 /**
@@ -1389,7 +1376,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
     capabilities: { shell: false, subagents: false },
     available: () => Promise.resolve(true),
     review: async (ctx: HarnessContext): Promise<string> => {
-      const log = ctx.logger.child("pi");
+      const log = harnessChildLogger(ctx, "pi");
       const withCacheKeyCompat = (
         resolved: ResolvedPiModel,
       ): ResolvedPiModel => {
@@ -1503,15 +1490,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           ? clampThinkingLevel(model, ctx.reasoning)
           : "off";
         if (!inWrapUpTurn) return baseLevel;
-        // Anthropic invalidates message cache breakpoints when thinking
-        // parameters change between turns; preserve the level unless the caller
-        // explicitly sets wrapUpReasoning.
-        if (
-          options?.wrapUpReasoning === undefined &&
-          model.api === "anthropic-messages"
-        ) {
-          return baseLevel;
-        }
         return clampThinkingLevel(
           model,
           wrapUpThinkingLevel(baseLevel, options?.wrapUpReasoning),
@@ -1629,6 +1607,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let turnToolCalls = 0;
       const blockedToolCallIds = new Set<string>();
       let inWrapUpTurn = false;
+      let promoteToHardWrapUp = false;
+      let inHardWrapUpTurn = false;
       let maxTurnsExceeded = false;
       const initialThinkingLevel = getActiveThinkingLevel(primary.model);
       let totalRetriesUsed = 0;
@@ -1683,7 +1663,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               ...streamOptions,
               apiKey: currentResolved.apiKey,
               cacheRetention,
-              ...(inWrapUpTurn ? { toolChoice: "none" as const } : {}),
+              // Keep toolChoice unset on Stage 1 (soft) wrap-up so provider KV
+              // prompt caches stay warm; enforce toolChoice="none" only on the
+              // single Stage 2 hard fallback if the model disobeyed WRAP_UP_PROMPT.
+              ...(inHardWrapUpTurn ? { toolChoice: "none" as const } : {}),
               reasoning:
                 currentThinking === "off" ? undefined : currentThinking,
               signal: combinedSignal,
@@ -1983,6 +1966,26 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           }
         },
         prepareNextTurnWithContext: () => {
+          if (promoteToHardWrapUp && !inHardWrapUpTurn) {
+            promoteToHardWrapUp = false;
+            inHardWrapUpTurn = true;
+            log.warn(
+              "wrap-up turn issued tool calls; retrying once with toolChoice=none",
+              {
+                turnCount,
+                maxTurns,
+              },
+            );
+            return {
+              messages: [
+                {
+                  role: "user",
+                  content: WRAP_UP_PROMPT,
+                  timestamp: Date.now(),
+                },
+              ],
+            };
+          }
           if (
             tools.length > 0 &&
             maxTurns >= 2 &&
@@ -1990,9 +1993,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             turnCount >= maxTurns - 1
           ) {
             inWrapUpTurn = true;
-            log.info("entering tool-free wrap-up turn", {
+            log.info("entering wrap-up turn", {
               turnCount,
               maxTurns,
+              mode: "cache-safe",
             });
             return {
               messages: [
@@ -2024,18 +2028,23 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         },
         beforeToolCall: async (beforeCtx) => {
           if (inWrapUpTurn || turnCount >= maxTurns) {
-            // A provider that ignores tool_choice "none" on the wrap-up turn may
-            // still emit a complete JSON answer alongside a stray tool call.
-            // Keep that answer; still block the tool from executing.
+            // Keep a complete JSON answer emitted alongside a stray tool call.
+            // On a Stage 1 (cache-safe) wrap-up without complete JSON, block
+            // the tool without terminating so finishTurn can promote to one
+            // hard toolChoice="none" fallback turn.
             const text = extractAssistantText(beforeCtx.assistantMessage);
-            if (!(inWrapUpTurn && isCompleteJsonObjectText(text))) {
+            const hasCompleteJson =
+              inWrapUpTurn && isCompleteJsonObjectText(text);
+            const canPromoteToHardWrapUp =
+              inWrapUpTurn && !inHardWrapUpTurn && !hasCompleteJson;
+            if (!hasCompleteJson && !canPromoteToHardWrapUp) {
               maxTurnsExceeded = true;
             }
             blockedToolCallIds.add(beforeCtx.toolCall.id);
             return {
               block: true,
               reason: `Turn limit (${maxTurns}) reached; stop calling tools and return your final response.`,
-              terminate: true,
+              ...(canPromoteToHardWrapUp ? {} : { terminate: true }),
             };
           }
           return undefined;
@@ -2098,9 +2107,24 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             ) {
               log.warn(
                 "ignored stray tool calls on wrap-up turn because a valid JSON response was produced",
-                { turnCount, maxTurns },
+                {
+                  turnCount,
+                  maxTurns,
+                  ...(inHardWrapUpTurn ? { hardWrapUp: true } : {}),
+                },
               );
               return { action: "end" };
+            }
+            if (
+              inWrapUpTurn &&
+              !inHardWrapUpTurn &&
+              hasToolCall &&
+              turn.message.stopReason !== "error" &&
+              turn.message.stopReason !== "aborted" &&
+              turn.message.stopReason !== "length"
+            ) {
+              promoteToHardWrapUp = true;
+              return { action: "continue" };
             }
             if (hasToolCall || (inWrapUpTurn && !hasText)) {
               maxTurnsExceeded = true;
@@ -2220,7 +2244,13 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             break;
           }
           case "tool_execution_end": {
-            if (!blockedToolCallIds.has(event.toolCallId)) {
+            // pi-agent-core sets `durationMs` only when a tool actually
+            // executed (not on unknown-tool, invalid-arg, truncated, or
+            // beforeToolCall-blocked rejections).
+            if (
+              event.durationMs !== undefined &&
+              !blockedToolCallIds.has(event.toolCallId)
+            ) {
               turnToolCalls += 1;
             }
             const resultText = extractToolResultText(event.result, secrets);
@@ -2263,7 +2293,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                   usageEvent.cacheWriteTokens,
                 );
                 const executedToolCalls =
-                  event.message.stopReason === "length" ? 0 : turnToolCalls;
+                  event.message.stopReason === "length" || inWrapUpTurn
+                    ? 0
+                    : turnToolCalls;
                 log.info("pi turn usage", {
                   turn: turnCount > 0 ? turnCount : sessionTurns,
                   model: getActiveTraceModel(),
@@ -2286,6 +2318,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                     : {}),
                   toolCalls: executedToolCalls,
                   ...(inWrapUpTurn ? { isWrapUp: true } : {}),
+                  ...(inHardWrapUpTurn ? { hardWrapUp: true } : {}),
                 });
                 emit(usageEvent);
               }

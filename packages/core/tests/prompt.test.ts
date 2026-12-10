@@ -4,8 +4,11 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { renderFileTree, type DiffFile } from "../src/diff";
+import { diffLineRanges, renderFileTree, type DiffFile } from "../src/diff";
 import {
+  buildChatUserPrompt,
+  buildFixFindingsUserPrompt,
+  buildFixUserPrompt,
   buildJsonRepairSystemPrompt,
   buildJsonRepairUserPrompt,
   buildSystemPrompt,
@@ -548,8 +551,11 @@ describe("review procedure and call sites", () => {
       inlineDiffMaxChars: 0,
       shell: false,
     });
-    expect(usr).toContain("using grep_files and read_file");
-    expect(usr).not.toContain("grep/sed");
+    expect(usr).toContain(
+      "using read_files or read_file with the [diff L<start>-<end>]",
+    );
+    expect(usr).toContain("[diff L1-5]");
+    expect(usr).not.toContain("sed -n");
 
     const verifySys = buildVerifySystemPrompt({
       agentic: true,
@@ -734,5 +740,62 @@ describe("review procedure and call sites", () => {
     expect(verifySys).toContain("three-step check");
     expect(verifySys).toContain("guards, callers");
     expect(verifySys).not.toContain("\u2014");
+  });
+
+  it("includes exact pr.diff line ranges in non-inlined agentic, chat, fix, and verify prompts (and omits them when diff is inlined)", () => {
+    const inlined = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/loupe-diff-1/pr.diff",
+      inlineDiffMaxChars: 30_000,
+    });
+    expect(inlined).not.toContain("[diff L");
+
+    const pointer = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/loupe-diff-1/pr.diff",
+      inlineDiffMaxChars: 0,
+    });
+    expect(pointer).toContain("- src/a.ts (+1 −1) [diff L1-5]");
+    expect(pointer).toContain("- img.png (binary/too large) [diff L7-8]");
+
+    const chat = buildChatUserPrompt("why?", files, {
+      diffPath: "/tmp/loupe-diff-1/pr.diff",
+    });
+    expect(chat).toContain("- src/a.ts (+1 −1) [diff L1-5]");
+
+    const fix = buildFixUserPrompt("fix it", files, {
+      diffPath: "/tmp/loupe-diff-1/pr.diff",
+    });
+    expect(fix).toContain("- src/a.ts (+1 −1) [diff L1-5]");
+
+    const fixFindings = buildFixFindingsUserPrompt(
+      [{ reviewer: "code", path: "src/a.ts", line: 2, body: "bug" }],
+      files,
+      { diffPath: "/tmp/loupe-diff-1/pr.diff" },
+    );
+    expect(fixFindings).toContain("- src/a.ts (+1 −1) [diff L1-5]");
+
+    // Verify supports explicit superset diffLineRanges for incremental delta runs.
+    const scoped: DiffFile[] = [
+      { path: "src/context.ts", patch: "@@ -1,1 +1,2 @@\n a\n+b" },
+      ...files,
+    ];
+    const scopedRanges = diffLineRanges(scoped);
+    const verify = buildVerifyUserPrompt(
+      [{ path: "src/a.ts", line: 2, severity: "warning", body: "bug" }],
+      files,
+      {
+        diffPath: "/tmp/loupe-diff-1/pr.diff",
+        diffLineRanges: scopedRanges,
+      },
+    );
+    const aRange = scopedRanges.get("src/a.ts")![0]!;
+    expect(verify).toContain(
+      `- src/a.ts (+1 −1) [diff L${aRange.startLine}-${aRange.endLine}]`,
+    );
   });
 });
