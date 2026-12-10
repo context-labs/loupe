@@ -2636,8 +2636,23 @@ async function produceReviewCore(input: {
     let preVerifyDismissed = 0;
     let singleResolvedModel: string | undefined;
     let ensemblePanelVoterIds: readonly string[] | undefined;
-    let actualVerifyModel: string | undefined;
-    let actualVerifyHarness: string | undefined;
+    const actualVerifyModels: string[] = [];
+    const actualVerifyHarnesses: string[] = [];
+    const recordVerifyAttribution = (
+      models: readonly string[],
+      harnessName?: string,
+    ): void => {
+      for (const m of models) {
+        const trimmed = m.trim();
+        if (trimmed && !actualVerifyModels.includes(trimmed)) {
+          actualVerifyModels.push(trimmed);
+        }
+      }
+      const trimmedHarness = harnessName?.trim();
+      if (trimmedHarness && !actualVerifyHarnesses.includes(trimmedHarness)) {
+        actualVerifyHarnesses.push(trimmedHarness);
+      }
+    };
     // Models that failed and were dropped from an ensemble merge so the
     // surviving legs' findings still post. Stays empty for a non-ensemble run or
     // a fully-successful one; populated per leg below. Surfaced on the summary as
@@ -3020,12 +3035,14 @@ async function produceReviewCore(input: {
 
       for (const { findingIndices, concernIndices, v } of groupOutcomes) {
         verify = mergeVerifyStatus(verify, v.status);
-        if (!actualVerifyModel && v.verifyModel) {
-          actualVerifyModel = v.verifyModel;
-        }
-        if (!actualVerifyHarness && v.verifyHarness) {
-          actualVerifyHarness = v.verifyHarness;
-        }
+        recordVerifyAttribution(
+          v.verifyModels.length > 0
+            ? v.verifyModels
+            : v.verifyModel
+              ? [v.verifyModel]
+              : [],
+          v.verifyHarness,
+        );
         anyCalibratedConcerns = anyCalibratedConcerns || v.calibratedConcerns;
         findingIndices.forEach((origIdx, localIdx) => {
           const kept = v.keptByIdx.get(localIdx);
@@ -3133,12 +3150,14 @@ async function produceReviewCore(input: {
 
         for (const { indices, mv } of groupOutcomes) {
           verify = mergeVerifyStatus(verify, mv.status);
-          if (!actualVerifyModel && mv.verifyModel) {
-            actualVerifyModel = mv.verifyModel;
-          }
-          if (!actualVerifyHarness && mv.verifyHarness) {
-            actualVerifyHarness = mv.verifyHarness;
-          }
+          recordVerifyAttribution(
+            mv.verifyModels.length > 0
+              ? mv.verifyModels
+              : mv.verifyModel
+                ? [mv.verifyModel]
+                : [],
+            mv.verifyHarness,
+          );
 
           indices.forEach((uncertainIdx, localIdx) => {
             if (mv.confirmedIds.has(localIdx)) {
@@ -3233,11 +3252,17 @@ async function produceReviewCore(input: {
       ...(ensemblePanelVoterIds && ensemblePanelVoterIds.length > 0
         ? { panelModels: ensemblePanelVoterIds }
         : {}),
-      ...(verify !== "skipped" && actualVerifyModel
-        ? { verifyModel: actualVerifyModel }
+      ...(verify !== "skipped" && actualVerifyModels[0]
+        ? { verifyModel: actualVerifyModels[0] }
         : {}),
-      ...(verify !== "skipped" && actualVerifyHarness
-        ? { verifyHarness: actualVerifyHarness }
+      ...(verify !== "skipped" && actualVerifyModels.length > 0
+        ? { verifyModels: actualVerifyModels }
+        : {}),
+      ...(verify !== "skipped" && actualVerifyHarnesses[0]
+        ? { verifyHarness: actualVerifyHarnesses[0] }
+        : {}),
+      ...(verify !== "skipped" && actualVerifyHarnesses.length > 0
+        ? { verifyHarnesses: actualVerifyHarnesses }
         : {}),
       ...(hasUsage ? { usage: { ...usageTotals } } : {}),
     };
@@ -3641,6 +3666,7 @@ async function verifyInline(
   calibratedConcerns: boolean;
   status: ReviewDiagnostics["verify"];
   verifyModel: string | undefined;
+  verifyModels: readonly string[];
   verifyHarness: string;
 }> {
   // Verify agentically whenever a real checkout exists, even if the primary
@@ -4027,16 +4053,16 @@ async function verifyInline(
   let calibratedConcerns = false;
   let synthesizedSuggestions = 0;
   let attachedProofs = 0;
-  let actualVerifyModel: string | undefined;
+  const shardVerifyModels: string[] = [];
 
   for (const outcome of outcomes) {
     if (outcome.status === "failed") anyFailed = true;
     if (outcome.status === "invalid") anyInvalid = true;
     if (
-      actualVerifyModel === undefined &&
-      outcome.resolvedModel !== undefined
+      outcome.resolvedModel !== undefined &&
+      !shardVerifyModels.includes(outcome.resolvedModel)
     ) {
-      actualVerifyModel = outcome.resolvedModel;
+      shardVerifyModels.push(outcome.resolvedModel);
     }
     calibrated += outcome.calibrated;
     calibratedConcerns = calibratedConcerns || outcome.calibratedConcerns;
@@ -4047,7 +4073,13 @@ async function verifyInline(
     for (const idx of outcome.rejectedIds) rejectedIds.add(idx);
     for (const [idx, c] of outcome.keptConcerns) keptConcernsByIdx.set(idx, c);
   }
-  const finalVerifyModel = actualVerifyModel ?? verifyModel;
+  const finalVerifyModels =
+    shardVerifyModels.length > 0
+      ? shardVerifyModels
+      : verifyModel !== undefined
+        ? [verifyModel]
+        : [];
+  const finalVerifyModel = finalVerifyModels[0];
 
   const kept: Finding[] = [];
   for (let i = 0; i < findings.length; i++) {
@@ -4091,6 +4123,7 @@ async function verifyInline(
     calibratedConcerns,
     status,
     verifyModel: finalVerifyModel,
+    verifyModels: finalVerifyModels,
     verifyHarness: verifyHarness.name,
   };
 }

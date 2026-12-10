@@ -229,7 +229,7 @@ true|false`), may optionally suggest a lower `severity` (downgrade-only:
 - **Run details** - expanded and standalone summaries carry a collapsed
   `Run details` block listing verified `Checked` notes (when present), a
   conditional `Model` row (primary model + harness or ensemble panel models,
-  plus `verifier: <model>` when verification ran), the review mode (agentic,
+  plus `verifier: <model>` or `verifiers: <m1>, <m2>` when verification ran), the review mode (agentic,
   headless, or fallback), verification status, scope, any non-zero
   filtered/off-diff counts (zero counters are omitted), and a conditional
   `Runtime` row (duration plus token/cache usage when reported). In combined

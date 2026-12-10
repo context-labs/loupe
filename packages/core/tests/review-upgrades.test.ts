@@ -14,6 +14,7 @@ import {
   DEFAULT_VERIFY_MAX_TURNS,
   MAX_SYNTHESIZED_PATCH_CHARS,
   produceReview,
+  publishReview,
   runReview,
   synthesizeMissingPatches,
   type ReviewRequest,
@@ -1203,6 +1204,28 @@ describe("core review upgrades (v0.26.0)", () => {
     // OpenAI + Google finding -> verified by Anthropic
     expect(byTitle.get("Missing overflow guard")?.verifiedBy).toBe(
       "anthropic/claude-opus-4-6",
+    );
+
+    // Run-level diagnostics retain all distinct verifier models and harnesses
+    expect(produced.diagnostics.verifyModels).toEqual([
+      "google/gemini-2.5-pro",
+      "openai/gpt-5.4",
+      "anthropic/claude-opus-4-6",
+    ]);
+    expect(produced.diagnostics.verifyHarnesses).toEqual(["whip"]);
+
+    const summaryBody = await publishReview(
+      api as unknown as ReviewRequest["octokit"],
+      ref,
+      produced,
+      logger,
+      { deferSummary: true },
+    );
+    expect(summaryBody).toContain(
+      "- **Model:** `gpt-5.4` + `claude-opus-4-6` + `gemini-2.5-pro` · verifiers: `gemini-2.5-pro`, `gpt-5.4`, `claude-opus-4-6`",
+    );
+    expect(summaryBody).toContain(
+      '"verifyModels":["gemini-2.5-pro","gpt-5.4","claude-opus-4-6"]',
     );
   });
 });

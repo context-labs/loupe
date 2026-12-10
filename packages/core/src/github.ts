@@ -2396,10 +2396,14 @@ export type ReviewDiagnostics = {
   readonly harness?: string;
   /** Panel model/voter ids for ensemble reviews. */
   readonly panelModels?: readonly string[];
-  /** Verifier model id when cross-model verification ran. */
+  /** Verifier model id when cross-model verification ran (first verifier when multiple ran). */
   readonly verifyModel?: string;
-  /** Verifier harness name when cross-model verification ran. */
+  /** All distinct verifier model ids used across majority and minority verification. */
+  readonly verifyModels?: readonly string[];
+  /** Verifier harness name when cross-model verification ran (first harness when multiple ran). */
   readonly verifyHarness?: string;
+  /** All distinct verifier harness names used across majority and minority verification. */
+  readonly verifyHarnesses?: readonly string[];
   /** Optional token and cache usage metadata for Run details. */
   readonly usage?: {
     readonly inputTokens?: number;
@@ -2518,10 +2522,19 @@ function formatDiagnosticsModelSummary(
     }
   }
   if (!primary) return undefined;
-  if (d.verifyModel && d.verify !== "skipped") {
-    const verifier = formatModelDisplay(d.verifyModel);
-    if (verifier) {
-      return `${primary} · verifier: \`${verifier}\``;
+  if (d.verify !== "skipped") {
+    const rawVerifiers =
+      d.verifyModels && d.verifyModels.length > 0
+        ? d.verifyModels
+        : d.verifyModel
+          ? [d.verifyModel]
+          : [];
+    const verifiers = formatModelList(rawVerifiers);
+    if (verifiers.length === 1 && verifiers[0]) {
+      return `${primary} · verifier: \`${verifiers[0]}\``;
+    }
+    if (verifiers.length > 1) {
+      return `${primary} · verifiers: ${verifiers.map((v) => `\`${v}\``).join(", ")}`;
     }
   }
   return primary;
@@ -2924,6 +2937,7 @@ export type CombinedSummaryRow = {
   readonly model?: string;
   readonly panelModels?: readonly string[];
   readonly verifyModel?: string;
+  readonly verifyModels?: readonly string[];
   readonly findings?: readonly SummaryFindingRow[];
 };
 
@@ -2971,6 +2985,7 @@ const summaryRowSchema = z.object({
   model: z.string().optional(),
   panelModels: z.array(z.string()).optional(),
   verifyModel: z.string().optional(),
+  verifyModels: z.array(z.string()).optional(),
   findings: z.array(summaryFindingRowSchema).optional(),
 });
 
@@ -4045,10 +4060,17 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     diagnostics?.panelModels && diagnostics.panelModels.length > 0
       ? formatModelList(diagnostics.panelModels)
       : undefined;
-  const cleanRowVerifyModel =
-    diagnostics?.verifyModel && diagnostics.verify !== "skipped"
-      ? formatModelDisplay(diagnostics.verifyModel)
-      : undefined;
+  const cleanRowVerifyModels =
+    diagnostics && diagnostics.verify !== "skipped"
+      ? formatModelList(
+          diagnostics.verifyModels && diagnostics.verifyModels.length > 0
+            ? diagnostics.verifyModels
+            : diagnostics.verifyModel
+              ? [diagnostics.verifyModel]
+              : [],
+        )
+      : [];
+  const cleanRowVerifyModel = cleanRowVerifyModels[0];
 
   const rowMarker = encodeSummaryRow({
     verdict,
@@ -4071,6 +4093,9 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
       ? { panelModels: cleanRowPanelModels }
       : {}),
     ...(cleanRowVerifyModel ? { verifyModel: cleanRowVerifyModel } : {}),
+    ...(cleanRowVerifyModels.length > 1
+      ? { verifyModels: cleanRowVerifyModels }
+      : {}),
     ...(persistedFindings.length > 0 ? { findings: persistedFindings } : {}),
   });
 
