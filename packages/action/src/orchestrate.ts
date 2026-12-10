@@ -1412,8 +1412,12 @@ export async function runReviews(
                 },
               };
             } else {
+              const hasDismissableItems =
+                producedReview.inline.length > 0 ||
+                producedReview.uncertain.length > 0 ||
+                producedReview.dropped.length > 0;
               const publishResolved =
-                producedReview.inline.length > 0 &&
+                hasDismissableItems &&
                 typeof listResolvedLoupeFindings === "function"
                   ? await listResolvedLoupeFindings(sharedOctokit, ref).catch(
                       (err: unknown) => {
@@ -2094,10 +2098,13 @@ export async function runReviews(
         );
       }
     }
-    const anyHasInline = activeProduced.some(
-      (p) => p.outcome.produced.inline.length > 0,
+    const anyHasDismissable = activeProduced.some(
+      (p) =>
+        p.outcome.produced.inline.length > 0 ||
+        p.outcome.produced.uncertain.length > 0 ||
+        p.outcome.produced.dropped.length > 0,
     );
-    const refreshResolvedPromise = anyHasInline
+    const refreshResolvedPromise = anyHasDismissable
       ? listResolvedLoupeFindings(sharedOctokit, ref).catch((err: unknown) => {
           logger.debug(
             "Publish-time resolved-thread refresh failed; using initial snapshot",
