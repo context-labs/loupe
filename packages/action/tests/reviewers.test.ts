@@ -667,12 +667,25 @@ describe("per-reviewer harness and pi credential forwarding", () => {
       "../../../examples/.loupe.json",
     );
     const settings = loadSettings(exampleConfigPath, {
-      allowedProviderHosts: ["api.inference.net"],
+      allowedProviderHosts: ["api.inference.net", "lllm.example.com"],
       logger,
     });
+    expect(settings.whip?.providers).toEqual([
+      {
+        name: "litellm",
+        label: "LiteLLM",
+        baseUrl: "https://lllm.example.com/v1",
+        apiKeyEnv: "LITELLM_API_KEY",
+        models: ["gemini-4-neon"],
+        contextWindow: 1_000_000,
+        maxTokens: 65_536,
+        compat: { promptCacheKeyMode: "disabled" },
+      },
+    ]);
+    expect(settings.whip?.compat).toEqual({ supportsStore: false });
     expect(settings.whip?.fallbackModels).toEqual([
+      "litellm:gemini-4-neon",
       "openai:gpt-5.4",
-      "anthropic:claude-sonnet-4-6",
     ]);
     expect(settings.whip?.contextWindow).toBe(262_144);
     expect(settings.whip?.maxTokens).toBe(16_384);

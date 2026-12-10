@@ -909,13 +909,13 @@ export function whipEventToTrace(raw: unknown): HarnessTraceEvent[] {
 
 /**
  * Materialize a WhipConfig into a throwaway config dir and return the env whip
- * needs: WHIP_HOME (pointing at that dir) plus the one provider credential the
+ * needs: WHIP_HOME (pointing at that dir) plus every provider credential the
  * config names via `apiKeyEnv`, forwarded from the parent process.env. whip
  * declares no static `credentialKeys`, so without this forward the generic
  * child-env safelist (which deliberately drops the rest of process.env) would
- * starve whip of its provider key. The named var is already vetted on the
+ * starve whip of its provider keys. Every named var is already vetted on the
  * untrusted path (BLOCKED_API_KEY_ENVS + host allow-list in enforceWhipGuard),
- * so forwarding exactly that value — and nothing else — keeps N4's scoping.
+ * so forwarding only those configured vars keeps N4's scoping.
  * Keeps loupe's `whip` block out of a developer's real ~/.whip and removes the
  * hand-written config step from CI.
  */
@@ -926,7 +926,10 @@ export function materializeWhipHome(
   const dir = mkdtempSync(join(tmpdir(), "loupe-whip-"));
   const providers = listWhipProviders(cfg);
   const primaryProviderKey = cfg.provider.name;
-  const defaultModel = cfg.defaultModel ?? cfg.models[0];
+  const rawDefaultModel = cfg.defaultModel ?? cfg.models[0];
+  const resolvedDefault = resolveWhipTargetForCli(rawDefaultModel, cfg);
+  const defaultModel = resolvedDefault.model;
+  const defaultProvider = resolvedDefault.provider ?? primaryProviderKey;
   const providersMap: Record<
     string,
     {
@@ -952,7 +955,7 @@ export function materializeWhipHome(
   }
   const config = {
     defaultModel,
-    defaultProvider: primaryProviderKey,
+    defaultProvider,
     // An explicit effort pins whip's reasoning_effort for every request. Left
     // out, whip picks its model-aware default.
     ...(reasoning ? { defaultEffort: reasoning } : {}),

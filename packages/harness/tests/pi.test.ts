@@ -3794,6 +3794,23 @@ process.exit(2);
       expect(
         (oaDirect.model as { compat?: Record<string, unknown> }).compat,
       ).toBeUndefined();
+
+      // Secondary-provider defaultModel routes to that secondary provider when modelSpec is omitted.
+      const defaultPlainSecondary = resolvePiModel(undefined, {
+        env,
+        whipConfig: { ...multiWhip, defaultModel: "gemini-4-neon" },
+      });
+      expect(defaultPlainSecondary.model.provider).toBe("litellm");
+      expect(defaultPlainSecondary.model.id).toBe("gemini-4-neon");
+      expect(defaultPlainSecondary.apiKey).toBe("lite-key-2");
+
+      const defaultPrefixedSecondary = resolvePiModel(undefined, {
+        env,
+        whipConfig: { ...multiWhip, defaultModel: "litellm:gemini-4-neon" },
+      });
+      expect(defaultPrefixedSecondary.model.provider).toBe("litellm");
+      expect(defaultPrefixedSecondary.model.id).toBe("gemini-4-neon");
+      expect(defaultPrefixedSecondary.apiKey).toBe("lite-key-2");
     });
   });
 });

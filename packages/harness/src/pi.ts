@@ -487,11 +487,9 @@ export function resolvePiModel(
 
   if (!spec) {
     if (whip && primaryCustomProvider) {
-      const defaultId = whip.defaultModel ?? whip.models[0];
+      const defaultId = whip.defaultModel?.trim() || whip.models[0]?.trim();
       if (defaultId) {
-        return finish(
-          resolveCustomModel(primaryCustomProvider, defaultId, ctx.env, whip),
-        );
+        return resolvePiModel(defaultId, ctx, extraOverrides);
       }
     }
     const fallback = pickDefaultBuiltinSpec(ctx.env);

@@ -355,4 +355,20 @@ describe("multi-provider whip config", () => {
       "gpt-5.6-luna",
     ]);
   });
+
+  it("derives defaultProvider from secondary-provider defaultModel (plain or prefixed)", () => {
+    const plainSecondary = writtenConfig({
+      ...multi,
+      defaultModel: "gemini-4-neon",
+    });
+    expect(plainSecondary.config["defaultModel"]).toBe("gemini-4-neon");
+    expect(plainSecondary.config["defaultProvider"]).toBe("litellm");
+
+    const prefixedSecondary = writtenConfig({
+      ...multi,
+      defaultModel: "litellm:gemini-4-neon",
+    });
+    expect(prefixedSecondary.config["defaultModel"]).toBe("gemini-4-neon");
+    expect(prefixedSecondary.config["defaultProvider"]).toBe("litellm");
+  });
 });
