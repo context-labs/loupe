@@ -126,19 +126,25 @@ indexes) at the cost of more model round-trips per review.
 ## Conventions
 
 loupe reads the target repo's own docs at the PR head and injects them into the
-review — no vendored rules. Default paths:
+review (no vendored rules). Default paths:
 `CLAUDE.md, AGENTS.md, .loupe.md, CONTRIBUTING.md` (override with `--conventions`
 or `LOUPE_CONVENTION_PATHS`). With `--dir`, paths resolve under the subdir
-(`packages/api/AGENTS.md`).
+(`packages/api/AGENTS.md`). Combined convention text is capped at 48,000
+characters by default (both for PR-head GitHub fetches and local runs): an
+entry that exceeds the remaining budget is truncated with a budget notice, and
+later convention docs are skipped once the combined budget is exhausted.
 
 ## Skills
 
 Load your repo's skill docs into the reviewer. Each entry is a path (relative to
 the checkout) to a `SKILL.md` or a skill directory; loupe reads them and folds
 them into the system prompt. This is how you enhance the underlying agent harness
-with your repo's own skills — the skills live in the **consuming repo**, not in
+with your repo's own skills: the skills live in the **consuming repo**, not in
 loupe. A `skills` path must stay inside the checkout (absolute paths, `../`
-traversal, and symlinks pointing outside are rejected and skipped).
+traversal, and symlinks pointing outside are rejected and skipped). Skills are
+bounded to 12,000 characters per skill and 48,000 characters total by default:
+oversized entries are truncated with a budget notice, and later skills are
+skipped once the combined budget is exhausted.
 
 Two scopes:
 
@@ -163,9 +169,12 @@ Two scopes:
 ## Signal-to-noise features
 
 - **Verification pass** (on by default): after inline findings and PR-level
-  `concerns` are produced (and after findings matching human-resolved or
-  authorized `@loupe dismiss` threads are filtered out), a second inference judges each one real or not (`real:
-true|false`), may optionally suggest a lower `severity` (downgrade-only:
+  `concerns` are produced (and after findings matching threads resolved directly
+  or via `@loupe dismiss` by an actor with `write`, `maintain`, or `admin`
+  repository permission are filtered out; unauthorized resolutions and replies
+  are excluded from suppression and context), a second inference judges each one
+  real or not (`real: true|false`), may optionally suggest a lower `severity`
+  (downgrade-only:
   `blocker → warning|nit`, `warning → nit`; never escalates), can synthesize
   a committable `suggestion` block for kept findings that lack one (re-validated
   against the exact diff hunk before posting), and in agentic mode on CLI

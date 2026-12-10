@@ -328,6 +328,22 @@ describe("detectDefaultBaseRef and collectLocalDiff", () => {
       /Invalid base ref/,
     );
   });
+
+  it("skips untracked escaping symlinks cleanly instead of crashing collectLocalDiff", () => {
+    const dir = initRepo("main");
+    const outside = makeTempDir("loupe-local-outside-");
+    writeFileSync(join(outside, "secret.txt"), "TOP SECRET OUTSIDE\n");
+    writeFileSync(join(dir, "tracked.txt"), "base\n");
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "init"]);
+
+    symlinkSync(join(outside, "secret.txt"), join(dir, "escape-link.txt"));
+    writeFileSync(join(dir, "legit-untracked.txt"), "safe content\n");
+
+    const diff = collectLocalDiff(dir, { uncommitted: true });
+    expect(diff.files.map((f) => f.path)).toEqual(["legit-untracked.txt"]);
+    expect(diff.files[0]?.patch).toContain("+safe content");
+  });
 });
 
 describe("produceLocalReview and runLocalReview", () => {
