@@ -4542,6 +4542,8 @@ export type PostedInlineComment = {
 
 export type PostReviewPublishMeta = {
   readonly postedComments: readonly PostedInlineComment[];
+  /** Post-dismissal findings ranked below the comment cap. */
+  readonly overflow?: readonly Finding[];
   readonly requestedChanges: boolean;
 };
 
@@ -5525,7 +5527,7 @@ export async function postReview(
         ...(keptFindings.has(f) ? { keptExisting: true } : {}),
       };
     });
-    opts.onPublishMeta({ postedComments, requestedChanges });
+    opts.onPublishMeta({ postedComments, overflow, requestedChanges });
   }
 
   return summaryBody;

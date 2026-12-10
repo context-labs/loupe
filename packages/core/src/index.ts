@@ -1019,12 +1019,24 @@ export type ProducedReview = {
 export function applyCommentCap(
   inline: readonly Finding[],
   cap: number,
+  priorityFindings?: ReadonlySet<Finding>,
 ): { inline: readonly Finding[]; overflow: readonly Finding[] } {
-  if (inline.length <= cap) return { inline, overflow: [] };
-  const ranked = [...inline].sort(
-    (a, b) => severityRank(a.severity) - severityRank(b.severity),
-  );
-  return { inline: ranked.slice(0, cap), overflow: ranked.slice(cap) };
+  const priorityCount =
+    priorityFindings && priorityFindings.size > 0
+      ? inline.filter((f) => priorityFindings.has(f)).length
+      : 0;
+  const effectiveCap = Math.max(cap, priorityCount);
+  if (inline.length <= effectiveCap) return { inline, overflow: [] };
+  const ranked = [...inline].sort((a, b) => {
+    const aPriority = priorityFindings?.has(a) ? 0 : 1;
+    const bPriority = priorityFindings?.has(b) ? 0 : 1;
+    if (aPriority !== bPriority) return aPriority - bPriority;
+    return severityRank(a.severity) - severityRank(b.severity);
+  });
+  return {
+    inline: ranked.slice(0, effectiveCap),
+    overflow: ranked.slice(effectiveCap),
+  };
 }
 
 /**
@@ -1297,9 +1309,14 @@ export async function publishReview(
       ...(produced.files ? { files: produced.files } : {}),
     },
   );
+  const forcePostSet =
+    opts?.forcePostFindings && opts.forcePostFindings.length > 0
+      ? new Set(opts.forcePostFindings)
+      : undefined;
   const { inline, overflow } = applyCommentCap(
     afterDismissal,
     produced.commentCap ?? DEFAULT_MAX_COMMENTS,
+    forcePostSet,
   );
   const diagnostics =
     dismissedDropped > 0

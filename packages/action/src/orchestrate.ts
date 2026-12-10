@@ -220,10 +220,19 @@ function reconcileResultWithPublishMeta(
       : result;
   }
   const postedInline = publishMeta.postedComments.map((c) => c.finding);
+  const postedOverflow =
+    publishMeta.overflow !== undefined
+      ? publishMeta.overflow
+      : result.overflow.filter((f) => !postedInline.includes(f));
   return {
     ...result,
     inline: postedInline,
     inlineCount: postedInline.length,
+    overflow: postedOverflow,
+    diagnostics: {
+      ...result.diagnostics,
+      cappedDropped: postedOverflow.length,
+    },
     requestedChanges: publishMeta.requestedChanges || extraRequestedChanges,
   };
 }
@@ -331,9 +340,14 @@ function applyUpgradeToReviewerOutcome(
         ...(blockers > 0 || warnings > 0 || nits > 0 ? { clean: false } : {}),
         ...(nextFindings ? { findings: nextFindings } : {}),
       };
+      const updatedHeading = updatedRow.scope
+        ? `### ${outcome.name} · ${updatedRow.verdict} · ${updatedRow.scope}`
+        : `### ${outcome.name} · ${updatedRow.verdict}`;
       const stripped = nextSummaryBody
         .replace(/<!-- loupe:row:\{[^\n]*?\} -->/g, "")
-        .trimEnd();
+        .trim()
+        .replace(/^### [^\n]+/, updatedHeading)
+        .replace(/^(## 🔍 [^·\n]+?) · [^\n]+/, `$1 · ${updatedRow.verdict}`);
       nextSummaryBody = `${stripped}\n\n${encodeSummaryRow(updatedRow)}`;
     }
   }
@@ -1464,9 +1478,13 @@ export async function runReviews(
                   severityRank(upgrade.upgraded.severity) <
                     severityRank(upgrade.existing.finding.severity);
                 if (!isSeverityEscalation) return;
+                const originalSource = upgrade.sourceFinding
+                  ? (candidateToOriginal.get(upgrade.sourceFinding) ??
+                    upgrade.sourceFinding)
+                  : candidateToOriginal.get(upgrade.upgraded);
                 const matchedIdx = mutableSuppressedFindings.findIndex(
                   (f) =>
-                    f === candidateToOriginal.get(upgrade.upgraded) ||
+                    (originalSource !== undefined && f === originalSource) ||
                     (f.path === upgrade.upgraded.path &&
                       f.line === upgrade.upgraded.line &&
                       f.severity === upgrade.upgraded.severity),
@@ -1474,9 +1492,9 @@ export async function runReviews(
                 const fallbackFinding =
                   matchedIdx >= 0
                     ? (mutableSuppressedFindings[matchedIdx] ??
+                      originalSource ??
                       upgrade.upgraded)
-                    : (candidateToOriginal.get(upgrade.upgraded) ??
-                      upgrade.upgraded);
+                    : (originalSource ?? upgrade.upgraded);
                 if (!mutableInline.includes(fallbackFinding)) {
                   mutableInline.push(fallbackFinding);
                 }
@@ -2457,7 +2475,12 @@ export async function runReviews(
                 severityRank(upgrade.existing.finding.severity);
             if (!isSeverityEscalation) return;
             const fallbackFinding =
-              candidateToOriginal.get(upgrade.upgraded) ?? upgrade.upgraded;
+              (upgrade.sourceFinding
+                ? candidateToOriginal.get(upgrade.sourceFinding)
+                : undefined) ??
+              candidateToOriginal.get(upgrade.upgraded) ??
+              upgrade.sourceFinding ??
+              upgrade.upgraded;
             if (!mutableInline.includes(fallbackFinding)) {
               mutableInline.push(fallbackFinding);
             }

@@ -1055,6 +1055,8 @@ export type PublishedFindingRecord = {
 export type StreamingUpgradeAction = {
   readonly existing: PublishedFindingRecord;
   readonly upgraded: Finding;
+  /** The candidate finding from the current reviewer that triggered this upgrade. */
+  readonly sourceFinding?: Finding;
   readonly reviewer: string;
   readonly upgradedToBlocker: boolean;
 };
@@ -1170,6 +1172,7 @@ export function planStreamingDedup(
         upgradesByCommentId.set(match.commentId, {
           existing: baseExisting,
           upgraded,
+          sourceFinding: finding,
           reviewer: candidateReviewer,
           upgradedToBlocker:
             (prevUpgrade?.upgradedToBlocker ?? false) ||
@@ -1218,6 +1221,7 @@ export function planStreamingDedup(
           upgradesByCommentId.set(match.commentId, {
             existing: baseExisting,
             upgraded,
+            sourceFinding: prevUpgrade?.sourceFinding ?? finding,
             reviewer: currentReviewer,
             upgradedToBlocker: prevUpgrade?.upgradedToBlocker ?? false,
           });

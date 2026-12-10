@@ -124,12 +124,14 @@ const mockPublish = vi.fn(
       } else {
         const cap = _p.commentCap ?? 10;
         const postedInline = inline.slice(0, cap);
+        const overflow = inline.slice(cap);
         input.onPublishMeta({
           postedComments: postedInline.map((finding, idx) => ({
             finding,
             commentId: 1000 + publishCalls.length * 100 + idx,
             url: `https://github.com/acme/app/pull/7#discussion_r${1000 + publishCalls.length * 100 + idx}`,
           })),
+          overflow,
           requestedChanges: inline.some(
             (finding) => finding.severity === "blocker",
           ),
@@ -1960,6 +1962,8 @@ describe("streaming upgrade model and consensus threading", () => {
     expect(finalSummary).toContain("## 🔍 Loupe review · 🔴 1 blocker");
     expect(finalSummary).toContain("| **tests** | 🔴 1 |");
     expect(finalSummary).not.toContain("| **tests** | 🟡 1 |");
+    expect(finalSummary).toContain("### tests · 🔴 1 · 1 file");
+    expect(finalSummary).not.toContain("### tests · 🟡 1 · 1 file");
     const testsOutcome = outcomes.find((o) => o.name === "tests");
     expect(testsOutcome?.ok && testsOutcome.result.requestedChanges).toBe(true);
   });
@@ -2428,9 +2432,14 @@ describe("streaming upgrade model and consensus threading", () => {
       alphaPublish?.inline.map((x) => x.line).sort((a, b) => a - b),
     ).toEqual([10, 60]);
 
-    // 2. When beta succeeds in wave 2, beta upgrades alpha's line 60 warning to blocker in place instead of discarding plan.upgrades.
+    // 2. When beta succeeds in wave 2, beta upgrades alpha's line 60 warning to blocker in place instead of discarding plan.upgrades, and synchronizes alpha's visible heading.
     reset();
     mockPullTitle = "feat: batch cyclic upgrade in place";
+    const sha = "b".repeat(40);
+    publishBodyScript = {
+      alpha: `### alpha · 🔴 1 · 🟡 1 · 1 file\n\nSummary.\n\n<!-- loupe:row:{"verdict":"🔴 1 · 🟡 1","scope":"1 file","takeaway":"Summary.","sha":"${sha}","blockers":1,"warnings":1,"nits":0,"clean":false,"findings":[{"path":"svc/billing.ts","line":10,"severity":"blocker","title":"Missing idempotency key","url":"https://github.com/acme/app/pull/7#discussion_r1100"},{"path":"svc/billing.ts","line":60,"severity":"warning","title":"Unhandled webhook timeout","url":"https://github.com/acme/app/pull/7#discussion_r1101"}]} -->`,
+      beta: `### beta · ✅ No issues · 1 file\n\nSummary.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"1 file","takeaway":"Summary.","sha":"${sha}","blockers":0,"warnings":0,"nits":0,"clean":true} -->`,
+    };
     findingsScript = {
       alpha: [
         {
@@ -2479,5 +2488,136 @@ describe("streaming upgrade model and consensus threading", () => {
     const betaPublish = publishCalls.find((c) => c.reviewer === "beta");
     expect(betaPublish?.inline).toHaveLength(0);
     expect(betaPublish?.diagnostics.crossReviewerDropped).toBe(2);
+    const batchSummary = summaryCalls[summaryCalls.length - 1] ?? "";
+    expect(batchSummary).toContain("### alpha · 🔴 2 · 1 file");
+    expect(batchSummary).not.toContain("### alpha · 🔴 1 · 🟡 1 · 1 file");
+  });
+
+  it("does not misattribute peer verification metadata when batch upgrade edit fails", async () => {
+    reset();
+    mockPullTitle = "feat: batch fallback no peer metadata leak";
+    mockUpdateReviewComment.mockRejectedValueOnce(
+      new Error("422 comment deleted"),
+    );
+    const peerWarning: Finding = {
+      ...f(
+        "svc/billing.ts",
+        60,
+        "warning",
+        "Unhandled timeout exception during webhook dispatch.",
+      ),
+      title: "Unhandled webhook timeout",
+      verifiedBy: "peer-verifier",
+      proof: { command: "bun test", output: "FAIL timeout unhandled" },
+      model: "peer-model",
+      consensus: {
+        agreedModels: ["peer-model"],
+        panelModels: ["peer-model"],
+        agreement: 1,
+      },
+    };
+    const betaBlocker: Finding = {
+      ...f(
+        "svc/billing.ts",
+        60,
+        "blocker",
+        "Unhandled timeout exception during webhook dispatch.",
+      ),
+      title: "Unhandled webhook timeout",
+    };
+    findingsScript = {
+      alpha: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "blocker",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+        },
+        peerWarning,
+      ],
+      beta: [
+        {
+          ...f(
+            "svc/billing.ts",
+            10,
+            "warning",
+            "Missing idempotency key on charge call.",
+          ),
+          title: "Missing idempotency key",
+        },
+        betaBlocker,
+      ],
+    };
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      streamingPublication: false,
+    };
+
+    const outcomes = await runReviews(cfg, logger as any);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    const betaPublish = publishCalls.find((c) => c.reviewer === "beta");
+    expect(betaPublish?.inline).toHaveLength(1);
+    const fallback = betaPublish?.inline[0];
+    expect(fallback).toBe(betaBlocker);
+    expect(fallback?.verifiedBy).toBeUndefined();
+    expect(fallback?.proof).toBeUndefined();
+    expect(fallback?.model).toBeUndefined();
+    expect(fallback?.consensus).toBeUndefined();
+    expect(betaPublish?.forcePostFindings).toEqual([betaBlocker]);
+  });
+
+  it("reconciles overflow alongside inline when commentCap is 1 and an inline blocker is dismissed", async () => {
+    reset();
+    mockPullTitle = "feat: reconcile overflow on dismissal promotion";
+    const dismissedBlocker = {
+      ...f("svc/billing.ts", 10, "blocker", "Already accepted blocker."),
+      title: "Dismissed blocker",
+    };
+    const promotedWarning = {
+      ...f("svc/billing.ts", 20, "warning", "Promoted warning from overflow."),
+      title: "Promoted warning",
+    };
+    const dismissedNit = {
+      ...f("svc/billing.ts", 30, "nit", "Dismissed capped-out nit."),
+      title: "Dismissed nit",
+    };
+    findingsScript = {
+      tests: [dismissedBlocker, promotedWarning, dismissedNit],
+    };
+    // Simulate post-dismissal publish: blocker + nit dismissed, warning promoted to inline, overflow empty.
+    publishMetaScript = {
+      tests: () => ({
+        postedComments: [
+          {
+            finding: promotedWarning,
+            commentId: 2100,
+            url: "https://github.com/acme/app/pull/7#discussion_r2100",
+          },
+        ],
+        overflow: [],
+        requestedChanges: false,
+      }),
+    };
+    const cfgPath = writeConfig([{ name: "tests" }]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, false),
+      maxComments: 1,
+      streamingPublication: false,
+    };
+
+    const outcomes = await runReviews(cfg, logger as any);
+    const testsOutcome = outcomes.find((o) => o.name === "tests");
+    expect(testsOutcome?.ok).toBe(true);
+    if (testsOutcome?.ok) {
+      expect(testsOutcome.result.inline).toEqual([promotedWarning]);
+      expect(testsOutcome.result.inlineCount).toBe(1);
+      expect(testsOutcome.result.overflow).toEqual([]);
+      expect(testsOutcome.result.diagnostics.cappedDropped).toBe(0);
+      expect(testsOutcome.result.requestedChanges).toBe(false);
+    }
   });
 });

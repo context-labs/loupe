@@ -55,7 +55,11 @@ import {
   upsertCombinedSummary,
 } from "../src/github";
 import { computeFindingFingerprint } from "../src/fingerprint";
-import { isDismissedFinding } from "../src/index";
+import {
+  applyCommentCap,
+  isDismissedFinding,
+  publishReview,
+} from "../src/index";
 import type { Finding } from "../src/types";
 
 const ref = { owner: "context-labs", repo: "loupe", pull_number: 13 };
@@ -5637,5 +5641,125 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
       String(q).includes("resolveReviewThread"),
     );
     expect(resolveCalls).toHaveLength(0);
+  });
+
+  it("prioritizes forcePostFindings over regular findings at commentCap: 1 in publishReview and emits post-cap overflow in onPublishMeta", async () => {
+    const existingBlocker: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing token check",
+      body: "Verify bearer token signature before decoding payload.",
+    };
+    const forcedBlocker: Finding = {
+      path: "src/billing.ts",
+      line: 42,
+      severity: "blocker",
+      title: "Duplicate row crash",
+      body: "Duplicate row insert crashes on unique index in production.",
+    };
+
+    const capResult = applyCommentCap(
+      [existingBlocker, forcedBlocker],
+      1,
+      new Set([forcedBlocker]),
+    );
+    expect(capResult.inline).toEqual([forcedBlocker]);
+    expect(capResult.overflow).toEqual([existingBlocker]);
+
+    const priorWarningBody = formatInlineComment(
+      {
+        path: "src/billing.ts",
+        line: 42,
+        severity: "warning",
+        title: "Duplicate row crash",
+        body: "Duplicate row insert may fail on unique index.",
+      },
+      "code",
+      `<!-- loupe:code sha=${"a".repeat(40)} -->`,
+    );
+    const localApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_CAP_PRIOR",
+            path: "src/billing.ts",
+            line: 42,
+            root: { id: 1501, body: priorWarningBody, login: "loupe-bot" },
+          },
+        ],
+      ],
+    });
+    let capturedMeta:
+      | {
+          readonly postedComments: readonly { readonly finding: Finding }[];
+          readonly overflow?: readonly Finding[];
+          readonly requestedChanges: boolean;
+        }
+      | undefined;
+
+    await publishReview(
+      localApi as never,
+      ref,
+      {
+        review: {
+          summary: "Two blockers under cap 1.",
+          findings: [existingBlocker, forcedBlocker],
+          concerns: [],
+          highlights: [],
+        },
+        inline: [existingBlocker, forcedBlocker],
+        overflow: [],
+        uncertain: [],
+        dropped: [],
+        diagnostics: {
+          mode: "agentic",
+          verify: "passed",
+          incremental: "full",
+          malformedDropped: { findings: 0, concerns: 0 },
+          outOfScopeDropped: 0,
+          profileDropped: 0,
+          verifyDropped: 0,
+          dismissedDropped: 0,
+          crossReviewerDropped: 0,
+          cappedDropped: 1,
+          offDiff: 0,
+          salvagedFindings: 0,
+          degradedLegs: [],
+        },
+        headSha: "b".repeat(40),
+        reviewerName: "code",
+        refreshPaths: new Set(["src/auth.ts", "src/billing.ts"]),
+        headPaths: new Set(["src/auth.ts", "src/billing.ts"]),
+        fileCount: 2,
+        commentCap: 1,
+      },
+      logger,
+      {
+        priorComments: "resolve",
+        prefetchedResolved: [],
+        forcePostFindings: [forcedBlocker],
+        onPublishMeta: (meta) => {
+          capturedMeta = meta;
+        },
+      },
+    );
+
+    expect(localApi.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        comments: [
+          expect.objectContaining({
+            path: "src/billing.ts",
+            line: 42,
+          }),
+        ],
+      }),
+    );
+    expect(capturedMeta?.postedComments.map((c) => c.finding)).toEqual([
+      forcedBlocker,
+    ]);
+    expect(capturedMeta?.overflow).toEqual([existingBlocker]);
+    expect(capturedMeta?.requestedChanges).toBe(true);
   });
 });
