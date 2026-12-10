@@ -1841,6 +1841,46 @@ export async function runReviews(
                   },
                 };
               } catch (err: unknown) {
+                if (publishMeta) {
+                  const publishedFallbackModel =
+                    diagnostics.model &&
+                    !(
+                      diagnostics.panelModels &&
+                      diagnostics.panelModels.length >= 2
+                    )
+                      ? diagnostics.model
+                      : undefined;
+                  const missingFpFindings = publishMeta.postedComments
+                    .filter((posted) => posted.fingerprint === undefined)
+                    .map((posted) => posted.finding);
+                  const fallbackFps = computeCandidateFingerprints(
+                    producedReview,
+                    missingFpFindings,
+                    input.workdir,
+                  );
+                  for (const posted of publishMeta.postedComments) {
+                    const storedFinding =
+                      !posted.finding.model && publishedFallbackModel
+                        ? { ...posted.finding, model: publishedFallbackModel }
+                        : posted.finding;
+                    const fingerprint =
+                      posted.fingerprint ?? fallbackFps.get(posted.finding);
+                    dedupState.entries.push({
+                      reviewer: label,
+                      ownerSlotIndex: index,
+                      finding: storedFinding,
+                      ...(posted.commentId !== undefined
+                        ? { commentId: posted.commentId }
+                        : {}),
+                      ...(posted.url !== undefined ? { url: posted.url } : {}),
+                      ...(fingerprint !== undefined ? { fingerprint } : {}),
+                      ...(posted.fid !== undefined ? { fid: posted.fid } : {}),
+                    });
+                  }
+                  if (publishMeta.requestedChanges) {
+                    dedupState.requestedChangesSubmitted = true;
+                  }
+                }
                 // If an earlier in-place comment edit already upgraded a peer
                 // thread to blocker, still submit REQUEST_CHANGES even though
                 // this reviewer's own publish threw.
@@ -2222,7 +2262,10 @@ export async function runReviews(
             kind: err instanceof HarnessError ? err.kind : undefined,
             ...rowModelsFromInput(p.input),
           },
-          confirmedPosted: [],
+          confirmedPosted: publishMeta
+            ? publishMeta.postedComments.map((c) => c.finding)
+            : [],
+          ...(publishMeta ? { publishMeta } : {}),
         };
       }
     };
@@ -2265,7 +2308,7 @@ export async function runReviews(
         entry: (typeof activeProduced)[number],
         res: Awaited<ReturnType<typeof publishOneBatch>>,
       ): void => {
-        if (!res.outcome.ok) return;
+        if (!res.outcome.ok && !res.publishMeta) return;
         const producedReview = entry.outcome.produced;
         const publishedFallbackModel =
           producedReview.diagnostics.model &&
@@ -2305,7 +2348,7 @@ export async function runReviews(
           if (res.publishMeta.requestedChanges) {
             batchDedupState.requestedChangesSubmitted = true;
           }
-        } else {
+        } else if (res.outcome.ok) {
           const postedFps = computeCandidateFingerprints(
             producedReview,
             res.confirmedPosted,

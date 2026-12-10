@@ -5411,9 +5411,11 @@ export async function postReview(
     };
 
     const createdReviewIds: number[] = [];
+    const postedFindings = new Set<Finding>();
     const rejectedFindings = new Set<Finding>();
     const rejectedReasons: string[] = [];
     let ownPrRejected = false;
+    let partialFailureError: unknown;
 
     const submitBatch = async (
       batch: readonly (typeof submitted)[number][],
@@ -5439,6 +5441,9 @@ export async function postReview(
         });
         if (typeof created?.data?.id === "number") {
           createdReviewIds.push(created.data.id);
+        }
+        for (const item of batch) {
+          postedFindings.add(item.finding);
         }
         if (wantChanges) requestedChanges = true;
         return;
@@ -5480,9 +5485,16 @@ export async function postReview(
       }
     };
 
-    await submitBatch(submitted, true);
+    try {
+      await submitBatch(submitted, true);
+    } catch (err) {
+      if (postedFindings.size === 0 && keptFindings.size === 0) {
+        throw err;
+      }
+      partialFailureError = err;
+    }
 
-    if (rejectedFindings.size > 0) {
+    if (partialFailureError === undefined && rejectedFindings.size > 0) {
       logger.warn(
         "GitHub rejected one or more inline review anchors (HTTP 422); demoting those findings to off-diff summary notes",
         {
@@ -5510,8 +5522,8 @@ export async function postReview(
       }
     }
 
-    const postedSubmitted = submitted.filter(
-      (item) => !rejectedFindings.has(item.finding),
+    const postedSubmitted = submitted.filter((item) =>
+      postedFindings.has(item.finding),
     );
     const createdReviewIdSet = new Set(createdReviewIds);
 
@@ -5681,6 +5693,42 @@ export async function postReview(
           );
         }
       }
+    }
+
+    if (partialFailureError !== undefined) {
+      const acceptedInline = inline.filter(
+        (f) => keptFindings.has(f) || postedFindings.has(f),
+      );
+      const partialDropped: readonly Note[] = [
+        ...dropped,
+        ...toPost.filter((f) => rejectedFindings.has(f)),
+      ];
+      if (opts.onPublishMeta) {
+        const postedComments: PostedInlineComment[] = acceptedInline.map(
+          (f) => {
+            const commentId = inlineCommentIds.get(f);
+            const url = inlineUrls.get(f);
+            const fp = fingerprints.get(f);
+            const fid = inlineFids.get(f);
+            return {
+              finding: f,
+              ...(commentId !== undefined ? { commentId } : {}),
+              ...(url !== undefined ? { url } : {}),
+              ...(fp !== undefined ? { fingerprint: fp } : {}),
+              ...(fid !== undefined ? { fid } : {}),
+              ...(keptFindings.has(f) ? { keptExisting: true } : {}),
+            };
+          },
+        );
+        opts.onPublishMeta({
+          postedComments,
+          overflow,
+          requestedChanges,
+          effectiveInline: acceptedInline,
+          effectiveDropped: partialDropped,
+        });
+      }
+      throw partialFailureError;
     }
   }
 

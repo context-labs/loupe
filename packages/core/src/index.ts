@@ -1485,10 +1485,11 @@ async function publishReviewDetailed(
       ? { ...diagnostics, offDiff: effectiveDropped.length }
       : diagnostics;
   const requestedChanges =
-    Boolean(publishMeta?.requestedChanges) ||
-    [...inline, ...overflow, ...produced.review.concerns].some(
-      (f) => f.severity === "blocker",
-    );
+    publishMeta !== undefined
+      ? publishMeta.requestedChanges
+      : [...inline, ...overflow, ...produced.review.concerns].some(
+          (f) => f.severity === "blocker",
+        );
   return {
     summaryBody,
     inline: effectiveInline,

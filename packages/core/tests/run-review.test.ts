@@ -3917,4 +3917,60 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       "Unanchorable blocker on line 3 rejected by GitHub 422.",
     );
   });
+
+  it("reports requestedChanges: false when GitHub rejects REQUEST_CHANGES on an own-PR with a blocker", async () => {
+    const api = fakeOctokit({
+      files: [
+        {
+          filename: "svc/a.ts",
+          patch: "@@ -1,2 +1,3 @@\n const a = 1;\n+const b = 2;\n",
+        },
+      ],
+    });
+    const events: string[] = [];
+    api.pulls.createReview = vi.fn(
+      async (params?: {
+        readonly event?: string;
+        readonly comments?: ReadonlyArray<{
+          path: string;
+          line?: number;
+          body: string;
+        }>;
+      }) => {
+        events.push(String(params?.event ?? ""));
+        if (params?.event === "REQUEST_CHANGES") {
+          throw Object.assign(
+            new Error(
+              "Review Can not request changes on your own pull request",
+            ),
+            { status: 422 },
+          );
+        }
+        return { data: { id: 701 } };
+      },
+    );
+
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () =>
+        reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "blocker",
+            body: "Blocker on an own-PR where REQUEST_CHANGES is rejected.",
+          },
+        ]),
+    };
+
+    const result = await runReview(
+      request(api, harness, checkout(), { verify: false }),
+    );
+
+    expect(events).toEqual(["REQUEST_CHANGES", "COMMENT"]);
+    expect(result.inlineCount).toBe(1);
+    expect(result.requestedChanges).toBe(false);
+  });
 });

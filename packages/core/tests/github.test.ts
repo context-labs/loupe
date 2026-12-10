@@ -43,6 +43,7 @@ import {
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   normalizeFindingBody,
+  type PostReviewPublishMeta,
   parseDismissalMarker,
   parseChangedLinesFromDiff,
   parseFindingModelMarker,
@@ -6121,6 +6122,82 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
     expect(api.issues.createComment).not.toHaveBeenCalled();
     expect(api.issues.updateComment).not.toHaveBeenCalled();
+  });
+
+  it("emits onPublishMeta for already-accepted comments before rethrowing a non-anchor error during bisection", async () => {
+    const sha = "f".repeat(40);
+    const findingA: Finding = {
+      path: "src/a.ts",
+      line: 4,
+      severity: "blocker",
+      title: "Blocker A",
+      body: "Real blocker on A.",
+    };
+    const findingB: Finding = {
+      path: "src/b.ts",
+      line: 7,
+      severity: "warning",
+      title: "Warning B",
+      body: "Real warning on B.",
+    };
+    api = octokit();
+    const createReviewMock = api.pulls.createReview as unknown as ReturnType<
+      typeof vi.fn
+    >;
+    createReviewMock.mockImplementation(
+      async (params: {
+        readonly comments?: readonly { readonly path: string }[];
+      }) => {
+        const paths = (params.comments ?? []).map((c) => c.path);
+        if (paths.length === 2) {
+          throw Object.assign(new Error("Validation Failed"), {
+            status: 422,
+            response: {
+              data: {
+                message: "Validation Failed",
+                errors: [
+                  "pull_request_review_thread.line could not be resolved",
+                ],
+              },
+            },
+          });
+        }
+        if (paths[0] === "src/a.ts") {
+          return { data: { id: 8801 } };
+        }
+        throw Object.assign(new Error("Internal Server Error"), {
+          status: 500,
+        });
+      },
+    );
+
+    let capturedMeta: PostReviewPublishMeta | undefined;
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        { summary: "Partial fail", findings: [], concerns: [], highlights: [] },
+        [findingA, findingB],
+        [],
+        logger as never,
+        {
+          reviewerName: "code",
+          headSha: sha,
+          fileCount: 2,
+          onPublishMeta: (meta) => {
+            capturedMeta = meta;
+          },
+        },
+      ),
+    ).rejects.toThrow(/Internal Server Error/);
+
+    expect(capturedMeta).toBeDefined();
+    expect(capturedMeta?.postedComments.map((c) => c.finding)).toEqual([
+      findingA,
+    ]);
+    expect(capturedMeta?.effectiveInline).toEqual([findingA]);
+    expect(capturedMeta?.requestedChanges).toBe(true);
+    expect(api.issues.createComment).not.toHaveBeenCalled();
   });
 
   it("forcePostFindings posts restored failed-upgrade blockers inline instead of collapsing into kept prior threads", async () => {
