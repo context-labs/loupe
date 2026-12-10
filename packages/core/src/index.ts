@@ -3242,7 +3242,11 @@ async function produceReviewCore(input: {
 
     const effectiveVerifyOpts =
       diffPath !== baseVerifyOpts.diffPath
-        ? { ...baseVerifyOpts, diffPath }
+        ? {
+            ...baseVerifyOpts,
+            diffPath,
+            diffLineRanges: diffPath ? diffLineRanges(scopedFiles) : undefined,
+          }
         : baseVerifyOpts;
 
     const majorityPromise = shouldVerifyMajority
