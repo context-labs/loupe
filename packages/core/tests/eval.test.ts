@@ -1617,4 +1617,123 @@ describe("runReplayEval (live git worktree replay)", () => {
       }),
     ).rejects.toThrow(/no resolveHarness callback was supplied/i);
   });
+
+  it("preserves reviewer/config harness and deduplicates overlapping findings across multi-reviewer eval runs", async () => {
+    const repoDir = initGitRepo();
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "src/calc.ts"),
+      "export function add(a: number, b: number) { return a + b; }\n",
+    );
+    git(repoDir, ["add", "src/calc.ts"]);
+    git(repoDir, ["commit", "-m", "init"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(
+      join(repoDir, "src/calc.ts"),
+      "export function add(a: number, b: number) { return a - b; }\n",
+    );
+    git(repoDir, ["add", "src/calc.ts"]);
+    git(repoDir, ["commit", "-m", "break add"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const configDir = makeTempDir("loupe-eval-multirev-");
+    const configPath = join(configDir, ".loupe.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        harness: "whip",
+        reviewers: [
+          { name: "code", model: "openai/gpt-5.4", verify: false },
+          {
+            name: "security",
+            harness: "claude",
+            model: "anthropic/claude-opus-4-6",
+            verify: false,
+          },
+        ],
+      }),
+    );
+
+    const dupFinding = {
+      path: "src/calc.ts",
+      line: 1,
+      severity: "blocker" as const,
+      title: "Wrong subtraction operator in add",
+      body: "add subtracts b from a instead of adding them together.",
+    };
+    const piCalls: HarnessContext[] = [];
+    const claudeCalls: HarnessContext[] = [];
+    const whipCalls: HarnessContext[] = [];
+
+    const makeStub = (name: string, sink: HarnessContext[]): Harness => ({
+      name,
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        sink.push(ctx);
+        // Emit two identical copies within the same reviewer to verify intra-reviewer dedupe
+        // while keeping distinct reviewers' findings intact for reviewer-scoped matching.
+        return JSON.stringify({
+          summary: "Found bug",
+          findings: [dupFinding, { ...dupFinding }],
+          concerns: [],
+          highlights: [],
+        });
+      },
+    });
+
+    const whipHarness = makeStub("whip", whipCalls);
+    const piHarness = makeStub("pi", piCalls);
+    const claudeHarness = makeStub("claude", claudeCalls);
+
+    // Passing harness: piHarness simulates CLI `--harness pi`, which overrides
+    // top-level `"harness": "whip"` while per-reviewer `r.harness: "claude"` wins.
+    const report = await runReplayEval({
+      repoDir,
+      entries: [
+        makeEntry({
+          pr: 108,
+          baseSha,
+          headSha,
+          reviewer: "code",
+          path: "src/calc.ts",
+          line: 1,
+          title: "Wrong subtraction operator in add",
+          body: "add subtracts b from a instead of adding them together.",
+          outcome: "fixed",
+        }),
+        makeEntry({
+          pr: 108,
+          baseSha,
+          headSha,
+          reviewer: "security",
+          path: "src/calc.ts",
+          line: 1,
+          title: "Wrong subtraction operator in add",
+          body: "add subtracts b from a instead of adding them together.",
+          outcome: "fixed",
+        }),
+      ],
+      harness: piHarness,
+      resolveHarness: async (name) => {
+        if (name === "whip") return { harness: whipHarness, harnessEnv: {} };
+        if (name === "claude")
+          return { harness: claudeHarness, harnessEnv: {} };
+        throw new Error(`Unexpected harness ${name}`);
+      },
+      configPath,
+      logger: makeLogger(),
+    });
+
+    expect(whipCalls).toHaveLength(0);
+    expect(piCalls).toHaveLength(1);
+    expect(claudeCalls).toHaveLength(1);
+    expect(report.completedCases).toBe(1);
+    // Intra-reviewer duplicates collapse (2 -> 1 per reviewer), while distinct
+    // reviewers preserve their own reviewer-scoped predictions so both match.
+    expect(report.cases[0]?.predicted).toHaveLength(2);
+    expect(report.matchedFixed).toBe(2);
+    expect(report.totalFixed).toBe(2);
+    expect(report.fixedRecall).toBe(1);
+  });
 });

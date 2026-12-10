@@ -42,7 +42,7 @@ the same shared finding `F` and race to publish while external PR mutations
 | `UpgradeFail` | `updateReviewComment` fails; finding stays in `inline` so blocker escalation posts and requests changes |
 | `PublishSkipped` | `checkPublishable` returning `{ publishable: false }` |
 | `PublishSucceed` | `publishReviewPullRequest` resolving, then updating `dedupState.entries` and progressive `upsertCombinedSummary` |
-| `PublishFail` | `publishReviewPullRequest` rejecting without mutating `dedupState.entries` |
+| `PublishFail` | `publishReviewPullRequest` rejecting without adding unposted findings to `dedupState.entries` (retaining only comments already accepted by GitHub and emitted via `onPublishMeta` before the failure) |
 | `FinalSummary` | Post-`Promise.all` final `upsertCombinedSummary` replacing any pending rows |
 
 ## Checking

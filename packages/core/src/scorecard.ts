@@ -1441,12 +1441,15 @@ function parseIssueCommentsForStatus(
     }
 
     const standaloneMatch =
-      /<!-- loupe:summary:(?!combined\b)([^\s]+) sha=[0-9a-f]{7,40} -->/.exec(
+      /<!-- loupe:summary:(?!combined\b|stale\b)([^\s]+) sha=[0-9a-f]{7,40} -->/.exec(
         body,
       );
     const reviewer = standaloneMatch?.[1];
     if (reviewer) {
       loupeReviewed = true;
+      if (body.includes("<!-- loupe:summary:stale -->")) {
+        continue;
+      }
       if (reviewerFilter && reviewer !== reviewerFilter) continue;
       if (body.includes("⚠️ Reviewer failed:")) {
         failed.add(reviewer);

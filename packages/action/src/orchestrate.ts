@@ -221,19 +221,25 @@ function reconcileResultWithPublishMeta(
       ? { ...result, requestedChanges: true }
       : result;
   }
-  const postedInline = publishMeta.postedComments.map((c) => c.finding);
+  const postedInline =
+    publishMeta.effectiveInline ??
+    publishMeta.postedComments.map((c) => c.finding);
   const postedOverflow =
     publishMeta.overflow !== undefined
       ? publishMeta.overflow
       : result.overflow.filter((f) => !postedInline.includes(f));
+  const postedDropped = publishMeta.effectiveDropped ?? result.dropped;
   return {
     ...result,
     inline: postedInline,
     inlineCount: postedInline.length,
     overflow: postedOverflow,
+    dropped: postedDropped,
+    droppedCount: postedDropped.length,
     diagnostics: {
       ...result.diagnostics,
       cappedDropped: postedOverflow.length,
+      offDiff: postedDropped.length,
     },
     requestedChanges: publishMeta.requestedChanges || extraRequestedChanges,
   };
@@ -1406,8 +1412,12 @@ export async function runReviews(
                 },
               };
             } else {
+              const hasDismissableItems =
+                producedReview.inline.length > 0 ||
+                producedReview.uncertain.length > 0 ||
+                producedReview.dropped.length > 0;
               const publishResolved =
-                producedReview.inline.length > 0 &&
+                hasDismissableItems &&
                 typeof listResolvedLoupeFindings === "function"
                   ? await listResolvedLoupeFindings(sharedOctokit, ref).catch(
                       (err: unknown) => {
@@ -1835,6 +1845,46 @@ export async function runReviews(
                   },
                 };
               } catch (err: unknown) {
+                if (publishMeta) {
+                  const publishedFallbackModel =
+                    diagnostics.model &&
+                    !(
+                      diagnostics.panelModels &&
+                      diagnostics.panelModels.length >= 2
+                    )
+                      ? diagnostics.model
+                      : undefined;
+                  const missingFpFindings = publishMeta.postedComments
+                    .filter((posted) => posted.fingerprint === undefined)
+                    .map((posted) => posted.finding);
+                  const fallbackFps = computeCandidateFingerprints(
+                    producedReview,
+                    missingFpFindings,
+                    input.workdir,
+                  );
+                  for (const posted of publishMeta.postedComments) {
+                    const storedFinding =
+                      !posted.finding.model && publishedFallbackModel
+                        ? { ...posted.finding, model: publishedFallbackModel }
+                        : posted.finding;
+                    const fingerprint =
+                      posted.fingerprint ?? fallbackFps.get(posted.finding);
+                    dedupState.entries.push({
+                      reviewer: label,
+                      ownerSlotIndex: index,
+                      finding: storedFinding,
+                      ...(posted.commentId !== undefined
+                        ? { commentId: posted.commentId }
+                        : {}),
+                      ...(posted.url !== undefined ? { url: posted.url } : {}),
+                      ...(fingerprint !== undefined ? { fingerprint } : {}),
+                      ...(posted.fid !== undefined ? { fid: posted.fid } : {}),
+                    });
+                  }
+                  if (publishMeta.requestedChanges) {
+                    dedupState.requestedChangesSubmitted = true;
+                  }
+                }
                 // If an earlier in-place comment edit already upgraded a peer
                 // thread to blocker, still submit REQUEST_CHANGES even though
                 // this reviewer's own publish threw.
@@ -2048,10 +2098,13 @@ export async function runReviews(
         );
       }
     }
-    const anyHasInline = activeProduced.some(
-      (p) => p.outcome.produced.inline.length > 0,
+    const anyHasDismissable = activeProduced.some(
+      (p) =>
+        p.outcome.produced.inline.length > 0 ||
+        p.outcome.produced.uncertain.length > 0 ||
+        p.outcome.produced.dropped.length > 0,
     );
-    const refreshResolvedPromise = anyHasInline
+    const refreshResolvedPromise = anyHasDismissable
       ? listResolvedLoupeFindings(sharedOctokit, ref).catch((err: unknown) => {
           logger.debug(
             "Publish-time resolved-thread refresh failed; using initial snapshot",
@@ -2216,7 +2269,10 @@ export async function runReviews(
             kind: err instanceof HarnessError ? err.kind : undefined,
             ...rowModelsFromInput(p.input),
           },
-          confirmedPosted: [],
+          confirmedPosted: publishMeta
+            ? publishMeta.postedComments.map((c) => c.finding)
+            : [],
+          ...(publishMeta ? { publishMeta } : {}),
         };
       }
     };
@@ -2259,7 +2315,7 @@ export async function runReviews(
         entry: (typeof activeProduced)[number],
         res: Awaited<ReturnType<typeof publishOneBatch>>,
       ): void => {
-        if (!res.outcome.ok) return;
+        if (!res.outcome.ok && !res.publishMeta) return;
         const producedReview = entry.outcome.produced;
         const publishedFallbackModel =
           producedReview.diagnostics.model &&
@@ -2299,7 +2355,7 @@ export async function runReviews(
           if (res.publishMeta.requestedChanges) {
             batchDedupState.requestedChangesSubmitted = true;
           }
-        } else {
+        } else if (res.outcome.ok) {
           const postedFps = computeCandidateFingerprints(
             producedReview,
             res.confirmedPosted,
