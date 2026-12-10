@@ -1418,6 +1418,7 @@ async function publishReviewDetailed(
         })
       : produced.blastRadius
     : undefined;
+  let publishMeta: PostReviewPublishMeta | undefined;
   const summaryBody = await postReview(
     octokit,
     ref,
@@ -1444,20 +1445,30 @@ async function publishReviewDetailed(
       ...(opts?.suppressedFindings
         ? { suppressedFindings: opts.suppressedFindings }
         : {}),
-      ...(opts?.onPublishMeta ? { onPublishMeta: opts.onPublishMeta } : {}),
+      onPublishMeta: (meta) => {
+        publishMeta = meta;
+        opts?.onPublishMeta?.(meta);
+      },
     },
   );
-  const requestedChanges = [
-    ...inline,
-    ...overflow,
-    ...produced.review.concerns,
-  ].some((f) => f.severity === "blocker");
+  const effectiveInline = publishMeta?.effectiveInline ?? inline;
+  const effectiveDropped =
+    publishMeta?.effectiveDropped ?? droppedFiltered.kept;
+  const effectiveDiagnostics: ReviewDiagnostics =
+    effectiveDropped.length !== diagnostics.offDiff
+      ? { ...diagnostics, offDiff: effectiveDropped.length }
+      : diagnostics;
+  const requestedChanges =
+    Boolean(publishMeta?.requestedChanges) ||
+    [...inline, ...overflow, ...produced.review.concerns].some(
+      (f) => f.severity === "blocker",
+    );
   return {
     summaryBody,
-    inline,
+    inline: effectiveInline,
     overflow,
-    dropped: droppedFiltered.kept,
-    diagnostics,
+    dropped: effectiveDropped,
+    diagnostics: effectiveDiagnostics,
     requestedChanges,
   };
 }

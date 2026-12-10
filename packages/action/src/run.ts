@@ -318,6 +318,7 @@ export async function publishReviewPullRequest(
     {
       inline,
       diagnostics,
+      gitToken: input.token,
       priorComments: input.priorComments,
       deferSummary: input.deferSummary,
       prefetchedResolved: input.prefetchedResolved,

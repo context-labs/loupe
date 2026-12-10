@@ -4635,6 +4635,8 @@ export type PostedInlineComment = {
 export type PostReviewPublishMeta = {
   readonly postedComments: readonly PostedInlineComment[];
   readonly requestedChanges: boolean;
+  readonly effectiveInline?: readonly Finding[];
+  readonly effectiveDropped?: readonly Note[];
 };
 
 /**
@@ -5581,6 +5583,11 @@ export async function postReview(
     overflow,
   );
 
+  const effectiveDiagnostics =
+    opts.diagnostics && effectiveDropped.length !== dropped.length
+      ? { ...opts.diagnostics, offDiff: effectiveDropped.length }
+      : opts.diagnostics;
+
   const summaryBody = renderReviewBody({
     ref,
     title,
@@ -5593,7 +5600,7 @@ export async function postReview(
     inlineUrls,
     overflow,
     dropped: effectiveDropped,
-    diagnostics: opts.diagnostics,
+    diagnostics: effectiveDiagnostics,
     degraded,
     headSha: opts.headSha,
     ...(opts.priorSha !== undefined ? { priorSha: opts.priorSha } : {}),
@@ -5806,7 +5813,12 @@ export async function postReview(
         ...(keptFindings.has(f) ? { keptExisting: true } : {}),
       };
     });
-    opts.onPublishMeta({ postedComments, requestedChanges });
+    opts.onPublishMeta({
+      postedComments,
+      requestedChanges,
+      effectiveInline,
+      effectiveDropped,
+    });
   }
 
   return summaryBody;

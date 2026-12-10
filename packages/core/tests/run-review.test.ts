@@ -3834,4 +3834,87 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       rmSync(clone, { recursive: true, force: true });
     }
   });
+
+  it("updates returned inline, dropped, and diagnostics.offDiff after HTTP 422 anchor recovery", async () => {
+    const api = fakeOctokit({
+      files: [
+        {
+          filename: "svc/a.ts",
+          patch:
+            "@@ -1,2 +1,4 @@\n const a = 1;\n+const b = 2;\n+const c = 3;\n",
+        },
+      ],
+    });
+    const postedSummaries: string[] = [];
+    api.issues.createComment = vi.fn(
+      async (params?: { readonly body?: string }) => {
+        if (params?.body) postedSummaries.push(params.body);
+        return { data: { id: 901 } };
+      },
+    );
+    api.pulls.createReview = vi.fn(
+      async (params?: {
+        readonly comments?: ReadonlyArray<{
+          path: string;
+          line?: number;
+          body: string;
+        }>;
+      }) => {
+        const lines = (params?.comments ?? []).map((c) => c.line);
+        if (lines.includes(3)) {
+          const err = Object.assign(new Error("Validation Failed"), {
+            status: 422,
+            response: {
+              data: {
+                message: "Validation Failed",
+                errors: [
+                  "pull_request_review_thread.line could not be resolved",
+                ],
+              },
+            },
+          });
+          throw err;
+        }
+        return { data: { id: 500 + lines.length } };
+      },
+    );
+
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () =>
+        reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "Valid inline warning on line 2.",
+          },
+          {
+            path: "svc/a.ts",
+            line: 3,
+            severity: "blocker",
+            body: "Unanchorable blocker on line 3 rejected by GitHub 422.",
+          },
+        ]),
+    };
+
+    const result = await runReview(
+      request(api, harness, checkout(), { verify: false }),
+    );
+
+    expect(result.inlineCount).toBe(1);
+    expect(result.inline).toHaveLength(1);
+    expect(result.inline[0]?.line).toBe(2);
+    expect(result.droppedCount).toBe(1);
+    expect(result.dropped).toHaveLength(1);
+    expect(result.dropped[0]?.line).toBe(3);
+    expect(result.diagnostics.offDiff).toBe(1);
+    expect(result.requestedChanges).toBe(true);
+    expect(postedSummaries[0]).toContain("Off-diff notes:** 1");
+    expect(postedSummaries[0]).toContain(
+      "Unanchorable blocker on line 3 rejected by GitHub 422.",
+    );
+  });
 });
