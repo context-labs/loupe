@@ -116,8 +116,9 @@ Per-reviewer keys: `harness`, `prompt`/`promptFile`, `include`/`exclude`,
 
 The config file also carries the **review defaults** that used to be repeated in
 every workflow file: `harness`, `model`, `reasoning`, `profile`, `verify`
-(default `true`; precedence: explicit Action input / CLI flag -> per-reviewer
-`verify` -> top-level `verify` -> `true`), `timezone`,
+(default `true`; Action precedence: per-reviewer `verify` -> explicit Action
+input / env -> top-level `verify` -> `true`; CLI precedence: explicit CLI flag
+-> per-reviewer `verify` -> top-level `verify` -> `true`), `timezone`,
 `dir`, and `maxTurns` (the agentic tool-loop cap; also per-reviewer), plus
 `maxComments` (the inline comment cap; also per-reviewer). Precedence
 is **Action input / CLI flag -> `.loupe.json` -> built-in

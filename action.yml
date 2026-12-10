@@ -52,7 +52,7 @@ inputs:
     required: false
     default: ""
   verify:
-    description: "Run the second-opinion verification pass (true/false). Overrides .loupe.json; default true (empty = use .loupe.json or true)."
+    description: "Run the second-opinion verification pass (true/false). Overrides top-level .loupe.json verify (per-reviewer verify still wins); default true (empty = use .loupe.json or true)."
     required: false
     default: ""
   verify-harness:
