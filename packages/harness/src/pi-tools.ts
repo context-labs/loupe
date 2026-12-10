@@ -20,8 +20,16 @@ import {
   stat as statAsync,
   writeFile as writeFileAsync,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { Worker } from "node:worker_threads";
 
@@ -237,6 +245,8 @@ const ALLOWED_GIT_OPTIONS: Record<
       "--abbrev-commit",
       "--no-abbrev-commit",
     ]),
+    "-n": { kind: "value", valuePattern: INT_VALUE },
+    "--max-count": { kind: "value", valuePattern: INT_VALUE },
     "-U": { kind: "value", valuePattern: INT_VALUE },
     "--unified": { kind: "value", valuePattern: INT_VALUE },
     "--abbrev": { kind: "optional-value", valuePattern: INT_VALUE },
@@ -316,7 +326,7 @@ const ALLOWED_GIT_OPTIONS: Record<
 const ALLOWED_GIT_SHORTHANDS: Record<AllowedGitSubcommand, readonly RegExp[]> =
   {
     log: [/^-\d+$/, /^-n\d+$/, /^-U\d+$/, /^-[MC]\d*%?$/],
-    show: [/^-U\d+$/, /^-[MC]\d*%?$/],
+    show: [/^-\d+$/, /^-n\d+$/, /^-U\d+$/, /^-[MC]\d*%?$/],
     diff: [/^-U\d+$/, /^-[MC]\d*%?$/],
     blame: [/^-L(?:\d+|[+-]\d+)(?:,(?:\d+|[+-]\d+))?$/, /^-[MC]\d*$/],
     status: [/^-u(?:no|normal|all)$/],
@@ -1837,7 +1847,7 @@ function validateGitFlagArgs(
     if (eqIdx > 0) {
       const flagName = arg.slice(0, eqIdx);
       const value = arg.slice(eqIdx + 1);
-      const spec = allowed[flagName];
+      const spec = flagName.startsWith("--") ? allowed[flagName] : undefined;
       if (!spec || spec.kind === "bool") {
         throw new Error(`Disallowed git flag "${arg}" for "git ${subcommand}"`);
       }
@@ -2624,6 +2634,14 @@ export function resolveReadablePath(
   };
 }
 
+export type PiToolMetrics = {
+  readFileCalls: number;
+  readFilesCalls: number;
+  readFilesSlices: number;
+  readDedupHits: number;
+  repoPrefixFallbacks: number;
+};
+
 export type CreatePiToolsOptions = {
   readonly workdir: string;
   readonly agentic: boolean;
@@ -2639,17 +2657,216 @@ export type CreatePiToolsOptions = {
   readonly rgBinary?: string | null;
   /**
    * Monotonic epoch from the harness. When it changes (for example after
-   * context compaction drops earlier reads), the identical-read dedup cache is
-   * cleared so files can be fetched fresh.
+   * context compaction drops earlier reads), the read dedup cache is cleared
+   * so files can be fetched fresh.
    */
   readonly readCacheEpoch?: () => number;
+  /** Optional mutable counters incremented during tool execution for session telemetry. */
+  readonly metrics?: PiToolMetrics;
 };
 
-type ReadCacheEntry = {
-  readonly contentHash: string;
+type ReadRange = {
+  readonly start: number;
+  readonly end: number;
+  readonly clipped: boolean;
+};
+
+type FileReadCacheEntry = {
+  readonly fileHash: string;
   readonly displayPath: string;
   readonly totalLines: number;
+  readonly ranges: ReadRange[];
 };
+
+const MAX_CACHED_RANGES_PER_FILE = 64;
+
+function inspectGitMarker(dotGitPath: string): "valid" | "stop" | "none" {
+  let lst: Stats;
+  try {
+    lst = lstatSync(dotGitPath);
+  } catch {
+    return "none";
+  }
+  let st: Stats;
+  try {
+    st = lst.isSymbolicLink() ? statSync(dotGitPath) : lst;
+  } catch {
+    // Broken .git symlink: stop climbing rather than matching an outer repo.
+    return "stop";
+  }
+  if (st.isDirectory()) {
+    return existsSync(join(dotGitPath, "HEAD")) ? "valid" : "none";
+  }
+  if (st.isFile()) {
+    try {
+      const text = readFileSync(dotGitPath, "utf8");
+      return /^gitdir:\s*\S+/m.test(text) ? "valid" : "none";
+    } catch {
+      return "none";
+    }
+  }
+  return "none";
+}
+
+function computeWorkdirRepoPrefix(realBase: string): string | undefined {
+  if (inspectGitMarker(join(realBase, ".git")) !== "none") {
+    return undefined;
+  }
+  let realHome: string | undefined;
+  try {
+    const home = homedir();
+    if (home) {
+      realHome = existsSync(home) ? realpathSync(home) : resolve(home);
+    }
+  } catch {
+    realHome = undefined;
+  }
+  let dir = dirname(realBase);
+  for (let depth = 0; depth < 64; depth++) {
+    // Never treat a home-directory dotfiles repo ($HOME/.git) as an enclosing project repo.
+    if (realHome && dir === realHome) {
+      return undefined;
+    }
+    const marker = inspectGitMarker(join(dir, ".git"));
+    if (marker === "stop") {
+      return undefined;
+    }
+    if (marker === "valid") {
+      try {
+        const realRoot = realpathSync(dir);
+        if (!containsPath(realRoot, realBase)) return undefined;
+        const rel = relative(realRoot, realBase).replace(/\\/g, "/");
+        if (rel && rel !== ".") {
+          return rel;
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
+
+function resolveWithRepoPrefixFallback(
+  realBase: string,
+  targetPath: string,
+  workdirRepoPrefix: string | undefined,
+  allowedReadSet?: ReadonlySet<string>,
+): {
+  readonly resolved: string;
+  readonly external: boolean;
+  readonly repoPrefixStripped: boolean;
+} {
+  const initial =
+    allowedReadSet !== undefined
+      ? resolveReadablePath(realBase, targetPath, allowedReadSet)
+      : { resolved: resolveJailedPath(realBase, targetPath), external: false };
+  if (
+    initial.external ||
+    !workdirRepoPrefix ||
+    isAbsolute(targetPath) ||
+    existsSync(initial.resolved)
+  ) {
+    return { ...initial, repoPrefixStripped: false };
+  }
+  const rel = relative(realBase, initial.resolved).replace(/\\/g, "/");
+  let stripped: string | undefined;
+  if (rel === workdirRepoPrefix) {
+    stripped = ".";
+  } else if (rel.startsWith(`${workdirRepoPrefix}/`)) {
+    stripped = rel.slice(workdirRepoPrefix.length + 1);
+  }
+  if (!stripped) {
+    return { ...initial, repoPrefixStripped: false };
+  }
+  const candidate = resolveJailedPath(realBase, stripped);
+  if (existsSync(candidate)) {
+    return { resolved: candidate, external: false, repoPrefixStripped: true };
+  }
+  return { ...initial, repoPrefixStripped: false };
+}
+
+function findCoveringReadRange(
+  ranges: readonly ReadRange[],
+  start: number,
+  end: number,
+  clipped: boolean,
+): ReadRange | undefined {
+  for (const r of ranges) {
+    if (r.clipped) {
+      if (clipped && r.start === start && r.end === end) return r;
+      continue;
+    }
+    if (!clipped && r.start <= start && end <= r.end) {
+      return r;
+    }
+  }
+  return undefined;
+}
+
+function insertMergedReadRange(
+  ranges: readonly ReadRange[],
+  next: ReadRange,
+): ReadRange[] {
+  const unclipped: ReadRange[] = [];
+  const clipped: ReadRange[] = [];
+  for (const r of ranges) {
+    if (r.clipped) clipped.push(r);
+    else unclipped.push(r);
+  }
+  if (next.clipped) {
+    if (!clipped.some((r) => r.start === next.start && r.end === next.end)) {
+      clipped.push(next);
+    }
+  } else {
+    unclipped.push(next);
+    unclipped.sort((a, b) => a.start - b.start || a.end - b.end);
+    const merged: ReadRange[] = [];
+    for (const r of unclipped) {
+      const prev = merged[merged.length - 1];
+      if (prev && r.start <= prev.end + 1) {
+        merged[merged.length - 1] = {
+          start: prev.start,
+          end: Math.max(prev.end, r.end),
+          clipped: false,
+        };
+      } else {
+        merged.push(r);
+      }
+    }
+    unclipped.length = 0;
+    unclipped.push(...merged);
+  }
+
+  const combined = [...unclipped, ...clipped];
+  while (combined.length > MAX_CACHED_RANGES_PER_FILE) {
+    let evictIdx = -1;
+    let smallestSpan = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < combined.length; i++) {
+      const r = combined[i];
+      if (!r) continue;
+      if (
+        r.start === next.start &&
+        r.end === next.end &&
+        r.clipped === next.clipped
+      ) {
+        continue;
+      }
+      const span = r.end - r.start;
+      if (span < smallestSpan) {
+        smallestSpan = span;
+        evictIdx = i;
+      }
+    }
+    if (evictIdx === -1) break;
+    combined.splice(evictIdx, 1);
+  }
+  return combined;
+}
 
 const MIN_BATCH_TRUNCATION_NOTE_BYTES = 128;
 
@@ -2684,6 +2901,8 @@ function formatBatchTruncationNote(
 type ReadSliceResult = {
   readonly text: string;
   readonly isError: boolean;
+  readonly dedupHit?: boolean;
+  readonly repoPrefixStripped?: boolean;
   readonly commitCache?: () => void;
 };
 
@@ -2698,12 +2917,14 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
 
   const base = resolve(opts.workdir);
   const realBase = existsSync(base) ? realpathSync(base) : base;
+  const workdirRepoPrefix = computeWorkdirRepoPrefix(realBase);
   const secrets = opts.secrets ?? [];
   const allowedReadSet = canonicalizeAllowedReadFiles(opts.allowedReadPaths);
+  const metrics = opts.metrics;
 
-  // Session-local identical-read dedup cache shared by read_file and
-  // read_files. Keyed by `${resolved}\0${start}\0${lastLine}`.
-  const readCache = new Map<string, ReadCacheEntry>();
+  // Session-local read dedup cache shared by read_file and read_files,
+  // keyed by canonical file path with merged line ranges and full-file SHA-256.
+  const readCache = new Map<string, FileReadCacheEntry>();
   let lastReadCacheEpoch = opts.readCacheEpoch?.();
   const syncReadCacheEpoch = (): void => {
     if (!opts.readCacheEpoch) return;
@@ -2714,17 +2935,14 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     }
   };
   const invalidateReadCache = (resolved: string): void => {
-    const prefix = `${resolved}\0`;
-    for (const key of readCache.keys()) {
-      if (key.startsWith(prefix)) readCache.delete(key);
-    }
+    readCache.delete(resolved);
   };
 
   /**
    * Shared single-file slice reader. Enforces path jailing (or exact
    * allowlist), regular-file, max-size, and binary guards, clamps the line
-   * window to MAX_READ_LINES and MAX_READ_BYTES, dedups identical unchanged
-   * reads, and redacts secrets in the returned text.
+   * window to MAX_READ_LINES and MAX_READ_BYTES, dedups identical and
+   * covered sub-range reads, and redacts secrets in the returned text.
    */
   const readSingleFileSlice = (
     path: string,
@@ -2736,11 +2954,13 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       isError: true,
     });
     try {
-      const { resolved, external } = resolveReadablePath(
-        realBase,
-        path,
-        allowedReadSet,
-      );
+      const { resolved, external, repoPrefixStripped } =
+        resolveWithRepoPrefixFallback(
+          realBase,
+          path,
+          workdirRepoPrefix,
+          allowedReadSet,
+        );
       if (!existsSync(resolved)) {
         return fail(`File not found: ${path}`);
       }
@@ -2808,32 +3028,6 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         : relative(realBase, resolved).replace(/\\/g, "/");
       const header = `File: ${displayPath} (lines ${start}-${lastLine} of ${totalLines})`;
 
-      syncReadCacheEpoch();
-      const sliceBody = out.join("\n");
-      const contentHash = createHash("sha256").update(sliceBody).digest("hex");
-      const cacheKey = `${resolved}\0${start}\0${lastLine}`;
-      const cached = readCache.get(cacheKey);
-      if (
-        cached &&
-        cached.contentHash === contentHash &&
-        cached.totalLines === totalLines
-      ) {
-        return {
-          text: redactSecrets(
-            `File: ${cached.displayPath} (lines ${start}-${lastLine} of ${cached.totalLines}) [unchanged; already read earlier in this session. Reuse the earlier content instead of re-reading.]`,
-            secrets,
-          ),
-          isError: false,
-        };
-      }
-      const commitCache = (): void => {
-        readCache.set(cacheKey, {
-          contentHash,
-          displayPath,
-          totalLines,
-        });
-      };
-
       const remaining = totalLines - lastLine;
       let footer = "";
       if (lineClipped) {
@@ -2844,9 +3038,69 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       } else if (clippedByBytes || remaining > 0) {
         footer = `\n... [truncated; ${remaining} line(s) remaining]`;
       }
+      const dedupFooter =
+        lineClipped ||
+        clippedByBytes ||
+        Math.min(totalLines, requestedEnd) > lastLine
+          ? footer
+          : "";
+
+      syncReadCacheEpoch();
+      const fileHash = createHash("sha256").update(buf).digest("hex");
+      const cached = readCache.get(resolved);
+      if (
+        cached &&
+        cached.fileHash === fileHash &&
+        cached.totalLines === totalLines
+      ) {
+        const covering = findCoveringReadRange(
+          cached.ranges,
+          start,
+          lastLine,
+          lineClipped,
+        );
+        if (covering) {
+          const isExact = covering.start === start && covering.end === lastLine;
+          const coverageNote = isExact
+            ? "[unchanged; already read earlier in this session. Reuse the earlier content instead of re-reading.]"
+            : `[unchanged; already read earlier in this session (covered by lines ${covering.start}-${covering.end}). Reuse the earlier content instead of re-reading.]`;
+          return {
+            text: redactSecrets(
+              `File: ${cached.displayPath} (lines ${start}-${lastLine} of ${cached.totalLines}) ${coverageNote}${dedupFooter}`,
+              secrets,
+            ),
+            isError: false,
+            dedupHit: true,
+            repoPrefixStripped,
+          };
+        }
+      }
+      const nextRange: ReadRange = {
+        start,
+        end: lastLine,
+        clipped: lineClipped,
+      };
+      const commitCache = (): void => {
+        const current = readCache.get(resolved);
+        const existingRanges =
+          current &&
+          current.fileHash === fileHash &&
+          current.totalLines === totalLines
+            ? current.ranges
+            : [];
+        readCache.set(resolved, {
+          fileHash,
+          displayPath,
+          totalLines,
+          ranges: insertMergedReadRange(existingRanges, nextRange),
+        });
+      };
+
+      const sliceBody = out.join("\n");
       return {
         text: redactSecrets(`${header}\n${sliceBody}${footer}`, secrets),
         isError: false,
+        repoPrefixStripped,
         commitCache,
       };
     } catch (err) {
@@ -2863,12 +3117,17 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     parameters: readFileSchema,
     executionMode: "parallel",
     execute: async (_id, params) => {
+      if (metrics) metrics.readFileCalls += 1;
       const res = readSingleFileSlice(
         params.path,
         params.startLine,
         params.endLine,
       );
       res.commitCache?.();
+      if (metrics && !res.isError) {
+        if (res.dedupHit) metrics.readDedupHits += 1;
+        if (res.repoPrefixStripped) metrics.repoPrefixFallbacks += 1;
+      }
       return textResult(res.text, secrets, res.isError);
     },
   };
@@ -2895,6 +3154,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           true,
         );
       }
+      if (metrics) metrics.readFilesCalls += 1;
       const parts: string[] = [];
       let bytes = 0;
       let errors = 0;
@@ -2925,6 +3185,13 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         }
         if (res.isError) errors++;
         res.commitCache?.();
+        if (metrics) {
+          metrics.readFilesSlices += 1;
+          if (!res.isError) {
+            if (res.dedupHit) metrics.readDedupHits += 1;
+            if (res.repoPrefixStripped) metrics.repoPrefixFallbacks += 1;
+          }
+        }
         parts.push(part);
         bytes += partBytes;
       }
@@ -2945,11 +3212,19 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     executionMode: "parallel",
     execute: async (_id, params, signal) => {
       try {
-        const { resolved: searchRoot, external } = resolveReadablePath(
+        const {
+          resolved: searchRoot,
+          external,
+          repoPrefixStripped,
+        } = resolveWithRepoPrefixFallback(
           realBase,
           params.path ?? ".",
+          workdirRepoPrefix,
           allowedReadSet,
         );
+        if (repoPrefixStripped && metrics) {
+          metrics.repoPrefixFallbacks += 1;
+        }
         if (!existsSync(searchRoot)) {
           return textResult(
             `Search path not found: ${params.path ?? "."}`,
@@ -3152,7 +3427,15 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     executionMode: "parallel",
     execute: async (_id, params, signal) => {
       try {
-        const searchRoot = resolveJailedPath(realBase, params.path ?? ".");
+        const { resolved: searchRoot, repoPrefixStripped } =
+          resolveWithRepoPrefixFallback(
+            realBase,
+            params.path ?? ".",
+            workdirRepoPrefix,
+          );
+        if (repoPrefixStripped && metrics) {
+          metrics.repoPrefixFallbacks += 1;
+        }
         if (!existsSync(searchRoot)) {
           return textResult(
             `Search path not found: ${params.path ?? "."}`,

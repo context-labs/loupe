@@ -1,7 +1,10 @@
+import { spawnSync } from "node:child_process";
 import {
+  mkdirSync,
   mkdtempSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -16,6 +19,7 @@ import {
   MAX_READ_FILES_BATCH_BYTES,
   createPiTools,
   type CreatePiToolsOptions,
+  type PiToolMetrics,
 } from "../src/pi-tools";
 
 const tempDirs: string[] = [];
@@ -223,24 +227,29 @@ describe("read_files batch tool", () => {
 });
 
 describe("per-session identical-read dedup", () => {
-  it("returns a pointer for an identical unchanged read and full content for new ranges", async () => {
+  it("returns a pointer for an identical unchanged read and full content for uncovered ranges", async () => {
     const workdir = makeTempDir();
     writeFileSync(join(workdir, "a.ts"), "one\ntwo\nthree\n");
     const tools = toolsFor(workdir);
     const readFile = getTool(tools, "read_file");
 
-    const first = textOf(await readFile.execute("c1", { path: "a.ts" }));
+    const first = textOf(
+      await readFile.execute("c1", { path: "a.ts", startLine: 1, endLine: 2 }),
+    );
     expect(first).toContain("1: one");
 
-    const second = textOf(await readFile.execute("c2", { path: "a.ts" }));
+    const second = textOf(
+      await readFile.execute("c2", { path: "a.ts", startLine: 1, endLine: 2 }),
+    );
     expect(second).toBe(
-      `File: a.ts (lines 1-4 of 4) ${UNCHANGED_MARKER} Reuse the earlier content instead of re-reading.]`,
+      `File: a.ts (lines 1-2 of 4) ${UNCHANGED_MARKER} Reuse the earlier content instead of re-reading.]`,
     );
 
     const other = textOf(
       await readFile.execute("c3", { path: "a.ts", startLine: 2 }),
     );
     expect(other).toContain("2: two");
+    expect(other).toContain("3: three");
     expect(other).not.toContain(UNCHANGED_MARKER);
   });
 
@@ -343,5 +352,415 @@ describe("per-session identical-read dedup", () => {
       }),
     );
     expect(other).toContain("1: one");
+  });
+
+  it("dedups strict sub-ranges, merges adjacent ranges, and serves partial overlaps", async () => {
+    const workdir = makeTempDir();
+    const lines = Array.from({ length: 120 }, (_, i) => `line-${i + 1}`);
+    writeFileSync(join(workdir, "big.ts"), `${lines.join("\n")}\n`);
+    const metrics: PiToolMetrics = {
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    };
+    const readFile = getTool(toolsFor(workdir, { metrics }), "read_file");
+
+    const first = textOf(
+      await readFile.execute("r1", {
+        path: "big.ts",
+        startLine: 1,
+        endLine: 40,
+      }),
+    );
+    expect(first).toContain("1: line-1");
+    expect(first).toContain("40: line-40");
+
+    // Strict sub-range inside 1-40 is deduped with coverage range.
+    const sub = textOf(
+      await readFile.execute("r2", {
+        path: "big.ts",
+        startLine: 10,
+        endLine: 25,
+      }),
+    );
+    expect(sub).toContain(
+      "[unchanged; already read earlier in this session (covered by lines 1-40).",
+    );
+    expect(sub).not.toContain("10: line-10");
+    expect(metrics.readDedupHits).toBe(1);
+
+    // Adjacent slice 41-80 is served fresh and merges with 1-40 into 1-80.
+    const adj = textOf(
+      await readFile.execute("r3", {
+        path: "big.ts",
+        startLine: 41,
+        endLine: 80,
+      }),
+    );
+    expect(adj).toContain("41: line-41");
+    expect(adj).not.toContain(UNCHANGED_MARKER);
+
+    // Cross-boundary sub-range 30-55 is now covered by merged 1-80.
+    const bridged = textOf(
+      await readFile.execute("r4", {
+        path: "big.ts",
+        startLine: 30,
+        endLine: 55,
+      }),
+    );
+    expect(bridged).toContain(
+      "[unchanged; already read earlier in this session (covered by lines 1-80).",
+    );
+    expect(metrics.readDedupHits).toBe(2);
+
+    // Partial overlap extending beyond 80 is served fresh and extends merged range to 1-100.
+    const overlap = textOf(
+      await readFile.execute("r5", {
+        path: "big.ts",
+        startLine: 70,
+        endLine: 100,
+      }),
+    );
+    expect(overlap).toContain("100: line-100");
+    expect(overlap).not.toContain(UNCHANGED_MARKER);
+
+    const coveredAfterExpand = textOf(
+      await readFile.execute("r6", {
+        path: "big.ts",
+        startLine: 5,
+        endLine: 95,
+      }),
+    );
+    expect(coveredAfterExpand).toContain("(covered by lines 1-100)");
+    expect(metrics.readDedupHits).toBe(3);
+    expect(metrics.readFileCalls).toBe(6);
+  });
+
+  it("keeps byte-clipped single-line reads isolated from merged ranges", async () => {
+    const workdir = makeTempDir();
+    const hugeLine = "x".repeat(60 * 1024);
+    writeFileSync(join(workdir, "wide.ts"), `line1\n${hugeLine}\nline3\n`);
+    const readFile = getTool(toolsFor(workdir), "read_file");
+
+    const clipped = textOf(
+      await readFile.execute("w1", {
+        path: "wide.ts",
+        startLine: 2,
+        endLine: 2,
+      }),
+    );
+    expect(clipped).toContain("exceeded");
+
+    // Exact repeat of clipped line still dedups and preserves the byte-cap truncation notice.
+    const clippedAgain = textOf(
+      await readFile.execute("w2", {
+        path: "wide.ts",
+        startLine: 2,
+        endLine: 2,
+      }),
+    );
+    expect(clippedAgain).toContain(UNCHANGED_MARKER);
+    expect(clippedAgain).toContain("exceeded");
+
+    // Reading line 1 and line 3 does not merge across clipped line 2.
+    await readFile.execute("w3", {
+      path: "wide.ts",
+      startLine: 1,
+      endLine: 1,
+    });
+    await readFile.execute("w4", {
+      path: "wide.ts",
+      startLine: 3,
+      endLine: 3,
+    });
+    const span = textOf(
+      await readFile.execute("w5", {
+        path: "wide.ts",
+        startLine: 1,
+        endLine: 3,
+      }),
+    );
+    // Line 1 fits, line 2 exceeds remaining bytes so slice stops at line 1 and is covered by 1-1.
+    expect(span).toContain("lines 1-1 of 4");
+    expect(span).toContain(UNCHANGED_MARKER);
+    expect(span).toContain("3 line(s) remaining");
+  });
+
+  it("preserves truncation notice on dedup hits when the requested slice exceeds MAX_READ_LINES", async () => {
+    const workdir = makeTempDir();
+    const lines = Array.from({ length: 500 }, (_, i) => `l-${i + 1}`);
+    writeFileSync(join(workdir, "long.ts"), lines.join("\n"));
+    const readFile = getTool(toolsFor(workdir), "read_file");
+
+    await readFile.execute("l1", {
+      path: "long.ts",
+      startLine: 1,
+      endLine: 400,
+    });
+    await readFile.execute("l2", {
+      path: "long.ts",
+      startLine: 401,
+      endLine: 500,
+    });
+
+    const cappedDedup = textOf(
+      await readFile.execute("l3", {
+        path: "long.ts",
+        startLine: 10,
+        endLine: 500,
+      }),
+    );
+    expect(cappedDedup).toContain("File: long.ts (lines 10-409 of 500)");
+    expect(cappedDedup).toContain("(covered by lines 1-500)");
+    expect(cappedDedup).toContain("truncated; 91 line(s) remaining");
+  });
+
+  it("dedups duplicate sub-ranges within the same read_files batch and tracks metrics accurately", async () => {
+    const workdir = makeTempDir();
+    writeFileSync(
+      join(workdir, "dup.ts"),
+      Array.from({ length: 30 }, (_, i) => `row-${i + 1}`).join("\n") + "\n",
+    );
+    const metrics: PiToolMetrics = {
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    };
+    const readFiles = getTool(toolsFor(workdir, { metrics }), "read_files");
+    const out = textOf(
+      await readFiles.execute("b1", {
+        files: [
+          { path: "dup.ts", startLine: 1, endLine: 20 },
+          { path: "dup.ts", startLine: 5, endLine: 10 },
+        ],
+      }),
+    );
+    expect(out).toContain("1: row-1");
+    expect(out).toContain("(covered by lines 1-20)");
+    expect(metrics.readFilesCalls).toBe(1);
+    expect(metrics.readFilesSlices).toBe(2);
+    expect(metrics.readDedupHits).toBe(1);
+  });
+});
+
+describe("subdirectory workdir repo-relative prefix fallback", () => {
+  function initRepoWithSubdir(): {
+    repo: string;
+    subdir: string;
+    outside: string;
+  } {
+    const parent = makeTempDir("loupe-subdir-prefix-");
+    const repo = join(parent, "repo");
+    const subdir = join(repo, "packages", "svc");
+    const sibling = join(repo, "packages", "other");
+    const outside = join(parent, "outside");
+    mkdirSync(join(subdir, "src"), { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    expect(spawnSync("git", ["init"], { cwd: repo }).status).toBe(0);
+    writeFileSync(join(subdir, "src", "app.ts"), "export const answer = 42;\n");
+    writeFileSync(join(sibling, "secret.ts"), "TOP_SECRET_SIBLING\n");
+    writeFileSync(join(outside, "escape.txt"), "OUTSIDE_SECRET\n");
+    return { repo, subdir, outside };
+  }
+
+  it("resolves repo-prefixed read_file, read_files, grep_files, and find_files paths inside the workdir jail", async () => {
+    const { subdir } = initRepoWithSubdir();
+    const metrics: PiToolMetrics = {
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    };
+    const tools = toolsFor(subdir, { metrics });
+
+    // read_file with repo-relative prefix resolves to canonical workdir path.
+    const r1 = await getTool(tools, "read_file").execute("p1", {
+      path: "packages/svc/src/app.ts",
+    });
+    expect(r1.isError).not.toBe(true);
+    expect(textOf(r1)).toContain("File: src/app.ts (lines 1-2 of 2)");
+    expect(textOf(r1)).toContain("1: export const answer = 42;");
+
+    // Reading the same file with workdir-relative path hits dedup cache.
+    const r2 = await getTool(tools, "read_file").execute("p2", {
+      path: "src/app.ts",
+    });
+    expect(textOf(r2)).toContain(UNCHANGED_MARKER);
+    expect(metrics.readDedupHits).toBe(1);
+
+    // read_files with ./ prefixed repo path also works and hits dedup.
+    const rf = await getTool(tools, "read_files").execute("p3", {
+      files: [{ path: "./packages/svc/src/app.ts" }],
+    });
+    expect(rf.isError).not.toBe(true);
+    expect(textOf(rf)).toContain(UNCHANGED_MARKER);
+
+    // grep_files with exact subdir prefix or nested path works.
+    const g1 = await getTool(tools, "grep_files").execute("p4", {
+      pattern: "answer",
+      path: "packages/svc",
+    });
+    expect(g1.isError).not.toBe(true);
+    expect(textOf(g1)).toContain("src/app.ts:1:export const answer = 42;");
+
+    // find_files with repo-relative subdir path works.
+    const f1 = await getTool(tools, "find_files").execute("p5", {
+      path: "packages/svc/src",
+    });
+    expect(f1.isError).not.toBe(true);
+    expect(textOf(f1)).toContain("src/app.ts");
+    expect(metrics.repoPrefixFallbacks).toBe(4);
+  });
+
+  it("prefers real nested directories matching the prefix and rejects sibling, traversal, and symlink escapes", async () => {
+    const { subdir, outside } = initRepoWithSubdir();
+    mkdirSync(join(subdir, "packages", "svc", "src"), { recursive: true });
+    writeFileSync(
+      join(subdir, "packages", "svc", "src", "app.ts"),
+      "export const nested = true;\n",
+    );
+    symlinkSync(join(outside, "escape.txt"), join(subdir, "evil-link"));
+
+    const tools = toolsFor(subdir);
+    const readFile = getTool(tools, "read_file");
+
+    // Existing nested file wins over prefix stripping.
+    const nested = await readFile.execute("n1", {
+      path: "packages/svc/src/app.ts",
+    });
+    expect(nested.isError).not.toBe(true);
+    expect(textOf(nested)).toContain("nested = true");
+    expect(textOf(nested)).toContain("File: packages/svc/src/app.ts");
+
+    // Sibling repo directory is never readable.
+    const siblingRes = await readFile.execute("n2", {
+      path: "packages/other/secret.ts",
+    });
+    expect(siblingRes.isError).toBe(true);
+    expect(textOf(siblingRes)).toContain("File not found");
+    expect(textOf(siblingRes)).not.toContain("TOP_SECRET_SIBLING");
+
+    // Parent traversal is blocked.
+    const escapeRes = await readFile.execute("n3", {
+      path: "packages/svc/../../other/secret.ts",
+    });
+    expect(escapeRes.isError).toBe(true);
+    expect(textOf(escapeRes)).toMatch(/escapes workdir|File not found/i);
+    expect(textOf(escapeRes)).not.toContain("TOP_SECRET_SIBLING");
+
+    // Symlink escape through repo prefix is still blocked by resolveJailedPath.
+    const symlinkRes = await readFile.execute("n4", {
+      path: "packages/svc/evil-link",
+    });
+    expect(symlinkRes.isError).toBe(true);
+    expect(textOf(symlinkRes)).toMatch(/escapes workdir via symlink/i);
+    expect(textOf(symlinkRes)).not.toContain("OUTSIDE_SECRET");
+
+    // edit_file stays strictly literal and does not strip repo prefix.
+    const editRes = await getTool(tools, "edit_file").execute("n5", {
+      path: "packages/svc/missing.ts",
+      oldText: "a",
+      newText: "b",
+    });
+    expect(editRes.isError).toBe(true);
+    expect(textOf(editRes)).toContain("File not found");
+  });
+
+  it("handles ..-prefixed dir names, ignores fake .git files, and stops climbing at broken .git symlinks", async () => {
+    const parent = makeTempDir("loupe-subdir-markers-");
+    const repo = join(parent, "repo");
+    const dotted = join(repo, "..fixtures");
+    const intermediate = join(repo, "sub");
+    const nested = join(intermediate, "pkg");
+    const brokenParent = join(repo, "broken-parent");
+    const brokenChild = join(brokenParent, "child");
+    mkdirSync(dotted, { recursive: true });
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(brokenChild, { recursive: true });
+
+    expect(spawnSync("git", ["init"], { cwd: repo }).status).toBe(0);
+    writeFileSync(join(dotted, "ok.ts"), "export const dotted = 1;\n");
+    writeFileSync(join(intermediate, ".git"), "not a gitdir pointer\n");
+    writeFileSync(join(nested, "ok.ts"), "export const nested = 2;\n");
+    symlinkSync(join(parent, "nonexistent-git"), join(brokenParent, ".git"));
+    writeFileSync(join(brokenChild, "ok.ts"), "export const child = 3;\n");
+
+    // Directory named ..fixtures still resolves its repo-relative prefix.
+    const dottedRead = await getTool(toolsFor(dotted), "read_file").execute(
+      "m1",
+      { path: "..fixtures/ok.ts" },
+    );
+    expect(dottedRead.isError).not.toBe(true);
+    expect(textOf(dottedRead)).toContain("dotted = 1");
+
+    // Fake .git file in intermediate dir is ignored so real repo root wins.
+    const nestedRead = await getTool(toolsFor(nested), "read_file").execute(
+      "m2",
+      { path: "sub/pkg/ok.ts" },
+    );
+    expect(nestedRead.isError).not.toBe(true);
+    expect(textOf(nestedRead)).toContain("nested = 2");
+
+    // Broken .git symlink stops the ancestor walk so outer repo prefix is not used.
+    const brokenRead = await getTool(
+      toolsFor(brokenChild),
+      "read_file",
+    ).execute("m3", { path: "broken-parent/child/ok.ts" });
+    expect(brokenRead.isError).toBe(true);
+    expect(textOf(brokenRead)).toContain("File not found");
+  });
+});
+
+describe("git_inspect show revision-count flags", () => {
+  it("allows -n, --max-count, and numeric shorthands on git show while rejecting non-integer and -n=1 forms", async () => {
+    const repo = makeTempDir("loupe-git-show-n-");
+    expect(spawnSync("git", ["init"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    writeFileSync(join(repo, "hello.txt"), "hello world\n");
+    spawnSync("git", ["add", "."], { cwd: repo });
+    expect(
+      spawnSync("git", ["commit", "-m", "initial commit"], { cwd: repo })
+        .status,
+    ).toBe(0);
+
+    const gitInspect = getTool(toolsFor(repo), "git_inspect");
+
+    for (const args of [
+      ["-p", "-n", "1", "HEAD"],
+      ["--stat", "--max-count=1", "HEAD"],
+      ["--oneline", "-n1", "HEAD"],
+      ["--oneline", "-1", "HEAD"],
+    ]) {
+      const res = await gitInspect.execute("show-ok", {
+        subcommand: "show",
+        args,
+      });
+      expect(res.isError).not.toBe(true);
+      expect(textOf(res)).toContain("initial commit");
+    }
+
+    const bad = await gitInspect.execute("show-bad", {
+      subcommand: "show",
+      args: ["-n", "abc", "HEAD"],
+    });
+    expect(bad.isError).toBe(true);
+    expect(textOf(bad)).toMatch(/Invalid value/i);
+
+    const badShortEq = await gitInspect.execute("show-bad-eq", {
+      subcommand: "show",
+      args: ["-n=1", "HEAD"],
+    });
+    expect(badShortEq.isError).toBe(true);
+    expect(textOf(badShortEq)).toMatch(/Disallowed git flag/i);
   });
 });

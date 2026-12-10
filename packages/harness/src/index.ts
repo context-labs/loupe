@@ -49,6 +49,7 @@ export {
   resolveReadablePath,
   type CreatePiToolsOptions,
   type PiToolList,
+  type PiToolMetrics,
 } from "./pi-tools";
 export * from "./trace";
 
