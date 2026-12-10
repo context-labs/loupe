@@ -13,7 +13,7 @@ action by a git ref:
 
 | Ref | Resolves to | Use when |
 |-----|-------------|----------|
-| `@v0` | the **latest** `v0.x.y` (a moving tag) | internal repos that want fixes automatically — **recommended default** |
+| `@v0` | the **latest** `v0.x.y` (a moving tag) | repos that want fixes automatically (recommended default) |
 | `@v0.10.1` | that **exact** version, forever | you need reproducible, pinned behavior |
 | `@<full-sha>` | that exact commit | maximum immutability (a tag can be force-moved; a SHA cannot) |
 | `@main` | the tip of `main` | not recommended — unreleased, may break |
@@ -55,15 +55,29 @@ git push origin v0.11.0
 That tag push fires [`.github/workflows/release.yml`](../.github/workflows/release.yml),
 which:
 
-1. **gates** on `task check` (same format + lint + tsc + tests a PR runs) — a
-   release that wouldn't pass a PR never ships;
-2. **moves the `v0` major tag** to this commit, so `@v0` consumers pick it up
-   (no manual `git tag -f v0` / force-push);
-3. **publishes a GitHub Release** for the version with auto-generated notes.
+1. **gates** on `task check`, `task formal` (pinned `everystate`), and a clean
+   `--production` install smoke check (with `setup-bun` caching disabled) so a
+   release that would not pass PR checks never ships;
+2. **moves the major tag (`v0`)** only for stable `v<major>.<minor>.<patch>`
+   tags that are at or ahead of the highest existing stable `v<major>.*.*` tag,
+   so prereleases and older patch/backport tags never regress `@v0` backwards
+   (skips pushing if the major tag already points at the target commit);
+3. **publishes a GitHub Release** idempotently (checks `gh release view` first
+   and skips creation if the release already exists, so workflow re-runs never
+   fail with HTTP 422).
 
 The workflow triggers only on exact-version tags (`v*.*.*`); the `v0` tag it
 pushes has no dots after the major, so it never re-triggers itself. There is no
-build or upload step — the Action runs from source, so the tag *is* the release.
+build or upload step: the Action runs from source, so the tag *is* the release.
+
+### Tag protection and the moving major tag
+
+If your repository uses a GitHub tag ruleset to keep version tags immutable, do
+not block updates on moving major tags with a blanket `refs/tags/v*` rule unless
+the release workflow actor has bypass permission. Instead, either scope the
+immutability ruleset to exact version tags (`refs/tags/v*.*.*`) or explicitly
+exclude moving major tags (for example `refs/tags/v0`) so `release.yml` can
+advance the major tag while every `vX.Y.Z` tag remains immutable.
 
 Verify:
 

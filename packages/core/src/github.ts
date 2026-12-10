@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
 
 import { retry } from "@octokit/plugin-retry";
 import { throttling } from "@octokit/plugin-throttling";
@@ -19,6 +18,7 @@ import {
   normalizeModelId,
 } from "./ensemble";
 export { formatModelDisplay, formatModelList } from "./ensemble";
+import { safelistEnv } from "./env";
 import {
   computeFindingFingerprint,
   findingFingerprintMarker,
@@ -32,6 +32,7 @@ import {
   stripLoupeDrawers,
   type AggregatePromptFinding,
 } from "./markdown-enrich";
+import { resolveWithin } from "./paths";
 import {
   anchorLabel,
   severityRank,
@@ -377,6 +378,47 @@ const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const GIT_FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const GIT_COMPARE_TIMEOUT_MS = 30_000;
 
+const GIT_ENV_SAFELIST = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LANG",
+  "LC_ALL",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "GIT_SSL_CAINFO",
+] as const;
+
+function minimalGitEnv(token?: string): Record<string, string> {
+  const base: Record<string, string> = {
+    ...safelistEnv(GIT_ENV_SAFELIST),
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  if (!token) return base;
+  // Pass ephemeral per-host HTTP Basic auth via GIT_CONFIG_* env vars (never
+  // argv) so tokens stay out of process listings while overriding any persisted
+  // extraheader from actions/checkout.
+  return {
+    ...base,
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_1: `Authorization: Basic ${Buffer.from(
+      `x-access-token:${token}`,
+    ).toString("base64")}`,
+  };
+}
+
 /**
  * Compute the exact set of paths whose content differs between `base` and
  * `head` using local git, bypassing GitHub's 300-file REST compare cap.
@@ -394,47 +436,39 @@ export function changedFilesBetweenViaGit(
   if (!existsSync(cwd) || !GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) {
     return undefined;
   }
-  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  const runGit = (args: readonly string[]) =>
+  const gitEnv = minimalGitEnv();
+  const fetchEnv = minimalGitEnv(token);
+  const runGit = (
+    args: readonly string[],
+    env: Record<string, string> = gitEnv,
+  ) =>
     spawnSync("git", args, {
       cwd,
-      env: gitEnv,
+      env,
       encoding: "utf8",
       timeout: GIT_COMPARE_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
     });
   if (runGit(["rev-parse", "--git-dir"]).status !== 0) return undefined;
 
-  // Use ephemeral per-host HTTP Basic auth when `token` is provided so
-  // checkouts created with `persist-credentials: false` can still fetch
-  // missing commits on private repos.
-  const fetchArgs = (refSpec: string): readonly string[] =>
-    token
-      ? [
-          "-c",
-          "http.https://github.com/.extraheader=",
-          "-c",
-          `http.https://github.com/.extraheader=Authorization: Basic ${Buffer.from(
-            `x-access-token:${token}`,
-          ).toString("base64")}`,
-          "fetch",
-          "--depth=1",
-          "--no-tags",
-          "origin",
-          refSpec,
-        ]
-      : ["fetch", "--depth=1", "--no-tags", "origin", refSpec];
+  const fetchArgs = (refSpec: string): readonly string[] => [
+    "fetch",
+    "--depth=1",
+    "--no-tags",
+    "origin",
+    refSpec,
+  ];
 
   const ensureCommit = (sha: string, fallbackRef?: string): boolean => {
     if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) return true;
     if (GIT_FULL_SHA_RE.test(sha)) {
-      runGit(fetchArgs(sha));
+      runGit(fetchArgs(sha), fetchEnv);
       if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
         return true;
       }
     }
     if (fallbackRef) {
-      runGit(fetchArgs(fallbackRef));
+      runGit(fetchArgs(fallbackRef), fetchEnv);
       if (runGit(["cat-file", "-e", `${sha}^{commit}`]).status === 0) {
         return true;
       }
@@ -513,7 +547,7 @@ export function changedLinesBetweenViaGit(
   if (!existsSync(cwd) || !GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) {
     return undefined;
   }
-  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  const gitEnv = minimalGitEnv();
   const runGit = (args: readonly string[]) =>
     spawnSync("git", args, {
       cwd,
@@ -628,19 +662,24 @@ export type Conventions = {
   readonly found: readonly string[];
 };
 
+/** Default character budget for combined convention docs fetched from PR head. */
+export const DEFAULT_MAX_CONVENTIONS_CHARS = 48_000;
+const CONVENTIONS_TRUNCATION_NOTICE = "\n... (truncated to convention budget)";
+
 /**
  * Fetch convention documents (e.g. CLAUDE.md, AGENTS.md) at the PR head commit.
- * Paths are fetched in parallel while preserving input order, and duplicate
+ * Paths are fetched in parallel while preserving input order, duplicate
  * documents (such as `CLAUDE.md -> AGENTS.md` symlinks, which GitHub's content
  * API resolves to identical file content under distinct blob SHAs) are
- * deduplicated by trimmed content hash so the system prompt is never inflated
- * with identical copies.
+ * deduplicated by trimmed content hash, and combined output is strictly capped
+ * at `maxChars`.
  */
 export async function fetchConventions(
   octokit: Octokit,
   ref: PullRef,
   paths: readonly string[],
   headSha?: string,
+  maxChars: number = DEFAULT_MAX_CONVENTIONS_CHARS,
 ): Promise<Conventions> {
   const sha = headSha ?? (await octokit.pulls.get(ref)).data.head.sha;
   const fetched = await Promise.all(
@@ -657,7 +696,7 @@ export async function fetchConventions(
           return { path, text };
         }
       } catch {
-        // file not present at head — skip
+        // file not present at head: skip
       }
       return undefined;
     }),
@@ -665,6 +704,7 @@ export async function fetchConventions(
   const parts: string[] = [];
   const found: string[] = [];
   const seenContent = new Set<string>();
+  let usedChars = 0;
   for (const item of fetched) {
     if (!item) continue;
     const normalized = item.text.trim();
@@ -672,8 +712,22 @@ export async function fetchConventions(
     const digest = createHash("sha256").update(normalized).digest("hex");
     if (seenContent.has(digest)) continue;
     seenContent.add(digest);
-    parts.push(`# ${item.path}\n\n${item.text}`);
+    const section = `# ${item.path}\n\n${item.text}`;
+    const sepLen = parts.length > 0 ? "\n\n---\n\n".length : 0;
+    if (maxChars > 0 && usedChars + sepLen + section.length > maxChars) {
+      const remaining = maxChars - usedChars - sepLen;
+      if (remaining > CONVENTIONS_TRUNCATION_NOTICE.length + 20) {
+        const sliceLen = remaining - CONVENTIONS_TRUNCATION_NOTICE.length;
+        parts.push(
+          `${section.slice(0, sliceLen)}${CONVENTIONS_TRUNCATION_NOTICE}`,
+        );
+        found.push(item.path);
+      }
+      break;
+    }
+    parts.push(section);
     found.push(item.path);
+    usedChars += sepLen + section.length;
   }
   return { text: parts.join("\n\n---\n\n"), found };
 }
@@ -797,6 +851,7 @@ type ReviewThreadCommentNode = {
   body: string;
   url: string;
   author: { login: string } | null;
+  authorAssociation?: string | null;
   replyTo: { id: string } | null;
 };
 
@@ -852,7 +907,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           viewerCanResolve
           comments(first: 50) {
             pageInfo { hasNextPage endCursor }
-            nodes { databaseId body url author { login } replyTo { id } }
+            nodes { databaseId body url author { login } authorAssociation replyTo { id } }
           }
         }
       }
@@ -866,7 +921,7 @@ query LoupeReviewThreadComments($threadId: ID!, $after: String) {
     ... on PullRequestReviewThread {
       comments(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { databaseId body url author { login } replyTo { id } }
+        nodes { databaseId body url author { login } authorAssociation replyTo { id } }
       }
     }
   }
@@ -1154,6 +1209,101 @@ function parseRootSeverityAndTitle(body: string): {
   return {};
 }
 
+const TRUSTED_AUTHOR_ASSOCIATIONS = new Set([
+  "OWNER",
+  "MEMBER",
+  "COLLABORATOR",
+]);
+const TRUSTED_COLLABORATOR_PERMISSIONS = new Set([
+  "admin",
+  "maintain",
+  "write",
+]);
+const collaboratorPermissionCache = new WeakMap<
+  Octokit,
+  Map<string, Promise<boolean>>
+>();
+
+/**
+ * Check whether `login` holds write/maintain/admin permission on `ref`'s repo,
+ * caching lookups per `(octokit, owner, repo, login)`. Returns `undefined` when
+ * the Octokit instance does not expose `repos.getCollaboratorPermissionLevel`
+ * (e.g. partial test mocks); fails closed (`false`) on API errors (404/403).
+ */
+async function checkCollaboratorWriteAccess(
+  octokit: Octokit,
+  ref: PullRef,
+  login: string,
+): Promise<boolean | undefined> {
+  if (typeof octokit.repos?.getCollaboratorPermissionLevel !== "function") {
+    return undefined;
+  }
+  let perOctokit = collaboratorPermissionCache.get(octokit);
+  if (!perOctokit) {
+    perOctokit = new Map<string, Promise<boolean>>();
+    collaboratorPermissionCache.set(octokit, perOctokit);
+  }
+  const cacheKey = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}/${login.toLowerCase()}`;
+  let pending = perOctokit.get(cacheKey);
+  if (!pending) {
+    pending = octokit.repos
+      .getCollaboratorPermissionLevel({
+        owner: ref.owner,
+        repo: ref.repo,
+        username: login,
+      })
+      .then(({ data }) =>
+        typeof data?.permission === "string"
+          ? TRUSTED_COLLABORATOR_PERMISSIONS.has(data.permission.toLowerCase())
+          : false,
+      )
+      .catch(() => false);
+    perOctokit.set(cacheKey, pending);
+  }
+  return pending;
+}
+
+function isTrustedAssociation(association: string | null | undefined): boolean {
+  return (
+    typeof association === "string" &&
+    TRUSTED_AUTHOR_ASSOCIATIONS.has(association.toUpperCase())
+  );
+}
+
+/**
+ * Verify that `resolverLogin` is authorized to dismiss a Loupe thread.
+ * When `repos.getCollaboratorPermissionLevel` is available, requires real
+ * `admin`/`maintain`/`write` repo permission. Otherwise, falls back to any
+ * `authorAssociation` observed on comments by `resolverLogin` in the thread
+ * (allowing legacy unit-test mocks that supply neither).
+ */
+async function isAuthorizedResolver(
+  octokit: Octokit,
+  ref: PullRef,
+  resolverLogin: string,
+  threadComments: ReadonlyArray<ReviewThreadCommentNode | null>,
+): Promise<boolean> {
+  const permTrusted = await checkCollaboratorWriteAccess(
+    octokit,
+    ref,
+    resolverLogin,
+  );
+  if (permTrusted !== undefined) return permTrusted;
+
+  const associations: string[] = [];
+  for (const c of threadComments) {
+    if (!c?.author?.login) continue;
+    if (!isSameActor(c.author.login, resolverLogin)) continue;
+    if (typeof c.authorAssociation === "string" && c.authorAssociation) {
+      associations.push(c.authorAssociation);
+    }
+  }
+  if (associations.length > 0) {
+    return associations.some((assoc) => isTrustedAssociation(assoc));
+  }
+  return true;
+}
+
 /** Shared walker over this PR's loupe-authored review threads, selecting either
  * the resolved or the unresolved ones. */
 async function listLoupeFindingsByResolution(
@@ -1220,13 +1370,23 @@ async function listLoupeFindingsByResolution(
           }
         }
         if (!effectiveResolvedBy) continue;
+        if (
+          !(await isAuthorizedResolver(
+            octokit,
+            ref,
+            effectiveResolvedBy,
+            allComments,
+          ))
+        ) {
+          continue;
+        }
       }
 
       const fingerprint = parseFindingFingerprint(root.body);
       const parsedHeader = parseRootSeverityAndTitle(root.body);
       const body = root.body
         .replace(
-          /\n\n<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
+          /\n*\s*<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
           "",
         )
         .replace(
@@ -1237,8 +1397,26 @@ async function listLoupeFindingsByResolution(
       const replies: ThreadReply[] = [];
       for (const c of allComments.slice(1)) {
         if (!c) continue;
-        const author = c.author?.login ?? "unknown";
+        const author = c.author?.login;
+        if (!author) continue;
         if (isSameActor(author, self)) continue;
+        if (isBotLogin(author)) continue;
+        const matchesAuthorizedResolver =
+          effectiveResolvedBy !== undefined &&
+          isSameActor(author, effectiveResolvedBy);
+        if (!matchesAuthorizedResolver) {
+          const hasAssoc =
+            typeof c.authorAssociation === "string" &&
+            c.authorAssociation.length > 0;
+          if (hasAssoc && !isTrustedAssociation(c.authorAssociation)) continue;
+          const collabTrusted = await checkCollaboratorWriteAccess(
+            octokit,
+            ref,
+            author,
+          );
+          if (collabTrusted === false) continue;
+          if (!hasAssoc && collabTrusted === undefined) continue;
+        }
         const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
         if (text) replies.push({ author, body: text });
       }
@@ -1918,10 +2096,15 @@ function codeFence(content: string): string {
   return "`".repeat(Math.max(3, maxRun + 1));
 }
 
-function stripLoupeMarkers(text: string): string {
-  return text
-    .replace(/<!--\s*loupe:[\s\S]*?-->/gi, "")
-    .replace(/<!--\s*loupe:/gi, "");
+export function stripLoupeMarkers(text: string): string {
+  let prev = text;
+  while (true) {
+    const next = prev
+      .replace(/<!--\s*loupe:[\s\S]*?-->/gi, "")
+      .replace(/<!--\s*loupe:/gi, "");
+    if (next === prev) return next;
+    prev = next;
+  }
 }
 
 /** Format a GitHub committable suggestion block using a fence wider than any backtick run inside it. */
@@ -4674,14 +4857,8 @@ function readHeadFileSafely(
   cache: Map<string, string | undefined>,
 ): string | undefined {
   if (cache.has(relPath)) return cache.get(relPath);
-  const absRoot = resolve(workdir);
-  const absTarget = resolve(absRoot, relPath);
-  const rel = relative(absRoot, absTarget);
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
-    cache.set(relPath, undefined);
-    return undefined;
-  }
   try {
+    const absTarget = resolveWithin(workdir, relPath);
     const content = readFileSync(absTarget, "utf8");
     cache.set(relPath, content);
     return content;

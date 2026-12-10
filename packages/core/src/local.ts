@@ -16,7 +16,7 @@ const DEFAULT_BASE_REFS = [
 ] as const;
 
 /** Hard ceiling on combined local convention docs to prevent prompt blowup. */
-const DEFAULT_MAX_CONVENTIONS_CHARS = 200_000;
+const DEFAULT_MAX_CONVENTIONS_CHARS = 48_000;
 
 export type LocalDiffOptions = {
   readonly base?: string;
@@ -304,10 +304,9 @@ function buildUntrackedDiffFiles(
 
   const extra: DiffFile[] = [];
   for (const relPath of relPaths) {
-    const absPath = resolveWithin(workdir, relPath);
-    if (!absPath) continue;
     let buf: Buffer;
     try {
+      const absPath = resolveWithin(workdir, relPath);
       const st = statSync(absPath);
       if (!st.isFile() || st.size === 0 || st.size > MAX_UNTRACKED_FILE_BYTES) {
         continue;

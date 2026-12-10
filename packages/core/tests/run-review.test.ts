@@ -1728,6 +1728,32 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     const rendered = renderPriorDiscussions(resolved, new Set(["svc/a.ts"]));
     expect(rendered).toContain("svc/a.ts:40");
     expect(rendered).toContain("Reply (@dev): Intentional tradeoff");
+
+    // Out-of-scope resolved threads with replies MUST NOT leak into scoped reviewers.
+    const withOutOfScope = [
+      ...resolved,
+      {
+        reviewer: "code",
+        path: "svc/unrelated.ts",
+        line: 10,
+        body: "🟡 **warning** Unrelated finding",
+        sha: SHA_A,
+        resolvedBy: "alice",
+        replies: [
+          {
+            author: "alice",
+            body: "Unrelated file reply must stay out of svc/a.ts scope.",
+          },
+        ],
+      },
+    ];
+    const scopedRendered = renderPriorDiscussions(
+      withOutOfScope,
+      new Set(["svc/a.ts"]),
+    );
+    expect(scopedRendered).toContain("svc/a.ts:40");
+    expect(scopedRendered).not.toContain("svc/unrelated.ts");
+    expect(scopedRendered).not.toContain("Unrelated file reply");
   });
 
   it("ignores bot-auto-resolved threads in semantic dismissal and prior-discussion prompt rendering", () => {

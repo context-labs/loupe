@@ -491,4 +491,93 @@ describe("runVerifiedFix", () => {
     );
     expect(listWorktrees(repo)).toHaveLength(1);
   });
+
+  it("defers node_modules symlink until after harness finishes and before verifyCommand runs", async () => {
+    const repo = createTempRepo({
+      ".gitignore": "node_modules/\n",
+      "src/math.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+      "test.mjs":
+        'import { existsSync } from "node:fs";\nimport { add } from "./src/math.mjs";\nif (!existsSync("./node_modules/marker.txt")) {\n  console.error("missing node_modules symlink during verify");\n  process.exit(1);\n}\nif (add(2, 3) !== 5) process.exit(1);\nconsole.log("VERIFY_OK");\n',
+    });
+    mkdirSync(join(repo, "node_modules"), { recursive: true });
+    writeFileSync(join(repo, "node_modules/marker.txt"), "ok\n", "utf8");
+
+    let nodeModulesVisibleDuringHarness = true;
+    const harness: Harness = {
+      name: "fake-deferred-nm",
+      credentialKeys: [],
+      available: async () => true,
+      async review(ctx: HarnessContext): Promise<string> {
+        nodeModulesVisibleDuringHarness = existsSync(
+          join(ctx.workdir, "node_modules"),
+        );
+        writeFileSync(
+          join(ctx.workdir, "src/math.mjs"),
+          "export function add(a, b) {\n  return a + b;\n}\n",
+          "utf8",
+        );
+        return "Fixed add.";
+      },
+    };
+
+    const result = await runVerifiedFix({
+      workdir: repo,
+      findings: SAMPLE_FINDINGS,
+      harness,
+      verifyCommand: "node test.mjs",
+      apply: true,
+    });
+
+    expect(nodeModulesVisibleDuringHarness).toBe(false);
+    expect(result.ok).toBe(true);
+    expect(result.applied).toBe(true);
+    expect(result.verifyPassed).toBe(true);
+    expect(result.verifyOutput).toContain("VERIFY_OK");
+    expect(readFileSync(join(repo, "node_modules/marker.txt"), "utf8")).toBe(
+      "ok\n",
+    );
+    expect(listWorktrees(repo)).toHaveLength(1);
+  });
+
+  it("captures and applies edits even when the fix harness commits inside the isolated worktree", async () => {
+    const repo = createTempRepo({
+      "src/math.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+      "test.mjs":
+        'import { add } from "./src/math.mjs";\nif (add(2, 3) !== 5) process.exit(1);\n',
+    });
+
+    const harness: Harness = {
+      name: "fake-committing-harness",
+      credentialKeys: [],
+      available: async () => true,
+      async review(ctx: HarnessContext): Promise<string> {
+        writeFileSync(
+          join(ctx.workdir, "src/math.mjs"),
+          "export function add(a, b) {\n  return a + b;\n}\n",
+          "utf8",
+        );
+        git(ctx.workdir, ["add", "src/math.mjs"]);
+        git(ctx.workdir, ["commit", "-m", "harness local commit"]);
+        return "Committed fix inside worktree.";
+      },
+    };
+
+    const result = await runVerifiedFix({
+      workdir: repo,
+      findings: SAMPLE_FINDINGS,
+      harness,
+      verifyCommand: "node test.mjs",
+      apply: true,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.applied).toBe(true);
+    expect(result.verifyPassed).toBe(true);
+    expect(result.filesChanged).toEqual(["src/math.mjs"]);
+    expect(result.diff).toContain("return a + b;");
+    expect(readFileSync(join(repo, "src/math.mjs"), "utf8")).toContain(
+      "return a + b;",
+    );
+    expect(listWorktrees(repo)).toHaveLength(1);
+  });
 });

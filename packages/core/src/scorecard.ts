@@ -1389,10 +1389,9 @@ function isLoupeActor(
   actor: GraphqlActor | undefined,
   selfLogin: string | undefined,
 ): boolean {
-  if (actorIsBot(actor ?? null)) return true;
-  return Boolean(
-    selfLogin && actor?.login && isSameActor(actor.login, selfLogin),
-  );
+  if (!actor?.login) return false;
+  if (selfLogin) return isSameActor(actor.login, selfLogin);
+  return actorIsBot(actor);
 }
 
 function parseIssueCommentsForStatus(
