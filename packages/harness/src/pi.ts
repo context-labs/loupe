@@ -1757,6 +1757,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             const attemptErrorText = attemptError.errorMessage ?? "";
             const attemptErrorKind = classifyHarnessError(attemptErrorText);
             if (
+              attemptEvents.length === 0 &&
               activeModel.api === "openai-completions" &&
               !activeCandidate.explicitPromptCacheKeyMode &&
               !disabledCacheKeyCandidates.has(activeCandidateIndex) &&

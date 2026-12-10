@@ -5626,6 +5626,62 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       ).rejects.toThrow();
       expect(seenModes).toEqual(["enabled"]);
     });
+
+    it("does not retry or memoize prompt_cache_key rejection after streaming activity has started", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-key-post-stream-");
+      const seenModes: Array<string | undefined> = [];
+      const streamFn: StreamFn = (model) => {
+        const compat = (model as { compat?: Record<string, unknown> }).compat;
+        seenModes.push(compat?.["promptCacheKeyMode"] as string | undefined);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const partial = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "partial" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial });
+          const errMsg = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "400 invalid prompt_cache_key echoed after stream start",
+          );
+          stream.push({ type: "error", reason: "error", error: errMsg });
+        });
+        return stream;
+      };
+      await expect(
+        piHarness({
+          streamFn,
+          maxTurnRetries: 0,
+          maxTotalRetries: 0,
+        }).review(customCtx(workdir)),
+      ).rejects.toThrow(/prompt_cache_key/);
+      expect(seenModes).toEqual(["enabled"]);
+
+      // A subsequent run on the same model must still send prompt_cache_key.
+      const nextModes: Array<string | undefined> = [];
+      await piHarness({
+        streamFn: (model) => {
+          const compat = (model as { compat?: Record<string, unknown> }).compat;
+          nextModes.push(compat?.["promptCacheKeyMode"] as string | undefined);
+          const stream = createAssistantMessageEventStream();
+          queueMicrotask(() => {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "text", text: "still-enabled" }],
+                "stop",
+              ),
+            );
+          });
+          return stream;
+        },
+      }).review(customCtx(workdir));
+      expect(nextModes).toEqual(["enabled"]);
+    });
   });
 
   describe("absolute compaction ceiling and read dedup epoch", () => {
