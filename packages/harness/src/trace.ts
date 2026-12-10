@@ -102,13 +102,15 @@ export function redactSecrets(
   text: string,
   secrets: readonly string[],
 ): string {
-  if (secrets.length === 0) return text;
+  if (secrets.length === 0 || text.length < MIN_SECRET_LENGTH) return text;
+  const ordered = [
+    ...new Set(secrets.filter((s) => s.length >= MIN_SECRET_LENGTH)),
+  ].sort((a, b) => b.length - a.length);
+  if (ordered.length === 0) return text;
   let out = text;
-  for (const secret of secrets) {
-    if (!secret || secret.length < MIN_SECRET_LENGTH) continue;
+  for (const secret of ordered) {
     if (secret.length > out.length) continue;
-    const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    out = out.replace(new RegExp(escaped, "g"), REDACTION_MARK);
+    out = out.replaceAll(secret, REDACTION_MARK);
   }
   return out;
 }

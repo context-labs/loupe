@@ -123,4 +123,59 @@ describe("runCli redacts secrets from the resolved reply", () => {
         e.message.includes(REDACTION_MARK),
     );
   });
+
+  it("redacts stderr secrets straddling the 2000-char truncation boundary, scrubs debug logs, and handles EPIPE on early exit", async () => {
+    const debugLogs: string[] = [];
+    const capturingLogger: Logger = {
+      debug(msg, props) {
+        debugLogs.push(msg, JSON.stringify(props ?? {}));
+      },
+      info() {},
+      warn() {},
+      error() {},
+      child: () => capturingLogger,
+    };
+
+    const boundaryScript = node(
+      `process.stderr.write("a".repeat(1990) + ${JSON.stringify(SECRET)} + "tail");process.exit(2);`,
+    );
+    await expect(
+      runCli(
+        boundaryScript.bin,
+        boundaryScript.args,
+        "stdin",
+        ctx({ logger: capturingLogger }),
+      ),
+    ).rejects.toSatisfy(
+      (e: unknown) =>
+        e instanceof HarnessError &&
+        !e.message.includes(SECRET.slice(0, 10)) &&
+        e.message.includes(REDACTION_MARK),
+    );
+    expect(debugLogs.join("\n")).not.toContain(SECRET);
+
+    // Split secret across multiple whip text deltas must be scrubbed in the assembled reply.
+    const splitScript = node(
+      `process.stdout.write(JSON.stringify({type:"text",delta:${JSON.stringify(`pre ${SECRET.slice(0, 10)}`)}})+"\\n");` +
+        `process.stdout.write(JSON.stringify({type:"text",delta:${JSON.stringify(`${SECRET.slice(10)} post`)}})+"\\n");` +
+        `process.exit(0);`,
+    );
+    const assembled = await runWhipStreaming(
+      splitScript.args,
+      ctx({ logger: capturingLogger }),
+      splitScript.bin,
+    );
+    expect(assembled).toBe(`pre ${REDACTION_MARK} post`);
+    expect(assembled).not.toContain(SECRET);
+
+    // Early child exit without reading stdin must not throw uncaught EPIPE.
+    const earlyExit = {
+      bin: process.execPath,
+      args: ["-e", `process.stdout.write("fast-ok");process.exit(0);`],
+    };
+    const bigStdin = "x".repeat(512 * 1024);
+    await expect(
+      runCli(earlyExit.bin, earlyExit.args, bigStdin, ctx()),
+    ).resolves.toBe("fast-ok");
+  });
 });

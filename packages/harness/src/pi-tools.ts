@@ -17,6 +17,7 @@ import {
   stat as statAsync,
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { Worker } from "node:worker_threads";
 
 import type {
@@ -887,11 +888,49 @@ async function collectAncestorGitignoreRules(
   return rules;
 }
 
+const POSIX_CHAR_CLASS_RE =
+  /\[:(?:alnum|alpha|ascii|blank|cntrl|digit|graph|lower|print|punct|space|upper|word|xdigit):\]/;
+
+function hasPosixGitignoreRule(content: string): boolean {
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (POSIX_CHAR_CLASS_RE.test(line)) return true;
+  }
+  return false;
+}
+
+async function dirHasPosixGitignore(dir: string): Promise<boolean> {
+  try {
+    const content = await readFileAsync(join(dir, ".gitignore"), "utf8");
+    return hasPosixGitignoreRule(content);
+  } catch {
+    return false;
+  }
+}
+
+async function hasPosixGitignoreInAncestors(
+  realBase: string,
+  realStartDir: string,
+): Promise<boolean> {
+  if (await dirHasPosixGitignore(realBase)) return true;
+  const rel = relative(realBase, realStartDir).replace(/\\/g, "/");
+  if (!rel || rel === ".") return false;
+  const parts = rel.split("/").filter(Boolean);
+  let curRel = "";
+  for (const part of parts) {
+    curRel = curRel ? `${curRel}/${part}` : part;
+    if (await dirHasPosixGitignore(join(realBase, curRel))) return true;
+  }
+  return false;
+}
+
 async function walkJailedFilesAsync(
   realBase: string,
   startDir: string,
   signal: AbortSignal | undefined,
   onFile: (absPath: string, relPath: string, st: Stats) => boolean,
+  globMatcher?: (relPath: string) => boolean,
 ): Promise<void> {
   const visitedDirs = new Set<string>();
   const emittedFiles = new Set<string>();
@@ -952,6 +991,7 @@ async function walkJailedFilesAsync(
         if (rules.length > 0 && isGitignored(rel, false, rules)) {
           continue;
         }
+        if (globMatcher && !globMatcher(rel)) continue;
         if (emittedFiles.has(fullPath)) continue;
         let st: Stats;
         try {
@@ -984,6 +1024,7 @@ async function walkJailedFilesAsync(
           if (rules.length > 0 && isGitignored(rel, false, rules)) {
             continue;
           }
+          if (globMatcher && !globMatcher(rel)) continue;
           if (emittedFiles.has(realEntry)) continue;
           emittedFiles.add(realEntry);
           if (!onFile(realEntry, rel, st)) return false;
@@ -1210,6 +1251,9 @@ function runRgGrep(opts: {
       "--color",
       "never",
       "--no-require-git",
+      "--no-ignore-global",
+      "--no-ignore-dot",
+      ...(!opts.external && target === "." ? ["--no-ignore-parent"] : []),
       "--max-filesize",
       String(opts.maxFileBytes),
       opts.caseSensitive ? "--case-sensitive" : "--ignore-case",
@@ -1400,6 +1444,9 @@ function runRgFind(opts: {
       "--color",
       "never",
       "--no-require-git",
+      "--no-ignore-global",
+      "--no-ignore-dot",
+      ...(relRoot === "." ? ["--no-ignore-parent"] : []),
       ...SKIP_DIR_RG_GLOBS,
       ...(normalizedGlob && canPassGlobToRg(normalizedGlob)
         ? ["--glob", normalizedGlob]
@@ -1644,6 +1691,7 @@ const STATIC_GIT_CONFIG_OVERRIDES: readonly GitConfigOverride[] = [
   ["core.sshCommand", "/bin/false"],
   ["core.askPass", "/bin/false"],
   ["core.editor", "/bin/false"],
+  ["core.gitProxy", ""],
   ["core.attributesFile", "/dev/null"],
   ["core.excludesFile", "/dev/null"],
   ["diff.submodule", "short"],
@@ -1910,6 +1958,12 @@ function collectRepoGitNeutralizers(
         continue;
       }
 
+      const protocolAllowMatch = /^protocol\.(.+)\.allow$/i.exec(rawKey);
+      if (protocolAllowMatch?.[1]) {
+        addOverride(`protocol.${protocolAllowMatch[1]}.allow`, "never");
+        continue;
+      }
+
       const submoduleIgnoreMatch = /^submodule\.(.+)\.ignore$/i.exec(rawKey);
       if (submoduleIgnoreMatch?.[1]) {
         addOverride(`submodule.${submoduleIgnoreMatch[1]}.ignore`, "all");
@@ -2110,7 +2164,6 @@ function runGitInspect(
     "--work-tree",
     realBase,
     "--no-pager",
-    "--no-lazy-fetch",
     subcommand,
     ...safetyFlags,
     ...flagArgs,
@@ -2131,6 +2184,8 @@ function runGitInspect(
 
     let stdout = "";
     let stderr = "";
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let totalBytes = 0;
     let truncated = false;
     let settled = false;
@@ -2144,6 +2199,10 @@ function runGitInspect(
       if (settled) return;
       settled = true;
       cleanup();
+      if (!truncated) {
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
+      }
       resolvePromise({ stdout, stderr, exitCode: code, truncated });
     };
 
@@ -2177,15 +2236,14 @@ function runGitInspect(
     const append = (chunk: Buffer, target: "stdout" | "stderr"): void => {
       if (truncated) return;
       const remaining = MAX_TOOL_OUTPUT_BYTES - totalBytes;
+      const decoder = target === "stdout" ? stdoutDecoder : stderrDecoder;
       if (chunk.byteLength <= remaining) {
         totalBytes += chunk.byteLength;
-        const strChunk = chunk.toString("utf8");
+        const strChunk = decoder.write(chunk);
         if (target === "stdout") stdout += strChunk;
         else stderr += strChunk;
       } else {
-        const slice = chunk
-          .subarray(0, Math.max(0, remaining))
-          .toString("utf8");
+        const slice = decoder.write(chunk.subarray(0, Math.max(0, remaining)));
         if (target === "stdout") stdout += slice;
         else stderr += slice;
         totalBytes = MAX_TOOL_OUTPUT_BYTES;
@@ -2576,6 +2634,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             searchRoot,
             signal,
             collectCandidate,
+            globMatcher,
           );
         }
 
@@ -2742,7 +2801,14 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         } else {
           const rgBinary = opts.rgBinary === undefined ? "rg" : opts.rgBinary;
           let usedRg = false;
-          if (rgBinary !== null && (await isRgAvailable(rgBinary))) {
+          const realSearchRoot = await realpathAsync(searchRoot).catch(
+            () => searchRoot,
+          );
+          if (
+            rgBinary !== null &&
+            (await isRgAvailable(rgBinary)) &&
+            !(await hasPosixGitignoreInAncestors(realBase, realSearchRoot))
+          ) {
             const rgOutcome = await runRgFind({
               rgBinary,
               realBase,
@@ -2754,34 +2820,52 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               signal,
             });
             if (rgOutcome.kind === "ok") {
-              found.push(...rgOutcome.found);
-              bytes = rgOutcome.bytes;
-              truncated = rgOutcome.truncated;
-              usedRg = true;
-              if (!truncated) {
-                const seen = new Set(found);
-                await collectInJailSymlinkFilesAsync(
-                  realBase,
-                  searchRoot,
-                  signal,
-                  (relPath) => {
-                    if (signal?.aborted) return false;
-                    if (seen.has(relPath)) return true;
-                    if (globMatcher && !globMatcher(relPath)) return true;
-                    const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
-                    if (
-                      found.length >= limit ||
-                      bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
-                    ) {
-                      truncated = true;
-                      return false;
-                    }
-                    seen.add(relPath);
-                    found.push(relPath);
-                    bytes += entryBytes;
-                    return true;
-                  },
-                );
+              let nestedPosixGitignore = false;
+              for (const relPath of rgOutcome.found) {
+                if (basename(relPath) !== ".gitignore") continue;
+                try {
+                  const content = await readFileAsync(
+                    join(realBase, relPath),
+                    "utf8",
+                  );
+                  if (hasPosixGitignoreRule(content)) {
+                    nestedPosixGitignore = true;
+                    break;
+                  }
+                } catch {
+                  // Ignore unreadable .gitignore files.
+                }
+              }
+              if (!nestedPosixGitignore) {
+                found.push(...rgOutcome.found);
+                bytes = rgOutcome.bytes;
+                truncated = rgOutcome.truncated;
+                usedRg = true;
+                if (!truncated) {
+                  const seen = new Set(found);
+                  await collectInJailSymlinkFilesAsync(
+                    realBase,
+                    searchRoot,
+                    signal,
+                    (relPath) => {
+                      if (signal?.aborted) return false;
+                      if (seen.has(relPath)) return true;
+                      if (globMatcher && !globMatcher(relPath)) return true;
+                      const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
+                      if (
+                        found.length >= limit ||
+                        bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                      ) {
+                        truncated = true;
+                        return false;
+                      }
+                      seen.add(relPath);
+                      found.push(relPath);
+                      bytes += entryBytes;
+                      return true;
+                    },
+                  );
+                }
               }
             }
           }
@@ -2807,6 +2891,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                 bytes += entryBytes;
                 return true;
               },
+              globMatcher,
             );
           }
         }
@@ -2918,10 +3003,25 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             true,
           );
         }
+        if (st.size > MAX_GREP_FILE_BYTES) {
+          return textResult(
+            `File too large to edit: ${params.path} (${st.size} bytes; max ${MAX_GREP_FILE_BYTES} bytes)`,
+            secrets,
+            true,
+          );
+        }
         if (params.oldText.length === 0) {
           return textResult("oldText must not be empty", secrets, true);
         }
-        const original = readFileSync(resolved, "utf8");
+        const buf = readFileSync(resolved);
+        if (isBinaryBuffer(buf)) {
+          return textResult(
+            `Refusing to edit binary file: ${params.path} (${buf.byteLength} bytes)`,
+            secrets,
+            true,
+          );
+        }
+        const original = buf.toString("utf8");
         const occurrences = original.split(params.oldText).length - 1;
         if (occurrences === 0) {
           return textResult(

@@ -523,7 +523,11 @@ export function runCli(
       model: event.model ?? ctx.model,
       phase: event.phase ?? ctx.phase,
     });
-  log.debug("Spawning harness", { args, cwd: ctx.workdir, model: ctx.model });
+  log.debug("Spawning harness", {
+    args: args.map((a) => redactSecrets(a, secrets)),
+    cwd: ctx.workdir,
+    model: ctx.model,
+  });
   return new Promise((resolve, reject) => {
     const detached = process.platform !== "win32";
     const child = spawn(cmd, args, {
@@ -547,37 +551,41 @@ export function runCli(
     const clearTimer = armTimeout(child, cmd, settleReject, detached);
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (d: Buffer) => {
-      const chunk = d.toString();
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
       stdout += chunk;
-      log.debug(chunk.trimEnd());
+      log.debug(redactSecrets(chunk.trimEnd(), secrets));
     });
-    child.stderr.on("data", (d: Buffer) => {
-      const chunk = d.toString();
+    child.stderr.on("data", (chunk: string) => {
       stderr += chunk;
-      log.debug(chunk.trimEnd());
+      log.debug(redactSecrets(chunk.trimEnd(), secrets));
     });
     child.on("error", (err) => {
-      emit({ type: "error", error: err.message });
-      settleReject(
-        new HarnessError(err instanceof Error ? err.message : String(err)),
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        secrets,
       );
+      emit({ type: "error", error: msg });
+      settleReject(new HarnessError(msg));
     });
     child.on("close", (code) => {
+      const scrubbedStdout = redactSecrets(stdout, secrets);
       log.debug("Harness exited", { code, stdoutChars: stdout.length });
-      log.debug("Harness stdout", { stdout });
+      log.debug("Harness stdout", { stdout: scrubbedStdout });
       if (code === 0) {
-        emit({ type: "done", text: stdout });
+        emit({ type: "done", text: scrubbedStdout });
         // Redaction belongs on the value the harness RETURNS, not only on the
         // trace copy: every publisher of the reply (PR comment, summary)
         // inherits it from here.
-        settleResolve(redactSecrets(stdout, secrets));
+        settleResolve(scrubbedStdout);
       } else {
-        const message = `${cmd} exited ${code}: ${redactSecrets(stderr.slice(0, 2000), secrets)}`;
+        const message = `${cmd} exited ${code}: ${redactSecrets(stderr, secrets).slice(0, 2000)}`;
         emit({ type: "error", error: message });
         settleReject(new HarnessError(message, classifyHarnessError(message)));
       }
     });
+    child.stdin.on("error", () => {});
     child.stdin.write(stdin);
     child.stdin.end();
   });
@@ -679,7 +687,11 @@ export function runWhipStreaming(
       model: event.model ?? ctx.model,
       phase: event.phase ?? ctx.phase,
     });
-  log.debug("Spawning harness", { args, cwd: ctx.workdir, model: ctx.model });
+  log.debug("Spawning harness", {
+    args: args.map((a) => scrub(a) ?? a),
+    cwd: ctx.workdir,
+    model: ctx.model,
+  });
   return new Promise((resolve, reject) => {
     const detached = process.platform !== "win32";
     const child = spawn(binary, args, {
@@ -736,10 +748,10 @@ export function runWhipStreaming(
       try {
         event = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
-        log.debug(trimmed); // non-JSON note — surface it raw
+        log.debug(scrub(trimmed) ?? "");
         return;
       }
-      for (const t of whipEventToTrace(event)) emit(t);
+      for (const t of whipEventToTrace(event, secrets)) emit(t);
       switch (event["type"]) {
         case "reasoning":
           if (typeof event["delta"] === "string") {
@@ -796,7 +808,7 @@ export function runWhipStreaming(
           final =
             typeof event["text"] === "string"
               ? (scrub(event["text"]) ?? "")
-              : text;
+              : (scrub(text) ?? "");
           break;
         case "error": {
           clearAllTimers();
@@ -811,28 +823,31 @@ export function runWhipStreaming(
           break;
         }
         default:
-          log.debug("event", event);
+          log.debug("event", { raw: scrub(trimmed) ?? "" });
       }
     };
 
-    child.stdout.on("data", (d: Buffer) => {
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
       if (settled) return;
       idleTimer.touch();
-      buffer += d.toString();
+      buffer += chunk;
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) handle(line);
     });
-    child.stderr.on("data", (d: Buffer) => {
+    child.stderr.on("data", (chunk: string) => {
       if (settled) return;
       idleTimer.touch();
-      const chunk = d.toString();
       stderr += chunk;
-      log.debug(chunk.trimEnd());
+      log.debug(scrub(chunk.trimEnd()) ?? "");
     });
     child.on("error", (e) => {
       settleReject(
-        new HarnessError(e instanceof Error ? e.message : String(e)),
+        new HarnessError(
+          scrub(e instanceof Error ? e.message : String(e)) ?? "",
+        ),
       );
     });
     child.on("close", (code) => {
@@ -840,14 +855,15 @@ export function runWhipStreaming(
       clearAllTimers();
       if (buffer.trim()) handle(buffer);
       if (settled) return;
-      const out = final ?? text;
+      const out = scrub(final ?? text) ?? "";
       log.debug("Harness exited", { code, replyChars: out.length });
       if (code === 0) settleResolve(out);
       else {
-        const message = `whip exited ${code}: ${redactSecrets(stderr.slice(0, 2000), secrets)}`;
+        const message = `whip exited ${code}: ${redactSecrets(stderr, secrets).slice(0, 2000)}`;
         settleReject(new HarnessError(message, classifyHarnessError(message)));
       }
     });
+    child.stdin.on("error", () => {});
     child.stdin.write(ctx.userPrompt);
     child.stdin.end();
   });
@@ -860,16 +876,21 @@ export function runWhipStreaming(
  * Tool args/results are truncated here so a trace consumer never sees an
  * unbounded blob.
  */
-export function whipEventToTrace(raw: unknown): HarnessTraceEvent[] {
+export function whipEventToTrace(
+  raw: unknown,
+  secrets?: readonly string[],
+): HarnessTraceEvent[] {
   if (!raw || typeof raw !== "object") return [];
   const event = raw as Record<string, unknown>;
   const name =
     typeof event["name"] === "string" ? (event["name"] as string) : "tool";
+  const scrub = (s: string): string =>
+    secrets && secrets.length > 0 ? redactSecrets(s, secrets) : s;
   const serialize = (value: unknown): string | undefined => {
     if (value === undefined) return undefined;
-    if (typeof value === "string") return value.slice(0, 2000);
+    if (typeof value === "string") return scrub(value).slice(0, 2000);
     try {
-      return JSON.stringify(value).slice(0, 2000);
+      return scrub(JSON.stringify(value)).slice(0, 2000);
     } catch {
       return "[unserializable tool payload]";
     }
@@ -980,7 +1001,7 @@ export function materializeWhipHome(
   const env: Record<string, string> = { WHIP_HOME: dir };
   for (const apiKeyEnv of whipApiKeyEnvs(cfg)) {
     const apiKey = process.env[apiKeyEnv];
-    if (apiKey !== undefined) env[apiKeyEnv] = apiKey;
+    if (apiKey !== undefined && apiKey.length > 0) env[apiKeyEnv] = apiKey;
   }
   return env;
 }
@@ -1085,7 +1106,14 @@ export function whipHarness(): Harness {
             "reasoning is set but no whip config block is materialized; whip's own default effort applies",
           );
       }
-      const runCtx = { ...ctx, env: { ...ctx.env, ...whipEnv } };
+      const runCtx = {
+        ...ctx,
+        env: {
+          ...whipEnv,
+          ...ctx.env,
+          ...(whipEnv["WHIP_HOME"] ? { WHIP_HOME: whipEnv["WHIP_HOME"] } : {}),
+        },
+      };
       const tempDir =
         whipEnv["WHIP_HOME"] ?? mkdtempSync(join(tmpdir(), "loupe-whip-"));
       const systemFilePath = join(tempDir, "system-prompt.txt");
