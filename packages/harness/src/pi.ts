@@ -44,7 +44,7 @@ import {
   type WhipProvider,
   type WhipProviderCompat,
 } from "./index";
-import { createPiTools } from "./pi-tools";
+import { createPiTools, type PiToolMetrics } from "./pi-tools";
 import {
   MIN_SECRET_LENGTH,
   envSecretValues,
@@ -1365,6 +1365,16 @@ function buildUsageEvent(
   };
 }
 
+function computeCacheHitPct(
+  inputTokens: number,
+  cacheReadTokens: number,
+  cacheWriteTokens: number,
+): number | undefined {
+  const promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+  if (promptTokens <= 0) return undefined;
+  return Math.round((cacheReadTokens / promptTokens) * 1000) / 10;
+}
+
 /**
  * In-process Pi agent harness powered by `@earendil-works/pi-agent-core` and
  * `@earendil-works/pi-ai`. Runs without spawning an external CLI, supports
@@ -1576,8 +1586,15 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         options?.compactionMaxTokens ?? DEFAULT_COMPACTION_MAX_TOKENS;
 
       // Bumped whenever compaction folds more history so the tool-level
-      // identical-read dedup cache resets and compacted reads can be refetched.
+      // read dedup cache resets and compacted reads can be refetched.
       let readCacheEpoch = 0;
+      const toolMetrics: PiToolMetrics = {
+        readFileCalls: 0,
+        readFilesCalls: 0,
+        readFilesSlices: 0,
+        readDedupHits: 0,
+        repoPrefixFallbacks: 0,
+      };
       const tools = createPiTools({
         workdir: ctx.workdir,
         agentic,
@@ -1585,6 +1602,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
         readCacheEpoch: () => readCacheEpoch,
+        metrics: toolMetrics,
       });
 
       const baseStreamFn =
@@ -1603,9 +1621,13 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let sessionReasoningTokens = 0;
       let sessionTotalTokens = 0;
       let sessionCostUsd = 0;
+      let sessionCompactions = 0;
+      let maxTurnDurationMs = 0;
       let compactedUpToIndex = 0;
 
       let turnCount = 0;
+      let turnToolCalls = 0;
+      const blockedToolCallIds = new Set<string>();
       let inWrapUpTurn = false;
       let maxTurnsExceeded = false;
       const initialThinkingLevel = getActiveThinkingLevel(primary.model);
@@ -1615,6 +1637,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let timeoutError: HarnessError | undefined;
       let errorEmitted = false;
       let resetIdleTimer = (): void => {};
+
+      const recordFailedAttemptUsage = (failed: AssistantMessage): void => {
+        const usageEvent = buildUsageEvent(failed, 0);
+        if (!usageEvent) return;
+        sessionInputTokens += usageEvent.inputTokens;
+        sessionOutputTokens += usageEvent.outputTokens;
+        sessionCacheReadTokens += usageEvent.cacheReadTokens;
+        sessionCacheWriteTokens += usageEvent.cacheWriteTokens;
+        sessionReasoningTokens += usageEvent.reasoningTokens ?? 0;
+        sessionTotalTokens += usageEvent.totalTokens;
+        sessionCostUsd += usageEvent.costUsd ?? 0;
+        emit({ ...usageEvent, turns: 0 });
+      };
 
       const emitErrorOnce = (message: string): void => {
         if (errorEmitted) return;
@@ -1800,6 +1835,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                     error: scrub(attemptErrorText),
                   },
                 );
+                recordFailedAttemptUsage(attemptError);
                 resetIdleTimer();
                 continue;
               }
@@ -1811,6 +1847,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               turnRetriesForModel < maxTurnRetries &&
               totalRetriesUsed < maxTotalRetries
             ) {
+              recordFailedAttemptUsage(attemptError);
               const delayMs = computeRetryDelayMs(
                 retryBaseDelayMs,
                 retryMaxDelayMs,
@@ -1849,6 +1886,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               activeCandidateIndex + 1 < candidates.length &&
               isFallbackEligibleError(attemptError)
             ) {
+              recordFailedAttemptUsage(attemptError);
               const previousModel = getActiveTraceModel();
               activeCandidateIndex += 1;
               turnRetriesForModel = 0;
@@ -1868,6 +1906,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                   );
                   if (compacted.compactedUpToIndex > compactedUpToIndex) {
                     readCacheEpoch += 1;
+                    sessionCompactions += 1;
                   }
                   compactedUpToIndex = compacted.compactedUpToIndex;
                   activeContext = normalizeContext({
@@ -1928,6 +1967,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             });
             if (compacted.compactedUpToIndex > compactedUpToIndex) {
               readCacheEpoch += 1;
+              sessionCompactions += 1;
             }
             compactedUpToIndex = compacted.compactedUpToIndex;
             return compacted.messages;
@@ -1987,6 +2027,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             if (!(inWrapUpTurn && isCompleteJsonObjectText(text))) {
               maxTurnsExceeded = true;
             }
+            blockedToolCallIds.add(beforeCtx.toolCall.id);
             return {
               block: true,
               reason: `Turn limit (${maxTurns}) reached; stop calling tools and return your final response.`,
@@ -2139,6 +2180,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         switch (event.type) {
           case "turn_start": {
             turnStartMs = Date.now();
+            turnToolCalls = 0;
+            blockedToolCallIds.clear();
             break;
           }
           case "message_update": {
@@ -2173,6 +2216,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             break;
           }
           case "tool_execution_end": {
+            if (!blockedToolCallIds.has(event.toolCallId)) {
+              turnToolCalls += 1;
+            }
             const resultText = extractToolResultText(event.result, secrets);
             log.info("tool result", {
               name: event.toolName,
@@ -2203,6 +2249,40 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 sessionReasoningTokens += usageEvent.reasoningTokens ?? 0;
                 sessionTotalTokens += usageEvent.totalTokens;
                 sessionCostUsd += usageEvent.costUsd ?? 0;
+                const turnDurationMs = usageEvent.durationMs ?? 0;
+                if (turnDurationMs > maxTurnDurationMs) {
+                  maxTurnDurationMs = turnDurationMs;
+                }
+                const turnCacheHitPct = computeCacheHitPct(
+                  usageEvent.inputTokens,
+                  usageEvent.cacheReadTokens,
+                  usageEvent.cacheWriteTokens,
+                );
+                const executedToolCalls =
+                  event.message.stopReason === "length" ? 0 : turnToolCalls;
+                log.info("pi turn usage", {
+                  turn: turnCount > 0 ? turnCount : sessionTurns,
+                  model: getActiveTraceModel(),
+                  thinkingLevel: getActiveThinkingLevel(
+                    getActiveResolved().model,
+                  ),
+                  durationMs: turnDurationMs,
+                  inputTokens: usageEvent.inputTokens,
+                  outputTokens: usageEvent.outputTokens,
+                  cacheReadTokens: usageEvent.cacheReadTokens,
+                  ...(usageEvent.cacheWriteTokens > 0
+                    ? { cacheWriteTokens: usageEvent.cacheWriteTokens }
+                    : {}),
+                  ...(turnCacheHitPct !== undefined
+                    ? { cacheHitPct: turnCacheHitPct }
+                    : {}),
+                  ...(usageEvent.reasoningTokens !== undefined &&
+                  usageEvent.reasoningTokens > 0
+                    ? { reasoningTokens: usageEvent.reasoningTokens }
+                    : {}),
+                  toolCalls: executedToolCalls,
+                  ...(inWrapUpTurn ? { isWrapUp: true } : {}),
+                });
                 emit(usageEvent);
               }
             }
@@ -2253,7 +2333,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         flushStreamingRedactors();
         clearTimers();
         unsubscribe();
-        if (sessionTurns > 0) {
+        if (sessionTurns > 0 || sessionTotalTokens > 0 || sessionCostUsd > 0) {
+          const sessionCacheHitPct = computeCacheHitPct(
+            sessionInputTokens,
+            sessionCacheReadTokens,
+            sessionCacheWriteTokens,
+          );
           log.info("pi session usage", {
             model: getActiveTraceModel(),
             turns: sessionTurns,
@@ -2261,12 +2346,34 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             outputTokens: sessionOutputTokens,
             cacheReadTokens: sessionCacheReadTokens,
             cacheWriteTokens: sessionCacheWriteTokens,
+            ...(sessionCacheHitPct !== undefined
+              ? { cacheHitPct: sessionCacheHitPct }
+              : {}),
             ...(sessionReasoningTokens > 0
               ? { reasoningTokens: sessionReasoningTokens }
               : {}),
             totalTokens: sessionTotalTokens,
             durationMs: Math.max(0, Date.now() - sessionStartMs),
+            ...(maxTurnDurationMs > 0 ? { maxTurnDurationMs } : {}),
             ...(sessionCostUsd > 0 ? { costUsd: sessionCostUsd } : {}),
+            ...(toolMetrics.readFileCalls > 0
+              ? { readFileCalls: toolMetrics.readFileCalls }
+              : {}),
+            ...(toolMetrics.readFilesCalls > 0
+              ? {
+                  readFilesCalls: toolMetrics.readFilesCalls,
+                  readFilesSlices: toolMetrics.readFilesSlices,
+                }
+              : {}),
+            ...(toolMetrics.readDedupHits > 0
+              ? { readDedupHits: toolMetrics.readDedupHits }
+              : {}),
+            ...(toolMetrics.repoPrefixFallbacks > 0
+              ? { repoPrefixFallbacks: toolMetrics.repoPrefixFallbacks }
+              : {}),
+            ...(sessionCompactions > 0
+              ? { compactions: sessionCompactions }
+              : {}),
           });
         }
       }

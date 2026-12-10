@@ -101,6 +101,7 @@ function makeAssistantMessage(
   stopReason: AssistantMessage["stopReason"],
   errorMessage?: string,
 ): AssistantMessage {
+  const failed = stopReason === "error" || stopReason === "aborted";
   return {
     role: "assistant",
     content,
@@ -108,11 +109,11 @@ function makeAssistantMessage(
     provider: model.provider,
     model: model.id,
     usage: {
-      input: 10,
-      output: 5,
+      input: failed ? 0 : 10,
+      output: failed ? 0 : 5,
       cacheRead: 0,
       cacheWrite: 0,
-      totalTokens: 15,
+      totalTokens: failed ? 0 : 15,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
     stopReason,
@@ -5980,6 +5981,331 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(fallbackSawCompacted).toBe(true);
       expect(rereadResult).toContain("1: export const v = 1;");
       expect(rereadResult).not.toContain("[unchanged; already read earlier");
+    });
+
+    it("logs per-turn pi turn usage and enriched tool/compaction metrics in pi session usage", async () => {
+      const workdir = makeTempDir("loupe-pi-turn-telemetry-");
+      writeFileSync(
+        join(workdir, "a.ts"),
+        Array.from({ length: 40 }, (_, i) => `export const a${i} = ${i};`).join(
+          "\n",
+        ) + "\n",
+      );
+      writeFileSync(join(workdir, "b.ts"), "export const b = 2;\n");
+
+      let turn = 0;
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            const msg: AssistantMessage = {
+              ...makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "t-1",
+                    name: "read_files",
+                    arguments: {
+                      files: [
+                        { path: "a.ts", startLine: 1, endLine: 40 },
+                        { path: "b.ts" },
+                      ],
+                    },
+                  },
+                ],
+                "toolUse",
+              ),
+              durationMs: 120,
+              usage: {
+                input: 1_000,
+                output: 100,
+                cacheRead: 0,
+                cacheWrite: 0,
+                reasoning: 40,
+                totalTokens: 1_100,
+                cost: {
+                  input: 0,
+                  output: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  total: 0,
+                },
+              },
+            };
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+          if (turn === 2) {
+            const msg: AssistantMessage = {
+              ...makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "t-2",
+                    name: "read_file",
+                    arguments: { path: "a.ts", startLine: 10, endLine: 20 },
+                  },
+                ],
+                "toolUse",
+              ),
+              durationMs: 450,
+              usage: {
+                input: 200,
+                output: 80,
+                cacheRead: 800,
+                cacheWrite: 0,
+                reasoning: 30,
+                totalTokens: 1_080,
+                cost: {
+                  input: 0,
+                  output: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  total: 0,
+                },
+              },
+            };
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+          const finalMsg: AssistantMessage = {
+            ...makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"ok","comments":[]}' }],
+              "stop",
+            ),
+            durationMs: 210,
+            usage: {
+              input: 100,
+              output: 50,
+              cacheRead: 900,
+              cacheWrite: 0,
+              reasoning: 10,
+              totalTokens: 1_050,
+              cost: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                total: 0,
+              },
+            },
+          };
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const logger = makeLogger();
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 3,
+          reasoning: "high",
+          model: "openai/gpt-5.4",
+          logger,
+        }),
+      );
+      expect(out).toBe('{"summary":"ok","comments":[]}');
+
+      const turnLogs = logger.info.mock.calls.filter(
+        (args) => args[0] === "pi turn usage",
+      );
+      expect(turnLogs).toHaveLength(3);
+      expect(turnLogs[0]?.[1]).toMatchObject({
+        turn: 1,
+        model: "openai/gpt-5.4",
+        thinkingLevel: "high",
+        durationMs: 120,
+        inputTokens: 1_000,
+        outputTokens: 100,
+        cacheReadTokens: 0,
+        cacheHitPct: 0,
+        reasoningTokens: 40,
+        toolCalls: 1,
+      });
+      expect(turnLogs[1]?.[1]).toMatchObject({
+        turn: 2,
+        durationMs: 450,
+        cacheHitPct: 80,
+        toolCalls: 1,
+      });
+      expect(turnLogs[2]?.[1]).toMatchObject({
+        turn: 3,
+        thinkingLevel: "medium",
+        durationMs: 210,
+        cacheHitPct: 90,
+        toolCalls: 0,
+        isWrapUp: true,
+      });
+
+      const sessionLog = logger.info.mock.calls.find(
+        (args) => args[0] === "pi session usage",
+      );
+      expect(sessionLog?.[1]).toMatchObject({
+        turns: 3,
+        maxTurnDurationMs: 450,
+        cacheHitPct: 56.7,
+        readFileCalls: 1,
+        readFilesCalls: 1,
+        readFilesSlices: 2,
+        readDedupHits: 1,
+      });
+    });
+
+    it("excludes blocked wrap-up tool calls from toolCalls and preserves non-zero usage from failed fallback attempts", async () => {
+      const workdir = makeTempDir("loupe-pi-blocked-fallback-usage-");
+      writeFileSync(join(workdir, "f.ts"), "export const f = 1;\n");
+
+      let call = 0;
+      const streamFn: StreamFn = (model) => {
+        call += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (call === 1) {
+            // Primary fails after reporting partial tokens & cost -> triggers fallback.
+            const failed: AssistantMessage = {
+              ...makeAssistantMessage(
+                model,
+                [],
+                "error",
+                "HTTP 503 Service Unavailable",
+              ),
+              usage: {
+                input: 70,
+                output: 20,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 90,
+                cost: {
+                  input: 0.05,
+                  output: 0.04,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  total: 0.09,
+                },
+              },
+            };
+            stream.push({ type: "error", reason: "error", error: failed });
+            return;
+          }
+          if (call === 2) {
+            const msg: AssistantMessage = {
+              ...makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "ok-1",
+                    name: "read_file",
+                    arguments: { path: "f.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+              durationMs: 100,
+              usage: {
+                input: 100,
+                output: 25,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 125,
+                cost: {
+                  input: 0.01,
+                  output: 0.01,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  total: 0.02,
+                },
+              },
+            };
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+          // Wrap-up turn emits complete JSON alongside a stray tool call that gets blocked.
+          const wrapMsg: AssistantMessage = {
+            ...makeAssistantMessage(
+              model,
+              [
+                { type: "text", text: '{"summary":"done","comments":[]}' },
+                {
+                  type: "toolCall",
+                  id: "blocked-wrap-1",
+                  name: "read_file",
+                  arguments: { path: "f.ts" },
+                },
+              ],
+              "toolUse",
+            ),
+            durationMs: 80,
+            usage: {
+              input: 50,
+              output: 30,
+              cacheRead: 100,
+              cacheWrite: 0,
+              totalTokens: 180,
+              cost: {
+                input: 0.01,
+                output: 0.01,
+                cacheRead: 0,
+                cacheWrite: 0,
+                total: 0.02,
+              },
+            },
+          };
+          stream.push({ type: "start", partial: wrapMsg });
+          stream.push({ type: "done", reason: "toolUse", message: wrapMsg });
+        });
+        return stream;
+      };
+
+      const logger = makeLogger();
+      const out = await piHarness({
+        streamFn,
+        maxTurnRetries: 0,
+        retryBaseDelayMs: 0,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+          logger,
+        }),
+      );
+      expect(out).toBe('{"summary":"done","comments":[]}');
+
+      const turnLogs = logger.info.mock.calls.filter(
+        (args) => args[0] === "pi turn usage",
+      );
+      expect(turnLogs).toHaveLength(2);
+      expect(turnLogs[0]?.[1]).toMatchObject({ turn: 1, toolCalls: 1 });
+      expect(turnLogs[1]?.[1]).toMatchObject({
+        turn: 2,
+        isWrapUp: true,
+        toolCalls: 0,
+      });
+
+      const sessionLog = logger.info.mock.calls.find(
+        (args) => args[0] === "pi session usage",
+      );
+      expect(sessionLog?.[1]).toMatchObject({
+        turns: 2,
+        inputTokens: 220,
+        outputTokens: 75,
+        cacheReadTokens: 100,
+        totalTokens: 395,
+      });
+      expect(
+        (sessionLog?.[1] as { costUsd?: number } | undefined)?.costUsd,
+      ).toBeCloseTo(0.13, 6);
     });
   });
 });
