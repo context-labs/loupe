@@ -869,6 +869,23 @@ describe("ensemble v2: canonical model vote dedup, fixed denominator, clustering
     expect(modelFamily("openai:gpt-5.4")).toBe("openai");
     expect(modelFamily("claude-opus-4-6")).toBe("anthropic");
     expect(modelFamily("model-a")).toBe("model-a");
+    // Custom gateway/proxy prefixes unwrap to the underlying model family so
+    // cross-family consensus tracks true model diversity behind LiteLLM/Inference.net.
+    expect(normalizeModelId("litellm:gemini-4-neon")).toBe(
+      "google/gemini-4-neon",
+    );
+    expect(normalizeModelId("litellm/claude-opus-5-5")).toBe(
+      "anthropic/claude-opus-5-5",
+    );
+    expect(normalizeModelId("inference-net:moonshotai/kimi-k3.1-pro")).toBe(
+      "moonshotai/kimi-k3.1-pro",
+    );
+    expect(normalizeModelId("glm-5.3")).toBe("zhipu/glm-5.3");
+    expect(modelFamily("litellm:gemini-4-neon")).toBe("google");
+    expect(modelFamily("inference-net:moonshotai/kimi-k3.1-pro")).toBe(
+      "moonshotai",
+    );
+    expect(modelFamily("glm-5.3")).toBe("zhipu");
   });
 
   it("prevents duplicate model entries from manufacturing a 2/2 or 2/3 majority", () => {

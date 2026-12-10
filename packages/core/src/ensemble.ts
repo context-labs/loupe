@@ -11,6 +11,13 @@ const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
   vertex: "google-vertex",
 };
 
+const GATEWAY_PREFIXES = new Set([
+  "openrouter",
+  "litellm",
+  "inference-net",
+  "inference",
+]);
+
 const BARE_MODEL_PROVIDERS: readonly (readonly [RegExp, string])[] = [
   [/^claude(?:[-_.]|$)/, "anthropic"],
   [/^(?:gpt|o1|o3|o4|chatgpt)(?:[-_.]|$)/, "openai"],
@@ -18,12 +25,22 @@ const BARE_MODEL_PROVIDERS: readonly (readonly [RegExp, string])[] = [
   [/^grok(?:[-_.]|$)/, "xai"],
   [/^kimi(?:[-_.]|$)/, "moonshotai"],
   [/^deepseek(?:[-_.]|$)/, "deepseek"],
+  [/^glm(?:[-_.]|$)/, "zhipu"],
+  [/^qwen(?:[-_.]|$)/, "qwen"],
 ];
+
+function inferBareModelProvider(modelId: string): string | undefined {
+  for (const [pattern, provider] of BARE_MODEL_PROVIDERS) {
+    if (pattern.test(modelId)) return provider;
+  }
+  return undefined;
+}
 
 /**
  * Normalize a model identifier to a canonical `provider/model` form so
  * duplicate votes cannot be manufactured via casing, `provider:model` syntax,
- * gateway prefixes (`openrouter/...`), or omitting a well-known provider prefix.
+ * gateway prefixes (`openrouter/...`, `litellm:...`, `inference-net:...`), or
+ * omitting a well-known provider prefix.
  */
 export function normalizeModelId(raw: string): string {
   let id = raw.trim().toLowerCase();
@@ -32,15 +49,20 @@ export function normalizeModelId(raw: string): string {
   const atIdx = id.indexOf("@");
   const suffix = atIdx > 0 ? id.slice(atIdx) : "";
   if (atIdx > 0) id = id.slice(0, atIdx);
-  // Convert `provider:model` into `provider/model` when no slash precedes `:`.
-  if (!id.includes("/") && /^[a-z0-9._-]+:[^/\s]+$/.test(id)) {
+  // Convert leading `provider:<model>` (including `gateway:org/model`) into `/`.
+  if (/^[a-z0-9._-]+:[^\s]+$/.test(id)) {
     const colon = id.indexOf(":");
     id = `${id.slice(0, colon)}/${id.slice(colon + 1)}`;
   }
-  // Unwrap `openrouter/<provider>/<model>` to canonical `<provider>/<model>`.
+  // Unwrap gateway/proxy prefixes (`openrouter/org/model`, `litellm/gemini-4-neon`,
+  // `inference-net/moonshotai/kimi-k3.1-pro`) so cross-family consensus tracks the
+  // underlying model family rather than the proxy hostname.
   const parts = id.split("/").filter(Boolean);
-  if (parts.length >= 3 && parts[0] === "openrouter") {
-    id = parts.slice(1).join("/");
+  if (parts.length >= 2 && GATEWAY_PREFIXES.has(parts[0] ?? "")) {
+    const remainder = parts.slice(1).join("/");
+    if (parts.length >= 3 || inferBareModelProvider(remainder)) {
+      id = remainder;
+    }
   }
   const slash = id.indexOf("/");
   if (slash > 0) {
@@ -49,9 +71,8 @@ export function normalizeModelId(raw: string): string {
     const provider = PROVIDER_ALIASES[rawProvider] ?? rawProvider;
     return `${provider}/${model}${suffix}`;
   }
-  for (const [pattern, provider] of BARE_MODEL_PROVIDERS) {
-    if (pattern.test(id)) return `${provider}/${id}${suffix}`;
-  }
+  const inferred = inferBareModelProvider(id);
+  if (inferred) return `${inferred}/${id}${suffix}`;
   return `${id}${suffix}`;
 }
 

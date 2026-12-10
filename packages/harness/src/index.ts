@@ -38,42 +38,156 @@ export {
 } from "./pi-tools";
 export * from "./trace";
 
-/** Optional per-model context window and output token overrides for custom or newly released models. */
+/** Compatibility overrides for custom OpenAI-compatible endpoints (forwarded to pi-ai). */
+export type WhipProviderCompat = {
+  readonly supportsStore?: boolean;
+  readonly supportsDeveloperRole?: boolean;
+  readonly supportsReasoningEffort?: boolean;
+  readonly promptCacheKeyMode?: "auto" | "enabled" | "disabled";
+  readonly maxTokensField?: "max_completion_tokens" | "max_tokens";
+  readonly requiresToolsWithToolHistory?: boolean;
+};
+
+/** Optional per-model context window, output token, and compat overrides for custom or newly released models. */
 export type WhipModelOverride = {
   readonly contextWindow?: number;
   readonly maxTokens?: number;
+  readonly compat?: WhipProviderCompat;
+};
+
+/** One OpenAI-compatible provider entry inside a `WhipConfig`. */
+export type WhipProvider = {
+  /** Provider key (e.g. "inference-net", "litellm"). */
+  readonly name: string;
+  readonly baseUrl: string;
+  /** Env var the harness reads the API key from at runtime (e.g. "INFERENCE_API_KEY", "LITELLM_API_KEY"). */
+  readonly apiKeyEnv: string;
+  /** Display label; defaults to `name`. */
+  readonly label?: string;
+  /** Models routed through this provider. Optional on the primary `provider` (falls back to top-level `models`). */
+  readonly models?: readonly string[];
+  /** Optional default contextWindow for models served by this provider. */
+  readonly contextWindow?: number;
+  /** Optional default maxTokens for models served by this provider. */
+  readonly maxTokens?: number;
+  /** Optional OpenAI-completions compatibility overrides for this provider. */
+  readonly compat?: WhipProviderCompat;
 };
 
 /**
  * A whip provider + model catalog, declared in loupe's config so the review
  * workflow doesn't have to hand-write `~/.whip/config.json` in a CI step. When
  * present, the whip harness materializes it into a throwaway config dir and
- * points `WHIP_HOME` at it — never touching a developer's real `~/.whip`.
+ * points `WHIP_HOME` at it, never touching a developer's real `~/.whip`.
+ * Additional custom providers (for example a LiteLLM proxy alongside
+ * Inference.net) can be listed under `providers`.
  */
 export type WhipConfig = {
-  /** OpenAI-compatible provider whip routes through. */
-  readonly provider: {
-    /** Provider key (e.g. "inference-net"). */
-    readonly name: string;
-    readonly baseUrl: string;
-    /** Env var whip reads the API key from at runtime (e.g. "INFERENCE_API_KEY"). */
-    readonly apiKeyEnv: string;
-    /** Display label; defaults to `name`. */
-    readonly label?: string;
-  };
-  /** Models whip may route to (the panel). The first is the default if unset. */
+  /** Primary OpenAI-compatible provider whip/pi routes through. */
+  readonly provider: WhipProvider;
+  /** Optional additional OpenAI-compatible providers (each with its own baseUrl, apiKeyEnv, and models). */
+  readonly providers?: readonly WhipProvider[];
+  /** Models the primary provider may route to (the panel). The first is the default if unset. */
   readonly models: readonly string[];
   /** Default model; defaults to the review's model, else the first in `models`. */
   readonly defaultModel?: string;
   /** Optional ordered fallback model specs when the primary model fails transiently or hits quota/rate limits. */
   readonly fallbackModels?: readonly string[];
-  /** Optional per-model contextWindow and maxTokens overrides keyed by model id or provider/model. */
+  /** Optional per-model contextWindow, maxTokens, and compat overrides keyed by model id or provider/model. */
   readonly modelOverrides?: Readonly<Record<string, WhipModelOverride>>;
-  /** Optional default contextWindow override for custom models under this provider. */
+  /** Optional default contextWindow override for custom models under the primary provider. */
   readonly contextWindow?: number;
-  /** Optional default maxTokens override for custom models under this provider. */
+  /** Optional default maxTokens override for custom models under the primary provider. */
   readonly maxTokens?: number;
+  /** Optional default OpenAI-completions compatibility overrides for custom providers. */
+  readonly compat?: WhipProviderCompat;
 };
+
+/**
+ * Return every custom provider declared in `cfg` (primary `provider` followed
+ * by any `providers` entries), preserving each provider object verbatim.
+ */
+export function listWhipProviders(cfg: WhipConfig): readonly WhipProvider[] {
+  return [cfg.provider, ...(cfg.providers ?? [])];
+}
+
+/**
+ * Return the models list owned by `provider` inside `cfg`. For the primary
+ * provider, merges any `provider.models` with top-level `cfg.models` so
+ * declaring `provider.models` never silently drops top-level `models`.
+ */
+export function whipProviderModels(
+  cfg: WhipConfig,
+  provider: WhipProvider,
+): readonly string[] {
+  if (provider !== cfg.provider) return provider.models ?? [];
+  if (!provider.models || provider.models.length === 0) return cfg.models;
+  return [...new Set([...provider.models, ...cfg.models])];
+}
+
+/** Return the deduplicated list of `apiKeyEnv` names declared across all providers in `cfg`. */
+export function whipApiKeyEnvs(cfg: WhipConfig | undefined): readonly string[] {
+  if (!cfg) return [];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const p of listWhipProviders(cfg)) {
+    if (!seen.has(p.apiKeyEnv)) {
+      seen.add(p.apiKeyEnv);
+      keys.push(p.apiKeyEnv);
+    }
+  }
+  return keys;
+}
+
+/**
+ * Resolve the model and explicit `-p <provider>` target for the `whip` CLI.
+ * When `model` uses `<provider>:<modelId>` syntax matching a configured
+ * provider, strips the prefix and preserves `provider` so `whip` routes via
+ * `-p <provider>` instead of `defaultProvider`. When a plain model ID matches
+ * a secondary provider in `cfg.providers`, sets `provider` to that provider
+ * so `defaultProvider` does not hijack it.
+ */
+export function resolveWhipTargetForCli(
+  model: string | undefined,
+  cfg: WhipConfig | undefined,
+): { readonly model?: string; readonly provider?: string } {
+  if (!model || !cfg) return { model };
+  const providers = listWhipProviders(cfg);
+  const colonIdx = model.indexOf(":");
+  if (colonIdx > 0 && colonIdx < model.length - 1) {
+    const prefix = model.slice(0, colonIdx);
+    const rest = model.slice(colonIdx + 1);
+    const matched = providers.find((p) => p.name === prefix);
+    if (matched) {
+      const models = whipProviderModels(cfg, matched);
+      if (models.length === 0 || models.includes(rest)) {
+        return { model: rest, provider: matched.name };
+      }
+    }
+  }
+  const primaryModels = whipProviderModels(cfg, cfg.provider);
+  if (primaryModels.includes(model)) {
+    return { model };
+  }
+  const extraMatch = (cfg.providers ?? []).find((p) =>
+    whipProviderModels(cfg, p).includes(model),
+  );
+  if (extraMatch) {
+    return { model, provider: extraMatch.name };
+  }
+  return { model };
+}
+
+/**
+ * Normalize a model spec for the `whip` CLI's `-m` flag. Prefer
+ * {@link resolveWhipTargetForCli} when the provider name is also needed.
+ */
+export function resolveWhipModelForCli(
+  model: string | undefined,
+  cfg: WhipConfig | undefined,
+): string | undefined {
+  return resolveWhipTargetForCli(model, cfg).model;
+}
 
 /**
  * What a harness needs to run a review: the system prompt (reviewer persona +
@@ -810,30 +924,52 @@ export function materializeWhipHome(
   reasoning?: ReasoningEffort,
 ): Record<string, string> {
   const dir = mkdtempSync(join(tmpdir(), "loupe-whip-"));
-  const providerKey = cfg.provider.name;
+  const providers = listWhipProviders(cfg);
+  const primaryProviderKey = cfg.provider.name;
   const defaultModel = cfg.defaultModel ?? cfg.models[0];
+  const providersMap: Record<
+    string,
+    {
+      readonly name: string;
+      readonly baseUrl: string;
+      readonly api: "openai-completions";
+      readonly apiKeyEnv: string;
+    }
+  > = {};
+  const modelProviders = new Map<string, string[]>();
+  for (const p of providers) {
+    providersMap[p.name] = {
+      name: p.label ?? p.name,
+      baseUrl: p.baseUrl,
+      api: "openai-completions",
+      apiKeyEnv: p.apiKeyEnv,
+    };
+    for (const m of whipProviderModels(cfg, p)) {
+      const list = modelProviders.get(m) ?? [];
+      if (!list.includes(p.name)) list.push(p.name);
+      modelProviders.set(m, list);
+    }
+  }
   const config = {
     defaultModel,
-    defaultProvider: providerKey,
+    defaultProvider: primaryProviderKey,
     // An explicit effort pins whip's reasoning_effort for every request. Left
     // out, whip picks its model-aware default.
     ...(reasoning ? { defaultEffort: reasoning } : {}),
-    providers: {
-      [providerKey]: {
-        name: cfg.provider.label ?? providerKey,
-        baseUrl: cfg.provider.baseUrl,
-        api: "openai-completions",
-        apiKeyEnv: cfg.provider.apiKeyEnv,
-      },
-    },
+    providers: providersMap,
     models: Object.fromEntries(
-      cfg.models.map((m) => [m, { providers: [providerKey] }]),
+      [...modelProviders.entries()].map(([m, provs]) => [
+        m,
+        { providers: provs },
+      ]),
     ),
   };
   writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2));
   const env: Record<string, string> = { WHIP_HOME: dir };
-  const apiKey = process.env[cfg.provider.apiKeyEnv];
-  if (apiKey !== undefined) env[cfg.provider.apiKeyEnv] = apiKey;
+  for (const apiKeyEnv of whipApiKeyEnvs(cfg)) {
+    const apiKey = process.env[apiKeyEnv];
+    if (apiKey !== undefined) env[apiKeyEnv] = apiKey;
+  }
   return env;
 }
 
@@ -879,6 +1015,7 @@ export function buildWhipArgs(opts: {
   readonly systemFile?: string;
   readonly systemPrompt?: string;
   readonly model?: string;
+  readonly provider?: string;
   readonly cacheKey?: string;
 }): string[] {
   const args = [
@@ -896,6 +1033,7 @@ export function buildWhipArgs(opts: {
     args.push("-system", opts.systemPrompt);
   }
   if (opts.model) args.push("-m", opts.model);
+  if (opts.provider) args.push("-p", opts.provider);
   if (opts.cacheKey) args.push("-cache-key", opts.cacheKey);
   return args;
 }
@@ -946,13 +1084,15 @@ export function whipHarness(): Harness {
         // Bounded flag-compatibility retries: at most one downgrade for
         // `-system-file` (older whip) and one for `-cache-key` (older whip or
         // strict provider rejecting prompt_cache_key).
+        const target = resolveWhipTargetForCli(ctx.model, ctx.whipConfig);
         for (;;) {
           const args = buildWhipArgs({
             maxTurns,
             ...(useSystemFile
               ? { systemFile: systemFilePath }
               : { systemPrompt: ctx.systemPrompt }),
-            model: ctx.model,
+            model: target.model,
+            provider: target.provider,
             cacheKey,
           });
           try {

@@ -30,12 +30,16 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 
 import { HarnessError, classifyHarnessError } from "./errors";
-import type {
-  Harness,
-  HarnessContext,
-  PromptCacheRetention,
-  WhipConfig,
-  WhipModelOverride,
+import {
+  listWhipProviders,
+  whipProviderModels,
+  type Harness,
+  type HarnessContext,
+  type PromptCacheRetention,
+  type WhipConfig,
+  type WhipModelOverride,
+  type WhipProvider,
+  type WhipProviderCompat,
 } from "./index";
 import { createPiTools } from "./pi-tools";
 import {
@@ -75,6 +79,7 @@ const EXTRA_CREDENTIAL_KEYS = [
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN",
   "INFERENCE_API_KEY",
+  "LITELLM_API_KEY",
 ] as const;
 
 export const PI_CREDENTIAL_KEYS: readonly string[] = [
@@ -159,7 +164,7 @@ export type CompactPiContextOptions = {
 export type ResolvedPiModel = {
   readonly model: Model<Api>;
   readonly apiKey?: string;
-  readonly customProvider?: WhipConfig["provider"];
+  readonly customProvider?: WhipProvider;
 };
 
 let cachedCatalog: Models | undefined;
@@ -216,10 +221,12 @@ function applyModelOverrides(
     whip?.modelOverrides,
   );
   const defaultContextWindow = resolved.customProvider
-    ? positiveInt(whip?.contextWindow)
+    ? (positiveInt(resolved.customProvider.contextWindow) ??
+      positiveInt(whip?.contextWindow))
     : undefined;
   const defaultMaxTokens = resolved.customProvider
-    ? positiveInt(whip?.maxTokens)
+    ? (positiveInt(resolved.customProvider.maxTokens) ??
+      positiveInt(whip?.maxTokens))
     : undefined;
 
   const contextWindow =
@@ -230,18 +237,39 @@ function applyModelOverrides(
     positiveInt(perModelExtra?.maxTokens) ??
     positiveInt(perModelWhip?.maxTokens) ??
     defaultMaxTokens;
+  const compatOverride =
+    perModelWhip?.compat || perModelExtra?.compat
+      ? { ...perModelWhip?.compat, ...perModelExtra?.compat }
+      : undefined;
 
-  if (contextWindow === undefined && maxTokens === undefined) {
+  if (
+    contextWindow === undefined &&
+    maxTokens === undefined &&
+    compatOverride === undefined
+  ) {
     return resolved;
   }
 
+  const nextModel: Model<Api> =
+    resolved.model.api === "openai-completions" && compatOverride
+      ? {
+          ...resolved.model,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+          compat: {
+            ...resolved.model.compat,
+            ...compatOverride,
+          },
+        }
+      : {
+          ...resolved.model,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+        };
+
   return {
     ...resolved,
-    model: {
-      ...resolved.model,
-      ...(contextWindow !== undefined ? { contextWindow } : {}),
-      ...(maxTokens !== undefined ? { maxTokens } : {}),
-    },
+    model: nextModel,
   };
 }
 
@@ -283,10 +311,38 @@ function resolveProviderApiKey(
   return undefined;
 }
 
+function isOpenAiDirectBaseUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).host.toLowerCase() === "api.openai.com";
+  } catch {
+    return false;
+  }
+}
+
 function buildCustomModel(
-  provider: WhipConfig["provider"],
+  provider: WhipProvider,
   modelId: string,
+  whip?: WhipConfig,
 ): Model<"openai-completions"> {
+  // Non-OpenAI proxies (LiteLLM in front of Gemini/Anthropic, vLLM, SGLang,
+  // Inference.net) reject OpenAI-specific fields like `store: false` or the
+  // `developer` system role unless explicitly opted in. Leave
+  // `supportsReasoningEffort` unset so pi-ai's URL detector still suppresses
+  // `reasoning_effort` on endpoints that reject it (xAI, Moonshot, Together,
+  // etc.) while enabling it on generic proxies.
+  const defaultCompat: WhipProviderCompat = isOpenAiDirectBaseUrl(
+    provider.baseUrl,
+  )
+    ? {}
+    : {
+        supportsStore: false,
+        supportsDeveloperRole: false,
+      };
+  const compat: WhipProviderCompat = {
+    ...defaultCompat,
+    ...whip?.compat,
+    ...provider.compat,
+  };
   return {
     id: modelId,
     name: modelId,
@@ -296,8 +352,9 @@ function buildCustomModel(
     reasoning: true,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 16_384,
+    contextWindow: positiveInt(provider.contextWindow) ?? 128_000,
+    maxTokens: positiveInt(provider.maxTokens) ?? 16_384,
+    ...(Object.keys(compat).length > 0 ? { compat } : {}),
   };
 }
 
@@ -352,12 +409,13 @@ function resolveBuiltinModel(
 }
 
 function resolveCustomModel(
-  provider: WhipConfig["provider"],
+  provider: WhipProvider,
   modelId: string,
   ctxEnv: Record<string, string>,
+  whip?: WhipConfig,
 ): ResolvedPiModel {
   return {
-    model: buildCustomModel(provider, modelId),
+    model: buildCustomModel(provider, modelId, whip),
     apiKey: lookupEnvValue(provider.apiKeyEnv, ctxEnv),
     customProvider: provider,
   };
@@ -416,14 +474,24 @@ export function resolvePiModel(
   const catalog = getCatalog();
   const spec = modelSpec?.trim();
   const whip = ctx.whipConfig;
+  const customProviders = whip ? listWhipProviders(whip) : [];
+  const primaryCustomProvider = customProviders[0];
+  const findCustomByName = (name: string): WhipProvider | undefined =>
+    customProviders.find((p) => p.name === name);
+  const findCustomByModel = (id: string): WhipProvider | undefined =>
+    whip
+      ? customProviders.find((p) => whipProviderModels(whip, p).includes(id))
+      : undefined;
   const finish = (resolved: ResolvedPiModel): ResolvedPiModel =>
     applyModelOverrides(resolved, spec, whip, extraOverrides);
 
   if (!spec) {
-    if (whip) {
+    if (whip && primaryCustomProvider) {
       const defaultId = whip.defaultModel ?? whip.models[0];
       if (defaultId) {
-        return finish(resolveCustomModel(whip.provider, defaultId, ctx.env));
+        return finish(
+          resolveCustomModel(primaryCustomProvider, defaultId, ctx.env, whip),
+        );
       }
     }
     const fallback = pickDefaultBuiltinSpec(ctx.env);
@@ -437,8 +505,9 @@ export function resolvePiModel(
   if (colonIdx > 0 && colonIdx < spec.length - 1) {
     const rawPrefix = spec.slice(0, colonIdx);
     const rest = spec.slice(colonIdx + 1);
-    if (whip && rawPrefix === whip.provider.name) {
-      return finish(resolveCustomModel(whip.provider, rest, ctx.env));
+    const customMatch = findCustomByName(rawPrefix);
+    if (customMatch) {
+      return finish(resolveCustomModel(customMatch, rest, ctx.env, whip));
     }
     const normalized = normalizeProviderId(rawPrefix);
     if (catalog.getProvider(normalized)) {
@@ -451,25 +520,41 @@ export function resolvePiModel(
   if (slashIdx > 0 && slashIdx < spec.length - 1) {
     const rawPrefix = spec.slice(0, slashIdx);
     const rest = spec.slice(slashIdx + 1);
-    if (whip && rawPrefix === whip.provider.name) {
-      return finish(resolveCustomModel(whip.provider, rest, ctx.env));
+    const customByPrefix = findCustomByName(rawPrefix);
+    if (customByPrefix) {
+      return finish(resolveCustomModel(customByPrefix, rest, ctx.env, whip));
     }
-    if (whip && (whip.models.includes(spec) || whip.defaultModel === spec)) {
-      return finish(resolveCustomModel(whip.provider, spec, ctx.env));
+    const customByModel = findCustomByModel(spec);
+    if (customByModel) {
+      return finish(resolveCustomModel(customByModel, spec, ctx.env, whip));
+    }
+    if (whip && primaryCustomProvider && whip.defaultModel === spec) {
+      return finish(
+        resolveCustomModel(primaryCustomProvider, spec, ctx.env, whip),
+      );
     }
     const normalized = normalizeProviderId(rawPrefix);
     if (catalog.getProvider(normalized)) {
       return finish(resolveBuiltinModel(normalized, rest, ctx.env));
     }
-    if (whip) {
-      return finish(resolveCustomModel(whip.provider, spec, ctx.env));
+    if (primaryCustomProvider) {
+      return finish(
+        resolveCustomModel(primaryCustomProvider, spec, ctx.env, whip),
+      );
     }
   }
 
-  // 3. Plain model id: check whipConfig panel, well-known model family prefixes,
-  //    built-in catalogs, then fall back to whipConfig provider if configured.
-  if (whip && (whip.models.includes(spec) || whip.defaultModel === spec)) {
-    return finish(resolveCustomModel(whip.provider, spec, ctx.env));
+  // 3. Plain model id: check every custom provider's declared model panel,
+  //    well-known model family prefixes, built-in catalogs, then fall back to
+  //    the primary custom provider if configured.
+  const customByPlainModel = findCustomByModel(spec);
+  if (customByPlainModel) {
+    return finish(resolveCustomModel(customByPlainModel, spec, ctx.env, whip));
+  }
+  if (whip && primaryCustomProvider && whip.defaultModel === spec) {
+    return finish(
+      resolveCustomModel(primaryCustomProvider, spec, ctx.env, whip),
+    );
   }
 
   const inferredProvider = inferBuiltinProviderFromPlainId(spec);
@@ -483,8 +568,10 @@ export function resolvePiModel(
     }
   }
 
-  if (whip) {
-    return finish(resolveCustomModel(whip.provider, spec, ctx.env));
+  if (primaryCustomProvider) {
+    return finish(
+      resolveCustomModel(primaryCustomProvider, spec, ctx.env, whip),
+    );
   }
 
   throw new HarnessError(
@@ -1004,7 +1091,35 @@ export function piHarness(options?: PiHarnessOptions): Harness {
     available: () => Promise.resolve(true),
     review: async (ctx: HarnessContext): Promise<string> => {
       const log = ctx.logger.child("pi");
-      const primary = resolvePiModel(ctx.model, ctx, options?.modelOverrides);
+      const withCacheKeyCompat = (
+        resolved: ResolvedPiModel,
+      ): ResolvedPiModel => {
+        if (
+          ctx.cacheKey !== undefined ||
+          resolved.model.api !== "openai-completions" ||
+          !resolved.customProvider
+        ) {
+          return resolved;
+        }
+        const openaiModel = resolved.model as Model<"openai-completions">;
+        if (openaiModel.compat?.promptCacheKeyMode !== undefined) {
+          return resolved;
+        }
+        return {
+          ...resolved,
+          model: {
+            ...openaiModel,
+            compat: {
+              ...openaiModel.compat,
+              promptCacheKeyMode: "disabled",
+            },
+          },
+        };
+      };
+
+      const primary = withCacheKeyCompat(
+        resolvePiModel(ctx.model, ctx, options?.modelOverrides),
+      );
 
       const primaryCandidate = { spec: ctx.model, resolved: primary };
       const candidates: Array<{
@@ -1023,10 +1138,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         const trimmed = fallbackSpec.trim();
         if (!trimmed) continue;
         try {
-          const resolvedFallback = resolvePiModel(
-            trimmed,
-            ctx,
-            options?.modelOverrides,
+          const resolvedFallback = withCacheKeyCompat(
+            resolvePiModel(trimmed, ctx, options?.modelOverrides),
           );
           const key = `${resolvedFallback.model.provider}/${resolvedFallback.model.id}`;
           if (seenCandidateKeys.has(key)) continue;

@@ -29,6 +29,7 @@ import {
 } from "@loupe/credentials";
 import {
   getHarness,
+  whipApiKeyEnvs,
   type Harness,
   type HarnessTraceEvent,
   type WhipConfig,
@@ -109,11 +110,11 @@ export async function resolveHarness(input: {
   if (!(await harness.available())) {
     throw new Error(`Harness "${harness.name}" CLI is not installed.`);
   }
-  const customApiKeyEnv =
-    harness.name === "pi" ? input.whipConfig?.provider.apiKeyEnv : undefined;
+  const customApiKeyEnvs =
+    harness.name === "pi" ? whipApiKeyEnvs(input.whipConfig) : [];
   const credentialKeys =
-    customApiKeyEnv && !harness.credentialKeys.includes(customApiKeyEnv)
-      ? [...harness.credentialKeys, customApiKeyEnv]
+    customApiKeyEnvs.length > 0
+      ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
       : harness.credentialKeys;
   // Best-effort: forward whatever credential keys the providers can supply.
   // We don't hard-fail on a missing key: harnesses often self-authenticate

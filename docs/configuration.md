@@ -67,13 +67,15 @@ Optional top-level `whip` configuration in `.loupe.json` declares an OpenAI-comp
 
 | Field | Required | Default | Applicability | Meaning |
 | --- | --- | --- | --- | --- |
-| `provider` | yes | unset | `whip`, `pi` | Provider connection object: `name` (non-empty string), `baseUrl` (`https:` URL), `apiKeyEnv` (env var name, never a job-infrastructure secret), and optional display `label`. |
+| `provider` | yes | unset | `whip`, `pi` | Primary provider connection object: `name` (non-empty string), `baseUrl` (`https:` URL), `apiKeyEnv` (env var name, never a job-infrastructure secret), plus optional `label`, `models`, `contextWindow`, `maxTokens`, and `compat`. |
+| `providers` | no | unset | `whip`, `pi` | Optional array of additional custom OpenAI-compatible providers (e.g. a LiteLLM proxy alongside Inference.net). Each entry declares `name`, `baseUrl`, `apiKeyEnv`, and non-empty `models`, plus optional `label`, `contextWindow`, `maxTokens`, and `compat`. Every host is checked against `LOUPE_ALLOWED_PROVIDER_HOSTS` and every `apiKeyEnv` against the blocked-env list. |
 | `models` | yes | unset | `whip`, `pi` | Non-empty array of model IDs served by `provider`. |
 | `defaultModel` | no | first in `models` | `whip`, `pi` | Default model when neither the reviewer nor the CLI/Action sets `model`. |
 | `fallbackModels` | no | unset | `pi` only | Ordered list of non-empty fallback model specs (`provider:model`, `provider/model`, or plain model IDs) Pi switches to monotonically after bounded transient per-turn retries or quota/rate-limit errors. |
-| `contextWindow` | no | unset | `pi` only | Provider-wide default context window override (positive integer) applied only to models resolved through `whip.provider` (not built-in providers). |
-| `maxTokens` | no | unset | `pi` only | Provider-wide default max output token override (positive integer) applied only to models resolved through `whip.provider` (not built-in providers). |
-| `modelOverrides` | no | unset | `pi` only | Map of non-empty model ID or `provider/model` spec to `{ contextWindow?: number, maxTokens?: number }` (each a positive integer). Applies to any Pi model (both built-in and `whip.provider` models) and takes precedence over provider-wide `contextWindow` / `maxTokens` defaults. |
+| `contextWindow` | no | unset | `pi` only | Default context window override (positive integer) for custom providers when not set on the provider or model override. |
+| `maxTokens` | no | unset | `pi` only | Default max output token override (positive integer) for custom providers when not set on the provider or model override. |
+| `compat` | no | unset | `pi` only | Default OpenAI-completions compatibility flags (`supportsStore`, `supportsDeveloperRole`, `supportsReasoningEffort`, `promptCacheKeyMode`, `maxTokensField`, `requiresToolsWithToolHistory`) applied to custom providers. Non-`api.openai.com` custom providers default to `supportsStore: false` and `supportsDeveloperRole: false`. |
+| `modelOverrides` | no | unset | `pi` only | Map of non-empty model ID or `provider/model` spec to `{ contextWindow?: number, maxTokens?: number, compat?: object }`. Applies to any Pi model (both built-in and custom provider models) and takes precedence over provider defaults. |
 
 ### `dir`: one directory or several
 

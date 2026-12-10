@@ -445,6 +445,122 @@ describe("per-reviewer harness and pi credential forwarding", () => {
     expect(resolved.harnessEnv["ANTHROPIC_API_KEY"]).toBe("sk-ant-1234567890");
   });
 
+  it("forwards apiKeyEnv for all providers in whipConfig.providers and guards every provider host/secret", async () => {
+    const p = config({
+      reviewers: [{ name: "code", prompt: "x" }],
+      whip: {
+        provider: {
+          name: "inference-net",
+          baseUrl: "https://api.inference.net/v1",
+          apiKeyEnv: "INFERENCE_API_KEY",
+        },
+        providers: [
+          {
+            name: "litellm",
+            label: "LiteLLM",
+            baseUrl: "https://lllm.inference.net/v1",
+            apiKeyEnv: "LITELLM_API_KEY",
+            models: ["gemini-4-neon"],
+            contextWindow: 1_000_000,
+            maxTokens: 65_536,
+            compat: {
+              supportsStore: false,
+              supportsDeveloperRole: false,
+              promptCacheKeyMode: "disabled",
+            },
+          },
+        ],
+        models: ["moonshotai/kimi-k3.1-pro"],
+      },
+    });
+
+    // Rejects when secondary provider host is missing from allow-list.
+    expect(() =>
+      loadSettings(p, {
+        allowedProviderHosts: ["api.inference.net"],
+        logger,
+      }),
+    ).toThrow(/lllm\.inference\.net/);
+
+    // Accepts when both hosts are allow-listed.
+    const settings = loadSettings(p, {
+      allowedProviderHosts: ["api.inference.net", "lllm.inference.net"],
+      logger,
+    });
+    expect(settings.whip?.providers).toHaveLength(1);
+
+    const credProvider: CredentialProvider = {
+      name: "test-memory",
+      get: (key: string) =>
+        Promise.resolve(
+          key === "INFERENCE_API_KEY"
+            ? "inf-secret-111"
+            : key === "LITELLM_API_KEY"
+              ? "lite-secret-222"
+              : undefined,
+        ),
+    };
+    const resolved = await resolveHarness({
+      harnessName: "pi",
+      providers: [credProvider],
+      whipConfig: settings.whip,
+      logger,
+    });
+    expect(resolved.harnessEnv["INFERENCE_API_KEY"]).toBe("inf-secret-111");
+    expect(resolved.harnessEnv["LITELLM_API_KEY"]).toBe("lite-secret-222");
+
+    // Rejects blocked infrastructure apiKeyEnv on a secondary provider.
+    const badEnvConfig = config({
+      reviewers: [{ name: "code", prompt: "x" }],
+      whip: {
+        provider: {
+          name: "inference-net",
+          baseUrl: "https://api.inference.net/v1",
+          apiKeyEnv: "INFERENCE_API_KEY",
+        },
+        providers: [
+          {
+            name: "litellm",
+            baseUrl: "https://lllm.inference.net/v1",
+            apiKeyEnv: "GITHUB_TOKEN",
+            models: ["gemini-4-neon"],
+          },
+        ],
+        models: ["moonshotai/kimi-k3.1-pro"],
+      },
+    });
+    expect(() =>
+      loadSettings(badEnvConfig, {
+        allowedProviderHosts: ["api.inference.net", "lllm.inference.net"],
+        logger,
+      }),
+    ).toThrow(/job-infrastructure secret/);
+
+    // Rejects duplicate provider names across provider and providers.
+    const dupNameConfig = config({
+      reviewers: [{ name: "code", prompt: "x" }],
+      whip: {
+        provider: {
+          name: "litellm",
+          baseUrl: "https://lllm.inference.net/v1",
+          apiKeyEnv: "LITELLM_API_KEY",
+        },
+        providers: [
+          {
+            name: "litellm",
+            baseUrl: "https://lllm.inference.net/v1",
+            apiKeyEnv: "LITELLM_API_KEY",
+            models: ["gemini-4-neon"],
+          },
+        ],
+        models: ["gemini-4-neon"],
+      },
+    });
+    expect(() => loadSettings(dupNameConfig)).toThrow(
+      /duplicate provider name/,
+    );
+  });
+
   it("parses optional whip Pi v2 fields (fallbackModels, modelOverrides, contextWindow, maxTokens) and passes them to resolvePiModel", () => {
     const p = config({
       reviewers: [{ name: "code", prompt: "x" }],

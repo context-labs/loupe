@@ -25,8 +25,8 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 
 | Harness | Keys | Notes |
 |---|---|---|
-| `whip` | (none) | With a `.loupe.json` `whip` block, loupe forwards the one env var its `provider.apiKeyEnv` names (e.g. `INFERENCE_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
-| `pi` | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (21 built-in env vars + `whip.provider.apiKeyEnv`) | In-process multi-provider harness (no CLI install). Also forwards `whip.provider.apiKeyEnv` when a `.loupe.json` `whip` provider block is configured (subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
+| `whip` | (none) | With a `.loupe.json` `whip` block, loupe forwards each env var named by `provider.apiKeyEnv` and `providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
+| `pi` | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (22 built-in env vars + custom `whip` `apiKeyEnv` vars) | In-process multi-provider harness (no CLI install). Also forwards every `apiKeyEnv` declared on `whip.provider` and `whip.providers[]` (subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
 | `claude` | `ANTHROPIC_API_KEY` | Falls back to the local `claude` login if the key is absent. |
 | `codex` | `OPENAI_API_KEY` | — |
 
@@ -49,7 +49,7 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 | `moonshotai` | `MOONSHOT_API_KEY`, `MOONSHOTAI_API_KEY` |
 | `cerebras` | `CEREBRAS_API_KEY` |
 | `amazon-bedrock` (alias `bedrock`) | `AWS_BEARER_TOKEN_BEDROCK` (bearer auth), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (SigV4 IAM auth) |
-| Custom (`whip.provider`) | `INFERENCE_API_KEY` (and any env var named by `whip.provider.apiKeyEnv`) |
+| Custom (`whip.provider` / `whip.providers`) | `INFERENCE_API_KEY`, `LITELLM_API_KEY` (and any env var named by `whip.provider.apiKeyEnv` or `whip.providers[].apiKeyEnv`) |
 
 ### Pi model routing (`harness: "pi"`)
 

@@ -129,42 +129,83 @@ const reviewerSchema = z
     message: "reviewer has both prompt and promptFile; use one",
   });
 
+const whipProviderCompatSchema = z
+  .object({
+    supportsStore: z.boolean().optional(),
+    supportsDeveloperRole: z.boolean().optional(),
+    supportsReasoningEffort: z.boolean().optional(),
+    promptCacheKeyMode: z.enum(["auto", "enabled", "disabled"]).optional(),
+    maxTokensField: z.enum(["max_completion_tokens", "max_tokens"]).optional(),
+    requiresToolsWithToolHistory: z.boolean().optional(),
+  })
+  .strict();
+
 const whipModelOverrideSchema = z.object({
   contextWindow: z.number().int().positive().optional(),
   maxTokens: z.number().int().positive().optional(),
+  compat: whipProviderCompatSchema.optional(),
+});
+
+const whipProviderBaseSchema = z.object({
+  name: z.string().min(1),
+  // This block comes from the reviewed PR's config and selects where model
+  // traffic (and the chosen credential) goes, so constrain it: an https URL
+  // only (host is further checked against an operator allow-list in
+  // loadSettings), and an env-var *name* shape so a PR can't exfiltrate an
+  // arbitrary secret by naming its variable.
+  baseUrl: z
+    .string()
+    .url()
+    .refine((u) => new URL(u).protocol === "https:", {
+      message: "provider baseUrl must be an https URL",
+    }),
+  apiKeyEnv: z
+    .string()
+    .regex(/^[A-Z][A-Z0-9_]*$/, "apiKeyEnv must be an env-var name"),
+  label: z.string().optional(),
+  models: z.array(z.string().min(1)).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxTokens: z.number().int().positive().optional(),
+  compat: whipProviderCompatSchema.optional(),
+});
+
+const whipExtraProviderSchema = whipProviderBaseSchema.extend({
+  models: z.array(z.string().min(1)).min(1),
 });
 
 /** whip provider + model panel, so the review workflow needn't hand-write
  * ~/.whip/config.json in a CI step. loupe materializes it into a throwaway
- * WHIP_HOME at review time. */
-const whipConfigSchema = z.object({
-  provider: z.object({
-    name: z.string().min(1),
-    // This block comes from the reviewed PR's config and selects where model
-    // traffic (and the chosen credential) goes, so constrain it: an https URL
-    // only (host is further checked against an operator allow-list in
-    // loadSettings), and an env-var *name* shape so a PR can't exfiltrate an
-    // arbitrary secret by naming its variable.
-    baseUrl: z
-      .string()
-      .url()
-      .refine((u) => new URL(u).protocol === "https:", {
-        message: "provider baseUrl must be an https URL",
-      }),
-    apiKeyEnv: z
-      .string()
-      .regex(/^[A-Z][A-Z0-9_]*$/, "apiKeyEnv must be an env-var name"),
-    label: z.string().optional(),
-  }),
-  models: z.array(z.string().min(1)).min(1),
-  defaultModel: z.string().optional(),
-  fallbackModels: z.array(z.string().min(1)).optional(),
-  modelOverrides: z
-    .record(z.string().min(1), whipModelOverrideSchema)
-    .optional(),
-  contextWindow: z.number().int().positive().optional(),
-  maxTokens: z.number().int().positive().optional(),
-});
+ * WHIP_HOME at review time. Additional providers (e.g. a LiteLLM proxy
+ * alongside Inference.net) can be declared under `providers`. */
+const whipConfigSchema = z
+  .object({
+    provider: whipProviderBaseSchema,
+    providers: z.array(whipExtraProviderSchema).optional(),
+    models: z.array(z.string().min(1)).min(1),
+    defaultModel: z.string().optional(),
+    fallbackModels: z.array(z.string().min(1)).optional(),
+    modelOverrides: z
+      .record(z.string().min(1), whipModelOverrideSchema)
+      .optional(),
+    contextWindow: z.number().int().positive().optional(),
+    maxTokens: z.number().int().positive().optional(),
+    compat: whipProviderCompatSchema.optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    const seen = new Set<string>([cfg.provider.name]);
+    for (let i = 0; i < (cfg.providers?.length ?? 0); i++) {
+      const extra = cfg.providers?.[i];
+      if (!extra) continue;
+      if (seen.has(extra.name)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["providers", i, "name"],
+          message: `duplicate provider name "${extra.name}"`,
+        });
+      }
+      seen.add(extra.name);
+    }
+  });
 
 /** Operator-controlled constraints for the PR-supplied whip provider block. */
 export type WhipGuard = {
@@ -207,22 +248,25 @@ function enforceWhipGuard(
   whip: z.infer<typeof whipConfigSchema>,
   guard: WhipGuard,
 ): void {
-  const apiKeyEnv = whip.provider.apiKeyEnv;
-  if (BLOCKED_API_KEY_ENVS.some((re) => re.test(apiKeyEnv))) {
-    throw new Error(
-      `provider apiKeyEnv "${apiKeyEnv}" names a job-infrastructure secret and cannot be used as a provider credential`,
-    );
-  }
-  const host = new URL(whip.provider.baseUrl).host.toLowerCase();
-  if (guard.allowedProviderHosts.length === 0) {
-    throw new Error(
-      `a PR-supplied whip provider block requires LOUPE_ALLOWED_PROVIDER_HOSTS to be set; refusing to route a provider credential to unvalidated host "${host}"`,
-    );
-  }
-  if (!guard.allowedProviderHosts.includes(host)) {
-    throw new Error(
-      `provider baseUrl host "${host}" is not in the allowed provider hosts`,
-    );
+  const allProviders = [whip.provider, ...(whip.providers ?? [])];
+  for (const prov of allProviders) {
+    const apiKeyEnv = prov.apiKeyEnv;
+    if (BLOCKED_API_KEY_ENVS.some((re) => re.test(apiKeyEnv))) {
+      throw new Error(
+        `provider apiKeyEnv "${apiKeyEnv}" names a job-infrastructure secret and cannot be used as a provider credential`,
+      );
+    }
+    const host = new URL(prov.baseUrl).host.toLowerCase();
+    if (guard.allowedProviderHosts.length === 0) {
+      throw new Error(
+        `a PR-supplied whip provider block requires LOUPE_ALLOWED_PROVIDER_HOSTS to be set; refusing to route a provider credential to unvalidated host "${host}"`,
+      );
+    }
+    if (!guard.allowedProviderHosts.includes(host)) {
+      throw new Error(
+        `provider baseUrl host "${host}" is not in the allowed provider hosts`,
+      );
+    }
   }
 }
 
