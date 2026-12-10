@@ -54,10 +54,16 @@ import {
   renderOverviewTable,
   stripLoupeMarkers,
   summaryTakeaway,
+  synthesizeFilteredCleanSummary,
   upsertCombinedSummary,
 } from "../src/github";
 import { computeFindingFingerprint } from "../src/fingerprint";
-import { isDismissedFinding } from "../src/index";
+import {
+  applyCommentCap,
+  isDismissedFinding,
+  publishReview,
+} from "../src/index";
+import type { Finding } from "../src/types";
 
 const ref = { owner: "context-labs", repo: "loupe", pull_number: 13 };
 const logger = {
@@ -6115,5 +6121,385 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
     expect(api.issues.createComment).not.toHaveBeenCalled();
     expect(api.issues.updateComment).not.toHaveBeenCalled();
+  });
+
+  it("forcePostFindings posts restored failed-upgrade blockers inline instead of collapsing into kept prior threads", async () => {
+    const priorWarningBody = formatInlineComment(
+      {
+        path: "src/billing.ts",
+        line: 42,
+        severity: "warning",
+        title: "Duplicate row crash",
+        body: "Duplicate row insert crashes on unique index.",
+      },
+      "code",
+      `<!-- loupe:code sha=${"a".repeat(40)} -->`,
+    );
+    const localApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_PRIOR_WARN",
+            path: "src/billing.ts",
+            line: 42,
+            root: { id: 1401, body: priorWarningBody, login: "loupe-bot" },
+          },
+        ],
+      ],
+    });
+    const escalatedBlocker: Finding = {
+      path: "src/billing.ts",
+      line: 42,
+      severity: "blocker",
+      title: "Duplicate row crash",
+      body: "Duplicate row insert crashes on unique index in production.",
+    };
+    await postReview(
+      localApi as never,
+      ref,
+      {
+        summary: "Escalated blocker.",
+        findings: [escalatedBlocker],
+        concerns: [],
+        highlights: [],
+      },
+      [escalatedBlocker],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: "b".repeat(40),
+        fileCount: 1,
+        priorComments: "resolve",
+        refreshPaths: new Set(["src/billing.ts"]),
+        forcePostFindings: [escalatedBlocker],
+      },
+    );
+
+    expect(localApi.pulls.updateReviewComment).not.toHaveBeenCalled();
+    expect(localApi.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        comments: [
+          expect.objectContaining({
+            path: "src/billing.ts",
+            line: 42,
+          }),
+        ],
+      }),
+    );
+    const resolveCalls = localApi.graphql.mock.calls.filter(([q]) =>
+      String(q).includes("resolveReviewThread"),
+    );
+    expect(resolveCalls).toHaveLength(0);
+  });
+
+  it("prioritizes forcePostFindings over regular findings at commentCap: 1 in publishReview and emits post-cap overflow in onPublishMeta", async () => {
+    const existingBlocker: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing token check",
+      body: "Verify bearer token signature before decoding payload.",
+    };
+    const forcedBlocker: Finding = {
+      path: "src/billing.ts",
+      line: 42,
+      severity: "blocker",
+      title: "Duplicate row crash",
+      body: "Duplicate row insert crashes on unique index in production.",
+    };
+
+    const capResult = applyCommentCap(
+      [existingBlocker, forcedBlocker],
+      1,
+      new Set([forcedBlocker]),
+    );
+    expect(capResult.inline).toEqual([forcedBlocker]);
+    expect(capResult.overflow).toEqual([existingBlocker]);
+
+    const priorWarningBody = formatInlineComment(
+      {
+        path: "src/billing.ts",
+        line: 42,
+        severity: "warning",
+        title: "Duplicate row crash",
+        body: "Duplicate row insert may fail on unique index.",
+      },
+      "code",
+      `<!-- loupe:code sha=${"a".repeat(40)} -->`,
+    );
+    const localApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_CAP_PRIOR",
+            path: "src/billing.ts",
+            line: 42,
+            root: { id: 1501, body: priorWarningBody, login: "loupe-bot" },
+          },
+        ],
+      ],
+    });
+    let capturedMeta:
+      | {
+          readonly postedComments: readonly { readonly finding: Finding }[];
+          readonly overflow?: readonly Finding[];
+          readonly requestedChanges: boolean;
+        }
+      | undefined;
+
+    await publishReview(
+      localApi as never,
+      ref,
+      {
+        review: {
+          summary: "Two blockers under cap 1.",
+          findings: [existingBlocker, forcedBlocker],
+          concerns: [],
+          highlights: [],
+        },
+        inline: [existingBlocker, forcedBlocker],
+        overflow: [],
+        uncertain: [],
+        dropped: [],
+        diagnostics: {
+          mode: "agentic",
+          verify: "passed",
+          incremental: "full",
+          malformedDropped: { findings: 0, concerns: 0 },
+          outOfScopeDropped: 0,
+          profileDropped: 0,
+          verifyDropped: 0,
+          dismissedDropped: 0,
+          crossReviewerDropped: 0,
+          cappedDropped: 1,
+          offDiff: 0,
+          salvagedFindings: 0,
+          degradedLegs: [],
+        },
+        headSha: "b".repeat(40),
+        reviewerName: "code",
+        refreshPaths: new Set(["src/auth.ts", "src/billing.ts"]),
+        headPaths: new Set(["src/auth.ts", "src/billing.ts"]),
+        fileCount: 2,
+        commentCap: 1,
+      },
+      logger,
+      {
+        priorComments: "resolve",
+        prefetchedResolved: [],
+        forcePostFindings: [forcedBlocker],
+        onPublishMeta: (meta) => {
+          capturedMeta = meta;
+        },
+      },
+    );
+
+    expect(localApi.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        comments: [
+          expect.objectContaining({
+            path: "src/billing.ts",
+            line: 42,
+          }),
+        ],
+      }),
+    );
+    expect(capturedMeta?.postedComments.map((c) => c.finding)).toEqual([
+      forcedBlocker,
+    ]);
+    expect(capturedMeta?.overflow).toEqual([existingBlocker]);
+    expect(capturedMeta?.requestedChanges).toBe(true);
+  });
+
+  it("synthesizes non-contradictory summaries when post-LLM filters clear all candidate findings", async () => {
+    const baseDiag = {
+      mode: "agentic" as const,
+      verify: "passed" as const,
+      incremental: "full" as const,
+      malformedDropped: { findings: 0, concerns: 0 },
+      outOfScopeDropped: 0,
+      profileDropped: 0,
+      verifyDropped: 0,
+      dismissedDropped: 0,
+      crossReviewerDropped: 0,
+      offDiff: 0,
+      cappedDropped: 0,
+      salvagedFindings: 0,
+      degradedLegs: [],
+    };
+
+    expect(synthesizeFilteredCleanSummary(undefined)).toBeUndefined();
+    expect(synthesizeFilteredCleanSummary(baseDiag)).toBeUndefined();
+    expect(
+      synthesizeFilteredCleanSummary({
+        ...baseDiag,
+        crossReviewerDropped: 1,
+      }),
+    ).toBe("No remaining issues (1 duplicate covered by another reviewer).");
+    expect(
+      synthesizeFilteredCleanSummary({
+        ...baseDiag,
+        verifyDropped: 2,
+        crossReviewerDropped: 2,
+      }),
+    ).toBe(
+      "No remaining issues (4 filtered: 2 rejected by verification, 2 duplicates covered by another reviewer).",
+    );
+
+    // Combined clean collapsible review with 1 cross-reviewer duplicate:
+    // overview takeaway must NOT parrot the stale pre-filter bug summary,
+    // and collapsible body must not nest <details>.
+    const api = octokit();
+    const staleSummary =
+      "Adopted engines can lose protection for their running revision after handoff grace expires.";
+    const combinedBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: staleSummary,
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "side-effects",
+        headSha: sha,
+        fileCount: 4,
+        deferSummary: true,
+        diagnostics: {
+          ...baseDiag,
+          crossReviewerDropped: 1,
+        },
+      },
+    );
+    const parsedRow = parseSummaryRow(combinedBody);
+    expect(parsedRow?.verdict).toBe("✅ No issues");
+    expect(parsedRow?.takeaway).toBe(
+      "No remaining issues (1 duplicate covered by another reviewer).",
+    );
+    expect(parsedRow?.clean).toBe(true);
+    expect(combinedBody).toContain(
+      "No remaining issues (1 duplicate covered by another reviewer).",
+    );
+    expect(combinedBody).toContain(
+      `> _Pre-filter reviewer note:_ ${staleSummary}`,
+    );
+    expect(combinedBody).not.toContain("<details>");
+
+    // Standalone (non-combined) review wraps pre-filter summary inside <details>.
+    const standaloneApi = octokit();
+    await postReview(
+      standaloneApi as never,
+      ref,
+      {
+        summary: staleSummary,
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "side-effects",
+        headSha: sha,
+        fileCount: 4,
+        diagnostics: {
+          ...baseDiag,
+          verifyDropped: 2,
+        },
+      },
+    );
+    const createdStandaloneBody = (
+      standaloneApi.issues.createComment.mock.calls[0] as unknown[] | undefined
+    )?.[0] as { body?: string } | undefined;
+    expect(createdStandaloneBody?.body).toContain(
+      "No remaining issues (2 rejected by verification).",
+    );
+    expect(createdStandaloneBody?.body).toContain(
+      "<details><summary>Pre-filter reviewer summary</summary>",
+    );
+    expect(createdStandaloneBody?.body).toContain(staleSummary);
+
+    // When off-diff notes remain, preserve the original summary instead of replacing it.
+    const offDiffApi = octokit();
+    const offDiffBody = await postReview(
+      offDiffApi as never,
+      ref,
+      {
+        summary: "Off-diff caller needs cleanup.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [
+        {
+          path: "src/caller.ts",
+          line: 12,
+          severity: "warning",
+          body: "Caller passes stale arg.",
+        },
+      ],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: true,
+        diagnostics: {
+          ...baseDiag,
+          verifyDropped: 1,
+          offDiff: 1,
+        },
+      },
+    );
+    const offDiffRow = parseSummaryRow(offDiffBody);
+    expect(offDiffRow?.takeaway).toBe("Off-diff caller needs cleanup.");
+    expect(offDiffBody).not.toContain("No remaining issues");
+
+    // Raw </details> in a pre-filter summary must be escaped so it cannot close
+    // the outer drawer early, while inline code spans remain intact.
+    const escapeApi = octokit();
+    const escapeBody = await postReview(
+      escapeApi as never,
+      ref,
+      {
+        summary:
+          "Mentioned `</details>` in code and raw</details>\n\nRejected finding leaked outside.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: true,
+        diagnostics: {
+          ...baseDiag,
+          verifyDropped: 1,
+        },
+      },
+    );
+    expect(escapeBody).toContain(
+      "<details><summary>Pre-filter reviewer summary</summary>",
+    );
+    expect(escapeBody).toContain("Mentioned `</details>` in code");
+    expect(escapeBody).toContain("and raw&lt;/details&gt;");
+    expect(escapeBody).not.toContain("and raw</details>");
+    const outsideCode = escapeBody.replace(/`[^`\n]+`/g, "");
+    expect(outsideCode.match(/<details\b/gi)?.length).toBe(
+      outsideCode.match(/<\/details>/gi)?.length,
+    );
   });
 });

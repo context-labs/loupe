@@ -724,4 +724,15 @@ describe("review procedure and call sites", () => {
     );
     expect(prompt).toContain("Query runs without scoping by tenantId.");
   });
+
+  it("advertises batch read_files in no-subagents directive and includes 3-step guard check in agentic verify prompt", () => {
+    const sys = buildSystemPrompt({ agentic: true, subagents: false });
+    expect(sys).toContain("read_files");
+    expect(sys).toContain("Do not re-read");
+
+    const verifySys = buildVerifySystemPrompt({ agentic: true });
+    expect(verifySys).toContain("three-step check");
+    expect(verifySys).toContain("guards, callers");
+    expect(verifySys).not.toContain("\u2014");
+  });
 });

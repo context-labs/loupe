@@ -60,8 +60,8 @@ const envSchema = z.object({
     .default("CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md"),
   LOUPE_CREDENTIAL_PROVIDERS: z.string().default("env"),
   // Operator allow-list of permitted whip provider hosts (comma-separated).
-  // Non-empty = a PR's whip baseUrl host must be a member; empty = allow any
-  // host but warn. Opt-in so existing deployments keep working.
+  // Non-empty = a PR's whip baseUrl host must be a member; empty = fail closed
+  // (refuse any PR-supplied whip provider block).
   LOUPE_ALLOWED_PROVIDER_HOSTS: z.string().default(""),
   LOUPE_INFISICAL_ENV: z.string().optional(),
   LOUPE_INFISICAL_PROJECT_ID: z.string().optional(),
@@ -69,10 +69,9 @@ const envSchema = z.object({
   LOUPE_CONFIG: z.string().optional(),
   LOUPE_REVIEWER: z.string().optional(),
   LOUPE_PROFILE: optionalInput,
-  LOUPE_VERIFY: z
-    .enum(["true", "false"])
-    .default("true")
-    .transform((v) => v === "true"),
+  LOUPE_VERIFY: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => (v === undefined ? undefined : v === "true")),
   LOUPE_FULL: z
     .enum(["true", "false"])
     .default("false")
@@ -85,18 +84,17 @@ const envSchema = z.object({
   LOUPE_VERIFY_COMMAND_GLOBS: optionalInput,
   LOUPE_MAX_COMMENTS: optionalInput,
   LOUPE_PRIOR_COMMENTS: optionalInput,
-  LOUPE_CROSS_REVIEWER_DEDUP: z
-    .enum(["true", "false"])
-    .default("true")
-    .transform((v) => v === "true"),
+  LOUPE_CROSS_REVIEWER_DEDUP: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => (v === undefined ? undefined : v === "true")),
   LOUPE_STREAMING_PUBLICATION: optionalInput
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
-  // Unset input → undefined so a .loupe.json promptCache can win; resolves true
-  // by default in loadConfig (input → file → builtin).
-  LOUPE_PROMPT_CACHE: optionalInput.transform((v) =>
-    v === undefined ? undefined : v === "true",
-  ),
+  // Unset input -> undefined so a .loupe.json promptCache can win; resolves true
+  // by default in loadConfig (input -> file -> builtin).
+  LOUPE_PROMPT_CACHE: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => (v === undefined ? undefined : v === "true")),
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -301,7 +299,7 @@ export function loadConfig(
     configPath,
     reviewerFilter: env.LOUPE_REVIEWER,
     profile: asProfile(env.LOUPE_PROFILE) ?? file.profile ?? "chill",
-    verify: env.LOUPE_VERIFY,
+    verify: env.LOUPE_VERIFY ?? file.verify ?? true,
     full: env.LOUPE_FULL,
     ensembleModels: (() => {
       const fromEnv = env.LOUPE_ENSEMBLE.split(",")
@@ -366,15 +364,24 @@ function resolvePullNumber(
   if (eventPath) {
     const event: unknown = JSON.parse(readFileSync(eventPath, "utf8"));
     // pull_request events carry pull_request.number; issue_comment on a PR
-    // carries issue.number; pull_request_review_comment carries pull_request.
+    // carries issue.number alongside issue.pull_request; plain GitHub Issues
+    // omit issue.pull_request and must be ignored.
     const parsed = z
       .object({
         pull_request: z.object({ number: z.number() }).optional(),
-        issue: z.object({ number: z.number() }).optional(),
+        issue: z
+          .object({
+            number: z.number(),
+            pull_request: z.unknown().optional(),
+          })
+          .optional(),
       })
       .safeParse(event);
     const n = parsed.success
-      ? (parsed.data.pull_request?.number ?? parsed.data.issue?.number)
+      ? (parsed.data.pull_request?.number ??
+        (parsed.data.issue?.pull_request
+          ? parsed.data.issue.number
+          : undefined))
       : undefined;
     if (n) return n;
   }

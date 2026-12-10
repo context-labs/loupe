@@ -55,6 +55,6 @@ The action reads `GITHUB_EVENT_NAME` and branches:
 - `issue_comment` or `pull_request_review_comment` → [chat handler](./chat.md).
 - anything else → [review run](./review-run.md) for every reviewer in the config.
 
-The PR number comes from the event payload (`pull_request.number` or `issue.number`), or from `LOUPE_PR_NUMBER` when run from the CLI.
+The PR number comes from the event payload (`pull_request.number`, or `issue.number` only when `issue.pull_request` is present so ordinary Issue comments are ignored), or from `LOUPE_PR_NUMBER` when run from the CLI.
 
 Next: [A review run](./review-run.md).

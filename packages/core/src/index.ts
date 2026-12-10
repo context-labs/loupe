@@ -986,6 +986,8 @@ export type ReviewResult = {
   readonly inline: readonly Finding[];
   /** Findings ranked out by the comment cap; listed collapsed in the summary. */
   readonly overflow: readonly Finding[];
+  /** PR-level concerns not anchored to a single diff line. */
+  readonly concerns?: readonly Concern[];
   readonly dropped: readonly Note[];
   readonly diagnostics: ReviewDiagnostics;
   /** Rich per-reviewer Markdown used by the action's combined summary. */
@@ -1076,12 +1078,24 @@ export type ProducedReview = {
 export function applyCommentCap(
   inline: readonly Finding[],
   cap: number,
+  priorityFindings?: ReadonlySet<Finding>,
 ): { inline: readonly Finding[]; overflow: readonly Finding[] } {
-  if (inline.length <= cap) return { inline, overflow: [] };
-  const ranked = [...inline].sort(
-    (a, b) => severityRank(a.severity) - severityRank(b.severity),
-  );
-  return { inline: ranked.slice(0, cap), overflow: ranked.slice(cap) };
+  const priorityCount =
+    priorityFindings && priorityFindings.size > 0
+      ? inline.filter((f) => priorityFindings.has(f)).length
+      : 0;
+  const effectiveCap = Math.max(cap, priorityCount);
+  if (inline.length <= effectiveCap) return { inline, overflow: [] };
+  const ranked = [...inline].sort((a, b) => {
+    const aPriority = priorityFindings?.has(a) ? 0 : 1;
+    const bPriority = priorityFindings?.has(b) ? 0 : 1;
+    if (aPriority !== bPriority) return aPriority - bPriority;
+    return severityRank(a.severity) - severityRank(b.severity);
+  });
+  return {
+    inline: ranked.slice(0, effectiveCap),
+    overflow: ranked.slice(effectiveCap),
+  };
 }
 
 /**
@@ -1103,6 +1117,7 @@ export function reviewResultFromProduced(
       summary: produced.empty.summary,
       inline: [],
       overflow: [],
+      concerns: [],
       dropped: [],
       diagnostics,
     };
@@ -1123,6 +1138,7 @@ export function reviewResultFromProduced(
     summary: produced.review.summary,
     inline: capped.inline,
     overflow: capped.overflow,
+    concerns: produced.review.concerns,
     dropped: produced.dropped,
     diagnostics: { ...diagnostics, cappedDropped: capped.overflow.length },
   };
@@ -1146,6 +1162,8 @@ export type PublishOptions = {
   readonly gitToken?: string;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
+  /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
+  readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
 };
@@ -1391,9 +1409,14 @@ async function publishReviewDetailed(
       dropped: dismissedDropped,
     });
   }
+  const forcePostSet =
+    opts?.forcePostFindings && opts.forcePostFindings.length > 0
+      ? new Set(opts.forcePostFindings)
+      : undefined;
   const { inline, overflow } = applyCommentCap(
     inlineFiltered.kept,
     produced.commentCap ?? DEFAULT_MAX_COMMENTS,
+    forcePostSet,
   );
   const diagnostics: ReviewDiagnostics = {
     ...baseDiagnostics,
@@ -1444,6 +1467,9 @@ async function publishReviewDetailed(
       ...(opts?.gitToken ? { gitToken: opts.gitToken } : {}),
       ...(opts?.suppressedFindings
         ? { suppressedFindings: opts.suppressedFindings }
+        : {}),
+      ...(opts?.forcePostFindings
+        ? { forcePostFindings: opts.forcePostFindings }
         : {}),
       onPublishMeta: (meta) => {
         publishMeta = meta;

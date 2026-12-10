@@ -66,7 +66,7 @@ ANTHROPIC_API_KEY=sk-... \
   bun run packages/action/src/cli.ts review owner/repo#123 --harness claude
 ```
 
-Token comes from `--token`, else `GITHUB_TOKEN`, else `gh auth token`.
+Token comes from `--token`, else `GITHUB_TOKEN`, else `GH_TOKEN`, else `gh auth token`.
 
 Key flags (defaults in parens): `--harness` (whip), `--model` (flag/input -> config `model` -> `whip.defaultModel` -> `whip.models[0]` -> `moonshotai/kimi-k3.1-pro`),
 `--reasoning low|medium|high` (harness default; passed natively), `--profile quiet|chill|assertive` (chill),
@@ -115,10 +115,13 @@ Per-reviewer keys: `harness`, `prompt`/`promptFile`, `include`/`exclude`,
 ### Top-level config — keep review policy out of the workflow
 
 The config file also carries the **review defaults** that used to be repeated in
-every workflow file: `harness`, `model`, `reasoning`, `profile`, `timezone`,
+every workflow file: `harness`, `model`, `reasoning`, `profile`, `verify`
+(default `true`; Action precedence: per-reviewer `verify` -> explicit Action
+input / env -> top-level `verify` -> `true`; CLI precedence: explicit CLI flag
+-> per-reviewer `verify` -> top-level `verify` -> `true`), `timezone`,
 `dir`, and `maxTurns` (the agentic tool-loop cap; also per-reviewer), plus
 `maxComments` (the inline comment cap; also per-reviewer). Precedence
-is **Action input / CLI flag → `.loupe.json` → built-in
+is **Action input / CLI flag -> `.loupe.json` -> built-in
 default**, so a workflow can still override, but by default the policy lives with
 the repo.
 

@@ -35,9 +35,12 @@ import {
   type WhipConfig,
 } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
+import type { Octokit } from "@octokit/rest";
 
 export type RunInput = {
   readonly token: string;
+  /** Optional shared Octokit instance so self-login cache and throttling state persist across reviewers. */
+  readonly octokit?: Octokit;
   readonly owner: string;
   readonly repo: string;
   readonly pullNumber: number;
@@ -88,6 +91,8 @@ export type RunInput = {
   readonly deferSummary?: boolean;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
+  /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
+  readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /** Optional trace sink forwarded to every harness call this review makes. */
@@ -221,7 +226,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
       }),
   });
   return {
-    octokit: makeOctokit(input.token, logger),
+    octokit: input.octokit ?? makeOctokit(input.token, logger),
     ref: {
       owner: input.owner,
       repo: input.repo,
@@ -307,7 +312,7 @@ export async function publishReviewPullRequest(
 ): Promise<string> {
   const { logger } = input;
   return publishReview(
-    makeOctokit(input.token, logger),
+    input.octokit ?? makeOctokit(input.token, logger),
     {
       owner: input.owner,
       repo: input.repo,
@@ -324,6 +329,9 @@ export async function publishReviewPullRequest(
       prefetchedResolved: input.prefetchedResolved,
       ...(input.suppressedFindings
         ? { suppressedFindings: input.suppressedFindings }
+        : {}),
+      ...(input.forcePostFindings
+        ? { forcePostFindings: input.forcePostFindings }
         : {}),
       ...(input.onPublishMeta ? { onPublishMeta: input.onPublishMeta } : {}),
     },

@@ -38,6 +38,7 @@ import {
   type Harness,
   type HarnessContext,
   type PromptCacheRetention,
+  type ReasoningEffort,
   type WhipConfig,
   type WhipModelOverride,
   type WhipProvider,
@@ -103,6 +104,8 @@ const DEFAULT_COMPACTION_MIN_FOLD_CHARS = 240;
 const COMPACTION_PREVIEW_CHARS = 160;
 const COMPACTION_CHARS_PER_TOKEN = 3.5;
 const COMPACTION_IMAGE_TOKENS = 1000;
+/** Absolute compaction trigger ceiling in tokens, independent of window size. */
+export const DEFAULT_COMPACTION_MAX_TOKENS = 256_000;
 
 const DEFAULT_MAX_TURN_RETRIES = 3;
 const DEFAULT_MAX_TOTAL_RETRIES = 6;
@@ -150,6 +153,16 @@ export type PiHarnessOptions = {
   readonly compactionThresholdRatio?: number;
   /** Number of most-recent turns kept verbatim during compaction. Defaults to 3. */
   readonly compactionKeepRecentTurns?: number;
+  /**
+   * Absolute compaction trigger ceiling in estimated tokens, applied as
+   * `min(contextWindow * ratio, compactionMaxTokens)`. Defaults to 256000.
+   */
+  readonly compactionMaxTokens?: number;
+  /**
+   * Reasoning effort for the forced tool-free wrap-up turn. Defaults to one
+   * notch below the run's reasoning level (see `wrapUpThinkingLevel`).
+   */
+  readonly wrapUpReasoning?: ReasoningEffort;
 };
 
 export type CompactPiContextOptions = {
@@ -168,6 +181,11 @@ export type CompactPiContextOptions = {
    * `contextWindow * thresholdRatio` again.
    */
   readonly minCompactedUpToIndex?: number;
+  /**
+   * Optional absolute trigger ceiling in tokens. When positive, compaction
+   * triggers at `min(floor(contextWindow * thresholdRatio), maxTokensThreshold)`.
+   */
+  readonly maxTokensThreshold?: number;
 };
 
 export type CompactPiContextResult = {
@@ -857,7 +875,14 @@ export function compactPiContextWithWatermark(
     Math.floor(opts.minFoldChars ?? DEFAULT_COMPACTION_MIN_FOLD_CHARS),
   );
 
-  const thresholdTokens = Math.floor(contextWindow * thresholdRatio);
+  const ratioThreshold = Math.floor(contextWindow * thresholdRatio);
+  const maxTokensThreshold = opts.maxTokensThreshold;
+  const thresholdTokens =
+    typeof maxTokensThreshold === "number" &&
+    Number.isFinite(maxTokensThreshold) &&
+    maxTokensThreshold > 0
+      ? Math.min(ratioThreshold, Math.floor(maxTokensThreshold))
+      : ratioThreshold;
   if (
     minCompactedUpToIndex === 0 &&
     estimatePiContextTokens(messages) <= thresholdTokens
@@ -1109,6 +1134,86 @@ function extractAssistantText(message: AssistantMessage): string {
   return parts.join("");
 }
 
+/**
+ * True iff `text` (optionally wrapped in a ```json / ``` fence) parses as a
+ * non-null, non-array JSON object.
+ */
+export function isCompleteJsonObjectText(text: string): boolean {
+  let body = text.trim();
+  if (!body) return false;
+  const fenced = /^```(?:json)?[ \t]*\r?\n?([\s\S]*?)\r?\n?```$/i.exec(body);
+  if (fenced) body = (fenced[1] ?? "").trim();
+  if (!body.startsWith("{")) return false;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return (
+      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Thinking level for the forced tool-free wrap-up turn. An explicit override
+ * wins; otherwise step down one notch since synthesis needs less exploration.
+ */
+export function wrapUpThinkingLevel(
+  level: ThinkingLevel,
+  override?: ReasoningEffort,
+): ThinkingLevel {
+  if (override) return override;
+  switch (level) {
+    case "max":
+    case "xhigh":
+    case "high":
+      return "medium";
+    case "medium":
+      return "low";
+    case "low":
+      return "low";
+    case "minimal":
+      return "minimal";
+    case "off":
+      return "off";
+    default:
+      return level;
+  }
+}
+
+/**
+ * Custom OpenAI-compatible provider models (`provider\0baseUrl\0modelId`)
+ * observed rejecting `prompt_cache_key`. Process-wide so later runs skip the
+ * failing first attempt.
+ */
+const promptCacheKeyRejectedModels = new Set<string>();
+
+function promptCacheKeyMemoKey(model: Model<Api>): string {
+  return `${model.provider}\0${model.baseUrl}\0${model.id}`;
+}
+
+/** Reset the process-wide `prompt_cache_key` rejection memo (tests only). */
+export function clearPiPromptCacheKeyMemo(): void {
+  promptCacheKeyRejectedModels.clear();
+}
+
+function turnBudgetNotice(
+  turnCount: number,
+  maxTurns: number,
+  remainingToolTurns: number,
+): string | undefined {
+  if (remainingToolTurns === 2) {
+    return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (2 tool turns left before final wrap-up); batch remaining reads with read_files or parallel calls and conclude when ready]`;
+  }
+  if (remainingToolTurns === 1) {
+    return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (1 tool turn left before final wrap-up); run any final check now or emit your final response next]`;
+  }
+  if (remainingToolTurns === 0) {
+    return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (final tool batch completed); emit your final response next without calling more tools]`;
+  }
+  return undefined;
+}
+
 function makeSyntheticErrorMessage(
   model: Model<Api>,
   errorMessage: string,
@@ -1288,6 +1393,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         if (openaiModel.compat?.promptCacheKeyMode !== undefined) {
           return resolved;
         }
+        const memoRejected = promptCacheKeyRejectedModels.has(
+          promptCacheKeyMemoKey(openaiModel),
+        );
         return {
           ...resolved,
           model: {
@@ -1295,21 +1403,39 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             compat: {
               ...openaiModel.compat,
               promptCacheKeyMode:
-                ctx.cacheKey !== undefined ? "enabled" : "disabled",
+                ctx.cacheKey !== undefined && !memoRejected
+                  ? "enabled"
+                  : "disabled",
             },
           },
         };
       };
-
-      const primary = withCacheKeyCompat(
-        resolvePiModel(ctx.model, ctx, options?.modelOverrides),
-      );
-
-      const primaryCandidate = { spec: ctx.model, resolved: primary };
-      const candidates: Array<{
+      const hasExplicitPromptCacheKeyMode = (
+        resolved: ResolvedPiModel,
+      ): boolean =>
+        resolved.model.api === "openai-completions" &&
+        (resolved.model as Model<"openai-completions">).compat
+          ?.promptCacheKeyMode !== undefined;
+      type PiCandidate = {
         readonly spec: string | undefined;
         resolved: ResolvedPiModel;
-      }> = [primaryCandidate];
+        readonly explicitPromptCacheKeyMode: boolean;
+      };
+      const makeCandidate = (
+        spec: string | undefined,
+        raw: ResolvedPiModel,
+      ): PiCandidate => ({
+        spec,
+        resolved: withCacheKeyCompat(raw),
+        explicitPromptCacheKeyMode: hasExplicitPromptCacheKeyMode(raw),
+      });
+
+      const primaryCandidate = makeCandidate(
+        ctx.model,
+        resolvePiModel(ctx.model, ctx, options?.modelOverrides),
+      );
+      const primary = primaryCandidate.resolved;
+      const candidates: PiCandidate[] = [primaryCandidate];
       const disabledCacheKeyCandidates = new Set<number>();
       const seenCandidateKeys = new Set<string>([
         `${primary.model.provider}/${primary.model.id}`,
@@ -1323,13 +1449,15 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         const trimmed = fallbackSpec.trim();
         if (!trimmed) continue;
         try {
-          const resolvedFallback = withCacheKeyCompat(
+          const fallbackCandidate = makeCandidate(
+            trimmed,
             resolvePiModel(trimmed, ctx, options?.modelOverrides),
           );
+          const resolvedFallback = fallbackCandidate.resolved;
           const key = `${resolvedFallback.model.provider}/${resolvedFallback.model.id}`;
           if (seenCandidateKeys.has(key)) continue;
           seenCandidateKeys.add(key);
-          candidates.push({ spec: trimmed, resolved: resolvedFallback });
+          candidates.push(fallbackCandidate);
         } catch (err) {
           log.warn("ignoring unresolvable fallback model", {
             model: trimmed,
@@ -1360,8 +1488,25 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         candidates[activeCandidateIndex] ?? primaryCandidate;
       const getActiveResolved = (): ResolvedPiModel =>
         getActiveCandidate().resolved;
-      const getActiveThinkingLevel = (model: Model<Api>): ThinkingLevel =>
-        ctx.reasoning ? clampThinkingLevel(model, ctx.reasoning) : "off";
+      const getActiveThinkingLevel = (model: Model<Api>): ThinkingLevel => {
+        const baseLevel: ThinkingLevel = ctx.reasoning
+          ? clampThinkingLevel(model, ctx.reasoning)
+          : "off";
+        if (!inWrapUpTurn) return baseLevel;
+        // Anthropic invalidates message cache breakpoints when thinking
+        // parameters change between turns; preserve the level unless the caller
+        // explicitly sets wrapUpReasoning.
+        if (
+          options?.wrapUpReasoning === undefined &&
+          model.api === "anthropic-messages"
+        ) {
+          return baseLevel;
+        }
+        return clampThinkingLevel(
+          model,
+          wrapUpThinkingLevel(baseLevel, options?.wrapUpReasoning),
+        );
+      };
       const getActiveTraceModel = (): string => {
         const current = getActiveCandidate();
         return (
@@ -1427,15 +1572,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const compactionKeepRecentTurns =
         options?.compactionKeepRecentTurns ??
         DEFAULT_COMPACTION_KEEP_RECENT_TURNS;
+      const compactionMaxTokens =
+        options?.compactionMaxTokens ?? DEFAULT_COMPACTION_MAX_TOKENS;
 
-      const initialThinkingLevel = getActiveThinkingLevel(primary.model);
-
+      // Bumped whenever compaction folds more history so the tool-level
+      // identical-read dedup cache resets and compacted reads can be refetched.
+      let readCacheEpoch = 0;
       const tools = createPiTools({
         workdir: ctx.workdir,
         agentic,
         readOnly,
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
+        readCacheEpoch: () => readCacheEpoch,
       });
 
       const baseStreamFn =
@@ -1459,6 +1608,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let turnCount = 0;
       let inWrapUpTurn = false;
       let maxTurnsExceeded = false;
+      const initialThinkingLevel = getActiveThinkingLevel(primary.model);
       let totalRetriesUsed = 0;
       let turnStartMs = Date.now();
       let finalAssistant: AssistantMessage | undefined;
@@ -1602,22 +1752,39 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               return;
             }
 
+            const activeCandidate = getActiveCandidate();
+            const activeModel = activeCandidate.resolved.model;
+            const attemptErrorText = attemptError.errorMessage ?? "";
+            const attemptErrorKind = classifyHarnessError(attemptErrorText);
             if (
-              currentResolved.model.api === "openai-completions" &&
+              attemptEvents.length === 0 &&
+              activeModel.api === "openai-completions" &&
+              !activeCandidate.explicitPromptCacheKeyMode &&
               !disabledCacheKeyCandidates.has(activeCandidateIndex) &&
-              /prompt_cache_key/i.test(attemptError.errorMessage ?? "")
+              /prompt_cache_key/i.test(attemptErrorText) &&
+              /\b(?:400|422|unrecognized|unknown|unsupported|invalid|unexpected|extra_forbidden|additional properties|not (?:allowed|supported|permitted|recognized)|bad request)\b/i.test(
+                attemptErrorText,
+              ) &&
+              !isRetryableTurnError(attemptError) &&
+              attemptErrorKind !== "timeout" &&
+              attemptErrorKind !== "rate-limit" &&
+              attemptErrorKind !== "quota" &&
+              !/\b(?:timed?\s*out|timeout)\b/i.test(attemptErrorText)
             ) {
-              const openaiModel =
-                currentResolved.model as Model<"openai-completions">;
+              const openaiModel = activeModel as Model<"openai-completions">;
               const mode = openaiModel.compat?.promptCacheKeyMode;
               if (
                 mode !== "disabled" &&
                 (ctx.cacheKey !== undefined || mode === "enabled")
               ) {
                 disabledCacheKeyCandidates.add(activeCandidateIndex);
-                const activeCandidate = getActiveCandidate();
+                if (activeCandidate.resolved.customProvider) {
+                  promptCacheKeyRejectedModels.add(
+                    promptCacheKeyMemoKey(openaiModel),
+                  );
+                }
                 activeCandidate.resolved = {
-                  ...currentResolved,
+                  ...activeCandidate.resolved,
                   model: {
                     ...openaiModel,
                     compat: {
@@ -1627,10 +1794,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                   },
                 };
                 log.warn(
-                  "prompt cache key rejected; retrying without it. Set promptCache:false to skip this retry.",
+                  "provider rejected prompt_cache_key; retrying without it. Set promptCache:false to skip this retry.",
                   {
                     model: getActiveTraceModel(),
-                    error: scrub(attemptError.errorMessage),
+                    error: scrub(attemptErrorText),
                   },
                 );
                 resetIdleTimer();
@@ -1696,8 +1863,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                       thresholdRatio: compactionThresholdRatio,
                       keepRecentTurns: compactionKeepRecentTurns,
                       minCompactedUpToIndex: compactedUpToIndex,
+                      maxTokensThreshold: compactionMaxTokens,
                     },
                   );
+                  if (compacted.compactedUpToIndex > compactedUpToIndex) {
+                    readCacheEpoch += 1;
+                  }
                   compactedUpToIndex = compacted.compactedUpToIndex;
                   activeContext = normalizeContext({
                     messages: compacted.messages as Message[],
@@ -1753,7 +1924,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               thresholdRatio: compactionThresholdRatio,
               keepRecentTurns: compactionKeepRecentTurns,
               minCompactedUpToIndex: compactedUpToIndex,
+              maxTokensThreshold: compactionMaxTokens,
             });
+            if (compacted.compactedUpToIndex > compactedUpToIndex) {
+              readCacheEpoch += 1;
+            }
             compactedUpToIndex = compacted.compactedUpToIndex;
             return compacted.messages;
           } catch (err) {
@@ -1803,9 +1978,15 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           }
           return undefined;
         },
-        beforeToolCall: async () => {
+        beforeToolCall: async (beforeCtx) => {
           if (inWrapUpTurn || turnCount >= maxTurns) {
-            maxTurnsExceeded = true;
+            // A provider that ignores tool_choice "none" on the wrap-up turn may
+            // still emit a complete JSON answer alongside a stray tool call.
+            // Keep that answer; still block the tool from executing.
+            const text = extractAssistantText(beforeCtx.assistantMessage);
+            if (!(inWrapUpTurn && isCompleteJsonObjectText(text))) {
+              maxTurnsExceeded = true;
+            }
             return {
               block: true,
               reason: `Turn limit (${maxTurns}) reached; stop calling tools and return your final response.`,
@@ -1814,13 +1995,68 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           }
           return undefined;
         },
+        afterToolCall: async (afterCtx) => {
+          if (tools.length === 0 || maxTurns < 4 || inWrapUpTurn) {
+            return undefined;
+          }
+          const remainingToolTurns = maxTurns - 1 - turnCount;
+          if (remainingToolTurns < 0 || remainingToolTurns > 2) {
+            return undefined;
+          }
+          // Attach once per batch (to the last tool call) so parallel calls do
+          // not duplicate the notice. Appending to the tool result keeps the
+          // system prompt and earlier prefix byte-stable for prompt caching.
+          let lastToolCallId: string | undefined;
+          for (const block of afterCtx.assistantMessage.content) {
+            if (block.type === "toolCall") lastToolCallId = block.id;
+          }
+          if (
+            lastToolCallId === undefined ||
+            afterCtx.toolCall.id !== lastToolCallId
+          ) {
+            return undefined;
+          }
+          const notice = turnBudgetNotice(
+            turnCount,
+            maxTurns,
+            remainingToolTurns,
+          );
+          if (!notice) return undefined;
+          const content = [...afterCtx.result.content];
+          const last = content[content.length - 1];
+          if (last && last.type === "text") {
+            content[content.length - 1] = {
+              ...last,
+              text: `${last.text}${notice}`,
+            };
+          } else {
+            content.push({ type: "text", text: notice.trimStart() });
+          }
+          return {
+            content,
+            ...(afterCtx.result.structuredContent !== undefined
+              ? { structuredContent: afterCtx.result.structuredContent }
+              : {}),
+          };
+        },
         finishTurn: (turn) => {
           if (inWrapUpTurn || turnCount >= maxTurns) {
             const hasToolCall = turn.message.content.some(
               (block) => block.type === "toolCall",
             );
-            const hasText =
-              extractAssistantText(turn.message).trim().length > 0;
+            const assistantText = extractAssistantText(turn.message);
+            const hasText = assistantText.trim().length > 0;
+            if (
+              inWrapUpTurn &&
+              hasToolCall &&
+              isCompleteJsonObjectText(assistantText)
+            ) {
+              log.warn(
+                "ignored stray tool calls on wrap-up turn because a valid JSON response was produced",
+                { turnCount, maxTurns },
+              );
+              return { action: "end" };
+            }
             if (hasToolCall || (inWrapUpTurn && !hasText)) {
               maxTurnsExceeded = true;
             }

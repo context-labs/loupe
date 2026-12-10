@@ -2895,15 +2895,15 @@ function renderCompactMetaLine(
   return `<sub>${bits.join(" · ")}</sub>`;
 }
 
-type SeverityCounts = {
+export type SeverityCounts = {
   readonly blockers: number;
   readonly warnings: number;
   readonly nits: number;
 };
 
-function countSeverities(
+export function countSeverities(
   inline: readonly Finding[],
-  review: ReviewOutput,
+  review: Pick<ReviewOutput, "concerns">,
   overflow: readonly Finding[] = [],
 ): SeverityCounts {
   const all = [...inline, ...overflow, ...review.concerns];
@@ -2916,6 +2916,47 @@ function countSeverities(
     else nits++;
   }
   return { blockers, warnings, nits };
+}
+
+/**
+ * Synthesize an accurate post-filter summary sentence when all candidate
+ * findings were cleared by verification, cross-reviewer deduplication, human
+ * dismissal, noise-profile filtering, or incremental scope filtering. Prevents
+ * a "✅ No issues" verdict from sitting next to a stale pre-filter bug summary.
+ */
+export function synthesizeFilteredCleanSummary(
+  d: ReviewDiagnostics | undefined,
+): string | undefined {
+  if (!d) return undefined;
+  const reasons: string[] = [];
+  let total = 0;
+  if (d.verifyDropped > 0) {
+    total += d.verifyDropped;
+    reasons.push(`${d.verifyDropped} rejected by verification`);
+  }
+  if (d.crossReviewerDropped > 0) {
+    total += d.crossReviewerDropped;
+    reasons.push(
+      `${d.crossReviewerDropped} duplicate${d.crossReviewerDropped === 1 ? "" : "s"} covered by another reviewer`,
+    );
+  }
+  if (d.dismissedDropped > 0) {
+    total += d.dismissedDropped;
+    reasons.push(`${d.dismissedDropped} already resolved by a human`);
+  }
+  if (d.profileDropped > 0) {
+    total += d.profileDropped;
+    reasons.push(`${d.profileDropped} below noise profile`);
+  }
+  if (d.outOfScopeDropped > 0) {
+    total += d.outOfScopeDropped;
+    reasons.push(`${d.outOfScopeDropped} outside incremental scope`);
+  }
+  if (total === 0) return undefined;
+  if (reasons.length === 1 && reasons[0]) {
+    return `No remaining issues (${reasons[0]}).`;
+  }
+  return `No remaining issues (${total} filtered: ${reasons.join(", ")}).`;
 }
 
 /** Concise verdict string across inline findings, overflow, and PR-level concerns. */
@@ -4240,6 +4281,15 @@ type RenderReviewBodyInput = {
   readonly combined: boolean;
 };
 
+/** Escape raw HTML `<details>`/`<summary>` tags outside code spans/fences so model text cannot break out of a wrapper drawer. */
+function escapeDetailsMarkup(markdown: string): string {
+  return markdown.replace(
+    /(```[\s\S]*?```|`[^`\n]+`)|<(\/?(?:details|summary)\b[^>]*)>/gi,
+    (match, code: string | undefined, tag: string | undefined) =>
+      code !== undefined ? match : `&lt;${tag ?? ""}&gt;`,
+  );
+}
+
 /** Assemble the rich Markdown review body from the structured review output. */
 function renderReviewBody(input: RenderReviewBodyInput): string {
   const {
@@ -4269,7 +4319,14 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const commitLink = `[\`${shortSha}\`](${commitUrl})`;
   const checked = review.checked ?? [];
   const counts = countSeverities(inline, review, overflow);
-  const takeaway = summaryTakeaway(review.summary);
+  const filteredCleanSummary =
+    counts.blockers + counts.warnings + counts.nits === 0 &&
+    dropped.length === 0
+      ? synthesizeFilteredCleanSummary(diagnostics)
+      : undefined;
+  const takeaway = filteredCleanSummary
+    ? truncateCleanly(filteredCleanSummary, SUMMARY_TAKEAWAY_MAX_CHARS)
+    : summaryTakeaway(review.summary);
 
   const sortedInline = inline
     .map((finding, index) => ({ finding, index }))
@@ -4375,10 +4432,23 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   });
 
   if (isCleanCollapsible) {
+    const rawSummary = review.summary.trim();
     const inner: string[] = [
       `#### **${reviewerName}** · ${scope}`,
-      review.summary.trim() || "No issues found.",
+      filteredCleanSummary ?? (rawSummary || "No issues found."),
     ];
+    if (filteredCleanSummary && rawSummary) {
+      const safeSummary = escapeDetailsMarkup(rawSummary);
+      if (safeSummary.includes("\n")) {
+        const quoted = safeSummary
+          .split(/\r?\n/)
+          .map((line) => (line ? `> ${line}` : ">"))
+          .join("\n");
+        inner.push(`> _Pre-filter reviewer note:_\n>\n${quoted}`);
+      } else {
+        inner.push(`> _Pre-filter reviewer note:_ ${safeSummary}`);
+      }
+    }
     if (checked.length > 0) {
       inner.push(
         `**Checked**\n${checked.map((c) => `- ${c.replace(/\s+/g, " ").trim()}`).join("\n")}`,
@@ -4434,7 +4504,24 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     );
     if (singleProgress) parts.push(singleProgress);
   }
-  if (review.summary.trim()) {
+  if (filteredCleanSummary) {
+    parts.push(filteredCleanSummary);
+    if (review.summary.trim()) {
+      const summaryText = escapeDetailsMarkup(
+        knownPaths.length > 0
+          ? enrichMarkdownCitations(review.summary.trim(), {
+              owner: ref.owner,
+              repo: ref.repo,
+              headSha,
+              knownPaths,
+            }).markdown
+          : review.summary.trim(),
+      );
+      parts.push(
+        `<details><summary>Pre-filter reviewer summary</summary>\n\n${summaryText}\n\n</details>`,
+      );
+    }
+  } else if (review.summary.trim()) {
     const summaryText =
       knownPaths.length > 0
         ? enrichMarkdownCitations(review.summary.trim(), {
@@ -4634,6 +4721,8 @@ export type PostedInlineComment = {
 
 export type PostReviewPublishMeta = {
   readonly postedComments: readonly PostedInlineComment[];
+  /** Post-dismissal findings ranked below the comment cap. */
+  readonly overflow?: readonly Finding[];
   readonly requestedChanges: boolean;
   readonly effectiveInline?: readonly Finding[];
   readonly effectiveDropped?: readonly Note[];
@@ -4685,6 +4774,8 @@ export type PostReviewOptions = {
   readonly files?: readonly DiffFile[];
   /** Findings suppressed by cross-reviewer dedup so prior threads for them are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
+  /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
+  readonly forcePostFindings?: readonly Finding[];
   /** Per-file touched RIGHT-side lines in the incremental commit range (gates Verified fixed replies). */
   readonly touchedLinesByPath?: ReadonlyMap<string, ReadonlySet<number>>;
   /** Optional GitHub token used for shallow-clone fetches of priorSha when computing incremental touched lines. */
@@ -5051,9 +5142,15 @@ export async function postReview(
         );
 
   const overflow = opts.overflow ?? [];
+  const forcePostSet = new Set(opts.forcePostFindings ?? []);
+  const reconcileInline =
+    forcePostSet.size > 0 ? inline.filter((f) => !forcePostSet.has(f)) : inline;
+  const forcedToPost =
+    forcePostSet.size > 0 ? inline.filter((f) => forcePostSet.has(f)) : [];
   const retainedFindings: readonly Finding[] = [
     ...overflow,
     ...(opts.suppressedFindings ?? []),
+    ...forcedToPost,
   ];
   const patchByPath = new Map<string, string>();
   for (const file of opts.files ?? []) {
@@ -5090,7 +5187,7 @@ export async function postReview(
   const reconciliation =
     policy === "resolve"
       ? reconcilePriorThreads({
-          inline,
+          inline: reconcileInline,
           fingerprints,
           priorThreads: prior.threads,
           headSha: opts.headSha,
@@ -5102,7 +5199,9 @@ export async function postReview(
         })
       : undefined;
 
-  const toPost = reconciliation ? reconciliation.toPost : inline;
+  const toPost: Finding[] = reconciliation
+    ? [...reconciliation.toPost, ...forcedToPost]
+    : [...inline];
   let effectiveInline: readonly Finding[] = inline;
   let effectiveDropped: readonly Note[] = dropped;
   const hasBlocker = [...inline, ...overflow, ...review.concerns].some(
@@ -5202,6 +5301,17 @@ export async function postReview(
             path: entry.finding.path,
             error: err instanceof Error ? err.message : String(err),
           });
+          const escalatedSeverity =
+            entry.prior.severity === undefined ||
+            severityRank(entry.finding.severity) <
+              severityRank(entry.prior.severity);
+          if (escalatedSeverity && !toPost.includes(entry.finding)) {
+            keptFindings.delete(entry.finding);
+            inlineUrls.delete(entry.finding);
+            inlineCommentIds.delete(entry.finding);
+            inlineFids.delete(entry.finding);
+            toPost.push(entry.finding);
+          }
         }
       }
     }
@@ -5815,6 +5925,7 @@ export async function postReview(
     });
     opts.onPublishMeta({
       postedComments,
+      overflow,
       requestedChanges,
       effectiveInline,
       effectiveDropped,
