@@ -1157,11 +1157,7 @@ export function renderPriorDiscussions(
   scopePaths?: ReadonlySet<string>,
 ): string {
   const filtered = resolved.filter(
-    (r) =>
-      isEligibleDismissal(r) &&
-      ((r.replies && r.replies.length > 0) ||
-        !scopePaths ||
-        scopePaths.has(r.path)),
+    (r) => isEligibleDismissal(r) && (!scopePaths || scopePaths.has(r.path)),
   );
   if (filtered.length === 0) return "";
   // Prioritize threads where a human actually replied explaining why they resolved it.
@@ -4128,18 +4124,44 @@ async function verifyInline(
   };
 }
 
+/** Default total character budget across all loaded skills. */
+export const DEFAULT_MAX_SKILLS_TOTAL_CHARS = 48_000;
+/** Default character budget for a single loaded SKILL.md document. */
+export const DEFAULT_MAX_SKILL_CHARS = 12_000;
+const SKILL_TRUNCATION_NOTICE = "\n... (truncated to skill budget)";
+
 /**
  * Load skill docs from the checkout to fold into the reviewer. Each entry is a
- * path to a SKILL.md or a skill directory (SKILL.md is appended). Best-effort:
- * a missing skill is warned and skipped, never fatal.
+ * path to a SKILL.md or a skill directory (SKILL.md is appended). Enforces
+ * per-skill and total character budgets so PR-head docs cannot blow context
+ * limits. Best-effort: a missing or escaping skill is warned and skipped.
  */
 export function loadSkills(
   workdir: string,
   paths: readonly string[] | undefined,
   logger: Logger,
+  opts?: {
+    readonly maxTotalChars?: number;
+    readonly maxSkillChars?: number;
+  },
 ): string[] {
+  const maxTotalChars = opts?.maxTotalChars ?? DEFAULT_MAX_SKILLS_TOTAL_CHARS;
+  const maxSkillChars = opts?.maxSkillChars ?? DEFAULT_MAX_SKILL_CHARS;
   const out: string[] = [];
+  let usedChars = 0;
   for (const p of paths ?? []) {
+    const remainingTotal =
+      maxTotalChars > 0 ? maxTotalChars - usedChars : Infinity;
+    if (remainingTotal <= 0) {
+      logger.warn(
+        "Skill character budget exhausted; skipping remaining skills",
+        {
+          skill: p,
+          maxTotalChars,
+        },
+      );
+      break;
+    }
     try {
       // Decide dir-vs-file first, then run the containment/realpath guard on the
       // final path actually read so a symlinked SKILL.md cannot escape the tree.
@@ -4149,7 +4171,30 @@ export function loadSkills(
       if (basename(file) !== "SKILL.md") {
         throw new Error(`Skill "${p}" must be a directory or a SKILL.md file`);
       }
-      out.push(readFileSync(file, "utf8"));
+      const raw = readFileSync(file, "utf8");
+      const perSkillCap = maxSkillChars > 0 ? maxSkillChars : Infinity;
+      const cap = Math.min(perSkillCap, remainingTotal);
+      let content = raw;
+      if (raw.length > cap) {
+        if (cap > SKILL_TRUNCATION_NOTICE.length + 20) {
+          content = `${raw.slice(0, cap - SKILL_TRUNCATION_NOTICE.length)}${SKILL_TRUNCATION_NOTICE}`;
+        } else if (remainingTotal <= SKILL_TRUNCATION_NOTICE.length + 20) {
+          logger.warn(
+            "Skill character budget exhausted; skipping remaining skills",
+            { skill: p, maxTotalChars },
+          );
+          break;
+        } else {
+          content = raw.slice(0, cap);
+        }
+        logger.warn("Truncated skill to character budget", {
+          skill: p,
+          originalChars: raw.length,
+          maxChars: cap,
+        });
+      }
+      out.push(content);
+      usedChars += content.length;
     } catch {
       logger.warn("Could not load skill; skipping", { skill: p });
     }

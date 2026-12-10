@@ -425,23 +425,22 @@ export async function runVerifiedFix(
       }
     }
 
-    // Link gitignored node_modules only when a verification command will run
-    // inside the isolated worktree so dependencies resolve without mutating git state.
-    const repoNodeModules = join(repoRoot, "node_modules");
-    const wtNodeModules = join(worktreeDir, "node_modules");
-    if (
-      verifyCommand &&
-      existsSync(repoNodeModules) &&
-      !existsSync(wtNodeModules) &&
-      isGitIgnored(worktreeDir, "node_modules")
-    ) {
-      try {
-        symlinkSync(repoNodeModules, wtNodeModules, "dir");
-        symlinkedNodeModules = true;
-      } catch {
-        // Non-fatal; verification can still run without the symlink.
-      }
+    // Capture the baseline commit SHA before the fix harness runs so git diff
+    // still captures edits even if the harness creates commits inside the worktree.
+    const baselineShaRes = runGit(worktreeDir, ["rev-parse", "HEAD"]);
+    if (baselineShaRes.status !== 0 || !baselineShaRes.stdout.trim()) {
+      return {
+        ok: false,
+        applied: false,
+        diff: "",
+        filesChanged: [],
+        ...(verifyCommand ? { verifyCommand } : {}),
+        verifyPassed: null,
+        summary: "",
+        error: `Failed to resolve baseline HEAD in isolated worktree: ${baselineShaRes.stderr.trim() || "git rev-parse HEAD failed"}`,
+      };
     }
+    const baselineSha = baselineShaRes.stdout.trim();
 
     const worktreeCwd = subdir ? join(worktreeDir, subdir) : worktreeDir;
     const userPrompt = buildVerifiedFixPrompt(opts.findings, verifyCommand);
@@ -500,8 +499,13 @@ export async function runVerifiedFix(
       }
     }
 
-    const diffRes = runGit(worktreeDir, ["diff", "--binary", "HEAD"]);
-    const filesRes = runGit(worktreeDir, ["diff", "--name-only", "-z", "HEAD"]);
+    const diffRes = runGit(worktreeDir, ["diff", "--binary", baselineSha]);
+    const filesRes = runGit(worktreeDir, [
+      "diff",
+      "--name-only",
+      "-z",
+      baselineSha,
+    ]);
     const diff = diffRes.stdout;
     const filesChanged = filesRes.stdout.split("\0").filter(Boolean);
 
@@ -522,15 +526,53 @@ export async function runVerifiedFix(
     let verifyOutput: string | undefined;
 
     if (verifyCommand) {
+      // Defer symlinking gitignored node_modules until right before running the
+      // verification command so the fix harness cannot write through the symlink
+      // into the host checkout while editing files.
+      const repoNodeModules = join(repoRoot, "node_modules");
+      const wtNodeModules = join(worktreeDir, "node_modules");
+      let wtNodeModulesPresent = false;
+      try {
+        lstatSync(wtNodeModules);
+        wtNodeModulesPresent = true;
+      } catch {
+        wtNodeModulesPresent = false;
+      }
+      if (
+        existsSync(repoNodeModules) &&
+        !wtNodeModulesPresent &&
+        (isGitIgnored(worktreeDir, "node_modules") ||
+          isGitIgnored(worktreeDir, "node_modules/"))
+      ) {
+        try {
+          symlinkSync(repoNodeModules, wtNodeModules, "dir");
+          symlinkedNodeModules = true;
+        } catch {
+          // Non-fatal; verification can still run without the symlink.
+        }
+      }
+
       logger.info("Running verification command in isolated worktree", {
         verifyCommand,
         timeoutMs: verifyTimeoutMs,
       });
-      const check = await runVerifyInWorktree(
-        worktreeCwd,
-        verifyCommand,
-        verifyTimeoutMs,
-      );
+      let check: VerifyRunResult;
+      try {
+        check = await runVerifyInWorktree(
+          worktreeCwd,
+          verifyCommand,
+          verifyTimeoutMs,
+        );
+      } finally {
+        if (symlinkedNodeModules) {
+          try {
+            rmSync(wtNodeModules, { force: true });
+          } catch {
+            // Best-effort symlink unlink before post-verify drift check.
+          }
+          symlinkedNodeModules = false;
+        }
+      }
       verifyPassed = check.passed;
       verifyOutput = check.output;
       if (!check.passed) {
@@ -570,7 +612,11 @@ export async function runVerifiedFix(
           stageIntentToAdd(worktreeDir, postNewFiles);
         }
       }
-      const postDiffRes = runGit(worktreeDir, ["diff", "--binary", "HEAD"]);
+      const postDiffRes = runGit(worktreeDir, [
+        "diff",
+        "--binary",
+        baselineSha,
+      ]);
       if (postDiffRes.status !== 0 || postDiffRes.stdout !== diff) {
         return {
           ok: false,

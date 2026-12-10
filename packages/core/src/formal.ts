@@ -5,6 +5,15 @@ import { basename, dirname, join, relative } from "node:path";
 import type { Logger } from "@loupe/logger";
 
 import { minimalToolEnv } from "./env";
+import { resolveWithin } from "./paths";
+
+function safeResolveWithin(root: string, relPath: string): string | undefined {
+  try {
+    return resolveWithin(root, relPath);
+  } catch {
+    return undefined;
+  }
+}
 
 export type FormalSpecHit = {
   /** Directory containing the TLA+ spec, relative to `cwd`. */
@@ -72,30 +81,39 @@ function extractInvariants(readme: string): string[] {
 /** Collect spec directories inside a `formal/` root (supports both `formal/<name>/*.tla` and `formal/*.tla`). */
 function scanFormalRoot(
   cwd: string,
-  formalAbs: string,
+  formalRel: string,
   changedPaths: readonly string[],
 ): FormalSpecHit[] {
   const hits: FormalSpecHit[] = [];
-  const inspectDir = (dirAbs: string): void => {
+  const inspectDir = (dirRelInput: string): void => {
+    const dirAbs = safeResolveWithin(cwd, dirRelInput);
+    if (!dirAbs) return;
     let entries: string[];
     try {
       entries = readdirSync(dirAbs);
     } catch {
       return;
     }
-    const tlaFiles = entries.filter((e) => e.endsWith(".tla")).sort();
+    const tlaFiles = entries
+      .filter(
+        (e) =>
+          e.endsWith(".tla") &&
+          safeResolveWithin(cwd, join(dirRelInput, e)) !== undefined,
+      )
+      .sort();
     if (tlaFiles.length === 0) return;
 
     const dirRel = relative(cwd, dirAbs).replace(/\\/g, "/");
-    const readmeAbs = join(dirAbs, "README.md");
+    const readmeRel = join(dirRelInput, "README.md");
+    const readmeAbs = safeResolveWithin(cwd, readmeRel);
     let readme = "";
     let readmePath: string | undefined;
-    if (existsSync(readmeAbs)) {
+    if (readmeAbs && existsSync(readmeAbs)) {
       try {
         readme = readFileSync(readmeAbs, "utf8").slice(0, MAX_README_BYTES);
         readmePath = relative(cwd, readmeAbs).replace(/\\/g, "/");
       } catch {
-        // Unreadable README — still report the spec directory.
+        // Unreadable README: still report the spec directory.
       }
     }
 
@@ -124,7 +142,9 @@ function scanFormalRoot(
     });
   };
 
-  inspectDir(formalAbs);
+  inspectDir(formalRel);
+  const formalAbs = safeResolveWithin(cwd, formalRel);
+  if (!formalAbs) return hits;
   let children: string[];
   try {
     children = readdirSync(formalAbs).sort();
@@ -132,9 +152,11 @@ function scanFormalRoot(
     return hits;
   }
   for (const child of children) {
-    const childAbs = join(formalAbs, child);
+    const childRel = join(formalRel, child);
+    const childAbs = safeResolveWithin(cwd, childRel);
+    if (!childAbs) continue;
     try {
-      if (statSync(childAbs).isDirectory()) inspectDir(childAbs);
+      if (statSync(childAbs).isDirectory()) inspectDir(childRel);
     } catch {
       // Skip unreadable entry.
     }
@@ -156,13 +178,14 @@ export function discoverFormalSpecs(
   for (const rel of changedPaths) {
     let dir = dirname(rel);
     for (let depth = 0; depth < 12; depth++) {
-      const candidate =
-        dir === "." || dir === ""
-          ? join(cwd, "formal")
-          : join(cwd, dir, "formal");
-      if (existsSync(candidate)) {
+      const candidateRel =
+        dir === "." || dir === "" ? "formal" : join(dir, "formal");
+      const candidate = safeResolveWithin(cwd, candidateRel);
+      if (candidate && existsSync(candidate)) {
         try {
-          if (statSync(candidate).isDirectory()) formalRoots.add(candidate);
+          if (statSync(candidate).isDirectory()) {
+            formalRoots.add(relative(cwd, candidate));
+          }
         } catch {
           // Ignore stat failures.
         }
@@ -175,8 +198,8 @@ export function discoverFormalSpecs(
   }
 
   const byDir = new Map<string, FormalSpecHit>();
-  for (const root of [...formalRoots].sort()) {
-    for (const hit of scanFormalRoot(cwd, root, changedPaths)) {
+  for (const rootRel of [...formalRoots].sort()) {
+    for (const hit of scanFormalRoot(cwd, rootRel, changedPaths)) {
       if (!byDir.has(hit.dir)) byDir.set(hit.dir, hit);
     }
   }
@@ -348,17 +371,31 @@ async function runEverystateUncached(
   };
 
   for (const rel of touchedSpecs) {
+    const touchedAbs = safeResolveWithin(cwd, rel);
+    if (!touchedAbs || !existsSync(touchedAbs)) continue;
     const dirRel = dirname(rel);
-    const dirAbs = join(cwd, dirRel);
-    if (!existsSync(dirAbs)) continue;
+    const dirAbs = safeResolveWithin(cwd, dirRel);
+    if (!dirAbs || !existsSync(dirAbs)) continue;
     let entries: string[];
     try {
       entries = readdirSync(dirAbs);
     } catch {
       continue;
     }
-    const tlaFiles = entries.filter((e) => e.endsWith(".tla")).sort();
-    const cfgFiles = entries.filter((e) => e.endsWith(".cfg")).sort();
+    const tlaFiles = entries
+      .filter(
+        (e) =>
+          e.endsWith(".tla") &&
+          safeResolveWithin(cwd, join(dirRel, e)) !== undefined,
+      )
+      .sort();
+    const cfgFiles = entries
+      .filter(
+        (e) =>
+          e.endsWith(".cfg") &&
+          safeResolveWithin(cwd, join(dirRel, e)) !== undefined,
+      )
+      .sort();
     if (tlaFiles.length === 0 || cfgFiles.length === 0) continue;
 
     if (rel.endsWith(".cfg")) {
@@ -389,9 +426,12 @@ async function runEverystateUncached(
   if (capped.length === 0) return undefined;
 
   const timeoutMs = opts.timeoutMs ?? DEFAULT_SPEC_TIMEOUT_MS;
-  const results = await Promise.all(
+  const settled = await Promise.all(
     capped.map(async (p) => {
-      const dirAbs = join(cwd, p.dir);
+      const dirAbs = safeResolveWithin(cwd, p.dir);
+      const tlaAbs = safeResolveWithin(cwd, join(p.dir, p.tla));
+      const cfgAbs = safeResolveWithin(cwd, join(p.dir, p.cfg));
+      if (!dirAbs || !tlaAbs || !cfgAbs) return undefined;
       const r = await runEverystateOnce(dirAbs, p.tla, p.cfg, timeoutMs);
       return {
         label: `${p.dir}/${p.cfg} (${p.tla})`,
@@ -399,6 +439,10 @@ async function runEverystateUncached(
       };
     }),
   );
+  const results = settled.filter(
+    (item): item is NonNullable<(typeof settled)[number]> => item !== undefined,
+  );
+  if (results.length === 0) return undefined;
 
   logger.info("Everystate checked modified TLA+ specs", {
     checked: results.length,

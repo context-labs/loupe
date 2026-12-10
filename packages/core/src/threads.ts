@@ -49,6 +49,7 @@ const SEVERITY_EMOJI: Record<Severity, string> = {
 export type LoupeThreadReply = {
   readonly id?: number;
   readonly author: string;
+  readonly authorAssociation?: string;
   readonly body: string;
   readonly url?: string;
   readonly createdAt?: string;
@@ -85,6 +86,7 @@ type ThreadsGraphqlCommentNode = {
     __typename?: string | null;
     login?: string | null;
   } | null;
+  authorAssociation?: string | null;
   replyTo: { id: string } | null;
 } | null;
 
@@ -143,6 +145,7 @@ query LoupeListThreads($owner: String!, $repo: String!, $number: Int!, $after: S
               url
               createdAt
               author { __typename login }
+              authorAssociation
               replyTo { id }
             }
           }
@@ -164,6 +167,7 @@ query LoupeListThreadComments($threadId: ID!, $after: String) {
           url
           createdAt
           author { __typename login }
+          authorAssociation
           replyTo { id }
         }
       }
@@ -172,11 +176,15 @@ query LoupeListThreadComments($threadId: ID!, $after: String) {
 }`;
 
 const MAX_COMMENT_PAGES = 5;
+const MAX_REPLIES_PER_THREAD = 50;
+const MAX_REPLY_BODY_CHARS = 4_000;
+const REPLY_TRUNCATION_SUFFIX = "... (truncated)";
 
 const FINDING_MARKER_RE =
   /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
 const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
+const FINDING_MODEL_MARKER_RE = /\n*\s*<!-- loupe:model:[^\n]*? -->\s*/gi;
 
 function parseFindingMarker(
   body: string,
@@ -212,6 +220,7 @@ export function parseLoupeThreadComment(rawBody: string): {
     )
     .replace(FINDING_FID_MARKER_RE, "\n")
     .replace(FINDING_FP_STRIP_RE, "\n")
+    .replace(FINDING_MODEL_MARKER_RE, "\n")
     .trim();
 
   // v0.19.4+ / v0.22.0 titled format:
@@ -239,7 +248,7 @@ export function parseLoupeThreadComment(rawBody: string): {
   // (`🔴 **blocker** Body`). Keep `[:-]` separator strictly same-line so a
   // markdown bullet (`- item`) on the next line is never stripped.
   const headerMatch =
-    /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*(?:[ \t]*·[ \t]*`[^`]+`)?(?:[ \t]*·[ \t]*(?:🤝[ \t]*\d+\/\d+|🔎(?:[ \t]*\d+\/\d+[ \t]*·)?[ \t]*verified))?(?:[ \t]*·[ \t]*\[[^\]]+\]\([^)]+\))?(?:[ \t]*[:-][ \t]+|[ \t]*\r?\n\s*|[ \t]+|$)/i.exec(
+    /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*(?:[ \t]*·[ \t]*`[^`]+`){0,2}(?:[ \t]*·[ \t]*(?:🤝[ \t]*\d+\/\d+(?:[ \t]*\([^\r\n)]+\))?|🔎(?:[ \t]*\d+\/\d+)?(?:[ \t]*\([^\r\n)]+\))?(?:[ \t]*·)?[ \t]*verified(?:[ \t]+by[ \t]+`[^`]+`)?))?(?:[ \t]*·[ \t]*verified[ \t]+by[ \t]+`[^`]+`)?(?:[ \t]*·[ \t]*\[[^\]]+\]\([^)]+\))?(?:[ \t]*[:-][ \t]+|[ \t]*\r?\n\s*|[ \t]+|$)/i.exec(
       withoutMarker,
     );
   if (headerMatch) {
@@ -278,9 +287,9 @@ function isLoupeAuthor(
   self: string | undefined,
 ): boolean {
   if (!author?.login) return false;
+  if (self) return isSameActor(author.login, self);
   if (author.__typename === "Bot") return true;
   if (isBotLogin(author.login)) return true;
-  if (self && isSameActor(author.login, self)) return true;
   return false;
 }
 
@@ -353,13 +362,21 @@ export async function listLoupeThreads(
       const replies: LoupeThreadReply[] = [];
       for (const comment of allComments.slice(1)) {
         if (!comment) continue;
-        const body = comment.body.trim();
-        if (!body) continue;
+        if (replies.length >= MAX_REPLIES_PER_THREAD) break;
+        const trimmed = comment.body.trim();
+        if (!trimmed) continue;
+        const body =
+          trimmed.length > MAX_REPLY_BODY_CHARS
+            ? `${trimmed.slice(0, MAX_REPLY_BODY_CHARS - REPLY_TRUNCATION_SUFFIX.length)}${REPLY_TRUNCATION_SUFFIX}`
+            : trimmed;
         replies.push({
           ...(typeof comment.databaseId === "number"
             ? { id: comment.databaseId }
             : {}),
           author: comment.author?.login ?? "unknown",
+          ...(comment.authorAssociation
+            ? { authorAssociation: comment.authorAssociation }
+            : {}),
           body,
           ...(comment.url ? { url: comment.url } : {}),
           ...(comment.createdAt ? { createdAt: comment.createdAt } : {}),

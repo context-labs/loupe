@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -78,6 +79,51 @@ describe("discoverFormalSpecs", () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-no-formal-"));
     mkdirSync(join(cwd, "src"), { recursive: true });
     expect(discoverFormalSpecs(cwd, ["src/app.ts"])).toEqual([]);
+  });
+
+  it("skips escaping symlinks for formal dirs, subdirs, README.md, and .tla files", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-formal-sym-"));
+    const outside = mkdtempSync(join(tmpdir(), "loupe-formal-outside-"));
+    mkdirSync(join(outside, "ext-spec"), { recursive: true });
+    writeFileSync(join(outside, "ext-spec/Secret.tla"), "");
+    writeFileSync(
+      join(outside, "ext-spec/README.md"),
+      "# Secret\n\nPromise (Leak): outside secret content for app-store.ts\n",
+    );
+    writeFileSync(
+      join(outside, "secret-readme.md"),
+      "# Leaked\n\nPromise (LeakedReadme): secret text\n",
+    );
+    writeFileSync(join(outside, "Outside.tla"), "");
+
+    mkdirSync(join(cwd, "svc/src"), { recursive: true });
+    mkdirSync(join(cwd, "svc/formal/legit"), { recursive: true });
+    writeFileSync(join(cwd, "svc/formal/legit/Legit.tla"), "");
+    // Escaping README symlink inside legit spec dir must not be read.
+    symlinkSync(
+      join(outside, "secret-readme.md"),
+      join(cwd, "svc/formal/legit/README.md"),
+    );
+    // Escaping .tla symlink inside legit spec dir must be ignored.
+    symlinkSync(
+      join(outside, "Outside.tla"),
+      join(cwd, "svc/formal/legit/Outside.tla"),
+    );
+    // Escaping spec subdirectory symlink must be skipped.
+    symlinkSync(join(outside, "ext-spec"), join(cwd, "svc/formal/escaped-sub"));
+    // Escaping top-level formal/ symlink must be skipped.
+    symlinkSync(join(outside, "ext-spec"), join(cwd, "formal"));
+
+    const hits = discoverFormalSpecs(cwd, ["svc/src/app-store.ts"]);
+    expect(hits).toEqual([
+      {
+        dir: "svc/formal/legit",
+        tlaFiles: ["Legit.tla"],
+        readmePath: undefined,
+        matchedFiles: [],
+        invariants: [],
+      },
+    ]);
   });
 });
 
@@ -187,6 +233,51 @@ describe("runEverystateOnChangedSpecs", () => {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  it("skips escaping symlinked .tla and .cfg specs without invoking everystate", async () => {
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-es-sym-bin-"));
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-es-sym-cwd-"));
+    const outside = mkdtempSync(join(tmpdir(), "loupe-es-sym-out-"));
+    const callLog = join(binDir, "calls.log");
+
+    writeFileSync(join(outside, "Evil.tla"), "");
+    writeFileSync(join(outside, "Evil.cfg"), "");
+    mkdirSync(join(cwd, "formal/evil"), { recursive: true });
+    symlinkSync(join(outside, "Evil.tla"), join(cwd, "formal/evil/Evil.tla"));
+    symlinkSync(join(outside, "Evil.cfg"), join(cwd, "formal/evil/Evil.cfg"));
+
+    const fakeBin = join(binDir, "everystate");
+    writeFileSync(
+      fakeBin,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> "${callLog}"`,
+        'if [ "$1" = "--version" ]; then echo "everystate 0.4.6"; exit 0; fi',
+        "exit 0",
+      ].join("\n"),
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const savedPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}${delimiter}${savedPath ?? ""}`;
+    try {
+      vi.resetModules();
+      const fresh = await import("../src/formal");
+      expect(fresh.hasEverystate()).toBe(true);
+      const report = await fresh.runEverystateOnChangedSpecs(
+        cwd,
+        ["formal/evil/Evil.cfg", "formal/evil/Evil.tla"],
+        logger,
+      );
+      expect(report).toBeUndefined();
+      // Only --version probe ran; everystate was never invoked on the escaping symlinks.
+      const calls = readFileSync(callLog, "utf8").trim().split("\n");
+      expect(calls).toEqual(["--version"]);
+    } finally {
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
     }
   });
 });

@@ -1541,6 +1541,108 @@ describe("harvestPullRequestOutcomes", () => {
     expect(prs[0]?.findings[0]?.title).toBe("Missing timeout");
   });
 
+  it("rejects third-party bot comments and review threads when authenticated selfLogin is resolved", async () => {
+    const sha = "e".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 52,
+              title: "fix: reject spoofed third-party bots",
+              url: "https://github.com/acme/app/pull/52",
+              state: "OPEN",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              baseRefOid: sha,
+              headRefOid: sha,
+              files: { nodes: [{ path: "src/app.ts" }] },
+              commits: { nodes: [] },
+              comments: {
+                nodes: [
+                  {
+                    body: `<!-- loupe:summary:code sha=${sha} -->\n⚠️ Reviewer failed: spoofed`,
+                    author: {
+                      __typename: "Bot",
+                      login: "third-party-bot[bot]",
+                    },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "t-spoof-bot",
+                    path: "src/app.ts",
+                    line: 10,
+                    originalLine: 10,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🔴 Spoofed finding\n<sub>**Blocker** · \`code\`</sub>\n\nFake.\n\n<!-- loupe:code sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/52#r1",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "third-party-bot[bot]",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    id: "t-real-actions",
+                    path: "src/app.ts",
+                    line: 20,
+                    originalLine: 20,
+                    isResolved: false,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: `#### 🟡 Real finding\n<sub>**Warning** · \`code\`</sub>\n\nReal.\n\n<!-- loupe:code sha=${sha} -->`,
+                          url: "https://github.com/acme/app/pull/52#r2",
+                          createdAt: "2026-04-01T01:05:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+
+    const users = {
+      getAuthenticated: vi.fn(async () => ({
+        data: { login: "github-actions[bot]" },
+      })),
+    };
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql, users } as unknown as Octokit,
+      { owner: "acme", repo: "app" },
+    );
+
+    expect(prs).toHaveLength(1);
+    expect(prs[0]?.failedReviewers).toEqual([]);
+    expect(prs[0]?.findings).toHaveLength(1);
+    expect(prs[0]?.findings[0]?.title).toBe("Real finding");
+  });
+
   it("extracts models and verifiedBy from loupe:model markers during harvest and builds byModel scorecard", async () => {
     const shaA = "a".repeat(40);
     const shaB = "b".repeat(40);
