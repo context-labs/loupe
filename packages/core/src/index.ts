@@ -6,7 +6,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -61,6 +61,8 @@ import {
 import {
   bodySimilarity,
   dedupeNotes,
+  formatModelDisplay,
+  formatModelList,
   mergeEnsemble,
   modelFamily,
   normalizeModelId,
@@ -91,6 +93,8 @@ import {
   buildJsonRepairUserPrompt,
   buildSystemPrompt,
   buildUserPrompt,
+  buildVerifyJsonRepairSystemPrompt,
+  buildVerifyJsonRepairUserPrompt,
   buildVerifySystemPrompt,
   buildVerifyUserPrompt,
   exportCallSiteKey,
@@ -367,6 +371,222 @@ export function removeDiffFile(diffPath: string | undefined): void {
   } catch {
     // Best-effort cleanup of temp directory.
   }
+}
+
+/** Max synthesized patch size (chars) so giant generated files do not blow memory. */
+export const MAX_SYNTHESIZED_PATCH_CHARS = 200_000;
+const GIT_DIFF_MAX_BUFFER = 4 * 1024 * 1024;
+const GIT_DIFF_TIMEOUT_MS = 15_000;
+const SAFE_GIT_REV_RE = /^[0-9a-zA-Z._/@^{}~-]+$/;
+
+function isSafeGitRev(rev: string | undefined): rev is string {
+  return Boolean(
+    rev && rev.length > 0 && !rev.startsWith("-") && SAFE_GIT_REV_RE.test(rev),
+  );
+}
+
+function runGitDiffSync(
+  args: readonly string[],
+  cwd: string,
+  maxBuffer = GIT_DIFF_MAX_BUFFER,
+): string | undefined {
+  try {
+    return execFileSync("git", args, {
+      cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      encoding: "utf8",
+      maxBuffer,
+      timeout: GIT_DIFF_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function selectTargetFileDiffSection(
+  rawDiff: string,
+  targetPath: string | undefined,
+): string {
+  if (!targetPath) return rawDiff;
+  const sections = rawDiff.split(/(?=^diff --git )/m).filter(Boolean);
+  if (sections.length <= 1) return rawDiff;
+  const matching = sections.find(
+    (section) =>
+      section.includes(`\n+++ b/${targetPath}\n`) ||
+      section.includes(`\n+++ "b/${targetPath}"\n`) ||
+      section.includes(`\nrename to ${targetPath}\n`),
+  );
+  return matching ?? rawDiff;
+}
+
+function extractPatchFromGitDiff(
+  rawDiff: string,
+  maxPatchChars: number,
+  targetPath?: string,
+): string | undefined {
+  if (!rawDiff || rawDiff.includes("\0")) return undefined;
+  const normalized = selectTargetFileDiffSection(
+    rawDiff.replace(/\r\n/g, "\n"),
+    targetPath,
+  );
+  if (
+    /^Binary files /m.test(normalized) ||
+    /^GIT binary patch$/m.test(normalized)
+  ) {
+    return undefined;
+  }
+  const lines = normalized.endsWith("\n")
+    ? normalized.slice(0, -1).split("\n")
+    : normalized.split("\n");
+  const hunkStart = lines.findIndex((line) => line.startsWith("@@ "));
+  if (hunkStart < 0) return undefined;
+  const patch = lines.slice(hunkStart).join("\n");
+  if (!patch || patch.length > maxPatchChars) return undefined;
+  return patch;
+}
+
+function resolveLocalBaseSha(
+  workdir: string,
+  baseSha: string | undefined,
+  headSha: string,
+  runGit: (args: readonly string[], cwd: string) => string | undefined,
+): string | undefined {
+  if (baseSha !== undefined) {
+    if (!isSafeGitRev(baseSha)) return undefined;
+    const out = runGit(["merge-base", baseSha, headSha], workdir);
+    const sha = out?.trim();
+    return isSafeGitRev(sha) && sha !== headSha ? sha : undefined;
+  }
+  const envBase = process.env["GITHUB_BASE_REF"]?.trim();
+  if (!envBase) return undefined;
+  const candidates = [`origin/${envBase}`, envBase];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!isSafeGitRev(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const out = runGit(["merge-base", candidate, headSha], workdir);
+    const sha = out?.trim();
+    if (isSafeGitRev(sha) && sha !== headSha) return sha;
+  }
+  return undefined;
+}
+
+export type SynthesizeMissingPatchesOptions = {
+  readonly workdir: string;
+  readonly baseSha?: string;
+  readonly headSha: string;
+  readonly maxPatchChars?: number;
+  readonly logger?: Logger;
+  /** Optional injectable git runner for unit testing. */
+  readonly runGit?: (
+    args: readonly string[],
+    cwd: string,
+  ) => string | undefined;
+};
+
+/**
+ * Synthesize unified diff patches locally via `git diff` for changed files
+ * where GitHub `pulls.listFiles` omitted `patch` (typically large text files).
+ * Skips binary files, caps each synthesized patch at `maxPatchChars` (default
+ * 200,000), and fails open on shallow clones or missing git history.
+ */
+export function synthesizeMissingPatches(
+  files: readonly DiffFile[],
+  opts: SynthesizeMissingPatchesOptions,
+): readonly DiffFile[] {
+  if (!files.some((f) => f.patch === undefined)) return files;
+  if (!isSafeGitRev(opts.headSha) || opts.headSha === "working-tree") {
+    return files;
+  }
+  const runGit =
+    opts.runGit ??
+    ((args, cwd) => runGitDiffSync(args, cwd, GIT_DIFF_MAX_BUFFER));
+  const baseRef = resolveLocalBaseSha(
+    opts.workdir,
+    opts.baseSha,
+    opts.headSha,
+    runGit,
+  );
+  if (!baseRef) return files;
+
+  const maxPatchChars = opts.maxPatchChars ?? MAX_SYNTHESIZED_PATCH_CHARS;
+  let synthesized = 0;
+  const out = files.map((file): DiffFile => {
+    if (file.patch !== undefined) return file;
+    const isRename = Boolean(
+      file.previousPath && file.previousPath !== file.path,
+    );
+    const diffArgs =
+      isRename && file.previousPath
+        ? [
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "-M",
+            "-U3",
+            `${baseRef}..${opts.headSha}`,
+            "--",
+            file.previousPath,
+            file.path,
+          ]
+        : [
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "-U3",
+            `${baseRef}..${opts.headSha}`,
+            "--",
+            file.path,
+          ];
+    const raw = runGit(diffArgs, opts.workdir);
+    if (!raw) return file;
+    const patch = extractPatchFromGitDiff(raw, maxPatchChars, file.path);
+    if (!patch) return file;
+    synthesized += 1;
+    return {
+      path: file.path,
+      patch,
+      ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+    };
+  });
+
+  if (synthesized > 0) {
+    opts.logger?.info("Synthesized missing file patches from local git diff", {
+      synthesized,
+    });
+  }
+  return synthesized > 0 ? out : files;
+}
+
+function computeIncrementalDeltaDiff(
+  workdir: string,
+  priorSha: string,
+  headSha: string,
+  focusPaths: readonly string[],
+): string | undefined {
+  if (
+    !isSafeGitRev(priorSha) ||
+    !isSafeGitRev(headSha) ||
+    focusPaths.length === 0
+  ) {
+    return undefined;
+  }
+  const raw = runGitDiffSync(
+    [
+      "--literal-pathspecs",
+      "diff",
+      "--no-ext-diff",
+      "-U3",
+      `${priorSha}..${headSha}`,
+      "--",
+      ...focusPaths,
+    ],
+    workdir,
+    GIT_DIFF_MAX_BUFFER,
+  );
+  if (!raw || raw.includes("\0") || !raw.trim()) return undefined;
+  return raw;
 }
 
 /**
@@ -1137,6 +1357,17 @@ export async function publishReview(
   );
 }
 
+function formatDrawerModelSuffix(f: Finding): string {
+  const models =
+    f.consensus && f.consensus.agreedModels.length > 0
+      ? formatModelList(f.consensus.agreedModels)
+      : f.model
+        ? [formatModelDisplay(f.model)].filter(Boolean)
+        : [];
+  if (models.length === 0) return "";
+  return ` (${models.map((m) => `\`${m}\``).join(", ")})`;
+}
+
 /** Attach the collapsed lower-confidence (ensemble minority) section to a review. */
 function reviewForPosting(
   review: ReviewOutput,
@@ -1147,16 +1378,22 @@ function reviewForPosting(
   const uncertainNote =
     uncertain.length > 0
       ? `\n\n<details><summary>Lower-confidence findings (raised by a minority of models)</summary>\n\n${uncertain
-          .map((f) => `- \`${f.path}:${f.line}\` [${f.severity}] ${f.body}`)
+          .map(
+            (f) =>
+              `- \`${f.path}:${f.line}\` [${f.severity}]${formatDrawerModelSuffix(f)} ${f.body}`,
+          )
           .join("\n")}\n\n</details>`
       : "";
   // Findings demoted by the comment cap go in a collapsed section too, so
-  // nothing is lost — they are just no longer inline comments.
+  // nothing is lost; they are just no longer inline comments.
   const cap = maxComments ?? DEFAULT_MAX_COMMENTS;
   const overflowNote =
     overflow.length > 0
       ? `\n\n<details><summary>Additional findings (ranked below the ${cap}-comment cap)</summary>\n\n${overflow
-          .map((f) => `- \`${f.path}:${f.line}\` [${f.severity}] ${f.body}`)
+          .map(
+            (f) =>
+              `- \`${f.path}:${f.line}\` [${f.severity}]${formatDrawerModelSuffix(f)} ${f.body}`,
+          )
           .join("\n")}\n\n</details>`
       : "";
   return {
@@ -1628,17 +1865,44 @@ async function produceReviewCore(input: {
     pull,
     conventions,
     scope,
-    scopedFiles,
-    files,
+    scopedFiles: rawScopedFiles,
+    files: rawFiles,
     refreshPaths,
     incremental,
     priorSha,
     cacheKeyPrefix,
     prefetchedResolved,
   } = input;
+  const runStartMs = Date.now();
+  const usageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  };
+  const tapTrace = (event: HarnessTraceEvent): void => {
+    if (event.type === "usage") {
+      if (Number.isFinite(event.inputTokens) && event.inputTokens > 0) {
+        usageTotals.inputTokens += event.inputTokens;
+      }
+      if (Number.isFinite(event.outputTokens) && event.outputTokens > 0) {
+        usageTotals.outputTokens += event.outputTokens;
+      }
+      if (Number.isFinite(event.cacheReadTokens) && event.cacheReadTokens > 0) {
+        usageTotals.cacheReadTokens += event.cacheReadTokens;
+      }
+      if (
+        Number.isFinite(event.cacheWriteTokens) &&
+        event.cacheWriteTokens > 0
+      ) {
+        usageTotals.cacheWriteTokens += event.cacheWriteTokens;
+      }
+    }
+    req.trace?.(event);
+  };
   const { logger } = req;
   const { subdir, prefix } = scope;
-  const focus = new Set(files.map((f) => f.path));
+  const focus = new Set(rawFiles.map((f) => f.path));
 
   // Agentic (explore the checkout with tools) is the default; a reviewer opts
   // out with agentic: false to run one-shot from the diff alone.
@@ -1649,7 +1913,7 @@ async function produceReviewCore(input: {
   const pathInstructions = (req.pathInstructions ?? [])
     .filter((pi) => {
       const match = picomatch(pi.glob, { dot: true });
-      return files.some((f) => match(f.path));
+      return rawFiles.some((f) => match(f.path));
     })
     .map((pi) => `(${pi.glob}) ${pi.instruction}`);
 
@@ -1663,8 +1927,8 @@ async function produceReviewCore(input: {
 
   // The harness runs where the repo is checked out. Scope to the subdir only if
   // it actually exists on disk and matches the PR head; fall back to the workdir
-  // (or cwd) so a run without a local checkout — the whole diff is in the prompt
-  // — still spawns.
+  // (or cwd) so a run without a local checkout (where the whole diff is in the
+  // prompt) still spawns.
   const scoped = subdir ? join(req.workdir, subdir) : req.workdir;
   const hasCheckout = checkoutValid && existsSync(scoped);
   const harnessCwd = hasCheckout
@@ -1672,6 +1936,22 @@ async function produceReviewCore(input: {
     : existsSync(req.workdir)
       ? req.workdir
       : process.cwd();
+
+  const scopedFiles = hasCheckout
+    ? synthesizeMissingPatches(rawScopedFiles, {
+        workdir: req.workdir,
+        baseSha: pull.baseSha,
+        headSha: pull.headSha,
+        logger,
+      })
+    : rawScopedFiles;
+  const files =
+    scopedFiles === rawScopedFiles
+      ? rawFiles
+      : (() => {
+          const byPath = new Map(scopedFiles.map((f) => [f.path, f] as const));
+          return rawFiles.map((f) => byPath.get(f.path) ?? f);
+        })();
 
   if (agentic && !hasCheckout) {
     logger.warn(
@@ -1925,6 +2205,23 @@ async function produceReviewCore(input: {
               changedPaths,
             )
           : "";
+    const focusPaths =
+      files.length < scopedFiles.length || incremental === "delta"
+        ? [...focus]
+        : undefined;
+    const deltaDiff =
+      incremental === "delta" &&
+      hasCheckout &&
+      priorSha &&
+      focusPaths &&
+      focusPaths.length > 0
+        ? computeIncrementalDeltaDiff(
+            req.workdir,
+            priorSha,
+            pull.headSha,
+            focusPaths,
+          )
+        : undefined;
     const commonPrompt = {
       title: pull.title,
       description: pull.description,
@@ -1948,8 +2245,10 @@ async function produceReviewCore(input: {
           formalSpecs,
           everystateReport,
           typeCheckReport: typeCheck.report,
-          focusPaths:
-            files.length < scopedFiles.length ? [...focus] : undefined,
+          focusPaths,
+          priorSha,
+          headSha: pull.headSha,
+          deltaDiff,
         })
       : headlessUserPrompt;
 
@@ -2014,8 +2313,10 @@ async function produceReviewCore(input: {
               formalSpecs,
               everystateReport,
               typeCheckReport: typeCheck.report,
-              focusPaths:
-                files.length < scopedFiles.length ? [...focus] : undefined,
+              focusPaths,
+              priorSha,
+              headSha: pull.headSha,
+              deltaDiff,
             })
         : headlessUserPrompt;
       return {
@@ -2039,9 +2340,15 @@ async function produceReviewCore(input: {
       inline: Finding[];
       review: ReviewOutput;
       dropped: Note[];
+      resolvedModel: string | undefined;
     }> => {
       const { model } = leg;
       const legPrompts = promptsForLeg(leg);
+      const legCacheKey = cacheKey
+        ? tag === "ensemble" && model
+          ? `${cacheKey}/${leg.harness.name}/${model}`
+          : cacheKey
+        : undefined;
       logger.info("Running harness", {
         harness: leg.harness.name,
         model: model ?? "(harness default)",
@@ -2060,6 +2367,7 @@ async function produceReviewCore(input: {
         readonly reasoning?: ReasoningEffort;
         readonly cacheKey?: string;
         readonly allowedReadPaths?: readonly string[];
+        readonly onResolvedModel?: (resolved: string) => void;
       }): Promise<string> => {
         let retriesUsed = 0;
         try {
@@ -2077,8 +2385,9 @@ async function produceReviewCore(input: {
                 maxTurns: callOpts.maxTurns,
                 reasoning: callOpts.reasoning,
                 cacheKey: callOpts.cacheKey,
-                trace: req.trace,
+                trace: tapTrace,
                 phase: callOpts.phase,
+                onResolvedModel: callOpts.onResolvedModel,
                 logger,
               }),
             {
@@ -2100,6 +2409,9 @@ async function produceReviewCore(input: {
 
       let parsed: ParsedReview | undefined;
       let ranAgentic = agentic;
+      let ranFallback = false;
+      let resolvedPrimaryModel: string | undefined;
+      let resolvedFallbackModel: string | undefined;
       let rawPrimary: string | undefined;
       let primaryFailed = false;
       let primaryErr: unknown;
@@ -2111,8 +2423,12 @@ async function produceReviewCore(input: {
           allowedReadPaths: agentic && diffPath ? [diffPath] : undefined,
           maxTurns: leg.maxTurns,
           reasoning: leg.reasoning,
-          cacheKey,
+          cacheKey: legCacheKey,
           phase: model ? `${tag}:${model}` : tag,
+          onResolvedModel: (resolved) => {
+            const clean = resolved.trim();
+            if (clean) resolvedPrimaryModel = clean;
+          },
         });
       } catch (err) {
         primaryFailed = true;
@@ -2143,8 +2459,20 @@ async function produceReviewCore(input: {
                 agentic: false,
                 maxTurns: 1,
                 reasoning: "low",
-                cacheKey: cacheKey ? `${cacheKey}/repair` : undefined,
+                cacheKey: legCacheKey ? `${legCacheKey}/repair` : undefined,
                 phase: model ? `repair:${model}` : "repair",
+                onResolvedModel: (resolved) => {
+                  // Keep the primary model's attribution when known: this one-shot
+                  // repair call only reformats JSON syntax from `rawPrimary` (it
+                  // never sees the diff or repo), so findings and concerns remain
+                  // authored by `resolvedPrimaryModel`. If repair fails and the
+                  // headless diff fallback runs below, `resolvedFallbackModel`
+                  // replaces `actualModel`.
+                  const clean = resolved.trim();
+                  if (clean && !resolvedPrimaryModel) {
+                    resolvedPrimaryModel = clean;
+                  }
+                },
               });
               parsed = parseReviewOutput(repairedRaw);
               logger.info("JSON repair recovered agentic review output", {
@@ -2212,13 +2540,21 @@ async function produceReviewCore(input: {
           agentic: false,
           maxTurns: leg.maxTurns,
           reasoning: leg.reasoning,
-          cacheKey,
+          cacheKey: legCacheKey,
           phase: model ? `fallback:${model}` : "fallback",
+          onResolvedModel: (resolved) => {
+            const clean = resolved.trim();
+            if (clean) resolvedFallbackModel = clean;
+          },
         });
         parsed = parseReviewOutput(fallbackRaw);
         ranAgentic = false;
+        ranFallback = true;
         counts.mode = "fallback";
       }
+      const actualModel = ranFallback
+        ? (resolvedFallbackModel ?? model)
+        : (resolvedPrimaryModel ?? model);
       counts.malformedFindings += parsed.malformedFindings;
       counts.malformedConcerns += parsed.malformedConcerns;
       // Incremental runs reassess only the focus files; a finding anchored on a
@@ -2240,12 +2576,31 @@ async function produceReviewCore(input: {
         ranAgentic && legPrompts.hasShell
           ? validated.inline
           : validated.inline.map(({ proof: _proof, ...rest }) => rest);
-      const inline = sanitizedInline.filter((f) => keep.has(f.severity));
-      counts.profileDropped += sanitizedInline.length - inline.length;
+      const filteredInline = sanitizedInline.filter((f) =>
+        keep.has(f.severity),
+      );
+      counts.profileDropped += sanitizedInline.length - filteredInline.length;
+      const stampedInline = actualModel
+        ? filteredInline.map((f) => ({ ...f, model: actualModel }))
+        : filteredInline;
+      const rawDropped: Note[] = [...validated.dropped, ...salvaged];
+      const stampedDropped = actualModel
+        ? rawDropped.map((n) => ({ ...n, model: actualModel }))
+        : rawDropped;
+      const stampedReview: ReviewOutput = actualModel
+        ? {
+            ...parsed.review,
+            concerns: parsed.review.concerns.map((c) => ({
+              ...c,
+              model: actualModel,
+            })),
+          }
+        : parsed.review;
       return {
-        inline,
-        review: parsed.review,
-        dropped: [...validated.dropped, ...salvaged],
+        inline: stampedInline,
+        review: stampedReview,
+        dropped: stampedDropped,
+        resolvedModel: actualModel,
       };
     };
 
@@ -2279,12 +2634,39 @@ async function produceReviewCore(input: {
     let verify: ReviewDiagnostics["verify"] = "skipped";
     let verifyDropped = 0;
     let preVerifyDismissed = 0;
+    let singleResolvedModel: string | undefined;
+    let ensemblePanelVoterIds: readonly string[] | undefined;
+    const actualVerifyModels: string[] = [];
+    const actualVerifyHarnesses: string[] = [];
+    const recordVerifyAttribution = (
+      models: readonly string[],
+      harnessName?: string,
+    ): void => {
+      for (const m of models) {
+        const trimmed = m.trim();
+        if (trimmed && !actualVerifyModels.includes(trimmed)) {
+          actualVerifyModels.push(trimmed);
+        }
+      }
+      const trimmedHarness = harnessName?.trim();
+      if (trimmedHarness && !actualVerifyHarnesses.includes(trimmedHarness)) {
+        actualVerifyHarnesses.push(trimmedHarness);
+      }
+    };
     // Models that failed and were dropped from an ensemble merge so the
     // surviving legs' findings still post. Stays empty for a non-ensemble run or
     // a fully-successful one; populated per leg below. Surfaced on the summary as
     // a degraded-run note so a lost leg never reads as silence.
     let failedLegs: string[] = [];
-    let survivingLegs: (ResolvedLeg & { readonly model: string })[] = [];
+    type SurvivingLeg = ResolvedLeg & {
+      readonly model: string;
+      readonly effectiveModel: string;
+    };
+    let survivingLegs: SurvivingLeg[] = [];
+    const survivingLegByConfig = new Map<
+      ResolvedLeg & { readonly model: string },
+      SurvivingLeg
+    >();
 
     if (ensembleLegs) {
       logger.info("Ensemble review", {
@@ -2299,7 +2681,7 @@ async function produceReviewCore(input: {
         ensembleLegs.map((leg) => produceOne(leg, "ensemble")),
       );
       const runs: {
-        leg: ResolvedLeg & { readonly model: string };
+        leg: SurvivingLeg;
         inline: Finding[];
         review: ReviewOutput;
         dropped: Note[];
@@ -2308,7 +2690,17 @@ async function produceReviewCore(input: {
         const leg = ensembleLegs[i];
         if (!leg) return;
         if (result.status === "fulfilled") {
-          runs.push({ leg, ...result.value });
+          const surviving: SurvivingLeg = {
+            ...leg,
+            effectiveModel: result.value.resolvedModel ?? leg.model,
+          };
+          survivingLegByConfig.set(leg, surviving);
+          runs.push({
+            leg: surviving,
+            inline: result.value.inline,
+            review: result.value.review,
+            dropped: result.value.dropped,
+          });
           return;
         }
         failedLegs.push(leg.model);
@@ -2341,20 +2733,22 @@ async function produceReviewCore(input: {
       // distinct voters, not surviving legs or duplicate entries: a lone
       // survivor or identical duplicate stays below quorum and lands in
       // uncertain rather than falsely claiming majority consensus.
+      const resolvedPanelMembers = ensembleLegs.map((l) => ({
+        model: survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
+        harness: l.harness.name,
+        reasoning: l.reasoning,
+      }));
+      ensemblePanelVoterIds = resolveEnsembleVoterIds(resolvedPanelMembers);
       const merged = mergeEnsemble(
         runs.map((r) => ({
-          model: r.leg.model,
+          model: r.leg.effectiveModel,
           harness: r.leg.harness.name,
           reasoning: r.leg.reasoning,
           findings: r.inline,
         })),
         undefined,
         {
-          panelModels: ensembleLegs.map((l) => ({
-            model: l.model,
-            harness: l.harness.name,
-            reasoning: l.reasoning,
-          })),
+          panelModels: resolvedPanelMembers,
         },
       );
       inline = [...merged.confirmed];
@@ -2372,6 +2766,7 @@ async function produceReviewCore(input: {
         reasoning: req.reasoning,
         maxTurns: req.maxTurns,
       });
+      singleResolvedModel = one.resolvedModel ?? req.model;
       review = one.review;
       dropped = one.dropped;
       inline = one.inline;
@@ -2426,6 +2821,7 @@ async function produceReviewCore(input: {
       formalVerification: everystateReport,
       precedents: precedents || undefined,
       priorDiscussions: priorDiscussions || undefined,
+      trace: tapTrace,
     };
 
     const mergeVerifyStatus = (
@@ -2439,6 +2835,122 @@ async function produceReviewCore(input: {
       return "passed";
     };
 
+    type EnsembleVerifierTarget = {
+      readonly key: string;
+      readonly harness: Harness;
+      readonly harnessEnv: Record<string, string>;
+      readonly model: string | undefined;
+      readonly reasoning: ReasoningEffort | undefined;
+      readonly maxTurns: number | undefined;
+    };
+
+    const hasExplicitVerifier =
+      req.verifyModel !== undefined || req.verifyHarness !== undefined;
+    const defaultVerifier: EnsembleVerifierTarget = {
+      key: `default:${(req.verifyHarness ?? req.harness).name}:${req.verifyModel ?? req.model ?? ""}`,
+      harness: req.verifyHarness ?? req.harness,
+      harnessEnv: req.verifyHarness
+        ? (req.verifyHarnessEnv ?? req.harnessEnv)
+        : req.harnessEnv,
+      model: req.verifyModel ?? req.model,
+      reasoning: req.verifyReasoning ?? req.reasoning,
+      maxTurns: req.maxTurns,
+    };
+
+    const legVoterIdMap = new Map<SurvivingLeg, string>();
+    if (ensembleLegs && survivingLegs.length > 0) {
+      const panelVoterIds =
+        ensemblePanelVoterIds ??
+        resolveEnsembleVoterIds(
+          ensembleLegs.map((l) => ({
+            model: survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
+            harness: l.harness.name,
+            reasoning: l.reasoning,
+          })),
+        );
+      ensembleLegs.forEach((leg, i) => {
+        const surviving = survivingLegByConfig.get(leg);
+        if (!surviving) return;
+        legVoterIdMap.set(
+          surviving,
+          panelVoterIds[i] ?? normalizeModelId(surviving.effectiveModel),
+        );
+      });
+    }
+
+    const toLegVerifierTarget = (
+      leg: SurvivingLeg,
+    ): EnsembleVerifierTarget => ({
+      key: `leg:${leg.harness.name}:${leg.effectiveModel}:${leg.reasoning ?? ""}`,
+      harness: leg.harness,
+      harnessEnv: leg.harnessEnv,
+      model: leg.effectiveModel,
+      reasoning: req.verifyReasoning ?? leg.reasoning,
+      maxTurns: leg.maxTurns,
+    });
+
+    const pickNonAuthorVerifier = (
+      authorVotersInput: readonly string[],
+      allowAnchorFallback: boolean,
+    ): EnsembleVerifierTarget => {
+      if (hasExplicitVerifier || !ensembleLegs || survivingLegs.length === 0) {
+        return defaultVerifier;
+      }
+      const authorVoters = new Set(authorVotersInput);
+      const authorModels = new Set(
+        [...authorVoters].map((m) =>
+          normalizeModelId(m.includes("@") ? m.slice(0, m.indexOf("@")) : m),
+        ),
+      );
+      const authorFamilies = new Set([...authorModels].map(modelFamily));
+      const diffFamilyLeg = survivingLegs.find(
+        (leg) => !authorFamilies.has(modelFamily(leg.effectiveModel)),
+      );
+      const diffModelLeg =
+        diffFamilyLeg ??
+        survivingLegs.find(
+          (leg) => !authorModels.has(normalizeModelId(leg.effectiveModel)),
+        );
+      const diffVoterLeg =
+        diffModelLeg ??
+        survivingLegs.find((leg) => {
+          const voterId = legVoterIdMap.get(leg);
+          return voterId !== undefined && !authorVoters.has(voterId);
+        });
+      if (diffVoterLeg) {
+        return toLegVerifierTarget(diffVoterLeg);
+      }
+      if (allowAnchorFallback) {
+        const anchorModel = req.model ?? survivingLegs[0]?.effectiveModel;
+        const diffAnchorFamilyLeg = anchorModel
+          ? survivingLegs.find(
+              (leg) =>
+                modelFamily(leg.effectiveModel) !== modelFamily(anchorModel),
+            )
+          : undefined;
+        const diffAnchorModelLeg =
+          diffAnchorFamilyLeg ??
+          (anchorModel
+            ? survivingLegs.find(
+                (leg) =>
+                  normalizeModelId(leg.effectiveModel) !==
+                  normalizeModelId(anchorModel),
+              )
+            : undefined);
+        if (diffAnchorModelLeg) {
+          return toLegVerifierTarget(diffAnchorModelLeg);
+        }
+      }
+      return defaultVerifier;
+    };
+
+    const findingAuthorVoters = (f: Finding): readonly string[] => {
+      if (f.consensus?.agreedModels && f.consensus.agreedModels.length > 0) {
+        return f.consensus.agreedModels;
+      }
+      return f.model ? [normalizeModelId(f.model)] : [];
+    };
+
     // Verification pass: a second opinion that drops false positives and
     // calibrates over-inflated severities. Runs after both a single-model
     // review and an ensemble merge.
@@ -2446,31 +2958,127 @@ async function produceReviewCore(input: {
       req.verify !== false &&
       (inline.length > 0 || review.concerns.length > 0)
     ) {
-      const v = await verifyInline(
-        req,
-        cacheKeyPrefix,
-        files,
-        inline,
-        review.concerns,
-        harnessCwd,
-        hasCheckout,
-        baseVerifyOpts,
+      const majorityGroups = new Map<
+        string,
+        {
+          target: EnsembleVerifierTarget;
+          findingIndices: number[];
+          concernIndices: number[];
+        }
+      >();
+      const addToMajorityGroup = (
+        target: EnsembleVerifierTarget,
+        findingIdx?: number,
+        concernIdx?: number,
+      ): void => {
+        let group = majorityGroups.get(target.key);
+        if (!group) {
+          group = { target, findingIndices: [], concernIndices: [] };
+          majorityGroups.set(target.key, group);
+        }
+        if (findingIdx !== undefined) group.findingIndices.push(findingIdx);
+        if (concernIdx !== undefined) group.concernIndices.push(concernIdx);
+      };
+
+      inline.forEach((f, idx) => {
+        const target = pickNonAuthorVerifier(findingAuthorVoters(f), true);
+        addToMajorityGroup(target, idx, undefined);
+      });
+      review.concerns.forEach((c, idx) => {
+        const concernAuthors = c.model ? [normalizeModelId(c.model)] : [];
+        const target = pickNonAuthorVerifier(concernAuthors, true);
+        addToMajorityGroup(target, undefined, idx);
+      });
+
+      const multiGroup = majorityGroups.size > 1;
+      const groupOutcomes = await Promise.all(
+        [...majorityGroups.values()].map(
+          async ({ target, findingIndices, concernIndices }) => {
+            const batchFindings = findingIndices
+              .map((i) => inline[i])
+              .filter((f): f is Finding => f !== undefined);
+            const batchConcerns = concernIndices
+              .map((i) => review.concerns[i])
+              .filter((c): c is Concern => c !== undefined);
+            const v = await verifyInline(
+              req,
+              cacheKeyPrefix,
+              files,
+              batchFindings,
+              batchConcerns,
+              harnessCwd,
+              hasCheckout,
+              {
+                ...baseVerifyOpts,
+                ...(target !== defaultVerifier
+                  ? {
+                      harness: target.harness,
+                      harnessEnv: target.harnessEnv,
+                      model: target.model,
+                      reasoning: target.reasoning,
+                      maxTurns: target.maxTurns,
+                    }
+                  : {}),
+                ...(multiGroup
+                  ? { cacheSuffix: `majority/${target.harness.name}` }
+                  : {}),
+              },
+            );
+            return { findingIndices, concernIndices, v };
+          },
+        ),
       );
-      verify = v.status;
+
+      const keptFindingsByIdx = new Map<number, Finding>();
+      const keptConcernsByIdx = new Map<number, Concern>();
+      let anyCalibratedConcerns = false;
+
+      for (const { findingIndices, concernIndices, v } of groupOutcomes) {
+        verify = mergeVerifyStatus(verify, v.status);
+        recordVerifyAttribution(
+          v.verifyModels.length > 0
+            ? v.verifyModels
+            : v.verifyModel
+              ? [v.verifyModel]
+              : [],
+          v.verifyHarness,
+        );
+        anyCalibratedConcerns = anyCalibratedConcerns || v.calibratedConcerns;
+        findingIndices.forEach((origIdx, localIdx) => {
+          const kept = v.keptByIdx.get(localIdx);
+          if (kept) keptFindingsByIdx.set(origIdx, kept);
+        });
+        concernIndices.forEach((origIdx, localIdx) => {
+          const kept = v.keptConcernsByIdx.get(localIdx);
+          if (kept) keptConcernsByIdx.set(origIdx, kept);
+        });
+      }
+
+      const keptInline: Finding[] = [];
+      for (let i = 0; i < inline.length; i++) {
+        const f = keptFindingsByIdx.get(i);
+        if (f) keptInline.push(f);
+      }
+      const keptConcerns: Concern[] = [];
+      for (let j = 0; j < review.concerns.length; j++) {
+        const c = keptConcernsByIdx.get(j);
+        if (c) keptConcerns.push(c);
+      }
+
       verifyDropped =
         inline.length -
-        v.kept.length +
-        (review.concerns.length - v.keptConcerns.length);
+        keptInline.length +
+        (review.concerns.length - keptConcerns.length);
       // Re-apply the noise profile in case the verifier calibrated a finding
       // down below this reviewer's minimum severity (e.g. warning -> nit under chill).
-      const afterProfile = v.kept.filter((f) => keep.has(f.severity));
-      counts.profileDropped += v.kept.length - afterProfile.length;
+      const afterProfile = keptInline.filter((f) => keep.has(f.severity));
+      counts.profileDropped += keptInline.length - afterProfile.length;
       inline = afterProfile;
       if (
-        v.keptConcerns.length !== review.concerns.length ||
-        v.calibratedConcerns
+        keptConcerns.length !== review.concerns.length ||
+        anyCalibratedConcerns
       ) {
-        review = { ...review, concerns: v.keptConcerns };
+        review = { ...review, concerns: keptConcerns };
       }
     }
 
@@ -2494,90 +3102,17 @@ async function produceReviewCore(input: {
       });
 
       if (candidateIndices.length > 0) {
-        type MinorityVerifierTarget = {
-          readonly key: string;
-          readonly harness: Harness;
-          readonly harnessEnv: Record<string, string>;
-          readonly model: string | undefined;
-          readonly reasoning: ReasoningEffort | undefined;
-          readonly maxTurns: number | undefined;
-        };
-
-        const hasExplicitVerifier =
-          req.verifyModel !== undefined || req.verifyHarness !== undefined;
-        const defaultVerifier: MinorityVerifierTarget = {
-          key: `default:${(req.verifyHarness ?? req.harness).name}:${req.verifyModel ?? req.model ?? ""}`,
-          harness: req.verifyHarness ?? req.harness,
-          harnessEnv: req.verifyHarness
-            ? (req.verifyHarnessEnv ?? req.harnessEnv)
-            : req.harnessEnv,
-          model: req.verifyModel ?? req.model,
-          reasoning: req.verifyReasoning ?? req.reasoning,
-          maxTurns: req.maxTurns,
-        };
-
-        const panelVoterIds = resolveEnsembleVoterIds(
-          ensembleLegs.map((l) => ({
-            model: l.model,
-            harness: l.harness.name,
-            reasoning: l.reasoning,
-          })),
-        );
-        const legVoterIdMap = new Map<
-          ResolvedLeg & { readonly model: string },
-          string
-        >();
-        ensembleLegs.forEach((leg, i) => {
-          legVoterIdMap.set(
-            leg,
-            panelVoterIds[i] ?? normalizeModelId(leg.model),
-          );
-        });
-
-        const pickMinorityVerifier = (f: Finding): MinorityVerifierTarget => {
-          if (hasExplicitVerifier) return defaultVerifier;
-          const authorVoters = new Set(f.consensus?.agreedModels ?? []);
-          const authorModels = new Set(
-            [...authorVoters].map((m) =>
-              normalizeModelId(
-                m.includes("@") ? m.slice(0, m.indexOf("@")) : m,
-              ),
-            ),
-          );
-          const authorFamilies = new Set([...authorModels].map(modelFamily));
-          const diffFamilyLeg = survivingLegs.find(
-            (leg) => !authorFamilies.has(modelFamily(leg.model)),
-          );
-          const diffModelLeg =
-            diffFamilyLeg ??
-            survivingLegs.find(
-              (leg) => !authorModels.has(normalizeModelId(leg.model)),
-            );
-          const diffVoterLeg =
-            diffModelLeg ??
-            survivingLegs.find((leg) => {
-              const voterId = legVoterIdMap.get(leg);
-              return voterId !== undefined && !authorVoters.has(voterId);
-            });
-          if (!diffVoterLeg) return defaultVerifier;
-          return {
-            key: `leg:${diffVoterLeg.harness.name}:${diffVoterLeg.model}:${diffVoterLeg.reasoning ?? ""}`,
-            harness: diffVoterLeg.harness,
-            harnessEnv: diffVoterLeg.harnessEnv,
-            model: diffVoterLeg.model,
-            reasoning: req.verifyReasoning ?? diffVoterLeg.reasoning,
-            maxTurns: diffVoterLeg.maxTurns,
-          };
-        };
-
         const groups = new Map<
           string,
-          { target: MinorityVerifierTarget; indices: number[] }
+          { target: EnsembleVerifierTarget; indices: number[] }
         >();
         for (const uncertainIdx of candidateIndices) {
           const finding = uncertain[uncertainIdx];
           if (!finding) continue;
-          const target = pickMinorityVerifier(finding);
+          const target = pickNonAuthorVerifier(
+            findingAuthorVoters(finding),
+            false,
+          );
           const group = groups.get(target.key);
           if (group) group.indices.push(uncertainIdx);
           else groups.set(target.key, { target, indices: [uncertainIdx] });
@@ -2615,6 +3150,14 @@ async function produceReviewCore(input: {
 
         for (const { indices, mv } of groupOutcomes) {
           verify = mergeVerifyStatus(verify, mv.status);
+          recordVerifyAttribution(
+            mv.verifyModels.length > 0
+              ? mv.verifyModels
+              : mv.verifyModel
+                ? [mv.verifyModel]
+                : [],
+            mv.verifyHarness,
+          );
 
           indices.forEach((uncertainIdx, localIdx) => {
             if (mv.confirmedIds.has(localIdx)) {
@@ -2641,8 +3184,10 @@ async function produceReviewCore(input: {
                 panelModels: [],
                 agreement: 0,
               };
+              const verifiedBy = calibrated.verifiedBy ?? mv.verifyModel;
               promoted.push({
                 ...calibrated,
+                ...(verifiedBy ? { verifiedBy } : {}),
                 consensus: {
                   ...baseConsensus,
                   verifiedMinority: true,
@@ -2673,6 +3218,16 @@ async function produceReviewCore(input: {
       });
     }
 
+    const durationMs = Math.max(0, Date.now() - runStartMs);
+    const hasUsage =
+      usageTotals.inputTokens > 0 ||
+      usageTotals.outputTokens > 0 ||
+      usageTotals.cacheReadTokens > 0 ||
+      usageTotals.cacheWriteTokens > 0;
+    const resolvedSingleModel = !ensembleLegs
+      ? (singleResolvedModel ?? req.model)
+      : undefined;
+
     const diagnostics: ReviewDiagnostics = {
       mode: counts.mode,
       verify,
@@ -2691,6 +3246,25 @@ async function produceReviewCore(input: {
       cappedDropped: 0,
       salvagedFindings: counts.salvagedFindings,
       degradedLegs: failedLegs,
+      durationMs,
+      harness: req.harness.name,
+      ...(resolvedSingleModel ? { model: resolvedSingleModel } : {}),
+      ...(ensemblePanelVoterIds && ensemblePanelVoterIds.length > 0
+        ? { panelModels: ensemblePanelVoterIds }
+        : {}),
+      ...(verify !== "skipped" && actualVerifyModels[0]
+        ? { verifyModel: actualVerifyModels[0] }
+        : {}),
+      ...(verify !== "skipped" && actualVerifyModels.length > 0
+        ? { verifyModels: actualVerifyModels }
+        : {}),
+      ...(verify !== "skipped" && actualVerifyHarnesses[0]
+        ? { verifyHarness: actualVerifyHarnesses[0] }
+        : {}),
+      ...(verify !== "skipped" && actualVerifyHarnesses.length > 0
+        ? { verifyHarnesses: actualVerifyHarnesses }
+        : {}),
+      ...(hasUsage ? { usage: { ...usageTotals } } : {}),
     };
 
     const blastRadius = !review.diagram
@@ -2900,6 +3474,14 @@ function parseShardVerification(
       ],
     };
   }
+  const hasVerdictsArray =
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "verdicts" in parsed &&
+    Array.isArray((parsed as { verdicts?: unknown }).verdicts);
+  if (!hasVerdictsArray) {
+    return { valid: false, reasons: ["schema mismatch"] };
+  }
   const schemaResult = verificationSchema.safeParse(parsed);
   if (!schemaResult.success) {
     return { valid: false, reasons: ["schema mismatch"] };
@@ -2945,9 +3527,19 @@ function parseShardVerification(
   return { valid: true, verdicts };
 }
 
+function isVerificationParseFailure(reasons: readonly string[]): boolean {
+  return reasons.some(
+    (reason) =>
+      reason === "no JSON object" ||
+      reason === "schema mismatch" ||
+      reason.startsWith("unparseable JSON:"),
+  );
+}
+
 const VERIFY_SHARD_MIN_FINDINGS = 4;
 const VERIFY_SHARD_MAX_SIZE = 3;
 const VERIFY_SHARD_CONCURRENCY = 3;
+export const DEFAULT_VERIFY_MAX_TURNS = 6;
 
 type VerifyShard = {
   readonly shardIdx: number;
@@ -2967,6 +3559,7 @@ type VerifyShardOutcome = {
   readonly calibratedConcerns: boolean;
   readonly synthesizedSuggestions: number;
   readonly attachedProofs: number;
+  readonly resolvedModel?: string;
 };
 
 function buildVerifyShards(
@@ -3061,6 +3654,7 @@ async function verifyInline(
     readonly reasoning?: ReasoningEffort;
     readonly maxTurns?: number;
     readonly cacheSuffix?: string;
+    readonly trace?: (event: HarnessTraceEvent) => void;
   } = {},
 ): Promise<{
   kept: Finding[];
@@ -3068,8 +3662,12 @@ async function verifyInline(
   confirmedIds: ReadonlySet<number>;
   rejectedIds: ReadonlySet<number>;
   keptConcerns: Concern[];
+  keptConcernsByIdx: ReadonlyMap<number, Concern>;
   calibratedConcerns: boolean;
   status: ReviewDiagnostics["verify"];
+  verifyModel: string | undefined;
+  verifyModels: readonly string[];
+  verifyHarness: string;
 }> {
   // Verify agentically whenever a real checkout exists, even if the primary
   // ran headless. A reading verifier can confirm/refute cross-file claims; a
@@ -3090,7 +3688,11 @@ async function verifyInline(
   const verifyModel = opts.model ?? req.verifyModel ?? req.model;
   const verifyReasoning =
     opts.reasoning ?? req.verifyReasoning ?? req.reasoning;
-  const verifyMaxTurns = opts.maxTurns ?? req.maxTurns;
+  const verifyMaxTurns = Math.min(
+    opts.maxTurns ?? req.maxTurns ?? DEFAULT_VERIFY_MAX_TURNS,
+    DEFAULT_VERIFY_MAX_TURNS,
+  );
+  const verifyTrace = opts.trace ?? req.trace;
   const totalCount = findings.length + concerns.length;
   const verifyScope = opts.cacheSuffix
     ? `verify/${opts.cacheSuffix}`
@@ -3111,6 +3713,7 @@ async function verifyInline(
   const keepAllInShard = (
     shard: VerifyShard,
     status: "invalid" | "failed",
+    resolvedModel?: string,
   ): VerifyShardOutcome => {
     const keptFindings = new Map<number, Finding>();
     shard.findings.forEach((f, localIdx) => {
@@ -3132,6 +3735,7 @@ async function verifyInline(
       calibratedConcerns: false,
       synthesizedSuggestions: 0,
       attachedProofs: 0,
+      ...(resolvedModel !== undefined ? { resolvedModel } : {}),
     };
   };
 
@@ -3155,6 +3759,7 @@ async function verifyInline(
       : verifyModel
         ? `${phasePrefix}:${verifyModel}`
         : phasePrefix;
+    let shardResolvedModel: string | undefined;
     try {
       const stdout = await withRateLimitRetry(
         () =>
@@ -3186,9 +3791,12 @@ async function verifyInline(
             maxTurns: verifyMaxTurns,
             reasoning: verifyReasoning,
             cacheKey: shardCacheKey,
-            trace: req.trace,
+            trace: verifyTrace,
             phase: shardPhase,
             logger: req.logger,
+            onResolvedModel: (m) => {
+              shardResolvedModel = m;
+            },
           }),
         {
           onRetry: (attempt, waitMs) =>
@@ -3202,20 +3810,104 @@ async function verifyInline(
             ),
         },
       );
-      const result = parseShardVerification(
+      let result = parseShardVerification(
         stdout,
         expectedGlobalIds,
         totalCount,
         sharded,
       );
+      if (
+        !result.valid &&
+        isVerificationParseFailure(result.reasons) &&
+        stdout.trim().length > 0
+      ) {
+        req.logger.warn(
+          "Verification output invalid; attempting one-shot JSON repair",
+          {
+            reasons: result.reasons,
+            ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+          },
+        );
+        let repairResolvedModel: string | undefined;
+        try {
+          const repairedStdout = await withRateLimitRetry(
+            () =>
+              verifyHarness.review({
+                systemPrompt:
+                  buildVerifyJsonRepairSystemPrompt(expectedGlobalIds),
+                userPrompt: buildVerifyJsonRepairUserPrompt(
+                  stdout,
+                  expectedGlobalIds,
+                ),
+                model: verifyModel,
+                agentic: false,
+                workdir: harnessCwd,
+                env: verifyHarnessEnv,
+                whipConfig: req.whipConfig,
+                maxTurns: 1,
+                reasoning: "low",
+                cacheKey: shardCacheKey ? `${shardCacheKey}/repair` : undefined,
+                trace: verifyTrace,
+                phase: `${shardPhase}:repair`,
+                logger: req.logger,
+                onResolvedModel: (m) => {
+                  repairResolvedModel = m;
+                },
+              }),
+            {
+              onRetry: (attempt, waitMs) =>
+                req.logger.warn(
+                  "Rate-limited on verify JSON repair; backing off before retry",
+                  {
+                    attempt,
+                    waitMs,
+                    ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+                  },
+                ),
+            },
+          );
+          const repaired = parseShardVerification(
+            repairedStdout,
+            expectedGlobalIds,
+            totalCount,
+            sharded,
+          );
+          if (repaired.valid) {
+            result = repaired;
+            if (!shardResolvedModel && repairResolvedModel) {
+              shardResolvedModel = repairResolvedModel;
+            }
+            req.logger.info("Verification JSON repair succeeded", {
+              ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+            });
+          } else {
+            req.logger.warn(
+              "Verification JSON repair produced invalid output",
+              {
+                reasons: repaired.reasons,
+                ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+              },
+            );
+          }
+        } catch (repairErr) {
+          req.logger.warn("Verification JSON repair failed", {
+            error:
+              repairErr instanceof Error
+                ? repairErr.message
+                : String(repairErr),
+            ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+          });
+        }
+      }
       if (!result.valid) {
         req.logger.warn("Verification output invalid; keeping shard findings", {
           reasons: result.reasons,
           ...(sharded ? { shardIdx: shard.shardIdx } : {}),
         });
-        return keepAllInShard(shard, "invalid");
+        return keepAllInShard(shard, "invalid", shardResolvedModel);
       }
 
+      const effectiveShardModel = shardResolvedModel ?? verifyModel;
       const keptFindings = new Map<number, Finding>();
       const confirmedIds = new Set<number>();
       const rejectedIds = new Set<number>();
@@ -3236,11 +3928,14 @@ async function verifyInline(
           });
           return;
         }
+        let updated: Finding = f;
         if (v?.real === true) {
           confirmedIds.add(globalIdx);
+          if (effectiveShardModel !== undefined) {
+            updated = { ...updated, verifiedBy: effectiveShardModel };
+          }
         }
         const nextSeverity = calibrateSeverity(f.severity, v?.severity);
-        let updated: Finding = f;
         if (nextSeverity !== f.severity) {
           calibrated++;
           req.logger.info("Verification calibrated finding severity", {
@@ -3328,6 +4023,9 @@ async function verifyInline(
         calibratedConcerns,
         synthesizedSuggestions,
         attachedProofs,
+        ...(effectiveShardModel !== undefined
+          ? { resolvedModel: effectiveShardModel }
+          : {}),
       };
     } catch (err) {
       req.logger.warn("Verification pass failed; keeping shard findings", {
@@ -3335,7 +4033,7 @@ async function verifyInline(
         agentic: verifyAgentic,
         ...(sharded ? { shardIdx: shard.shardIdx } : {}),
       });
-      return keepAllInShard(shard, "failed");
+      return keepAllInShard(shard, "failed", shardResolvedModel);
     }
   };
 
@@ -3355,10 +4053,17 @@ async function verifyInline(
   let calibratedConcerns = false;
   let synthesizedSuggestions = 0;
   let attachedProofs = 0;
+  const shardVerifyModels: string[] = [];
 
   for (const outcome of outcomes) {
     if (outcome.status === "failed") anyFailed = true;
     if (outcome.status === "invalid") anyInvalid = true;
+    if (
+      outcome.resolvedModel !== undefined &&
+      !shardVerifyModels.includes(outcome.resolvedModel)
+    ) {
+      shardVerifyModels.push(outcome.resolvedModel);
+    }
     calibrated += outcome.calibrated;
     calibratedConcerns = calibratedConcerns || outcome.calibratedConcerns;
     synthesizedSuggestions += outcome.synthesizedSuggestions;
@@ -3368,6 +4073,13 @@ async function verifyInline(
     for (const idx of outcome.rejectedIds) rejectedIds.add(idx);
     for (const [idx, c] of outcome.keptConcerns) keptConcernsByIdx.set(idx, c);
   }
+  const finalVerifyModels =
+    shardVerifyModels.length > 0
+      ? shardVerifyModels
+      : verifyModel !== undefined
+        ? [verifyModel]
+        : [];
+  const finalVerifyModel = finalVerifyModels[0];
 
   const kept: Finding[] = [];
   for (let i = 0; i < findings.length; i++) {
@@ -3397,7 +4109,7 @@ async function verifyInline(
       shards: shards.length,
       agentic: verifyAgentic,
       harness: verifyHarness.name,
-      model: verifyModel ?? "(harness default)",
+      model: finalVerifyModel ?? "(harness default)",
     });
   }
 
@@ -3407,8 +4119,12 @@ async function verifyInline(
     confirmedIds,
     rejectedIds,
     keptConcerns,
+    keptConcernsByIdx,
     calibratedConcerns,
     status,
+    verifyModel: finalVerifyModel,
+    verifyModels: finalVerifyModels,
+    verifyHarness: verifyHarness.name,
   };
 }
 

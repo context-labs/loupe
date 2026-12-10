@@ -16,6 +16,9 @@ export type { ReasoningEffort };
 /** Default max rendered diff length (chars) to inline directly into agentic prompts. */
 export const DEFAULT_INLINE_DIFF_MAX_CHARS = 30_000;
 
+/** Max length (chars) of an incremental delta diff inlined into the user prompt. */
+export const DELTA_DIFF_MAX_CHARS = 20_000;
+
 /**
  * The default reviewer guidance — the persona and priorities half of the system
  * prompt. Users can replace this via a custom prompt; the output contract and
@@ -306,7 +309,7 @@ export function buildSystemPrompt(opts: {
     .join("\n\n");
 }
 
-/** Resolve a timezone label (IANA or common abbreviation) to a date/time line. */
+/** Resolve a timezone label (IANA or common abbreviation) to a date-only line. */
 function environmentLine(timezone: string | undefined): string {
   const tz = timezone?.trim() || "UTC";
   const iana: Record<string, string> = {
@@ -324,12 +327,11 @@ function environmentLine(timezone: string | undefined): string {
     when = new Intl.DateTimeFormat("en-US", {
       timeZone: iana[tz] ?? tz,
       dateStyle: "full",
-      timeStyle: "short",
     }).format(new Date());
   } catch {
-    when = new Date().toISOString();
+    when = new Date().toISOString().slice(0, 10);
   }
-  return `Environment: current date/time is ${when} (${tz}).`;
+  return `Environment: current date is ${when} (${tz}).`;
 }
 
 export type UserPromptInput = {
@@ -366,6 +368,12 @@ export type UserPromptInput = {
    * in-scope PR file as context. Omitted means all of `files` are the target.
    */
   readonly focusPaths?: readonly string[];
+  /** Prior reviewed commit SHA on incremental delta runs. */
+  readonly priorSha?: string;
+  /** Current PR head commit SHA (used with `priorSha` to label the delta diff). */
+  readonly headSha?: string;
+  /** Unified diff since `priorSha` restricted to `focusPaths` on incremental runs. */
+  readonly deltaDiff?: string;
   /**
    * Pre-computed callers of the exports this diff changes, outside the diff
    * itself (see callsites.ts). Rendered so the agent spends its turns judging
@@ -412,6 +420,22 @@ export function buildUserPrompt(input: UserPromptInput): string {
         "The other listed files are context from the same PR. Anchor findings on the reassessed files; cite other files as supporting evidence.",
       ].join("\n")
     : "";
+  const rawDeltaDiff = input.deltaDiff?.trim();
+  const deltaNote =
+    input.focusPaths?.length && rawDeltaDiff
+      ? (() => {
+          const boundedDeltaDiff =
+            rawDeltaDiff.length > DELTA_DIFF_MAX_CHARS
+              ? `${rawDeltaDiff.slice(0, DELTA_DIFF_MAX_CHARS).trimEnd()}\n... (truncated: delta diff exceeded ${DELTA_DIFF_MAX_CHARS} chars)`
+              : rawDeltaDiff;
+          const shortPrior = input.priorSha?.trim().slice(0, 7);
+          const shortHead = input.headSha?.trim().slice(0, 7) || "HEAD";
+          const rangeLabel = shortPrior
+            ? ` (\`${shortPrior}..${shortHead}\`)`
+            : "";
+          return `Changes since prior review${rangeLabel}:\n\n${boundedDeltaDiff}`;
+        })()
+      : "";
   const callSitesNote = input.callSites?.trim()
     ? `Call sites of changed exports (outside the diff, repo-relative path:line). Read each one and check it still holds:\n\n${input.callSites.trim()}`
     : "";
@@ -487,6 +511,7 @@ export function buildUserPrompt(input: UserPromptInput): string {
     input.description ? `PR description:\n${input.description}` : "",
     pathNotes,
     focusNote,
+    deltaNote,
     callSitesNote,
     formalSpecsNote,
     everystateNote,
@@ -743,6 +768,41 @@ export function buildJsonRepairUserPrompt(rawOutput: string): string {
   return [
     "Reformat the prior reviewer output below into ONE valid JSON object matching the required schema. Respond with ONLY the JSON object.",
     `<raw-review-output>\n${clipped}\n</raw-review-output>`,
+  ].join("\n\n");
+}
+
+/**
+ * System prompt for one-shot JSON repair when a verification pass returned
+ * prose or malformed JSON instead of the required verdicts schema.
+ */
+export function buildVerifyJsonRepairSystemPrompt(
+  expectedIds: readonly number[],
+): string {
+  const idList = expectedIds.map((id) => `#${id}`).join(", ");
+  return [
+    "You are a strict JSON formatter for code-review verification verdicts.",
+    "You are running headless with NO repository access. Do NOT call tools or invent new findings.",
+    "Extract and reformat the prior verifier output into ONE valid JSON object matching the required verdicts schema.",
+    `Expected finding indices are (${idList}). Include a verdict ONLY for indices that are clearly judged in the prior output. NEVER invent, guess, or fabricate a real: true/false verdict for any finding index that is missing or not clearly judged in the original text; omit any unjudged index.`,
+    "Preserve each clearly judged finding's real (true/false) verdict, optional severity downgrade (warning or nit), optional startLine/suggestion, optional proof, and short reason from the prior output.",
+    'Schema: { "verdicts": [ { "index": <number>, "real": true|false, "severity": "<optional: warning|nit>", "startLine": <optional positive int>, "suggestion": "<optional exact replacement code>", "proof": { "command": "<optional>", "output": "<optional>" }, "reason": "<short>" } ] }',
+    "Respond with ONE JSON object and NOTHING else.",
+  ].join("\n\n");
+}
+
+export function buildVerifyJsonRepairUserPrompt(
+  rawOutput: string,
+  expectedIds: readonly number[],
+): string {
+  const trimmed = rawOutput.trim();
+  const clipped =
+    trimmed.length > JSON_REPAIR_MAX_INPUT_CHARS
+      ? `${trimmed.slice(0, JSON_REPAIR_MAX_INPUT_CHARS)}\n... (truncated)`
+      : trimmed;
+  const idList = expectedIds.map((id) => `#${id}`).join(", ");
+  return [
+    `Reformat the prior verifier output below into ONE valid JSON object with verdicts ONLY for indices in [${idList}] that are clearly judged in the text. Omit any index without a clear verdict rather than fabricating real: true/false. Respond with ONLY the JSON object.`,
+    `<raw-verify-output>\n${clipped}\n</raw-verify-output>`,
   ].join("\n\n");
 }
 

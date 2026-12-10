@@ -131,6 +131,59 @@ describe("renderReviewCompletion", () => {
     expect(body).toContain("The PR changed before loupe could publish");
     expect(body).not.toContain("updated in place");
   });
+
+  it("shows compact model chips for single-model and ensemble outcomes when diagnostics carry models", () => {
+    const ensemble: ReviewerOutcome = {
+      name: "code",
+      ok: true,
+      result: {
+        ...clean("code").result,
+        inlineCount: 1,
+        inline: [{ path: "a.ts", line: 1, severity: "warning", body: "x" }],
+        diagnostics: {
+          ...diagnostics,
+          panelModels: [
+            "moonshotai/kimi-k3.1-pro",
+            "litellm:google/gemini-4-neon",
+          ],
+        },
+      },
+    };
+    const single: ReviewerOutcome = {
+      name: "docs",
+      ok: true,
+      result: {
+        ...clean("docs").result,
+        diagnostics: {
+          ...diagnostics,
+          model: "litellm:google/gemini-4-neon",
+        },
+      },
+    };
+    const skippedWithModel: ReviewerOutcome = {
+      name: "security",
+      ok: true,
+      result: {
+        ...skipped("security", "head-moved").result,
+        diagnostics: {
+          ...diagnostics,
+          model: "moonshotai/kimi-k3.1-pro",
+        },
+      },
+    };
+    const body = renderReviewCompletion(
+      [ensemble, single, skippedWithModel],
+      "c61996e".padEnd(40, "0"),
+      undefined,
+    );
+    expect(body).toContain(
+      "- **code** (`kimi-k3.1-pro` + `gemini-4-neon`): 🟡 1",
+    );
+    expect(body).toContain("- **docs** (`gemini-4-neon`): ✅ No issues");
+    expect(body).toContain(
+      "- **security** (`kimi-k3.1-pro`): ⏸️ skipped (PR head moved)",
+    );
+  });
 });
 
 describe("closureMessageIfPrNotOpen", () => {

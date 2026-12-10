@@ -32,10 +32,13 @@ import {
   PI_CREDENTIAL_KEYS,
   clearGitNeutralizerCache,
   compactPiContext,
+  compactPiContextWithWatermark,
   estimatePiContextTokens,
   getHarness,
+  isRetryableTurnError,
   piHarness,
   resolvePiModel,
+  whipHarness,
   type HarnessContext,
   type HarnessTraceEvent,
   type WhipConfig,
@@ -1645,7 +1648,10 @@ describe("piHarness in-process loop", () => {
     const rateLimitStreamFn: StreamFn = () => {
       throw new Error(`429 Too Many Requests with ${secret}`);
     };
-    const rateErr = await piHarness({ streamFn: rateLimitStreamFn })
+    const rateErr = await piHarness({
+      streamFn: rateLimitStreamFn,
+      retryBaseDelayMs: 0,
+    })
       .review(makeHarnessContext(workdir))
       .catch((e: unknown) => e);
     expect(rateErr).toBeInstanceOf(HarnessError);
@@ -2085,23 +2091,31 @@ describe("piHarness in-process loop", () => {
 
 describe("Pi Harness v2", () => {
   describe("graceful tool-free wrap-up at maxTurns", () => {
-    it("reserves the final turn without tools to synthesize a final answer", async () => {
+    it("reserves the final turn with intact tools and toolChoice none to synthesize a final answer", async () => {
       const workdir = makeTempDir("loupe-pi-wrapup-");
       writeFileSync(join(workdir, "app.ts"), "export const answer = 42;\n");
 
       const observedToolChoices: Array<SimpleStreamOptions["toolChoice"]> = [];
+      const observedToolsAdded: number[] = [];
       const observedToolsRemoved: number[] = [];
       let turn = 0;
 
       const streamFn: StreamFn = (model, context, streamOptions) => {
         turn += 1;
         observedToolChoices.push(streamOptions?.toolChoice);
+        const addedCount = context.messages.reduce(
+          (acc, m) =>
+            acc +
+            (m.role === "system" && m.toolsAdded ? m.toolsAdded.length : 0),
+          0,
+        );
         const removedCount = context.messages.reduce(
           (acc, m) =>
             acc +
             (m.role === "system" && m.toolsRemoved ? m.toolsRemoved.length : 0),
           0,
         );
+        observedToolsAdded.push(addedCount);
         observedToolsRemoved.push(removedCount);
 
         const stream = createAssistantMessageEventStream();
@@ -2167,8 +2181,9 @@ describe("Pi Harness v2", () => {
       expect(turn).toBe(3);
       expect(text).toBe("Final synthesized review from inspected code.");
       expect(observedToolChoices).toEqual([undefined, undefined, "none"]);
-      expect(observedToolsRemoved[0]).toBe(0);
-      expect(observedToolsRemoved[2]).toBeGreaterThan(0);
+      expect(observedToolsRemoved).toEqual([0, 0, 0]);
+      expect(observedToolsAdded[0]).toBeGreaterThan(0);
+      expect(observedToolsAdded[2]).toBe(observedToolsAdded[0]);
     });
 
     it("throws HarnessError if the reserved wrap-up turn produces empty text", async () => {
@@ -2421,6 +2436,147 @@ describe("Pi Harness v2", () => {
       expect(sawVerbatimInitialPrompt).toBe(true);
       expect(sawCompactedToolResult).toBe(true);
       expect(sawRecentTurnVerbatim).toBe(true);
+    });
+
+    it("preserves a byte-identical compacted prefix across subsequent turns via monotonic watermark hysteresis", () => {
+      // Build a 9-turn append-only transcript once (so timestamps match across
+      // slices, just like a real growing pi-agent-core transcript). Choose
+      // contextWindow so 5 turns exceed 65% threshold, folding turns 1 and 2
+      // drops well below threshold, and adding turn 6 stays below threshold so
+      // the watermark does not move.
+      const msgs9 = buildTurnMessages(9, 2_000);
+      const msgs5 = msgs9.slice(0, 2 + 5 * 2);
+      const tokens5 = estimatePiContextTokens(msgs5);
+      const contextWindow = Math.floor(tokens5 / 0.72);
+
+      const first = compactPiContextWithWatermark(msgs5, { contextWindow });
+      expect(first.compactedUpToIndex).toBe(6);
+      expect(estimatePiContextTokens(first.messages)).toBeLessThanOrEqual(
+        Math.floor(contextWindow * 0.65),
+      );
+
+      // Append turn 6 onto the raw (uncompacted) transcript, as pi-agent-core does.
+      const msgs6 = msgs9.slice(0, 2 + 6 * 2);
+      const second = compactPiContextWithWatermark(msgs6, {
+        contextWindow,
+        minCompactedUpToIndex: first.compactedUpToIndex,
+      });
+
+      // Post-watermark tokens are still below threshold -> watermark must stay at 6,
+      // keeping turns 1..5 prefix byte-identical (turn 3 stays verbatim!).
+      expect(second.compactedUpToIndex).toBe(first.compactedUpToIndex);
+      expect(second.messages.slice(0, first.messages.length)).toEqual(
+        first.messages,
+      );
+      const turn3Result = second.messages[7];
+      expect(
+        turn3Result?.role === "toolResult" &&
+          turn3Result.content[0]?.type === "text"
+          ? turn3Result.content[0].text
+          : "",
+      ).toContain("END_3");
+
+      // Add enough turns to cross the threshold again even after folding < 6.
+      const third = compactPiContextWithWatermark(msgs9, {
+        contextWindow,
+        minCompactedUpToIndex: second.compactedUpToIndex,
+      });
+      expect(third.compactedUpToIndex).toBeGreaterThan(
+        second.compactedUpToIndex,
+      );
+      // Previously compacted prefix (< 6) stays byte-identical while newly-stale turns fold in one batch.
+      expect(third.messages.slice(0, 6)).toEqual(second.messages.slice(0, 6));
+      const foldedTurn3 = third.messages[7];
+      expect(
+        foldedTurn3?.role === "toolResult" &&
+          foldedTurn3.content[0]?.type === "text"
+          ? foldedTurn3.content[0].text
+          : "",
+      ).toContain("[compacted tool_result read_file");
+    });
+
+    it("holds the compacted prefix stable across consecutive live turns in piHarness until threshold is crossed again", async () => {
+      const workdir = makeTempDir("loupe-pi-compact-hysteresis-");
+      const chunk = Array.from(
+        { length: 20 },
+        (_, idx) => `export const row_${idx} = "${"b".repeat(45)}";`,
+      ).join("\n");
+      writeFileSync(join(workdir, "part.ts"), chunk, "utf8");
+
+      const snapshots: AgentMessage[][] = [];
+      let turn = 0;
+
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        snapshots.push(structuredClone(context.messages));
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= 6) {
+            const msg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `call-${turn}`,
+                  name: "read_file",
+                  arguments: { path: "part.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: "toolUse", message: msg });
+            return;
+          }
+          const finalMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "hysteresis ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        compactionKeepRecentTurns: 1,
+        modelOverrides: {
+          "anthropic/claude-opus-4-6": { contextWindow: 3_000 },
+        },
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 8,
+        }),
+      );
+
+      expect(res).toBe("hysteresis ok");
+      // Find the first turn where compaction happened; the immediately following
+      // turn must keep the exact same compacted prefix (not advance every turn),
+      // while a later turn that crosses the threshold again advances in one batch.
+      const compactedCounts = snapshots.map(
+        (msgs) =>
+          msgs.filter(
+            (m) =>
+              m.role === "toolResult" &&
+              m.content[0]?.type === "text" &&
+              m.content[0].text.startsWith("[compacted tool_result "),
+          ).length,
+      );
+      const firstCompactedTurnIdx = compactedCounts.findIndex((c) => c > 0);
+      expect(firstCompactedTurnIdx).toBeGreaterThan(0);
+      expect(firstCompactedTurnIdx + 1).toBeLessThan(snapshots.length);
+      const compactedSnap = snapshots[firstCompactedTurnIdx]!;
+      const nextSnap = snapshots[firstCompactedTurnIdx + 1]!;
+      expect(nextSnap.slice(0, compactedSnap.length)).toEqual(compactedSnap);
+      expect(compactedCounts[firstCompactedTurnIdx + 1]).toBe(
+        compactedCounts[firstCompactedTurnIdx],
+      );
+      expect(Math.max(...compactedCounts)).toBeGreaterThan(
+        compactedCounts[firstCompactedTurnIdx]!,
+      );
     });
   });
 
@@ -3811,6 +3967,415 @@ process.exit(2);
       expect(defaultPrefixedSecondary.model.provider).toBe("litellm");
       expect(defaultPrefixedSecondary.model.id).toBe("gemini-4-neon");
       expect(defaultPrefixedSecondary.apiKey).toBe("lite-key-2");
+    });
+
+    it("defaults custom provider promptCacheKeyMode from cacheKey while respecting explicit compat overrides", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-key-mode-");
+      const seenModes: Array<string | undefined> = [];
+
+      const streamFn: StreamFn = (model) => {
+        const compat = (model as { compat?: Record<string, unknown> }).compat;
+        seenModes.push(compat?.["promptCacheKeyMode"] as string | undefined);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const msg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "ok" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: msg });
+          stream.push({ type: "done", reason: "stop", message: msg });
+        });
+        return stream;
+      };
+
+      const multiWhip: WhipConfig = {
+        ...sampleWhipConfig,
+        providers: [
+          {
+            name: "litellm",
+            baseUrl: "https://lllm.inference.net/v1",
+            apiKeyEnv: "LITELLM_API_KEY",
+            models: ["gemini-4-neon"],
+            compat: { promptCacheKeyMode: "disabled" },
+          },
+        ],
+      };
+
+      // 1. Custom provider without explicit promptCacheKeyMode + cacheKey set -> "enabled".
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "moonshotai/kimi-k3.1-pro",
+          whipConfig: multiWhip,
+          cacheKey: "loupe/repo/code",
+          env: { INFERENCE_API_KEY: "sk-inf-test" },
+        }),
+      );
+
+      // 2. Custom provider without explicit promptCacheKeyMode + cacheKey unset -> "disabled".
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "moonshotai/kimi-k3.1-pro",
+          whipConfig: multiWhip,
+          cacheKey: undefined,
+          env: { INFERENCE_API_KEY: "sk-inf-test" },
+        }),
+      );
+
+      // 3. Custom provider with explicit "disabled" (LiteLLM/Gemini) + cacheKey set -> stays "disabled".
+      await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "litellm:gemini-4-neon",
+          whipConfig: multiWhip,
+          cacheKey: "loupe/repo/code",
+          env: { LITELLM_API_KEY: "sk-lite-test" },
+        }),
+      );
+
+      expect(seenModes).toEqual(["enabled", "disabled", "disabled"]);
+    });
+
+    it("retries Vertex/LiteLLM 503 ServiceUnavailableError up to default 3 turn retries with zero-delay instant test backoff", async () => {
+      const workdir = makeTempDir("loupe-pi-vertex-503-");
+      const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+        env: { ANTHROPIC_API_KEY: "sk-test" },
+      }).model;
+
+      // Unit-check broadened transient classifier directly.
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
+            "litellm.ServiceUnavailableError: Vertex_ai_betaException - model overloaded",
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
+            "RESOURCE_EXHAUSTED: please retry",
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(sampleModel, [], "error", "read ECONNRESET"),
+        ),
+      ).toBe(true);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(sampleModel, [], "error", "socket hang up"),
+        ),
+      ).toBe(true);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
+            "HTTP 400 invalid request body",
+          ),
+        ),
+      ).toBe(false);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
+            "HTTP 402 Payment Required",
+          ),
+        ),
+      ).toBe(false);
+
+      // Live loop: default maxTurnRetries is 3 (so 3 failures + 1 success = 4 attempts).
+      let attempts = 0;
+      const streamFn: StreamFn = (model) => {
+        attempts += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (attempts <= 3) {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "litellm.ServiceUnavailableError: Vertex_ai_betaException 503",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "recovered on attempt 4" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+      }).review(makeHarnessContext(workdir, { agentic: false }));
+
+      expect(res).toBe("recovered on attempt 4");
+      expect(attempts).toBe(4);
+    });
+
+    it("never retries permanent quota, billing, auth, or not-found errors and fails over to fallbackModels on turn 1", async () => {
+      const workdir = makeTempDir("loupe-pi-perm-failover-");
+      const sampleModel = resolvePiModel("anthropic/claude-opus-4-6", {
+        env: { ANTHROPIC_API_KEY: "sk-test" },
+      }).model;
+
+      const permanentErrors = [
+        "HTTP 401 Unauthorized: invalid_api_key",
+        "HTTP 402 Payment Required",
+        "HTTP 403 Forbidden: permission_denied",
+        "HTTP 404 model_not_found",
+        "429 insufficient_quota: You exceeded your current quota, check your billing details",
+        "429 RESOURCE_EXHAUSTED: quota_exceeded for project",
+        "not_found: requested model is unavailable",
+      ];
+      for (const msg of permanentErrors) {
+        expect(
+          isRetryableTurnError(
+            makeAssistantMessage(sampleModel, [], "error", msg),
+          ),
+        ).toBe(false);
+      }
+
+      const transientErrors = [
+        "429 rate_limit_exceeded: try again shortly",
+        "RESOURCE_EXHAUSTED: please retry",
+        "HTTP 502 Bad Gateway",
+        "HTTP 503 ServiceUnavailableError",
+        "HTTP 504 Gateway Timeout",
+        "UNAVAILABLE: backend overloaded",
+        "read ECONNRESET",
+        "connect ETIMEDOUT",
+      ];
+      for (const msg of transientErrors) {
+        expect(
+          isRetryableTurnError(
+            makeAssistantMessage(sampleModel, [], "error", msg),
+          ),
+        ).toBe(true);
+      }
+
+      // Live loop: primary fails with 429 insufficient_quota -> fails over immediately on turn 1 (1 primary call, 0 retries).
+      const calledModels: string[] = [];
+      const streamFn: StreamFn = (model) => {
+        calledModels.push(model.id);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (calledModels.length === 1) {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "429 insufficient_quota: check your plan and billing details",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "handled by fallback on turn 1" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const resolved: string[] = [];
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+        maxTurnRetries: 3,
+        fallbackModels: ["openai/gpt-5.4"],
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test",
+            OPENAI_API_KEY: "sk-openai-test",
+          },
+          onResolvedModel: (m) => resolved.push(m),
+        }),
+      );
+
+      expect(res).toBe("handled by fallback on turn 1");
+      expect(calledModels).toHaveLength(2);
+      expect(calledModels[0]).toBe("claude-opus-4-6");
+      expect(calledModels[1]).toBe("gpt-5.4");
+      expect(resolved[resolved.length - 1]).toBe("openai/gpt-5.4");
+    });
+
+    it("invokes onResolvedModel on initial selection and fallback switch and logs aggregated pi session usage", async () => {
+      const workdir = makeTempDir("loupe-pi-resolved-usage-");
+      writeFileSync(join(workdir, "file.ts"), "export const v = 1;\n");
+
+      const resolvedModels: string[] = [];
+      let call = 0;
+      const streamFn: StreamFn = (model) => {
+        call += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (call === 1) {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 Payment Required: insufficient balance",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          if (call === 2) {
+            const toolMsg: AssistantMessage = {
+              ...makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "u-call-1",
+                    name: "read_file",
+                    arguments: { path: "file.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+              usage: {
+                input: 100,
+                output: 40,
+                cacheRead: 300,
+                cacheWrite: 50,
+                reasoning: 20,
+                totalTokens: 490,
+                cost: {
+                  input: 0.001,
+                  output: 0.001,
+                  cacheRead: 0.0005,
+                  cacheWrite: 0.0005,
+                  total: 0.003,
+                },
+              },
+            };
+            stream.push({ type: "start", partial: toolMsg });
+            stream.push({ type: "done", reason: "toolUse", message: toolMsg });
+            return;
+          }
+          const finalMsg: AssistantMessage = {
+            ...makeAssistantMessage(
+              model,
+              [{ type: "text", text: "done after fallback" }],
+              "stop",
+            ),
+            usage: {
+              input: 200,
+              output: 60,
+              cacheRead: 500,
+              cacheWrite: 25,
+              reasoning: 30,
+              totalTokens: 785,
+              cost: {
+                input: 0.002,
+                output: 0.002,
+                cacheRead: 0.0005,
+                cacheWrite: 0.0005,
+                total: 0.005,
+              },
+            },
+          };
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const logger = makeLogger();
+      const res = await piHarness({
+        streamFn,
+        retryBaseDelayMs: 0,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["openai/gpt-5.4"],
+          logger,
+          onResolvedModel: (m) => resolvedModels.push(m),
+        }),
+      );
+
+      expect(res).toBe("done after fallback");
+      expect(resolvedModels).toEqual([
+        "anthropic/claude-opus-4-6",
+        "openai/gpt-5.4",
+      ]);
+
+      const usageLogCall = logger.info.mock.calls.find(
+        (args) => args[0] === "pi session usage",
+      );
+      expect(usageLogCall).toBeDefined();
+      expect(usageLogCall?.[1]).toMatchObject({
+        model: "openai/gpt-5.4",
+        turns: 2,
+        inputTokens: 300,
+        outputTokens: 100,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 75,
+        reasoningTokens: 50,
+        totalTokens: 1_275,
+        costUsd: 0.008,
+      });
+      expect(
+        typeof (usageLogCall?.[1] as { durationMs?: unknown } | undefined)
+          ?.durationMs,
+      ).toBe("number");
+    });
+
+    it("invokes onResolvedModel in whipHarness with the resolved model", async () => {
+      const workdir = makeTempDir("loupe-whip-resolved-");
+      const binDir = makeTempDir("loupe-whip-bin-");
+      const fakeWhip = join(binDir, "whip");
+      writeFileSync(
+        fakeWhip,
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo "whip v0.6.5"\n  exit 0\nfi\ncat >/dev/null\nprintf \'{"type":"done","text":"whip ok"}\\n\'\n',
+        "utf8",
+      );
+      chmodSync(fakeWhip, 0o755);
+
+      const prevPath = process.env["PATH"];
+      process.env["PATH"] = `${binDir}:${prevPath ?? ""}`;
+      const resolvedModels: string[] = [];
+      try {
+        const res = await whipHarness().review(
+          makeHarnessContext(workdir, {
+            model: undefined,
+            whipConfig: sampleWhipConfig,
+            onResolvedModel: (m) => resolvedModels.push(m),
+          }),
+        );
+        expect(res).toBe("whip ok");
+        expect(resolvedModels).toEqual(["moonshotai/kimi-k3.1-pro"]);
+      } finally {
+        if (prevPath === undefined) delete process.env["PATH"];
+        else process.env["PATH"] = prevPath;
+      }
     });
   });
 });

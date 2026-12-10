@@ -10,9 +10,12 @@ import {
   buildJsonRepairUserPrompt,
   buildSystemPrompt,
   buildUserPrompt,
+  buildVerifyJsonRepairSystemPrompt,
+  buildVerifyJsonRepairUserPrompt,
   buildVerifySystemPrompt,
   buildVerifyUserPrompt,
   DEFAULT_INLINE_DIFF_MAX_CHARS,
+  DELTA_DIFF_MAX_CHARS,
   exportCallSiteKey,
 } from "../src/prompt";
 
@@ -556,5 +559,103 @@ describe("review procedure and call sites", () => {
     expect(verifySys).toContain("You HAVE repository access");
     expect(verifySys).not.toContain("everystate");
     expect(verifySys).not.toContain('"proof"');
+  });
+
+  it("renders a date-only environmentLine without clock time so KV prompt caches stay stable", () => {
+    const usr = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      timezone: "UTC",
+    });
+    const envMatch = usr.match(/Environment: current date is ([^\n]+)\./);
+    expect(envMatch).not.toBeNull();
+    const envLine = envMatch![0];
+    expect(envLine).toContain("(UTC).");
+    expect(envLine).not.toContain("current date and time");
+    // No HH:MM time or AM/PM marker inside the environment line.
+    expect(envLine).not.toMatch(/\b\d{1,2}:\d{2}\b/);
+    expect(envLine).not.toMatch(/\b(?:AM|PM)\b/);
+
+    // Invalid timezone falls back to YYYY-MM-DD without time.
+    const fallbackUsr = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      timezone: "Not/A_Real_Zone",
+    });
+    expect(fallbackUsr).toMatch(
+      /Environment: current date is \d{4}-\d{2}-\d{2} \(Not\/A_Real_Zone\)\./,
+    );
+  });
+
+  it("renders incremental deltaDiff right after focusNote and truncates cleanly at DELTA_DIFF_MAX_CHARS", () => {
+    expect(DELTA_DIFF_MAX_CHARS).toBe(20_000);
+    const p = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/x/pr.diff",
+      focusPaths: ["src/a.ts"],
+      priorSha: "1111111aaaaaaa",
+      headSha: "2222222bbbbbbb",
+      deltaDiff: "diff --git a/src/a.ts b/src/a.ts\n+const delta = 1;\n",
+    });
+    const focusIdx = p.indexOf("Files to reassess");
+    const deltaIdx = p.indexOf(
+      "Changes since prior review (`1111111..2222222`):",
+    );
+    const treeIdx = p.indexOf("Changed files");
+    expect(focusIdx).toBeGreaterThan(-1);
+    expect(deltaIdx).toBeGreaterThan(focusIdx);
+    expect(treeIdx).toBeGreaterThan(deltaIdx);
+    expect(p).toContain("+const delta = 1;");
+
+    // Omitted when focusPaths is absent.
+    const noFocus = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/x/pr.diff",
+      priorSha: "1111111aaaaaaa",
+      headSha: "2222222bbbbbbb",
+      deltaDiff: "+const delta = 1;",
+    });
+    expect(noFocus).not.toContain("Changes since prior review");
+
+    // Truncates cleanly when exceeding DELTA_DIFF_MAX_CHARS.
+    const hugeDelta = "+".repeat(DELTA_DIFF_MAX_CHARS + 500);
+    const truncated = buildUserPrompt({
+      title: "t",
+      description: "",
+      files,
+      diffPath: "/tmp/x/pr.diff",
+      focusPaths: ["src/a.ts"],
+      priorSha: "1111111aaaaaaa",
+      headSha: "2222222bbbbbbb",
+      deltaDiff: hugeDelta,
+    });
+    expect(truncated).toContain(
+      `... (truncated: delta diff exceeded ${DELTA_DIFF_MAX_CHARS} chars)`,
+    );
+    expect(truncated).not.toContain("+".repeat(DELTA_DIFF_MAX_CHARS + 10));
+  });
+
+  it("builds strict verifier JSON repair prompts scoped to expected IDs without tool access or verdict invention", () => {
+    const sys = buildVerifyJsonRepairSystemPrompt([0, 2]);
+    expect(sys).toContain("NO repository access");
+    expect(sys).toContain("Do NOT call tools");
+    expect(sys).toContain("(#0, #2)");
+    expect(sys).toContain('"verdicts"');
+    expect(sys).toMatch(/NEVER invent|fabricate/i);
+    expect(sys).toMatch(/omit any unjudged index/i);
+    const usr = buildVerifyJsonRepairUserPrompt(
+      "Finding #0 is real, #2 is false positive.",
+      [0, 2],
+    );
+    expect(usr).toContain("<raw-verify-output>");
+    expect(usr).toContain("Finding #0 is real");
+    expect(usr).toContain("#0, #2");
+    expect(usr).toMatch(/Omit any index without a clear verdict/i);
   });
 });

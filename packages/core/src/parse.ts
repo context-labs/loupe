@@ -258,6 +258,14 @@ export function parseVerification(
       ],
     };
   }
+  const hasVerdictsArray =
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "verdicts" in parsed &&
+    Array.isArray((parsed as { verdicts?: unknown }).verdicts);
+  if (!hasVerdictsArray) {
+    return { valid: false, reasons: ["schema mismatch"] };
+  }
   const result = verificationSchema.safeParse(parsed);
   if (!result.success) return { valid: false, reasons: ["schema mismatch"] };
   const verdicts = new Map<number, Verdict>();

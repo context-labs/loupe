@@ -1540,4 +1540,326 @@ describe("harvestPullRequestOutcomes", () => {
     expect(prs[0]?.findings).toHaveLength(1);
     expect(prs[0]?.findings[0]?.title).toBe("Missing timeout");
   });
+
+  it("extracts models and verifiedBy from loupe:model markers during harvest and builds byModel scorecard", async () => {
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 77,
+              title: "feat: model attribution harvest",
+              url: "https://github.com/acme/app/pull/77",
+              state: "MERGED",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: "2026-04-01T03:00:00Z",
+              closedAt: "2026-04-01T03:00:00Z",
+              baseRefOid: "0".repeat(40),
+              headRefOid: shaB,
+              files: { nodes: [{ path: "src/api.ts" }] },
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: shaB,
+                      committedDate: "2026-04-01T02:00:00Z",
+                      pushedDate: "2026-04-01T02:01:00Z",
+                    },
+                  },
+                ],
+              },
+              comments: {
+                nodes: [
+                  {
+                    body: `<!-- loupe:summary:code sha=${shaA} -->\nDone.`,
+                    author: { __typename: "Bot", login: "github-actions" },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "t-model-1",
+                    path: "src/api.ts",
+                    line: 14,
+                    originalLine: 14,
+                    isResolved: true,
+                    isOutdated: true,
+                    comments: {
+                      nodes: [
+                        {
+                          body: [
+                            "#### 🔴 SQL injection in filter",
+                            "<sub>**Blocker** · `code` · 🤝 2/2 (`gemini-4-neon`, `kimi-k3.1-pro`)</sub>",
+                            "",
+                            "Use parameterized query bindings.",
+                            "",
+                            "<!-- loupe:model:flagged=gemini-4-neon,kimi-k3.1-pro;verified=gpt-5.6-luna -->",
+                            `<!-- loupe:code sha=${shaA} -->`,
+                          ].join("\n"),
+                          url: "https://github.com/acme/app/pull/77#r1",
+                          createdAt: "2026-04-01T01:00:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    id: "t-model-2",
+                    path: "src/api.ts",
+                    line: 30,
+                    originalLine: 30,
+                    isResolved: true,
+                    isOutdated: false,
+                    comments: {
+                      nodes: [
+                        {
+                          body: [
+                            "#### 🟡 Redundant header parse",
+                            "<sub>**Warning** · `code` · `kimi-k3.1-pro`</sub>",
+                            "",
+                            "Header already parsed upstream.",
+                            "",
+                            "<!-- loupe:model:flagged=kimi-k3.1-pro -->",
+                            `<!-- loupe:code sha=${shaA} -->`,
+                          ].join("\n"),
+                          url: "https://github.com/acme/app/pull/77#r2",
+                          createdAt: "2026-04-01T01:05:00Z",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                        {
+                          body: "Intentional, middleware is optional for internal routes.",
+                          url: "https://github.com/acme/app/pull/77#r3",
+                          createdAt: "2026-04-01T01:20:00Z",
+                          author: { __typename: "User", login: "alice" },
+                          replyTo: { id: "c1" },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+
+    const prs = await harvestPullRequestOutcomes(
+      { graphql } as unknown as Octokit,
+      { owner: "acme", repo: "app" },
+    );
+
+    expect(prs).toHaveLength(1);
+    expect(prs[0]?.findings).toHaveLength(2);
+    expect(prs[0]?.findings[0]?.models).toEqual([
+      "gemini-4-neon",
+      "kimi-k3.1-pro",
+    ]);
+    expect(prs[0]?.findings[0]?.verifiedBy).toBe("gpt-5.6-luna");
+    expect(prs[0]?.findings[1]?.models).toEqual(["kimi-k3.1-pro"]);
+    expect(prs[0]?.findings[1]?.verifiedBy).toBeUndefined();
+
+    const report = buildScorecard(prs);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.totalFindings).toBe(2);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.fixed).toBe(1);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.dismissed).toBe(1);
+    expect(report.byModel["moonshotai/kimi-k3.1-pro"]?.precision).toBeCloseTo(
+      0.5,
+    );
+    expect(report.byModel["google/gemini-4-neon"]?.totalFindings).toBe(1);
+    expect(report.byModel["google/gemini-4-neon"]?.fixed).toBe(1);
+    expect(report.byModel["google/gemini-4-neon"]?.precision).toBe(1);
+
+    const md = renderScorecardMarkdown(report);
+    expect(md).toContain("### Precision by model");
+    expect(md).toContain("| `kimi-k3.1-pro` |");
+    expect(md).toContain("| `gemini-4-neon` |");
+    expect(md).not.toContain("\u2014");
+  });
+});
+
+describe("v0.26.0 model attribution scorecard parsing and rendering", () => {
+  it("parses loupe:model marker with flagged and verified models and strips it from bodySnippet", () => {
+    const sha = "a".repeat(40);
+    const body = [
+      "#### 🔴 Unchecked null pointer",
+      "<sub>**Blocker** · `code-review` · 🔎 1/2 (`gemini-4-neon`) · verified by `gpt-5.6-luna`</sub>",
+      "",
+      "Dereferencing user without checking null.",
+      "",
+      "<!-- loupe:model:flagged=gemini-4-neon;verified=gpt-5.6-luna -->",
+      "<!-- loupe:fid:abc123def456 -->",
+      `<!-- loupe:code-review sha=${sha} -->`,
+    ].join("\n");
+
+    const parsed = parseLoupeThreadMeta(body);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.models).toEqual(["gemini-4-neon"]);
+    expect(parsed?.verifiedBy).toBe("gpt-5.6-luna");
+    expect(parsed?.bodySnippet).toBe(
+      "Dereferencing user without checking null.",
+    );
+    expect(parsed?.bodySnippet).not.toContain("loupe:model");
+  });
+
+  it("parses multi-model flagged markers with @harness suffixes and keeps backwards compatibility when absent", () => {
+    const sha = "c".repeat(40);
+    const withModels = parseLoupeThreadMeta(
+      [
+        "#### 🟡 Stale cache key",
+        "<sub>**Warning** · `code-review`</sub>",
+        "",
+        "Cache key omits tenant id.",
+        "",
+        "<!-- loupe:model:flagged=gemini-4-neon@pi,gemini-4-neon@codex -->",
+        `<!-- loupe:code-review sha=${sha} -->`,
+      ].join("\n"),
+    );
+    expect(withModels?.models).toEqual([
+      "gemini-4-neon@pi",
+      "gemini-4-neon@codex",
+    ]);
+    expect(withModels?.verifiedBy).toBeUndefined();
+
+    const legacy = parseLoupeThreadMeta(
+      [
+        "#### 🟡 Legacy finding",
+        "<sub>**Warning** · `code-review`</sub>",
+        "",
+        "Old comment without model marker.",
+        "",
+        `<!-- loupe:code-review sha=${sha} -->`,
+      ].join("\n"),
+    );
+    expect(legacy?.models).toBeUndefined();
+    expect(legacy?.verifiedBy).toBeUndefined();
+  });
+
+  it("credits each unique model in buildScorecard byModel and omits Precision by model section when empty", () => {
+    const emptyModelReport = buildScorecard([
+      makePr({
+        number: 30,
+        findings: [makeFinding({ outcome: "fixed" })],
+      }),
+    ]);
+    expect(emptyModelReport.byModel).toEqual({});
+    const emptyMd = renderScorecardMarkdown(emptyModelReport);
+    expect(emptyMd).not.toContain("### Precision by model");
+
+    const multiModelReport = buildScorecard([
+      makePr({
+        number: 31,
+        findings: [
+          makeFinding({
+            outcome: "fixed",
+            models: ["gemini-4-neon", "gemini-4-neon", "kimi-k3.1-pro"],
+          }),
+          makeFinding({
+            outcome: "dismissed",
+            models: ["kimi-k3.1-pro"],
+          }),
+          makeFinding({
+            outcome: "fixed",
+            models: ["gpt-5.6-luna"],
+          }),
+          makeFinding({
+            outcome: "ignored",
+          }),
+        ],
+      }),
+    ]);
+
+    expect(Object.keys(multiModelReport.byModel)).toEqual([
+      "moonshotai/kimi-k3.1-pro",
+      "google/gemini-4-neon",
+      "openai/gpt-5.6-luna",
+    ]);
+    expect(multiModelReport.byModel["moonshotai/kimi-k3.1-pro"]).toMatchObject({
+      totalFindings: 2,
+      fixed: 1,
+      dismissed: 1,
+    });
+    expect(multiModelReport.byModel["google/gemini-4-neon"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 1,
+      dismissed: 0,
+      precision: 1,
+    });
+    expect(multiModelReport.byModel["openai/gpt-5.6-luna"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 1,
+      precision: 1,
+    });
+
+    const md = renderScorecardMarkdown(multiModelReport);
+    expect(md).toContain("### Precision by model");
+    expect(md).toContain(
+      "| Model | Total | Fixed | Dismissed | Ignored | Open | Precision | Action Rate |",
+    );
+    expect(md).toContain(
+      "| `kimi-k3.1-pro` | 2 | 1 | 1 | 0 | 0 | 50.0% (1/2) | 50.0% (1/2) |",
+    );
+    expect(md).toContain(
+      "| `gemini-4-neon` | 1 | 1 | 0 | 0 | 0 | 100.0% (1/1) | 100.0% (1/1) |",
+    );
+    expect(md).not.toContain("\u2014");
+  });
+
+  it("keeps distinct providers with the same short model name separate in byModel and disambiguates markdown display", () => {
+    const report = buildScorecard([
+      makePr({
+        number: 32,
+        findings: [
+          makeFinding({
+            outcome: "fixed",
+            models: ["litellm:provider-a/shared"],
+          }),
+          makeFinding({
+            outcome: "dismissed",
+            models: ["inference:provider-b/shared"],
+          }),
+          makeFinding({
+            outcome: "fixed",
+            models: ["google/gemini-4-neon"],
+          }),
+        ],
+      }),
+    ]);
+
+    expect(report.byModel["provider-a/shared"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 1,
+      dismissed: 0,
+      precision: 1,
+    });
+    expect(report.byModel["provider-b/shared"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 0,
+      dismissed: 1,
+      precision: 0,
+    });
+    expect(report.byModel["google/gemini-4-neon"]).toMatchObject({
+      totalFindings: 1,
+      fixed: 1,
+      precision: 1,
+    });
+
+    const md = renderScorecardMarkdown(report);
+    expect(md).toContain("| `provider-a/shared` |");
+    expect(md).toContain("| `provider-b/shared` |");
+    expect(md).toContain("| `gemini-4-neon` |");
+  });
 });

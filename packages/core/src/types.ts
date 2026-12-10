@@ -173,6 +173,10 @@ export const findingSchema = z
   );
 export type Finding = z.infer<typeof findingSchema> & {
   readonly consensus?: FindingConsensus;
+  /** Model id that produced this finding (attached post-parse). */
+  readonly model?: string;
+  /** Verifier model id that confirmed this finding (attached post-parse). */
+  readonly verifiedBy?: string;
 };
 
 /**
@@ -242,7 +246,10 @@ export const concernSchema = z.object({
   detail: z.string(),
   severity: severitySchema,
 });
-export type Concern = z.infer<typeof concernSchema>;
+export type Concern = z.infer<typeof concernSchema> & {
+  /** Model id that raised this concern (attached post-parse). */
+  readonly model?: string;
+};
 
 /**
  * The harness's JSON. Findings and concerns are validated individually by the
