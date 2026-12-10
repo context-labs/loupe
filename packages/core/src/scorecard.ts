@@ -7,6 +7,7 @@ import {
   getSelfLogin,
   isBotLogin,
   isSameActor,
+  parseFindingModelMarker,
   parseSummaryRow,
 } from "./github";
 
@@ -27,6 +28,8 @@ export type ParsedLoupeThreadMeta = {
   readonly severity: Severity;
   readonly title: string;
   readonly bodySnippet: string;
+  readonly models?: readonly string[];
+  readonly verifiedBy?: string;
 };
 
 export type ClassifyFindingOutcomeInput = {
@@ -63,6 +66,8 @@ export type HarvestedFinding = {
   readonly replies: readonly HarvestReply[];
   readonly humanReply: string | null;
   readonly outcome: FindingOutcomeKind;
+  readonly models?: readonly string[];
+  readonly verifiedBy?: string;
 };
 
 export type HarvestedPrSummary = {
@@ -143,6 +148,7 @@ export type ScorecardReport = {
   readonly overall: ScorecardBucketMetrics;
   readonly byReviewer: readonly ReviewerMetrics[];
   readonly bySeverity: readonly SeverityMetrics[];
+  readonly byModel: Readonly<Record<string, ScorecardBucketMetrics>>;
   readonly dismissedPatterns: readonly DismissedPattern[];
   readonly escapedBugCandidates: readonly EscapedBugCandidate[];
   readonly dismissedWithRationale: readonly HarvestedFinding[];
@@ -178,6 +184,9 @@ const FINDING_MARKER_RE =
   /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
 const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
+
+const FINDING_MODEL_MARKER_RE =
+  /\n*\s*<!--\s*loupe:model:[a-zA-Z0-9._:@/+,;=-]+\s*-->\s*/gi;
 
 const DETAILS_BLOCK_RE = /<details(?:\s[^>]*)?>[\s\S]*?<\/details>/gi;
 
@@ -282,8 +291,13 @@ export function parseLoupeThreadMeta(
   const sha = markerMatch?.[2];
   if (!reviewer || !sha || markerMatch === null) return undefined;
 
+  const modelMeta = parseFindingModelMarker(body);
+
   const withoutMarker = stripLoupeDrawers(
-    body.slice(0, markerMatch.index).replace(FINDING_FID_MARKER_RE, "\n"),
+    body
+      .slice(0, markerMatch.index)
+      .replace(FINDING_FID_MARKER_RE, "\n")
+      .replace(FINDING_MODEL_MARKER_RE, "\n"),
   )
     .replace(DETAILS_BLOCK_RE, "\n")
     .trim();
@@ -351,6 +365,8 @@ export function parseLoupeThreadMeta(
     severity,
     title: finalTitle,
     bodySnippet,
+    ...(modelMeta?.models ? { models: modelMeta.models } : {}),
+    ...(modelMeta?.verifiedBy ? { verifiedBy: modelMeta.verifiedBy } : {}),
   };
 }
 
@@ -589,6 +605,7 @@ export function buildScorecard(
   for (const sev of SEVERITY_ORDER) {
     severityCounts.set(sev, emptyCounts());
   }
+  const modelCounts = new Map<string, MutableCounts>();
 
   const patternMap = new Map<
     string,
@@ -648,6 +665,20 @@ export function buildScorecard(
       getReviewerEntry(finding.reviewer).counts[finding.outcome]++;
       const sevBucket = severityCounts.get(finding.severity);
       if (sevBucket) sevBucket[finding.outcome]++;
+      if (finding.models && finding.models.length > 0) {
+        const seenModels = new Set<string>();
+        for (const rawModel of finding.models) {
+          const model = rawModel.trim();
+          if (!model || seenModels.has(model)) continue;
+          seenModels.add(model);
+          let bucket = modelCounts.get(model);
+          if (!bucket) {
+            bucket = emptyCounts();
+            modelCounts.set(model, bucket);
+          }
+          bucket[finding.outcome]++;
+        }
+      }
 
       const pattern = pathToGlobPattern(finding.path);
       let pat = patternMap.get(pattern);
@@ -704,6 +735,18 @@ export function buildScorecard(
     ...finalizeBucket(severityCounts.get(severity) ?? emptyCounts()),
   }));
 
+  const sortedModelMetrics = Array.from(modelCounts.entries())
+    .map(([model, counts]) => [model, finalizeBucket(counts)] as const)
+    .sort(
+      ([modelA, metricsA], [modelB, metricsB]) =>
+        metricsB.totalFindings - metricsA.totalFindings ||
+        modelA.localeCompare(modelB),
+    );
+  const byModel: Record<string, ScorecardBucketMetrics> = {};
+  for (const [model, metrics] of sortedModelMetrics) {
+    byModel[model] = metrics;
+  }
+
   const dismissedPatterns: DismissedPattern[] = Array.from(patternMap.entries())
     .filter(([, data]) => data.dismissedCount > 0)
     .map(([pattern, data]) => ({
@@ -736,6 +779,7 @@ export function buildScorecard(
     overall: finalizeBucket(overallCounts),
     byReviewer,
     bySeverity,
+    byModel,
     dismissedPatterns,
     escapedBugCandidates,
     dismissedWithRationale,
@@ -865,6 +909,22 @@ export function renderScorecardMarkdown(report: ScorecardReport): string {
     );
   }
   lines.push("");
+
+  const modelEntries = Object.entries(report.byModel);
+  if (modelEntries.length > 0) {
+    lines.push("### Precision by model");
+    lines.push("");
+    lines.push(
+      "| Model | Total | Fixed | Dismissed | Ignored | Open | Precision | Action Rate |",
+    );
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for (const [model, m] of modelEntries) {
+      lines.push(
+        `| \`${escapeCell(model)}\` | ${m.totalFindings} | ${m.fixed} | ${m.dismissed} | ${m.ignored} | ${m.open} | ${formatRatio(m.precision, m.fixed, m.precisionDenominator)} | ${formatRatio(m.actionRate, m.fixed, m.actionRateDenominator)} |`,
+      );
+    }
+    lines.push("");
+  }
 
   lines.push("## Top Dismissed Patterns");
   lines.push("");
@@ -1642,6 +1702,7 @@ export async function harvestPullRequestOutcomes(
         const cleanedBody = root.body
           .replace(FINDING_MARKER_RE, "")
           .replace(FINDING_FID_MARKER_RE, "\n")
+          .replace(FINDING_MODEL_MARKER_RE, "\n")
           .trim();
 
         findings.push({
@@ -1667,6 +1728,8 @@ export async function harvestPullRequestOutcomes(
           replies,
           humanReply,
           outcome,
+          ...(meta.models ? { models: meta.models } : {}),
+          ...(meta.verifiedBy ? { verifiedBy: meta.verifiedBy } : {}),
         });
       }
 

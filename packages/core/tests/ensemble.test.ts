@@ -1,0 +1,339 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  formatModelDisplay,
+  formatModelList,
+  majority,
+  mergeEnsemble,
+  planStreamingDedup,
+  type PublishedFindingRecord,
+} from "../src/ensemble";
+import type { Finding } from "../src/types";
+
+describe("formatModelDisplay and formatModelList", () => {
+  it("strips leading gateway prefixes, vendor prefixes, and @harness suffixes", () => {
+    expect(formatModelDisplay("litellm:gemini-4-neon")).toBe("gemini-4-neon");
+    expect(formatModelDisplay("inference:moonshotai/kimi-k3.1-pro")).toBe(
+      "kimi-k3.1-pro",
+    );
+    expect(formatModelDisplay("inference-net:openai/gpt-5.6-luna")).toBe(
+      "gpt-5.6-luna",
+    );
+    expect(formatModelDisplay("openrouter/moonshotai/kimi-k3.1-pro")).toBe(
+      "kimi-k3.1-pro",
+    );
+    expect(formatModelDisplay("google/gemini-4-neon")).toBe("gemini-4-neon");
+    expect(formatModelDisplay("openai/gpt-5.6-luna")).toBe("gpt-5.6-luna");
+    expect(formatModelDisplay("google/gemini-4-neon@pi")).toBe("gemini-4-neon");
+    expect(formatModelDisplay("litellm:gemini-4-neon@pi:high")).toBe(
+      "gemini-4-neon",
+    );
+    expect(formatModelDisplay("google/gemini-2.5-pro:free")).toBe(
+      "gemini-2.5-pro:free",
+    );
+    expect(formatModelDisplay("   ")).toBe("");
+  });
+
+  it("keeps @harness only when distinct voter IDs collapse to the same short name and deduplicates in order", () => {
+    expect(
+      formatModelList([
+        "google/gemini-4-neon@pi",
+        "moonshotai/kimi-k3.1-pro@whip",
+      ]),
+    ).toEqual(["gemini-4-neon", "kimi-k3.1-pro"]);
+
+    expect(
+      formatModelList([
+        "google/gemini-4-neon@pi",
+        "google/gemini-4-neon@whip",
+        "moonshotai/kimi-k3.1-pro@whip",
+      ]),
+    ).toEqual(["gemini-4-neon@pi", "gemini-4-neon@whip", "kimi-k3.1-pro"]);
+
+    // Exact duplicates collapse while preserving first-seen order.
+    expect(
+      formatModelList([
+        "litellm:gemini-4-neon@pi",
+        "google/gemini-4-neon@pi",
+        "openai/gpt-5.6-luna",
+        "litellm:gemini-4-neon@pi",
+      ]),
+    ).toEqual(["gemini-4-neon", "gpt-5.6-luna"]);
+  });
+});
+
+describe("mergeEnsemble representative carryover and provenance", () => {
+  it("carries over proof from the strongest agreeing member when representative lacks proof", () => {
+    const legA: Finding[] = [
+      {
+        path: "src/auth.ts",
+        line: 20,
+        severity: "blocker",
+        title: "Missing signature check",
+        body: "Webhook handler parses JSON before validating the HMAC signature, allowing forged requests.",
+      },
+    ];
+    const legB: Finding[] = [
+      {
+        path: "src/auth.ts",
+        line: 22,
+        severity: "warning",
+        title: "Missing signature check",
+        body: "Webhook handler parses JSON before validating HMAC signature.",
+        proof: {
+          command: "bun test tests/webhook.test.ts",
+          output: "FAIL expected 401, received 200",
+        },
+        verifiedBy: "openai/gpt-5.6-luna",
+      },
+    ];
+    const legC: Finding[] = [
+      {
+        path: "src/auth.ts",
+        line: 21,
+        severity: "nit",
+        title: "Missing signature check",
+        body: "Webhook parses JSON before HMAC validation.",
+        proof: {
+          command: "echo weak proof",
+          output: "weak output",
+        },
+      },
+    ];
+
+    const { confirmed } = mergeEnsemble(
+      [
+        { model: "google/gemini-4-neon", findings: legA },
+        { model: "moonshotai/kimi-k3.1-pro", findings: legB },
+        { model: "openai/gpt-5.6-luna", findings: legC },
+      ],
+      majority(3),
+    );
+
+    expect(confirmed).toHaveLength(1);
+    expect(confirmed[0]?.severity).toBe("blocker");
+    expect(confirmed[0]?.proof).toEqual({
+      command: "bun test tests/webhook.test.ts",
+      output: "FAIL expected 401, received 200",
+    });
+    expect(confirmed[0]?.verifiedBy).toBe("openai/gpt-5.6-luna");
+    expect(confirmed[0]?.model).toBe("google/gemini-4-neon");
+  });
+
+  it("carries over suggestion only on exact same path, line, and compatible startLine", () => {
+    const rep: Finding = {
+      path: "src/calc.ts",
+      startLine: 10,
+      line: 12,
+      severity: "blocker",
+      body: "Integer overflow in accumulator loop produces negative totals on large inputs.",
+    };
+    const mismatchStart: Finding = {
+      path: "src/calc.ts",
+      startLine: 9,
+      line: 12,
+      severity: "warning",
+      body: "Accumulator loop overflows on large inputs.",
+      suggestion: "let total = 0n;",
+    };
+    const exactMatch: Finding = {
+      path: "src/calc.ts",
+      startLine: 10,
+      line: 12,
+      severity: "nit",
+      body: "Accumulator overflows on large inputs.",
+      suggestion: "let total = BigInt(0);",
+    };
+
+    const { confirmed } = mergeEnsemble(
+      [
+        { model: "google/gemini-4-neon", findings: [rep] },
+        { model: "moonshotai/kimi-k3.1-pro", findings: [mismatchStart] },
+        { model: "openai/gpt-5.6-luna", findings: [exactMatch] },
+      ],
+      majority(3),
+    );
+
+    expect(confirmed).toHaveLength(1);
+    expect(confirmed[0]?.suggestion).toBe("let total = BigInt(0);");
+    expect(confirmed[0]?.startLine).toBe(10);
+    expect(confirmed[0]?.line).toBe(12);
+  });
+
+  it("attaches single agreeing model on uncertain findings", () => {
+    const { confirmed, uncertain } = mergeEnsemble([
+      {
+        model: "litellm:gemini-4-neon",
+        findings: [
+          {
+            path: "src/cache.ts",
+            line: 8,
+            severity: "warning",
+            body: "Cache key omits tenant identifier and leaks cross-tenant data.",
+          },
+        ],
+      },
+      {
+        model: "inference:moonshotai/kimi-k3.1-pro",
+        findings: [],
+      },
+    ]);
+
+    expect(confirmed).toHaveLength(0);
+    expect(uncertain).toHaveLength(1);
+    expect(uncertain[0]?.model).toBe("google/gemini-4-neon");
+    expect(uncertain[0]?.consensus?.agreedModels).toEqual([
+      "google/gemini-4-neon",
+    ]);
+  });
+});
+
+describe("planStreamingDedup consensus and provenance merging", () => {
+  it("merges consensus and preserves verifiedBy, model, and proof on severity upgrades", () => {
+    const published: PublishedFindingRecord[] = [
+      {
+        reviewer: "code",
+        commentId: 501,
+        finding: {
+          path: "src/billing.ts",
+          line: 42,
+          severity: "warning",
+          title: "Missing idempotency key",
+          body: "Payment retry loop can double-charge the customer when network times out.",
+          model: "google/gemini-4-neon",
+          verifiedBy: "openai/gpt-5.6-luna",
+          proof: {
+            command: "bun test tests/billing.test.ts",
+            output: "FAIL charged twice",
+          },
+          consensus: {
+            agreedModels: ["google/gemini-4-neon"],
+            panelModels: ["google/gemini-4-neon", "moonshotai/kimi-k3.1-pro"],
+            agreement: 0.5,
+            verifiedMinority: true,
+          },
+        },
+      },
+    ];
+
+    const candidate: Finding[] = [
+      {
+        path: "src/billing.ts",
+        line: 42,
+        severity: "blocker",
+        title: "Missing idempotency key",
+        body: "Payment retry loop double-charges customers on network timeout because no idempotency key is sent.",
+        consensus: {
+          agreedModels: ["openai/gpt-5.6-luna"],
+          panelModels: ["openai/gpt-5.6-luna", "anthropic/claude-sonnet-4"],
+          agreement: 0.5,
+        },
+      },
+    ];
+
+    const plan = planStreamingDedup(candidate, "security", published);
+    expect(plan.inline).toHaveLength(0);
+    expect(plan.suppressed).toBe(1);
+    expect(plan.upgrades).toHaveLength(1);
+    const upgrade = plan.upgrades[0]!;
+    expect(upgrade.reviewer).toBe("security");
+    expect(upgrade.upgradedToBlocker).toBe(true);
+    expect(upgrade.upgraded.severity).toBe("blocker");
+    expect(upgrade.upgraded.verifiedBy).toBe("openai/gpt-5.6-luna");
+    expect(upgrade.upgraded.model).toBe("google/gemini-4-neon");
+    expect(upgrade.upgraded.proof).toEqual({
+      command: "bun test tests/billing.test.ts",
+      output: "FAIL charged twice",
+    });
+    expect(upgrade.upgraded.consensus?.agreedModels).toEqual([
+      "google/gemini-4-neon",
+      "openai/gpt-5.6-luna",
+    ]);
+    expect(upgrade.upgraded.consensus?.panelModels).toEqual([
+      "google/gemini-4-neon",
+      "moonshotai/kimi-k3.1-pro",
+      "openai/gpt-5.6-luna",
+      "anthropic/claude-sonnet-4",
+    ]);
+    expect(upgrade.upgraded.consensus?.verifiedMinority).toBeUndefined();
+  });
+
+  it("merges peer consensus on equal-severity dedup match without changing reviewer or blocker verdict", () => {
+    const published: PublishedFindingRecord[] = [
+      {
+        reviewer: "code",
+        commentId: 601,
+        finding: {
+          path: "src/auth.ts",
+          line: 15,
+          severity: "blocker",
+          title: "Unverified JWT signature",
+          body: "JWT payload is decoded without verifying the cryptographic signature.",
+          model: "google/gemini-4-neon",
+          consensus: {
+            agreedModels: ["google/gemini-4-neon"],
+            panelModels: ["google/gemini-4-neon", "moonshotai/kimi-k3.1-pro"],
+            agreement: 0.5,
+            verifiedMinority: true,
+          },
+        },
+      },
+    ];
+
+    const candidate: Finding[] = [
+      {
+        path: "src/auth.ts",
+        line: 16,
+        severity: "blocker",
+        title: "Unverified JWT signature",
+        body: "JWT payload is decoded without cryptographic signature verification.",
+        verifiedBy: "openai/gpt-5.6-luna",
+        consensus: {
+          agreedModels: ["moonshotai/kimi-k3.1-pro"],
+          panelModels: ["google/gemini-4-neon", "moonshotai/kimi-k3.1-pro"],
+          agreement: 0.5,
+        },
+      },
+    ];
+
+    const plan = planStreamingDedup(candidate, "security", published);
+    expect(plan.inline).toHaveLength(0);
+    expect(plan.suppressed).toBe(1);
+    expect(plan.upgrades).toHaveLength(1);
+    expect(plan.upgrades[0]?.reviewer).toBe("code");
+    expect(plan.upgrades[0]?.upgradedToBlocker).toBe(false);
+    expect(plan.upgrades[0]?.upgraded.verifiedBy).toBe("openai/gpt-5.6-luna");
+    expect(plan.upgrades[0]?.upgraded.consensus?.agreedModels).toEqual([
+      "google/gemini-4-neon",
+      "moonshotai/kimi-k3.1-pro",
+    ]);
+    expect(plan.upgrades[0]?.upgraded.consensus?.agreement).toBe(1);
+  });
+
+  it("suppresses plain equal-severity duplicates without emitting redundant edits", () => {
+    const published: PublishedFindingRecord[] = [
+      {
+        reviewer: "code",
+        commentId: 701,
+        finding: {
+          path: "src/a.ts",
+          line: 10,
+          severity: "warning",
+          body: "Unchecked array index can throw at runtime on empty list.",
+        },
+      },
+    ];
+    const candidate: Finding[] = [
+      {
+        path: "src/a.ts",
+        line: 10,
+        severity: "warning",
+        body: "Unchecked array index can throw at runtime on empty list.",
+      },
+    ];
+    const plan = planStreamingDedup(candidate, "other", published);
+    expect(plan.inline).toHaveLength(0);
+    expect(plan.suppressed).toBe(1);
+    expect(plan.upgrades).toHaveLength(0);
+  });
+});

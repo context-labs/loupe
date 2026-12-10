@@ -102,10 +102,10 @@ const COMPACTION_PREVIEW_CHARS = 160;
 const COMPACTION_CHARS_PER_TOKEN = 3.5;
 const COMPACTION_IMAGE_TOKENS = 1000;
 
-const DEFAULT_MAX_TURN_RETRIES = 2;
+const DEFAULT_MAX_TURN_RETRIES = 3;
 const DEFAULT_MAX_TOTAL_RETRIES = 6;
-const DEFAULT_RETRY_BASE_DELAY_MS = 500;
-const DEFAULT_RETRY_MAX_DELAY_MS = 10_000;
+const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
+const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
 
 const WRAP_UP_PROMPT =
   "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered.";
@@ -136,13 +136,13 @@ export type PiHarnessOptions = {
   readonly fallbackModels?: readonly string[];
   /** Optional per-model contextWindow / maxTokens overrides (in addition to whipConfig.modelOverrides). */
   readonly modelOverrides?: Readonly<Record<string, WhipModelOverride>>;
-  /** Max transient retries per turn on the same model. Defaults to 2. */
+  /** Max transient retries per turn on the same model. Defaults to 3. */
   readonly maxTurnRetries?: number;
   /** Total transient retry cap across the entire run. Defaults to 6. */
   readonly maxTotalRetries?: number;
-  /** Initial backoff delay in ms for transient retries. Defaults to 500. */
+  /** Initial backoff delay in ms for transient retries. Defaults to 1000. */
   readonly retryBaseDelayMs?: number;
-  /** Cap on per-attempt backoff delay in ms. Defaults to 10000. */
+  /** Cap on per-attempt backoff delay in ms. Defaults to 15000. */
   readonly retryMaxDelayMs?: number;
   /** Context compaction trigger ratio of model.contextWindow. Defaults to 0.65. */
   readonly compactionThresholdRatio?: number;
@@ -159,6 +159,18 @@ export type CompactPiContextOptions = {
   readonly keepRecentTurns?: number;
   /** Minimum character length of a stale tool result before folding it. Defaults to 240. */
   readonly minFoldChars?: number;
+  /**
+   * Monotonic watermark index from prior turns. Any `toolResult` at
+   * `index < minCompactedUpToIndex` is always folded first so the compacted
+   * prefix remains byte-identical across turns until estimated tokens exceed
+   * `contextWindow * thresholdRatio` again.
+   */
+  readonly minCompactedUpToIndex?: number;
+};
+
+export type CompactPiContextResult = {
+  readonly messages: AgentMessage[];
+  readonly compactedUpToIndex: number;
 };
 
 export type ResolvedPiModel = {
@@ -737,22 +749,31 @@ function foldToolResultMessage(
 }
 
 /**
- * Pure context compaction for Pi agent transcripts.
+ * Pure cache-stable context compaction for Pi agent transcripts with monotonic
+ * watermarking.
  *
- * When estimated context tokens exceed `contextWindow * thresholdRatio`
- * (default 0.65), folds stale `toolResult` messages older than the most recent
- * `keepRecentTurns` turns (default 3) into compact summaries while strictly
- * preserving all `system` messages, all `user` messages (including the initial
- * prompt / inline diff), all `assistant` messages, and everything in the last
- * `keepRecentTurns` turns verbatim.
+ * When `minCompactedUpToIndex` is set, all `toolResult` messages at
+ * `index < minCompactedUpToIndex` are always folded first so subsequent turns
+ * keep a byte-identical compacted prefix. Only when estimated tokens after
+ * folding that prefix still exceed `contextWindow * thresholdRatio` does the
+ * watermark advance to the current `keepFromIndex` in a single batch.
  */
-export function compactPiContext(
+export function compactPiContextWithWatermark(
   messages: readonly AgentMessage[],
   opts: CompactPiContextOptions,
-): AgentMessage[] {
+): CompactPiContextResult {
+  const rawMin = opts.minCompactedUpToIndex;
+  const minCompactedUpToIndex =
+    typeof rawMin === "number" && Number.isFinite(rawMin) && rawMin > 0
+      ? Math.min(messages.length, Math.floor(rawMin))
+      : 0;
+
   const contextWindow = opts.contextWindow;
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
-    return [...messages];
+    return {
+      messages: [...messages],
+      compactedUpToIndex: minCompactedUpToIndex,
+    };
   }
   const thresholdRatio =
     opts.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
@@ -766,8 +787,11 @@ export function compactPiContext(
   );
 
   const thresholdTokens = Math.floor(contextWindow * thresholdRatio);
-  if (estimatePiContextTokens(messages) <= thresholdTokens) {
-    return [...messages];
+  if (
+    minCompactedUpToIndex === 0 &&
+    estimatePiContextTokens(messages) <= thresholdTokens
+  ) {
+    return { messages: [...messages], compactedUpToIndex: 0 };
   }
 
   const assistantIndices: number[] = [];
@@ -784,8 +808,38 @@ export function compactPiContext(
     }
   }
 
+  const foldUpTo = (
+    input: readonly AgentMessage[],
+    upToIndex: number,
+  ): AgentMessage[] =>
+    input.map((msg, index) => {
+      if (index >= upToIndex || msg.role !== "toolResult") {
+        return msg;
+      }
+      return foldToolResultMessage(
+        msg,
+        toolCallsById.get(msg.toolCallId),
+        minFoldChars,
+      );
+    });
+
+  const prefixCompacted =
+    minCompactedUpToIndex > 0
+      ? foldUpTo(messages, minCompactedUpToIndex)
+      : [...messages];
+
+  if (estimatePiContextTokens(prefixCompacted) <= thresholdTokens) {
+    return {
+      messages: prefixCompacted,
+      compactedUpToIndex: minCompactedUpToIndex,
+    };
+  }
+
   if (assistantIndices.length <= keepRecentTurns) {
-    return [...messages];
+    return {
+      messages: prefixCompacted,
+      compactedUpToIndex: minCompactedUpToIndex,
+    };
   }
 
   const keepFromIndex =
@@ -793,17 +847,35 @@ export function compactPiContext(
       ? messages.length
       : (assistantIndices[assistantIndices.length - keepRecentTurns] ??
         messages.length);
+  const nextWatermark = Math.max(minCompactedUpToIndex, keepFromIndex);
+  if (nextWatermark <= minCompactedUpToIndex) {
+    return {
+      messages: prefixCompacted,
+      compactedUpToIndex: minCompactedUpToIndex,
+    };
+  }
 
-  return messages.map((msg, index) => {
-    if (index >= keepFromIndex || msg.role !== "toolResult") {
-      return msg;
-    }
-    return foldToolResultMessage(
-      msg,
-      toolCallsById.get(msg.toolCallId),
-      minFoldChars,
-    );
-  });
+  return {
+    messages: foldUpTo(prefixCompacted, nextWatermark),
+    compactedUpToIndex: nextWatermark,
+  };
+}
+
+/**
+ * Pure context compaction for Pi agent transcripts.
+ *
+ * When estimated context tokens exceed `contextWindow * thresholdRatio`
+ * (default 0.65), folds stale `toolResult` messages older than the most recent
+ * `keepRecentTurns` turns (default 3) into compact summaries while strictly
+ * preserving all `system` messages, all `user` messages (including the initial
+ * prompt / inline diff), all `assistant` messages, and everything in the last
+ * `keepRecentTurns` turns verbatim.
+ */
+export function compactPiContext(
+  messages: readonly AgentMessage[],
+  opts: CompactPiContextOptions,
+): AgentMessage[] {
+  return compactPiContextWithWatermark(messages, opts).messages;
 }
 
 function expandHomePath(filePath: string): string {
@@ -991,9 +1063,35 @@ function makeSyntheticErrorMessage(
   };
 }
 
-function isFallbackEligibleError(message: AssistantMessage): boolean {
+const TRANSIENT_TURN_ERROR_RE =
+  /\b(429|502|503|504|unavailable|service.?unavailable|overloaded|resource.?exhausted|bad.?gateway|gateway.?timeout|rate.?limit|econnreset|etimedout|socket hang up)\b|ServiceUnavailableError|Vertex_ai_betaException/i;
+
+export function isRetryableTurnError(message: AssistantMessage): boolean {
   if (message.stopReason !== "error") return false;
   if (isRetryableAssistantError(message)) return true;
+  const errText = message.errorMessage ?? "";
+  if (classifyHarnessError(errText) === "rate-limit") return true;
+  return TRANSIENT_TURN_ERROR_RE.test(errText);
+}
+
+function computeRetryDelayMs(
+  baseDelayMs: number,
+  maxDelayMs: number,
+  attempt: number,
+): number {
+  if (baseDelayMs <= 0 || maxDelayMs <= 0) return 0;
+  const rawDelayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+  if (rawDelayMs <= 0) return 0;
+  const jitterFactor = 0.8 + Math.random() * 0.4;
+  return Math.min(
+    maxDelayMs,
+    Math.max(1, Math.round(rawDelayMs * jitterFactor)),
+  );
+}
+
+function isFallbackEligibleError(message: AssistantMessage): boolean {
+  if (message.stopReason !== "error") return false;
+  if (isRetryableTurnError(message)) return true;
   const errText = message.errorMessage ?? "";
   const kind = classifyHarnessError(errText);
   if (kind === "quota" || kind === "rate-limit") return true;
@@ -1093,7 +1191,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         resolved: ResolvedPiModel,
       ): ResolvedPiModel => {
         if (
-          ctx.cacheKey !== undefined ||
           resolved.model.api !== "openai-completions" ||
           !resolved.customProvider
         ) {
@@ -1109,7 +1206,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             ...openaiModel,
             compat: {
               ...openaiModel.compat,
-              promptCacheKeyMode: "disabled",
+              promptCacheKeyMode:
+                ctx.cacheKey !== undefined ? "enabled" : "disabled",
             },
           },
         };
@@ -1182,6 +1280,14 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           `${current.resolved.model.provider}/${current.resolved.model.id}`
         );
       };
+      let lastReportedModel: string | undefined;
+      const reportResolvedModel = (): void => {
+        const active = getActiveTraceModel();
+        if (active === lastReportedModel) return;
+        lastReportedModel = active;
+        ctx.onResolvedModel?.(active);
+      };
+      reportResolvedModel();
 
       const emit = (event: HarnessTraceEvent): void => {
         if (!ctx.trace) return;
@@ -1249,6 +1355,17 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           candidates.map((c) => c.resolved),
           ctx.env,
         );
+
+      const sessionStartMs = Date.now();
+      let sessionTurns = 0;
+      let sessionInputTokens = 0;
+      let sessionOutputTokens = 0;
+      let sessionCacheReadTokens = 0;
+      let sessionCacheWriteTokens = 0;
+      let sessionReasoningTokens = 0;
+      let sessionTotalTokens = 0;
+      let sessionCostUsd = 0;
+      let compactedUpToIndex = 0;
 
       let turnCount = 0;
       let inWrapUpTurn = false;
@@ -1404,15 +1521,16 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               return;
             }
 
-            const transient = isRetryableAssistantError(attemptError);
+            const transient = isRetryableTurnError(attemptError);
             if (
               transient &&
               turnRetriesForModel < maxTurnRetries &&
               totalRetriesUsed < maxTotalRetries
             ) {
-              const delayMs = Math.min(
+              const delayMs = computeRetryDelayMs(
+                retryBaseDelayMs,
                 retryMaxDelayMs,
-                retryBaseDelayMs * 2 ** turnRetriesForModel,
+                turnRetriesForModel,
               );
               turnRetriesForModel += 1;
               totalRetriesUsed += 1;
@@ -1450,6 +1568,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               const previousModel = getActiveTraceModel();
               activeCandidateIndex += 1;
               turnRetriesForModel = 0;
+              reportResolvedModel();
               log.warn("switching pi harness to fallback model", {
                 from: previousModel,
                 to: getActiveTraceModel(),
@@ -1486,11 +1605,14 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         transformContext: async (messages) => {
           try {
             const activeModel = getActiveResolved().model;
-            return compactPiContext(messages, {
+            const compacted = compactPiContextWithWatermark(messages, {
               contextWindow: activeModel.contextWindow,
               thresholdRatio: compactionThresholdRatio,
               keepRecentTurns: compactionKeepRecentTurns,
+              minCompactedUpToIndex: compactedUpToIndex,
             });
+            compactedUpToIndex = compacted.compactedUpToIndex;
+            return compacted.messages;
           } catch (err) {
             log.warn("context compaction failed; keeping original messages", {
               error: err instanceof Error ? err.message : String(err),
@@ -1498,7 +1620,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             return messages;
           }
         },
-        prepareNextTurnWithContext: (turn) => {
+        prepareNextTurnWithContext: () => {
           if (
             tools.length > 0 &&
             maxTurns >= 2 &&
@@ -1511,10 +1633,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               maxTurns,
             });
             return {
-              context: {
-                ...turn.context,
-                tools: [],
-              },
               messages: [
                 {
                   role: "user",
@@ -1698,6 +1816,14 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 Date.now() - turnStartMs,
               );
               if (usageEvent) {
+                sessionTurns += usageEvent.turns ?? 1;
+                sessionInputTokens += usageEvent.inputTokens;
+                sessionOutputTokens += usageEvent.outputTokens;
+                sessionCacheReadTokens += usageEvent.cacheReadTokens;
+                sessionCacheWriteTokens += usageEvent.cacheWriteTokens;
+                sessionReasoningTokens += usageEvent.reasoningTokens ?? 0;
+                sessionTotalTokens += usageEvent.totalTokens;
+                sessionCostUsd += usageEvent.costUsd ?? 0;
                 emit(usageEvent);
               }
             }
@@ -1748,6 +1874,22 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         flushStreamingRedactors();
         clearTimers();
         unsubscribe();
+        if (sessionTurns > 0) {
+          log.info("pi session usage", {
+            model: getActiveTraceModel(),
+            turns: sessionTurns,
+            inputTokens: sessionInputTokens,
+            outputTokens: sessionOutputTokens,
+            cacheReadTokens: sessionCacheReadTokens,
+            cacheWriteTokens: sessionCacheWriteTokens,
+            ...(sessionReasoningTokens > 0
+              ? { reasoningTokens: sessionReasoningTokens }
+              : {}),
+            totalTokens: sessionTotalTokens,
+            durationMs: Math.max(0, Date.now() - sessionStartMs),
+            ...(sessionCostUsd > 0 ? { costUsd: sessionCostUsd } : {}),
+          });
+        }
       }
 
       if (timeoutError) {
@@ -1802,6 +1944,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         emitErrorOnce(msg);
         throw new HarnessError(msg, "unknown");
       }
+      reportResolvedModel();
       emit({ type: "done", text });
       return text;
     },

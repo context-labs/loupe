@@ -12,7 +12,12 @@ import type { Logger } from "@loupe/logger";
 
 import { renderBlastRadiusDrawer, type BlastRadiusDiagram } from "./diagram";
 import type { DiffFile } from "./diff";
-import { bodySimilarity } from "./ensemble";
+import {
+  bodySimilarity,
+  formatModelDisplay,
+  formatModelList,
+} from "./ensemble";
+export { formatModelDisplay, formatModelList } from "./ensemble";
 import {
   computeFindingFingerprint,
   findingFingerprintMarker,
@@ -1015,7 +1020,7 @@ export function normalizeFindingBody(body: string): string {
         "",
       )
       .replace(
-        /^\s*\S*\s*\*\*[a-z]+\*\*(?:\s*·\s*`[^`]+`)?(?:[ \t]*·[ \t]*(?:🤝[ \t]*\d+\/\d+|🔎(?:[ \t]*\d+\/\d+[ \t]*·)?[ \t]*verified))?\s*/i,
+        /^\s*\S*\s*\*\*[a-z]+\*\*(?:[ \t]*·[ \t]*`[^`]+`){0,2}(?:[ \t]*·[ \t]*(?:🤝[ \t]*\d+\/\d+(?:[ \t]*\([^\r\n)]+\))?|🔎(?:[ \t]*\d+\/\d+)?(?:[ \t]*\([^\r\n)]+\))?(?:[ \t]*·)?[ \t]*verified(?:[ \t]+by[ \t]+`[^`]+`)?))?(?:[ \t]*·[ \t]*verified[ \t]+by[ \t]+`[^`]+`)?\s*/i,
         "",
       )
       .replace(/^\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/gim, "")
@@ -1102,7 +1107,10 @@ function parseRootSeverityAndTitle(body: string): {
       /\n*\s*<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
       "",
     )
-    .replace(/\n*\s*<!-- loupe:(?:fid|fp):[0-9a-f]+ -->\s*/gi, "\n")
+    .replace(
+      /\n*\s*<!-- loupe:(?:fid:[0-9a-f]+|fp:[0-9a-f]+|model:[^\n]*?) -->\s*/gi,
+      "\n",
+    )
     .trim();
   const sevMap: Record<string, Severity> = {
     blocker: "blocker",
@@ -1213,7 +1221,10 @@ async function listLoupeFindingsByResolution(
           /\n\n<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
           "",
         )
-        .replace(/\n*\s*<!-- loupe:(?:fid|fp):[0-9a-f]+ -->\s*/gi, "")
+        .replace(
+          /\n*\s*<!-- loupe:(?:fid:[0-9a-f]+|fp:[0-9a-f]+|model:[^\n]*?) -->\s*/gi,
+          "",
+        )
         .trim();
       const replies: ThreadReply[] = [];
       for (const c of allComments.slice(1)) {
@@ -1940,9 +1951,91 @@ export type FormatInlineCommentOptions = {
   readonly fp?: string;
   /** Hidden deterministic finding-id marker placed right before the final sha tag for collision-proof URL matching. */
   readonly fid?: string;
+  /** Fallback model id used for single-model attribution when `finding.model` and `finding.consensus` are absent. */
+  readonly model?: string;
   readonly includeAiPrompt?: boolean;
   readonly formatFixCallout?: boolean;
 };
+
+export type ParsedFindingModelMeta = {
+  readonly models?: readonly string[];
+  readonly verifiedBy?: string;
+};
+
+function sanitizeModelMetaToken(token: string): string {
+  return token.replace(/[^a-zA-Z0-9._:@/+-]/g, "").replace(/--+/g, "-");
+}
+
+/** Encode flagged model(s) and optional verifier model for a hidden `loupe:model:` comment marker. */
+export function encodeModelMeta(
+  flaggedModels: readonly string[],
+  verifiedBy?: string,
+): string {
+  const cleanFlagged = formatModelList(flaggedModels)
+    .map(sanitizeModelMetaToken)
+    .filter(Boolean);
+  const cleanVerified = verifiedBy
+    ? sanitizeModelMetaToken(formatModelDisplay(verifiedBy))
+    : "";
+  const parts: string[] = [];
+  if (cleanFlagged.length > 0) {
+    parts.push(`flagged=${cleanFlagged.join(",")}`);
+  }
+  if (cleanVerified) {
+    parts.push(`verified=${cleanVerified}`);
+  }
+  return parts.join(";");
+}
+
+/** Build a hidden `<!-- loupe:model:... -->` marker when at least one model is known. */
+export function findingModelMarker(
+  flaggedModels: readonly string[],
+  verifiedBy?: string,
+): string | undefined {
+  const payload = encodeModelMeta(flaggedModels, verifiedBy);
+  return payload ? `<!-- loupe:model:${payload} -->` : undefined;
+}
+
+/** Parse the last authentic `<!-- loupe:model:... -->` marker from an inline comment body. */
+export function parseFindingModelMarker(
+  body: string,
+): ParsedFindingModelMeta | undefined {
+  const re = /<!--\s*loupe:model:([a-zA-Z0-9._:@/+,;=-]+)\s*-->/g;
+  let match: RegExpExecArray | null;
+  let lastPayload: string | undefined;
+  while ((match = re.exec(body)) !== null) {
+    lastPayload = match[1];
+  }
+  if (!lastPayload) return undefined;
+
+  let models: string[] | undefined;
+  let verifiedBy: string | undefined;
+  for (const part of lastPayload.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    const val = part.slice(eq + 1).trim();
+    if (!val) continue;
+    if (key === "flagged") {
+      const seen = new Set<string>();
+      const list: string[] = [];
+      for (const raw of val.split(",")) {
+        const cleaned = raw.trim();
+        if (!cleaned || seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        list.push(cleaned);
+      }
+      if (list.length > 0) models = list;
+    } else if (key === "verified") {
+      verifiedBy = val;
+    }
+  }
+  if (!models && !verifiedBy) return undefined;
+  return {
+    ...(models ? { models } : {}),
+    ...(verifiedBy ? { verifiedBy } : {}),
+  };
+}
 
 /** Deterministic hidden finding-id marker used to match posted review comments even when GitHub returns `line: null`. */
 export function findingIdMarker(
@@ -1979,20 +2072,61 @@ function promoteTrailingFixToTipAlert(body: string): string {
   return updated.join("\n\n");
 }
 
+export type FormatConsensusBadgeOptions = {
+  readonly verifiedBy?: string;
+  readonly compact?: boolean;
+};
+
 /** Format an ensemble consensus badge for inline subtitles and summary tables. */
 export function formatConsensusBadge(
   consensus: FindingConsensus | undefined,
+  opts?: FormatConsensusBadgeOptions,
 ): string | undefined {
   if (!consensus) return undefined;
   const agreed = consensus.agreedModels.length;
   const total = consensus.panelModels.length;
+  const models = formatModelList(consensus.agreedModels);
+  const compact = opts?.compact === true;
+  const cleanVerifier = opts?.verifiedBy
+    ? formatModelDisplay(opts.verifiedBy)
+    : "";
+
+  if (compact) {
+    if (consensus.verifiedMinority === true) {
+      if (total >= 2 && agreed > 0) {
+        return models.length > 0
+          ? `🔎 ${agreed}/${total} (${models.join(", ")})`
+          : `🔎 ${agreed}/${total} · verified`;
+      }
+      return "🔎 verified";
+    }
+    if (agreed >= 2 && total >= 2) {
+      return `🤝 ${agreed}/${total}`;
+    }
+    return undefined;
+  }
+
+  const modelsFormatted =
+    models.length > 0 ? models.map((m) => `\`${m}\``).join(", ") : "";
+  const verifiedText = cleanVerifier
+    ? `verified by \`${cleanVerifier}\``
+    : "verified";
+
   if (consensus.verifiedMinority === true) {
-    return total >= 2 && agreed > 0
-      ? `🔎 ${agreed}/${total} · verified`
-      : "🔎 verified";
+    if (total >= 2 && agreed > 0) {
+      return modelsFormatted
+        ? `🔎 ${agreed}/${total} (${modelsFormatted}) · ${verifiedText}`
+        : `🔎 ${agreed}/${total} · ${verifiedText}`;
+    }
+    return modelsFormatted
+      ? `🔎 (${modelsFormatted}) · ${verifiedText}`
+      : `🔎 ${verifiedText}`;
   }
   if (agreed >= 2 && total >= 2) {
-    return `🤝 ${agreed}/${total}`;
+    const base = modelsFormatted
+      ? `🤝 ${agreed}/${total} (${modelsFormatted})`
+      : `🤝 ${agreed}/${total}`;
+    return cleanVerifier ? `${base} · ${verifiedText}` : base;
   }
   return undefined;
 }
@@ -2007,8 +2141,34 @@ export function formatInlineComment(
   const emoji = SEV_EMOJI[finding.severity];
   const label = SEV_LABEL[finding.severity];
   const reviewerChip = reviewerName ? ` · \`${reviewerName}\`` : "";
-  const consensusBadge = formatConsensusBadge(finding.consensus);
-  const consensusChip = consensusBadge ? ` · ${consensusBadge}` : "";
+  const consensusBadge = formatConsensusBadge(finding.consensus, {
+    ...(finding.verifiedBy !== undefined
+      ? { verifiedBy: finding.verifiedBy }
+      : {}),
+  });
+  const singleModel = finding.model ?? opts?.model;
+  let consensusChip = "";
+  if (consensusBadge) {
+    consensusChip = ` · ${consensusBadge}`;
+  } else {
+    const attrParts: string[] = [];
+    const cleanSingleModel = singleModel ? formatModelDisplay(singleModel) : "";
+    if (cleanSingleModel) attrParts.push(`\`${cleanSingleModel}\``);
+    const cleanVerifier = finding.verifiedBy
+      ? formatModelDisplay(finding.verifiedBy)
+      : "";
+    if (cleanVerifier) attrParts.push(`verified by \`${cleanVerifier}\``);
+    if (attrParts.length > 0) {
+      consensusChip = ` · ${attrParts.join(" · ")}`;
+    }
+  }
+  const flaggedModels =
+    finding.consensus && finding.consensus.agreedModels.length > 0
+      ? finding.consensus.agreedModels
+      : singleModel
+        ? [singleModel]
+        : [];
+  const modelMarker = findingModelMarker(flaggedModels, finding.verifiedBy);
   const rawBody = finding.body.trim();
 
   let renderedBody = rawBody;
@@ -2076,7 +2236,8 @@ export function formatInlineComment(
   const fpLine = opts?.fp
     ? `${opts.fp.startsWith("<!--") ? opts.fp : findingFingerprintMarker(opts.fp)}\n`
     : "";
-  const footer = `\n\n${fpLine}${opts?.fid ? `${opts.fid}\n` : ""}${tag}`;
+  const modelLine = modelMarker ? `${modelMarker}\n` : "";
+  const footer = `\n\n${fpLine}${modelLine}${opts?.fid ? `${opts.fid}\n` : ""}${tag}`;
 
   const assembleWithHeader = (
     headerPart: string,
@@ -2213,6 +2374,16 @@ export type ReviewDiagnostics = {
   readonly degradedLegs: readonly string[];
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
   readonly durationMs?: number;
+  /** Primary model id for single-model reviews. */
+  readonly model?: string;
+  /** Primary harness name for single-model reviews. */
+  readonly harness?: string;
+  /** Panel model/voter ids for ensemble reviews. */
+  readonly panelModels?: readonly string[];
+  /** Verifier model id when cross-model verification ran. */
+  readonly verifyModel?: string;
+  /** Verifier harness name when cross-model verification ran. */
+  readonly verifyHarness?: string;
   /** Optional token and cache usage metadata for Run details. */
   readonly usage?: {
     readonly inputTokens?: number;
@@ -2311,17 +2482,51 @@ function filteredDiagnosticItems(d: ReviewDiagnostics): string[] {
   return items;
 }
 
+function formatDiagnosticsModelSummary(
+  d: ReviewDiagnostics,
+): string | undefined {
+  let primary = "";
+  if (d.panelModels && d.panelModels.length > 0) {
+    const models = formatModelList(d.panelModels);
+    if (models.length >= 2) {
+      primary = models.map((m) => `\`${m}\``).join(" + ");
+    } else if (models.length === 1 && models[0]) {
+      primary = d.harness
+        ? `\`${models[0]}\` (\`${d.harness}\`)`
+        : `\`${models[0]}\``;
+    }
+  } else if (d.model) {
+    const m = formatModelDisplay(d.model);
+    if (m) {
+      primary = d.harness ? `\`${m}\` (\`${d.harness}\`)` : `\`${m}\``;
+    }
+  }
+  if (!primary) return undefined;
+  if (d.verifyModel && d.verify !== "skipped") {
+    const verifier = formatModelDisplay(d.verifyModel);
+    if (verifier) {
+      return `${primary} · verifier: \`${verifier}\``;
+    }
+  }
+  return primary;
+}
+
 function renderDiagnostics(
   d: ReviewDiagnostics,
   checked: readonly string[] = [],
 ): string {
-  const rows = [
+  const rows: string[] = [];
+  const modelSummary = formatDiagnosticsModelSummary(d);
+  if (modelSummary) {
+    rows.push(`- **Model:** ${modelSummary}`);
+  }
+  rows.push(
     `- **Mode:** ${
       d.mode === "fallback" ? "headless fallback (agentic run failed)" : d.mode
     }`,
     `- **Verification:** ${d.verify}${d.typeCheck === "ran" ? " (+ type-check ground truth)" : ""}`,
     `- **Scope:** ${d.incremental}${d.incremental === "unknown" ? " (history lookup failed; prior comments kept)" : ""}`,
-  ];
+  );
   const filtered = filteredDiagnosticItems(d);
   if (filtered.length > 0) {
     rows.push(`- **Filtered:** ${filtered.join(", ")}`);
@@ -2337,8 +2542,9 @@ function renderDiagnostics(
   }
   // Only surface an ensemble row when a leg was actually lost.
   if (d.degradedLegs.length > 0) {
+    const cleanDegraded = formatModelList(d.degradedLegs);
     rows.push(
-      `- **Ensemble:** ⚠️ degraded (${d.degradedLegs.length} model(s) failed and dropped: ${d.degradedLegs.join(", ")})`,
+      `- **Ensemble:** ⚠️ degraded (${d.degradedLegs.length} model(s) failed and dropped: ${cleanDegraded.join(", ")})`,
     );
   }
   const metrics = formatRunMetrics(d);
@@ -2369,6 +2575,8 @@ function renderCompactMetaLine(
 ): string {
   const bits: string[] = [];
   if (d) {
+    const modelSummary = formatDiagnosticsModelSummary(d);
+    if (modelSummary) bits.push(`Model: ${modelSummary}`);
     bits.push(`Mode: ${d.mode === "fallback" ? "headless fallback" : d.mode}`);
     bits.push(
       `Verification: ${d.verify}${d.typeCheck === "ran" ? " (+ type-check)" : ""}`,
@@ -2639,7 +2847,10 @@ function renderFindingsTable(
     );
     const title = f.title?.trim() || findingLead(f.body);
     const chips: string[] = [];
-    const consensusBadge = formatConsensusBadge(f.consensus);
+    const consensusBadge = formatConsensusBadge(f.consensus, {
+      ...(f.verifiedBy !== undefined ? { verifiedBy: f.verifiedBy } : {}),
+      compact: true,
+    });
     if (consensusBadge) chips.push(`\`${consensusBadge}\``);
     if (f.suggestion !== undefined) chips.push("`suggestion`");
     if (f.proof !== undefined) chips.push("`verified repro`");
@@ -2671,6 +2882,8 @@ export type SummaryFindingRow = {
   readonly hasProof?: boolean;
   readonly bodyBrief?: string;
   readonly consensus?: FindingConsensus;
+  readonly model?: string;
+  readonly verifiedBy?: string;
 };
 
 /** Structured row metadata stored inside each combined-summary section. */
@@ -2692,6 +2905,9 @@ export type CombinedSummaryRow = {
   readonly notRun?: boolean;
   readonly running?: boolean;
   readonly clean?: boolean;
+  readonly model?: string;
+  readonly panelModels?: readonly string[];
+  readonly verifyModel?: string;
   readonly findings?: readonly SummaryFindingRow[];
 };
 
@@ -2714,6 +2930,8 @@ const summaryFindingRowSchema = z.object({
   hasProof: z.boolean().optional(),
   bodyBrief: z.string().optional(),
   consensus: findingConsensusSchema.optional(),
+  model: z.string().optional(),
+  verifiedBy: z.string().optional(),
 });
 
 const summaryRowSchema = z.object({
@@ -2734,6 +2952,9 @@ const summaryRowSchema = z.object({
   notRun: z.boolean().optional(),
   running: z.boolean().optional(),
   clean: z.boolean().optional(),
+  model: z.string().optional(),
+  panelModels: z.array(z.string()).optional(),
+  verifyModel: z.string().optional(),
   findings: z.array(summaryFindingRowSchema).optional(),
 });
 
@@ -3034,7 +3255,10 @@ function renderTriageCockpit(
     const cleanTitle = escapeTableCell(f.title);
     const titleLink = f.url ? `[${cleanTitle}](${f.url})` : cleanTitle;
     const chips: string[] = [];
-    const consensusBadge = formatConsensusBadge(f.consensus);
+    const consensusBadge = formatConsensusBadge(f.consensus, {
+      ...(f.verifiedBy !== undefined ? { verifiedBy: f.verifiedBy } : {}),
+      compact: true,
+    });
     if (consensusBadge) chips.push(`\`${consensusBadge}\``);
     if (f.hasSuggestion) chips.push("`suggestion`");
     if (f.hasProof) chips.push("`verified repro`");
@@ -3066,6 +3290,7 @@ function renderConcernAlert(
     readonly severity: Severity;
     readonly title: string;
     readonly detail: string;
+    readonly model?: string;
   },
   opts?: {
     readonly ref: PullRef;
@@ -3092,7 +3317,26 @@ function renderConcernAlert(
     .split(/\r?\n/)
     .map((line) => (line.trim().length > 0 ? `> ${line}` : ">"))
     .join("\n");
-  return `> [!${alertType}]\n> ${SEV_EMOJI[concern.severity]} **${concern.title.trim()}**\n>\n${quotedDetail}`;
+  const modelLabel = concern.model ? formatModelDisplay(concern.model) : "";
+  const modelSuffix = modelLabel ? ` (\`${modelLabel}\`)` : "";
+  return `> [!${alertType}]\n> ${SEV_EMOJI[concern.severity]} **${concern.title.trim()}**${modelSuffix}\n>\n${quotedDetail}`;
+}
+
+function formatOverviewModelCell(row: CombinedSummaryRow): string {
+  if (row.panelModels && row.panelModels.length > 0) {
+    const models = formatModelList(row.panelModels);
+    if (models.length >= 2) {
+      return models.map((m) => `\`${escapeTableCell(m)}\``).join(" + ");
+    }
+    if (models.length === 1 && models[0]) {
+      return `\`${escapeTableCell(models[0])}\``;
+    }
+  }
+  if (row.model) {
+    const m = formatModelDisplay(row.model);
+    if (m) return `\`${escapeTableCell(m)}\``;
+  }
+  return "-";
 }
 
 /** Render the top-level overview table for a combined summary comment. */
@@ -3111,13 +3355,18 @@ export function renderOverviewTable(
     )
     .map(({ entry }) => entry);
 
+  const showModel = sorted.some((e) =>
+    Boolean((e.row.panelModels && e.row.panelModels.length > 0) || e.row.model),
+  );
   const distinctShas = new Set(
     sorted.map((e) => e.row.sha).filter((s): s is string => Boolean(s)),
   );
   const showCommit = distinctShas.size > 1;
   const showSummary = sorted.some((e) => Boolean(e.row.takeaway?.trim()));
 
-  const headers = ["Reviewer", "Verdict", "Scope"];
+  const headers = showModel
+    ? ["Reviewer", "Model", "Verdict", "Scope"]
+    : ["Reviewer", "Verdict", "Scope"];
   if (showCommit) headers.push("Commit");
   if (showSummary) headers.push("Summary");
 
@@ -3131,11 +3380,18 @@ export function renderOverviewTable(
       unchanged && !row.verdict.includes("(unchanged)")
         ? `${row.verdict} _(unchanged)_`
         : row.verdict;
-    const cells = [
-      `**${escapeTableCell(reviewer)}**`,
-      escapeTableCell(verdict),
-      escapeTableCell(row.scope),
-    ];
+    const cells = showModel
+      ? [
+          `**${escapeTableCell(reviewer)}**`,
+          formatOverviewModelCell(row),
+          escapeTableCell(verdict),
+          escapeTableCell(row.scope),
+        ]
+      : [
+          `**${escapeTableCell(reviewer)}**`,
+          escapeTableCell(verdict),
+          escapeTableCell(row.scope),
+        ];
     if (showCommit) {
       const shortSha = row.sha?.slice(0, 7);
       const commitUrl =
@@ -3718,11 +3974,21 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     )
     .map(({ finding }) => finding);
 
+  const singleFallbackModel =
+    diagnostics?.model &&
+    !(diagnostics.panelModels && diagnostics.panelModels.length >= 2)
+      ? diagnostics.model
+      : undefined;
   const persistedFindings: SummaryFindingRow[] = sortedInline
     .slice(0, MAX_PERSISTED_FINDINGS_PER_ROW)
     .map((f) => {
       const threadUrl = inlineUrls.get(f);
       const brief = truncateCleanly(findingLead(f.body), 160);
+      const rawModel = f.model ?? singleFallbackModel;
+      const cleanFindingModel = rawModel ? formatModelDisplay(rawModel) : "";
+      const cleanVerifier = f.verifiedBy
+        ? formatModelDisplay(f.verifiedBy)
+        : "";
       return {
         severity: f.severity,
         path: f.path,
@@ -3735,6 +4001,8 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         ...(f.proof !== undefined ? { hasProof: true } : {}),
         ...(brief ? { bodyBrief: brief } : {}),
         ...(f.consensus !== undefined ? { consensus: f.consensus } : {}),
+        ...(cleanFindingModel ? { model: cleanFindingModel } : {}),
+        ...(cleanVerifier ? { verifiedBy: cleanVerifier } : {}),
       };
     });
   const batchableSuggestions = countBatchableSuggestions(inline);
@@ -3754,6 +4022,18 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     !review.diagram &&
     !/<\/?details\b/i.test(review.summary);
 
+  const cleanRowModel = diagnostics?.model
+    ? formatModelDisplay(diagnostics.model)
+    : undefined;
+  const cleanRowPanelModels =
+    diagnostics?.panelModels && diagnostics.panelModels.length > 0
+      ? formatModelList(diagnostics.panelModels)
+      : undefined;
+  const cleanRowVerifyModel =
+    diagnostics?.verifyModel && diagnostics.verify !== "skipped"
+      ? formatModelDisplay(diagnostics.verifyModel)
+      : undefined;
+
   const rowMarker = encodeSummaryRow({
     verdict,
     scope,
@@ -3770,6 +4050,11 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     nits: counts.nits,
     ...(degraded ? { degraded: true } : {}),
     clean: isCleanCollapsible,
+    ...(cleanRowModel ? { model: cleanRowModel } : {}),
+    ...(cleanRowPanelModels && cleanRowPanelModels.length > 0
+      ? { panelModels: cleanRowPanelModels }
+      : {}),
+    ...(cleanRowVerifyModel ? { verifyModel: cleanRowVerifyModel } : {}),
     ...(persistedFindings.length > 0 ? { findings: persistedFindings } : {}),
   });
 
@@ -3793,10 +4078,16 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     return inner.join("\n\n");
   }
 
+  const standaloneModelSummary = diagnostics
+    ? formatDiagnosticsModelSummary(diagnostics)
+    : undefined;
+  const standaloneSub = standaloneModelSummary
+    ? `${scope} · ${standaloneModelSummary}`
+    : scope;
   const parts: string[] = [
     combined
       ? `### ${reviewerName} · ${stats}`
-      : `## 🔍 ${title} · ${verdict}\n\n<sub>${scope}</sub>`,
+      : `## 🔍 ${title} · ${verdict}\n\n<sub>${standaloneSub}</sub>`,
   ];
   if (!combined) {
     const singleBanner = renderSummaryAlertBanner({
@@ -3891,7 +4182,9 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
           );
           const unanchored = f.line === undefined ? " _unanchored_" : "";
           const noteTitle = f.title ? ` · **${f.title}**` : "";
-          return `${SEV_EMOJI[f.severity]} **${SEV_LABEL[f.severity]}** · ${link}${unanchored}${noteTitle}\n\n${f.body.trim()}`;
+          const noteModelLabel = f.model ? formatModelDisplay(f.model) : "";
+          const noteModel = noteModelLabel ? ` · \`${noteModelLabel}\`` : "";
+          return `${SEV_EMOJI[f.severity]} **${SEV_LABEL[f.severity]}** · ${link}${unanchored}${noteTitle}${noteModel}\n\n${f.body.trim()}`;
         })
         .join("\n\n---\n\n")}\n\n</details>`,
     );
@@ -4504,6 +4797,12 @@ export async function postReview(
   const keptFindings = new Set<Finding>();
   let requestedChanges = false;
 
+  const fallbackInlineModel =
+    opts.diagnostics?.model &&
+    !(opts.diagnostics.panelModels && opts.diagnostics.panelModels.length >= 2)
+      ? opts.diagnostics.model
+      : undefined;
+
   // Apply in-place updates for kept open threads on genuine upgrades (severity
   // escalation, new committable suggestion, or new verified repro proof).
   if (reconciliation) {
@@ -4536,6 +4835,7 @@ export async function postReview(
             knownPaths,
             ...(fp ? { fp: findingFingerprintMarker(fp) } : {}),
             fid,
+            ...(fallbackInlineModel ? { model: fallbackInlineModel } : {}),
             includeAiPrompt: true,
             formatFixCallout: true,
           },
@@ -4587,6 +4887,7 @@ export async function postReview(
         knownPaths,
         ...(fp ? { fp: findingFingerprintMarker(fp) } : {}),
         fid,
+        ...(fallbackInlineModel ? { model: fallbackInlineModel } : {}),
         includeAiPrompt: true,
         formatFixCallout: true,
       });

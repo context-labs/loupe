@@ -85,6 +85,94 @@ export function modelFamily(raw: string): string {
   return slash > 0 ? base.slice(0, slash) : base;
 }
 
+function splitModelVoterSuffix(raw: string): {
+  readonly base: string;
+  readonly suffix: string;
+} {
+  const trimmed = raw.trim();
+  const atIdx = trimmed.indexOf("@");
+  if (atIdx > 0) {
+    return {
+      base: trimmed.slice(0, atIdx),
+      suffix: trimmed.slice(atIdx),
+    };
+  }
+  return { base: trimmed, suffix: "" };
+}
+
+/**
+ * Format a raw model or voter id for human display in PR comments and tables.
+ * Strips `@harness` suffixes, leading gateway prefixes before `:` (e.g.
+ * `litellm:`, `inference:`), and vendor prefixes before `/` (e.g. `google/`,
+ * `moonshotai/`). Never exposes raw gateway names.
+ */
+export function formatModelDisplay(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed) return "";
+  let id = splitModelVoterSuffix(trimmed).base.trim();
+  if (!id) return "";
+  // Strip leading gateway/provider prefix before `:` (only when `:` precedes any `/`).
+  const colonIdx = id.indexOf(":");
+  const firstSlashIdx = id.indexOf("/");
+  if (
+    colonIdx > 0 &&
+    (firstSlashIdx < 0 || colonIdx < firstSlashIdx) &&
+    colonIdx < id.length - 1
+  ) {
+    id = id.slice(colonIdx + 1);
+  }
+  // Strip vendor/gateway path prefix before the final `/`.
+  const lastSlashIdx = id.lastIndexOf("/");
+  if (lastSlashIdx >= 0 && lastSlashIdx < id.length - 1) {
+    id = id.slice(lastSlashIdx + 1);
+  }
+  return id.trim() || trimmed;
+}
+
+/**
+ * Format a list of model or voter ids for display. Strips `@harness` suffixes
+ * unless two distinct voter ids in the same list collapse to the same short
+ * model name, and deduplicates exact duplicates while preserving order.
+ */
+export function formatModelList(models: readonly string[]): string[] {
+  const parsed: Array<{
+    readonly short: string;
+    readonly shortKey: string;
+    readonly suffix: string;
+    readonly suffixKey: string;
+  }> = [];
+  const suffixesByShort = new Map<string, Set<string>>();
+  for (const raw of models) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const short = formatModelDisplay(trimmed);
+    if (!short) continue;
+    const shortKey = short.toLowerCase();
+    const { suffix } = splitModelVoterSuffix(trimmed);
+    const suffixKey = suffix.toLowerCase();
+    parsed.push({ short, shortKey, suffix, suffixKey });
+    let set = suffixesByShort.get(shortKey);
+    if (!set) {
+      set = new Set<string>();
+      suffixesByShort.set(shortKey, set);
+    }
+    set.add(suffixKey);
+  }
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parsed) {
+    const needsSuffix = (suffixesByShort.get(item.shortKey)?.size ?? 0) > 1;
+    const display =
+      needsSuffix && item.suffix ? `${item.short}${item.suffix}` : item.short;
+    const dedupeKey = display.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(display);
+  }
+  return out;
+}
+
 export type EnsemblePanelMember =
   | string
   | {
@@ -386,6 +474,9 @@ export function mergeEnsemble(
     }
   }
 
+  const hasExplicitModels =
+    isEnsembleLegFindingsArray(perModel) ||
+    (options?.panelModels !== undefined && options.panelModels.length > 0);
   const confirmed: Finding[] = [];
   const uncertain: Finding[] = [];
   for (const c of clusters) {
@@ -403,7 +494,17 @@ export function mergeEnsemble(
       agreement:
         panelModels.length > 0 ? agreedModels.length / panelModels.length : 0,
     };
-    const withConsensus: Finding = { ...chosen, consensus };
+    const resolvedModel =
+      chosen.model ??
+      (hasExplicitModels
+        ? c.rep.voterId ||
+          (agreedModels.length === 1 ? agreedModels[0] : undefined)
+        : undefined);
+    const withConsensus: Finding = {
+      ...chosen,
+      consensus,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+    };
     (c.models.size >= effectiveThreshold ? confirmed : uncertain).push(
       withConsensus,
     );
@@ -415,22 +516,90 @@ function selectClusterRepresentative(
   rep: Finding,
   members: readonly Finding[],
 ): Finding {
-  if (rep.suggestion !== undefined) return rep;
-  // Adopt a validated suggestion from an agreeing member on the exact same
-  // end line (and compatible startLine) so a longer prose body without a
-  // suggestion does not drop another model's valid committable fix.
-  let donor: Finding | undefined;
-  for (const m of members) {
-    if (m.suggestion === undefined) continue;
-    if (m.line !== rep.line) continue;
-    if (rep.startLine !== undefined && m.startLine !== rep.startLine) continue;
-    if (!donor || isStronger(m, donor)) donor = m;
+  let suggestion = rep.suggestion;
+  let startLine = rep.startLine;
+  if (suggestion === undefined) {
+    // Adopt a validated suggestion from an agreeing member on the exact same
+    // path and end line (and compatible startLine) so a longer prose body
+    // without a suggestion does not drop another model's valid committable fix.
+    let suggestionDonor: Finding | undefined;
+    for (const m of members) {
+      if (m.suggestion === undefined) continue;
+      if (m.path !== rep.path || m.line !== rep.line) continue;
+      if (rep.startLine !== undefined && m.startLine !== rep.startLine) {
+        continue;
+      }
+      if (!suggestionDonor || isStronger(m, suggestionDonor)) {
+        suggestionDonor = m;
+      }
+    }
+    if (suggestionDonor) {
+      suggestion = suggestionDonor.suggestion;
+      if (suggestionDonor.startLine !== undefined) {
+        startLine = suggestionDonor.startLine;
+      }
+    }
   }
-  if (!donor) return rep;
+
+  let proof = rep.proof;
+  if (proof === undefined) {
+    let proofDonor: Finding | undefined;
+    for (const m of members) {
+      if (m.proof === undefined) continue;
+      if (!proofDonor || isStronger(m, proofDonor)) {
+        proofDonor = m;
+      }
+    }
+    if (proofDonor) {
+      proof = proofDonor.proof;
+    }
+  }
+
+  let verifiedBy = rep.verifiedBy;
+  if (verifiedBy === undefined) {
+    let verifiedDonor: Finding | undefined;
+    for (const m of members) {
+      if (m.verifiedBy === undefined) continue;
+      if (!verifiedDonor || isStronger(m, verifiedDonor)) {
+        verifiedDonor = m;
+      }
+    }
+    if (verifiedDonor) {
+      verifiedBy = verifiedDonor.verifiedBy;
+    }
+  }
+
+  let model = rep.model;
+  if (model === undefined) {
+    let modelDonor: Finding | undefined;
+    for (const m of members) {
+      if (m.model === undefined) continue;
+      if (!modelDonor || isStronger(m, modelDonor)) {
+        modelDonor = m;
+      }
+    }
+    if (modelDonor) {
+      model = modelDonor.model;
+    }
+  }
+
+  if (
+    suggestion === rep.suggestion &&
+    startLine === rep.startLine &&
+    proof === rep.proof &&
+    verifiedBy === rep.verifiedBy &&
+    model === rep.model
+  ) {
+    return rep;
+  }
+
   return {
     ...rep,
-    ...(donor.startLine !== undefined ? { startLine: donor.startLine } : {}),
-    suggestion: donor.suggestion,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(suggestion !== undefined ? { suggestion } : {}),
+    ...(proof !== undefined ? { proof } : {}),
+    ...(verifiedBy !== undefined ? { verifiedBy } : {}),
+    ...(model !== undefined ? { model } : {}),
   };
 }
 
@@ -923,18 +1092,55 @@ export function planStreamingDedup(
       continue;
     }
     suppressed++;
-    if (
-      match.commentId !== undefined &&
-      SEV_RANK[finding.severity] > SEV_RANK[match.finding.severity]
-    ) {
-      upgrades.push({
-        existing: match,
-        upgraded: finding,
-        reviewer: candidateReviewer,
-        upgradedToBlocker:
-          finding.severity === "blocker" &&
-          match.finding.severity !== "blocker",
-      });
+    if (match.commentId !== undefined) {
+      const mergedConsensus = mergeConsensus([match.finding, finding]);
+      if (SEV_RANK[finding.severity] > SEV_RANK[match.finding.severity]) {
+        const merged = selectClusterRepresentative(finding, [
+          finding,
+          match.finding,
+        ]);
+        const upgraded: Finding =
+          mergedConsensus !== undefined
+            ? { ...merged, consensus: mergedConsensus }
+            : merged;
+        upgrades.push({
+          existing: match,
+          upgraded,
+          reviewer: candidateReviewer,
+          upgradedToBlocker:
+            finding.severity === "blocker" &&
+            match.finding.severity !== "blocker",
+        });
+      } else {
+        const consensusGrew =
+          mergedConsensus !== undefined &&
+          (match.finding.consensus === undefined ||
+            mergedConsensus.agreedModels.length >
+              match.finding.consensus.agreedModels.length ||
+            mergedConsensus.panelModels.length >
+              match.finding.consensus.panelModels.length);
+        const gainedVerifier =
+          match.finding.verifiedBy === undefined &&
+          finding.verifiedBy !== undefined;
+        const gainedProof =
+          match.finding.proof === undefined && finding.proof !== undefined;
+        if (consensusGrew || gainedVerifier || gainedProof) {
+          const merged = selectClusterRepresentative(match.finding, [
+            match.finding,
+            finding,
+          ]);
+          const upgraded: Finding =
+            mergedConsensus !== undefined
+              ? { ...merged, consensus: mergedConsensus }
+              : merged;
+          upgrades.push({
+            existing: match,
+            upgraded,
+            reviewer: match.reviewer,
+            upgradedToBlocker: false,
+          });
+        }
+      }
     }
   }
 

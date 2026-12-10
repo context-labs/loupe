@@ -60,6 +60,7 @@ const mockProduce = vi.fn(async (input: RunInput): Promise<ProducedReview> => {
     offDiff: 0,
     salvagedFindings: 0,
     degradedLegs: [],
+    ...(diagnosticsScript[name] ?? {}),
   };
   return {
     reviewerName: name,
@@ -202,7 +203,7 @@ vi.mock("@loupe/core", () => ({
 }));
 
 // Imported after the mocks so runReviews calls our stubs.
-const { runReviews, renderCombinedSummary } =
+const { runReviews, renderCombinedSummary, renderProgressiveCombinedSummary } =
   await import("../src/orchestrate");
 
 const f = (
@@ -215,6 +216,7 @@ const f = (
 // Findings each reviewer produces. backend-critical and tests raise the same
 // claim (same file, within 3 lines, different wording) — the issue's pattern.
 let findingsScript: Record<string, Finding[]> = {};
+let diagnosticsScript: Record<string, Partial<ReviewDiagnostics>> = {};
 
 function baseConfig(
   configPath: string | undefined,
@@ -667,6 +669,8 @@ describe("runReviews streamingPublication mode", () => {
     expect(timeline).not.toContain("produce:done:tests");
     expect(summaryCalls[0]).toContain("⏳ Running");
     expect(summaryCalls[0]).toContain("**tests**");
+    expect(summaryCalls[0]).toContain("| Reviewer | Model | Verdict | Scope |");
+    expect(summaryCalls[0]).toContain("`kimi-k3.1-pro`");
 
     releaseSlow();
     const outcomes = await runPromise;
@@ -1410,5 +1414,278 @@ describe("renderCombinedSummary", () => {
     expect(body).toContain("Not run (no files in scope): `zdr`");
     expect(body).toContain("<!-- loupe:stub:not-run -->");
     expect(body).not.toContain("## zdr");
+  });
+
+  it("preserves model, panelModels, and verifyModel across failed, skipped, fallback, and legacy summary rows", () => {
+    const sha = "c".repeat(40);
+    const body = renderCombinedSummary([
+      {
+        name: "failed-ensemble",
+        ok: false,
+        error: "timeout",
+        panelModels: ["moonshotai/kimi-k3.1-pro", "google/gemini-4-neon"],
+        verifyModel: "anthropic/claude-opus-4-6",
+      },
+      {
+        name: "skipped-single",
+        ok: true,
+        result: {
+          ...skipped("skipped-single", "head-moved").result,
+          diagnostics: {
+            ...clean("skipped-single").result.diagnostics,
+            model: "litellm:google/gemini-4-neon",
+            verify: "passed",
+            verifyModel: "anthropic/claude-opus-4-6",
+          },
+        },
+      },
+      {
+        name: "fallback-clean",
+        ok: true,
+        result: {
+          ...clean("fallback-clean").result,
+          reviewedHeadSha: sha,
+          summaryBody: "### fallback-clean\n\nAll good.",
+          diagnostics: {
+            ...clean("fallback-clean").result.diagnostics,
+            model: "moonshotai/kimi-k3.1-pro",
+          },
+        },
+      },
+      {
+        name: "legacy-row",
+        ok: true,
+        result: {
+          ...clean("legacy-row").result,
+          reviewedHeadSha: sha,
+          summaryBody: `#### **legacy-row** · 2 files\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"2 files","takeaway":"Clean.","sha":"${sha}","clean":true} -->`,
+          diagnostics: {
+            ...clean("legacy-row").result.diagnostics,
+            panelModels: ["moonshotai/kimi-k3.1-pro", "google/gemini-4-neon"],
+            verify: "passed",
+            verifyModel: "anthropic/claude-opus-4-6",
+          },
+        },
+      },
+    ]);
+
+    expect(body).toContain("| Reviewer | Model | Verdict | Scope |");
+    expect(body).toContain(
+      "| **failed-ensemble** | `kimi-k3.1-pro` + `gemini-4-neon` | ⚠️ Failed |",
+    );
+    expect(body).toContain(
+      "| **skipped-single** | `gemini-4-neon` | ⏸️ Skipped |",
+    );
+    expect(body).toContain(
+      "| **fallback-clean** | `kimi-k3.1-pro` | ✅ No issues |",
+    );
+    expect(body).toContain(
+      "| **legacy-row** | `kimi-k3.1-pro` + `gemini-4-neon` | ✅ No issues |",
+    );
+    expect(body).toContain('"verifyModel":"claude-opus-4-6"');
+  });
+});
+
+describe("renderProgressiveCombinedSummary", () => {
+  it("shows configured single and ensemble models on Running rows to keep the Model column stable", () => {
+    const sha = "d".repeat(40);
+    const completedCode = {
+      name: "code",
+      ok: true as const,
+      result: {
+        ...clean("code").result,
+        reviewedHeadSha: sha,
+        summaryBody: `#### **code** · 2 files\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"2 files","takeaway":"Clean.","sha":"${sha}","clean":true,"model":"gemini-4-neon"} -->`,
+      },
+    };
+    const body = renderProgressiveCombinedSummary(
+      [
+        { label: "code", input: { model: "litellm:google/gemini-4-neon" } },
+        {
+          label: "security",
+          input: {
+            ensembleModels: [
+              "moonshotai/kimi-k3.1-pro",
+              { model: "google/gemini-4-neon", harness: "pi" },
+            ],
+            verifyModel: "anthropic/claude-opus-4-6",
+          },
+        },
+        { label: "docs", input: { model: "litellm:moonshotai/kimi-k3.1-pro" } },
+      ],
+      [completedCode, undefined, undefined],
+    );
+
+    expect(body).toContain("| Reviewer | Model | Verdict | Scope |");
+    expect(body).toContain(
+      "| **security** | `kimi-k3.1-pro` + `gemini-4-neon` | ⏳ Running | In progress |",
+    );
+    expect(body).toContain(
+      "| **docs** | `kimi-k3.1-pro` | ⏳ Running | In progress |",
+    );
+    expect(body).toContain(
+      "| **code** | `gemini-4-neon` | ✅ No issues | 2 files |",
+    );
+    expect(body).toContain('"verifyModel":"claude-opus-4-6"');
+  });
+});
+
+describe("streaming upgrade model and consensus threading", () => {
+  it("threads merged consensus, model, and verifier metadata into formatInlineComment during streaming upgrades", async () => {
+    reset();
+    mockPullTitle = "feat: streaming consensus upgrade";
+    findingsScript = {
+      tests: [
+        {
+          path: "svc/billing.ts",
+          line: 42,
+          severity: "warning",
+          title: "Duplicate row crash on concurrent index",
+          body: "concurrent index build will fail on existing duplicate rows",
+          model: "moonshotai/kimi-k3.1-pro",
+          consensus: {
+            agreedModels: ["moonshotai/kimi-k3.1-pro"],
+            panelModels: ["moonshotai/kimi-k3.1-pro", "google/gemini-4-neon"],
+            agreement: 0.5,
+            verifiedMinority: true,
+          },
+        },
+      ],
+      "backend-critical": [
+        {
+          path: "svc/billing.ts",
+          line: 43,
+          severity: "blocker",
+          title: "Duplicate row crash on concurrent index",
+          body: "concurrent index build will fail on existing duplicate rows in prod",
+          model: "google/gemini-4-neon",
+          verifiedBy: "anthropic/claude-opus-4-6",
+          consensus: {
+            agreedModels: ["google/gemini-4-neon"],
+            panelModels: ["moonshotai/kimi-k3.1-pro", "google/gemini-4-neon"],
+            agreement: 0.5,
+          },
+        },
+      ],
+    };
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastPublishedReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name === "backend-critical") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "tests") fastPublished();
+    };
+
+    const path = writeConfig([{ name: "tests" }, { name: "backend-critical" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+
+    const runPromise = runReviews(cfg, logger as any);
+    await fastPublishedReady;
+    releaseSlow();
+    await runPromise;
+
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+    const updatedBody = (
+      mockUpdateReviewComment.mock.calls[0] as unknown as [
+        unknown,
+        unknown,
+        number,
+        string,
+      ]
+    )[3];
+    expect(updatedBody).toContain("**Blocker**");
+    expect(updatedBody).toContain("🤝 2/2 (`kimi-k3.1-pro`, `gemini-4-neon`)");
+    expect(updatedBody).toContain("verified by `claude-opus-4-6`");
+    expect(updatedBody).toContain(
+      "<!-- loupe:model:flagged=kimi-k3.1-pro,gemini-4-neon;verified=claude-opus-4-6 -->",
+    );
+  });
+
+  it("passes fallback single-model diagnostics.model to formatInlineComment during streaming severity upgrade", async () => {
+    reset();
+    diagnosticsScript = {
+      tests: { model: "litellm:moonshotai/kimi-k3.1-pro" },
+      "backend-critical": { model: "litellm:google/gemini-4-neon" },
+    };
+    try {
+      mockPullTitle = "feat: streaming single-model upgrade";
+      findingsScript = {
+        tests: [
+          f(
+            "svc/billing.ts",
+            42,
+            "warning",
+            "concurrent index build will fail on existing duplicate rows",
+          ),
+        ],
+        "backend-critical": [
+          f(
+            "svc/billing.ts",
+            43,
+            "blocker",
+            "concurrent index build will fail on existing duplicate rows in prod",
+          ),
+        ],
+      };
+
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let fastPublished!: () => void;
+      const fastPublishedReady = new Promise<void>((resolve) => {
+        fastPublished = resolve;
+      });
+
+      produceHook = async (name) => {
+        if (name === "backend-critical") await slowGate;
+      };
+      publishHook = async (name) => {
+        if (name === "tests") fastPublished();
+      };
+
+      const path = writeConfig([
+        { name: "tests" },
+        { name: "backend-critical" },
+      ]);
+      const cfg: Config = {
+        ...baseConfig(path, true),
+        streamingPublication: true,
+      };
+
+      const runPromise = runReviews(cfg, logger as any);
+      await fastPublishedReady;
+      releaseSlow();
+      await runPromise;
+
+      expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+      const updatedBody = (
+        mockUpdateReviewComment.mock.calls[0] as unknown as [
+          unknown,
+          unknown,
+          number,
+          string,
+        ]
+      )[3];
+      expect(updatedBody).toContain("**Blocker**");
+      expect(updatedBody).toContain("`gemini-4-neon`");
+      expect(updatedBody).toContain(
+        "<!-- loupe:model:flagged=gemini-4-neon -->",
+      );
+    } finally {
+      diagnosticsScript = {};
+    }
   });
 });

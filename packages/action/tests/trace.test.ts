@@ -429,4 +429,79 @@ describe("summarizeTrace and usage telemetry rendering", () => {
       "| **security** | ➖ Empty | `whip` | - | 0 | - | - | - | - |",
     );
   });
+
+  it("lists all unique ensemble and verifier models in appearance order in section meta and summary table", () => {
+    const ensembleEvents: HarnessTraceEvent[] = [
+      {
+        type: "reasoning",
+        delta: "leg 1 thinking",
+        model: "moonshotai/kimi-k3.1-pro",
+        phase: "ensemble:moonshotai/kimi-k3.1-pro",
+      },
+      {
+        type: "usage",
+        inputTokens: 1_000,
+        outputTokens: 200,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 1_200,
+        model: "moonshotai/kimi-k3.1-pro",
+        phase: "ensemble:moonshotai/kimi-k3.1-pro",
+      },
+      {
+        type: "done",
+        text: '{"findings":[]}',
+        model: "moonshotai/kimi-k3.1-pro",
+        phase: "ensemble:moonshotai/kimi-k3.1-pro",
+      },
+      {
+        type: "reasoning",
+        delta: "leg 2 thinking",
+        model: "google/gemini-4-neon",
+        phase: "ensemble:google/gemini-4-neon",
+      },
+      {
+        type: "done",
+        text: '{"findings":[]}',
+        model: "google/gemini-4-neon",
+        phase: "ensemble:google/gemini-4-neon",
+      },
+      {
+        type: "done",
+        text: '{"verdicts":[]}',
+        model: "anthropic/claude-opus-4-6",
+        phase: "verify:anthropic/claude-opus-4-6",
+      },
+    ];
+
+    const section = renderTraceSection("code", ensembleEvents, {
+      harness: "pi",
+    });
+    expect(section).toContain(
+      "`pi` · `moonshotai/kimi-k3.1-pro`, `google/gemini-4-neon`, `anthropic/claude-opus-4-6` · 0 inspections",
+    );
+
+    const withUsage = renderReviewsTrace([
+      { reviewer: "code", harness: "pi", events: ensembleEvents },
+      { reviewer: "docs", harness: "whip", events: sample() },
+    ]);
+    expect(withUsage).toContain(
+      "| **code** | ✅ Done | `pi` | `moonshotai/kimi-k3.1-pro`, `google/gemini-4-neon`, `anthropic/claude-opus-4-6` | 0 |",
+    );
+    expect(withUsage).toContain(
+      "| **docs** | ✅ Done | `whip` | `moonshotai/kimi-k3.1-pro` | 1 |",
+    );
+
+    const noUsageEvents = ensembleEvents.filter((e) => e.type !== "usage");
+    const withoutUsage = renderReviewsTrace([
+      { reviewer: "code", harness: "pi", events: noUsageEvents },
+      { reviewer: "docs", harness: "whip", events: sample() },
+    ]);
+    expect(withoutUsage).toContain(
+      "| **code** | ✅ Done | `pi` | `moonshotai/kimi-k3.1-pro`, `google/gemini-4-neon`, `anthropic/claude-opus-4-6` | 0 |",
+    );
+    expect(withoutUsage).toContain(
+      "| **docs** | ✅ Done | `whip` | `moonshotai/kimi-k3.1-pro` | 1 |",
+    );
+  });
 });

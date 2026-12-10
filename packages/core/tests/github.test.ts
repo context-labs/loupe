@@ -14,25 +14,31 @@ import {
   cleanupStrandedThreads,
   compactPathLabels,
   dismissalKey,
+  encodeModelMeta,
   encodeSummaryRow,
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
   findingIdMarker,
+  findingModelMarker,
   formatConsensusBadge,
   formatDismissalMarker,
   formatInlineComment,
+  formatModelDisplay,
+  formatModelList,
   getLastReviewed,
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   normalizeFindingBody,
   parseDismissalMarker,
+  parseFindingModelMarker,
   parseSummaryRow,
   parseTrustedDismissalReply,
   postReview,
   reconcilePriorThreads,
   refreshCombinedOverview,
+  renderOverviewTable,
   summaryTakeaway,
   upsertCombinedSummary,
 } from "../src/github";
@@ -3394,6 +3400,16 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
         panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
         agreement: 1,
       }),
+    ).toBe("🤝 2/2 (`gpt-5.4`, `claude-opus-4-6`)");
+    expect(
+      formatConsensusBadge(
+        {
+          agreedModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+          panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+          agreement: 1,
+        },
+        { compact: true },
+      ),
     ).toBe("🤝 2/2");
     expect(
       formatConsensusBadge({
@@ -3405,7 +3421,7 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
         ],
         agreement: 2 / 3,
       }),
-    ).toBe("🤝 2/3");
+    ).toBe("🤝 2/3 (`gpt-5.4`, `claude-opus-4-6`)");
     expect(
       formatConsensusBadge({
         agreedModels: ["openai/gpt-5.4"],
@@ -3413,7 +3429,32 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
         agreement: 0.5,
         verifiedMinority: true,
       }),
-    ).toBe("🔎 1/2 · verified");
+    ).toBe("🔎 1/2 (`gpt-5.4`) · verified");
+    expect(
+      formatConsensusBadge(
+        {
+          agreedModels: ["openai/gpt-5.4"],
+          panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+          agreement: 0.5,
+          verifiedMinority: true,
+        },
+        { compact: true },
+      ),
+    ).toBe("🔎 1/2 (gpt-5.4)");
+    expect(
+      formatConsensusBadge(
+        {
+          agreedModels: ["litellm:gemini-4-neon"],
+          panelModels: [
+            "litellm:gemini-4-neon",
+            "inference:moonshotai/kimi-k3.1-pro",
+          ],
+          agreement: 0.5,
+          verifiedMinority: true,
+        },
+        { verifiedBy: "openai/gpt-5.6-luna" },
+      ),
+    ).toBe("🔎 1/2 (`gemini-4-neon`) · verified by `gpt-5.6-luna`");
     expect(
       formatConsensusBadge({
         agreedModels: ["openai/gpt-5.4"],
@@ -3452,15 +3493,21 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
     const agreedComment = formatInlineComment(agreedFinding, "code", tag, {
       ref,
     });
-    expect(agreedComment).toContain("<sub>**Blocker** · `code` · 🤝 2/2 · ");
+    expect(agreedComment).toContain(
+      "<sub>**Blocker** · `code` · 🤝 2/2 (`gpt-5.4`, `claude-opus-4-6`) · ",
+    );
+    expect(agreedComment).toContain(
+      "<!-- loupe:model:flagged=gpt-5.4,claude-opus-4-6 -->",
+    );
     expect(agreedComment).not.toContain("🔎");
 
     const minorityComment = formatInlineComment(minorityFinding, "code", tag, {
       ref,
     });
     expect(minorityComment).toContain(
-      "<sub>**Warning** · `code` · 🔎 1/2 · verified · ",
+      "<sub>**Warning** · `code` · 🔎 1/2 (`gpt-5.4`) · verified · ",
     );
+    expect(minorityComment).toContain("<!-- loupe:model:flagged=gpt-5.4 -->");
     expect(minorityComment).not.toContain("🤝");
 
     // Untitled comments also carry badges and normalize to identical dismissal keys.
@@ -3474,9 +3521,11 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
       "code",
       tag,
     );
-    expect(untitledAgreed).toContain("🔴 **Blocker** · `code` · 🤝 2/2");
+    expect(untitledAgreed).toContain(
+      "🔴 **Blocker** · `code` · 🤝 2/2 (`gpt-5.4`, `claude-opus-4-6`)",
+    );
     expect(untitledMinority).toContain(
-      "🟡 **Warning** · `code` · 🔎 1/2 · verified",
+      "🟡 **Warning** · `code` · 🔎 1/2 (`gpt-5.4`) · verified",
     );
     expect(dismissalKey(agreedFinding.path, agreedFinding.body)).toBe(
       dismissalKey(agreedFinding.path, untitledAgreed),
@@ -3485,7 +3534,7 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
       dismissalKey(minorityFinding.path, untitledMinority),
     );
 
-    // Standalone summary renders consensus badges in its findings table.
+    // Standalone summary renders compact consensus badges in its findings table.
     const standaloneSummary = await postReview(
       octokit() as never,
       ref,
@@ -3505,7 +3554,7 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
       },
     );
     expect(standaloneSummary).toContain("`🤝 2/2`");
-    expect(standaloneSummary).toContain("`🔎 1/2 · verified`");
+    expect(standaloneSummary).toContain("`🔎 1/2 (gpt-5.4)`");
 
     // Combined mode omits the redundant per-reviewer findings table while
     // persisting consensus in SummaryFindingRow for the unified Triage Cockpit.
@@ -3544,7 +3593,7 @@ describe("v0.22.0 rich GitHub Markdown rendering & inlineUrls matching", () => {
     );
     expect(combined).toContain("#### Findings to address");
     expect(combined).toContain("`🤝 2/2`");
-    expect(combined).toContain("`🔎 1/2 · verified`");
+    expect(combined).toContain("`🔎 1/2 (gpt-5.4)`");
   });
 });
 
@@ -4710,5 +4759,354 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
         body: expect.stringContaining("<!-- loupe:dismissal-superseded -->"),
       }),
     );
+  });
+});
+
+describe("v0.26.0 model attribution rendering and hidden markers", () => {
+  const sha = "c".repeat(40);
+  const tag = `<!-- loupe:code sha=${sha} -->`;
+
+  it("re-exports clean model display helpers without leaking gateway prefixes", () => {
+    expect(formatModelDisplay("litellm:gemini-4-neon")).toBe("gemini-4-neon");
+    expect(formatModelDisplay("inference:moonshotai/kimi-k3.1-pro")).toBe(
+      "kimi-k3.1-pro",
+    );
+    expect(formatModelDisplay("google/gemini-4-neon@pi")).toBe("gemini-4-neon");
+    expect(
+      formatModelList([
+        "litellm:gemini-4-neon@pi",
+        "inference:moonshotai/kimi-k3.1-pro@whip",
+      ]),
+    ).toEqual(["gemini-4-neon", "kimi-k3.1-pro"]);
+    expect(
+      formatModelList(["google/gemini-4-neon@pi", "google/gemini-4-neon@whip"]),
+    ).toEqual(["gemini-4-neon@pi", "gemini-4-neon@whip"]);
+  });
+
+  it("renders single-model and verifier attribution in inline comments, keeps dismissalKey stable, and emits sanitized loupe:model markers", () => {
+    const body = "SQL string concatenation allows injection.";
+    const singleComment = formatInlineComment(
+      {
+        path: "src/db.ts",
+        line: 14,
+        severity: "blocker",
+        title: "SQL injection",
+        body,
+        model: "litellm:gemini-4-neon",
+        verifiedBy: "openai/gpt-5.6-luna",
+      },
+      "security",
+      tag,
+      { ref, fid: "<!-- loupe:fid:0123456789ab -->" },
+    );
+    expect(singleComment).toContain(
+      "<sub>**Blocker** · `security` · `gemini-4-neon` · verified by `gpt-5.6-luna` · ",
+    );
+    expect(singleComment).not.toContain("litellm:");
+    expect(singleComment).toContain(
+      "<!-- loupe:model:flagged=gemini-4-neon;verified=gpt-5.6-luna -->\n<!-- loupe:fid:0123456789ab -->\n",
+    );
+    expect(parseFindingModelMarker(singleComment)).toEqual({
+      models: ["gemini-4-neon"],
+      verifiedBy: "gpt-5.6-luna",
+    });
+
+    // Fallback opts.model applies when finding.model and consensus are absent.
+    const fallbackComment = formatInlineComment(
+      {
+        path: "src/db.ts",
+        line: 14,
+        severity: "warning",
+        body,
+      },
+      "security",
+      tag,
+      { model: "inference:moonshotai/kimi-k3.1-pro" },
+    );
+    expect(fallbackComment).toContain(
+      "🟡 **Warning** · `security` · `kimi-k3.1-pro`",
+    );
+    expect(fallbackComment).toContain(
+      "<!-- loupe:model:flagged=kimi-k3.1-pro -->",
+    );
+    expect(dismissalKey("src/db.ts", body)).toBe(
+      dismissalKey("src/db.ts", fallbackComment),
+    );
+
+    // Untitled ensemble + verifiedBy comment preserves dismissalKey.
+    const untitledVerified = formatInlineComment(
+      {
+        path: "src/db.ts",
+        line: 14,
+        severity: "blocker",
+        body,
+        verifiedBy: "openai/gpt-5.6-luna",
+        consensus: {
+          agreedModels: [
+            "litellm:gemini-4-neon",
+            "inference:moonshotai/kimi-k3.1-pro",
+          ],
+          panelModels: [
+            "litellm:gemini-4-neon",
+            "inference:moonshotai/kimi-k3.1-pro",
+          ],
+          agreement: 1,
+        },
+      },
+      "security",
+      tag,
+    );
+    expect(untitledVerified).toContain(
+      "🔴 **Blocker** · `security` · 🤝 2/2 (`gemini-4-neon`, `kimi-k3.1-pro`) · verified by `gpt-5.6-luna`",
+    );
+    expect(dismissalKey("src/db.ts", body)).toBe(
+      dismissalKey("src/db.ts", untitledVerified),
+    );
+
+    // No model metadata -> no hidden loupe:model marker.
+    const plainComment = formatInlineComment(
+      { path: "src/db.ts", line: 14, severity: "nit", body },
+      "security",
+      tag,
+    );
+    expect(plainComment).not.toContain("<!-- loupe:model:");
+
+    // Injection resistance in encodeModelMeta / findingModelMarker.
+    const encoded = encodeModelMeta(
+      ["google/gemini-4-neon-->evil<script>"],
+      "openai/gpt-5.6--luna-->",
+    );
+    expect(encoded).not.toContain("-->");
+    expect(encoded).not.toContain("<");
+    expect(encoded).not.toContain(">");
+    const marker = findingModelMarker(["google/gemini-4-neon"], "gpt-5.6-luna");
+    expect(marker).toBe(
+      "<!-- loupe:model:flagged=gemini-4-neon;verified=gpt-5.6-luna -->",
+    );
+  });
+
+  it("renders Model column in renderOverviewTable only when rows carry model metadata", () => {
+    const legacyTable = renderOverviewTable([
+      { reviewer: "code", row: { verdict: "✅ No issues", scope: "3 files" } },
+    ]);
+    expect(legacyTable).toContain("| Reviewer | Verdict | Scope |");
+    expect(legacyTable).not.toContain("| Model |");
+
+    const withModels = renderOverviewTable([
+      {
+        reviewer: "security",
+        row: {
+          verdict: "🔴 1",
+          scope: "2 files",
+          panelModels: [
+            "inference:moonshotai/kimi-k3.1-pro",
+            "litellm:gemini-4-neon",
+          ],
+        },
+      },
+      {
+        reviewer: "style",
+        row: {
+          verdict: "✅ No issues",
+          scope: "4 files",
+          model: "openai/gpt-5.6-luna",
+        },
+      },
+      {
+        reviewer: "docs",
+        row: {
+          verdict: "✅ No issues",
+          scope: "1 file",
+        },
+      },
+    ]);
+    expect(withModels).toContain("| Reviewer | Model | Verdict | Scope |");
+    expect(withModels).toContain(
+      "| **security** | `kimi-k3.1-pro` + `gemini-4-neon` | 🔴 1 | 2 files |",
+    );
+    expect(withModels).toContain(
+      "| **style** | `gpt-5.6-luna` | ✅ No issues | 4 files |",
+    );
+    expect(withModels).toContain("| **docs** | - | ✅ No issues | 1 file |");
+    expect(withModels).not.toContain("litellm:");
+  });
+
+  it("renders model attribution in diagnostics, compact meta line, concerns, off-diff notes, standalone header, and persists backwards-compatible row metadata", async () => {
+    const createReview = vi.fn(async () => ({ data: { id: 99 } }));
+    const createComment = vi.fn(async () => ({ data: { id: 100 } }));
+    const mockOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({ data: { login: "loupe-bot" } })),
+      },
+      paginate: vi.fn(async () => []),
+      pulls: {
+        createReview,
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+        listReviewComments: vi.fn(async () => ({ data: [] })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({ data: [] })),
+        createComment,
+        updateComment: vi.fn(async () => ({})),
+      },
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    };
+
+    const diag = {
+      mode: "agentic" as const,
+      verify: "passed" as const,
+      incremental: "full" as const,
+      malformedDropped: { findings: 0, concerns: 0 },
+      outOfScopeDropped: 0,
+      profileDropped: 0,
+      verifyDropped: 0,
+      dismissedDropped: 0,
+      crossReviewerDropped: 0,
+      offDiff: 1,
+      cappedDropped: 0,
+      salvagedFindings: 0,
+      degradedLegs: ["litellm:claude-sonnet-4"],
+      panelModels: [
+        "inference:moonshotai/kimi-k3.1-pro",
+        "litellm:gemini-4-neon",
+      ],
+      verifyModel: "openai/gpt-5.6-luna",
+    };
+
+    const standalone = await postReview(
+      mockOctokit as never,
+      ref,
+      {
+        summary: "Found one issue and one concern.",
+        findings: [
+          {
+            path: "src/auth.ts",
+            line: 5,
+            severity: "warning",
+            title: "Missing expiry check",
+            body: "Token expiry is ignored.",
+            model: "litellm:gemini-4-neon",
+            verifiedBy: "openai/gpt-5.6-luna",
+          },
+        ],
+        concerns: [
+          {
+            severity: "warning",
+            title: "Broad CORS wildcard",
+            detail: "Wildcard origin allows any site.",
+            model: "inference:moonshotai/kimi-k3.1-pro",
+          },
+        ],
+        highlights: [],
+      },
+      [
+        {
+          path: "src/auth.ts",
+          line: 5,
+          severity: "warning",
+          title: "Missing expiry check",
+          body: "Token expiry is ignored.",
+          model: "litellm:gemini-4-neon",
+          verifiedBy: "openai/gpt-5.6-luna",
+        },
+      ],
+      [
+        {
+          path: "src/config.ts",
+          line: 9,
+          severity: "nit",
+          title: "Unused env var",
+          body: "Legacy flag is never read.",
+          model: "litellm:gemini-4-neon",
+        },
+      ],
+      logger as never,
+      {
+        reviewerName: "security",
+        headSha: sha,
+        fileCount: 2,
+        diagnostics: diag,
+      },
+    );
+
+    // Standalone header, diagnostics first bullet, concern header, off-diff note, clean degradedLegs
+    expect(standalone).toContain(
+      "<sub>2 files · `kimi-k3.1-pro` + `gemini-4-neon` · verifier: `gpt-5.6-luna`</sub>",
+    );
+    expect(standalone).toContain(
+      "- **Model:** `kimi-k3.1-pro` + `gemini-4-neon` · verifier: `gpt-5.6-luna`\n- **Mode:** agentic",
+    );
+    expect(standalone).toContain("**Broad CORS wildcard** (`kimi-k3.1-pro`)");
+    expect(standalone).toContain("**Unused env var** · `gemini-4-neon`");
+    expect(standalone).toContain("claude-sonnet-4");
+    expect(standalone).not.toContain("litellm:");
+
+    // Combined clean collapsible section carries Model in compact meta line and encodes row metadata.
+    const cleanSection = await postReview(
+      mockOctokit as never,
+      ref,
+      {
+        summary: "All good.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "style",
+        headSha: sha,
+        fileCount: 3,
+        deferSummary: true,
+        diagnostics: {
+          ...diag,
+          offDiff: 0,
+          degradedLegs: [],
+          panelModels: undefined,
+          model: "litellm:gemini-4-neon",
+          harness: "pi",
+          verify: "skipped",
+          verifyModel: "openai/gpt-5.6-luna",
+        },
+      },
+    );
+    expect(cleanSection).toContain(
+      "<sub>Model: `gemini-4-neon` (`pi`) · Mode: agentic",
+    );
+    expect(cleanSection).not.toContain("verifier:");
+    expect(cleanSection).not.toContain("litellm:");
+    const parsedCleanRow = parseSummaryRow(cleanSection);
+    expect(parsedCleanRow?.model).toBe("gemini-4-neon");
+    expect(parsedCleanRow?.verifyModel).toBeUndefined();
+
+    // Backwards compatibility: v0.25.0 row markers without model fields still parse cleanly.
+    const legacyMarker = encodeSummaryRow({
+      verdict: "✅ No issues",
+      scope: "1 file",
+      findings: [
+        {
+          severity: "warning",
+          path: "src/a.ts",
+          line: 1,
+          title: "Legacy finding",
+        },
+      ],
+    });
+    const parsedLegacy = parseSummaryRow(legacyMarker);
+    expect(parsedLegacy?.verdict).toBe("✅ No issues");
+    expect(parsedLegacy?.model).toBeUndefined();
+    expect(parsedLegacy?.panelModels).toBeUndefined();
+    expect(parsedLegacy?.findings?.[0]?.model).toBeUndefined();
+    expect(parsedLegacy?.findings?.[0]?.verifiedBy).toBeUndefined();
   });
 });

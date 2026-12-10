@@ -12,6 +12,8 @@ import {
   checkPrOpen,
   fetchPullContext,
   formatDismissalMarker,
+  formatModelDisplay,
+  formatModelList,
   listLoupeThreads,
   listOpenLoupeFindings,
   makeOctokit,
@@ -29,7 +31,11 @@ import {
   type ThreadPromptContext,
 } from "@loupe/core";
 import { resolveCredentials } from "@loupe/credentials";
-import { getHarness, whipApiKeyEnvs } from "@loupe/harness";
+import {
+  getHarness,
+  whipApiKeyEnvs,
+  type HarnessTraceEvent,
+} from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
 import { z } from "zod";
@@ -42,6 +48,7 @@ import {
   type ReviewerOutcome,
 } from "./orchestrate";
 import { loadReviewers } from "./reviewers";
+import { summarizeTrace } from "./trace";
 
 const MENTION = /@loupe\b/i;
 
@@ -96,12 +103,66 @@ async function postFailure(
   );
 }
 
+function formatOutcomeModelChip(
+  diagnostics: ReviewResult["diagnostics"] | undefined,
+): string {
+  if (!diagnostics) return "";
+  if (diagnostics.panelModels && diagnostics.panelModels.length > 0) {
+    const models = formatModelList(diagnostics.panelModels);
+    if (models.length > 0) {
+      return ` (${models.map((m) => `\`${m}\``).join(" + ")})`;
+    }
+  }
+  if (diagnostics.model) {
+    const m = formatModelDisplay(diagnostics.model);
+    if (m) return ` (\`${m}\`)`;
+  }
+  return "";
+}
+
+function createUsageTracker(): {
+  readonly trace: (event: HarnessTraceEvent) => void;
+  readonly log: (
+    logger: Logger,
+    message: string,
+    extra?: Record<string, unknown>,
+  ) => void;
+} {
+  const usageEvents: HarnessTraceEvent[] = [];
+  return {
+    trace: (event) => {
+      if (event.type === "usage") usageEvents.push(event);
+    },
+    log: (logger, message, extra) => {
+      if (usageEvents.length === 0) return;
+      const summary = summarizeTrace(usageEvents);
+      logger.info(message, {
+        ...extra,
+        inputTokens: summary.inputTokens,
+        outputTokens: summary.outputTokens,
+        cacheReadTokens: summary.cacheReadTokens,
+        cacheWriteTokens: summary.cacheWriteTokens,
+        totalTokens: summary.totalTokens,
+        turns: summary.turns,
+        ...(summary.cacheHitRate !== undefined
+          ? { cacheHitRatePct: Math.round(summary.cacheHitRate) }
+          : {}),
+        ...(summary.costUsd !== undefined ? { costUsd: summary.costUsd } : {}),
+        ...(summary.durationMs !== undefined
+          ? { durationMs: summary.durationMs }
+          : {}),
+      });
+    },
+  };
+}
+
 /** One reviewer's line in the re-review completion comment. */
 function outcomeLine(o: ReviewerOutcome): string {
   if (!o.ok) return `**${o.name}**: ⚠️ failed (see the failure comment)`;
   const r: ReviewResult = o.result;
+  const modelChip = formatOutcomeModelChip(r.diagnostics);
   if (r.skipped) {
-    return `**${o.name}**: ⏸️ skipped (PR ${skipReasonText(r.skipped.reason)})`;
+    return `**${o.name}**${modelChip}: ⏸️ skipped (PR ${skipReasonText(r.skipped.reason)})`;
   }
   if (
     r.inlineCount === 0 &&
@@ -117,7 +178,7 @@ function outcomeLine(o: ReviewerOutcome): string {
     n("nit") ? `🔵 ${n("nit")}` : "",
   ].filter(Boolean);
   const verdict = bits.length ? bits.join(" · ") : "✅ No issues";
-  return `**${o.name}**: ${verdict}${r.requestedChanges ? " (changes requested)" : ""}`;
+  return `**${o.name}**${modelChip}: ${verdict}${r.requestedChanges ? " (changes requested)" : ""}`;
 }
 
 function isOutOfScopeOutcome(o: ReviewerOutcome): boolean {
@@ -575,6 +636,8 @@ async function runFix(
   const pull = await fetchPullContext(octokit, ref);
   const diffPath = writeDiffFile(pull.files, logger);
   let verifyNote = "";
+  let resolvedModel: string | undefined;
+  const usage = createUsageTracker();
   try {
     logger.info("Fix: running agentic harness", { chars: instruction.length });
     await harness.review({
@@ -608,6 +671,10 @@ async function runFix(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/fix`
           : undefined,
+      trace: usage.trace,
+      onResolvedModel: (m) => {
+        resolvedModel = m;
+      },
       logger,
     });
 
@@ -647,6 +714,10 @@ async function runFix(
             config.promptCache !== false
               ? `loupe/${config.owner}/${config.repo}/fix`
               : undefined,
+          trace: usage.trace,
+          onResolvedModel: (m) => {
+            resolvedModel = m;
+          },
           logger,
         });
         check = await runFixVerify(cwd, config.verifyCommand, config.token);
@@ -656,6 +727,13 @@ async function runFix(
         : " (⚠️ `verify-command` still reported errors — check CI)";
     }
   } finally {
+    const modelUsed = resolvedModel ?? config.model;
+    const displayModel = modelUsed ? formatModelDisplay(modelUsed) : "";
+    usage.log(
+      logger,
+      "Fix usage",
+      displayModel ? { model: displayModel } : undefined,
+    );
     removeDiffFile(diffPath);
   }
 
@@ -726,8 +804,13 @@ async function runFix(
     return;
   }
   const sha = git(cwd, ["rev-parse", "--short", "HEAD"]);
+  const modelUsed = resolvedModel ?? config.model;
+  const displayModel = modelUsed ? formatModelDisplay(modelUsed) : "";
+  const modelFooter = displayModel
+    ? `\n\n<sub>Model: \`${displayModel}\`</sub>`
+    : "";
   await reply.post(
-    `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`)${verifyNote}. Re-review with \`@loupe review\`.`,
+    `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`)${verifyNote}. Re-review with \`@loupe review\`.${modelFooter}`,
   );
 }
 
@@ -1375,6 +1458,8 @@ export async function handleComment(
     const chatWorkdir = agenticChat
       ? config.workdir
       : (headlessWorkdir = mkdtempSync(join(tmpdir(), "loupe-chat-")));
+    let resolvedModel: string | undefined;
+    const usage = createUsageTracker();
     const stdout = await harness.review({
       systemPrompt: buildChatSystemPrompt({ agentic: agenticChat }),
       userPrompt: buildChatUserPrompt(instruction, pull.files, {
@@ -1395,10 +1480,25 @@ export async function handleComment(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/chat`
           : undefined,
+      trace: usage.trace,
+      onResolvedModel: (m) => {
+        resolvedModel = m;
+      },
       logger,
     });
+    const modelUsed = resolvedModel ?? config.model;
+    const displayModel = modelUsed ? formatModelDisplay(modelUsed) : "";
+    usage.log(
+      logger,
+      "Chat usage",
+      displayModel ? { model: displayModel } : undefined,
+    );
     const sanitized = sanitizeChatOutput(stdout);
-    const answer = sanitized || "I couldn't produce an answer for that.";
+    const answer = sanitized
+      ? displayModel
+        ? `${sanitized}\n\n<sub>Model: \`${displayModel}\`</sub>`
+        : sanitized
+      : "I couldn't produce an answer for that.";
     await reply.post(answer);
   } catch (err) {
     await postFailure(reply, "answer", err, logger);

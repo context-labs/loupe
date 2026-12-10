@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,10 +9,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import type * as LoupeCore from "@loupe/core";
+import type { HarnessTraceEvent } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
 // Mutable PR state the tests set before calling handleComment.
@@ -97,7 +100,11 @@ const {
   buildFixFindingsUserPrompt: vi.fn(() => "fix-findings-prompt"),
   buildFixUserPrompt: vi.fn(() => "fix-user-prompt"),
   harnessReview: vi.fn(
-    async (_ctx: { readonly workdir: string }) => "Looks safe.",
+    async (_ctx: {
+      readonly workdir: string;
+      readonly onResolvedModel?: (model: string) => void;
+      readonly trace?: (event: HarnessTraceEvent) => void;
+    }) => "Looks safe.",
   ),
   // A full ReviewResult so renderReviewCompletion's outcomeLine can read
   // inline/diagnostics without crashing.
@@ -162,46 +169,51 @@ const defaultPr = (sha = "h".repeat(40)) => ({
 
 pullsGet.mockImplementation(async () => defaultPr());
 
-vi.mock("@loupe/core", () => ({
-  makeOctokit: () => ({
-    graphql: vi.fn(async () => ({})),
-    pulls: {
-      get: pullsGet,
-      createReplyForReviewComment: pullsCreateReplyForReviewComment,
-      updateReviewComment: pullsUpdateReviewComment,
+vi.mock("@loupe/core", async () => {
+  const actual = await vi.importActual<typeof LoupeCore>("@loupe/core");
+  return {
+    makeOctokit: () => ({
+      graphql: vi.fn(async () => ({})),
+      pulls: {
+        get: pullsGet,
+        createReplyForReviewComment: pullsCreateReplyForReviewComment,
+        updateReviewComment: pullsUpdateReviewComment,
+      },
+      repos: { getCollaboratorPermissionLevel },
+    }),
+    postIssueComment,
+    updateIssueComment,
+    replyToReviewComment,
+    updateReviewComment,
+    resolveReviewThread,
+    listLoupeThreads,
+    formatModelDisplay: actual.formatModelDisplay,
+    formatModelList: actual.formatModelList,
+    formatDismissalMarker: (actor: string, reason?: string) => {
+      const cleanActor = actor.replaceAll(/[^a-zA-Z0-9._-]/g, "").slice(0, 64);
+      const cleanReason = reason
+        ? reason
+            .replaceAll(/-->/g, "")
+            .replaceAll(/[\r\n]+/g, " ")
+            .trim()
+            .slice(0, 160)
+        : "";
+      return cleanReason
+        ? `<!-- loupe:dismissed-by:${cleanActor} reason:${cleanReason} -->`
+        : `<!-- loupe:dismissed-by:${cleanActor} -->`;
     },
-    repos: { getCollaboratorPermissionLevel },
-  }),
-  postIssueComment,
-  updateIssueComment,
-  replyToReviewComment,
-  updateReviewComment,
-  resolveReviewThread,
-  listLoupeThreads,
-  formatDismissalMarker: (actor: string, reason?: string) => {
-    const cleanActor = actor.replaceAll(/[^a-zA-Z0-9._-]/g, "").slice(0, 64);
-    const cleanReason = reason
-      ? reason
-          .replaceAll(/-->/g, "")
-          .replaceAll(/[\r\n]+/g, " ")
-          .trim()
-          .slice(0, 160)
-      : "";
-    return cleanReason
-      ? `<!-- loupe:dismissed-by:${cleanActor} reason:${cleanReason} -->`
-      : `<!-- loupe:dismissed-by:${cleanActor} -->`;
-  },
-  fetchPullContext,
-  buildChatSystemPrompt: vi.fn(() => ""),
-  buildChatUserPrompt,
-  buildFixSystemPrompt: vi.fn(() => ""),
-  buildFixFindingsUserPrompt,
-  buildFixUserPrompt,
-  listOpenLoupeFindings,
-  writeDiffFile: vi.fn(() => "/tmp/loupe-diff-test/pr.diff"),
-  removeDiffFile,
-  checkPrOpen: vi.fn(async () => ({ open: true as const })),
-}));
+    fetchPullContext,
+    buildChatSystemPrompt: vi.fn(() => ""),
+    buildChatUserPrompt,
+    buildFixSystemPrompt: vi.fn(() => ""),
+    buildFixFindingsUserPrompt,
+    buildFixUserPrompt,
+    listOpenLoupeFindings,
+    writeDiffFile: vi.fn(() => "/tmp/loupe-diff-test/pr.diff"),
+    removeDiffFile,
+    checkPrOpen: vi.fn(async () => ({ open: true as const })),
+  };
+});
 vi.mock("@loupe/credentials", () => ({
   resolveCredentials,
 }));
@@ -233,9 +245,10 @@ import {
 } from "../src/respond";
 import type { Config } from "../src/config";
 
+const loggerInfo = vi.fn();
 const logger = {
   debug: vi.fn(),
-  info: vi.fn(),
+  info: loggerInfo,
   warn: vi.fn(),
   error: vi.fn(),
   child: vi.fn(),
@@ -679,9 +692,191 @@ describe("handleComment @loupe fix and chat guards", () => {
     expect(postIssueComment).toHaveBeenCalledWith(
       expect.anything(),
       expect.anything(),
-      "Yes, the retry loop is bounded.",
+      "Yes, the retry loop is bounded.\n\n<sub>Model: `m`</sub>",
     );
     expect(removeDiffFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("attributes chat answers to the resolved model, logs Chat usage, and omits footer on empty fallback", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    harnessReview.mockClear();
+    loggerInfo.mockClear();
+
+    harnessReview.mockImplementationOnce(async (ctx) => {
+      ctx.onResolvedModel?.("litellm:google/gemini-4-neon");
+      ctx.trace?.({
+        type: "usage",
+        inputTokens: 1_200,
+        outputTokens: 300,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 0,
+        totalTokens: 2_300,
+        costUsd: 0.012,
+        durationMs: 1_500,
+        turns: 2,
+        model: "litellm:google/gemini-4-neon",
+      });
+      return "Resolved answer from fallback model.";
+    });
+
+    const cfg = {
+      ...eventConfig("@loupe explain this"),
+      workdir: "/nonexistent/loupe-chat-dir",
+    };
+    await handleComment(cfg, logger);
+
+    expect(postIssueComment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "Resolved answer from fallback model.\n\n<sub>Model: `gemini-4-neon`</sub>",
+    );
+    expect(loggerInfo).toHaveBeenCalledWith(
+      "Chat usage",
+      expect.objectContaining({
+        model: "gemini-4-neon",
+        inputTokens: 1_200,
+        outputTokens: 300,
+        cacheReadTokens: 800,
+        totalTokens: 2_300,
+        turns: 2,
+        costUsd: 0.012,
+        durationMs: 1_500,
+      }),
+    );
+
+    // Empty fallback answer does not append a Model footer.
+    postIssueComment.mockClear();
+    harnessReview.mockResolvedValueOnce("   ");
+    await handleComment(cfg, logger);
+    expect(postIssueComment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "I couldn't produce an answer for that.",
+    );
+
+    // Omitting model when neither resolvedModel nor config.model is non-empty leaves answer clean.
+    postIssueComment.mockClear();
+    harnessReview.mockResolvedValueOnce("Plain answer.");
+    await handleComment({ ...cfg, model: "" }, logger);
+    expect(postIssueComment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "Plain answer.",
+    );
+  });
+
+  it("attributes pushed @loupe fix replies to the resolved model and logs Fix usage", async () => {
+    const realGit = spawnSync("which", ["git"], {
+      encoding: "utf8",
+    }).stdout.trim();
+    const runGit = (cwd: string, args: readonly string[]): string => {
+      const res = spawnSync(realGit, args, { cwd, encoding: "utf8" });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      }
+      return res.stdout.trim();
+    };
+    const root = mkdtempSync(join(tmpdir(), "loupe-fix-model-"));
+    const savedPath = process.env["PATH"];
+    try {
+      const bare = join(root, "origin.git");
+      const work = join(root, "work");
+      const binDir = join(root, "bin");
+      mkdirSync(bare);
+      mkdirSync(work);
+      mkdirSync(binDir);
+      runGit(bare, ["init", "--bare", "-b", "main"]);
+      runGit(work, ["init", "-b", "main"]);
+      runGit(work, ["config", "user.email", "test@example.com"]);
+      runGit(work, ["config", "user.name", "Test"]);
+      runGit(work, ["remote", "add", "origin", bare]);
+      writeFileSync(join(work, "a.ts"), "export const a = 1;\n");
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "init"]);
+      runGit(work, ["push", "origin", "main"]);
+      runGit(work, ["checkout", "-b", "feat/test"]);
+      const headSha = runGit(work, ["rev-parse", "HEAD"]);
+      runGit(work, ["push", "origin", "feat/test"]);
+
+      // Shim git push so the test stays offline while running real git for everything else.
+      const fakeGit = join(binDir, "git");
+      writeFileSync(
+        fakeGit,
+        [
+          "#!/usr/bin/env node",
+          `const { spawnSync } = require("node:child_process");`,
+          `const args = process.argv.slice(2);`,
+          `if (args.includes("push")) process.exit(0);`,
+          `const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });`,
+          `process.exit(res.status ?? 1);`,
+        ].join("\n"),
+      );
+      chmodSync(fakeGit, 0o755);
+      process.env["PATH"] = `${binDir}${delimiter}${savedPath ?? ""}`;
+
+      state.merged = false;
+      state.closed = false;
+      postIssueComment.mockClear();
+      updateIssueComment.mockClear();
+      harnessReview.mockClear();
+      loggerInfo.mockClear();
+      pullsGet.mockResolvedValue({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: { repo: { full_name: "acme/app" } },
+        },
+      });
+      harnessReview.mockImplementationOnce(async (ctx) => {
+        ctx.onResolvedModel?.("litellm:google/gemini-4-neon");
+        ctx.trace?.({
+          type: "usage",
+          inputTokens: 2_000,
+          outputTokens: 600,
+          cacheReadTokens: 1_000,
+          cacheWriteTokens: 0,
+          totalTokens: 3_600,
+          costUsd: 0.03,
+          durationMs: 2_400,
+          turns: 3,
+          model: "litellm:google/gemini-4-neon",
+        });
+        writeFileSync(join(ctx.workdir, "a.ts"), "export const a = 2;\n");
+        return "Applied fix.";
+      });
+
+      const cfg: Config = {
+        ...eventConfig("@loupe fix bump a to 2"),
+        workdir: work,
+      };
+      await handleComment(cfg, logger);
+
+      const finalPost = postIssueComment.mock.calls.at(-1)?.[2];
+      expect(finalPost).toMatch(
+        /^✅ Pushed a fix to `feat\/test` \(`[0-9a-f]+`\)\. Re-review with `@loupe review`\.\n\n<sub>Model: `gemini-4-neon`<\/sub>$/,
+      );
+      expect(loggerInfo).toHaveBeenCalledWith(
+        "Fix usage",
+        expect.objectContaining({
+          model: "gemini-4-neon",
+          inputTokens: 2_000,
+          outputTokens: 600,
+          totalTokens: 3_600,
+          turns: 3,
+        }),
+      );
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      process.env["PATH"] = savedPath;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("runFixVerify settles on timeout even when a shell spawns a persistent child and strips secrets from env", async () => {
@@ -1026,7 +1221,7 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
       expect.anything(),
       expect.anything(),
       500,
-      "Yes, the upstream check can be bypassed.",
+      "Yes, the upstream check can be bypassed.\n\n<sub>Model: `m`</sub>",
     );
     expect(postIssueComment).not.toHaveBeenCalled();
     expect(buildChatUserPrompt).toHaveBeenCalledWith(
@@ -1268,7 +1463,9 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
         string,
       ]
     )[3];
-    expect(posted).toBe("Actual answer about parameterized queries.");
+    expect(posted).toBe(
+      "Actual answer about parameterized queries.\n\n<sub>Model: `m`</sub>",
+    );
     expect(posted).not.toContain("loupe:dismissed-by");
     expect(posted).not.toContain("Dismissed by @");
   });

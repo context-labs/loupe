@@ -15,6 +15,8 @@ import {
   filterScopedPaths,
   findingFingerprintMarker,
   formatInlineComment,
+  formatModelDisplay,
+  formatModelList,
   isDegraded,
   isDismissedFinding,
   listResolvedLoupeFindings,
@@ -23,6 +25,7 @@ import {
   parseSummaryRow,
   planStreamingDedup,
   postIssueComment,
+  resolveEnsembleVoterIds,
   shouldRunVerifyCommand,
   submitRequestChangesReview,
   summaryTakeaway,
@@ -30,6 +33,7 @@ import {
   upsertCombinedSummary,
   type CombinedSectionEntry,
   type CombinedSummaryRow,
+  type EnsembleLegSpec,
   type Finding,
   type OpenLoupeFinding,
   type PostReviewPublishMeta,
@@ -83,6 +87,9 @@ export type ReviewerOutcome =
       readonly error: string;
       /** The classified HarnessError kind, if the failure was a harness error. */
       readonly kind?: HarnessErrorKind;
+      readonly model?: string;
+      readonly panelModels?: readonly string[];
+      readonly verifyModel?: string;
     };
 
 /** One reviewer's produce phase: its produced review, or the failure reported on the PR. */
@@ -156,6 +163,63 @@ export function skipReasonText(reason: SkipReason): string {
   return "head moved";
 }
 
+type RowModelConfig = {
+  readonly model?: string;
+  readonly ensembleModels?: readonly EnsembleLegSpec[];
+  readonly verifyModel?: string;
+  readonly verify?: boolean;
+};
+
+function rowModelsFromDiagnostics(
+  diagnostics: ReviewDiagnostics | undefined,
+): Pick<CombinedSummaryRow, "model" | "panelModels" | "verifyModel"> {
+  if (!diagnostics) return {};
+  const cleanPanelModels =
+    diagnostics.panelModels && diagnostics.panelModels.length > 0
+      ? formatModelList(diagnostics.panelModels)
+      : undefined;
+  const cleanModel = diagnostics.model
+    ? formatModelDisplay(diagnostics.model)
+    : undefined;
+  const cleanVerifyModel =
+    diagnostics.verifyModel && diagnostics.verify !== "skipped"
+      ? formatModelDisplay(diagnostics.verifyModel)
+      : undefined;
+  return {
+    ...(cleanModel ? { model: cleanModel } : {}),
+    ...(cleanPanelModels && cleanPanelModels.length > 0
+      ? { panelModels: cleanPanelModels }
+      : {}),
+    ...(cleanVerifyModel ? { verifyModel: cleanVerifyModel } : {}),
+  };
+}
+
+function rowModelsFromInput(
+  input: RowModelConfig | undefined,
+): Pick<CombinedSummaryRow, "model" | "panelModels" | "verifyModel"> {
+  if (!input) return {};
+  const rawPanel =
+    input.ensembleModels && input.ensembleModels.length > 0
+      ? resolveEnsembleVoterIds(input.ensembleModels)
+      : undefined;
+  const cleanPanelModels = rawPanel ? formatModelList(rawPanel) : undefined;
+  const cleanModel =
+    !cleanPanelModels?.length && input.model
+      ? formatModelDisplay(input.model)
+      : undefined;
+  const cleanVerifyModel =
+    input.verify !== false && input.verifyModel
+      ? formatModelDisplay(input.verifyModel)
+      : undefined;
+  return {
+    ...(cleanModel ? { model: cleanModel } : {}),
+    ...(cleanPanelModels && cleanPanelModels.length > 0
+      ? { panelModels: cleanPanelModels }
+      : {}),
+    ...(cleanVerifyModel ? { verifyModel: cleanVerifyModel } : {}),
+  };
+}
+
 function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
   const all = [...(result.inline ?? []), ...(result.overflow ?? [])];
   const n = (s: Finding["severity"]): number =>
@@ -182,19 +246,41 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
     warnings,
     nits,
     ...(degraded ? { degraded: true } : {}),
+    ...rowModelsFromDiagnostics(result.diagnostics),
   };
 }
 
-function outcomeToSection(outcome: ReviewerOutcome): CombinedSectionEntry {
+function outcomeToSection(
+  outcome: ReviewerOutcome,
+  configured?: RowModelConfig,
+): CombinedSectionEntry {
   let content: string;
   let row: CombinedSummaryRow;
   if (!outcome.ok) {
     const firstLine = outcome.error.split("\n")[0]?.slice(0, 300) ?? "";
+    const configuredModels = rowModelsFromInput(configured);
+    const failedPanelModels =
+      outcome.panelModels && outcome.panelModels.length > 0
+        ? formatModelList(outcome.panelModels)
+        : configuredModels.panelModels;
+    const failedModel = outcome.model
+      ? formatModelDisplay(outcome.model)
+      : !failedPanelModels?.length
+        ? configuredModels.model
+        : undefined;
+    const failedVerifyModel = outcome.verifyModel
+      ? formatModelDisplay(outcome.verifyModel)
+      : configuredModels.verifyModel;
     row = {
       verdict: "⚠️ Failed",
       scope: "—",
       takeaway: firstLine || "Reviewer failed",
       failed: true,
+      ...(failedModel ? { model: failedModel } : {}),
+      ...(failedPanelModels && failedPanelModels.length > 0
+        ? { panelModels: failedPanelModels }
+        : {}),
+      ...(failedVerifyModel ? { verifyModel: failedVerifyModel } : {}),
     };
     content = [
       `### ⚠️ ${outcome.name} · Failed`,
@@ -208,6 +294,7 @@ function outcomeToSection(outcome: ReviewerOutcome): CombinedSectionEntry {
       scope: `PR ${reasonText}`,
       takeaway: `PR ${reasonText} before publishing`,
       skipped: true,
+      ...rowModelsFromDiagnostics(outcome.result.diagnostics),
     };
     content = [
       `> ⏸️ **${outcome.name}** (skipped): the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
@@ -225,8 +312,31 @@ function outcomeToSection(outcome: ReviewerOutcome): CombinedSectionEntry {
       .replace(/^### 🔍 [^\n]+\n\n/, `### ${outcome.name}\n\n`);
     const parsed = parseSummaryRow(normalized);
     if (parsed) {
-      row = parsed;
-      content = normalized;
+      const diagModels = rowModelsFromDiagnostics(outcome.result.diagnostics);
+      const missingModel =
+        !parsed.model &&
+        !(parsed.panelModels && parsed.panelModels.length > 0) &&
+        Boolean(diagModels.model || diagModels.panelModels?.length);
+      const missingVerify =
+        !parsed.verifyModel && Boolean(diagModels.verifyModel);
+      if (missingModel || missingVerify) {
+        row = {
+          ...parsed,
+          ...(missingModel
+            ? {
+                ...(diagModels.model ? { model: diagModels.model } : {}),
+                ...(diagModels.panelModels
+                  ? { panelModels: diagModels.panelModels }
+                  : {}),
+              }
+            : {}),
+          ...(missingVerify ? { verifyModel: diagModels.verifyModel } : {}),
+        };
+        content = `${normalized}\n\n${encodeSummaryRow(row)}`;
+      } else {
+        row = parsed;
+        content = normalized;
+      }
     } else {
       row = fallbackRowForResult(outcome.result);
       content = `${normalized}\n\n${encodeSummaryRow(row)}`;
@@ -239,12 +349,16 @@ function outcomeToSection(outcome: ReviewerOutcome): CombinedSectionEntry {
   };
 }
 
-function pendingSection(reviewer: string): CombinedSectionEntry {
+function pendingSection(
+  reviewer: string,
+  configured?: RowModelConfig,
+): CombinedSectionEntry {
   const row: CombinedSummaryRow = {
     verdict: "⏳ Running",
     scope: "In progress",
     running: true,
     notRun: false,
+    ...rowModelsFromInput(configured),
   };
   const content = [
     `> ⏳ **${reviewer}** is still running...`,
@@ -253,14 +367,19 @@ function pendingSection(reviewer: string): CombinedSectionEntry {
   return { reviewer, row, content };
 }
 
-function renderProgressiveCombinedSummary(
-  entries: readonly { readonly label: string }[],
+export function renderProgressiveCombinedSummary(
+  entries: readonly {
+    readonly label: string;
+    readonly input?: RowModelConfig;
+  }[],
   outcomeSlots: readonly (ReviewerOutcome | undefined)[],
   ref?: PullRef,
 ): string {
   const sections: CombinedSectionEntry[] = entries.map((entry, idx) => {
     const outcome = outcomeSlots[idx];
-    return outcome ? outcomeToSection(outcome) : pendingSection(entry.label);
+    return outcome
+      ? outcomeToSection(outcome, entry.input)
+      : pendingSection(entry.label, entry.input);
   });
   return assembleCombinedSummary(sections, ref);
 }
@@ -269,7 +388,10 @@ export function renderCombinedSummary(
   outcomes: readonly ReviewerOutcome[],
   ref?: PullRef,
 ): string {
-  return assembleCombinedSummary(outcomes.map(outcomeToSection), ref);
+  return assembleCombinedSummary(
+    outcomes.map((outcome) => outcomeToSection(outcome)),
+    ref,
+  );
 }
 
 export type RunReviewsOptions = {
@@ -937,6 +1059,7 @@ export async function runReviews(
             ok: false,
             error: producedOutcome.error,
             kind: producedOutcome.kind,
+            ...rowModelsFromInput(input),
           };
         } else {
           const producedReview = producedOutcome.produced;
@@ -984,6 +1107,14 @@ export async function runReviews(
                     )
                   : prefetchedResolved;
 
+              const singleReviewerModel =
+                producedReview.diagnostics.model &&
+                !(
+                  producedReview.diagnostics.panelModels &&
+                  producedReview.diagnostics.panelModels.length >= 2
+                )
+                  ? producedReview.diagnostics.model
+                  : undefined;
               let inline: readonly Finding[] = producedReview.inline;
               let upgrades: readonly StreamingUpgradeAction[] = [];
               let suppressed = 0;
@@ -992,12 +1123,23 @@ export async function runReviews(
                 dedupState.entries.length > 0 &&
                 producedReview.inline.length > 0
               ) {
+                const candidateToOriginal = new Map<Finding, Finding>();
+                const dedupCandidates = producedReview.inline.map((f) => {
+                  const tagged =
+                    !f.model && singleReviewerModel
+                      ? { ...f, model: singleReviewerModel }
+                      : f;
+                  candidateToOriginal.set(tagged, f);
+                  return tagged;
+                });
                 const plan = planStreamingDedup(
-                  producedReview.inline,
+                  dedupCandidates,
                   label,
                   dedupState.entries,
                 );
-                inline = plan.inline;
+                inline = plan.inline.map(
+                  (f) => candidateToOriginal.get(f) ?? f,
+                );
                 upgrades = plan.upgrades;
                 suppressed = plan.suppressed;
                 logger.info("Cross-reviewer dedupe (streaming)", {
@@ -1056,6 +1198,11 @@ export async function runReviews(
                   );
                   continue;
                 }
+                const upgradeModel =
+                  upgrade.upgraded.model ??
+                  (upgrade.reviewer === label
+                    ? (singleReviewerModel ?? upgrade.existing.finding.model)
+                    : upgrade.existing.finding.model);
                 const upgradedBody = formatInlineComment(
                   upgrade.upgraded,
                   upgrade.reviewer,
@@ -1064,6 +1211,7 @@ export async function runReviews(
                     ref,
                     headSha: producedReview.headSha,
                     knownPaths,
+                    ...(upgradeModel ? { model: upgradeModel } : {}),
                     ...(upgrade.existing.fingerprint
                       ? {
                           fp: findingFingerprintMarker(
@@ -1087,9 +1235,13 @@ export async function runReviews(
                   );
                   const idx = dedupState.entries.indexOf(upgrade.existing);
                   if (idx >= 0) {
+                    const updatedFinding =
+                      !upgrade.upgraded.model && upgradeModel
+                        ? { ...upgrade.upgraded, model: upgradeModel }
+                        : upgrade.upgraded;
                     dedupState.entries[idx] = {
                       ...upgrade.existing,
-                      finding: upgrade.upgraded,
+                      finding: updatedFinding,
                     };
                   }
                   if (upgrade.upgradedToBlocker) {
@@ -1182,11 +1334,23 @@ export async function runReviews(
                 // and post-comment-cap) after publishReviewPullRequest succeeds
                 // so a skipped, failed, dismissed, or overflow finding never
                 // suppresses a peer reviewer's inline comment.
+                const publishedFallbackModel =
+                  diagnostics.model &&
+                  !(
+                    diagnostics.panelModels &&
+                    diagnostics.panelModels.length >= 2
+                  )
+                    ? diagnostics.model
+                    : undefined;
                 if (publishMeta) {
                   for (const posted of publishMeta.postedComments) {
+                    const storedFinding =
+                      !posted.finding.model && publishedFallbackModel
+                        ? { ...posted.finding, model: publishedFallbackModel }
+                        : posted.finding;
                     dedupState.entries.push({
                       reviewer: label,
-                      finding: posted.finding,
+                      finding: storedFinding,
                       ...(posted.commentId !== undefined
                         ? { commentId: posted.commentId }
                         : {}),
@@ -1213,9 +1377,13 @@ export async function runReviews(
                     diagnostics,
                   ).inline;
                   for (const finding of postedInline) {
+                    const storedFinding =
+                      !finding.model && publishedFallbackModel
+                        ? { ...finding, model: publishedFallbackModel }
+                        : finding;
                     dedupState.entries.push({
                       reviewer: label,
-                      finding,
+                      finding: storedFinding,
                     });
                   }
                   if (result.requestedChanges) {
@@ -1258,6 +1426,7 @@ export async function runReviews(
                   ok: false,
                   error: reason,
                   kind: err instanceof HarnessError ? err.kind : undefined,
+                  ...rowModelsFromInput(input),
                 };
               }
             }
@@ -1339,6 +1508,7 @@ export async function runReviews(
           name: entry.label,
           ok: false as const,
           error: "Reviewer completed without an outcome",
+          ...rowModelsFromInput(entry.input),
         };
       }
       return slot;
@@ -1493,6 +1663,7 @@ export async function runReviews(
                 ok: false,
                 error: p.outcome.error,
                 kind: p.outcome.kind,
+                ...rowModelsFromInput(p.input),
               },
             };
           }
@@ -1586,6 +1757,7 @@ export async function runReviews(
                   ok: false as const,
                   error: reason,
                   kind: err instanceof HarnessError ? err.kind : undefined,
+                  ...rowModelsFromInput(p.input),
                 },
               };
             });
@@ -1604,6 +1776,7 @@ export async function runReviews(
           name: entry.label,
           ok: false as const,
           error: "Reviewer completed without an outcome",
+          ...rowModelsFromInput(entry.input),
         };
       }
       return slot;

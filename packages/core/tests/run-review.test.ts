@@ -735,7 +735,7 @@ describe("comment cap", () => {
       "Additional findings (ranked below the 1-comment cap)",
     );
     expect(body).toContain(
-      "- [`svc/a.ts:2`](https://github.com/acme/app/blob/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/svc/a.ts#L2) [nit] nit",
+      "- [`svc/a.ts:2`](https://github.com/acme/app/blob/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/svc/a.ts#L2) [nit] (`model-a`, `model-b`) nit",
     );
   });
 
@@ -861,7 +861,7 @@ describe("runReview end to end", () => {
     expect(result.inline.map((f) => `${f.path}:${f.line}`)).toEqual([
       "svc/b.ts:11",
     ]);
-    expect(result.diagnostics).toEqual({
+    expect(result.diagnostics).toMatchObject({
       mode: "agentic",
       verify: "passed",
       incremental: "delta",
@@ -875,7 +875,10 @@ describe("runReview end to end", () => {
       cappedDropped: 0,
       salvagedFindings: 0,
       degradedLegs: [],
+      harness: "fake",
+      verifyHarness: "fake",
     });
+    expect(result.diagnostics.durationMs).toBeGreaterThanOrEqual(0);
 
     // Only B's prior thread resolved, and only after review + summary posted.
     expect(api.calls).toEqual([
@@ -1188,7 +1191,7 @@ describe("runReview end to end", () => {
       "ensemble:model-b:done",
       "ensemble:model-c:error",
       "fallback:model-c:error",
-      "verify:done",
+      "verify:model-b:done",
     ]);
     expect(result.inline.map((f) => `${f.path}:${f.line}`)).toEqual([
       "svc/a.ts:2",
@@ -1485,7 +1488,7 @@ describe("runReview end to end", () => {
     expect(events.map((e) => `${e.phase}:${e.type}`)).toEqual([
       "ensemble:model-a:done",
       "ensemble:model-b:done",
-      "verify:done",
+      "verify:model-b:done",
     ]);
     // The majority-confirmed finding was rejected by verification.
     expect(result.inline).toEqual([]);
@@ -3032,7 +3035,12 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
           }
         | undefined
     )?.comments?.[0]?.body;
-    expect(postedInline).toContain("🔎 1/2 · verified");
+    expect(postedInline).toContain(
+      "🔎 1/2 (`gpt-5.4`) · verified by `claude-opus-4-6`",
+    );
+    expect(postedInline).toContain(
+      "<!-- loupe:model:flagged=gpt-5.4;verified=claude-opus-4-6 -->",
+    );
     expect(postedInline).not.toContain("🤝");
   });
 

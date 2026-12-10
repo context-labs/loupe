@@ -20,10 +20,13 @@ export {
 export {
   PI_CREDENTIAL_KEYS,
   compactPiContext,
+  compactPiContextWithWatermark,
   estimatePiContextTokens,
+  isRetryableTurnError,
   piHarness,
   resolvePiModel,
   type CompactPiContextOptions,
+  type CompactPiContextResult,
   type PiHarnessOptions,
   type ResolvedPiModel,
 } from "./pi";
@@ -251,6 +254,12 @@ export type HarnessContext = {
    * trace events so downstream renderers can group them; purely informational.
    */
   readonly phase?: string;
+  /**
+   * Optional callback invoked with the actual resolved model identifier (and
+   * again if the harness switches to a fallback model) so callers can record
+   * which model actually produced the answer.
+   */
+  readonly onResolvedModel?: (model: string) => void;
   readonly logger: Logger;
 };
 
@@ -1088,6 +1097,14 @@ export function whipHarness(): Harness {
         // `-system-file` (older whip) and one for `-cache-key` (older whip or
         // strict provider rejecting prompt_cache_key).
         const target = resolveWhipTargetForCli(ctx.model, ctx.whipConfig);
+        const resolvedModel =
+          ctx.model?.trim() ||
+          target.model ||
+          ctx.whipConfig?.defaultModel?.trim() ||
+          ctx.whipConfig?.models[0]?.trim();
+        if (resolvedModel) {
+          ctx.onResolvedModel?.(resolvedModel);
+        }
         for (;;) {
           const args = buildWhipArgs({
             maxTurns,

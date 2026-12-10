@@ -357,13 +357,29 @@ function renderPhase(phase: PhaseTrace): string {
   return out.filter(Boolean).join("\n\n");
 }
 
+function collectTraceModels(events: readonly HarnessTraceEvent[]): string[] {
+  return [
+    ...new Set(
+      events
+        .map((event) => event.model?.trim())
+        .filter((model): model is string => Boolean(model)),
+    ),
+  ];
+}
+
+function formatTraceModels(models: readonly string[]): string | undefined {
+  if (models.length === 0) return undefined;
+  return models.map((model) => `\`${inline(model)}\``).join(", ");
+}
+
 export function renderTraceSection(
   name: string,
   events: readonly HarnessTraceEvent[],
   opts: { harness?: string } = {},
 ): string {
   const phases = splitPhases(events);
-  const model = events.find((event) => event.model)?.model;
+  const models = collectTraceModels(events);
+  const modelMeta = formatTraceModels(models);
   const tools = events.filter((event) => event.type === "tool_start").length;
   const failed = events.some((event) => event.type === "error");
   const completed = events.some((event) => event.type === "done");
@@ -371,7 +387,7 @@ export function renderTraceSection(
   const traceSummary = summarizeTrace(events);
   const meta = [
     `\`${inline(opts.harness ?? "unknown")}\``,
-    model ? `\`${inline(model)}\`` : undefined,
+    modelMeta,
     `${tools} inspection${tools === 1 ? "" : "s"}`,
     ...formatUsageInlineStats(traceSummary),
   ]
@@ -431,7 +447,8 @@ export function renderReviewsTrace(traces: readonly ReviewerTrace[]): string {
       const failed = trace.events.some((e) => e.type === "error");
       const completed = trace.events.some((e) => e.type === "done");
       const status = failed ? "⚠️ Failed" : completed ? "✅ Done" : "➖ Empty";
-      const model = trace.events.find((e) => e.model)?.model;
+      const models = collectTraceModels(trace.events);
+      const modelCell = formatTraceModels(models);
       const tools = trace.events.filter((e) => e.type === "tool_start").length;
       if (anyUsage) {
         const s = summaries[index] ?? summarizeTrace(trace.events);
@@ -450,11 +467,11 @@ export function renderReviewsTrace(traces: readonly ReviewerTrace[]): string {
             ? formatDurationMs(s.durationMs)
             : "-";
         rows.push(
-          `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${model ? `\`${inline(model)}\`` : "-"} | ${tools} | ${tokensCell} | ${cacheCell} | ${costCell} | ${durationCell} |`,
+          `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${modelCell ?? "-"} | ${tools} | ${tokensCell} | ${cacheCell} | ${costCell} | ${durationCell} |`,
         );
       } else {
         rows.push(
-          `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${model ? `\`${inline(model)}\`` : "—"} | ${tools} |`,
+          `| **${inline(trace.reviewer)}** | ${status} | \`${inline(trace.harness ?? "unknown")}\` | ${modelCell ?? "—"} | ${tools} |`,
         );
       }
     }
