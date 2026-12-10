@@ -2803,15 +2803,15 @@ function renderCompactMetaLine(
   return `<sub>${bits.join(" · ")}</sub>`;
 }
 
-type SeverityCounts = {
+export type SeverityCounts = {
   readonly blockers: number;
   readonly warnings: number;
   readonly nits: number;
 };
 
-function countSeverities(
+export function countSeverities(
   inline: readonly Finding[],
-  review: ReviewOutput,
+  review: Pick<ReviewOutput, "concerns">,
   overflow: readonly Finding[] = [],
 ): SeverityCounts {
   const all = [...inline, ...overflow, ...review.concerns];
@@ -2824,6 +2824,47 @@ function countSeverities(
     else nits++;
   }
   return { blockers, warnings, nits };
+}
+
+/**
+ * Synthesize an accurate post-filter summary sentence when all candidate
+ * findings were cleared by verification, cross-reviewer deduplication, human
+ * dismissal, noise-profile filtering, or incremental scope filtering. Prevents
+ * a "✅ No issues" verdict from sitting next to a stale pre-filter bug summary.
+ */
+export function synthesizeFilteredCleanSummary(
+  d: ReviewDiagnostics | undefined,
+): string | undefined {
+  if (!d) return undefined;
+  const reasons: string[] = [];
+  let total = 0;
+  if (d.verifyDropped > 0) {
+    total += d.verifyDropped;
+    reasons.push(`${d.verifyDropped} rejected by verification`);
+  }
+  if (d.crossReviewerDropped > 0) {
+    total += d.crossReviewerDropped;
+    reasons.push(
+      `${d.crossReviewerDropped} duplicate${d.crossReviewerDropped === 1 ? "" : "s"} covered by another reviewer`,
+    );
+  }
+  if (d.dismissedDropped > 0) {
+    total += d.dismissedDropped;
+    reasons.push(`${d.dismissedDropped} already resolved by a human`);
+  }
+  if (d.profileDropped > 0) {
+    total += d.profileDropped;
+    reasons.push(`${d.profileDropped} below noise profile`);
+  }
+  if (d.outOfScopeDropped > 0) {
+    total += d.outOfScopeDropped;
+    reasons.push(`${d.outOfScopeDropped} outside incremental scope`);
+  }
+  if (total === 0) return undefined;
+  if (reasons.length === 1 && reasons[0]) {
+    return `No remaining issues (${reasons[0]}).`;
+  }
+  return `No remaining issues (${total} filtered: ${reasons.join(", ")}).`;
 }
 
 /** Concise verdict string across inline findings, overflow, and PR-level concerns. */
@@ -4148,6 +4189,15 @@ type RenderReviewBodyInput = {
   readonly combined: boolean;
 };
 
+/** Escape raw HTML `<details>`/`<summary>` tags outside code spans/fences so model text cannot break out of a wrapper drawer. */
+function escapeDetailsMarkup(markdown: string): string {
+  return markdown.replace(
+    /(```[\s\S]*?```|`[^`\n]+`)|<(\/?(?:details|summary)\b[^>]*)>/gi,
+    (match, code: string | undefined, tag: string | undefined) =>
+      code !== undefined ? match : `&lt;${tag ?? ""}&gt;`,
+  );
+}
+
 /** Assemble the rich Markdown review body from the structured review output. */
 function renderReviewBody(input: RenderReviewBodyInput): string {
   const {
@@ -4177,7 +4227,14 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const commitLink = `[\`${shortSha}\`](${commitUrl})`;
   const checked = review.checked ?? [];
   const counts = countSeverities(inline, review, overflow);
-  const takeaway = summaryTakeaway(review.summary);
+  const filteredCleanSummary =
+    counts.blockers + counts.warnings + counts.nits === 0 &&
+    dropped.length === 0
+      ? synthesizeFilteredCleanSummary(diagnostics)
+      : undefined;
+  const takeaway = filteredCleanSummary
+    ? truncateCleanly(filteredCleanSummary, SUMMARY_TAKEAWAY_MAX_CHARS)
+    : summaryTakeaway(review.summary);
 
   const sortedInline = inline
     .map((finding, index) => ({ finding, index }))
@@ -4283,10 +4340,23 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   });
 
   if (isCleanCollapsible) {
+    const rawSummary = review.summary.trim();
     const inner: string[] = [
       `#### **${reviewerName}** · ${scope}`,
-      review.summary.trim() || "No issues found.",
+      filteredCleanSummary ?? (rawSummary || "No issues found."),
     ];
+    if (filteredCleanSummary && rawSummary) {
+      const safeSummary = escapeDetailsMarkup(rawSummary);
+      if (safeSummary.includes("\n")) {
+        const quoted = safeSummary
+          .split(/\r?\n/)
+          .map((line) => (line ? `> ${line}` : ">"))
+          .join("\n");
+        inner.push(`> _Pre-filter reviewer note:_\n>\n${quoted}`);
+      } else {
+        inner.push(`> _Pre-filter reviewer note:_ ${safeSummary}`);
+      }
+    }
     if (checked.length > 0) {
       inner.push(
         `**Checked**\n${checked.map((c) => `- ${c.replace(/\s+/g, " ").trim()}`).join("\n")}`,
@@ -4342,7 +4412,24 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     );
     if (singleProgress) parts.push(singleProgress);
   }
-  if (review.summary.trim()) {
+  if (filteredCleanSummary) {
+    parts.push(filteredCleanSummary);
+    if (review.summary.trim()) {
+      const summaryText = escapeDetailsMarkup(
+        knownPaths.length > 0
+          ? enrichMarkdownCitations(review.summary.trim(), {
+              owner: ref.owner,
+              repo: ref.repo,
+              headSha,
+              knownPaths,
+            }).markdown
+          : review.summary.trim(),
+      );
+      parts.push(
+        `<details><summary>Pre-filter reviewer summary</summary>\n\n${summaryText}\n\n</details>`,
+      );
+    }
+  } else if (review.summary.trim()) {
     const summaryText =
       knownPaths.length > 0
         ? enrichMarkdownCitations(review.summary.trim(), {

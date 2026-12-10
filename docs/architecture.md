@@ -80,9 +80,11 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
   `streaming reply` logs, `tool_start`/`tool_end` become `tool call` logs; it
   reassembles the assistant text from the stream. whip uses `-max-turns`
   (default `20` agentic, configurable via `maxTurns` / `--max-turns`, or `10`
-  one-shot as a safety cap), `-system-file <path>` (with automatic fallback to
+  one-shot as a safety cap), `-system-file <path>` (with memoized fallback to
   `-system` for older whip binaries), `-m <model>`, optional `-p <provider>`,
-  and optional `-cache-key` (with automatic retry without it if rejected).
+  and optional `-cache-key` (with a process-wide single-flight capability probe
+  and memoized fallback per `(binary, providerUrl, model)` when rejected;
+  modeled in `formal/capability-probe/`).
 - `registry()` maps name → harness; `getHarness(name)` throws with the known set.
 
 ## action files

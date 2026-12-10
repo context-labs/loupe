@@ -204,7 +204,7 @@ what you need, STOP and respond with ONLY the final JSON object.`.trim();
 
 const AGENTIC_DIRECTIVE_NO_SUBAGENTS = `
 You HAVE repository access: the full checkout is your working directory and you
-may use your read-only tools (read_file, grep_files, find_files, git_inspect) to
+may use your read-only tools (read_file, read_files, grep_files, find_files, git_inspect) to
 inspect files. When the scoped diff is small, the user message inlines the full
 unified diff directly so you do not need to spend turns reading the diff file.
 For larger diffs, the user message gives you the LIST of changed files and the
@@ -217,10 +217,11 @@ indexes/constraints the diff interacts with). Ground each finding in what you
 actually found, not a guess.
 
 Your tool budget is limited. Spend it on the change's callers and contracts
-first. Call independent read-only tools in parallel when investigating multiple
-files or callers. If you suspect a blocker and have budget left, get one
-independent confirmation before reporting it. When you have what you need, STOP
-and respond with ONLY the final JSON object.`.trim();
+first. Call independent read-only tools in parallel (or batch multi-file reads
+with read_files) when investigating multiple files or callers. Do not re-read
+a file range you already inspected. If you suspect a blocker and have budget
+left, get one independent confirmation before reporting it. When you have what
+you need, STOP and respond with ONLY the final JSON object.`.trim();
 
 const REASONING_NOTE: Record<ReasoningEffort, string> = {
   low: "Reasoning effort: low. Do a quick pass; flag only obvious, high-confidence issues.",
@@ -574,16 +575,21 @@ couldn't see.`.trim();
 
 const AGENTIC_VERIFY_DIRECTIVE = `
 You HAVE repository access: the full checkout is your working directory and you
-may use your tools to read files. For each finding, READ the surrounding code the
-claim depends on — the enclosing function, early returns, callers, schema
-definitions, docs — and judge the finding against what you actually find.
+may use your tools to read files. For each finding, READ the surrounding code
+the claim depends on and run this three-step check before accepting it:
+1. Confirm the quoted code, line behavior, and referenced symbols match HEAD
+   and behave as claimed.
+2. Actively inspect enclosing functions, early returns, guards, callers,
+   validation layers, schema definitions, and tests for anything that prevents
+   the claimed trigger or failure path.
+3. If the surrounding code REFUTES the claim, mark it real: false. Also mark
+   real: false when the claim depends on an unreachable or purely hypothetical
+   input with no concrete path, re-raises an accepted precedent, or duplicates
+   another finding in the list.
 
-A finding that claims something about code outside the diff MUST be checked
-against the real code. If the surrounding code REFUTES the claim, mark it
-real: false. Do NOT keep a finding merely because the supporting code is outside
-the diff — you can read it, so read it and judge. Reject findings that are
-speculative, factually wrong about what the code does, or duplicates. Keep
-findings that are real and correct.`.trim();
+Do NOT keep a finding merely because the supporting code is outside the diff:
+read it and verify. Keep findings whose trigger and wrong outcome hold against
+the real code, and calibrate inflated severities down when warranted.`.trim();
 
 export function buildVerifySystemPrompt(opts?: {
   agentic?: boolean;

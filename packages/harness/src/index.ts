@@ -23,13 +23,17 @@ export {
   type HarnessErrorKind,
 } from "./errors";
 export {
+  DEFAULT_COMPACTION_MAX_TOKENS,
   PI_CREDENTIAL_KEYS,
+  clearPiPromptCacheKeyMemo,
   compactPiContext,
   compactPiContextWithWatermark,
   estimatePiContextTokens,
+  isCompleteJsonObjectText,
   isRetryableTurnError,
   piHarness,
   resolvePiModel,
+  wrapUpThinkingLevel,
   type CompactPiContextOptions,
   type CompactPiContextResult,
   type PiHarnessOptions,
@@ -37,6 +41,8 @@ export {
 } from "./pi";
 export {
   ALLOWED_GIT_SUBCOMMANDS,
+  MAX_READ_FILES_BATCH,
+  MAX_READ_FILES_BATCH_BYTES,
   clearGitNeutralizerCache,
   createPiTools,
   resolveJailedPath,
@@ -412,16 +418,15 @@ export function armTimeout(
   label: string,
   reject: (err: HarnessError) => void,
   detached = false,
+  timeoutMs = HARNESS_TIMEOUT_MS,
 ): () => void {
+  const effectiveMs = Math.max(1, Math.floor(timeoutMs));
   const timer = setTimeout(() => {
     killProcessTree(child, "SIGKILL", detached);
     reject(
-      new HarnessError(
-        `${label} timed out after ${HARNESS_TIMEOUT_MS}ms`,
-        "timeout",
-      ),
+      new HarnessError(`${label} timed out after ${effectiveMs}ms`, "timeout"),
     );
-  }, HARNESS_TIMEOUT_MS);
+  }, effectiveMs);
   timer.unref?.();
   return () => clearTimeout(timer);
 }
@@ -675,6 +680,8 @@ export function runWhipStreaming(
   ctx: HarnessContext,
   binary = "whip",
   idleTimeoutMs = HARNESS_IDLE_TIMEOUT_MS,
+  onFirstActivity?: () => void,
+  timeoutMs = HARNESS_TIMEOUT_MS,
 ): Promise<string> {
   const log = ctx.logger.child("whip");
   // Known secrets (resolved credential values handed to the subprocess via env)
@@ -741,7 +748,7 @@ export function runWhipStreaming(
       clearAllTimers();
       reject(err);
     };
-    clearTimer = armTimeout(child, "whip", settleReject, detached);
+    clearTimer = armTimeout(child, "whip", settleReject, detached, timeoutMs);
     idleTimer = armIdleTimeout(
       child,
       "whip",
@@ -756,6 +763,7 @@ export function runWhipStreaming(
     let thinkingLogged = 0; // reasoning chars already flushed to the log
     let stderr = "";
     let final: string | undefined;
+    let firstActivity = onFirstActivity;
     const stderrLogRedactor = createStreamingRedactor(secrets);
     const nonJsonLogRedactor = createStreamingRedactor(secrets);
     const flushDebugLogs = (): void => {
@@ -777,8 +785,21 @@ export function runWhipStreaming(
         if (scrubbed) log.debug(scrubbed);
         return;
       }
+      const type = event?.["type"];
+      if (
+        firstActivity &&
+        (type === "reasoning" ||
+          type === "text" ||
+          type === "tool_start" ||
+          type === "tool_end" ||
+          type === "done")
+      ) {
+        const notify = firstActivity;
+        firstActivity = undefined;
+        notify();
+      }
       for (const t of whipEventToTrace(event, secrets)) emit(t);
-      switch (event["type"]) {
+      switch (type) {
         case "reasoning":
           if (typeof event["delta"] === "string") {
             thinking += event["delta"].length;
@@ -1038,6 +1059,76 @@ export function materializeWhipHome(
   return env;
 }
 
+type CacheKeyProbeOutcome = "settled" | "inconclusive";
+
+type CacheKeyProbe = {
+  status: "probing";
+  promise: Promise<CacheKeyProbeOutcome>;
+  resolve: (outcome: CacheKeyProbeOutcome) => void;
+};
+
+type CacheKeyCapabilityEntry =
+  | { status: "supported" }
+  | { status: "unsupported" }
+  | CacheKeyProbe;
+
+const unsupportedSystemFileBinaries = new Set<string>();
+const unsupportedCacheKeyBinaries = new Set<string>();
+const cacheKeyCapabilities = new Map<string, CacheKeyCapabilityEntry>();
+
+/** Reset capability observations between tests. */
+export function clearWhipCapabilityCache(): void {
+  unsupportedSystemFileBinaries.clear();
+  unsupportedCacheKeyBinaries.clear();
+  cacheKeyCapabilities.clear();
+}
+
+function isCacheKeyFlagMissingError(err: unknown): boolean {
+  return /flag provided but not defined: -cache-key/.test(String(err));
+}
+
+const UNSUPPORTED_CACHE_KEY_RE =
+  /\b(?:400|422|unrecognized|unknown|unsupported|invalid|unexpected|extra_forbidden|additional properties|not (?:allowed|supported|permitted|recognized)|bad request)\b/i;
+
+function isMemoizableCacheKeyRejection(err: unknown): boolean {
+  if (isCacheKeyFlagMissingError(err)) return true;
+  const msg = String(err);
+  return (
+    /prompt_cache_key/i.test(msg) &&
+    UNSUPPORTED_CACHE_KEY_RE.test(msg) &&
+    !["timeout", "rate-limit", "quota"].includes(classifyHarnessError(msg)) &&
+    !/\b50[0234]\b/.test(msg) &&
+    !/\b(?:timed?\s*out|timeout)\b/i.test(msg)
+  );
+}
+
+const DEFAULT_CACHE_KEY_PROBE_WAIT_MS = 30_000;
+
+async function waitForCacheKeyProbe(
+  promise: Promise<CacheKeyProbeOutcome>,
+  maxWaitMs: number,
+  deadlineRemainingMs: number,
+): Promise<CacheKeyProbeOutcome | "wait-cap" | "timeout"> {
+  if (deadlineRemainingMs <= 0) return "timeout";
+  const effectiveWaitMs = Math.min(maxWaitMs, deadlineRemainingMs);
+  const expiresDeadline = deadlineRemainingMs <= maxWaitMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<"wait-cap" | "timeout">((resolve) => {
+        timer = setTimeout(
+          () => resolve(expiresDeadline ? "timeout" : "wait-cap"),
+          effectiveWaitMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
  * Decide whether a whip failure is a prompt-cache-key incompatibility worth one
  * retry without the key. Two cases, both requiring a key was actually sent:
@@ -1056,10 +1147,7 @@ export function shouldRetryWithoutCacheKey(
 ): boolean {
   if (!cacheKey) return false;
   const msg = String(err);
-  return (
-    /flag provided but not defined: -cache-key/.test(msg) ||
-    /prompt_cache_key/i.test(msg)
-  );
+  return isCacheKeyFlagMissingError(msg) || /prompt_cache_key/i.test(msg);
 }
 
 /**
@@ -1117,13 +1205,54 @@ export function buildWhipArgs(opts: {
  * upstream v1.0.0 rename to `whipcode` removed it), loupe falls back to a
  * pinned release download so harness "whip" keeps working with no user action.
  */
-export function whipHarness(): Harness {
+export function whipHarness(options?: {
+  readonly timeoutMs?: number;
+}): Harness {
+  const timeoutMs =
+    typeof options?.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? options.timeoutMs
+      : HARNESS_TIMEOUT_MS;
   return {
     name: "whip",
     credentialKeys: [],
     available: () => resolveWhipBinary(null).then((b) => b !== null),
     review: async (ctx) => {
+      const deadlineMs = Date.now() + timeoutMs;
       const binary = (await resolveWhipBinary(ctx.logger)) ?? "whip";
+      const target = resolveWhipTargetForCli(ctx.model, ctx.whipConfig);
+      const effectiveModelSpec =
+        ctx.model?.trim() ||
+        ctx.whipConfig?.defaultModel?.trim() ||
+        ctx.whipConfig?.models[0]?.trim();
+      const capTarget = resolveWhipTargetForCli(
+        effectiveModelSpec,
+        ctx.whipConfig,
+      );
+      const resolvedModel =
+        ctx.model?.trim() || target.model || effectiveModelSpec;
+      const providerKey = ctx.whipConfig
+        ? (listWhipProviders(ctx.whipConfig).find(
+            (p) => p.name === capTarget.provider,
+          )?.baseUrl ?? ctx.whipConfig.provider.baseUrl)
+        : (capTarget.provider ?? "");
+      const capKey = `${binary}\0${providerKey}\0${capTarget.model ?? resolvedModel ?? ""}`;
+      let probe: CacheKeyProbe | undefined;
+      const releaseProbe = (
+        outcome: "supported" | "unsupported" | "inconclusive" = "inconclusive",
+      ): void => {
+        if (!probe) return;
+        if (cacheKeyCapabilities.get(capKey) === probe) {
+          if (outcome === "supported") {
+            cacheKeyCapabilities.set(capKey, { status: "supported" });
+          } else {
+            cacheKeyCapabilities.delete(capKey);
+          }
+        }
+        probe.resolve(outcome === "inconclusive" ? "inconclusive" : "settled");
+        probe = undefined;
+      };
       // Agentic reviews need room to explore the checkout with tools; headless
       // diff-only reviews should answer in one turn, capped as a safety net.
       // The agentic cap is configurable (config.json maxTurns / --max-turns).
@@ -1149,23 +1278,66 @@ export function whipHarness(): Harness {
       const tempDir =
         whipEnv["WHIP_HOME"] ?? mkdtempSync(join(tmpdir(), "loupe-whip-"));
       const systemFilePath = join(tempDir, "system-prompt.txt");
-      let useSystemFile = true;
+      let useSystemFile = !unsupportedSystemFileBinaries.has(binary);
       let cacheKey = ctx.cacheKey;
       try {
-        writeFileSync(systemFilePath, ctx.systemPrompt, "utf8");
+        if (useSystemFile)
+          writeFileSync(systemFilePath, ctx.systemPrompt, "utf8");
+        if (resolvedModel) ctx.onResolvedModel?.(resolvedModel);
         // Bounded flag-compatibility retries: at most one downgrade for
         // `-system-file` (older whip) and one for `-cache-key` (older whip or
         // strict provider rejecting prompt_cache_key).
-        const target = resolveWhipTargetForCli(ctx.model, ctx.whipConfig);
-        const resolvedModel =
-          ctx.model?.trim() ||
-          target.model ||
-          ctx.whipConfig?.defaultModel?.trim() ||
-          ctx.whipConfig?.models[0]?.trim();
-        if (resolvedModel) {
-          ctx.onResolvedModel?.(resolvedModel);
-        }
         for (;;) {
+          while (cacheKey) {
+            const entry = cacheKeyCapabilities.get(capKey);
+            if (
+              unsupportedCacheKeyBinaries.has(binary) ||
+              entry?.status === "unsupported"
+            ) {
+              cacheKey = undefined;
+              releaseProbe("unsupported");
+              break;
+            }
+            if (entry?.status === "supported" || (probe && entry === probe))
+              break;
+            if (entry?.status === "probing") {
+              const remainingMs = deadlineMs - Date.now();
+              const waitOutcome = await waitForCacheKeyProbe(
+                entry.promise,
+                DEFAULT_CACHE_KEY_PROBE_WAIT_MS,
+                remainingMs,
+              );
+              if (waitOutcome === "timeout") {
+                throw new HarnessError(
+                  `whip timed out after ${timeoutMs}ms`,
+                  "timeout",
+                );
+              }
+              if (
+                waitOutcome === "inconclusive" ||
+                waitOutcome === "wait-cap"
+              ) {
+                // Probe failed transiently or exceeded the bounded wait cap;
+                // proceed concurrently within this caller's remaining budget
+                // rather than blocking or chaining another serial timeout.
+                break;
+              }
+              continue;
+            }
+            const { promise, resolve } =
+              Promise.withResolvers<CacheKeyProbeOutcome>();
+            probe = { status: "probing", promise, resolve };
+            cacheKeyCapabilities.set(capKey, probe);
+            break;
+          }
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            throw new HarnessError(
+              `whip timed out after ${timeoutMs}ms`,
+              "timeout",
+            );
+          }
+          useSystemFile &&= !unsupportedSystemFileBinaries.has(binary);
           const args = buildWhipArgs({
             maxTurns,
             ...(useSystemFile
@@ -1175,10 +1347,24 @@ export function whipHarness(): Harness {
             provider: target.provider,
             cacheKey,
           });
+          let sawActivity = false;
           try {
-            return await runWhipStreaming(args, runCtx, binary);
+            const output = await runWhipStreaming(
+              args,
+              runCtx,
+              binary,
+              undefined,
+              () => {
+                sawActivity = true;
+                releaseProbe("supported");
+              },
+              remainingMs,
+            );
+            releaseProbe("supported");
+            return output;
           } catch (err: unknown) {
             if (shouldRetryWithoutSystemFile(err, useSystemFile)) {
+              unsupportedSystemFileBinaries.add(binary);
               ctx.logger
                 .child("whip")
                 .warn(
@@ -1187,7 +1373,16 @@ export function whipHarness(): Harness {
               useSystemFile = false;
               continue;
             }
-            if (shouldRetryWithoutCacheKey(err, cacheKey)) {
+            if (!sawActivity && shouldRetryWithoutCacheKey(err, cacheKey)) {
+              let settledUnsupported = false;
+              if (isCacheKeyFlagMissingError(err)) {
+                unsupportedCacheKeyBinaries.add(binary);
+                settledUnsupported = true;
+              } else if (isMemoizableCacheKeyRejection(err)) {
+                cacheKeyCapabilities.set(capKey, { status: "unsupported" });
+                settledUnsupported = true;
+              }
+              releaseProbe(settledUnsupported ? "unsupported" : "inconclusive");
               ctx.logger
                 .child("whip")
                 .warn(
@@ -1201,6 +1396,7 @@ export function whipHarness(): Harness {
           }
         }
       } finally {
+        releaseProbe();
         try {
           rmSync(tempDir, { recursive: true, force: true });
         } catch {
