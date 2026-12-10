@@ -30,11 +30,35 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
+          no-cache: true
       - run: bun install --frozen-lockfile
       - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
         with:
-          version: 3.x
+          version: "3.55.0"
       - run: task check
+      - name: Install everystate (v0.4.6)
+        run: |
+          set -euo pipefail
+          tag="v0.4.6"
+          sha="aa98e9503c5f44e75746a0cbe6521a17f1f31537fef62820beb4550db4d12c9f"
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
+          echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
+          tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmpdir/everystate" "$HOME/.local/bin/everystate"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/everystate" --version
+      - name: Verify TLA+ formal specs
+        run: task formal
+      - name: Production-install smoke test
+        run: |
+          set -euo pipefail
+          rm -rf node_modules packages/*/node_modules
+          bun install --frozen-lockfile --production
+          bun run packages/action/src/cli.ts --help >/dev/null
+          bun -e 'await import("./packages/action/src/config.ts"); await import("./packages/action/src/orchestrate.ts"); await import("./packages/action/src/respond.ts"); await import("./packages/action/src/output.ts");'
 
   release:
     needs: check
@@ -47,29 +71,59 @@ jobs:
           fetch-depth: 0 # full history so the tag move is a real commit ref
           persist-credentials: false
 
-      # Move the major tag (v0.11.0 -> v0) so `@v0` consumers pick this up.
+      # Move the major tag (e.g. v0.26.0 -> v0) only for the highest stable
+      # semver release within its major series so backports/prereleases never
+      # regress `@v0` backwards.
       - name: Move the major tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME}"                     # e.g. v0.11.0
-          major="v$(echo "${version#v}" | cut -d. -f1)"    # -> v0
+          version="${GITHUB_REF_NAME}"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping major tag move for non-stable tag $version"
+            exit 0
+          fi
+          major="v$(echo "${version#v}" | cut -d. -f1)"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="$auth_header" \
+            git fetch --tags --force origin
+          highest="$(
+            { git tag -l "${major}.*.*"; printf '%s\n' "$version"; } \
+              | grep -E "^${major}\.[0-9]+\.[0-9]+$" \
+              | LC_ALL=C sort -V \
+              | tail -n 1
+          )"
+          if [ "$version" != "$highest" ]; then
+            echo "Skipping $major tag move: $version is older than highest stable tag $highest"
+            exit 0
+          fi
+          current_major_sha="$(git rev-parse "${major}^{commit}" 2>/dev/null || true)"
+          if [ "$current_major_sha" = "$GITHUB_SHA" ]; then
+            echo "$major already points to $GITHUB_SHA (from $version); skipping push"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -f "$major" "$GITHUB_SHA"
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           GIT_CONFIG_COUNT=1 \
           GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
           GIT_CONFIG_VALUE_0="$auth_header" \
             git push -f origin "$major"
           echo "Moved $major -> $GITHUB_SHA (from $version)"
 
-      # Publish the GitHub Release with auto-generated notes.
+      # Publish the GitHub Release with auto-generated notes (idempotent on rerun).
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} already exists; skipping creation."
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

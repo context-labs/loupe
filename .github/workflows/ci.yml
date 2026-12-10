@@ -1,6 +1,7 @@
 name: CI
 
-# loupe's own checks: format + lint + typecheck + unit tests (task check).
+# loupe's own checks: format + lint + typecheck + unit tests + audit (task check),
+# TLA+ formal verification (task formal), and production-install smoke test.
 # This is the required signal on a loupe PR. The advisory self-review lives in
 # loupe-review.yml (non-blocking).
 
@@ -29,5 +30,28 @@ jobs:
       - run: bun install --frozen-lockfile
       - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
         with:
-          version: 3.x
+          version: "3.55.0"
       - run: task check
+      - name: Install everystate (v0.4.6)
+        run: |
+          set -euo pipefail
+          tag="v0.4.6"
+          sha="aa98e9503c5f44e75746a0cbe6521a17f1f31537fef62820beb4550db4d12c9f"
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
+          echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
+          tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmpdir/everystate" "$HOME/.local/bin/everystate"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/everystate" --version
+      - name: Verify TLA+ formal specs
+        run: task formal
+      - name: Production-install smoke test
+        run: |
+          set -euo pipefail
+          rm -rf node_modules packages/*/node_modules
+          bun install --frozen-lockfile --production
+          bun run packages/action/src/cli.ts --help >/dev/null
+          bun -e 'await import("./packages/action/src/config.ts"); await import("./packages/action/src/orchestrate.ts"); await import("./packages/action/src/respond.ts"); await import("./packages/action/src/output.ts");'

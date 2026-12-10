@@ -82,8 +82,8 @@ Optional top-level `whip` configuration in `.loupe.json` declares an OpenAI-comp
 Top level or per reviewer, a string or a list:
 
 ```jsonc
-{ "dir": "inference" }                         // one directory
-{ "dir": ["inference", "elixir_engine"] }      // two systems reviewed together
+{ "dir": "packages/api" }                        // one directory
+{ "dir": ["packages/api", "services/worker"] }   // two systems reviewed together
 ```
 
 Only changed files under a listed directory are in scope, and convention docs
@@ -129,7 +129,7 @@ loupe reads the target repo's own docs at the PR head and injects them into the
 review — no vendored rules. Default paths:
 `CLAUDE.md, AGENTS.md, .loupe.md, CONTRIBUTING.md` (override with `--conventions`
 or `LOUPE_CONVENTION_PATHS`). With `--dir`, paths resolve under the subdir
-(`inference/AGENTS.md`).
+(`packages/api/AGENTS.md`).
 
 ## Skills
 
