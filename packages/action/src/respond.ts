@@ -33,6 +33,7 @@ import {
 import { resolveCredentials } from "@loupe/credentials";
 import {
   getHarness,
+  HarnessError,
   whipApiKeyEnvs,
   type HarnessTraceEvent,
 } from "@loupe/harness";
@@ -264,6 +265,56 @@ function git(cwd: string, args: readonly string[]): string {
   return res.status === 0 ? res.stdout.trim() : "";
 }
 
+/** Run a git command in the checkout and throw a redacted error if exit status !== 0. */
+export function gitOrThrow(
+  cwd: string,
+  args: readonly string[],
+  token?: string,
+): string {
+  const res = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  if (res.status !== 0) {
+    const stderr = redactGitAuth(
+      res.stderr || res.error?.message || "git command failed",
+      token,
+    )
+      .trim()
+      .slice(0, 300);
+    const subcommand = args[0] ?? "command";
+    throw new Error(`git ${subcommand} failed: ${stderr || "unknown error"}`);
+  }
+  return res.stdout.trim();
+}
+
+/** List current untracked, non-ignored repo-relative file paths. */
+function listUntrackedFiles(cwd: string): Set<string> {
+  const res = spawnSync(
+    "git",
+    ["ls-files", "--others", "--exclude-standard", "-z"],
+    { cwd, encoding: "utf8" },
+  );
+  if (res.status !== 0 || !res.stdout) return new Set();
+  return new Set(res.stdout.split("\0").filter((p) => p.length > 0));
+}
+
+/** True when tracked files changed or new non-ignored files were created beyond `excludedUntracked`. */
+function hasFixWorktreeChanges(
+  cwd: string,
+  excludedUntracked: ReadonlySet<string>,
+): boolean {
+  const trackedDiff = spawnSync("git", ["diff", "--quiet"], { cwd });
+  if (trackedDiff.status === 1) return true;
+  const cachedDiff = spawnSync("git", ["diff", "--cached", "--quiet"], { cwd });
+  if (cachedDiff.status === 1) return true;
+  for (const path of listUntrackedFiles(cwd)) {
+    if (!excludedUntracked.has(path)) return true;
+  }
+  return false;
+}
+
 /**
  * Build an HTTP Basic auth header for a GitHub token, using the `x-access-token`
  * username GitHub Actions expects. Passed via `-c http.https://github.com/.extraheader=...`
@@ -442,16 +493,15 @@ export function runFixVerify(
     child.on("error", (err) => {
       finish({
         ok: false,
-        output: err.message.replaceAll(token, "[REDACTED]"),
+        output:
+          token.length > 0 ? redactGitAuth(err.message, token) : err.message,
       });
     });
     child.on("close", (code) => {
+      const trimmed = out.trim().slice(-FIX_VERIFY_MAX_CHARS);
       finish({
         ok: code === 0,
-        output: out
-          .trim()
-          .slice(-FIX_VERIFY_MAX_CHARS)
-          .replaceAll(token, "[REDACTED]"),
+        output: token.length > 0 ? redactGitAuth(trimmed, token) : trimmed,
       });
     });
   });
@@ -623,7 +673,9 @@ async function runFix(
       "The PR changed before the fix started. Please run `@loupe fix` again.",
     );
   }
-  git(cwd, ["checkout", "-B", headRef, originalHead]);
+  gitOrThrow(cwd, ["checkout", "-B", headRef, originalHead], config.token);
+  const preExistingUntracked = listUntrackedFiles(cwd);
+  const verifyArtifacts = new Set<string>();
 
   const harness = getHarness(config.harnessName);
   const customApiKeyEnvs =
@@ -678,7 +730,7 @@ async function runFix(
       logger,
     });
 
-    if (!git(cwd, ["status", "--porcelain"])) {
+    if (!hasFixWorktreeChanges(cwd, preExistingUntracked)) {
       await reply.post(
         "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
       );
@@ -688,15 +740,42 @@ async function runFix(
     // If the repo workflow supplies a trusted verifyCommand, run it after the
     // edit; on failure give the agent one repair pass with the diagnostics.
     if (config.verifyCommand) {
-      let check = await runFixVerify(cwd, config.verifyCommand, config.token);
+      const verifyCommand = config.verifyCommand;
+      const runTrackedVerify = async (): Promise<{
+        readonly ok: boolean;
+        readonly output: string;
+      }> => {
+        const beforeVerify = listUntrackedFiles(cwd);
+        const res = await runFixVerify(cwd, verifyCommand, config.token);
+        for (const p of listUntrackedFiles(cwd)) {
+          if (!beforeVerify.has(p)) verifyArtifacts.add(p);
+        }
+        return res;
+      };
+      let check = await runTrackedVerify();
       if (!check.ok) {
         logger.info("Fix verifyCommand failed; running one repair pass", {
           cmd: config.verifyCommand,
         });
+        const originalFixSummary =
+          findings && findings.length > 0
+            ? [
+                `Original fix request: ${instruction}`,
+                ...(opts?.extraInstruction
+                  ? [`Additional guidance: ${opts.extraInstruction}`]
+                  : []),
+                "Findings being fixed:",
+                ...findings.map(
+                  (f, i) =>
+                    `${i + 1}. \`${f.path}${f.line !== undefined ? `:${f.line}` : ""}\` (${f.reviewer}): ${f.body.split("\n")[0]?.slice(0, 200) ?? ""}`,
+                ),
+              ].join("\n")
+            : `Original fix request: ${instruction}`;
         await harness.review({
           systemPrompt: buildFixSystemPrompt(),
           userPrompt: [
             `The verification command (\`${config.verifyCommand}\`) failed after your edit. Fix the errors below without undoing the requested fix:`,
+            originalFixSummary,
             "```",
             check.output || "(no output)",
             "```",
@@ -720,11 +799,11 @@ async function runFix(
           },
           logger,
         });
-        check = await runFixVerify(cwd, config.verifyCommand, config.token);
+        check = await runTrackedVerify();
       }
       verifyNote = check.ok
         ? " (`verify-command` passed)"
-        : " (⚠️ `verify-command` still reported errors — check CI)";
+        : " (⚠️ `verify-command` still reported errors - check CI)";
     }
   } finally {
     const modelUsed = resolvedModel ?? config.model;
@@ -737,16 +816,26 @@ async function runFix(
     removeDiffFile(diffPath);
   }
 
-  if (!git(cwd, ["status", "--porcelain"])) {
+  const excludedUntracked = new Set<string>([
+    ...preExistingUntracked,
+    ...verifyArtifacts,
+  ]);
+  if (!hasFixWorktreeChanges(cwd, excludedUntracked)) {
     await reply.post(
       "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
     );
     return;
   }
 
-  const open = await checkPrOpen(octokit, ref).catch(
-    () => ({ open: true }) as const,
-  );
+  let open: Awaited<ReturnType<typeof checkPrOpen>>;
+  try {
+    open = await checkPrOpen(octokit, ref);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Could not verify that the PR is still open before pushing: ${reason}`,
+    );
+  }
   if (!open.open) {
     await reply.post(
       `⏸️ The PR ${open.reason} while I was working, so I did not push the fix.`,
@@ -754,10 +843,34 @@ async function runFix(
     return;
   }
 
-  git(cwd, ["config", "user.name", "loupe"]);
-  git(cwd, ["config", "user.email", "loupe@users.noreply.github.com"]);
-  git(cwd, ["add", "-A"]);
-  git(cwd, ["commit", "-m", `loupe: ${instruction.slice(0, 60)}`]);
+  gitOrThrow(cwd, ["config", "user.name", "loupe"], config.token);
+  gitOrThrow(
+    cwd,
+    ["config", "user.email", "loupe@users.noreply.github.com"],
+    config.token,
+  );
+  gitOrThrow(cwd, ["add", "-u"], config.token);
+  const newFixFiles = [...listUntrackedFiles(cwd)].filter(
+    (p) => !excludedUntracked.has(p),
+  );
+  if (newFixFiles.length > 0) {
+    gitOrThrow(cwd, ["add", "--", ...newFixFiles], config.token);
+  }
+  if (!git(cwd, ["diff", "--cached", "--name-only"])) {
+    await reply.post(
+      "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
+    );
+    return;
+  }
+  gitOrThrow(
+    cwd,
+    ["commit", "-m", `loupe: ${instruction.slice(0, 60)}`],
+    config.token,
+  );
+  const newHead = gitOrThrow(cwd, ["rev-parse", "HEAD"], config.token);
+  if (!newHead || newHead === originalHead) {
+    throw new Error("Fix commit did not advance HEAD; refusing to push.");
+  }
   const postFetch = gitFetch(cwd, ["origin", headRef], config.token);
   if (postFetch.status !== 0) {
     const stderr = postFetch.stderr.trim().slice(0, 300);
@@ -914,19 +1027,79 @@ function readCommentEvent(eventPath: string): CommentEvent | undefined {
   };
 }
 
+const MAX_REST_COMMENT_PAGES = 20;
+const MAX_THREAD_REPLIES = 10;
+const MAX_THREAD_REPLY_CHARS = 1_500;
+
+function capPages<T>(): (response: { data: T[] }, done: () => void) => T[] {
+  let pages = 0;
+  return (response, done) => {
+    pages++;
+    if (pages >= MAX_REST_COMMENT_PAGES) done();
+    return response.data;
+  };
+}
+
+function truncateThreadReply(body: string): string {
+  const trimmed = body.trim();
+  if (trimmed.length <= MAX_THREAD_REPLY_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_THREAD_REPLY_CHARS)}...`;
+}
+
 /**
  * Resolve full inline review thread context for a `pull_request_review_comment`
  * trigger: locates the matching Loupe thread (if Loupe-authored) and collects
- * thread comment history + root comment ID for in-thread replies.
+ * bounded, trust-filtered thread comment history + root comment ID for in-thread
+ * replies.
  */
 async function resolveInlineThreadContext(
   octokit: Octokit,
   ref: PullRef,
   comment: CommentEvent,
   logger: Logger,
+  opts?: { readonly isFix?: boolean },
 ): Promise<InlineThreadResolution> {
+  const isFix = opts?.isFix ?? false;
   let replyRootCommentId = comment.inReplyToId ?? comment.id;
   let loupeThread: LoupeThread | undefined;
+
+  const pushAccessCache = new Map<string, boolean>([[comment.login, true]]);
+  const hasCachedPushAccess = async (login: string): Promise<boolean> => {
+    const cached = pushAccessCache.get(login);
+    if (cached !== undefined) return cached;
+    const allowed = await hasPushAccess(
+      octokit,
+      ref.owner,
+      ref.repo,
+      login,
+      logger,
+    );
+    pushAccessCache.set(login, allowed);
+    return allowed;
+  };
+
+  const isTrustedRestAuthor = async (
+    login: string | null | undefined,
+    authorAssociation: string | null | undefined,
+  ): Promise<boolean> => {
+    if (login && login === comment.login) return true;
+    if (
+      authorAssociation &&
+      !MAYBE_TRUSTED_ASSOCIATIONS.has(authorAssociation)
+    ) {
+      return false;
+    }
+    if (isFix) {
+      return login ? hasCachedPushAccess(login) : false;
+    }
+    if (
+      authorAssociation &&
+      MAYBE_TRUSTED_ASSOCIATIONS.has(authorAssociation)
+    ) {
+      return true;
+    }
+    return login ? hasCachedPushAccess(login) : false;
+  };
 
   if (typeof octokit.graphql === "function") {
     try {
@@ -961,15 +1134,21 @@ async function resolveInlineThreadContext(
     typeof octokit.pulls?.listReviewComments === "function"
   ) {
     try {
-      const all = (await octokit.paginate(octokit.pulls.listReviewComments, {
-        owner: ref.owner,
-        repo: ref.repo,
-        pull_number: ref.pull_number,
-        per_page: 100,
-      })) as ReadonlyArray<{
+      const all = (await octokit.paginate(
+        octokit.pulls.listReviewComments,
+        {
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: ref.pull_number,
+          per_page: 100,
+        },
+        capPages(),
+      )) as ReadonlyArray<{
         readonly id: number;
         readonly in_reply_to_id?: number | null;
         readonly body?: string | null;
+        readonly html_url?: string | null;
+        readonly author_association?: string | null;
         readonly user?: { readonly login?: string | null } | null;
       }>;
       const byId = new Map(all.map((c) => [c.id, c]));
@@ -984,13 +1163,36 @@ async function resolveInlineThreadContext(
       }
       replyRootCommentId = rootId;
       const rootComment = byId.get(rootId);
-      if (rootComment?.body) restRootBody = rootComment.body;
-      restReplies = all
-        .filter((c) => c.in_reply_to_id === rootId && Boolean(c.body?.trim()))
-        .map((c) => ({
+      if (
+        rootComment?.body &&
+        (await isTrustedRestAuthor(
+          rootComment.user?.login,
+          rootComment.author_association,
+        ))
+      ) {
+        restRootBody = truncateThreadReply(rootComment.body);
+      }
+      const candidates = all.filter(
+        (c) =>
+          c.in_reply_to_id === rootId &&
+          Boolean(c.body?.trim()) &&
+          (comment.id === undefined || c.id !== comment.id) &&
+          (comment.htmlUrl === undefined || c.html_url !== comment.htmlUrl),
+      );
+      const trustedRestReplies: {
+        readonly author: string;
+        readonly body: string;
+      }[] = [];
+      for (const c of candidates) {
+        if (!(await isTrustedRestAuthor(c.user?.login, c.author_association))) {
+          continue;
+        }
+        trustedRestReplies.push({
           author: c.user?.login ?? "unknown",
-          body: (c.body ?? "").trim(),
-        }));
+          body: truncateThreadReply(c.body ?? ""),
+        });
+      }
+      restReplies = trustedRestReplies;
     } catch (err) {
       logger.debug("Could not fetch REST review comments for thread context", {
         error: err instanceof Error ? err.message : String(err),
@@ -1001,9 +1203,37 @@ async function resolveInlineThreadContext(
   const path = loupeThread?.path ?? comment.path;
   const line =
     loupeThread?.line ?? comment.line ?? comment.originalLine ?? null;
-  const replies = loupeThread
-    ? loupeThread.replies.map((r) => ({ author: r.author, body: r.body }))
-    : restReplies;
+  let replies: { readonly author: string; readonly body: string }[];
+  if (loupeThread) {
+    const filteredGraphql = loupeThread.replies.filter(
+      (r) =>
+        (comment.id === undefined || r.id !== comment.id) &&
+        (comment.htmlUrl === undefined || r.url !== comment.htmlUrl),
+    );
+    if (isFix) {
+      const trustedGraphql: {
+        readonly author: string;
+        readonly body: string;
+      }[] = [];
+      for (const r of filteredGraphql) {
+        if (await hasCachedPushAccess(r.author)) {
+          trustedGraphql.push({
+            author: r.author,
+            body: truncateThreadReply(r.body),
+          });
+        }
+      }
+      replies = trustedGraphql;
+    } else {
+      replies = filteredGraphql.map((r) => ({
+        author: r.author,
+        body: truncateThreadReply(r.body),
+      }));
+    }
+  } else {
+    replies = restReplies;
+  }
+  const boundedReplies = replies.slice(-MAX_THREAD_REPLIES);
   const findingBody = loupeThread
     ? [loupeThread.title, loupeThread.body].filter(Boolean).join("\n\n")
     : restRootBody;
@@ -1018,7 +1248,7 @@ async function resolveInlineThreadContext(
         ...(comment.diffHunk ? { diffHunk: comment.diffHunk } : {}),
         ...(findingBody ? { findingBody } : {}),
         ...(loupeThread?.reviewer ? { reviewer: loupeThread.reviewer } : {}),
-        ...(replies.length > 0 ? { replies } : {}),
+        ...(boundedReplies.length > 0 ? { replies: boundedReplies } : {}),
       }
     : undefined;
 
@@ -1101,28 +1331,35 @@ export async function handleComment(
     pull_number: config.pullNumber,
   };
 
+  const isHelpCommand =
+    /^help\b/i.test(instruction) || instruction.length === 0;
+  const isReviewCommand =
+    !isHelpCommand && /^(full\s+)?review\b/i.test(instruction);
+  const dismissMatch =
+    isHelpCommand || isReviewCommand
+      ? null
+      : /^dismiss(?:\b[:\s]*(.*))?$/is.exec(instruction);
+  const fixMatch =
+    isHelpCommand || isReviewCommand || dismissMatch
+      ? null
+      : /^fix\b[:\s]*(.*)/is.exec(instruction);
+
   const isReviewThread =
     config.eventName === "pull_request_review_comment" ||
     comment.inReplyToId !== undefined ||
     Boolean(comment.path);
   const threadCtx = isReviewThread
-    ? await resolveInlineThreadContext(octokit, ref, comment, logger)
+    ? await resolveInlineThreadContext(octokit, ref, comment, logger, {
+        isFix: Boolean(fixMatch),
+      })
     : undefined;
   const reply = makeReplySink(octokit, ref, threadCtx?.replyRootCommentId);
 
-  if (/^help\b/i.test(instruction) || instruction.length === 0) {
+  if (isHelpCommand) {
     await reply.post(HELP);
     return;
   }
 
-  const isReviewCommand = /^(full\s+)?review\b/i.test(instruction);
-  const dismissMatch = isReviewCommand
-    ? null
-    : /^dismiss(?:\b[:\s]*(.*))?$/is.exec(instruction);
-  const fixMatch =
-    isReviewCommand || dismissMatch
-      ? null
-      : /^fix\b[:\s]*(.*)/is.exec(instruction);
   const expectedRepo = `${config.owner}/${config.repo}`;
 
   // Fail closed before any ack, reviewer preload, credential resolution, or
@@ -1205,8 +1442,8 @@ export async function handleComment(
       ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
       : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
     try {
-      await reply.post(confirmation);
       await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+      await reply.post(confirmation);
     } catch (err) {
       await postFailure(reply, "dismissal", err, logger);
     }
@@ -1286,9 +1523,14 @@ export async function handleComment(
         );
         await reply.update(ackId, closure);
       } else {
+        const reviewedHeadSha =
+          outcomes.find(
+            (o): o is Extract<ReviewerOutcome, { ok: true }> =>
+              o.ok && Boolean(o.result.reviewedHeadSha),
+          )?.result.reviewedHeadSha ?? initialPr.head.sha;
         await reply.update(
           ackId,
-          renderReviewCompletion(outcomes, pr.head.sha, config.dirs),
+          renderReviewCompletion(outcomes, reviewedHeadSha, config.dirs),
         );
       }
     } catch (err) {
@@ -1420,10 +1662,20 @@ export async function handleComment(
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       logger.error("Chat command failed: fix", { error: reason });
-      await reply.update(
-        ackId,
-        `⚠️ I couldn't complete the fix: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
-      );
+      try {
+        await reply.update(
+          ackId,
+          `⚠️ I couldn't complete the fix: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
+        );
+      } catch (postErr) {
+        logger.warn("Could not post fix failure comment", {
+          error: postErr instanceof Error ? postErr.message : String(postErr),
+        });
+      }
+      if (err instanceof HarnessError) {
+        process.exitCode = 1;
+        throw err;
+      }
     }
     return;
   }
@@ -1501,7 +1753,17 @@ export async function handleComment(
       : "I couldn't produce an answer for that.";
     await reply.post(answer);
   } catch (err) {
-    await postFailure(reply, "answer", err, logger);
+    try {
+      await postFailure(reply, "answer", err, logger);
+    } catch (postErr) {
+      logger.warn("Could not post chat failure comment", {
+        error: postErr instanceof Error ? postErr.message : String(postErr),
+      });
+    }
+    if (err instanceof HarnessError) {
+      process.exitCode = 1;
+      throw err;
+    }
   } finally {
     removeDiffFile(chatDiffPath);
     if (headlessWorkdir) {

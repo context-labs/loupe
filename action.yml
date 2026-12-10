@@ -52,9 +52,9 @@ inputs:
     required: false
     default: ""
   verify:
-    description: "Run the second-opinion verification pass (true/false)."
+    description: "Run the second-opinion verification pass (true/false). Overrides .loupe.json; default true (empty = use .loupe.json or true)."
     required: false
-    default: "true"
+    default: ""
   verify-harness:
     description: "Optional harness override for the verification pass (whip, pi, claude, codex). Overrides .loupe.json; unset = same as harness."
     required: false
@@ -104,9 +104,9 @@ inputs:
     required: false
     default: ""
   cross-reviewer-dedup:
-    description: "false lets the same finding post from multiple reviewers (no dedup). Default true: dedupe the union before posting. Overrides .loupe.json."
+    description: "false lets the same finding post from multiple reviewers (no dedup). Overrides .loupe.json; default true (empty = use .loupe.json or true)."
     required: false
-    default: "true"
+    default: ""
   streaming-publication:
     description: "true publishes each reviewer as soon as it finishes with post-publish dedup and progressive combined summary updates. Overrides .loupe.json; default false (empty = use .loupe.json or false)."
     required: false

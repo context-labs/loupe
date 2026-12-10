@@ -1000,4 +1000,47 @@ describe("heterogeneous ensemble v2 schema and verifyHarness", () => {
       expect(() => loadReviewers(path)).toThrow(/duplicate ensemble leg/i);
     }
   });
+
+  it("validates reviewer names, rejects duplicates, enforces blocked apiKeyEnv without a guard, and validates top-level harness", () => {
+    for (const badName of ["bad name", "a|b", "x/y", "<b>xss</b>", "a:b"]) {
+      const p = config({
+        reviewers: [{ name: badName, prompt: "x" }],
+      });
+      expect(() => loadReviewers(p)).toThrow(/reviewer name/i);
+    }
+
+    const dupReviewers = config({
+      reviewers: [
+        { name: "bugs", prompt: "a" },
+        { name: "bugs", prompt: "b" },
+      ],
+    });
+    expect(() => loadReviewers(dupReviewers)).toThrow(
+      /duplicate reviewer name/i,
+    );
+
+    const badTopHarness = config({
+      harness: "bogus",
+      reviewers: [{ name: "bugs", prompt: "a" }],
+    });
+    expect(() => loadSettings(badTopHarness)).toThrow();
+
+    const blockedWithoutGuard = config({
+      reviewers: [{ name: "bugs", prompt: "a" }],
+      whip: {
+        provider: {
+          name: "custom",
+          baseUrl: "https://gw.example.com/v1",
+          apiKeyEnv: "GITHUB_TOKEN",
+        },
+        models: ["custom/model"],
+      },
+    });
+    expect(() => loadSettings(blockedWithoutGuard)).toThrow(
+      /job-infrastructure secret/,
+    );
+    expect(() => loadReviewers(blockedWithoutGuard)).toThrow(
+      /job-infrastructure secret/,
+    );
+  });
 });

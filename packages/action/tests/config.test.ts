@@ -227,4 +227,94 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("lets .loupe.json verify:false and crossReviewerDedup:false win when env inputs are empty", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-bool-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          verify: false,
+          crossReviewerDedup: false,
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_VERIFY", "");
+      vi.stubEnv("LOUPE_CROSS_REVIEWER_DEDUP", "");
+
+      const fromFile = loadConfig();
+      expect(fromFile.verify).toBe(false);
+      expect(fromFile.crossReviewerDedup).toBe(false);
+
+      vi.stubEnv("LOUPE_VERIFY", "true");
+      vi.stubEnv("LOUPE_CROSS_REVIEWER_DEDUP", "true");
+      const fromEnv = loadConfig();
+      expect(fromEnv.verify).toBe(true);
+      expect(fromEnv.crossReviewerDedup).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid LOUPE_PROMPT_CACHE typos instead of silently disabling cache", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-cache-"));
+    try {
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_PROMPT_CACHE", "tru");
+
+      expect(() => loadConfig()).toThrow();
+
+      vi.stubEnv("LOUPE_PROMPT_CACHE", "false");
+      expect(loadConfig().promptCache).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores issue_comment events on plain GitHub Issues without issue.pull_request", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-issue-"));
+    try {
+      const plainIssueEvent = join(dir, "issue.json");
+      writeFileSync(
+        plainIssueEvent,
+        JSON.stringify({ issue: { number: 99 } }),
+        "utf8",
+      );
+      const prIssueEvent = join(dir, "pr-issue.json");
+      writeFileSync(
+        prIssueEvent,
+        JSON.stringify({
+          issue: {
+            number: 101,
+            pull_request: {
+              url: "https://api.github.com/repos/acme/app/pulls/101",
+            },
+          },
+        }),
+        "utf8",
+      );
+
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("GITHUB_EVENT_NAME", "issue_comment");
+      vi.stubEnv("GITHUB_EVENT_PATH", plainIssueEvent);
+
+      expect(() => loadConfig()).toThrow(/Could not determine PR number/);
+
+      vi.stubEnv("GITHUB_EVENT_PATH", prIssueEvent);
+      expect(loadConfig().pullNumber).toBe(101);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

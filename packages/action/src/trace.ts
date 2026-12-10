@@ -158,6 +158,7 @@ function inline(value: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/`/g, "\\`")
+    .replace(/\|/g, "\\|")
     .replace(/\r?\n/g, " ");
 }
 

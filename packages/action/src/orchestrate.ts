@@ -1,4 +1,10 @@
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -6,6 +12,7 @@ import {
   assembleCombinedSummary,
   checkPrOpen,
   checkPublishable,
+  computeFindingFingerprint,
   createReviewRunCache,
   dedupeFindings,
   encodeSummaryRow,
@@ -26,6 +33,8 @@ import {
   planStreamingDedup,
   postIssueComment,
   resolveEnsembleVoterIds,
+  resolveWithin,
+  severityRank,
   shouldRunVerifyCommand,
   submitRequestChangesReview,
   summaryTakeaway,
@@ -47,9 +56,11 @@ import {
   type ReviewerFindings,
   type SkipReason,
   type StreamingUpgradeAction,
+  type SummaryFindingRow,
 } from "@loupe/core";
 import { HarnessError, type HarnessErrorKind } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
+import type { Octokit } from "@octokit/rest";
 
 import type { Config } from "./config";
 import { loadReviewers, type Reviewer } from "./reviewers";
@@ -106,6 +117,240 @@ type ProducedOutcome =
       readonly kind?: HarnessErrorKind;
     };
 
+async function checkPrOpenFailOpen(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+  context: string,
+): Promise<
+  { readonly open: true } | { readonly open: false; readonly reason: string }
+> {
+  if (typeof checkPrOpen !== "function") return { open: true };
+  try {
+    return await checkPrOpen(octokit, ref);
+  } catch (err: unknown) {
+    logger.warn(
+      `Could not verify PR open state before ${context}; failing open`,
+      {
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return { open: true };
+  }
+}
+
+async function checkPublishableFailOpen(
+  octokit: Octokit,
+  ref: PullRef,
+  headSha: string,
+  logger: Logger,
+  context: string,
+): Promise<
+  | { readonly publishable: true }
+  | { readonly publishable: false; readonly reason: SkipReason }
+> {
+  if (typeof checkPublishable !== "function") return { publishable: true };
+  try {
+    return await checkPublishable(octokit, ref, headSha);
+  } catch (err: unknown) {
+    logger.warn(
+      `Could not verify PR publishable state for ${context}; failing open`,
+      {
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return { publishable: true };
+  }
+}
+
+function computeCandidateFingerprints(
+  producedReview: ProducedReview,
+  candidates: readonly Finding[],
+  fallbackWorkdir?: string,
+): Map<Finding, string> {
+  const fingerprints = new Map<Finding, string>();
+  if (
+    typeof computeFindingFingerprint !== "function" ||
+    candidates.length === 0
+  ) {
+    return fingerprints;
+  }
+  const workdir = producedReview.workdir ?? fallbackWorkdir;
+  const patchByPath = new Map<string, string>();
+  for (const file of producedReview.files ?? []) {
+    if (file.patch) patchByPath.set(file.path, file.patch);
+  }
+  const fileCache = new Map<string, string | undefined>();
+  for (const candidate of candidates) {
+    let fileContent: string | undefined;
+    if (workdir && typeof resolveWithin === "function") {
+      if (fileCache.has(candidate.path)) {
+        fileContent = fileCache.get(candidate.path);
+      } else {
+        try {
+          const abs = resolveWithin(workdir, candidate.path);
+          fileContent = readFileSync(abs, "utf8");
+        } catch {
+          fileContent = undefined;
+        }
+        fileCache.set(candidate.path, fileContent);
+      }
+    }
+    const diffPatch = patchByPath.get(candidate.path);
+    const fp = computeFindingFingerprint({
+      path: candidate.path,
+      line: candidate.line,
+      startLine: candidate.startLine,
+      ...(fileContent !== undefined ? { fileContent } : {}),
+      ...(diffPatch !== undefined ? { diffPatch } : {}),
+    });
+    if (fp) fingerprints.set(candidate, fp);
+  }
+  return fingerprints;
+}
+
+function reconcileResultWithPublishMeta(
+  result: ReviewResult,
+  publishMeta: PostReviewPublishMeta | undefined,
+  extraRequestedChanges = false,
+): ReviewResult {
+  if (!publishMeta) {
+    return extraRequestedChanges
+      ? { ...result, requestedChanges: true }
+      : result;
+  }
+  const postedInline = publishMeta.postedComments.map((c) => c.finding);
+  return {
+    ...result,
+    inline: postedInline,
+    inlineCount: postedInline.length,
+    requestedChanges: publishMeta.requestedChanges || extraRequestedChanges,
+  };
+}
+
+function formatVerdictFromCounts(
+  blockers: number,
+  warnings: number,
+  nits: number,
+  degraded?: boolean,
+): string {
+  const bits: string[] = [];
+  if (blockers > 0) bits.push(`🔴 ${blockers}`);
+  if (warnings > 0) bits.push(`🟡 ${warnings}`);
+  if (nits > 0) bits.push(`🔵 ${nits}`);
+  if (bits.length === 0) bits.push("✅ No issues");
+  if (degraded) bits.push("⚠️ degraded run");
+  return bits.join(" · ");
+}
+
+function applyUpgradeToReviewerOutcome(
+  outcome: ReviewerOutcome,
+  previousFinding: Finding,
+  upgradedFinding: Finding,
+  existingUrl?: string,
+): ReviewerOutcome {
+  if (!outcome.ok) return outcome;
+  const prevSev = previousFinding.severity;
+  const nextSev = upgradedFinding.severity;
+  let replacedInline = false;
+  const nextInline = outcome.result.inline.map((item) => {
+    if (
+      !replacedInline &&
+      (item === previousFinding ||
+        (item.path === previousFinding.path &&
+          item.line === previousFinding.line &&
+          item.title === previousFinding.title))
+    ) {
+      replacedInline = true;
+      return upgradedFinding;
+    }
+    return item;
+  });
+  let nextSummaryBody = outcome.result.summaryBody;
+  if (nextSummaryBody) {
+    const parsed = parseSummaryRow(nextSummaryBody);
+    if (parsed) {
+      let matchedRow = false;
+      const nextFindings: SummaryFindingRow[] | undefined =
+        parsed.findings?.map((rowFinding) => {
+          if (
+            !matchedRow &&
+            ((existingUrl && rowFinding.url === existingUrl) ||
+              (rowFinding.path === previousFinding.path &&
+                rowFinding.line === previousFinding.line &&
+                rowFinding.title === previousFinding.title) ||
+              (rowFinding.path === previousFinding.path &&
+                rowFinding.line === previousFinding.line))
+          ) {
+            matchedRow = true;
+            return {
+              ...rowFinding,
+              severity: nextSev,
+              title: upgradedFinding.title ?? rowFinding.title,
+              ...(upgradedFinding.suggestion !== undefined
+                ? { hasSuggestion: true }
+                : {}),
+              ...(upgradedFinding.proof !== undefined
+                ? { hasProof: true }
+                : {}),
+              ...(upgradedFinding.consensus !== undefined
+                ? { consensus: upgradedFinding.consensus }
+                : {}),
+              ...(upgradedFinding.verifiedBy !== undefined
+                ? { verifiedBy: upgradedFinding.verifiedBy }
+                : {}),
+            };
+          }
+          return rowFinding;
+        });
+
+      let blockers = parsed.blockers ?? 0;
+      let warnings = parsed.warnings ?? 0;
+      let nits = parsed.nits ?? 0;
+      if (prevSev !== nextSev) {
+        if (prevSev === "blocker") blockers = Math.max(0, blockers - 1);
+        else if (prevSev === "warning") warnings = Math.max(0, warnings - 1);
+        else nits = Math.max(0, nits - 1);
+
+        if (nextSev === "blocker") blockers += 1;
+        else if (nextSev === "warning") warnings += 1;
+        else nits += 1;
+      }
+
+      const updatedRow: CombinedSummaryRow = {
+        ...parsed,
+        blockers,
+        warnings,
+        nits,
+        verdict: formatVerdictFromCounts(
+          blockers,
+          warnings,
+          nits,
+          parsed.degraded,
+        ),
+        ...(blockers > 0 || warnings > 0 || nits > 0 ? { clean: false } : {}),
+        ...(nextFindings ? { findings: nextFindings } : {}),
+      };
+      const stripped = nextSummaryBody
+        .replace(/<!-- loupe:row:\{[^\n]*?\} -->/g, "")
+        .trimEnd();
+      nextSummaryBody = `${stripped}\n\n${encodeSummaryRow(updatedRow)}`;
+    }
+  }
+  return {
+    ...outcome,
+    result: {
+      ...outcome.result,
+      inline: nextInline,
+      requestedChanges:
+        outcome.result.requestedChanges || nextSev === "blocker",
+      ...(nextSummaryBody !== undefined
+        ? { summaryBody: nextSummaryBody }
+        : {}),
+    },
+  };
+}
+
 /**
  * Produce one reviewer's review without posting it, so the orchestrator can
  * deduplicate the union before publishing. A failure is reported on the PR so a
@@ -117,6 +362,7 @@ type ProducedOutcome =
 async function produceOne(
   config: Config,
   input: RunInput,
+  octokit: Octokit,
   label: string,
   logger: Logger,
   onTrace?: (e: Parameters<NonNullable<RunInput["trace"]>>[0]) => void,
@@ -132,25 +378,41 @@ async function produceOne(
     const reason = err instanceof Error ? err.message : String(err);
     // The harness already classified its own failures when it built the
     // HarnessError, so carry that kind through. Don't re-classify arbitrary
-    // error strings here — an Octokit 402/429 or a config error mentioning
+    // error strings here - an Octokit 402/429 or a config error mentioning
     // "billing" would otherwise be misrouted to a quota/rate-limit status a
     // workflow routes to #billing. Non-harness failures stay undefined (failed).
     const kind = err instanceof HarnessError ? err.kind : undefined;
     logger.error(`[${label}] review failed`, { error: reason, kind });
-    try {
-      await postIssueComment(
-        makeOctokit(config.token, logger),
+    const ref: PullRef = {
+      owner: config.owner,
+      repo: config.repo,
+      pull_number: config.pullNumber,
+    };
+    const open = await checkPrOpenFailOpen(
+      octokit,
+      ref,
+      logger,
+      `${label} failure comment`,
+    );
+    if (!open.open) {
+      logger.warn(
+        `[${label}] skipping failure comment - PR is no longer open`,
         {
-          owner: config.owner,
-          repo: config.repo,
-          pull_number: config.pullNumber,
+          reason: open.reason,
         },
-        `⚠️ loupe · ${label} could not complete this review — ${reason.split("\n")[0]?.slice(0, 300)}\n\nSee the Actions run logs for details.`,
       );
-    } catch (postErr) {
-      logger.warn(`[${label}] could not post the failure comment`, {
-        error: postErr instanceof Error ? postErr.message : String(postErr),
-      });
+    } else {
+      try {
+        await postIssueComment(
+          octokit,
+          ref,
+          `⚠️ loupe · ${label} could not complete this review - ${reason.split("\n")[0]?.slice(0, 300)}\n\nSee the Actions run logs for details.`,
+        );
+      } catch (postErr) {
+        logger.warn(`[${label}] could not post the failure comment`, {
+          error: postErr instanceof Error ? postErr.message : String(postErr),
+        });
+      }
     }
     return { name: label, ok: false, error: reason, kind };
   }
@@ -496,8 +758,10 @@ export async function runReviews(
     repo: config.repo,
     pull_number: config.pullNumber,
   };
+  const sharedOctokit = makeOctokit(config.token, logger);
   const base = {
     token: config.token,
+    octokit: sharedOctokit,
     owner: config.owner,
     repo: config.repo,
     pullNumber: config.pullNumber,
@@ -576,6 +840,12 @@ export async function runReviews(
     let reviewers = resolvedReviewers;
     if (config.reviewerFilter) {
       reviewers = reviewers.filter((r) => r.name === config.reviewerFilter);
+      if (reviewers.length === 0) {
+        const available = resolvedReviewers.map((r) => r.name).join(", ");
+        throw new Error(
+          `Reviewer "${config.reviewerFilter}" not found in config (available: ${available || "none"}).`,
+        );
+      }
     }
     logger.info("Running reviewers", {
       reviewers: reviewers.map((r) => r.name),
@@ -669,12 +939,11 @@ export async function runReviews(
   }
 
   // Prefetch shared GitHub context ONCE for all concurrent reviewers:
-  // 1. PullContext (anchors every reviewer on the exact same headSha — avoids
+  // 1. PullContext (anchors every reviewer on the exact same headSha - avoids
   //    split-head dedupe races proven in formal/review-publish/Spec.tla).
   // 2. Resolved Loupe threads (powers both prompt context and publish-time
   //    dismissal filtering without N redundant GraphQL walks).
   // 3. Convention docs, memoized per distinct (dirs, conventionPaths) tuple.
-  const sharedOctokit = makeOctokit(config.token, logger);
   const conventionKeys = new Map<string, readonly string[]>();
   for (const { input } of inputs) {
     const normalizedDirs = (input.dirs ?? [])
@@ -1036,8 +1305,11 @@ export async function runReviews(
     const traceSlots: (ReviewerTrace | undefined)[] = inputs.map(
       () => undefined,
     );
+    type StreamingDedupEntry = PublishedFindingRecord & {
+      readonly ownerSlotIndex: number;
+    };
     const dedupState: {
-      readonly entries: PublishedFindingRecord[];
+      readonly entries: StreamingDedupEntry[];
       requestedChangesSubmitted: boolean;
     } = {
       entries: [],
@@ -1070,11 +1342,13 @@ export async function runReviews(
               result: resultFromProduced(producedReview),
             };
           } else {
-            const publishable = await checkPublishable(
+            const publishable = await checkPublishableFailOpen(
               sharedOctokit,
               ref,
               producedReview.headSha,
-            ).catch(() => ({ publishable: true }) as const);
+              logger,
+              label,
+            );
 
             if (!publishable.publishable) {
               logger.warn(`[${label}] skipping publish - PR no longer safe`, {
@@ -1118,12 +1392,12 @@ export async function runReviews(
               let inline: readonly Finding[] = producedReview.inline;
               let upgrades: readonly StreamingUpgradeAction[] = [];
               let suppressed = 0;
+              const candidateToOriginal = new Map<Finding, Finding>();
               if (
                 config.crossReviewerDedup &&
                 dedupState.entries.length > 0 &&
                 producedReview.inline.length > 0
               ) {
-                const candidateToOriginal = new Map<Finding, Finding>();
                 const dedupCandidates = producedReview.inline.map((f) => {
                   const tagged =
                     !f.model && singleReviewerModel
@@ -1132,10 +1406,19 @@ export async function runReviews(
                   candidateToOriginal.set(tagged, f);
                   return tagged;
                 });
+                const candidateFingerprints = computeCandidateFingerprints(
+                  producedReview,
+                  dedupCandidates,
+                  input.workdir,
+                );
                 const plan = planStreamingDedup(
                   dedupCandidates,
                   label,
                   dedupState.entries,
+                  undefined,
+                  candidateFingerprints.size > 0
+                    ? candidateFingerprints
+                    : undefined,
                 );
                 inline = plan.inline.map(
                   (f) => candidateToOriginal.get(f) ?? f,
@@ -1150,10 +1433,41 @@ export async function runReviews(
                 });
               }
 
-              const keptInlineSet = new Set(inline);
-              const suppressedFindings = producedReview.inline.filter(
-                (f) => !keptInlineSet.has(f),
-              );
+              const mutableInline: Finding[] = [...inline];
+              const keptInlineSet = new Set(mutableInline);
+              const mutableSuppressedFindings: Finding[] =
+                producedReview.inline.filter((f) => !keptInlineSet.has(f));
+              let suppressedCount = suppressed;
+
+              const restoreFailedUpgrade = (
+                upgrade: StreamingUpgradeAction,
+              ): void => {
+                const isSeverityEscalation =
+                  upgrade.upgradedToBlocker ||
+                  severityRank(upgrade.upgraded.severity) <
+                    severityRank(upgrade.existing.finding.severity);
+                if (!isSeverityEscalation) return;
+                const matchedIdx = mutableSuppressedFindings.findIndex(
+                  (f) =>
+                    f === candidateToOriginal.get(upgrade.upgraded) ||
+                    (f.path === upgrade.upgraded.path &&
+                      f.line === upgrade.upgraded.line &&
+                      f.severity === upgrade.upgraded.severity),
+                );
+                const fallbackFinding =
+                  matchedIdx >= 0
+                    ? (mutableSuppressedFindings[matchedIdx] ??
+                      upgrade.upgraded)
+                    : (candidateToOriginal.get(upgrade.upgraded) ??
+                      upgrade.upgraded);
+                if (!mutableInline.includes(fallbackFinding)) {
+                  mutableInline.push(fallbackFinding);
+                }
+                if (matchedIdx >= 0) {
+                  mutableSuppressedFindings.splice(matchedIdx, 1);
+                }
+                suppressedCount = Math.max(0, suppressedCount - 1);
+              };
 
               const isResolvedMidRun = (
                 entry: PublishedFindingRecord,
@@ -1181,12 +1495,6 @@ export async function runReviews(
               let anyUpgradedToBlocker = false;
               const knownPaths = [...producedReview.headPaths];
               for (const upgrade of upgrades) {
-                if (
-                  upgrade.existing.commentId === undefined ||
-                  typeof sharedOctokit.pulls?.updateReviewComment !== "function"
-                ) {
-                  continue;
-                }
                 if (isResolvedMidRun(upgrade.existing)) {
                   logger.info(
                     "Skipping streaming upgrade for thread resolved mid-run",
@@ -1196,6 +1504,13 @@ export async function runReviews(
                       path: upgrade.upgraded.path,
                     },
                   );
+                  continue;
+                }
+                if (
+                  upgrade.existing.commentId === undefined ||
+                  typeof sharedOctokit.pulls?.updateReviewComment !== "function"
+                ) {
+                  restoreFailedUpgrade(upgrade);
                   continue;
                 }
                 const upgradeModel =
@@ -1248,8 +1563,19 @@ export async function runReviews(
                         : upgrade.upgraded;
                     dedupState.entries[idx] = {
                       ...currentEntry,
+                      reviewer: upgrade.reviewer,
                       finding: updatedFinding,
                     };
+                    const ownerSlot = outcomeSlots[currentEntry.ownerSlotIndex];
+                    if (ownerSlot) {
+                      outcomeSlots[currentEntry.ownerSlotIndex] =
+                        applyUpgradeToReviewerOutcome(
+                          ownerSlot,
+                          currentEntry.finding,
+                          updatedFinding,
+                          currentEntry.url,
+                        );
+                    }
                   }
                   if (upgrade.upgradedToBlocker) {
                     anyUpgradedToBlocker = true;
@@ -1266,13 +1592,14 @@ export async function runReviews(
                   );
                 } catch (err: unknown) {
                   logger.warn(
-                    "Could not upgrade existing streaming finding comment in place",
+                    "Could not upgrade existing streaming finding comment in place; keeping escalated finding inline",
                     {
                       reviewer: label,
                       commentId: upgrade.existing.commentId,
                       error: err instanceof Error ? err.message : String(err),
                     },
                   );
+                  restoreFailedUpgrade(upgrade);
                 }
               }
 
@@ -1311,19 +1638,19 @@ export async function runReviews(
 
               const diagnostics: ReviewDiagnostics = {
                 ...producedReview.diagnostics,
-                crossReviewerDropped: suppressed,
+                crossReviewerDropped: suppressedCount,
               };
               const result = resultFromProduced(
                 producedReview,
-                inline,
+                mutableInline,
                 diagnostics,
               );
               let publishMeta: PostReviewPublishMeta | undefined;
               const publishInput: RunInput = {
                 ...input,
                 prefetchedResolved: publishResolved,
-                ...(suppressedFindings.length > 0
-                  ? { suppressedFindings }
+                ...(mutableSuppressedFindings.length > 0
+                  ? { suppressedFindings: mutableSuppressedFindings }
                   : {}),
                 onPublishMeta: (meta) => {
                   publishMeta = meta;
@@ -1334,7 +1661,7 @@ export async function runReviews(
                 const summaryBody = await publishReviewPullRequest(
                   publishInput,
                   producedReview,
-                  inline,
+                  mutableInline,
                   diagnostics,
                 );
                 // Append ONLY confirmed posted inline findings (post-dismissal
@@ -1350,21 +1677,30 @@ export async function runReviews(
                     ? diagnostics.model
                     : undefined;
                 if (publishMeta) {
+                  const missingFpFindings = publishMeta.postedComments
+                    .filter((posted) => posted.fingerprint === undefined)
+                    .map((posted) => posted.finding);
+                  const fallbackFps = computeCandidateFingerprints(
+                    producedReview,
+                    missingFpFindings,
+                    input.workdir,
+                  );
                   for (const posted of publishMeta.postedComments) {
                     const storedFinding =
                       !posted.finding.model && publishedFallbackModel
                         ? { ...posted.finding, model: publishedFallbackModel }
                         : posted.finding;
+                    const fingerprint =
+                      posted.fingerprint ?? fallbackFps.get(posted.finding);
                     dedupState.entries.push({
                       reviewer: label,
+                      ownerSlotIndex: index,
                       finding: storedFinding,
                       ...(posted.commentId !== undefined
                         ? { commentId: posted.commentId }
                         : {}),
                       ...(posted.url !== undefined ? { url: posted.url } : {}),
-                      ...(posted.fingerprint !== undefined
-                        ? { fingerprint: posted.fingerprint }
-                        : {}),
+                      ...(fingerprint !== undefined ? { fingerprint } : {}),
                       ...(posted.fid !== undefined ? { fid: posted.fid } : {}),
                     });
                   }
@@ -1374,23 +1710,31 @@ export async function runReviews(
                 } else {
                   const afterDismissal =
                     publishResolved && publishResolved.length > 0
-                      ? inline.filter(
+                      ? mutableInline.filter(
                           (f) => !isDismissedFinding(f, publishResolved),
                         )
-                      : inline;
+                      : mutableInline;
                   const postedInline = resultFromProduced(
                     producedReview,
                     afterDismissal,
                     diagnostics,
                   ).inline;
+                  const fallbackFps = computeCandidateFingerprints(
+                    producedReview,
+                    postedInline,
+                    input.workdir,
+                  );
                   for (const finding of postedInline) {
                     const storedFinding =
                       !finding.model && publishedFallbackModel
                         ? { ...finding, model: publishedFallbackModel }
                         : finding;
+                    const fingerprint = fallbackFps.get(finding);
                     dedupState.entries.push({
                       reviewer: label,
+                      ownerSlotIndex: index,
                       finding: storedFinding,
+                      ...(fingerprint !== undefined ? { fingerprint } : {}),
                     });
                   }
                   if (result.requestedChanges) {
@@ -1402,19 +1746,18 @@ export async function runReviews(
                 // GitHub review event to REQUEST_CHANGES. Submit a body-only
                 // REQUEST_CHANGES review if an in-place upgrade raised severity
                 // to blocker and no REQUEST_CHANGES was submitted yet for this head.
-                const requestChangesFromUpgrade =
-                  await ensureUpgradeRequestChanges();
+                await ensureUpgradeRequestChanges();
 
-                logger.info(`[${label}] ${formatResult(result)}`);
+                const reconciledResult = reconcileResultWithPublishMeta(
+                  result,
+                  publishMeta,
+                );
+                logger.info(`[${label}] ${formatResult(reconciledResult)}`);
                 finalOutcome = {
                   name: producedOutcome.name,
                   ok: true,
                   result: {
-                    ...result,
-                    requestedChanges:
-                      (publishMeta
-                        ? publishMeta.requestedChanges
-                        : result.requestedChanges) || requestChangesFromUpgrade,
+                    ...reconciledResult,
                     summaryBody,
                     reviewedHeadSha: producedReview.headSha,
                   },
@@ -1457,8 +1800,11 @@ export async function runReviews(
                 Boolean(o.result.summaryBody))),
         );
         if (hasPending && hasCompletedRealOutcome) {
-          const open = await checkPrOpen(sharedOctokit, ref).catch(
-            () => ({ open: true }) as const,
+          const open = await checkPrOpenFailOpen(
+            sharedOctokit,
+            ref,
+            logger,
+            `progressive summary (${label})`,
           );
           if (open.open) {
             try {
@@ -1483,12 +1829,17 @@ export async function runReviews(
     try {
       await Promise.all(
         activeCollectors.map(({ index, label, input, collector }) =>
-          produceOne(config, input, label, logger, collector.emit).then(
-            (producedOutcome) => {
-              traceSlots[index] = collector.read();
-              return enqueuePublish(index, label, input, producedOutcome);
-            },
-          ),
+          produceOne(
+            config,
+            input,
+            sharedOctokit,
+            label,
+            logger,
+            collector.emit,
+          ).then((producedOutcome) => {
+            traceSlots[index] = collector.read();
+            return enqueuePublish(index, label, input, producedOutcome);
+          }),
         ),
       );
     } finally {
@@ -1543,15 +1894,20 @@ export async function runReviews(
     try {
       settled = await Promise.all(
         activeCollectors.map(({ index, label, input, collector }) =>
-          produceOne(config, input, label, logger, collector.emit).then(
-            (outcome) => ({
-              index,
-              label,
-              input,
-              outcome,
-              readTrace: collector.read,
-            }),
-          ),
+          produceOne(
+            config,
+            input,
+            sharedOctokit,
+            label,
+            logger,
+            collector.emit,
+          ).then((outcome) => ({
+            index,
+            label,
+            input,
+            outcome,
+            readTrace: collector.read,
+          })),
         ),
       );
     } finally {
@@ -1573,10 +1929,12 @@ export async function runReviews(
       });
     }
 
-    // PHASE 2 - deduplicate the union of inline findings across reviewers so the
-    // same reworded claim posts once. Only reviewers that produced non-empty
-    // reviews contribute findings; a single reviewer (or dedup disabled) skips
-    // this and posts exactly as before.
+    // PHASE 2 & 3 - gate publishability once per distinct reviewed headSha
+    // across all active (non-empty) reviewers before deduping/posting (proven
+    // in formal/review-publish/Spec.tla: per-reviewer checks allow a push
+    // between reviewer A and B to skip A's deduped winner while B posts without
+    // the finding). Also refresh resolved threads once when any reviewer has
+    // inline findings so mid-run human resolutions are suppressed cleanly.
     const okProduced = produced.filter(
       (
         p,
@@ -1584,34 +1942,7 @@ export async function runReviews(
         p.outcome.ok,
     );
     const activeProduced = okProduced.filter((p) => !p.outcome.produced.empty);
-    const shouldDedup = config.crossReviewerDedup && activeProduced.length >= 2;
-    const deduped = shouldDedup
-      ? dedupeFindings(
-          activeProduced.map((p) => ({
-            reviewer: p.label,
-            findings: [...p.outcome.produced.inline],
-          })) as ReviewerFindings[],
-        )
-      : undefined;
-    const suppressedBy = new Map<string, number>();
-    if (deduped) {
-      for (const d of deduped) suppressedBy.set(d.reviewer, d.suppressed);
-      logger.info("Cross-reviewer dedupe", {
-        reviewers: deduped.map((d) => ({
-          reviewer: d.reviewer,
-          inline: d.inline.length,
-          suppressed: d.suppressed,
-        })),
-      });
-    }
 
-    // PHASE 3 - publish. Gate once per distinct reviewed headSha across all
-    // active (non-empty) reviewers before posting (proven in
-    // formal/review-publish/Spec.tla: per-reviewer checks allow a push between
-    // reviewer A and B to skip A's deduped winner while B posts without the
-    // finding). Also refresh resolved threads once when any reviewer has inline
-    // findings so threads a human resolved mid-run are suppressed at publish
-    // time without repeating the query per reviewer.
     const publishableBySha = new Map<
       string,
       Promise<
@@ -1624,8 +1955,12 @@ export async function runReviews(
       if (!publishableBySha.has(sha)) {
         publishableBySha.set(
           sha,
-          checkPublishable(sharedOctokit, ref, sha).catch(
-            () => ({ publishable: true }) as const,
+          checkPublishableFailOpen(
+            sharedOctokit,
+            ref,
+            sha,
+            logger,
+            `batch head ${sha.slice(0, 7)}`,
           ),
         );
       }
@@ -1659,118 +1994,289 @@ export async function runReviews(
       refreshResolvedPromise,
     ]);
 
-    const activeOutcomes = await Promise.all(
-      produced.map(
-        async (p): Promise<{ index: number; outcome: ReviewerOutcome }> => {
-          if (!p.outcome.ok) {
-            return {
-              index: p.index,
-              outcome: {
-                name: p.outcome.name,
-                ok: false,
-                error: p.outcome.error,
-                kind: p.outcome.kind,
-                ...rowModelsFromInput(p.input),
-              },
-            };
-          }
-          const producedReview = p.outcome.produced;
-          if (producedReview.empty) {
-            return {
-              index: p.index,
-              outcome: {
-                name: p.outcome.name,
-                ok: true,
-                result: resultFromProduced(producedReview),
-              },
-            };
-          }
-          const inline: readonly Finding[] = deduped
-            ? (deduped.find((d) => d.reviewer === p.label)?.inline ??
-              producedReview.inline)
-            : producedReview.inline;
-          const keptInlineSet = new Set(inline);
-          const suppressedFindings = producedReview.inline.filter(
-            (f) => !keptInlineSet.has(f),
-          );
-          const suppressed = suppressedBy.get(p.label) ?? 0;
-          const diagnostics: ReviewDiagnostics = {
-            ...producedReview.diagnostics,
-            crossReviewerDropped: suppressed,
-          };
-          const result = resultFromProduced(
-            producedReview,
-            inline,
-            diagnostics,
-          );
-          const publishable =
-            publishVerdicts.get(producedReview.headSha) ??
-            (await checkPublishable(
-              sharedOctokit,
-              ref,
-              producedReview.headSha,
-            ).catch(() => ({ publishable: true }) as const));
-          if (!publishable.publishable) {
-            logger.warn(`[${p.label}] skipping publish - PR no longer safe`, {
-              reason: publishable.reason,
-            });
-            return {
-              index: p.index,
-              outcome: {
-                name: p.outcome.name,
-                ok: true,
-                result: { ...result, skipped: { reason: publishable.reason } },
-              },
-            };
-          }
-          const publishInput: RunInput = {
-            ...p.input,
-            prefetchedResolved: publishResolved,
-            ...(suppressedFindings.length > 0 ? { suppressedFindings } : {}),
-          };
-          return publishReviewPullRequest(
-            publishInput,
-            producedReview,
-            inline,
-            diagnostics,
-          )
-            .then((summaryBody) => {
-              logger.info(`[${p.label}] ${formatResult(result)}`);
-              return {
-                index: p.index,
-                outcome: {
-                  name: p.outcome.name,
-                  ok: true as const,
-                  result: {
-                    ...result,
-                    summaryBody,
-                    reviewedHeadSha: producedReview.headSha,
-                  },
-                },
-              };
-            })
-            .catch((err: unknown) => {
-              // Publishing failed after a successful produce. Report it as a failed
-              // outcome so the combined summary surfaces it, without re-running the
-              // reviewer (the model calls already succeeded).
-              const reason = err instanceof Error ? err.message : String(err);
-              logger.error(`[${p.label}] review post failed`, {
-                error: reason,
-              });
-              return {
-                index: p.index,
-                outcome: {
-                  name: p.outcome.name,
-                  ok: false as const,
-                  error: reason,
-                  kind: err instanceof HarnessError ? err.kind : undefined,
-                  ...rowModelsFromInput(p.input),
-                },
-              };
-            });
+    const activeOutcomes: { index: number; outcome: ReviewerOutcome }[] = [];
+    const publishableActive: typeof activeProduced = [];
+    for (const p of produced) {
+      if (!p.outcome.ok) {
+        activeOutcomes.push({
+          index: p.index,
+          outcome: {
+            name: p.outcome.name,
+            ok: false,
+            error: p.outcome.error,
+            kind: p.outcome.kind,
+            ...rowModelsFromInput(p.input),
+          },
+        });
+        continue;
+      }
+      const producedReview = p.outcome.produced;
+      if (producedReview.empty) {
+        activeOutcomes.push({
+          index: p.index,
+          outcome: {
+            name: p.outcome.name,
+            ok: true,
+            result: resultFromProduced(producedReview),
+          },
+        });
+        continue;
+      }
+      const publishable =
+        publishVerdicts.get(producedReview.headSha) ??
+        (await checkPublishableFailOpen(
+          sharedOctokit,
+          ref,
+          producedReview.headSha,
+          logger,
+          p.label,
+        ));
+      if (!publishable.publishable) {
+        logger.warn(`[${p.label}] skipping publish - PR no longer safe`, {
+          reason: publishable.reason,
+        });
+        const skippedResult = resultFromProduced(producedReview);
+        activeOutcomes.push({
+          index: p.index,
+          outcome: {
+            name: p.outcome.name,
+            ok: true,
+            result: {
+              ...skippedResult,
+              skipped: { reason: publishable.reason },
+            },
+          },
+        });
+        continue;
+      }
+      publishableActive.push(p as (typeof activeProduced)[number]);
+    }
+
+    const publishOneBatch = async (
+      p: (typeof activeProduced)[number],
+      inline: readonly Finding[],
+      suppressed: number,
+    ): Promise<{
+      readonly index: number;
+      readonly outcome: ReviewerOutcome;
+      readonly confirmedPosted: readonly Finding[];
+    }> => {
+      const producedReview = p.outcome.produced;
+      const keptInlineSet = new Set(inline);
+      const suppressedFindings = producedReview.inline.filter(
+        (f) => !keptInlineSet.has(f),
+      );
+      const diagnostics: ReviewDiagnostics = {
+        ...producedReview.diagnostics,
+        crossReviewerDropped: suppressed,
+      };
+      const result = resultFromProduced(producedReview, inline, diagnostics);
+      let publishMeta: PostReviewPublishMeta | undefined;
+      const publishInput: RunInput = {
+        ...p.input,
+        prefetchedResolved: publishResolved,
+        ...(suppressedFindings.length > 0 ? { suppressedFindings } : {}),
+        onPublishMeta: (meta) => {
+          publishMeta = meta;
         },
-      ),
-    );
+      };
+      try {
+        const summaryBody = await publishReviewPullRequest(
+          publishInput,
+          producedReview,
+          inline,
+          diagnostics,
+        );
+        const reconciledResult = reconcileResultWithPublishMeta(
+          result,
+          publishMeta,
+        );
+        const confirmedPosted = publishMeta
+          ? publishMeta.postedComments.map((c) => c.finding)
+          : publishResolved && publishResolved.length > 0
+            ? inline.filter((f) => !isDismissedFinding(f, publishResolved))
+            : inline;
+        logger.info(`[${p.label}] ${formatResult(reconciledResult)}`);
+        return {
+          index: p.index,
+          outcome: {
+            name: p.outcome.name,
+            ok: true as const,
+            result: {
+              ...reconciledResult,
+              summaryBody,
+              reviewedHeadSha: producedReview.headSha,
+            },
+          },
+          confirmedPosted,
+        };
+      } catch (err: unknown) {
+        // Publishing failed after a successful produce. Report it as a failed
+        // outcome so the combined summary surfaces it, without re-running the
+        // reviewer (the model calls already succeeded).
+        const reason = err instanceof Error ? err.message : String(err);
+        logger.error(`[${p.label}] review post failed`, {
+          error: reason,
+        });
+        return {
+          index: p.index,
+          outcome: {
+            name: p.outcome.name,
+            ok: false as const,
+            error: reason,
+            kind: err instanceof HarnessError ? err.kind : undefined,
+            ...rowModelsFromInput(p.input),
+          },
+          confirmedPosted: [],
+        };
+      }
+    };
+
+    if (config.crossReviewerDedup && publishableActive.length >= 2) {
+      // Publish in dedup-safe waves: reviewers with zero suppressed findings
+      // (dedup winners and disjoint reviewers) publish first in parallel. If a
+      // winner fails to publish, its findings never enter `confirmedPublished`,
+      // so subsequent waves re-dedupe remaining reviewers and automatically
+      // restore any finding that was suppressed solely by the failed winner.
+      const remaining = [...publishableActive];
+      const confirmedPublished: PublishedFindingRecord[] = [];
+      let loggedInitialDedup = false;
+
+      while (remaining.length > 0) {
+        const afterPublished = new Map<
+          string,
+          { readonly inline: readonly Finding[]; readonly suppressed: number }
+        >();
+        for (const p of remaining) {
+          if (
+            confirmedPublished.length > 0 &&
+            p.outcome.produced.inline.length > 0
+          ) {
+            const candidateFingerprints = computeCandidateFingerprints(
+              p.outcome.produced,
+              p.outcome.produced.inline,
+            );
+            const plan = planStreamingDedup(
+              p.outcome.produced.inline,
+              p.label,
+              confirmedPublished,
+              undefined,
+              candidateFingerprints.size > 0
+                ? candidateFingerprints
+                : undefined,
+            );
+            afterPublished.set(p.label, {
+              inline: plan.inline,
+              suppressed: plan.suppressed,
+            });
+          } else {
+            afterPublished.set(p.label, {
+              inline: p.outcome.produced.inline,
+              suppressed: 0,
+            });
+          }
+        }
+
+        const waveDeduped =
+          remaining.length >= 2
+            ? dedupeFindings(
+                remaining.map((p) => ({
+                  reviewer: p.label,
+                  findings: [
+                    ...(afterPublished.get(p.label)?.inline ??
+                      p.outcome.produced.inline),
+                  ],
+                })) as ReviewerFindings[],
+              )
+            : undefined;
+
+        const planByReviewer = new Map<
+          string,
+          {
+            readonly inline: readonly Finding[];
+            readonly suppressed: number;
+            readonly peerSuppressed: number;
+          }
+        >();
+        for (const p of remaining) {
+          const prior = afterPublished.get(p.label) ?? {
+            inline: p.outcome.produced.inline,
+            suppressed: 0,
+          };
+          const peerEntry = waveDeduped?.find((d) => d.reviewer === p.label);
+          planByReviewer.set(p.label, {
+            inline: peerEntry ? peerEntry.inline : prior.inline,
+            suppressed: prior.suppressed + (peerEntry?.suppressed ?? 0),
+            peerSuppressed: peerEntry?.suppressed ?? 0,
+          });
+        }
+
+        if (!loggedInitialDedup && waveDeduped) {
+          loggedInitialDedup = true;
+          logger.info("Cross-reviewer dedupe", {
+            reviewers: waveDeduped.map((d) => ({
+              reviewer: d.reviewer,
+              inline: d.inline.length,
+              suppressed: d.suppressed,
+            })),
+          });
+        }
+
+        const independent = remaining.filter(
+          (p) => (planByReviewer.get(p.label)?.peerSuppressed ?? 0) === 0,
+        );
+        const firstRemaining = remaining[0];
+        if (!firstRemaining) break;
+        const wave = independent.length > 0 ? independent : [firstRemaining];
+        const waveResults = await Promise.all(
+          wave.map((p) => {
+            const plan = planByReviewer.get(p.label);
+            return publishOneBatch(
+              p,
+              plan?.inline ?? p.outcome.produced.inline,
+              plan?.suppressed ?? 0,
+            );
+          }),
+        );
+        const waveSet = new Set(wave);
+        for (let wIdx = 0; wIdx < wave.length; wIdx++) {
+          const entry = wave[wIdx];
+          const res = waveResults[wIdx];
+          if (!entry || !res) continue;
+          activeOutcomes.push({ index: res.index, outcome: res.outcome });
+          if (res.outcome.ok) {
+            const postedFps = computeCandidateFingerprints(
+              entry.outcome.produced,
+              res.confirmedPosted,
+              entry.input.workdir,
+            );
+            for (const finding of res.confirmedPosted) {
+              const fp = postedFps.get(finding);
+              confirmedPublished.push({
+                reviewer: entry.label,
+                finding,
+                ...(fp ? { fingerprint: fp } : {}),
+              });
+            }
+          }
+        }
+        for (let idx = remaining.length - 1; idx >= 0; idx--) {
+          const item = remaining[idx];
+          if (item && waveSet.has(item)) {
+            remaining.splice(idx, 1);
+          }
+        }
+      }
+    } else {
+      const settledBatch = await Promise.all(
+        publishableActive.map((p) =>
+          publishOneBatch(p, p.outcome.produced.inline, 0),
+        ),
+      );
+      for (const res of settledBatch) {
+        activeOutcomes.push({ index: res.index, outcome: res.outcome });
+      }
+    }
 
     const outcomeByIndex = new Map<number, ReviewerOutcome>(preSkippedOutcomes);
     for (const { index, outcome } of activeOutcomes) {
@@ -1811,11 +2317,14 @@ export async function runReviews(
   }
 
   // Gate the combined summary on the PR being still open (issue #39).
-  const open = await checkPrOpen(sharedOctokit, ref).catch(
-    () => ({ open: true }) as const,
+  const open = await checkPrOpenFailOpen(
+    sharedOctokit,
+    ref,
+    logger,
+    "final combined summary",
   );
   if (!open.open) {
-    logger.warn("Skipping combined summary — PR is no longer open", {
+    logger.warn("Skipping combined summary - PR is no longer open", {
       reason: open.reason,
     });
     return outcomes;

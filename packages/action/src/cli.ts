@@ -27,6 +27,7 @@ import {
   runVerifiedFix,
   scorePredictionsJsonl,
   severityRank,
+  type Concern,
   type EvalReport,
   type Finding,
   type FixFindingInput,
@@ -46,7 +47,13 @@ import { z } from "zod";
 import { resolveProviders } from "./config";
 import { assertLocalCheckoutMatchesPr } from "./fix-guard";
 import { runLoupeMcpStdio } from "./mcp";
-import { asDirs, loadReviewers, loadSettings } from "./reviewers";
+import {
+  asDirs,
+  loadReviewers,
+  loadSettings,
+  type LoupeSettings,
+  type Reviewer,
+} from "./reviewers";
 import {
   formatResult,
   renderReview,
@@ -126,18 +133,38 @@ function createStderrLogger(): Logger {
   return logger;
 }
 
+/** Read package version dynamically from packages/action/package.json. */
+export function readPackageVersion(): string {
+  try {
+    const pkgUrl = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgUrl, "utf8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.length > 0) {
+      return parsed.version;
+    }
+  } catch {
+    // Fall through to default when package metadata is unavailable.
+  }
+  return "0.0.0";
+}
+
 /** Parse owner/repo/number from a GitHub PR URL or an owner/repo#N shorthand. */
-function parsePr(input: string): {
+export function parsePr(input: string): {
   owner: string;
   repo: string;
   pullNumber: number;
 } {
+  const trimmed = input.trim();
   const match =
-    /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(input) ??
-    /^([^/]+)\/([^#]+)#(\d+)$/.exec(input);
+    /github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/.exec(trimmed) ??
+    /^([^/\s]+)\/([^#\s]+)#(\d+)$/.exec(trimmed);
   const [, owner, repo, number] = match ?? [];
   if (owner && repo && number) {
-    return { owner, repo, pullNumber: Number(number) };
+    const pullNumber = Number(number);
+    if (Number.isInteger(pullNumber) && pullNumber > 0) {
+      return { owner, repo, pullNumber };
+    }
   }
   throw new Error(
     `Could not parse PR "${input}". Use a PR URL or owner/repo#123.`,
@@ -174,18 +201,205 @@ function parseScorecardFormat(raw: string): ScorecardFormat {
   );
 }
 
-/** GITHUB_TOKEN env, else the gh CLI's token. */
-function resolveToken(explicit?: string): string {
+const GH_AUTH_TOKEN_TIMEOUT_MS = 10_000;
+
+/** GITHUB_TOKEN / GH_TOKEN env, else the gh CLI's token. */
+export function resolveToken(
+  explicit?: string,
+  spawn: typeof spawnSync = spawnSync,
+): string {
   if (explicit) return explicit;
   if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
-  const res = spawnSync("gh", ["auth", "token"], { encoding: "utf8" });
-  const token = res.status === 0 ? res.stdout.trim() : "";
+  if (process.env.GH_TOKEN) return process.env.GH_TOKEN;
+  const res = spawn("gh", ["auth", "token"], {
+    encoding: "utf8",
+    timeout: GH_AUTH_TOKEN_TIMEOUT_MS,
+  });
+  const token =
+    res.status === 0 && typeof res.stdout === "string" ? res.stdout.trim() : "";
   if (!token) {
     throw new Error(
-      "No token: set GITHUB_TOKEN, pass --token, or run `gh auth login`.",
+      "No token: set GITHUB_TOKEN or GH_TOKEN, pass --token, or run `gh auth login`.",
     );
   }
   return token;
+}
+
+export type CliReviewerOverrideInput = {
+  readonly reviewer: Reviewer;
+  readonly settings: LoupeSettings;
+  readonly cli: {
+    readonly harness?: string;
+    readonly model?: string;
+    readonly reasoning?: string;
+    readonly profile?: string;
+    readonly dir?: string;
+    readonly maxTurns?: number;
+    readonly maxComments?: number;
+    readonly priorComments?: string;
+    readonly verify: boolean;
+    readonly verifyExplicit: boolean;
+    readonly agentic: boolean;
+    readonly agenticExplicit: boolean;
+    readonly promptCache: boolean;
+    readonly promptCacheExplicit: boolean;
+    readonly explicitEnsemble?: readonly string[];
+    readonly skills?: readonly string[];
+  };
+  readonly base: {
+    readonly harnessName: string;
+    readonly model: string;
+    readonly reasoning?: ReasoningEffort;
+    readonly profile: Profile;
+    readonly dirs?: readonly string[];
+    readonly maxTurns?: number;
+    readonly maxComments?: number;
+    readonly priorComments?: PriorComments;
+    readonly ensembleModels?: readonly (
+      | string
+      | {
+          readonly model: string;
+          readonly harness?: "whip" | "pi" | "claude" | "codex";
+          readonly reasoning?: ReasoningEffort;
+          readonly maxTurns?: number;
+        }
+    )[];
+  };
+};
+
+/**
+ * Resolve effective per-reviewer options for `loupe review --config`.
+ * Explicit CLI flags override reviewer and top-level `.loupe.json` defaults;
+ * skills from CLI are merged with the reviewer's configured skills.
+ */
+export function resolveCliReviewerOptions({
+  reviewer: r,
+  settings,
+  cli,
+  base,
+}: CliReviewerOverrideInput) {
+  const mergedSkills = [
+    ...new Set([...(r.skills ?? []), ...(cli.skills ?? [])]),
+  ];
+  const explicitDirs = asDirs(cli.dir);
+  return {
+    harnessName: cli.harness ?? r.harness ?? base.harnessName,
+    reviewerName: r.name,
+    guidance: r.guidance,
+    include: r.include,
+    exclude: r.exclude,
+    whenChanged: r.whenChanged,
+    agentic: cli.agenticExplicit ? cli.agentic : (r.agentic ?? true),
+    model: cli.model ?? r.model ?? base.model,
+    reasoning: cli.reasoning
+      ? parseReasoning(cli.reasoning)
+      : r.reasoning
+        ? parseReasoning(r.reasoning)
+        : base.reasoning,
+    profile: cli.profile
+      ? parseProfile(cli.profile)
+      : (r.profile ?? base.profile),
+    verify: cli.verifyExplicit
+      ? cli.verify
+      : (r.verify ?? settings.verify ?? true),
+    verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
+    verifyModel: r.verifyModel ?? settings.verifyModel,
+    verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
+    pathInstructions: r.pathInstructions,
+    precedentsText: r.precedentsText ?? settings.precedentsText,
+    hotspots: r.hotspots ?? settings.hotspots,
+    incidentMemoryText: r.incidentMemoryText ?? settings.incidentMemoryText,
+    ensembleModels:
+      cli.explicitEnsemble ??
+      (cli.model === undefined
+        ? (r.ensemble ?? base.ensembleModels)
+        : undefined),
+    skills: mergedSkills.length > 0 ? mergedSkills : undefined,
+    maxTurns: cli.maxTurns ?? r.maxTurns ?? base.maxTurns,
+    maxComments: cli.maxComments ?? r.maxComments ?? base.maxComments,
+    priorComments: cli.priorComments
+      ? parsePriorComments(cli.priorComments)
+      : (r.priorComments ?? base.priorComments),
+    procedure: r.procedure ?? settings.procedure,
+    promptCache: cli.promptCacheExplicit
+      ? cli.promptCache
+      : (r.promptCache ?? settings.promptCache),
+    dirs: explicitDirs ?? r.dirs ?? base.dirs,
+  };
+}
+
+export type LocalFindingEntry = Finding & {
+  readonly reviewer: string;
+  readonly capped?: boolean;
+};
+
+export type LocalConcernEntry = Concern & {
+  readonly reviewer: string;
+};
+
+/** Format local review findings and PR-level concerns for terminal output. */
+export function formatLocalReviewText(input: {
+  readonly baseRef: string;
+  readonly headSha: string;
+  readonly fileCount: number;
+  readonly counts: {
+    readonly blocker: number;
+    readonly warning: number;
+    readonly nit: number;
+    readonly total: number;
+  };
+  readonly reviewers: readonly (
+    | { readonly name: string; readonly ok: true; readonly summary: string }
+    | { readonly name: string; readonly ok: false; readonly error: string }
+  )[];
+  readonly findings: readonly LocalFindingEntry[];
+  readonly concerns: readonly LocalConcernEntry[];
+}): string {
+  const lines: string[] = [
+    `Local review (base=${input.baseRef}, head=${input.headSha.slice(0, 12)}, files=${input.fileCount})`,
+    `Totals: ${input.counts.blocker} blocker(s), ${input.counts.warning} warning(s), ${input.counts.nit} nit(s)`,
+  ];
+  for (const r of input.reviewers) {
+    if (!r.ok) {
+      lines.push(`\n[${r.name}] FAILED: ${r.error}`);
+      continue;
+    }
+    lines.push(`\n[${r.name}] ${r.summary}`);
+  }
+  if (input.concerns.length > 0) {
+    lines.push("", "Concerns:");
+    for (const c of input.concerns) {
+      const icon = LOCAL_SEVERITY_ICON[c.severity];
+      const title = c.title ? ` - ${c.title}` : "";
+      lines.push(`${icon} ${c.severity} (${c.reviewer})${title}`);
+      for (const line of c.detail.split(/\r?\n/)) {
+        lines.push(`  ${line}`);
+      }
+      lines.push("");
+    }
+  }
+  if (input.findings.length > 0) {
+    lines.push("");
+    for (const f of input.findings) {
+      const icon = LOCAL_SEVERITY_ICON[f.severity];
+      const title = f.title ? ` - ${f.title}` : "";
+      const capped = f.capped ? " [capped]" : "";
+      lines.push(
+        `${icon} ${f.severity} ${anchorLabel(f)} (${f.reviewer})${title}${capped}`,
+      );
+      for (const line of f.body.split(/\r?\n/)) {
+        lines.push(`  ${line}`);
+      }
+      if (f.suggestion !== undefined) {
+        lines.push("  Suggested replacement:");
+        for (const line of f.suggestion.split(/\r?\n/)) {
+          lines.push(`  + ${line}`);
+        }
+      }
+      lines.push("");
+    }
+  }
+  return lines.join("\n");
 }
 
 const program = new Command();
@@ -193,7 +407,7 @@ const program = new Command();
 program
   .name("loupe")
   .description("AI PR reviewer that posts inline comments")
-  .version("0.21.0");
+  .version(readPackageVersion());
 
 program
   .command("review")
@@ -315,10 +529,19 @@ program
         infisicalEnv?: string;
         infisicalProject?: string;
       },
+      cmd: Command,
     ) => {
       const logger = createRootLogger("loupe-cli");
       try {
         const { owner, repo, pullNumber } = parsePr(pr);
+        const verifyExplicit =
+          cmd.getOptionValueSource("verify") === "cli" || opts.verify === false;
+        const agenticExplicit =
+          cmd.getOptionValueSource("agentic") === "cli" ||
+          opts.agentic === false;
+        const promptCacheExplicit =
+          cmd.getOptionValueSource("promptCache") === "cli" ||
+          opts.promptCache === false;
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
         const settings = opts.config ? loadSettings(opts.config) : {};
@@ -345,8 +568,10 @@ program
         const maxComments = opts.maxComments ?? settings.maxComments;
         // --no-prompt-cache explicitly sets false (an override); otherwise defer
         // to the file so a top-level .loupe.json promptCache:false still wins.
-        const promptCache =
-          opts.promptCache === false ? false : settings.promptCache;
+        const promptCache = promptCacheExplicit
+          ? opts.promptCache
+          : settings.promptCache;
+        const verify = verifyExplicit ? opts.verify : (settings.verify ?? true);
         const explicitEnsemble = opts.ensemble
           ? opts.ensemble
               .split(",")
@@ -379,7 +604,7 @@ program
           }),
           dirs,
           dryRun: opts.dryRun,
-          verify: opts.verify,
+          verify,
           verifyHarnessName: settings.verifyHarness,
           verifyModel: settings.verifyModel,
           verifyReasoning: settings.verifyReasoning,
@@ -410,40 +635,42 @@ program
           let failed = 0;
           for (const r of reviewers) {
             try {
+              const reviewerOpts = resolveCliReviewerOptions({
+                reviewer: r,
+                settings,
+                cli: {
+                  harness: opts.harness,
+                  model: opts.model,
+                  reasoning: opts.reasoning,
+                  profile: opts.profile,
+                  dir: opts.dir,
+                  maxTurns: opts.maxTurns,
+                  maxComments: opts.maxComments,
+                  priorComments: opts.priorComments,
+                  verify: opts.verify,
+                  verifyExplicit,
+                  agentic: opts.agentic,
+                  agenticExplicit,
+                  promptCache: opts.promptCache,
+                  promptCacheExplicit,
+                  explicitEnsemble,
+                  skills,
+                },
+                base: {
+                  harnessName: base.harnessName,
+                  model,
+                  reasoning,
+                  profile,
+                  dirs,
+                  maxTurns,
+                  maxComments,
+                  priorComments,
+                  ensembleModels,
+                },
+              });
               const result = await reviewPullRequest({
                 ...base,
-                harnessName: opts.harness ?? r.harness ?? base.harnessName,
-                reviewerName: r.name,
-                guidance: r.guidance,
-                include: r.include,
-                exclude: r.exclude,
-                agentic: r.agentic ?? opts.agentic,
-                model: opts.model ?? r.model ?? model,
-                reasoning: r.reasoning
-                  ? parseReasoning(r.reasoning)
-                  : reasoning,
-                profile: r.profile ?? profile,
-                verify: r.verify ?? opts.verify,
-                verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
-                verifyModel: r.verifyModel ?? settings.verifyModel,
-                verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
-                pathInstructions: r.pathInstructions,
-                precedentsText: r.precedentsText ?? settings.precedentsText,
-                hotspots: r.hotspots ?? settings.hotspots,
-                incidentMemoryText:
-                  r.incidentMemoryText ?? settings.incidentMemoryText,
-                ensembleModels:
-                  explicitEnsemble ??
-                  (opts.model === undefined
-                    ? (r.ensemble ?? ensembleModels)
-                    : undefined),
-                skills: r.skills ?? skills,
-                maxTurns: r.maxTurns ?? maxTurns,
-                maxComments: r.maxComments ?? maxComments,
-                priorComments: r.priorComments ?? priorComments,
-                procedure: r.procedure ?? settings.procedure,
-                promptCache: r.promptCache ?? promptCache,
-                dirs: r.dirs ?? dirs,
+                ...reviewerOpts,
                 logger,
               });
               logger.info(`[${r.name}] ${formatResult(result)}`);
@@ -650,30 +877,38 @@ program
   .option("--infisical-env <env>", "Infisical environment slug")
   .option("--infisical-project <id>", "Infisical project id")
   .action(
-    async (opts: {
-      base?: string;
-      staged: boolean;
-      uncommitted: boolean;
-      workdir: string;
-      config?: string;
-      reviewer?: string;
-      dir?: string;
-      conventions: string;
-      harness?: string;
-      model?: string;
-      reasoning?: string;
-      profile?: string;
-      verifyCommand?: string;
-      verify: boolean;
-      agentic: boolean;
-      format: string;
-      failOn?: string;
-      providers: string;
-      infisicalEnv?: string;
-      infisicalProject?: string;
-    }) => {
+    async (
+      opts: {
+        base?: string;
+        staged: boolean;
+        uncommitted: boolean;
+        workdir: string;
+        config?: string;
+        reviewer?: string;
+        dir?: string;
+        conventions: string;
+        harness?: string;
+        model?: string;
+        reasoning?: string;
+        profile?: string;
+        verifyCommand?: string;
+        verify: boolean;
+        agentic: boolean;
+        format: string;
+        failOn?: string;
+        providers: string;
+        infisicalEnv?: string;
+        infisicalProject?: string;
+      },
+      cmd: Command,
+    ) => {
       const format = parseFormat(opts.format);
       const failOn = parseFailOn(opts.failOn);
+      const verifyExplicit =
+        cmd.getOptionValueSource("verify") === "cli" || opts.verify === false;
+      const agenticExplicit =
+        cmd.getOptionValueSource("agentic") === "cli" || opts.agentic === false;
+      const explicitDirs = asDirs(opts.dir);
       const logger =
         format === "json"
           ? createStderrLogger()
@@ -719,6 +954,7 @@ program
                   headSha: diff.headSha,
                   reviewers: [],
                   findings: [],
+                  concerns: [],
                   counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
                 },
                 null,
@@ -774,7 +1010,9 @@ program
           for (const r of reviewers) {
             const reviewerHarnessName =
               opts.harness ?? r.harness ?? harnessName;
-            const verify = opts.verify === false ? false : (r.verify ?? true);
+            const verify = verifyExplicit
+              ? opts.verify
+              : (r.verify ?? settings.verify ?? true);
             const resolved = await resolveEnsembleAndVerifyHarnesses({
               defaultHarnessName: reviewerHarnessName,
               verify,
@@ -795,13 +1033,13 @@ program
                   workdir: opts.workdir,
                   whipConfig: settings.whip,
                   conventionPaths,
-                  dirs: r.dirs ?? dirs,
+                  dirs: explicitDirs ?? r.dirs ?? dirs,
                   reviewerName: r.name,
                   guidance: r.guidance,
                   include: r.include,
                   exclude: r.exclude,
                   whenChanged: r.whenChanged,
-                  agentic: opts.agentic === false ? false : (r.agentic ?? true),
+                  agentic: agenticExplicit ? opts.agentic : (r.agentic ?? true),
                   model: opts.model ?? r.model ?? model,
                   reasoning: opts.reasoning
                     ? reasoning
@@ -855,7 +1093,9 @@ program
                 model,
                 reasoning,
                 profile,
-                verify: opts.verify,
+                verify: verifyExplicit
+                  ? opts.verify
+                  : (settings.verify ?? true),
                 verifyCommand: opts.verifyCommand,
                 precedentsText: settings.precedentsText,
                 hotspots: settings.hotspots,
@@ -909,11 +1149,8 @@ program
           : undefined;
         const dedupedMap = new Map(deduped?.map((d) => [d.reviewer, d]) ?? []);
 
-        type LocalFindingEntry = Finding & {
-          readonly reviewer: string;
-          readonly capped?: boolean;
-        };
         const allFindings: LocalFindingEntry[] = [];
+        const allConcerns: LocalConcernEntry[] = [];
         const counts = { blocker: 0, warning: 0, nit: 0, total: 0 };
         let failedCount = 0;
 
@@ -975,6 +1212,7 @@ program
             counts.total += 1;
           }
           for (const c of item.produced.review.concerns) {
+            allConcerns.push({ ...c, reviewer: item.name });
             counts[c.severity] += 1;
             counts.total += 1;
           }
@@ -985,6 +1223,11 @@ program
             severityRank(a.severity) - severityRank(b.severity) ||
             a.path.localeCompare(b.path) ||
             a.line - b.line,
+        );
+        allConcerns.sort(
+          (a, b) =>
+            severityRank(a.severity) - severityRank(b.severity) ||
+            a.title.localeCompare(b.title),
         );
 
         if (format === "json") {
@@ -1008,6 +1251,7 @@ program
                     : r,
                 ),
                 findings: allFindings,
+                concerns: allConcerns,
                 counts,
               },
               null,
@@ -1015,39 +1259,17 @@ program
             ),
           );
         } else {
-          const header = `Local review (base=${diff.baseRef}, head=${diff.headSha.slice(0, 12)}, files=${diff.files.length})`;
-          console.log(header);
           console.log(
-            `Totals: ${counts.blocker} blocker(s), ${counts.warning} warning(s), ${counts.nit} nit(s)`,
+            formatLocalReviewText({
+              baseRef: diff.baseRef,
+              headSha: diff.headSha,
+              fileCount: diff.files.length,
+              counts,
+              reviewers: reviewerEntries,
+              findings: allFindings,
+              concerns: allConcerns,
+            }),
           );
-          for (const r of reviewerEntries) {
-            if (!r.ok) {
-              console.log(`\n[${r.name}] FAILED: ${r.error}`);
-              continue;
-            }
-            console.log(`\n[${r.name}] ${r.summary}`);
-          }
-          if (allFindings.length > 0) {
-            console.log("");
-            for (const f of allFindings) {
-              const icon = LOCAL_SEVERITY_ICON[f.severity];
-              const title = f.title ? ` - ${f.title}` : "";
-              const capped = f.capped ? " [capped]" : "";
-              console.log(
-                `${icon} ${f.severity} ${anchorLabel(f)} (${f.reviewer})${title}${capped}`,
-              );
-              for (const line of f.body.split(/\r?\n/)) {
-                console.log(`  ${line}`);
-              }
-              if (f.suggestion !== undefined) {
-                console.log("  Suggested replacement:");
-                for (const line of f.suggestion.split(/\r?\n/)) {
-                  console.log(`  + ${line}`);
-                }
-              }
-              console.log("");
-            }
-          }
         }
 
         const failThresholdReached =
@@ -1591,7 +1813,9 @@ program
     await runLoupeMcpStdio();
   });
 
-program.parseAsync().catch((err: unknown) => {
-  console.error("loupe failed:", err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  program.parseAsync().catch((err: unknown) => {
+    console.error("loupe failed:", err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

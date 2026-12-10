@@ -35,9 +35,12 @@ import {
   type WhipConfig,
 } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
+import type { Octokit } from "@octokit/rest";
 
 export type RunInput = {
   readonly token: string;
+  /** Optional shared Octokit instance so self-login cache and throttling state persist across reviewers. */
+  readonly octokit?: Octokit;
   readonly owner: string;
   readonly repo: string;
   readonly pullNumber: number;
@@ -221,7 +224,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
       }),
   });
   return {
-    octokit: makeOctokit(input.token, logger),
+    octokit: input.octokit ?? makeOctokit(input.token, logger),
     ref: {
       owner: input.owner,
       repo: input.repo,
@@ -307,7 +310,7 @@ export async function publishReviewPullRequest(
 ): Promise<string> {
   const { logger } = input;
   return publishReview(
-    makeOctokit(input.token, logger),
+    input.octokit ?? makeOctokit(input.token, logger),
     {
       owner: input.owner,
       repo: input.repo,

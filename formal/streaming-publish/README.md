@@ -1,20 +1,28 @@
-# Streaming publication with post-publish dedup (TLA+)
+# Streaming publication with post-publish dedup and in-place upgrade (TLA+)
 
 Model of streaming multi-reviewer publication in `packages/action/src/orchestrate.ts`,
 checked with [everystate](https://github.com/mattzcarey/everystate).
 
 Two concurrent reviewers (`r1` at `"warning"`, `r2` at `"blocker"`) discover
 the same shared finding `F` and race to publish while external PR mutations
-(commit pushes, PR close) or publish API failures may occur.
+(commit pushes, PR close) or GitHub publish/edit API failures may occur.
 
 ## Invariants
 
 - `NoLostFinding`: if any reviewer posts, a finding discovered by every reviewer
   must be posted at least once. An in-flight, skipped, or failed reviewer must
   never suppress a finding from a reviewer that succeeds.
-- `NoDuplicatePublish`: at most one copy of the shared finding is published
-  across all reviewers, even when a slower reviewer raises the same finding at
-  higher severity (`"blocker"` after an already-published `"warning"`).
+- `NoDuplicatePublish`: when in-place upgrade edits succeed without fallback, at
+  most one copy of the shared finding is published across all reviewers, even
+  when a slower reviewer raises the same finding at higher severity (`"blocker"`
+  after an already-published `"warning"`).
+- `NoLostBlockerEscalation`: whenever `r2` (the blocker reviewer) finishes
+  publishing, a blocker is visible on GitHub and `REQUEST_CHANGES` has been
+  submitted, even if `updateReviewComment` fails during an in-place upgrade.
+- `SummaryMatchesActiveBlocker`: once finalized on an open PR, if an active
+  blocker is published (directly or via in-place upgrade), the combined summary
+  reflects that blocker instead of claiming 0 blockers while `REQUEST_CHANGES`
+  is active.
 - `NoPendingOnOpenFinalSummary`: once all reviewers settle on an open PR, the
   final combined summary never leaves a progressive "Running" row behind.
 - `NoClobberedSummary`: when all active reviewers skip (head moved), progressive
@@ -25,21 +33,19 @@ the same shared finding `F` and race to publish while external PR mutations
 | Action | Code (`packages/action/src/orchestrate.ts`) |
 | --- | --- |
 | `FinishProduce` | Concurrent `produceOne` completion |
-| `EnterPublishAndDedupe` | Serialized `publishChain` entry + `suppressPublishedDuplicates` against `publishedEntries` only |
+| `EnterPublishAndDedupe` | Serialized `publishChain` entry + `planStreamingDedup` against published `dedupState.entries` |
+| `UpgradeSucceed` | `updateReviewComment` succeeds, updating `dedupState.entries` and syncing the combined summary slot |
+| `UpgradeFail` | `updateReviewComment` fails; finding stays in `inline` so blocker escalation posts and requests changes |
 | `PublishSkipped` | `checkPublishable` returning `{ publishable: false }` |
-| `PublishSucceed` | `publishReviewPullRequest` resolving, then pushing to `publishedEntries` and progressive `upsertCombinedSummary` |
-| `PublishFail` | `publishReviewPullRequest` rejecting without mutating `publishedEntries` |
+| `PublishSucceed` | `publishReviewPullRequest` resolving, then updating `dedupState.entries` and progressive `upsertCombinedSummary` |
+| `PublishFail` | `publishReviewPullRequest` rejecting without mutating `dedupState.entries` |
 | `FinalSummary` | Post-`Promise.all` final `upsertCombinedSummary` replacing any pending rows |
 
 ## Checking
 
-`SpecBroken.cfg` models the representative-migration bug (`PreventRepMigration = FALSE`,
-matching batch `dedupeFindings` in streaming mode): `r1` publishes `"warning"`,
-then `r2` migrates ownership with `"blocker"` and publishes a duplicate,
-violating `NoDuplicatePublish`. `SpecFixed.cfg` enables `PreventRepMigration = TRUE`
-(`suppressPublishedDuplicates`) and passes all invariants.
-
 ```sh
-everystate -config SpecBroken.cfg Spec.tla  # fails with NoDuplicatePublish violation
-everystate -config SpecFixed.cfg Spec.tla   # exit 0
+everystate -deadlock -config SpecBroken.cfg Spec.tla             # exit 12 (NoLostBlockerEscalation / SummaryMatchesActiveBlocker violated)
+everystate -deadlock -config SpecBrokenUpgradeFail.cfg Spec.tla  # exit 12 (NoLostBlockerEscalation violated)
+everystate -deadlock -config SpecBrokenSummarySync.cfg Spec.tla  # exit 12 (SummaryMatchesActiveBlocker violated)
+everystate -deadlock -config SpecFixed.cfg Spec.tla              # exit 0
 ```

@@ -65,9 +65,17 @@ const ensembleSchema = z
     }
   });
 
+const REVIEWER_NAME_RE = /^[A-Za-z0-9._-]+$/;
+
 const reviewerSchema = z
   .object({
-    name: z.string().min(1),
+    name: z
+      .string()
+      .min(1)
+      .regex(
+        REVIEWER_NAME_RE,
+        "reviewer name must contain only letters, digits, '.', '_', or '-'",
+      ),
     /** Optional harness override for this reviewer (falls back to top-level harness). */
     harness: reviewerHarnessSchema.optional(),
     /** Inline reviewer guidance, or... */
@@ -146,13 +154,34 @@ const whipModelOverrideSchema = z.object({
   compat: whipProviderCompatSchema.optional(),
 });
 
+/**
+ * Job-infrastructure secrets that are present in the harness env (it inherits
+ * `process.env`) but are never a legitimate model-provider key. `apiKeyEnv` is
+ * the variable whose VALUE whip sends to `baseUrl` as the credential, so a PR
+ * that names one of these would exfiltrate the job's own token/cloud creds to
+ * the provider host. Enforced unconditionally in the schema regardless of
+ * whether a host guard is supplied.
+ */
+const BLOCKED_API_KEY_ENVS: readonly RegExp[] = [
+  /^GITHUB_/,
+  /^GH_/,
+  /^ACTIONS_/,
+  /^RUNNER_/,
+  /^AWS_/,
+  /^AZURE_/,
+  /^GOOGLE_/,
+  /^GCP_/,
+  /^INFISICAL_/,
+  /^LOUPE_/,
+];
+
 const whipProviderBaseSchema = z.object({
   name: z.string().min(1),
   // This block comes from the reviewed PR's config and selects where model
   // traffic (and the chosen credential) goes, so constrain it: an https URL
   // only (host is further checked against an operator allow-list in
-  // loadSettings), and an env-var *name* shape so a PR can't exfiltrate an
-  // arbitrary secret by naming its variable.
+  // loadSettings), and an env-var *name* shape excluding job-infrastructure
+  // secrets so a PR can't exfiltrate an arbitrary secret by naming its var.
   baseUrl: z
     .string()
     .url()
@@ -161,7 +190,15 @@ const whipProviderBaseSchema = z.object({
     }),
   apiKeyEnv: z
     .string()
-    .regex(/^[A-Z][A-Z0-9_]*$/, "apiKeyEnv must be an env-var name"),
+    .regex(/^[A-Z][A-Z0-9_]*$/, "apiKeyEnv must be an env-var name")
+    .superRefine((apiKeyEnv, ctx) => {
+      if (BLOCKED_API_KEY_ENVS.some((re) => re.test(apiKeyEnv))) {
+        ctx.addIssue({
+          code: "custom",
+          message: `provider apiKeyEnv "${apiKeyEnv}" names a job-infrastructure secret and cannot be used as a provider credential`,
+        });
+      }
+    }),
   label: z.string().optional(),
   models: z.array(z.string().min(1)).optional(),
   contextWindow: z.number().int().positive().optional(),
@@ -215,34 +252,13 @@ export type WhipGuard = {
 };
 
 /**
- * Job-infrastructure secrets that are present in the harness env (it inherits
- * `process.env`) but are never a legitimate model-provider key. `apiKeyEnv` is
- * the variable whose VALUE whip sends to `baseUrl` as the credential, so a PR
- * that names one of these would exfiltrate the job's own token/cloud creds to
- * the provider host. Rejected on the untrusted-PR path regardless of the host
- * allow-list — a shape check alone (any UPPER_SNAKE name) does not stop this.
- */
-const BLOCKED_API_KEY_ENVS: readonly RegExp[] = [
-  /^GITHUB_/,
-  /^GH_/,
-  /^ACTIONS_/,
-  /^RUNNER_/,
-  /^AWS_/,
-  /^AZURE_/,
-  /^GOOGLE_/,
-  /^GCP_/,
-  /^INFISICAL_/,
-  /^LOUPE_/,
-];
-
-/**
  * Enforce the operator constraints on the PR-supplied whip provider block.
- * `apiKeyEnv` may never name a job-infrastructure secret. For the host:
- * the allow-list is a hard requirement — the host must be a member, and an
- * UNSET/empty list fails closed (the block is refused), so an operator must
- * opt in by naming the host in `LOUPE_ALLOWED_PROVIDER_HOSTS` before a
- * PR-supplied provider key can egress. baseUrl is already a validated https
- * URL by the schema.
+ * `apiKeyEnv` may never name a job-infrastructure secret (also enforced in
+ * schema). For the host: the allow-list is a hard requirement - the host must
+ * be a member, and an UNSET/empty list fails closed (the block is refused), so
+ * an operator must opt in by naming the host in `LOUPE_ALLOWED_PROVIDER_HOSTS`
+ * before a PR-supplied provider key can egress. baseUrl is already a validated
+ * https URL by the schema.
  */
 function enforceWhipGuard(
   whip: z.infer<typeof whipConfigSchema>,
@@ -307,9 +323,10 @@ const configSchema = z
     // Top-level review defaults. Action inputs / CLI flags override these; these
     // in turn override loupe's built-in defaults. Keeps harness/model/timezone/dir
     // with the repo's review policy instead of duplicated across workflow files.
-    harness: z.string().optional(),
+    harness: reviewerHarnessSchema.optional(),
     model: z.string().optional(),
     reasoning: z.enum(["low", "medium", "high"]).optional(),
+    verify: z.boolean().optional(),
     verifyHarness: reviewerHarnessSchema.optional(),
     verifyModel: z.string().optional(),
     verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
@@ -343,7 +360,16 @@ const configSchema = z
         });
       }
     }
+    const seenReviewers = new Set<string>();
     cfg.reviewers.forEach((r, idx) => {
+      if (seenReviewers.has(r.name)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["reviewers", idx, "name"],
+          message: `duplicate reviewer name "${r.name}"`,
+        });
+      }
+      seenReviewers.add(r.name);
       if (r.ensemble && !findDuplicateEnsembleLeg(r.ensemble)) {
         const dup = findDuplicateEnsembleLeg(r.ensemble, {
           harness: r.harness ?? cfg.harness,
@@ -363,9 +389,10 @@ const configSchema = z
 /** The top-level, non-reviewer settings from a .loupe.json — review defaults a
  * repo declares once instead of repeating them in every workflow file. */
 export type LoupeSettings = {
-  readonly harness?: string;
+  readonly harness?: ReviewerHarness;
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
+  readonly verify?: boolean;
   readonly verifyHarness?: ReviewerHarness;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
@@ -412,6 +439,7 @@ export function loadSettings(
     harness: c.harness,
     model: c.model,
     reasoning: c.reasoning,
+    verify: c.verify,
     verifyHarness: c.verifyHarness,
     verifyModel: c.verifyModel,
     verifyReasoning: c.verifyReasoning,
