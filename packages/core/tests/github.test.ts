@@ -399,7 +399,7 @@ describe("GitHub review publishing", () => {
     expect(api.pulls.createReview).toHaveBeenCalledWith(
       expect.objectContaining({
         event: "REQUEST_CHANGES",
-        body: expect.stringContaining("<!-- loupe:code sha="),
+        body: expect.stringContaining("<!-- loupe:review:code sha="),
         comments: [],
       }),
     );

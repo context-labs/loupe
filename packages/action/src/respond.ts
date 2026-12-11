@@ -25,6 +25,7 @@ import {
   buildFixSystemPrompt,
   buildFixUserPrompt,
   checkPrOpen,
+  dismissStaleLoupeRequestChanges,
   fetchPullContext,
   formatDismissalMarker,
   formatModelDisplay,
@@ -2474,8 +2475,27 @@ export async function handleComment(
         Boolean(parseTrustedDismissalReply(r.body)) &&
         (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
     );
+    const loupeThread = threadCtx.loupeThread;
+    const maybeDismissStaleRequestChanges = async (): Promise<void> => {
+      if (
+        !initialPr.merged &&
+        initialPr.state === "open" &&
+        typeof initialPr.head?.sha === "string" &&
+        initialPr.head.sha.length > 0 &&
+        loupeThread.severity !== "warning" &&
+        loupeThread.severity !== "nit" &&
+        typeof dismissStaleLoupeRequestChanges === "function"
+      ) {
+        await dismissStaleLoupeRequestChanges(octokit, ref, logger, {
+          runHeadSha: initialPr.head.sha,
+          allowAnchoredInlineBlockers: true,
+          requireSummary: true,
+        });
+      }
+    };
     if (threadCtx.loupeThread.isResolved && alreadyHasDismissalMarker) {
       await reply.post("This Loupe review thread is already dismissed.");
+      await maybeDismissStaleRequestChanges();
       return;
     }
     const rawReason = dismissMatch[1]?.trim() || undefined;
@@ -2488,11 +2508,13 @@ export async function handleComment(
     const confirmation = cleanReason
       ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
       : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+    let dismissedThread = false;
     try {
       if (!threadCtx.loupeThread.isResolved) {
         await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
       }
       await reply.post(confirmation);
+      dismissedThread = true;
     } catch (err) {
       process.exitCode = 1;
       try {
@@ -2502,6 +2524,9 @@ export async function handleComment(
           error: postErr instanceof Error ? postErr.message : String(postErr),
         });
       }
+    }
+    if (dismissedThread) {
+      await maybeDismissStaleRequestChanges();
     }
     return;
   }

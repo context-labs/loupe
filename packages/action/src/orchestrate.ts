@@ -16,6 +16,7 @@ import {
   countSeverities,
   createReviewRunCache,
   dedupeFindings,
+  dismissStaleLoupeRequestChanges,
   encodeSummaryRow,
   fetchConventions,
   fetchPullContext,
@@ -244,6 +245,9 @@ function reconcileResultWithPublishMeta(
     overflow: postedOverflow,
     dropped: postedDropped,
     droppedCount: postedDropped.length,
+    ...(publishMeta.demotedBy422 && publishMeta.demotedBy422.length > 0
+      ? { demotedBy422: publishMeta.demotedBy422 }
+      : {}),
     diagnostics: {
       ...result.diagnostics,
       cappedDropped: postedOverflow.length,
@@ -769,6 +773,7 @@ function makeTitleSkippedOutcome(label: string): ReviewerOutcome {
       overflow: [],
       dropped: [],
       diagnostics: SKIP_CLEAN_DIAGNOSTICS,
+      titleSkipped: true,
     },
   };
 }
@@ -827,6 +832,7 @@ export async function runReviews(
     pull_number: config.pullNumber,
   };
   const sharedOctokit = makeOctokit(config.token, logger);
+  const createdRequestChangesReviewIds: number[] = [];
   const base = {
     token: config.token,
     octokit: sharedOctokit,
@@ -904,6 +910,7 @@ export async function runReviews(
   const resolvedReviewers =
     opts.prefetchedReviewers ??
     (config.configPath ? loadReviewers(config.configPath) : undefined);
+  let isReviewerFilteredRun = Boolean(config.reviewerFilter);
   if (resolvedReviewers) {
     let reviewers = resolvedReviewers;
     if (config.reviewerFilter) {
@@ -914,6 +921,7 @@ export async function runReviews(
           `Reviewer "${config.reviewerFilter}" not found in config (available: ${available || "none"}).`,
         );
       }
+      isReviewerFilteredRun = true;
     }
     logger.info("Running reviewers", {
       reviewers: reviewers.map((r) => r.name),
@@ -1751,6 +1759,9 @@ export async function runReviews(
                       producedReview.headSha,
                       BLOCKER_UPGRADE_REVIEW_MARKER,
                       logger,
+                      (reviewId) => {
+                        createdRequestChangesReviewIds.push(reviewId);
+                      },
                     );
                     if (sent) {
                       dedupState.requestedChangesSubmitted = true;
@@ -1789,6 +1800,11 @@ export async function runReviews(
                   : {}),
                 onPublishMeta: (meta) => {
                   publishMeta = meta;
+                  if (meta.createdRequestChangesReviewIds) {
+                    createdRequestChangesReviewIds.push(
+                      ...meta.createdRequestChangesReviewIds,
+                    );
+                  }
                 },
               };
 
@@ -2014,6 +2030,9 @@ export async function runReviews(
                 sharedOctokit,
                 ref,
                 renderProgressiveCombinedSummary(inputs, outcomeSlots, ref),
+                ...(createdRequestChangesReviewIds.length > 0
+                  ? [{ createdReviewIds: createdRequestChangesReviewIds }]
+                  : []),
               );
             } catch (err: unknown) {
               logger.warn("Progressive combined summary upsert failed", {
@@ -2288,6 +2307,11 @@ export async function runReviews(
           : {}),
         onPublishMeta: (meta) => {
           publishMeta = meta;
+          if (meta.createdRequestChangesReviewIds) {
+            createdRequestChangesReviewIds.push(
+              ...meta.createdRequestChangesReviewIds,
+            );
+          }
         },
       };
       try {
@@ -2806,6 +2830,9 @@ export async function runReviews(
                   producedReview.headSha,
                   BLOCKER_UPGRADE_REVIEW_MARKER,
                   logger,
+                  (reviewId) => {
+                    createdRequestChangesReviewIds.push(reviewId);
+                  },
                 );
                 if (sent) {
                   batchDedupState.requestedChangesSubmitted = true;
@@ -2939,16 +2966,91 @@ export async function runReviews(
     return outcomes;
   }
 
+  let combinedSummaryBody: string | undefined;
+  let summaryScanTruncated = false;
   try {
-    await upsertCombinedSummary(
+    const upserted = await upsertCombinedSummary(
       sharedOctokit,
       ref,
       renderCombinedSummary(outcomes, ref),
+      ...(createdRequestChangesReviewIds.length > 0
+        ? [{ createdReviewIds: createdRequestChangesReviewIds }]
+        : []),
     );
+    if (typeof upserted === "string") {
+      combinedSummaryBody = upserted;
+    } else if (upserted && typeof upserted === "object") {
+      combinedSummaryBody = upserted.body;
+      summaryScanTruncated = Boolean(upserted.truncated);
+    }
   } catch (err) {
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.
     throw new CombinedSummaryPublicationError(err, outcomes);
+  }
+
+  if (typeof dismissStaleLoupeRequestChanges === "function") {
+    const reviewedHeadShas = new Set<string>();
+    let hasActiveBlockers = false;
+    let degraded = false;
+    let incomplete = isReviewerFilteredRun;
+    for (const o of outcomes) {
+      if (!o.ok) {
+        incomplete = true;
+        continue;
+      }
+      if (
+        o.result.skipped !== undefined ||
+        o.result.titleSkipped ||
+        o.result.summary === REVIEWER_TITLE_SKIP_REASON
+      ) {
+        incomplete = true;
+      }
+      if (isDegraded(o.result.diagnostics)) {
+        degraded = true;
+      }
+      if (o.result.reviewedHeadSha) {
+        reviewedHeadShas.add(o.result.reviewedHeadSha);
+      }
+      const row = o.result.summaryBody
+        ? parseSummaryRow(o.result.summaryBody)
+        : undefined;
+      if (
+        o.result.requestedChanges ||
+        o.result.inline.some((f) => f.severity === "blocker") ||
+        o.result.overflow.some((f) => f.severity === "blocker") ||
+        (o.result.concerns ?? []).some((c) => c.severity === "blocker") ||
+        (o.result.demotedBy422 ?? []).some((f) => f.severity === "blocker") ||
+        (row?.blockers !== undefined && row.blockers > 0) ||
+        (row?.unanchoredBlockers !== undefined && row.unanchoredBlockers > 0)
+      ) {
+        hasActiveBlockers = true;
+      }
+    }
+    if (
+      !incomplete &&
+      !degraded &&
+      !hasActiveBlockers &&
+      reviewedHeadShas.size === 1
+    ) {
+      const [runHeadSha] = reviewedHeadShas;
+      if (
+        runHeadSha &&
+        (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
+      ) {
+        await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
+          runHeadSha,
+          hasActiveBlockers,
+          degraded,
+          incomplete,
+          ...(typeof combinedSummaryBody === "string"
+            ? { combinedSummaryBody }
+            : {}),
+          ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
+          requireCombinedSummary: true,
+        });
+      }
+    }
   }
   return outcomes;
 }
