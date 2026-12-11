@@ -17,7 +17,12 @@ all outcomes have completed.
 
 When more than one reviewer is traced, the summary opens with a compact overview
 table (`Reviewer | Status | Harness | Model | Inspections`) summarizing every
-reviewer at a glance. When any traced reviewer emits `usage` events (such as
+reviewer at a glance (`✅ Done` when phases completed without errors,
+`⚠️ Degraded` when errors occurred alongside completed phases such as a
+recovered fallback or partial ensemble, `⚠️ Failed` when errors occurred with no
+completed phase, and `➖ Empty` otherwise). Interleaved events from parallel
+phases (such as ensemble legs or verification shards) are grouped by phase name
+in first-seen order. When any traced reviewer emits `usage` events (such as
 `pi`), the table expands to include usage columns
 (`Reviewer | Status | Harness | Model | Inspections | Tokens | Cache | Cost | Duration`),
 and the summary header includes aggregated token, cache hit %, cost, and
