@@ -79,6 +79,13 @@ import {
   type ReviewerTrace,
 } from "./trace";
 
+const BLOCKER_UPGRADE_REVIEW_MARKER = "<!-- loupe:blocker-upgrade -->";
+
+type StreamingDedupEntry = PublishedFindingRecord & {
+  readonly ownerReviewer: string;
+  readonly ownerSlotIndex: number;
+};
+
 /** What one reviewer did: its result, or the failure that was reported on the PR. */
 export class CombinedSummaryPublicationError extends Error {
   /** The reviewer outcomes from the completed run, recoverable when the
@@ -898,6 +905,7 @@ export async function runReviews(
     logger.info("Running reviewers", {
       reviewers: reviewers.map((r) => r.name),
     });
+    const exp = config.explicitInputs;
     for (const r of reviewers) {
       const reviewerPrecedentsPaths: string[] = [...configPrecedentsPaths];
       if (r.precedentsFile) {
@@ -919,35 +927,45 @@ export async function runReviews(
         onlyTitlePatterns: r.onlyTitlePatterns,
         input: {
           ...base,
-          harnessName: r.harness ?? config.harnessName,
-          dirs: r.dirs ?? base.dirs,
+          harnessName: exp?.harnessName ?? r.harness ?? config.harnessName,
+          dirs: exp?.dirs ?? r.dirs ?? base.dirs,
           reviewerName: r.name,
           guidance: r.guidance,
           include: r.include,
           exclude: r.exclude,
           whenChanged: r.whenChanged,
           agentic: opts.agentic ?? r.agentic,
-          model: r.model ?? config.model,
-          reasoning: r.reasoning ?? config.reasoning,
-          profile: r.profile ?? config.profile,
+          model: exp?.model ?? r.model ?? config.model,
+          reasoning: exp?.reasoning ?? r.reasoning ?? config.reasoning,
+          profile: exp?.profile ?? r.profile ?? config.profile,
           verify: r.verify ?? config.verify,
-          verifyHarnessName: r.verifyHarness ?? config.verifyHarnessName,
-          verifyModel: r.verifyModel ?? config.verifyModel,
-          verifyReasoning: r.verifyReasoning ?? config.verifyReasoning,
+          verifyHarnessName:
+            exp?.verifyHarnessName ??
+            r.verifyHarness ??
+            config.verifyHarnessName,
+          verifyModel: exp?.verifyModel ?? r.verifyModel ?? config.verifyModel,
+          verifyReasoning:
+            exp?.verifyReasoning ?? r.verifyReasoning ?? config.verifyReasoning,
           pathInstructions: r.pathInstructions,
           precedentsText: r.precedentsText ?? config.precedentsText,
           hotspots: r.hotspots ?? config.hotspots,
           incidentMemoryText: r.incidentMemoryText ?? config.incidentMemoryText,
           ensembleModels:
-            r.ensemble ??
-            (config.ensembleModels.length ? config.ensembleModels : undefined),
+            exp?.ensembleModels ??
+            (exp?.model !== undefined
+              ? undefined
+              : (r.ensemble ??
+                (config.ensembleModels.length
+                  ? config.ensembleModels
+                  : undefined))),
           skills: [...new Set([...(r.skills ?? []), ...config.skills])],
           timezone: config.timezone,
-          maxTurns: r.maxTurns ?? config.maxTurns,
-          maxComments: r.maxComments ?? config.maxComments,
-          priorComments: r.priorComments ?? config.priorComments,
+          maxTurns: exp?.maxTurns ?? r.maxTurns ?? config.maxTurns,
+          maxComments: exp?.maxComments ?? r.maxComments ?? config.maxComments,
+          priorComments:
+            exp?.priorComments ?? r.priorComments ?? config.priorComments,
           procedure: r.procedure ?? config.procedure,
-          promptCache: r.promptCache ?? config.promptCache,
+          promptCache: exp?.promptCache ?? r.promptCache ?? config.promptCache,
           deferSummary: true,
           logger,
         },
@@ -1353,9 +1371,6 @@ export async function runReviews(
     const traceSlots: (ReviewerTrace | undefined)[] = inputs.map(
       () => undefined,
     );
-    type StreamingDedupEntry = PublishedFindingRecord & {
-      readonly ownerSlotIndex: number;
-    };
     const dedupState: {
       readonly entries: StreamingDedupEntry[];
       requestedChangesSubmitted: boolean;
@@ -1574,6 +1589,14 @@ export async function runReviews(
                   restoreFailedUpgrade(upgrade);
                   continue;
                 }
+                const liveIdx = dedupState.entries.findIndex(
+                  (entry) =>
+                    entry === upgrade.existing ||
+                    (upgrade.existing.commentId !== undefined &&
+                      entry.commentId === upgrade.existing.commentId),
+                );
+                const liveEntry =
+                  liveIdx >= 0 ? dedupState.entries[liveIdx] : undefined;
                 const upgradeModel =
                   upgrade.upgraded.model ??
                   (upgrade.reviewer === label
@@ -1582,7 +1605,10 @@ export async function runReviews(
                 const upgradedBody = formatInlineComment(
                   upgrade.upgraded,
                   upgrade.reviewer,
-                  makeMarker(upgrade.existing.reviewer, producedReview.headSha),
+                  makeMarker(
+                    liveEntry?.ownerReviewer ?? upgrade.existing.reviewer,
+                    producedReview.headSha,
+                  ),
                   {
                     ref,
                     headSha: producedReview.headSha,
@@ -1683,7 +1709,7 @@ export async function runReviews(
                       sharedOctokit,
                       ref,
                       producedReview.headSha,
-                      makeMarker(label, producedReview.headSha),
+                      BLOCKER_UPGRADE_REVIEW_MARKER,
                       logger,
                     );
                     if (sent) {
@@ -1763,6 +1789,7 @@ export async function runReviews(
                       posted.fingerprint ?? fallbackFps.get(posted.finding);
                     dedupState.entries.push({
                       reviewer: label,
+                      ownerReviewer: label,
                       ownerSlotIndex: index,
                       finding: storedFinding,
                       ...(posted.commentId !== undefined
@@ -1801,6 +1828,7 @@ export async function runReviews(
                     const fingerprint = fallbackFps.get(finding);
                     dedupState.entries.push({
                       reviewer: label,
+                      ownerReviewer: label,
                       ownerSlotIndex: index,
                       finding: storedFinding,
                       ...(fingerprint !== undefined ? { fingerprint } : {}),
@@ -1871,6 +1899,7 @@ export async function runReviews(
                       posted.fingerprint ?? fallbackFps.get(posted.finding);
                     dedupState.entries.push({
                       reviewer: label,
+                      ownerReviewer: label,
                       ownerSlotIndex: index,
                       finding: storedFinding,
                       ...(posted.commentId !== undefined
@@ -2288,9 +2317,7 @@ export async function runReviews(
       const remaining = [...publishableActive];
       const batchOutcomeSlots = new Map<number, ReviewerOutcome>();
       const batchDedupState: {
-        readonly entries: (PublishedFindingRecord & {
-          readonly ownerSlotIndex: number;
-        })[];
+        readonly entries: StreamingDedupEntry[];
         requestedChangesSubmitted: boolean;
       } = { entries: [], requestedChangesSubmitted: false };
       let loggedInitialDedup = false;
@@ -2342,6 +2369,7 @@ export async function runReviews(
             const fp = posted.fingerprint ?? fallbackFps.get(posted.finding);
             batchDedupState.entries.push({
               reviewer: entry.label,
+              ownerReviewer: entry.label,
               ownerSlotIndex: entry.index,
               finding: storedFinding,
               ...(posted.commentId !== undefined
@@ -2369,6 +2397,7 @@ export async function runReviews(
             const fp = postedFps.get(finding);
             batchDedupState.entries.push({
               reviewer: entry.label,
+              ownerReviewer: entry.label,
               ownerSlotIndex: entry.index,
               finding: storedFinding,
               ...(fp !== undefined ? { fingerprint: fp } : {}),
@@ -2633,9 +2662,6 @@ export async function runReviews(
               );
               continue;
             }
-            const liveOwnerSlot = liveEntry
-              ? batchOutcomeSlots.get(liveEntry.ownerSlotIndex)
-              : undefined;
             const upgradeModel =
               upgrade.upgraded.model ??
               (upgrade.reviewer === p.label
@@ -2645,7 +2671,7 @@ export async function runReviews(
               upgrade.upgraded,
               upgrade.reviewer,
               makeMarker(
-                liveOwnerSlot?.name ?? upgrade.existing.reviewer,
+                liveEntry?.ownerReviewer ?? upgrade.existing.reviewer,
                 producedReview.headSha,
               ),
               {
@@ -2738,7 +2764,7 @@ export async function runReviews(
                   sharedOctokit,
                   ref,
                   producedReview.headSha,
-                  makeMarker(p.label, producedReview.headSha),
+                  BLOCKER_UPGRADE_REVIEW_MARKER,
                   logger,
                 );
                 if (sent) {

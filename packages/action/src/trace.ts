@@ -202,22 +202,26 @@ function code(value: string, language = "text", max = BLOB_CHARS): string {
 
 type PhaseTrace = {
   readonly name: string;
-  readonly model?: string;
+  model?: string;
   readonly events: HarnessTraceEvent[];
 };
 
 function splitPhases(events: readonly HarnessTraceEvent[]): PhaseTrace[] {
-  const phases: PhaseTrace[] = [];
-  let current: PhaseTrace | undefined;
+  const byName = new Map<string, PhaseTrace>();
+  let lastPhaseName: string | undefined;
   for (const event of events) {
-    const name = event.phase ?? current?.name ?? "review";
-    if (!current || current.name !== name) {
-      current = { name, model: event.model, events: [] };
-      phases.push(current);
+    const name = event.phase ?? lastPhaseName ?? "review";
+    let phase = byName.get(name);
+    if (!phase) {
+      phase = { name, model: event.model, events: [] };
+      byName.set(name, phase);
+    } else if (!phase.model && event.model) {
+      phase.model = event.model;
     }
-    current.events.push(event);
+    phase.events.push(event);
+    lastPhaseName = name;
   }
-  return phases;
+  return [...byName.values()];
 }
 
 function phaseKind(phase: PhaseTrace): string {
@@ -373,6 +377,18 @@ function formatTraceModels(models: readonly string[]): string | undefined {
   return models.map((model) => `\`${inline(model)}\``).join(", ");
 }
 
+function traceStatus(events: readonly HarnessTraceEvent[]): {
+  readonly icon: string;
+  readonly label: string;
+} {
+  const hasError = events.some((event) => event.type === "error");
+  const hasDone = events.some((event) => event.type === "done");
+  if (hasError && !hasDone) return { icon: "⚠️", label: "⚠️ Failed" };
+  if (hasError && hasDone) return { icon: "⚠️", label: "⚠️ Degraded" };
+  if (hasDone) return { icon: "✅", label: "✅ Done" };
+  return { icon: "➖", label: "➖ Empty" };
+}
+
 export function renderTraceSection(
   name: string,
   events: readonly HarnessTraceEvent[],
@@ -382,8 +398,7 @@ export function renderTraceSection(
   const models = collectTraceModels(events);
   const modelMeta = formatTraceModels(models);
   const tools = events.filter((event) => event.type === "tool_start").length;
-  const failed = events.some((event) => event.type === "error");
-  const completed = events.some((event) => event.type === "done");
+  const status = traceStatus(events);
 
   const traceSummary = summarizeTrace(events);
   const meta = [
@@ -394,10 +409,7 @@ export function renderTraceSection(
   ]
     .filter(Boolean)
     .join(" · ");
-  const out = [
-    `### ${failed ? "⚠️" : completed ? "✅" : "➖"} ${inline(name)}`,
-    meta,
-  ];
+  const out = [`### ${status.icon} ${inline(name)}`, meta];
 
   if (opts.harness && opts.harness !== "whip" && opts.harness !== "pi") {
     out.push(
@@ -445,9 +457,7 @@ export function renderReviewsTrace(traces: readonly ReviewerTrace[]): string {
           "| --- | --- | --- | --- | --- |",
         ];
     for (const [index, trace] of traces.entries()) {
-      const failed = trace.events.some((e) => e.type === "error");
-      const completed = trace.events.some((e) => e.type === "done");
-      const status = failed ? "⚠️ Failed" : completed ? "✅ Done" : "➖ Empty";
+      const status = traceStatus(trace.events).label;
       const models = collectTraceModels(trace.events);
       const modelCell = formatTraceModels(models);
       const tools = trace.events.filter((e) => e.type === "tool_start").length;

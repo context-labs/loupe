@@ -1,13 +1,20 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
+import { createReviewRunCache, type ProducedReview } from "@loupe/core";
+import type { Harness } from "@loupe/harness";
+import type { Logger } from "@loupe/logger";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  buildLocalReviewerSpecs,
   formatLocalReviewText,
+  parseCliEnsemble,
   parsePr,
   readPackageVersion,
   resolveCliReviewerOptions,
+  resolveEvalConfigPath,
   resolveToken,
 } from "../src/cli";
 import type { LoupeSettings, Reviewer } from "../src/reviewers";
@@ -164,5 +171,136 @@ describe("CLI helpers", () => {
     expect(out).toContain("Concerns:");
     expect(out).toContain("🔴 blocker (code) - Missing rollback");
     expect(out).toContain("  Migration drops column without backfill.");
+  });
+
+  it("validates --ensemble length and duplicate canonical models in parseCliEnsemble", () => {
+    expect(parseCliEnsemble(undefined)).toBeUndefined();
+    expect(parseCliEnsemble("   ")).toBeUndefined();
+    expect(() => parseCliEnsemble("openai/gpt-5.4")).toThrow(
+      /at least 2 models/i,
+    );
+    expect(() => parseCliEnsemble("openai/gpt-5.4,OpenAI:GPT-5.4")).toThrow(
+      /duplicate canonical model/i,
+    );
+    expect(
+      parseCliEnsemble(" openai/gpt-5.4 , anthropic/claude-opus-4-6 "),
+    ).toEqual(["openai/gpt-5.4", "anthropic/claude-opus-4-6"]);
+  });
+
+  it("resolves eval config path once across absolute, CWD-relative, and repoDir-relative locations", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cli-eval-cfg-"));
+    const repoDir = join(dir, "repo");
+    const absPath = join(dir, "abs.json");
+    try {
+      expect(resolveEvalConfigPath(absPath, repoDir)).toBe(absPath);
+
+      // Non-existent relative path in CWD falls back to repoDir.
+      const missingRel = ".loupe-nonexistent-eval-test.json";
+      expect(resolveEvalConfigPath(missingRel, repoDir)).toBe(
+        resolve(repoDir, missingRel),
+      );
+
+      // Existing relative path from CWD resolves against CWD rather than repoDir.
+      expect(resolveEvalConfigPath("package.json", repoDir)).toBe(
+        resolve("package.json"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves harnesses inside each loupe local spec.run() so one broken reviewer harness does not block peers", async () => {
+    const fakeHarness = (name: string): Harness => ({
+      name,
+      credentialKeys: [],
+      available: async () => true,
+      review: vi.fn(async () => "{}"),
+    });
+    const resolveOne = vi.fn(async (name: string) => {
+      if (name === "codex") {
+        throw new Error('Harness "codex" CLI is not installed.');
+      }
+      return { harness: fakeHarness(name), harnessEnv: {} };
+    });
+    const produce = vi.fn(
+      async (opts: { reviewerName?: string }) =>
+        ({
+          reviewerName: opts.reviewerName,
+          inline: [],
+          overflow: [],
+          dropped: [],
+          uncertain: [],
+          headSha: "a".repeat(40),
+          fileCount: 1,
+          headPaths: new Set(["a.ts"]),
+          refreshPaths: new Set(["a.ts"]),
+          review: { summary: "ok", findings: [], concerns: [], highlights: [] },
+          diagnostics: {} as ProducedReview["diagnostics"],
+        }) as unknown as ProducedReview,
+    );
+    const silentLogger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      child: () => silentLogger,
+    };
+
+    // Building specs must not resolve harnesses eagerly or throw.
+    const specs = buildLocalReviewerSpecs({
+      reviewers: [
+        { name: "broken", harness: "codex" },
+        { name: "healthy", harness: "pi" },
+      ],
+      settings: {},
+      diff: {
+        baseRef: "origin/main",
+        headSha: "a".repeat(40),
+        title: "Local review",
+        description: "",
+        headPaths: new Set<string>(),
+        files: [],
+      },
+      workdir: "/tmp/repo",
+      conventionPaths: [],
+      harnessName: "whip",
+      model: "openai/gpt-5.4",
+      profile: "chill",
+      verify: false,
+      verifyExplicit: true,
+      agentic: true,
+      agenticExplicit: false,
+      runCache: createReviewRunCache(),
+      logger: silentLogger,
+      resolveOne,
+      produce: produce as unknown as Parameters<
+        typeof buildLocalReviewerSpecs
+      >[0]["produce"],
+    });
+    expect(resolveOne).not.toHaveBeenCalled();
+
+    const settled = await Promise.all(
+      specs.map(async (spec) => {
+        try {
+          const produced = await spec.run();
+          return { name: spec.label, ok: true as const, produced };
+        } catch (err) {
+          return {
+            name: spec.label,
+            ok: false as const,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }),
+    );
+
+    expect(settled[0]).toEqual({
+      name: "broken",
+      ok: false,
+      error: 'Harness "codex" CLI is not installed.',
+    });
+    expect(settled[1]?.ok).toBe(true);
+    expect(produce).toHaveBeenCalledTimes(1);
+    expect(produce.mock.calls[0]?.[0]?.reviewerName).toBe("healthy");
   });
 });

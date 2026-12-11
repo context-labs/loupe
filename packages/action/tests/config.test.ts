@@ -317,4 +317,79 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("captures explicitInputs from LOUPE_* env vars and suppresses file.ensemble when LOUPE_MODEL is set without LOUPE_ENSEMBLE", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-explicit-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          harness: "whip",
+          model: "file/model",
+          ensemble: ["file/ens-1", "file/ens-2"],
+          reasoning: "low",
+          profile: "quiet",
+          maxTurns: 4,
+          maxComments: 3,
+          priorComments: "keep",
+          promptCache: false,
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_MODEL", "");
+      vi.stubEnv("LOUPE_ENSEMBLE", "");
+      vi.stubEnv("LOUPE_HARNESS", "");
+
+      const fromFile = loadConfig();
+      expect(fromFile.ensembleModels).toEqual(["file/ens-1", "file/ens-2"]);
+      expect(fromFile.explicitInputs).toEqual({});
+
+      vi.stubEnv("LOUPE_MODEL", "override/single-model");
+      vi.stubEnv("LOUPE_HARNESS", "pi");
+      vi.stubEnv("LOUPE_DIR", "packages/a,packages/b");
+      vi.stubEnv("LOUPE_REASONING", "high");
+      vi.stubEnv("LOUPE_VERIFY_HARNESS", "claude");
+      vi.stubEnv("LOUPE_VERIFY_MODEL", "override/verifier");
+      vi.stubEnv("LOUPE_VERIFY_REASONING", "medium");
+      vi.stubEnv("LOUPE_PROFILE", "assertive");
+      vi.stubEnv("LOUPE_MAX_TURNS", "15");
+      vi.stubEnv("LOUPE_MAX_COMMENTS", "8");
+      vi.stubEnv("LOUPE_PRIOR_COMMENTS", "delete");
+      vi.stubEnv("LOUPE_PROMPT_CACHE", "true");
+
+      const withModelOnly = loadConfig();
+      expect(withModelOnly.model).toBe("override/single-model");
+      expect(withModelOnly.ensembleModels).toEqual([]);
+      expect(withModelOnly.explicitInputs).toEqual({
+        harnessName: "pi",
+        dirs: ["packages/a", "packages/b"],
+        model: "override/single-model",
+        reasoning: "high",
+        verifyHarnessName: "claude",
+        verifyModel: "override/verifier",
+        verifyReasoning: "medium",
+        profile: "assertive",
+        maxTurns: 15,
+        maxComments: 8,
+        priorComments: "delete",
+        promptCache: true,
+      });
+
+      vi.stubEnv("LOUPE_ENSEMBLE", "override/e1,override/e2");
+      const withBoth = loadConfig();
+      expect(withBoth.ensembleModels).toEqual(["override/e1", "override/e2"]);
+      expect(withBoth.explicitInputs?.ensembleModels).toEqual([
+        "override/e1",
+        "override/e2",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
