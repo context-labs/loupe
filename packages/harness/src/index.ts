@@ -276,6 +276,13 @@ export type HarnessContext = {
    */
   readonly readOnly?: boolean;
   /**
+   * True when `workdir` is an immutable commit snapshot (such as a CI PR
+   * checkout) where external edits cannot occur during the run. Allows
+   * read-only tools to retain directory scan caches across turns; defaults
+   * to `false` so local/MCP reviews on live worktrees stay fresh.
+   */
+  readonly immutableSnapshot?: boolean;
+  /**
    * Optional explicit absolute file paths outside `workdir` that read-only
    * inspection tools may read (for example, the temporary `pr.diff` file
    * written for agentic reviews). Never writable.
@@ -611,6 +618,13 @@ export function runCli(
     });
     let settled = false;
     let onAbort: (() => void) | undefined;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearEscalationTimer = (): void => {
+      if (killEscalationTimer !== undefined) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = undefined;
+      }
+    };
     const cleanup = (): void => {
       clearTimer();
       if (onAbort) {
@@ -630,9 +644,16 @@ export function runCli(
       reject(err);
     };
     const clearTimer = armTimeout(child, cmd, settleReject, detached);
+    child.once("exit", clearEscalationTimer);
     if (ctx.signal) {
       onAbort = () => {
         killProcessTree(child, "SIGTERM", detached);
+        // Escalate to SIGKILL after a short grace window so a child that traps
+        // or ignores SIGTERM cannot survive indefinitely.
+        killEscalationTimer = setTimeout(() => {
+          killProcessTree(child, "SIGKILL", detached);
+        }, 2_000);
+        killEscalationTimer.unref?.();
         const msg = `${cmd} aborted`;
         emit({ type: "error", error: msg });
         settleReject(new HarnessError(msg, "unknown"));
@@ -840,6 +861,13 @@ export function runWhipStreaming(
       clear: () => {},
     };
     let onAbort: (() => void) | undefined;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearEscalationTimer = (): void => {
+      if (killEscalationTimer !== undefined) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = undefined;
+      }
+    };
     let inFlightSubagents = 0;
     const clearAllTimers = (): void => {
       clearTimer();
@@ -868,9 +896,16 @@ export function runWhipStreaming(
       idleTimeoutMs,
       detached,
     );
+    child.once("exit", clearEscalationTimer);
     if (ctx.signal) {
       onAbort = () => {
         killProcessTree(child, "SIGTERM", detached);
+        // Escalate to SIGKILL after a short grace window so a child that traps
+        // or ignores SIGTERM cannot survive indefinitely.
+        killEscalationTimer = setTimeout(() => {
+          killProcessTree(child, "SIGKILL", detached);
+        }, 2_000);
+        killEscalationTimer.unref?.();
         const msg = "whip aborted";
         emit({ type: "error", error: msg });
         settleReject(new HarnessError(msg, "unknown"));

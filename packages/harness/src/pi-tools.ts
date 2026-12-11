@@ -2827,6 +2827,14 @@ export type CreatePiToolsOptions = {
   readonly workdir: string;
   readonly agentic: boolean;
   readonly readOnly: boolean;
+  /**
+   * When true alongside `readOnly: true`, completed `.gitignore` and symlink
+   * subtree scans are retained across tool calls (safe for immutable commit
+   * snapshots such as CI PR checkouts). Defaults to false so mutable local
+   * worktrees observe external edits on the next call while still deduplicating
+   * parallel in-flight scans within a turn.
+   */
+  readonly immutableSnapshot?: boolean;
   readonly secrets?: readonly string[];
   /** Explicit absolute read-only file paths outside `workdir` (e.g. `pr.diff`). */
   readonly allowedReadPaths?: readonly string[];
@@ -3125,8 +3133,11 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
 
   // Per-instance write epoch and bounded memo caches for full-subtree
   // .gitignore and in-jail symlink scans. Completed scans are retained across
-  // calls only in readOnly mode; mutable worktrees still share in-flight scans
-  // for parallel reads and abort + clear on any disk write attempt.
+  // calls only when both `readOnly` and `immutableSnapshot` are true; mutable
+  // or local worktrees still share in-flight scans for parallel reads and
+  // abort + clear on any disk write attempt.
+  const retainCrossCallScanCache =
+    opts.readOnly && opts.immutableSnapshot === true;
   type InJailSymlinkEntry = {
     readonly relPath: string;
     readonly absPath: string;
@@ -3163,14 +3174,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   >();
   const coldSymlinkControllers = new Set<AbortController>();
 
-  const scanCacheKey = (realSearchRoot: string): string => {
-    try {
-      const st = statSync(realSearchRoot, { bigint: true });
-      return `${realSearchRoot}\0${writeEpoch}\0${st.nlink}:${st.mtimeNs}:${st.ctimeNs}`;
-    } catch {
-      return `${realSearchRoot}\0${writeEpoch}\0missing`;
-    }
-  };
+  const scanCacheKey = (realSearchRoot: string): string =>
+    `${realSearchRoot}\0${writeEpoch}`;
 
   const onDiskMutation = (resolved: string): void => {
     invalidateReadCache(resolved);
@@ -3215,7 +3220,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       throw new Error(`${toolName} aborted`);
     }
     const cacheKey = scanCacheKey(realSearchRoot);
-    if (opts.readOnly) {
+    if (retainCrossCallScanCache) {
       const cached = gitignoreCache.get(cacheKey);
       if (cached !== undefined) {
         if (metrics) {
@@ -3257,11 +3262,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               signal: controller.signal,
             });
             if (
-              opts.readOnly &&
+              retainCrossCallScanCache &&
               result.cacheable &&
               !controller.signal.aborted &&
-              writeEpoch === epochAtStart &&
-              scanCacheKey(realSearchRoot) === cacheKey
+              writeEpoch === epochAtStart
             ) {
               setBoundedCacheEntry(
                 gitignoreCache,
@@ -3368,7 +3372,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       return { entries: [], timedOut: true, truncated: false };
     }
     const cacheKey = scanCacheKey(realSearchRoot);
-    if (opts.readOnly) {
+    if (retainCrossCallScanCache) {
       const cached = symlinkCache.get(cacheKey);
       if (cached !== undefined) {
         if (metrics) {
@@ -3433,10 +3437,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           const complete =
             !walkTimedOut && !capExceeded && !controller.signal.aborted;
           if (
-            opts.readOnly &&
+            retainCrossCallScanCache &&
             complete &&
-            writeEpoch === epochAtStart &&
-            scanCacheKey(realSearchRoot) === cacheKey
+            writeEpoch === epochAtStart
           ) {
             setBoundedCacheEntry(
               symlinkCache,
@@ -4479,7 +4482,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                     const seen = new Set(found);
                     const deadlineMs = startedAt + timeoutMs;
                     const symCacheKey = scanCacheKey(realSearchRoot);
-                    const cachedSymlinks = opts.readOnly
+                    const cachedSymlinks = retainCrossCallScanCache
                       ? symlinkCache.get(symCacheKey)
                       : undefined;
                     if (cachedSymlinks !== undefined) {
@@ -4487,14 +4490,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                         metrics.symlinkScanCacheHits =
                           (metrics.symlinkScanCacheHits ?? 0) + 1;
                       }
-                      for (const { relPath, absPath } of cachedSymlinks) {
+                      for (const { absPath } of cachedSymlinks) {
                         if (signal?.aborted) break;
                         if (Date.now() >= deadlineMs) {
                           truncated = true;
                           break;
                         }
-                        if (seen.has(relPath)) continue;
-                        if (globMatcher && !globMatcher(relPath)) continue;
                         let realTarget: string;
                         try {
                           realTarget = await realpathAsync(absPath);
@@ -4502,8 +4503,16 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           continue;
                         }
                         if (!containsPath(realBase, realTarget)) continue;
+                        const displayRelPath = toDisplayRelPath(
+                          realBase,
+                          realTarget,
+                        );
+                        if (seen.has(displayRelPath)) continue;
+                        if (globMatcher && !globMatcher(displayRelPath)) {
+                          continue;
+                        }
                         const entryBytes =
-                          Buffer.byteLength(relPath, "utf8") + 1;
+                          Buffer.byteLength(displayRelPath, "utf8") + 1;
                         if (
                           found.length >= limit ||
                           bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
@@ -4511,8 +4520,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           truncated = true;
                           break;
                         }
-                        seen.add(relPath);
-                        found.push(relPath);
+                        seen.add(displayRelPath);
+                        found.push(displayRelPath);
                         bytes += entryBytes;
                       }
                     } else if (
@@ -4633,11 +4642,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           );
                         }
                       } else if (
-                        opts.readOnly &&
+                        retainCrossCallScanCache &&
                         !stoppedEarly &&
                         !signal?.aborted &&
-                        writeEpoch === epochAtStart &&
-                        scanCacheKey(realSearchRoot) === symCacheKey
+                        writeEpoch === epochAtStart
                       ) {
                         setBoundedCacheEntry(
                           symlinkCache,

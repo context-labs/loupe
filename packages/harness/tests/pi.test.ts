@@ -7529,5 +7529,63 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         "export const a = 20;\n",
       );
     });
+
+    it("preserves HarnessError kind='unknown' on external ctx.signal abort vs kind='timeout' on real timeout", async () => {
+      const workdir = makeTempDir("loupe-pi-abort-kind-");
+
+      // Stream that never resolves until aborted.
+      const hangingStreamFn: StreamFn = (_model, _context, options) => {
+        const stream = createAssistantMessageEventStream();
+        options?.signal?.addEventListener(
+          "abort",
+          () => {
+            stream.end();
+          },
+          { once: true },
+        );
+        return stream;
+      };
+
+      // 1) External ctx.signal abort -> HarnessError with kind === "unknown" (not "timeout").
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 40);
+      let abortErr: unknown;
+      try {
+        await piHarness({
+          streamFn: hangingStreamFn,
+          timeoutMs: 10_000,
+          idleTimeoutMs: 10_000,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            signal: ac.signal,
+          }),
+        );
+      } catch (err) {
+        abortErr = err;
+      }
+      expect(abortErr).toBeInstanceOf(HarnessError);
+      expect((abortErr as HarnessError).kind).toBe("unknown");
+      expect((abortErr as HarnessError).message).toContain("aborted");
+
+      // 2) Real timeout -> HarnessError with kind === "timeout".
+      let timeoutErr: unknown;
+      try {
+        await piHarness({
+          streamFn: hangingStreamFn,
+          timeoutMs: 80,
+          idleTimeoutMs: 10_000,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+          }),
+        );
+      } catch (err) {
+        timeoutErr = err;
+      }
+      expect(timeoutErr).toBeInstanceOf(HarnessError);
+      expect((timeoutErr as HarnessError).kind).toBe("timeout");
+      expect((timeoutErr as HarnessError).message).toContain("timed out");
+    });
   });
 });

@@ -167,13 +167,29 @@ type RawTypeCheck =
 /** In-flight-only coalescing when callers do not supply a per-run cache. */
 const inFlightTypeChecks = new Map<string, Promise<RawTypeCheck>>();
 
-/** Run `cmd` asynchronously in `cwd` with a hard timeout; never blocks the event loop. */
+type SharedTypeCheckState = {
+  readonly controller: AbortController;
+  waiters: number;
+  settled: boolean;
+};
+
+/** Tracks active waiters and cancellation controller for each shared type-check promise. */
+const sharedTypeCheckStates = new WeakMap<
+  Promise<RawTypeCheck>,
+  SharedTypeCheckState
+>();
+
+/** Run `cmd` asynchronously in `cwd` with a hard timeout and abort support; never blocks the event loop. */
 function execTypeCheckRaw(
   cwd: string,
   cmd: string,
   logger: Logger,
   timeoutMs = TYPE_CHECK_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<RawTypeCheck> {
+  if (signal?.aborted) {
+    return Promise.resolve({ status: "skipped" });
+  }
   if (!existsSync(cwd)) {
     logger.warn("verifyCommand cwd missing; skipping type-check context", {
       cwd,
@@ -193,10 +209,12 @@ function execTypeCheckRaw(
     let out = "";
     let timedOut = false;
     let settled = false;
+    let onAbort: (() => void) | undefined;
     const finish = (result: RawTypeCheck): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
       resolve(result);
     };
     const append = (chunk: Buffer): void => {
@@ -215,6 +233,21 @@ function execTypeCheckRaw(
       ).unref();
     }, timeoutMs);
     timer.unref();
+    if (signal) {
+      onAbort = () => {
+        killProcessTree(child, "SIGTERM", detached);
+        setTimeout(
+          () => killProcessTree(child, "SIGKILL", detached),
+          2_000,
+        ).unref();
+        finish({ status: "skipped" });
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     child.on("error", (err) => {
       logger.warn("verifyCommand did not run; skipping type-check context", {
         error: err.message,
@@ -309,45 +342,110 @@ export async function runTypeCheck(
   logger: Logger,
   cache?: Map<string, Promise<RawTypeCheck>>,
   timeoutMs = TYPE_CHECK_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<TypeCheckResult> {
+  if (signal?.aborted) {
+    return { status: "skipped" };
+  }
   const key = `${cwd}\0${cmd}`;
-  let raw: RawTypeCheck;
-  if (cache) {
-    let pending = cache.get(key);
-    if (!pending) {
-      pending = execTypeCheckRaw(cwd, cmd, logger, timeoutMs);
-      cache.set(key, pending);
-      const tracked = pending;
+  const store = cache ?? inFlightTypeChecks;
+  let pending = store.get(key);
+  if (!pending) {
+    const controller = new AbortController();
+    const state: SharedTypeCheckState = {
+      controller,
+      waiters: 0,
+      settled: false,
+    };
+    pending = execTypeCheckRaw(cwd, cmd, logger, timeoutMs, controller.signal);
+    sharedTypeCheckStates.set(pending, state);
+    store.set(key, pending);
+    const tracked = pending;
+    if (cache) {
       void tracked.then(
         (res) => {
+          state.settled = true;
           if (
-            (res.status === "skipped" || res.exit === null) &&
+            (res.status === "skipped" ||
+              res.exit === null ||
+              controller.signal.aborted) &&
             cache.get(key) === tracked
           ) {
             cache.delete(key);
           }
         },
         () => {
+          state.settled = true;
           if (cache.get(key) === tracked) cache.delete(key);
         },
       );
-    }
-    raw = await pending;
-  } else {
-    let pending = inFlightTypeChecks.get(key);
-    if (!pending) {
-      pending = execTypeCheckRaw(cwd, cmd, logger, timeoutMs);
-      inFlightTypeChecks.set(key, pending);
-      const tracked = pending;
+    } else {
       void tracked.finally(() => {
+        state.settled = true;
         if (inFlightTypeChecks.get(key) === tracked) {
           inFlightTypeChecks.delete(key);
         }
       });
     }
-    raw = await pending;
   }
-  if (raw.status === "skipped") return { status: "skipped" };
+
+  const state = sharedTypeCheckStates.get(pending);
+  const raw = await new Promise<RawTypeCheck>((resolveWaiter, rejectWaiter) => {
+    let waiterDone = false;
+    let waiterRegistered = false;
+    if (state && !state.settled) {
+      state.waiters += 1;
+      waiterRegistered = true;
+    }
+    const releaseWaiter = (cancelled: boolean): void => {
+      if (!waiterRegistered || !state) return;
+      waiterRegistered = false;
+      state.waiters = Math.max(0, state.waiters - 1);
+      if (cancelled && state.waiters === 0 && !state.settled) {
+        if (store.get(key) === pending) {
+          store.delete(key);
+        }
+        state.controller.abort();
+      }
+    };
+    const cleanup = (): void => {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = signal
+      ? () => {
+          if (waiterDone) return;
+          waiterDone = true;
+          cleanup();
+          releaseWaiter(true);
+          resolveWaiter({ status: "skipped" });
+        }
+      : undefined;
+    if (onAbort) {
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    }
+    pending.then(
+      (res) => {
+        if (waiterDone) return;
+        waiterDone = true;
+        cleanup();
+        releaseWaiter(false);
+        resolveWaiter(res);
+      },
+      (err) => {
+        if (waiterDone) return;
+        waiterDone = true;
+        cleanup();
+        releaseWaiter(false);
+        rejectWaiter(err);
+      },
+    );
+  });
+
+  if (signal?.aborted || raw.status === "skipped") return { status: "skipped" };
   const { report, relevantCount } = formatTypeCheckReport(raw, changedPaths);
   logger.info("Type-check context attached", {
     cmd,
@@ -1997,6 +2095,7 @@ export async function produceReview(
     prefetchedResolved,
     gitToken: req.gitToken,
     pullNumber: req.ref.pull_number,
+    immutableSnapshot: true,
   });
 }
 
@@ -2109,6 +2208,7 @@ async function produceReviewCore(input: {
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
   readonly gitToken?: string;
   readonly pullNumber?: number;
+  readonly immutableSnapshot?: boolean;
 }): Promise<ProducedReview> {
   const {
     req,
@@ -2124,6 +2224,7 @@ async function produceReviewCore(input: {
     prefetchedResolved,
     gitToken,
     pullNumber,
+    immutableSnapshot,
   } = input;
   const runStartMs = Date.now();
   const usageTotals = {
@@ -2422,6 +2523,8 @@ async function produceReviewCore(input: {
             scopedCwdPaths,
             logger,
             req.runCache?.typeChecks,
+            TYPE_CHECK_TIMEOUT_MS,
+            req.signal,
           )
         : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
       treeMode
@@ -2432,6 +2535,9 @@ async function produceReviewCore(input: {
       hotspotsPromise,
       hotspotsDataPromise,
     ]);
+    if (req.signal?.aborted) {
+      throw new Error("Review aborted");
+    }
     const repoChangedExports = callSiteData?.exports;
     const repoCallSites = callSiteData?.sites;
     const formalSpecs =
@@ -2644,6 +2750,7 @@ async function produceReviewCore(input: {
                 userPrompt: callOpts.userPrompt,
                 model,
                 agentic: callOpts.agentic,
+                immutableSnapshot,
                 allowedReadPaths: callOpts.allowedReadPaths,
                 workdir: harnessCwd,
                 env: leg.harnessEnv,
@@ -3153,6 +3260,7 @@ async function produceReviewCore(input: {
       formalVerification: everystateReport,
       precedents: precedents || undefined,
       priorDiscussions: priorDiscussions || undefined,
+      immutableSnapshot,
       trace: tapTrace,
     };
 
@@ -4148,6 +4256,7 @@ async function verifyInline(
     readonly reasoning?: ReasoningEffort;
     readonly maxTurns?: number;
     readonly cacheRetention?: PromptCacheRetention;
+    readonly immutableSnapshot?: boolean;
     /** Optional cancellation signal forwarded to active harness runs. */
     readonly signal?: AbortSignal;
     readonly cacheSuffix?: string;
@@ -4296,6 +4405,7 @@ async function verifyInline(
             }),
             model: verifyModel,
             agentic: verifyAgentic,
+            immutableSnapshot: opts.immutableSnapshot,
             allowedReadPaths:
               verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
             workdir: harnessCwd,

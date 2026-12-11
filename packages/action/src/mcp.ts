@@ -516,7 +516,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
     "loupe_review_local",
     {
       description:
-        "Run a local Loupe code review on staged, uncommitted, or branch changes and return structured findings and verdict.",
+        "Run a local Loupe code review on staged, uncommitted, or branch changes and return structured findings, verdict (approve, comment, request_changes, incomplete, or skipped when zero configured reviewers match or a named reviewer does not match), and per-reviewer summaries (reviewers[] with name, ok, error, summary, inlineCount, overflowCount, droppedCount, requestedChanges, and diagnostics in multi-reviewer mode).",
       inputSchema: reviewLocalInputSchema,
     },
     (input, extra) =>

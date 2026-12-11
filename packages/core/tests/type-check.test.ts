@@ -189,4 +189,100 @@ describe("runTypeCheck", () => {
     }
     expect(alive).toBe(false);
   }, 10_000);
+
+  it("cancelling one shared waiter lets sibling waiters finish on the same process", async () => {
+    const cwd = tmp();
+    const marker = join(cwd, "runs.log");
+    const cmd = `printf x >> ${JSON.stringify(marker)}; sleep 0.25; printf 'src/a.ts(1,1): error TS2322 bad\\n'`;
+    const cache = createReviewRunCache();
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = runTypeCheck(
+      cwd,
+      cmd,
+      ["src/a.ts"],
+      logger,
+      cache.typeChecks,
+      5_000,
+      ac1.signal,
+    );
+    const p2 = runTypeCheck(
+      cwd,
+      cmd,
+      ["src/a.ts"],
+      logger,
+      cache.typeChecks,
+      5_000,
+      ac2.signal,
+    );
+
+    setTimeout(() => ac1.abort(), 40);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe("skipped");
+    expect(r2.status).toBe("ran");
+    expect(r2.report).toContain("src/a.ts(1,1): error TS2322 bad");
+    // Only one underlying command ran.
+    expect(readFileSync(marker, "utf8")).toBe("x");
+  }, 10_000);
+
+  it("terminates underlying verifyCommand (including SIGTERM-trapping grandchild) and evicts cache when final waiter cancels", async () => {
+    if (process.platform === "win32") return;
+    const cwd = tmp();
+    const pidFile = join(cwd, "abort-grandchild.pid");
+    const cmd = `(trap '' TERM; exec sleep 30 >/dev/null 2>&1 </dev/null) & echo $! > ${JSON.stringify(pidFile)}; sleep 30`;
+    const cache = createReviewRunCache();
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = runTypeCheck(
+      cwd,
+      cmd,
+      ["src/a.ts"],
+      logger,
+      cache.typeChecks,
+      30_000,
+      ac1.signal,
+    );
+    const p2 = runTypeCheck(
+      cwd,
+      cmd,
+      ["src/a.ts"],
+      logger,
+      cache.typeChecks,
+      30_000,
+      ac2.signal,
+    );
+
+    // Wait for the grandchild PID file to appear before aborting both waiters.
+    const pidDeadline = Date.now() + 3_000;
+    while (!existsSync(pidFile) && Date.now() < pidDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(existsSync(pidFile)).toBe(true);
+    const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+
+    ac1.abort();
+    ac2.abort();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe("skipped");
+    expect(r2.status).toBe("skipped");
+    // Cache entry was removed so subsequent runs are not poisoned.
+    expect(cache.typeChecks?.has(`${cwd}\0${cmd}`)).toBe(false);
+
+    // Confirm SIGKILL escalation killed the SIGTERM-trapping grandchild.
+    let alive = true;
+    const killDeadline = Date.now() + 5_000;
+    while (Date.now() < killDeadline) {
+      try {
+        process.kill(grandchildPid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(alive).toBe(false);
+  }, 15_000);
 });

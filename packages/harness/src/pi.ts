@@ -1633,6 +1633,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         workdir: ctx.workdir,
         agentic,
         readOnly,
+        immutableSnapshot: ctx.immutableSnapshot === true,
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
         readCacheEpoch: () => readCacheEpoch,
@@ -2522,7 +2523,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         if (timeoutError) {
           const scrubbed = redactSecrets(timeoutError.message, secrets);
           emitErrorOnce(scrubbed);
-          throw new HarnessError(scrubbed, "timeout");
+          throw new HarnessError(
+            scrubbed,
+            timeoutError.kind,
+            timeoutError.status,
+          );
         }
         if (err instanceof HarnessError) {
           const scrubbed = redactSecrets(err.message, secrets);
@@ -2586,7 +2591,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       if (timeoutError) {
         const scrubbed = redactSecrets(timeoutError.message, secrets);
         emitErrorOnce(scrubbed);
-        throw new HarnessError(scrubbed, "timeout");
+        throw new HarnessError(
+          scrubbed,
+          timeoutError.kind,
+          timeoutError.status,
+        );
       }
 
       if (!finalAssistant) {

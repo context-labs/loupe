@@ -1640,7 +1640,7 @@ describe("grep_files native directory-mode rg", () => {
     expect(firstTargets).not.toContain("nested/gen-1.ts");
   });
 
-  it("memoizes gitignore and symlink scans in readOnly mode, avoids cross-call cache in mutable mode, and invalidates on write attempts", async () => {
+  it("memoizes gitignore and symlink scans when immutableSnapshot is true, re-scans mutable/local worktrees, and invalidates on write attempts", async () => {
     const workdir = makeTempDir("loupe-pi-scan-cache-");
     const binDir = makeTempDir("loupe-pi-scan-cache-bin-");
     const argsLogPath = join(binDir, "args.jsonl");
@@ -1661,7 +1661,7 @@ describe("grep_files native directory-mode rg", () => {
 
     const mockRg = createMockDirectoryRg(binDir, "mock-rg-cache", argsLogPath);
 
-    // 1) readOnly: true retains completed scans across calls and dedupes parallel calls.
+    // 1) readOnly: true + immutableSnapshot: true retains completed scans across calls and dedupes parallel calls.
     const roMetrics: PiToolMetrics = {
       readFileCalls: 0,
       readFilesCalls: 0,
@@ -1672,6 +1672,7 @@ describe("grep_files native directory-mode rg", () => {
     const roTools = toolsFor(workdir, {
       rgBinary: mockRg,
       readOnly: true,
+      immutableSnapshot: true,
       metrics: roMetrics,
     });
     const roGrep = getTool(roTools, "grep_files");
@@ -1697,6 +1698,74 @@ describe("grep_files native directory-mode rg", () => {
     expect(roMetrics.symlinkScanRuns).toBe(1);
     expect(roMetrics.gitignoreScanCacheHits).toBe(3);
     expect(roMetrics.symlinkScanCacheHits).toBe(3);
+
+    // 1b) readOnly: true with default immutableSnapshot: false (local worktree)
+    //     dedupes parallel in-flight calls but does NOT retain cross-call scan
+    //     caches, so newly added nested .gitignore files and nested symlinks
+    //     are observed immediately on the next call.
+    const localMetrics: PiToolMetrics = {
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    };
+    const localTools = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      metrics: localMetrics,
+    });
+    const localGrep = getTool(localTools, "grep_files");
+
+    const [lp1, lp2] = await Promise.all([
+      localGrep.execute("local-par-1", { pattern: "NEEDLE_ONE" }),
+      localGrep.execute("local-par-2", { pattern: "NEEDLE_TWO" }),
+    ]);
+    expect(lp1.isError).toBeFalsy();
+    expect(lp2.isError).toBeFalsy();
+    expect(localMetrics.gitignoreScanRuns).toBe(1);
+    expect(localMetrics.gitignoreScanCacheHits).toBe(1);
+
+    // Externally add a nested POSIX .gitignore and a nested symlink without touching workdir root.
+    mkdirSync(join(workdir, "src", "nested"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src", "nested", ".gitignore"),
+      "skip-[[:digit:]].ts\n",
+    );
+    writeFileSync(
+      join(workdir, "src", "nested", "skip-1.ts"),
+      "export const s = 'LOCAL_EXT_NEEDLE';\n",
+    );
+    writeFileSync(
+      join(workdir, "src", "nested", "keep-a.ts"),
+      "export const k = 'LOCAL_EXT_NEEDLE';\n",
+    );
+    mkdirSync(join(workdir, "ext-real"), { recursive: true });
+    writeFileSync(
+      join(workdir, "ext-real", "linked-ext.ts"),
+      "export const l = 'LOCAL_LINK_NEEDLE';\n",
+    );
+    symlinkSync(
+      join(workdir, "ext-real", "linked-ext.ts"),
+      join(workdir, "src", "nested", "new-link.ts"),
+    );
+
+    const localExtGrep = await localGrep.execute("local-ext-gitignore", {
+      pattern: "LOCAL_EXT_NEEDLE",
+    });
+    expect(localExtGrep.isError).toBeFalsy();
+    expect(textOf(localExtGrep)).toContain("src/nested/keep-a.ts:1:");
+    expect(textOf(localExtGrep)).not.toContain("src/nested/skip-1.ts");
+    expect(localMetrics.gitignoreScanRuns).toBe(2);
+
+    // Clean up POSIX .gitignore so directory-mode rg + symlink scan runs and sees new-link.ts.
+    rmSync(join(workdir, "src", "nested", ".gitignore"));
+    const localLinkGrep = await localGrep.execute("local-ext-symlink", {
+      path: "src",
+      pattern: "LOCAL_LINK_NEEDLE",
+    });
+    expect(localLinkGrep.isError).toBeFalsy();
+    expect(textOf(localLinkGrep)).toContain("ext-real/linked-ext.ts:1:");
 
     // 2) readOnly: false (mutable worktree) dedupes parallel in-flight scans
     //    but does NOT retain completed scan caches across sequential calls,
@@ -1789,6 +1858,7 @@ describe("grep_files native directory-mode rg", () => {
     const tools = toolsFor(workdir, {
       rgBinary: mockRg,
       readOnly: true,
+      immutableSnapshot: true,
       metrics,
     });
     const grep = getTool(tools, "grep_files");
@@ -1850,6 +1920,7 @@ describe("grep_files native directory-mode rg", () => {
       toolsFor(workdir, {
         rgBinary: mockRg,
         readOnly: true,
+        immutableSnapshot: true,
         grepTimeoutMs: 1_000,
         metrics,
       }),
@@ -1940,6 +2011,7 @@ describe("grep_files native directory-mode rg", () => {
       toolsFor(workdir, {
         rgBinary: slowRg,
         readOnly: true,
+        immutableSnapshot: true,
         metrics: metricsA,
       }),
       "grep_files",
@@ -1989,6 +2061,7 @@ describe("grep_files native directory-mode rg", () => {
       toolsFor(workdir, {
         rgBinary: slowRg,
         readOnly: true,
+        immutableSnapshot: true,
         metrics: metricsB,
       }),
       "grep_files",
@@ -2050,6 +2123,7 @@ describe("grep_files native directory-mode rg", () => {
       toolsFor(workdir, {
         rgBinary: failRg,
         readOnly: true,
+        immutableSnapshot: true,
         metrics: failMetrics,
       }),
       "grep_files",
@@ -2071,6 +2145,7 @@ describe("grep_files native directory-mode rg", () => {
     const capTools = toolsFor(workdir, {
       rgBinary: okRg,
       readOnly: true,
+      immutableSnapshot: true,
       maxCachedSymlinkFiles: 2,
       maxScanCacheEntries: 2,
       metrics: capMetrics,

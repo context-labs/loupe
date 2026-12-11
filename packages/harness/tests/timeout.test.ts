@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -361,4 +364,93 @@ describe("subprocess ctx.signal abort wiring", () => {
     });
     expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
+
+  it("escalates SIGTERM to SIGKILL on ctx.signal abort for SIGTERM-ignoring children in runCli and runWhipStreaming", async () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(join(tmpdir(), "loupe-abort-sigkill-"));
+    try {
+      const waitForPidFile = async (pidFile: string): Promise<number> => {
+        const deadline = Date.now() + 3_000;
+        while (Date.now() < deadline) {
+          if (existsSync(pidFile)) {
+            const raw = readFileSync(pidFile, "utf8").trim();
+            const parsed = Number(raw);
+            if (Number.isInteger(parsed) && parsed > 0) return parsed;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        throw new Error(`Timed out waiting for pid file ${pidFile}`);
+      };
+
+      const waitForProcessExit = async (pid: number): Promise<boolean> => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(pid, 0);
+          } catch {
+            return true;
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return false;
+      };
+
+      // 1) runCli SIGKILL escalation
+      const cliPidFile = join(dir, "cli.pid");
+      const cliScript = [
+        `const fs = require("node:fs");`,
+        `process.on("SIGTERM", () => {});`,
+        `fs.writeFileSync(${JSON.stringify(cliPidFile)}, String(process.pid));`,
+        `setTimeout(() => {}, 30000);`,
+      ].join("\n");
+      const cliAc = new AbortController();
+      const cliPromise = runCli(process.execPath, ["-e", cliScript], "", {
+        systemPrompt: "",
+        userPrompt: "",
+        workdir: process.cwd(),
+        env: {},
+        signal: cliAc.signal,
+        logger: noopLogger,
+      });
+      const cliPid = await waitForPidFile(cliPidFile);
+      cliAc.abort();
+      await expect(cliPromise).rejects.toMatchObject({
+        name: "HarnessError",
+        message: expect.stringContaining("aborted"),
+      });
+      expect(await waitForProcessExit(cliPid)).toBe(true);
+
+      // 2) runWhipStreaming SIGKILL escalation
+      const whipPidFile = join(dir, "whip.pid");
+      const whipScript = [
+        `const fs = require("node:fs");`,
+        `process.on("SIGTERM", () => {});`,
+        `fs.writeFileSync(${JSON.stringify(whipPidFile)}, String(process.pid));`,
+        `setTimeout(() => {}, 30000);`,
+      ].join("\n");
+      const whipAc = new AbortController();
+      const whipPromise = runWhipStreaming(
+        ["-e", whipScript],
+        {
+          systemPrompt: "",
+          userPrompt: "",
+          workdir: process.cwd(),
+          env: {},
+          signal: whipAc.signal,
+          logger: noopLogger,
+        },
+        process.execPath,
+        10_000,
+      );
+      const whipPid = await waitForPidFile(whipPidFile);
+      whipAc.abort();
+      await expect(whipPromise).rejects.toMatchObject({
+        name: "HarnessError",
+        message: "whip aborted",
+      });
+      expect(await waitForProcessExit(whipPid)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
