@@ -78,7 +78,7 @@ The fix path is longer because it can write to the branch:
 
 ## Failure comment
 
-Pre-acknowledgement failures, `@loupe dismiss` failures, and `<question>` failures post a new reply:
+Pre-acknowledgement failures (such as `pulls.get` errors), `@loupe dismiss` failures, and `<question>` failures post a new reply (best-effort; secondary reply-posting errors are logged without masking the failure):
 
 ```
 ⚠️ I couldn't complete the <re-review|fix|dismissal|answer>: <first 500 chars of error>
@@ -86,10 +86,12 @@ Pre-acknowledgement failures, `@loupe dismiss` failures, and `<question>` failur
 See the Actions run logs for details.
 ```
 
+All caught chat command failures (including pre-acknowledgement `pulls.get` errors, `@loupe dismiss` errors, `@loupe <question>` errors, `@loupe fix` errors, and best-effort failure-reply posting paths) set a nonzero job exit status and emit Action output `status=failed`.
+
 For `@loupe review` and `@loupe fix`, failures that happen after the acknowledgement is posted edit that acknowledgement comment in place:
 
-- `@loupe fix`: `⚠️ I couldn't complete the fix: <first 500 chars of error>` (plus `See the Actions run logs for details.`). Caught `@loupe fix` errors (including git checkout/commit failures, fail-closed `checkPrOpen` errors, and `HarnessError`), rejected pushes, blocked sensitive-path edits, and still-failing `verify-command` runs after repair (which refuse to commit/push and reply with the verification output plus a collapsible diff) all set a nonzero job exit status.
-- `@loupe <question>`: `HarnessError` failures (such as quota, auth, or timeout errors) also set a nonzero job exit status after posting the failure reply.
+- `@loupe fix`: `⚠️ I couldn't complete the fix: <first 500 chars of error>` (plus `See the Actions run logs for details.`). Caught `@loupe fix` errors (including git checkout/commit failures, fail-closed `checkPrOpen` errors, and `HarnessError`), rejected pushes, blocked sensitive-path edits, and still-failing `verify-command` runs after repair (which refuse to commit/push and reply with the verification output plus a collapsible diff) all set a nonzero job exit status and `status=failed`.
+- `@loupe <question>` and `@loupe dismiss`: every caught failure (not only `HarnessError`) sets a nonzero job exit status and Action `status=failed` after the best-effort failure reply (`HarnessError` on `<question>` also rethrows after setting exit code).
 - `@loupe review`: `⚠️ Loupe could not complete the re-review: <first 500 chars of error>` (or `⚠️ Re-review finished, but Loupe could not publish the combined summary: <first 500 chars of error>` when only combined summary publication failed), followed by `See the Actions run logs for details.`.
 
 Next: [Configuration](../configuration.md) for every knob, or back to the [index](./README.md).

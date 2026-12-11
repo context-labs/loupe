@@ -228,6 +228,7 @@ vi.mock("@loupe/core", () => ({
 }));
 
 // Imported after the mocks so runReviews calls our stubs.
+const { encodeSummaryRow, parseSummaryRow } = await import("@loupe/core");
 const { runReviews, renderCombinedSummary, renderProgressiveCombinedSummary } =
   await import("../src/orchestrate");
 
@@ -3288,5 +3289,129 @@ describe("streaming upgrade model and consensus threading", () => {
     expect(call3.maxComments).toBe(3);
     expect(call3.priorComments).toBe("keep");
     expect(call3.promptCache).toBe(false);
+  });
+
+  it("rejects ensemble legs that become duplicate voters after applying explicit reasoning or harness overrides", async () => {
+    const cfgPath = writeConfig([
+      {
+        name: "code",
+        harness: "pi",
+        reasoning: "low",
+        ensemble: [
+          "openai/gpt-5.4",
+          { model: "openai/gpt-5.4", reasoning: "high" },
+        ],
+      },
+    ]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      harnessName: "pi",
+      reasoning: "high",
+      explicitInputs: { reasoning: "high" },
+    };
+    await expect(runReviews(cfg, logger as any)).rejects.toThrow(
+      /duplicate leg "openai\/gpt-5\.4"/i,
+    );
+  });
+
+  it("updates the exact matching summary row when upgrading the second of two warnings on the same file and line", async () => {
+    reset();
+    mockUpdateReviewComment.mockResolvedValue(undefined);
+    mockSubmitRequestChangesReview.mockResolvedValue(true);
+
+    const cfgPath = writeConfig([{ name: "rev-a" }, { name: "rev-b" }]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      streamingPublication: true,
+    };
+    publishBodyScript = {
+      "rev-a": `### rev-a\n${encodeSummaryRow({
+        verdict: "🟡 2 warnings",
+        scope: "1 file",
+        blockers: 0,
+        warnings: 2,
+        nits: 0,
+        clean: false,
+        findings: [
+          {
+            severity: "warning",
+            path: "svc/auth.ts",
+            line: 20,
+            title: "Missing rate limit",
+            url: "https://github.com/acme/app/pull/1#discussion_r1001",
+          },
+          {
+            severity: "warning",
+            path: "svc/auth.ts",
+            line: 20,
+            title: "Unverified JWT signature",
+            url: "https://github.com/acme/app/pull/1#discussion_r1002",
+          },
+        ],
+      })}`,
+    };
+    findingsScript = {
+      "rev-a": [
+        {
+          ...f("svc/auth.ts", 20, "warning", "Missing rate limit on endpoint."),
+          title: "Missing rate limit",
+        },
+        {
+          ...f(
+            "svc/auth.ts",
+            20,
+            "warning",
+            "Unverified JWT signature accepted when header algorithm is none.",
+          ),
+          title: "Unverified JWT signature",
+        },
+      ],
+      "rev-b": [
+        {
+          ...f(
+            "svc/auth.ts",
+            20,
+            "blocker",
+            "Unverified JWT signature accepted when header algorithm is none.",
+          ),
+          title: "Unverified JWT signature",
+        },
+      ],
+    };
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((r) => {
+      releaseB = r;
+    });
+    let aPublished!: () => void;
+    const aDone = new Promise<void>((r) => {
+      aPublished = r;
+    });
+    produceHook = async (name) => {
+      if (name === "rev-b") await gateB;
+    };
+    publishHook = async (name) => {
+      if (name === "rev-a") aPublished();
+    };
+    const runPromise = runReviews(cfg, logger as any);
+    await aDone;
+    releaseB();
+    const outcomes = await runPromise;
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+
+    const revA = outcomes.find((o) => o.name === "rev-a");
+    expect(revA?.ok).toBe(true);
+    if (!revA?.ok || !revA.result.summaryBody) {
+      throw new Error("expected rev-a summaryBody");
+    }
+    const row = parseSummaryRow(revA.result.summaryBody);
+    expect(row?.findings).toHaveLength(2);
+    const rateLimitRow = row?.findings?.find(
+      (item) => item.title === "Missing rate limit",
+    );
+    const jwtRow = row?.findings?.find(
+      (item) => item.title === "Unverified JWT signature",
+    );
+    expect(rateLimitRow?.severity).toBe("warning");
+    expect(jwtRow?.severity).toBe("blocker");
   });
 });

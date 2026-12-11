@@ -332,13 +332,12 @@ export function resolveCliReviewerOptions({
 export function parseCliEnsemble(
   raw: string | undefined,
 ): readonly string[] | undefined {
-  if (!raw) return undefined;
+  if (raw === undefined) return undefined;
   const models = raw
     .split(",")
     .map((m) => m.trim())
     .filter(Boolean);
-  if (models.length === 0) return undefined;
-  if (models.length === 1) {
+  if (models.length < 2) {
     throw new Error(
       `Invalid --ensemble "${raw}": at least 2 models are required`,
     );

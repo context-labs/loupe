@@ -175,7 +175,9 @@ describe("CLI helpers", () => {
 
   it("validates --ensemble length and duplicate canonical models in parseCliEnsemble", () => {
     expect(parseCliEnsemble(undefined)).toBeUndefined();
-    expect(parseCliEnsemble("   ")).toBeUndefined();
+    expect(() => parseCliEnsemble("")).toThrow(/at least 2 models/i);
+    expect(() => parseCliEnsemble("   ")).toThrow(/at least 2 models/i);
+    expect(() => parseCliEnsemble(",,")).toThrow(/at least 2 models/i);
     expect(() => parseCliEnsemble("openai/gpt-5.4")).toThrow(
       /at least 2 models/i,
     );

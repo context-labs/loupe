@@ -21,6 +21,7 @@ import {
   fetchPullContext,
   fetchPullHistory,
   filterScopedPaths,
+  findDuplicateEnsembleLeg,
   findingFingerprintMarker,
   formatInlineComment,
   formatModelDisplay,
@@ -294,19 +295,31 @@ function applyUpgradeToReviewerOutcome(
   if (nextSummaryBody) {
     const parsed = parseSummaryRow(nextSummaryBody);
     if (parsed) {
-      let matchedRow = false;
+      const existingFindings = parsed.findings;
+      let targetIdx = -1;
+      if (existingFindings) {
+        if (existingUrl) {
+          targetIdx = existingFindings.findIndex((r) => r.url === existingUrl);
+        }
+        if (targetIdx === -1 && previousFinding.title !== undefined) {
+          targetIdx = existingFindings.findIndex(
+            (r) =>
+              r.path === previousFinding.path &&
+              r.line === previousFinding.line &&
+              r.title === previousFinding.title,
+          );
+        }
+        if (targetIdx === -1) {
+          targetIdx = existingFindings.findIndex(
+            (r) =>
+              r.path === previousFinding.path &&
+              r.line === previousFinding.line,
+          );
+        }
+      }
       const nextFindings: SummaryFindingRow[] | undefined =
-        parsed.findings?.map((rowFinding) => {
-          if (
-            !matchedRow &&
-            ((existingUrl && rowFinding.url === existingUrl) ||
-              (rowFinding.path === previousFinding.path &&
-                rowFinding.line === previousFinding.line &&
-                rowFinding.title === previousFinding.title) ||
-              (rowFinding.path === previousFinding.path &&
-                rowFinding.line === previousFinding.line))
-          ) {
-            matchedRow = true;
+        existingFindings?.map((rowFinding, idx) => {
+          if (idx === targetIdx) {
             return {
               ...rowFinding,
               severity: nextSev,
@@ -919,6 +932,29 @@ export async function runReviews(
           ...toRepoRelCandidates(resolve(configDir, r.incidentMemoryFile)),
         );
       }
+      const resolvedHarnessName =
+        exp?.harnessName ?? r.harness ?? config.harnessName;
+      const resolvedReasoning =
+        exp?.reasoning ?? r.reasoning ?? config.reasoning;
+      const resolvedEnsembleModels =
+        exp?.ensembleModels ??
+        (exp?.model !== undefined
+          ? undefined
+          : (r.ensemble ??
+            (config.ensembleModels.length
+              ? config.ensembleModels
+              : undefined)));
+      if (resolvedEnsembleModels && resolvedEnsembleModels.length >= 2) {
+        const dup = findDuplicateEnsembleLeg(resolvedEnsembleModels, {
+          harness: resolvedHarnessName,
+          reasoning: resolvedReasoning,
+        });
+        if (dup) {
+          throw new Error(
+            `Reviewer "${r.name}" ensemble has duplicate leg "${dup.canonicalModel}" after applying effective harness/reasoning overrides`,
+          );
+        }
+      }
       inputs.push({
         label: r.name,
         precedentsPaths: [...new Set(reviewerPrecedentsPaths)],
@@ -927,7 +963,7 @@ export async function runReviews(
         onlyTitlePatterns: r.onlyTitlePatterns,
         input: {
           ...base,
-          harnessName: exp?.harnessName ?? r.harness ?? config.harnessName,
+          harnessName: resolvedHarnessName,
           dirs: exp?.dirs ?? r.dirs ?? base.dirs,
           reviewerName: r.name,
           guidance: r.guidance,
@@ -936,7 +972,7 @@ export async function runReviews(
           whenChanged: r.whenChanged,
           agentic: opts.agentic ?? r.agentic,
           model: exp?.model ?? r.model ?? config.model,
-          reasoning: exp?.reasoning ?? r.reasoning ?? config.reasoning,
+          reasoning: resolvedReasoning,
           profile: exp?.profile ?? r.profile ?? config.profile,
           verify: r.verify ?? config.verify,
           verifyHarnessName:
@@ -950,14 +986,7 @@ export async function runReviews(
           precedentsText: r.precedentsText ?? config.precedentsText,
           hotspots: r.hotspots ?? config.hotspots,
           incidentMemoryText: r.incidentMemoryText ?? config.incidentMemoryText,
-          ensembleModels:
-            exp?.ensembleModels ??
-            (exp?.model !== undefined
-              ? undefined
-              : (r.ensemble ??
-                (config.ensembleModels.length
-                  ? config.ensembleModels
-                  : undefined))),
+          ensembleModels: resolvedEnsembleModels,
           skills: [...new Set([...(r.skills ?? []), ...config.skills])],
           timezone: config.timezone,
           maxTurns: exp?.maxTurns ?? r.maxTurns ?? config.maxTurns,
