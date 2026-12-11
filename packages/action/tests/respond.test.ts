@@ -958,6 +958,100 @@ describe("resolveInlineThreadContext authorization boundary", () => {
     expect(resolved.promptContext?.findingBody).toBeUndefined();
   });
 
+  it("does not let 55 read-only collaborator replies evict a later maintainer reply in GraphQL thread context", async () => {
+    const readOnlySpam = Array.from({ length: 55 }, (_, i) => ({
+      databaseId: 1100 + i,
+      body: `Read-only spam ${i}`,
+      url: `https://github.com/context-labs/loupe/pull/42#discussion_r${1100 + i}`,
+      createdAt: "2026-12-10T00:00:00Z",
+      authorAssociation: "COLLABORATOR",
+      author: { __typename: "User", login: "readonly-collab" },
+      replyTo: { id: "C_ROOT" },
+    }));
+    const getCollaboratorPermissionLevel = vi.fn(
+      async ({ username }: { username: string }) => ({
+        data: {
+          permission: username === "alice" ? "write" : "read",
+        },
+      }),
+    );
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  id: "PRRT_FLOOD",
+                  path: "src/auth.ts",
+                  line: 12,
+                  originalLine: 12,
+                  isResolved: false,
+                  isOutdated: false,
+                  comments: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        databaseId: 1000,
+                        body: "#### 🔴 Missing check\n<sub>**Blocker** · `code`</sub>\n\nCheck token.\n\n<!-- loupe:code sha=abcdef1234567 -->",
+                        url: "https://github.com/context-labs/loupe/pull/42#discussion_r1000",
+                        createdAt: "2026-12-10T00:00:00Z",
+                        authorAssociation: "NONE",
+                        author: {
+                          __typename: "Bot",
+                          login: "github-actions",
+                        },
+                        replyTo: null,
+                      },
+                      ...readOnlySpam,
+                      {
+                        databaseId: 1200,
+                        body: "Keep this maintainer guidance.",
+                        url: "https://github.com/context-labs/loupe/pull/42#discussion_r1200",
+                        createdAt: "2026-12-10T00:10:00Z",
+                        authorAssociation: "MEMBER",
+                        author: { __typename: "User", login: "alice" },
+                        replyTo: { id: "C_ROOT" },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      })),
+      repos: { getCollaboratorPermissionLevel },
+    } as unknown as Octokit;
+
+    const resolved = await resolveInlineThreadContext(
+      octokit,
+      ref,
+      {
+        id: 1201,
+        inReplyToId: 1000,
+        path: "src/auth.ts",
+        line: 12,
+        body: "@loupe fix",
+        authorAssociation: "MEMBER",
+        login: "alice",
+      },
+      silentLogger,
+    );
+
+    expect(resolved.promptContext?.replies).toEqual([
+      { author: "alice", body: "Keep this maintainer guidance." },
+    ]);
+    // Push-access lookup is cached per login (1 call for readonly-collab + 1 for alice).
+    expect(getCollaboratorPermissionLevel).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects spoofed Loupe markers from third-party bots and untrusted users in REST fallback", async () => {
     const cases = [
       {

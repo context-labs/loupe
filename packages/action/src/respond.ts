@@ -2063,6 +2063,7 @@ async function isAuthorizedThreadAuthor(
   ref: Pick<PullRef, "owner" | "repo">,
   author: ThreadAuthorCandidate,
   logger: Logger,
+  pushAccessCache?: Map<string, boolean>,
 ): Promise<boolean> {
   const login = author.login?.trim();
   if (!login) return false;
@@ -2071,7 +2072,18 @@ async function isAuthorizedThreadAuthor(
   if (!association || !MAYBE_TRUSTED_ASSOCIATIONS.has(association)) {
     return false;
   }
-  return hasPushAccess(octokit, ref.owner, ref.repo, login, logger);
+  const cacheKey = login.toLowerCase();
+  const cached = pushAccessCache?.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const allowed = await hasPushAccess(
+    octokit,
+    ref.owner,
+    ref.repo,
+    login,
+    logger,
+  );
+  pushAccessCache?.set(cacheKey, allowed);
+  return allowed;
 }
 
 const MAX_REST_REVIEW_COMMENT_PAGES = 20;
@@ -2152,14 +2164,17 @@ export async function resolveInlineThreadContext(
 ): Promise<InlineThreadResolution> {
   let replyRootCommentId = comment.inReplyToId ?? comment.id;
   let loupeThread: LoupeThread | undefined;
+  const pushAccessCache = new Map<string, boolean>();
 
   if (typeof octokit.graphql === "function") {
     try {
       const threads = await listLoupeThreads(octokit, ref, {
         // `@loupe dismiss` inspects `loupeThread.replies` for Loupe's own bot
         // confirmation marker to short-circuit already-dismissed threads; prompt
-        // replies below still pass through `isAuthorizedThreadAuthor`.
+        // replies below still pass through `isAuthorizedThreadAuthor` before
+        // applying `MAX_THREAD_REPLIES`, so disable the premature 50-reply cap.
         trustedAssociationsOnly: !opts?.isDismiss,
+        ...(opts?.isDismiss ? {} : { maxRepliesPerThread: null }),
       });
       loupeThread = threads.find(
         (t) =>
@@ -2276,6 +2291,7 @@ export async function resolveInlineThreadContext(
               isBot: rootComment.user?.type?.toLowerCase() === "bot",
             },
             logger,
+            pushAccessCache,
           );
           if (rootAuthorized) {
             restRootBody = truncateThreadReply(trimmedRoot);
@@ -2310,6 +2326,7 @@ export async function resolveInlineThreadContext(
             isBot: c.user?.type?.toLowerCase() === "bot",
           },
           logger,
+          pushAccessCache,
         );
         if (!authorized) {
           logger.debug("Omitting unauthorized REST reply from thread context", {
@@ -2354,6 +2371,7 @@ export async function resolveInlineThreadContext(
           isBot: r.isBot,
         },
         logger,
+        pushAccessCache,
       );
       if (!authorized) {
         logger.debug(

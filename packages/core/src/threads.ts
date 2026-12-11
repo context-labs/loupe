@@ -94,6 +94,12 @@ export type ListLoupeThreadsOptions = {
    */
   readonly trustedAssociationsOnly?: boolean;
   /**
+   * Maximum replies retained per thread (default 50). Set to `null` to keep all
+   * fetched replies (still bounded by the GraphQL comment page cap) when the
+   * caller applies its own authorization filter and cap afterward.
+   */
+  readonly maxRepliesPerThread?: number | null;
+  /**
    * Verified authenticated login to match Loupe-authored threads against.
    * When provided, bypasses `getSelfLogin(octokit)` so callers with a strict
    * login lookup cannot be affected by any cached fallback state.
@@ -399,6 +405,10 @@ export async function listLoupeThreadsWithMeta(
       }
 
       const rawReplies = allComments.slice(1).filter((c) => Boolean(c));
+      const replyCap =
+        opts.maxRepliesPerThread === null
+          ? Number.POSITIVE_INFINITY
+          : Math.max(0, opts.maxRepliesPerThread ?? MAX_REPLIES_PER_THREAD);
       let keptTruncated = false;
       const replies: LoupeThreadReply[] = [];
       for (const comment of rawReplies) {
@@ -420,7 +430,7 @@ export async function listLoupeThreadsWithMeta(
             continue;
           }
         }
-        if (replies.length >= MAX_REPLIES_PER_THREAD) {
+        if (replies.length >= replyCap) {
           keptTruncated = true;
           break;
         }
