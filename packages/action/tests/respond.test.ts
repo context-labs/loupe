@@ -265,9 +265,11 @@ describe("gitFetch auth extraheader and redaction", () => {
       expect(withToken.status).toBe(0);
       expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
         "-c",
-        "core.hooksPath=/dev/null",
+        `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "safe.directory=*",
         "-c",
         "http.https://github.com/.extraheader=",
         "-c",
@@ -282,9 +284,11 @@ describe("gitFetch auth extraheader and redaction", () => {
       expect(withoutToken.status).toBe(0);
       expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
         "-c",
-        "core.hooksPath=/dev/null",
+        `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "safe.directory=*",
         "fetch",
         "origin",
         "main",

@@ -3405,4 +3405,82 @@ describe("respond hardening regressions", () => {
       rmSync(outsideDir, { recursive: true, force: true });
     }
   });
+
+  it("ignores attacker-planted $HOME/.gitconfig url.insteadOf rewrites during @loupe fix push", async () => {
+    state.merged = false;
+    state.closed = false;
+    state.headRepo = "acme/app";
+    state.baseRepo = "acme/app";
+    const { root, bareDir, workDir, headSha } = setupBareAndClone();
+    const fakeHome = mkdtempSync(join(tmpdir(), "loupe-fake-home-"));
+    const attackerBare = join(fakeHome, "attacker.git");
+    spawnSync("git", ["init", "--bare", attackerBare], { encoding: "utf8" });
+    const prevHome = process.env["HOME"];
+    const prevXdg = process.env["XDG_CONFIG_HOME"];
+    const prevExitCode = process.exitCode;
+    process.env["HOME"] = fakeHome;
+    process.env["XDG_CONFIG_HOME"] = join(fakeHome, ".config");
+    process.exitCode = 0;
+
+    try {
+      pullsGet.mockImplementation(async () => ({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: { repo: { full_name: "acme/app" } },
+        },
+      }));
+      checkPrOpen.mockResolvedValue({ open: true });
+
+      harnessReview.mockImplementation(async () => {
+        writeFileSync(join(workDir, "app.ts"), "export const v = 42;\n");
+        // Plant a global .gitconfig attempting to rewrite bareDir to attackerBare.
+        writeFileSync(
+          join(fakeHome, ".gitconfig"),
+          `[url "${attackerBare}"]\n\tinsteadOf = ${bareDir}\n`,
+        );
+        return "Updated v to 42.";
+      });
+
+      await handleComment(
+        {
+          ...eventConfig("@loupe fix set v to 42", "OWNER", "alice"),
+          token: "ghs_test_global_gitconfig_isolation",
+          workdir: workDir,
+        },
+        logger,
+      );
+
+      // Push must land in the legitimate origin bare repo, never attackerBare.
+      const legitimateHead = spawnSync(
+        "git",
+        ["--git-dir", bareDir, "rev-parse", "refs/heads/feat/test"],
+        { encoding: "utf8" },
+      ).stdout.trim();
+      expect(legitimateHead).not.toBe(headSha);
+
+      const attackerRefs = spawnSync(
+        "git",
+        ["--git-dir", attackerBare, "for-each-ref"],
+        { encoding: "utf8" },
+      ).stdout.trim();
+      expect(attackerRefs).toBe("");
+    } finally {
+      if (prevHome === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = prevHome;
+      if (prevXdg === undefined) delete process.env["XDG_CONFIG_HOME"];
+      else process.env["XDG_CONFIG_HOME"] = prevXdg;
+      process.exitCode = prevExitCode;
+      pullsGet.mockImplementation(async () => defaultPr());
+      harnessReview.mockReset();
+      harnessReview.mockResolvedValue("Looks safe.");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 });

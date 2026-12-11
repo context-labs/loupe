@@ -278,15 +278,24 @@ const HELP = `**loupe commands** (mention \`@loupe\`):
 - \`@loupe <question>\` - ask about this PR or this review thread.
 - \`@loupe help\` - this message.`;
 
+const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
+
 const SAFE_GIT_CONFIG_ARGS = [
   "-c",
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${NULL_DEVICE}`,
   "-c",
   "core.fsmonitor=false",
+  "-c",
+  "safe.directory=*",
 ] as const;
 
 function safeGitEnv(): Record<string, string> {
-  return { ...verifyEnv(), GIT_TERMINAL_PROMPT: "0" };
+  return {
+    ...verifyEnv(),
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: NULL_DEVICE,
+  };
 }
 
 function gitSubcommand(args: readonly string[]): string {
