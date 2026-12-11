@@ -3553,10 +3553,16 @@ function injectCarriedUnanchoredIntoSection(
     ...row,
     unanchoredBlockers: carriedUnanchored,
   };
-  return content.replace(
-    /<!-- loupe:row:\{[^\n]*?\} -->/,
-    encodeSummaryRow(updatedRow),
-  );
+  const re = /<!-- loupe:row:\{[^\n]*?\} -->/g;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(content)) !== null) {
+    lastMatch = match;
+  }
+  if (!lastMatch) return content;
+  const start = lastMatch.index;
+  const end = start + lastMatch[0].length;
+  return `${content.slice(0, start)}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
 }
 
 /** Encode overview-table row metadata inside a hidden HTML comment. */
@@ -5175,23 +5181,48 @@ function preserveSkippedSummarySections(
   const presentReviewers = new Set<string>();
 
   // New combined summaries have explicit structural boundaries. Replace the
-  // content inside a skipped reviewer's pair, and on delta runs carry forward
-  // any unanchored blockers recorded by the prior summary for that reviewer.
+  // content inside a skipped reviewer's pair, and carry forward any unanchored
+  // blockers recorded by the prior summary whenever the new section is not a
+  // clean, non-degraded full reassessment (delta, failed, degraded, skipped,
+  // running, or not-run).
   let marked = body.replace(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
     (section, reviewer: string, content: string) => {
       presentReviewers.add(reviewer);
       const priorSection = priorReviewerSection(priorBody, reviewer);
       if (isNoUpdateStub(content)) {
-        if (!priorSection) return section;
-        // Preserve a prior completed section while a reviewer is still running on
-        // a re-review so a later head-moved skip never loses prior findings.
-        const preserved = isPendingStub(content)
-          ? priorSection
-          : markUnchangedSection(priorSection);
-        return `<!-- loupe:section:${reviewer}:start -->\n${preserved}\n<!-- loupe:section:${reviewer}:end -->`;
+        if (priorSection) {
+          // Preserve a prior completed section while a reviewer is still running on
+          // a re-review so a later head-moved skip never loses prior findings.
+          const preserved = isPendingStub(content)
+            ? priorSection
+            : markUnchangedSection(priorSection);
+          return `<!-- loupe:section:${reviewer}:start -->\n${preserved}\n<!-- loupe:section:${reviewer}:end -->`;
+        }
+        const carriedFromState = extractPriorUnanchoredBlockers(
+          "",
+          priorState?.reviewers[reviewer],
+        );
+        if (carriedFromState > 0) {
+          const updated = injectCarriedUnanchoredIntoSection(
+            content,
+            carriedFromState,
+          );
+          return `<!-- loupe:section:${reviewer}:start -->\n${updated}\n<!-- loupe:section:${reviewer}:end -->`;
+        }
+        return section;
       }
-      if (content.includes(DELTA_RUN_MARKER)) {
+      const parsedRow = parseSummaryRow(content);
+      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      const counts = rowCounts(row);
+      const cannotClearPriorUnanchored =
+        content.includes(DELTA_RUN_MARKER) ||
+        counts.failed ||
+        counts.degraded ||
+        counts.skipped ||
+        counts.running ||
+        Boolean(row.notRun);
+      if (cannotClearPriorUnanchored) {
         const carried = extractPriorUnanchoredBlockers(
           priorSection ?? "",
           priorState?.reviewers[reviewer],
@@ -5260,24 +5291,48 @@ export type UpsertCombinedSummaryOptions = {
   readonly createdReviewIds?: readonly number[];
 };
 
+export type UpsertCombinedSummaryResult = {
+  /** Final combined summary body written to GitHub. */
+  readonly body: string;
+  /** True when the issue-comments scan hit the pagination cap while merging prior summaries. */
+  readonly truncated: boolean;
+};
+
+type ListedIssueComment = {
+  readonly id: number;
+  readonly node_id?: string | null;
+  readonly body?: string | null;
+  readonly user?: { readonly login?: string | null } | null;
+};
+
 /** Create or update the single summary assembled after parallel reviewers finish. */
 export async function upsertCombinedSummary(
   octokit: Octokit,
   ref: PullRef,
   body: string,
   opts?: UpsertCombinedSummaryOptions,
-): Promise<string> {
+): Promise<UpsertCombinedSummaryResult> {
   const self = await getSelfLogin(octokit);
-  const comments = await listIssueComments(octokit, ref);
+  const { items: comments, truncated: commentsTruncated } =
+    await paginateWithTruncation<ListedIssueComment>(
+      octokit,
+      octokit.issues.listComments,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        issue_number: ref.pull_number,
+        per_page: 100,
+      },
+    );
   const prior = [...comments]
     .reverse()
     .find(
       (comment) =>
-        comment.user?.login === self &&
+        isExactActor(comment.user?.login, self) &&
         comment.body?.includes(COMBINED_SUMMARY_MARKER),
     );
   const mergedBody = refreshCombinedOverview(
-    preserveSkippedSummarySections(body, prior?.body, ref),
+    preserveSkippedSummarySections(body, prior?.body ?? undefined, ref),
     ref,
   );
   const currentReviewers = new Set(
@@ -5291,8 +5346,8 @@ export async function upsertCombinedSummary(
   // keeping the most recent marker (preferring non-stale comments over stale
   // legacy comments) so getLastReviewed never regresses to an older SHA.
   const latestRetainedByReviewer = new Map<string, string>();
-  const selfComments = comments.filter(
-    (comment) => comment.user?.login === self,
+  const selfComments = comments.filter((comment) =>
+    isExactActor(comment.user?.login, self),
   );
   const staleSelfComments = selfComments.filter((comment) =>
     comment.body?.includes("<!-- loupe:summary:stale -->"),
@@ -5317,6 +5372,18 @@ export async function upsertCombinedSummary(
     }
   }
 
+  const isLegacySummaryComment = (commentBody: string): boolean => {
+    if (
+      commentBody.includes(COMBINED_SUMMARY_MARKER) ||
+      commentBody.includes("<!-- loupe:summary:stale -->")
+    ) {
+      return false;
+    }
+    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->\s*$/.test(
+      commentBody.trim(),
+    );
+  };
+
   // Build compact protected state footer surviving the 65,000-char body cap.
   const priorStateParsed =
     typeof prior?.body === "string"
@@ -5335,7 +5402,33 @@ export async function upsertCombinedSummary(
     if (!reviewer || content === undefined) continue;
     const parsedRow = parseSummaryRow(content);
     const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
-    persistedReviewers[reviewer] = rowToPersistedReviewerState(row, content);
+    let persisted = rowToPersistedReviewerState(row, content);
+    // Only a clean, non-degraded full reassessment may clear prior unanchored
+    // blockers. Failed, degraded, skipped, running, not-run, and delta sections
+    // must carry forward any prior unanchored blocker count.
+    const cannotClearPriorUnanchored =
+      content.includes(DELTA_RUN_MARKER) ||
+      isNoUpdateStub(content) ||
+      Boolean(row.notRun) ||
+      persisted.f === 1 ||
+      persisted.d === 1 ||
+      persisted.s === 1 ||
+      persisted.r === 1;
+    if (cannotClearPriorUnanchored && prior?.body) {
+      const priorSection = priorReviewerSection(prior.body, reviewer);
+      const carried = extractPriorUnanchoredBlockers(
+        priorSection ?? "",
+        priorState?.reviewers[reviewer],
+      );
+      if (carried > persisted.u) {
+        persisted = {
+          ...persisted,
+          u: carried,
+          b: Math.max(persisted.b, carried),
+        };
+      }
+    }
+    persistedReviewers[reviewer] = persisted;
   }
   // Retain prior blocking reviewer state entries that were absent from sections
   // (e.g. after extreme compaction or partial reviewer-filtered runs).
@@ -5349,9 +5442,22 @@ export async function upsertCombinedSummary(
       }
     }
   }
+  // Only import recorded review IDs from validated Loupe summary comments
+  // (the existing combined summary or active standalone reviewer summaries),
+  // never from arbitrary comments authored under a shared PAT that happen to
+  // quote a `loupe:state` fragment.
   const priorReviewIds: number[] = [];
+  if (priorState?.reviewIds) {
+    priorReviewIds.push(...priorState.reviewIds);
+  }
   for (const comment of activeSelfComments) {
-    if (typeof comment.body !== "string") continue;
+    if (
+      comment.id === prior?.id ||
+      typeof comment.body !== "string" ||
+      !isLegacySummaryComment(comment.body)
+    ) {
+      continue;
+    }
     const parsed = parseSummaryState(comment.body);
     if (parsed.found && parsed.valid && parsed.state.reviewIds) {
       priorReviewIds.push(...parsed.state.reviewIds);
@@ -5424,24 +5530,12 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
   }
 }`;
 
-  const isLegacySummaryComment = (commentBody: string): boolean => {
-    if (
-      commentBody.includes(COMBINED_SUMMARY_MARKER) ||
-      commentBody.includes("<!-- loupe:summary:stale -->")
-    ) {
-      return false;
-    }
-    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->\s*$/.test(
-      commentBody.trim(),
-    );
-  };
-
   // Preserve legacy comments for history, tag them as stale, and best-effort
   // minimize them as OUTDATED only after the replacement exists.
   for (const comment of comments) {
     if (
       comment.id !== prior?.id &&
-      comment.user?.login === self &&
+      isExactActor(comment.user?.login, self) &&
       typeof comment.body === "string" &&
       isLegacySummaryComment(comment.body)
     ) {
@@ -5472,7 +5566,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
       }
     }
   }
-  return markedBody;
+  return { body: markedBody, truncated: commentsTruncated };
 }
 
 /** GitHub's 422 for a REQUEST_CHANGES review on a PR the caller authored. */
@@ -6228,7 +6322,7 @@ export async function postReview(
     const isDeltaRun =
       effectiveDiagnostics !== undefined &&
       effectiveDiagnostics.incremental !== "full";
-    if (isDeltaRun && priorBody) {
+    if ((isDeltaRun || degraded) && priorBody) {
       carriedUnanchoredBlockers = extractPriorUnanchoredBlockers(
         priorBody,
         priorState?.reviewers[standaloneReviewerKey],
@@ -6509,6 +6603,12 @@ export type DismissStaleRequestChangesOptions = {
    */
   readonly combinedSummaryBody?: string;
   /**
+   * True when the orchestrator's `upsertCombinedSummary` scan hit the
+   * pagination cap while listing PR issue comments. Forces fail-closed skip
+   * (`truncated-comment-scan`) even when `combinedSummaryBody` is supplied.
+   */
+  readonly summaryScanTruncated?: boolean;
+  /**
    * When true, fail closed if no Loupe combined summary is available to check
    * preserved non-reassessed reviewers.
    */
@@ -6721,6 +6821,9 @@ function checkCombinedSummaryBlocking(
   return "unparseable-combined-summary";
 }
 
+const CLEAN_LEGACY_STANDALONE_HEADER_RE =
+  /^## 🔍 [^\n]* · (?:✅ No issues|(?:🟡 \d+(?: · 🔵 \d+)?|🔵 \d+))\s*$/m;
+
 function checkStandaloneSummaryBlocking(
   body: string,
   allowAnchoredInlineBlockers: boolean,
@@ -6729,8 +6832,12 @@ function checkStandaloneSummaryBlocking(
   if (stateParsed.found && !stateParsed.valid) {
     return "unparseable-standalone-summary";
   }
-  if (stateParsed.found && stateParsed.valid) {
-    for (const reviewerState of Object.values(stateParsed.state.reviewers)) {
+  const validState =
+    stateParsed.found && stateParsed.valid ? stateParsed.state : undefined;
+  const hasValidStateReviewers =
+    validState !== undefined && Object.keys(validState.reviewers).length > 0;
+  if (validState) {
+    for (const reviewerState of Object.values(validState.reviewers)) {
       const stateReason = checkPersistedReviewerBlocking(
         reviewerState,
         allowAnchoredInlineBlockers,
@@ -6739,25 +6846,36 @@ function checkStandaloneSummaryBlocking(
     }
   }
   const row = parseSummaryRow(body);
+  if (!row && body.includes("<!-- loupe:row:")) {
+    return "unparseable-standalone-summary";
+  }
   if (row) {
     return checkSummaryRowBlocking(row, body, allowAnchoredInlineBlockers);
   }
   if (body.includes("⚠️ degraded run")) {
     return "preserved-degraded";
   }
-  if (allowAnchoredInlineBlockers) {
-    return hasUnanchoredBlockerMarkup(body)
-      ? "preserved-unanchored-blockers"
-      : undefined;
+  if (hasUnanchoredBlockerMarkup(body)) {
+    return "preserved-unanchored-blockers";
+  }
+  if (hasValidStateReviewers) {
+    return undefined;
   }
   if (
     body.includes("**Merge blocked:**") ||
-    /^## 🔍 [^\n]*🔴\s*\d+/m.test(body) ||
-    hasUnanchoredBlockerMarkup(body)
+    /^## 🔍 [^\n]*🔴\s*\d+/m.test(body)
   ) {
-    return "preserved-blockers";
+    return allowAnchoredInlineBlockers
+      ? "preserved-unanchored-blockers"
+      : "preserved-blockers";
   }
-  return undefined;
+  // Legacy standalone summaries without `loupe:state` or `loupe:row` must carry
+  // a positively recognized clean Loupe header verdict. A comment with only a
+  // summary SHA marker and damaged or unrecognized prose fails closed.
+  if (CLEAN_LEGACY_STANDALONE_HEADER_RE.test(body)) {
+    return undefined;
+  }
+  return "unparseable-standalone-summary";
 }
 
 type ListedPullReview = {
@@ -7078,6 +7196,16 @@ export async function dismissStaleLoupeRequestChanges(
     }
   };
 
+  if (opts.summaryScanTruncated) {
+    logger.warn(
+      "Combined summary issue-comment scan hit pagination cap; failing closed on stale-review dismissal",
+    );
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "truncated-comment-scan",
+    };
+  }
+
   if (opts.combinedSummaryBody !== undefined) {
     const summaryReason = checkCombinedSummaryBlocking(
       opts.combinedSummaryBody,
@@ -7237,7 +7365,10 @@ export async function dismissStaleLoupeRequestChanges(
   }
   try {
     const { threads: allThreads, truncated: threadsTruncated } =
-      await listLoupeThreadsWithMeta(octokit, ref, { unresolvedOnly: false });
+      await listLoupeThreadsWithMeta(octokit, ref, {
+        unresolvedOnly: false,
+        selfLogin: self,
+      });
     if (threadsTruncated) {
       logger.warn(
         "Loupe thread scan hit pagination cap; failing closed on stale-review dismissal",

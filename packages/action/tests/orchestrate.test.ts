@@ -191,7 +191,7 @@ const mockListResolvedLoupeFindings = vi.fn(async () => mockResolvedFindings);
 const mockUpsertCombinedSummary = vi.fn(
   async (_octokit: unknown, _ref: unknown, body: string) => {
     summaryCalls.push(body);
-    return body;
+    return { body, truncated: false };
   },
 );
 const mockDismissStaleLoupeRequestChanges = vi.fn(async () => ({
@@ -2984,5 +2984,25 @@ describe("streaming upgrade model and consensus threading", () => {
       titleSkippedOutcomes.some((o) => o.ok && o.result.titleSkipped === true),
     ).toBe(true);
     expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 8. Truncated upsertCombinedSummary scan propagates summaryScanTruncated: true.
+    reset();
+    mockPullTitle = "feat: truncated summary scan propagates to dismissal";
+    mockUpsertCombinedSummary.mockImplementationOnce(
+      async (_octokit: unknown, _ref: unknown, body: string) => ({
+        body,
+        truncated: true,
+      }),
+    );
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      { owner: "acme", repo: "app", pull_number: 7 },
+      expect.anything(),
+      expect.objectContaining({
+        summaryScanTruncated: true,
+      }),
+    );
   });
 });

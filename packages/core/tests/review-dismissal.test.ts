@@ -5,6 +5,7 @@ import {
   dismissStaleLoupeRequestChanges,
   encodeSummaryRow,
   getLastReviewed,
+  getSelfLogin,
   makeMarker,
   makeReviewMarker,
   parseLoupeReviewMarker,
@@ -1503,12 +1504,14 @@ describe("dismissStaleLoupeRequestChanges", () => {
       },
     } as unknown as Octokit;
 
-    const merged = await upsertCombinedSummary(
-      combinedOctokit,
-      REF,
-      nextPartialDeltaCombined,
-      { createdReviewIds: [92] },
-    );
+    const { body: merged, truncated: mergedTruncated } =
+      await upsertCombinedSummary(
+        combinedOctokit,
+        REF,
+        nextPartialDeltaCombined,
+        { createdReviewIds: [92] },
+      );
+    expect(mergedTruncated).toBe(false);
     expect(merged).toContain("<!-- loupe:state:");
     expect(merged).toContain('"reviewIds":[92]');
     expect(merged).toContain('"security":{"b":1,"u":1}');
@@ -1551,9 +1554,11 @@ describe("dismissStaleLoupeRequestChanges", () => {
         updateComment: vi.fn(async () => ({})),
       },
     } as unknown as Octokit;
-    const bounded = await upsertCombinedSummary(upsertApi, REF, hugeBody, {
-      createdReviewIds: [93],
-    });
+    const { body: bounded, truncated: boundedTruncated } =
+      await upsertCombinedSummary(upsertApi, REF, hugeBody, {
+        createdReviewIds: [93],
+      });
+    expect(boundedTruncated).toBe(false);
     expect(bounded.length).toBeLessThanOrEqual(65_000);
     expect(bounded).toContain("<!-- loupe:state:");
     expect(bounded).toContain('"u":1');
@@ -1839,5 +1844,602 @@ describe("dismissStaleLoupeRequestChanges", () => {
       dismissedReviewIds: [101],
       skippedReason: "head-moved",
     });
+  });
+
+  it("preserves prior unanchored blockers across reviewer failure and degraded runs until a clean full run clears them", async () => {
+    let storedCombined = "";
+    const makeUpsertApi = () =>
+      ({
+        paginate: vi.fn(async () =>
+          storedCombined
+            ? [
+                {
+                  id: 500,
+                  user: { login: "github-actions[bot]" },
+                  body: storedCombined,
+                },
+              ]
+            : [],
+        ),
+        users: {
+          getAuthenticated: vi.fn(async () => ({
+            data: { login: "github-actions[bot]" },
+          })),
+        },
+        issues: {
+          listComments: vi.fn(),
+          createComment: vi.fn(async ({ body }: { body: string }) => {
+            storedCombined = body;
+            return {};
+          }),
+          updateComment: vi.fn(async ({ body }: { body: string }) => {
+            storedCombined = body;
+            return {};
+          }),
+        },
+      }) as unknown as Octokit;
+
+    // Run 1: full run emits 1 unanchored blocker.
+    const run1Body = [
+      "<!-- loupe:section:backend:start -->",
+      "### backend",
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "full",
+        blockers: 1,
+        unanchoredBlockers: 1,
+      }),
+      `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+    const run1 = await upsertCombinedSummary(makeUpsertApi(), REF, run1Body, {
+      createdReviewIds: [201],
+    });
+    expect(run1.body).toContain('"backend":{"b":1,"u":1}');
+
+    // Run 2: reviewer fails (must NOT overwrite u: 1 -> 0).
+    const run2FailedBody = [
+      "<!-- loupe:section:backend:start -->",
+      "### ⚠️ backend · Failed",
+      "> Reviewer failed: upstream timeout",
+      encodeSummaryRow({
+        verdict: "⚠️ Failed",
+        scope: "full",
+        failed: true,
+      }),
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+    const run2 = await upsertCombinedSummary(
+      makeUpsertApi(),
+      REF,
+      run2FailedBody,
+    );
+    expect(run2.body).toContain('"backend":{"b":1,"u":1,"f":1}');
+
+    // Run 3: clean delta run must STILL carry forward u: 1 and block dismissal.
+    const run3DeltaBody = [
+      "<!-- loupe:section:backend:start -->",
+      "### backend",
+      encodeSummaryRow({
+        verdict: "✅ No issues",
+        scope: "1 file",
+        blockers: 0,
+        unanchoredBlockers: 0,
+      }),
+      "<!-- loupe:delta -->",
+      `<!-- loupe:summary:backend sha=${SHA_HEAD} -->`,
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+    const run3 = await upsertCombinedSummary(
+      makeUpsertApi(),
+      REF,
+      run3DeltaBody,
+    );
+    expect(run3.body).toContain('"backend":{"b":1,"u":1}');
+
+    const baseReview = [
+      {
+        id: 201,
+        state: "CHANGES_REQUESTED",
+        user: { login: "github-actions[bot]" },
+        body: makeReviewMarker("backend", SHA_OLD),
+      },
+    ];
+    const { octokit: deltaApi, dismissReview: deltaDismiss } =
+      makeDismissOctokit({ reviews: baseReview });
+    expect(
+      await dismissStaleLoupeRequestChanges(deltaApi, REF, makeLogger(), {
+        runHeadSha: SHA_HEAD,
+        combinedSummaryBody: run3.body,
+      }),
+    ).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "preserved-unanchored-blockers",
+    });
+    expect(deltaDismiss).not.toHaveBeenCalled();
+
+    // Run 3b: degraded full run ALSO preserves u: 1.
+    const run3bDegradedFullBody = [
+      "<!-- loupe:section:backend:start -->",
+      "### backend",
+      encodeSummaryRow({
+        verdict: "✅ No issues · ⚠️ degraded run",
+        scope: "full",
+        blockers: 0,
+        unanchoredBlockers: 0,
+        degraded: true,
+      }),
+      `<!-- loupe:summary:backend sha=${SHA_HEAD} -->`,
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+    const run3b = await upsertCombinedSummary(
+      makeUpsertApi(),
+      REF,
+      run3bDegradedFullBody,
+    );
+    expect(run3b.body).toContain('"backend":{"b":1,"u":1,"d":1}');
+
+    // Run 4: clean, non-degraded full run finally clears u: 0 and allows dismissal.
+    const run4FullCleanBody = [
+      "<!-- loupe:section:backend:start -->",
+      "### backend",
+      encodeSummaryRow({
+        verdict: "✅ No issues",
+        scope: "full",
+        blockers: 0,
+        unanchoredBlockers: 0,
+      }),
+      `<!-- loupe:summary:backend sha=${SHA_HEAD} -->`,
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+    const run4 = await upsertCombinedSummary(
+      makeUpsertApi(),
+      REF,
+      run4FullCleanBody,
+    );
+    expect(run4.body).toContain('"backend":{"b":0,"u":0}');
+
+    const { octokit: fullApi, dismissReview: fullDismiss } = makeDismissOctokit(
+      { reviews: baseReview },
+    );
+    expect(
+      await dismissStaleLoupeRequestChanges(fullApi, REF, makeLogger(), {
+        runHeadSha: SHA_HEAD,
+        combinedSummaryBody: run4.body,
+      }),
+    ).toEqual({ dismissedReviewIds: [201] });
+    expect(fullDismiss).toHaveBeenCalledTimes(1);
+
+    // Standalone degraded full run also preserves prior unanchored blockers.
+    let standaloneStored = "";
+    const standaloneApi = {
+      paginate: vi.fn(async () =>
+        standaloneStored
+          ? [
+              {
+                id: 501,
+                user: { login: "github-actions[bot]" },
+                body: standaloneStored,
+              },
+            ]
+          : [],
+      ),
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      pulls: {
+        createReview: vi.fn(async () => ({ data: { id: 202 } })),
+        listReviews: vi.fn(),
+        listReviewComments: vi.fn(),
+      },
+      issues: {
+        listComments: vi.fn(),
+        createComment: vi.fn(async ({ body }: { body: string }) => {
+          standaloneStored = body;
+          return {};
+        }),
+        updateComment: vi.fn(async ({ body }: { body: string }) => {
+          standaloneStored = body;
+          return {};
+        }),
+      },
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              nodes: [],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+    const baseFullDiagnostics: ReviewDiagnostics = {
+      mode: "agentic",
+      verify: "skipped",
+      incremental: "full",
+      malformedDropped: { findings: 0, concerns: 0 },
+      outOfScopeDropped: 0,
+      profileDropped: 0,
+      verifyDropped: 0,
+      dismissedDropped: 0,
+      crossReviewerDropped: 0,
+      cappedDropped: 0,
+      offDiff: 0,
+      salvagedFindings: 0,
+      degradedLegs: [],
+    };
+    const concernReview: ReviewOutput = {
+      summary: "Unanchored blocker present.",
+      findings: [],
+      concerns: [
+        {
+          severity: "blocker",
+          title: "Missing rollback",
+          detail: "Migration drops column without backfill.",
+        },
+      ],
+      highlights: [],
+    };
+    await postReview(standaloneApi, REF, concernReview, [], [], makeLogger(), {
+      reviewerName: "backend",
+      headSha: SHA_OLD,
+      fileCount: 1,
+      diagnostics: baseFullDiagnostics,
+    });
+    expect(standaloneStored).toContain('"u":1');
+
+    const cleanOutput: ReviewOutput = {
+      summary: "Clean but degraded.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    await postReview(standaloneApi, REF, cleanOutput, [], [], makeLogger(), {
+      reviewerName: "backend",
+      headSha: SHA_HEAD,
+      fileCount: 1,
+      diagnostics: {
+        ...baseFullDiagnostics,
+        degradedLegs: ["primary"],
+      },
+    });
+    expect(standaloneStored).toContain('"u":1');
+    expect(standaloneStored).toContain('"d":1');
+  });
+
+  it("reports truncation from upsertCombinedSummary and fails closed on summaryScanTruncated", async () => {
+    const cappedComments = Array.from({ length: 2000 }, (_, i) => ({
+      id: i + 1,
+      user: { login: "alice" },
+      body: `comment ${i}`,
+    }));
+    const listComments = vi.fn();
+    const upsertApi = {
+      paginate: vi.fn(async (fn: unknown) => {
+        if (fn === listComments) return cappedComments;
+        return [];
+      }),
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      issues: {
+        listComments,
+        createComment: vi.fn(async () => ({})),
+        updateComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+
+    const upserted = await upsertCombinedSummary(
+      upsertApi,
+      REF,
+      makeCombinedSummary([
+        {
+          reviewer: "backend",
+          row: { verdict: "✅ No issues", scope: "full", blockers: 0 },
+        },
+      ]),
+    );
+    expect(upserted.truncated).toBe(true);
+
+    const { octokit, dismissReview } = makeDismissOctokit({
+      reviews: [
+        {
+          id: 203,
+          state: "CHANGES_REQUESTED",
+          user: { login: "github-actions[bot]" },
+          body: makeReviewMarker("backend", SHA_OLD),
+        },
+      ],
+    });
+    const res = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      makeLogger(),
+      {
+        runHeadSha: SHA_HEAD,
+        combinedSummaryBody: upserted.body,
+        summaryScanTruncated: upserted.truncated,
+      },
+    );
+    expect(res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "truncated-comment-scan",
+    });
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("does not cache github-actions[bot] on transient /user errors and passes verified selfLogin into the thread scan", async () => {
+    // 1. Transient 500 in getSelfLogin is NOT cached as github-actions[bot]; next call recovers PAT login.
+    let authCalls = 0;
+    const flakyPatOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => {
+          authCalls += 1;
+          if (authCalls === 1) {
+            throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+          }
+          return { data: { login: "pat-owner" } };
+        }),
+      },
+    } as unknown as Octokit;
+    await expect(getSelfLogin(flakyPatOctokit)).rejects.toThrow("Bad Gateway");
+    await expect(getSelfLogin(flakyPatOctokit)).resolves.toBe("pat-owner");
+    expect(authCalls).toBe(2);
+
+    // 2. Even if an earlier transient 502 hit getSelfLogin on the same Octokit,
+    // dismissStaleLoupeRequestChanges passes verified `pat-owner` into
+    // listLoupeThreadsWithMeta and catches the PAT owner's open blocker thread.
+    let dismissAuthCalls = 0;
+    const listReviews = vi.fn();
+    const listComments = vi.fn();
+    const dismissReview = vi.fn(async () => ({}));
+    const patCombinedWithRecordedId = [
+      makeCombinedSummary([
+        {
+          reviewer: "backend",
+          row: { verdict: "✅ No issues", scope: "full", blockers: 0 },
+        },
+      ]),
+      '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[204]} -->',
+    ].join("\n");
+    const patOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => {
+          dismissAuthCalls += 1;
+          if (dismissAuthCalls === 1) {
+            throw Object.assign(new Error("Temporary 503"), { status: 503 });
+          }
+          return { data: { login: "pat-owner" } };
+        }),
+      },
+      paginate: vi.fn(async (fn: unknown) => {
+        if (fn === listReviews) {
+          return [
+            {
+              id: 204,
+              state: "CHANGES_REQUESTED",
+              user: { login: "pat-owner" },
+              body: makeReviewMarker("backend", SHA_OLD),
+            },
+          ];
+        }
+        if (fn === listComments) return [];
+        return [];
+      }),
+      pulls: {
+        listReviews,
+        dismissReview,
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: SHA_HEAD } },
+        })),
+      },
+      issues: { listComments },
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              nodes: [
+                {
+                  id: "thread-pat-blocker",
+                  isResolved: false,
+                  isOutdated: false,
+                  path: "src/app.ts",
+                  line: 12,
+                  originalLine: 12,
+                  comments: {
+                    nodes: [
+                      {
+                        databaseId: 901,
+                        body: `🔴 **Blocker**: Still broken\n\n${makeMarker("backend", SHA_OLD)}`,
+                        url: "https://github.com/acme/app/pull/42#discussion_r901",
+                        author: { __typename: "User", login: "pat-owner" },
+                        replyTo: null,
+                      },
+                    ],
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                  },
+                },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    await expect(getSelfLogin(patOctokit)).rejects.toThrow("Temporary 503");
+    const res = await dismissStaleLoupeRequestChanges(
+      patOctokit,
+      REF,
+      makeLogger(),
+      {
+        runHeadSha: SHA_HEAD,
+        combinedSummaryBody: patCombinedWithRecordedId,
+      },
+    );
+    expect(res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "open-blocker-threads",
+    });
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on SHA-marker-only damaged standalone summaries during @loupe dismiss while allowing positively recognized clean legacy summaries", async () => {
+    const baseReview = [
+      {
+        id: 205,
+        state: "CHANGES_REQUESTED",
+        user: { login: "github-actions[bot]" },
+        body: makeReviewMarker("backend", SHA_OLD),
+      },
+    ];
+
+    // 1. Damaged prose with only a summary SHA marker (no state, no row, no clean header) fails closed.
+    {
+      const damagedStandalone = [
+        "Truncated or damaged summary prose with no structured metadata.",
+        `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+      ].join("\n");
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        issueComments: [
+          {
+            id: 801,
+            user: { login: "github-actions[bot]" },
+            body: damagedStandalone,
+          },
+        ],
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+          requireSummary: true,
+          allowAnchoredInlineBlockers: true,
+        }),
+      ).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "unparseable-standalone-summary",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // 2. Positively recognized clean legacy standalone summary header permits dismissal.
+    {
+      const cleanLegacyStandalone = [
+        "## 🔍 Loupe · backend · ✅ No issues",
+        "",
+        "Everything looks solid.",
+        `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+      ].join("\n");
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        issueComments: [
+          {
+            id: 802,
+            user: { login: "github-actions[bot]" },
+            body: cleanLegacyStandalone,
+          },
+        ],
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+          requireSummary: true,
+          allowAnchoredInlineBlockers: true,
+        }),
+      ).toEqual({ dismissedReviewIds: [205] });
+      expect(dismissReview).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("ignores loupe:state reviewIds quoted inside arbitrary shared-PAT comments during upsertCombinedSummary", async () => {
+    const listComments = vi.fn();
+    const sharedPatComments = [
+      {
+        id: 901,
+        user: { login: "shared-pat-human" },
+        body: [
+          "Discussing Loupe's footer format in review:",
+          '<!-- loupe:state:{"v":1,"reviewers":{},"reviewIds":[999]} -->',
+          "Please do not touch my human review.",
+        ].join("\n"),
+      },
+      {
+        id: 902,
+        user: { login: "shared-pat-human" },
+        body: [
+          "## 🔍 Loupe · backend · ✅ No issues",
+          '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[206]} -->',
+          `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+        ].join("\n"),
+      },
+    ];
+    const upsertApi = {
+      paginate: vi.fn(async (fn: unknown) => {
+        if (fn === listComments) return sharedPatComments;
+        return [];
+      }),
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "shared-pat-human" },
+        })),
+      },
+      issues: {
+        listComments,
+        createComment: vi.fn(async () => ({})),
+        updateComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+
+    const { body: merged } = await upsertCombinedSummary(
+      upsertApi,
+      REF,
+      makeCombinedSummary([
+        {
+          reviewer: "backend",
+          row: { verdict: "✅ No issues", scope: "full", blockers: 0 },
+        },
+      ]),
+    );
+
+    expect(merged).toContain('"reviewIds":[206]');
+    expect(merged).not.toContain("999");
+
+    const { octokit, dismissReview } = makeDismissOctokit({
+      selfLogin: "shared-pat-human",
+      reviews: [
+        {
+          id: 999,
+          state: "CHANGES_REQUESTED",
+          user: { login: "shared-pat-human" },
+          body: "Human review: please fix naming.",
+        },
+        {
+          id: 206,
+          state: "CHANGES_REQUESTED",
+          user: { login: "shared-pat-human" },
+          body: makeReviewMarker("backend", SHA_OLD),
+        },
+      ],
+    });
+    const res = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      makeLogger(),
+      {
+        runHeadSha: SHA_HEAD,
+        combinedSummaryBody: merged,
+      },
+    );
+    expect(res).toEqual({ dismissedReviewIds: [206] });
+    expect(dismissReview).toHaveBeenCalledTimes(1);
+    expect(dismissReview).toHaveBeenCalledWith(
+      expect.objectContaining({ review_id: 206 }),
+    );
   });
 });

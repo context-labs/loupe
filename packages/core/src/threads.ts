@@ -84,6 +84,12 @@ export type LoupeThread = {
 export type ListLoupeThreadsOptions = {
   readonly unresolvedOnly?: boolean;
   readonly reviewer?: string;
+  /**
+   * Verified authenticated login to match Loupe-authored threads against.
+   * When provided, bypasses `getSelfLogin(octokit)` so callers with a strict
+   * login lookup cannot be affected by any cached fallback state.
+   */
+  readonly selfLogin?: string;
 };
 
 type ThreadsGraphqlCommentNode = {
@@ -318,8 +324,11 @@ export async function listLoupeThreadsWithMeta(
   ref: PullRef,
   opts: ListLoupeThreadsOptions = {},
 ): Promise<ListLoupeThreadsResult> {
-  let self: string | undefined;
-  if (typeof octokit.users?.getAuthenticated === "function") {
+  let self: string | undefined = opts.selfLogin;
+  if (
+    self === undefined &&
+    typeof octokit.users?.getAuthenticated === "function"
+  ) {
     self = await getSelfLogin(octokit);
   }
 

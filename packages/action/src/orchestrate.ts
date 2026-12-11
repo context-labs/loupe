@@ -2902,8 +2902,9 @@ export async function runReviews(
   }
 
   let combinedSummaryBody: string | undefined;
+  let summaryScanTruncated = false;
   try {
-    combinedSummaryBody = await upsertCombinedSummary(
+    const upserted = await upsertCombinedSummary(
       sharedOctokit,
       ref,
       renderCombinedSummary(outcomes, ref),
@@ -2911,6 +2912,12 @@ export async function runReviews(
         ? [{ createdReviewIds: createdRequestChangesReviewIds }]
         : []),
     );
+    if (typeof upserted === "string") {
+      combinedSummaryBody = upserted;
+    } else if (upserted && typeof upserted === "object") {
+      combinedSummaryBody = upserted.body;
+      summaryScanTruncated = Boolean(upserted.truncated);
+    }
   } catch (err) {
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.
@@ -2974,6 +2981,7 @@ export async function runReviews(
           ...(typeof combinedSummaryBody === "string"
             ? { combinedSummaryBody }
             : {}),
+          ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
           requireCombinedSummary: true,
         });
       }

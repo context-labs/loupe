@@ -10,12 +10,24 @@ export type PullRef = {
 const ACTIONS_BOT_LOGIN = "github-actions[bot]";
 const selfLogins = new WeakMap<Octokit, Promise<string>>();
 
+function isIntegrationForbiddenError(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  if (status === 403) return true;
+  if (status !== undefined) return false;
+  const message = err instanceof Error ? err.message : String(err);
+  return /resource not accessible by integration/i.test(message);
+}
+
 /**
  * The login loupe's own comments and reviews carry. A PAT or app user token
  * answers `GET /user`; the default Actions token cannot, and posts as
  * github-actions[bot]. Marker text alone is not proof of authorship: a human
  * quoting loupe output carries the marker too, so every "is this mine" check
  * pairs the marker with this login.
+ *
+ * Only falls back to `github-actions[bot]` on HTTP 403 (installation /
+ * GITHUB_TOKEN auth). Transient 5xx, 401, or network errors are never cached
+ * as `github-actions[bot]` and are evicted so subsequent calls retry.
  */
 export function getSelfLogin(octokit: Octokit): Promise<string> {
   let cached = selfLogins.get(octokit);
@@ -24,8 +36,21 @@ export function getSelfLogin(octokit: Octokit): Promise<string> {
       typeof octokit.users?.getAuthenticated === "function"
         ? octokit.users
             .getAuthenticated()
-            .then((r) => r.data.login)
-            .catch(() => ACTIONS_BOT_LOGIN)
+            .then((r) => {
+              const login = r?.data?.login;
+              if (typeof login === "string" && login.trim().length > 0) {
+                return login;
+              }
+              selfLogins.delete(octokit);
+              throw new Error("Authenticated GitHub user login was empty");
+            })
+            .catch((err: unknown) => {
+              if (isIntegrationForbiddenError(err)) {
+                return ACTIONS_BOT_LOGIN;
+              }
+              selfLogins.delete(octokit);
+              throw err;
+            })
         : Promise.resolve(ACTIONS_BOT_LOGIN);
     selfLogins.set(octokit, cached);
   }

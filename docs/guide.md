@@ -9,9 +9,11 @@
 4. Runs a harness (the built-in in-process `pi` loop or an agent CLI) to produce findings as JSON.
 5. Validates each finding's `path:line` against the diff — off-diff findings
    degrade to summary notes so a bad line never rejects the review.
-6. Posts inline findings in an empty-body review and creates or updates one
-   persistent summary issue comment per reviewer. Inline blockers produce a
-   `REQUEST_CHANGES` verdict; other inline reviews use `COMMENT`. Never `APPROVE`.
+6. Posts inline findings in a PR review (`COMMENT` reviews use an empty body;
+   `REQUEST_CHANGES` reviews carry a Loupe review provenance HTML marker for
+   stale-review dismissal) and creates or updates one persistent summary issue
+   comment per reviewer. Inline blockers produce a `REQUEST_CHANGES` verdict;
+   other inline reviews use `COMMENT`. Never `APPROVE`.
 
 ## Install
 
