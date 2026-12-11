@@ -1256,11 +1256,13 @@ export function materializeWhipHome(
     ),
   };
   writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2));
-  const env: Record<string, string> = { WHIP_HOME: dir };
+  const env: Record<string, string> = {};
   for (const apiKeyEnv of whipApiKeyEnvs(cfg)) {
+    if (apiKeyEnv === "WHIP_HOME") continue;
     const apiKey = process.env[apiKeyEnv];
     if (apiKey !== undefined && apiKey.length > 0) env[apiKeyEnv] = apiKey;
   }
+  env.WHIP_HOME = dir;
   return env;
 }
 

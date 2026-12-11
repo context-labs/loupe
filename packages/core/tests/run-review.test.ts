@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -4860,5 +4861,30 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(
       seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/low")),
     ).toBe(true);
+  });
+
+  it("rejects a reviewer dir that symlinks outside workdir before invoking the harness", async () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-dir-escape-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "loupe-dir-escape-out-"));
+    symlinkSync(outside, join(workdir, "svc"));
+    const api = fakeOctokit({
+      files: [{ filename: "svc/a.ts", patch: "@@ -1 +1 @@\n-old\n+new" }],
+    });
+    const reviewSpy = vi.fn(async () => reviewJson([]));
+    const harness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: reviewSpy,
+    };
+    try {
+      await expect(
+        produceReview(request(api, harness, workdir, { dirs: ["svc"] })),
+      ).rejects.toThrow(/escapes the workspace root/);
+      expect(reviewSpy).not.toHaveBeenCalled();
+    } finally {
+      rmSync(workdir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

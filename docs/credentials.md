@@ -99,7 +99,8 @@ CLI, GitHub Action, and `loupe mcp`, across both `whip.provider` and
   `INFISICAL_*`, `LOUPE_*`, `SSH_*`, `NPM_*`, `NODE_AUTH_TOKEN`, `KUBE*`,
   `VAULT_*`, `CLOUDFLARE_*`, `SLACK_*`, `LINEAR_*`, `STRIPE_*`, `DATABASE_URL`,
   `PGPASSWORD`, `POSTGRES_*`, `TAILSCALE_*`, `TS_AUTHKEY`, `GITLAB_*`,
-  `SENTRY_*`). Those variables may be present in the runner or workstation env
+  `SENTRY_*`, `WHIP_HOME`, `CODEX_HOME`, `HOME`, `PATH`, `LD_*`, `DYLD_*`,
+  `NODE_OPTIONS`, `BUN_OPTIONS`). Those variables may be present in the runner or workstation env
   but are never a model-provider key, and naming one would send it to `baseUrl`.
 
 Additional `WhipGuard` rules enforced in **GitHub Action** and **`loupe mcp`**
@@ -109,7 +110,8 @@ of `BLOCKED_API_KEY_ENVS`):
 
 - `baseUrl` must not contain embedded credentials (`username`/`password`) and
   may not target private, loopback, link-local, metadata, or local network
-  addresses (including IPv6-mapped IPv4 addresses).
+  addresses (including IPv6-mapped, IPv4-translated, NAT64, and 6to4 IPv4
+  addresses; checked lexically on the URL hostname without DNS resolution).
 - Host allow-list: env `LOUPE_ALLOWED_PROVIDER_HOSTS` (comma-separated,
   enforced in both the GitHub Action and `loupe mcp`, or via
   `--allowed-provider-hosts` for `loupe mcp`). **Set** -> every configured

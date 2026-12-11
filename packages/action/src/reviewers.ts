@@ -202,6 +202,14 @@ const BLOCKED_API_KEY_ENVS: readonly RegExp[] = [
   /^TS_AUTHKEY$/,
   /^GITLAB_/,
   /^SENTRY_/,
+  /^WHIP_HOME$/,
+  /^CODEX_HOME$/,
+  /^HOME$/,
+  /^PATH$/,
+  /^LD_/,
+  /^DYLD_/,
+  /^NODE_OPTIONS$/,
+  /^BUN_OPTIONS$/,
 ];
 
 const whipProviderBaseSchema = z.object({
@@ -411,9 +419,16 @@ function isPrivateOrLocalHost(hostname: string): boolean {
     ) {
       return true;
     }
-    // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), or NAT64 (64:ff9b::/96).
+    // IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96),
+    // IPv4-compatible (::/96), or NAT64 (64:ff9b::/96).
     const isMappedIpv4 =
       (allZeroPrefix && (g5 === 0xffff || g5 === 0)) ||
+      (g0 === 0 &&
+        g1 === 0 &&
+        g2 === 0 &&
+        g3 === 0 &&
+        g4 === 0xffff &&
+        g5 === 0) ||
       (g0 === 0x0064 &&
         g1 === 0xff9b &&
         g2 === 0 &&
@@ -422,6 +437,10 @@ function isPrivateOrLocalHost(hostname: string): boolean {
         g5 === 0);
     if (isMappedIpv4) {
       return isPrivateIpv4((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff);
+    }
+    // 6to4 (2002::/16) embeds an IPv4 address in g1..g2.
+    if (g0 === 0x2002) {
+      return isPrivateIpv4((g1 >> 8) & 0xff, g1 & 0xff, (g2 >> 8) & 0xff);
     }
   }
 

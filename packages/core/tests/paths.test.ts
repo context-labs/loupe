@@ -6,7 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -131,4 +131,20 @@ describe("resolveWithin", () => {
 
     expect(resolveWithin(alias, "dang")).toBe(join(alias, "dang"));
   });
+
+  it.skipIf(sep !== "/")(
+    "rejects POSIX symlink filenames containing literal backslashes pointing outside root",
+    () => {
+      const root = makeTempDir("loupe-paths-backslash-root-");
+      const outside = makeTempDir("loupe-paths-backslash-out-");
+      const outsideFile = join(outside, "secret.txt");
+      writeFileSync(outsideFile, "secret", "utf8");
+
+      symlinkSync(outsideFile, join(root, "a\\b"));
+
+      expect(() => resolveWithin(root, "a\\b")).toThrow(
+        /escapes the workspace root/,
+      );
+    },
+  );
 });

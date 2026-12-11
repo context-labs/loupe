@@ -90,6 +90,25 @@ describe("materializeWhipHome", () => {
       "medium",
     );
   });
+
+  it("never lets apiKeyEnv overwrite the throwaway WHIP_HOME", () => {
+    const prevWhipHome = process.env["WHIP_HOME"];
+    process.env["WHIP_HOME"] = "/should/never/override/whip-home";
+    try {
+      const env = materializeWhipHome({
+        ...base,
+        provider: {
+          ...base.provider,
+          apiKeyEnv: "WHIP_HOME",
+        },
+      });
+      expect(env["WHIP_HOME"]).toBeTruthy();
+      expect(env["WHIP_HOME"]).not.toBe("/should/never/override/whip-home");
+    } finally {
+      if (prevWhipHome === undefined) delete process.env["WHIP_HOME"];
+      else process.env["WHIP_HOME"] = prevWhipHome;
+    }
+  });
 });
 
 describe("native reasoning flags", () => {
