@@ -142,7 +142,7 @@ Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--
 Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigravity can invoke Loupe natively mid-session:
 
 ```bash
-bun run packages/action/src/cli.ts mcp
+bun --no-env-file run packages/action/src/cli.ts mcp -w /path/to/repo
 ```
 
 Pass `--no-env-file` (and explicit `-w, --workdir`) when launching against untrusted repositories so Bun does not auto-load `.env` files from the repository directory (which could otherwise supply `LOUPE_VERIFY_COMMAND`, `LOUPE_MCP_WORKDIR`, `LOUPE_MCP_ALLOWED_REPOS`, or `LOUPE_ALLOWED_PROVIDER_HOSTS`).

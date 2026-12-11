@@ -607,6 +607,10 @@ describe("MCP workdir, config, and WhipGuard boundary", () => {
       "LOUPE_TOKEN",
       "NPM_TOKEN",
       "DATABASE_URL",
+      "WHIP_HOME",
+      "CODEX_HOME",
+      "NODE_OPTIONS",
+      "LD_PRELOAD",
     ]) {
       writeWhipConfig(join(rootDir, "secret-env.json"), {
         baseUrl: "https://api.inference.net/v1",
@@ -626,6 +630,8 @@ describe("MCP workdir, config, and WhipGuard boundary", () => {
       "https://169.254.169.254/latest/meta-data",
       "https://[::1]/v1",
       "https://[::ffff:127.0.0.1]/v1",
+      "https://[::ffff:0:127.0.0.1]/v1",
+      "https://[2002:7f00:0001::]/v1",
       "https://localhost/v1",
       "https://10.0.0.1/v1",
       "https://172.16.0.1/v1",

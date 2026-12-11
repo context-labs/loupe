@@ -11,7 +11,8 @@ function isWithin(parent: string, child: string): boolean {
 function splitPathSegments(p: string): string[] {
   const { root } = parse(p);
   const rest = root ? p.slice(root.length) : p;
-  return rest.split(/[\\/]+/).filter(Boolean);
+  const sepRe = sep === "\\" ? /[\\/]+/ : /\/+/;
+  return rest.split(sepRe).filter(Boolean);
 }
 
 function resolveCanonicalPath(
