@@ -2760,6 +2760,8 @@ export async function handleComment(
       if (isReviewThread && threadCtx?.promptContext) {
         // Thread-scoped fix: target ONLY this single review thread's finding.
         findingsHead = initialPr.head.sha;
+        const explicitInstruction =
+          requested && !/^all$/i.test(requested) ? requested : "";
         if (threadCtx.loupeThread) {
           const t = threadCtx.loupeThread;
           findings = [
@@ -2773,8 +2775,8 @@ export async function handleComment(
               ...(t.fingerprint ? { fingerprint: t.fingerprint } : {}),
             },
           ];
-          if (requested && !/^all$/i.test(requested)) {
-            extraInstruction = requested;
+          if (explicitInstruction) {
+            extraInstruction = explicitInstruction;
           }
           const loc = t.line !== null ? `${t.path}:${t.line}` : t.path;
           await reply.update(
@@ -2782,7 +2784,7 @@ export async function handleComment(
             `🔧 Fixing this thread finding on \`${loc}\`. I'll reply here when the commit is pushed.`,
           );
         } else {
-          if (!requested && !threadCtx.promptContext.findingBody) {
+          if (!explicitInstruction && !threadCtx.promptContext.findingBody) {
             await reply.update(
               ackId,
               "I didn't find an authorized finding or fix instruction in this review thread. Specify what to change with `@loupe fix <what to change>`.",
@@ -2800,7 +2802,7 @@ export async function handleComment(
           ref,
           findings
             ? `fix finding on ${threadCtx.promptContext.path}`
-            : requested ||
+            : explicitInstruction ||
                 `fix review thread on ${threadCtx.promptContext.path}`,
           logger,
           findings,

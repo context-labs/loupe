@@ -59,7 +59,7 @@ Authorized non-bot maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR` with `admin
 
 Bare `@loupe fix` (or `@loupe fix all`) on a top-level PR comment gathers every unresolved inline finding
 posted by a configured Loupe reviewer for the current PR head and gives them to
-one fixer. When invoked inside an inline review thread, `@loupe fix` is scoped to **only that single thread's finding** (passing its exact `path`, `line`, `diff_hunk`, finding body, and authorized thread discussion context). On a non-Loupe review thread whose root comment is not authored by a verified maintainer (or is unavailable), bare `@loupe fix` stops without editing the branch and replies asking for an explicit `@loupe fix <what to change>` instruction. `@loupe fix <what>` keeps the targeted-instruction behavior (with authorized thread context attached when triggered in-thread).
+one fixer. When invoked inside an inline review thread, `@loupe fix` is scoped to **only that single thread's finding** (passing its exact `path`, `line`, `diff_hunk`, finding body, and authorized thread discussion context). On a non-Loupe review thread whose root comment is not authored by a verified maintainer (or is unavailable), bare `@loupe fix` (and `@loupe fix all`) stops without editing the branch and replies asking for an explicit `@loupe fix <what to change>` instruction. `@loupe fix <what>` keeps the targeted-instruction behavior (with authorized thread context attached when triggered in-thread).
 
 The fix path is longer because it can write to the branch:
 

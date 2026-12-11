@@ -1667,31 +1667,33 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
     expect(runReviews).not.toHaveBeenCalled();
   });
 
-  it("refuses bare @loupe fix on a non-Loupe thread when the root comment is unauthorized and no explicit instruction is given", async () => {
-    state.merged = false;
-    state.closed = false;
-    postIssueComment.mockClear();
-    replyToReviewComment.mockClear();
-    updateReviewComment.mockClear();
-    harnessReview.mockClear();
-    listLoupeThreads.mockResolvedValueOnce([]);
+  it("refuses bare @loupe fix and @loupe fix all on a non-Loupe thread when the root comment is unauthorized and no explicit instruction is given", async () => {
+    for (const command of ["@loupe fix", "@loupe fix all", "@loupe fix ALL"]) {
+      state.merged = false;
+      state.closed = false;
+      postIssueComment.mockClear();
+      replyToReviewComment.mockClear();
+      updateReviewComment.mockClear();
+      harnessReview.mockClear();
+      listLoupeThreads.mockResolvedValueOnce([]);
 
-    const cfg = eventConfig("@loupe fix", "OWNER", "alice", {
-      eventName: "pull_request_review_comment",
-      comment: {
-        id: 801,
-        in_reply_to_id: 800,
-        path: "src/db.ts",
-        line: 42,
-      },
-    });
-    await handleComment(cfg, logger);
+      const cfg = eventConfig(command, "OWNER", "alice", {
+        eventName: "pull_request_review_comment",
+        comment: {
+          id: 801,
+          in_reply_to_id: 800,
+          path: "src/db.ts",
+          line: 42,
+        },
+      });
+      await handleComment(cfg, logger);
 
-    expect(harnessReview).not.toHaveBeenCalled();
-    expect(updateReviewComment).toHaveBeenCalledTimes(1);
-    expect(updateReviewComment.mock.calls[0]?.[3]).toContain(
-      "didn't find an authorized finding or fix instruction",
-    );
+      expect(harnessReview).not.toHaveBeenCalled();
+      expect(updateReviewComment).toHaveBeenCalledTimes(1);
+      expect(updateReviewComment.mock.calls[0]?.[3]).toContain(
+        "didn't find an authorized finding or fix instruction",
+      );
+    }
   });
 });
 
