@@ -484,7 +484,7 @@ function isJsonContainerPrefix(
   const readNumber = (): boolean => {
     const rest = text.slice(i, end);
     const match = rest.match(
-      /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?=$|[\s,\]}/])/,
+      /^[+-]?(?:0[xX][0-9a-fA-F]+|Infinity|NaN|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?=$|[\s,\]}/])/,
     );
     if (!match) return false;
     i += match[0].length;
@@ -548,13 +548,28 @@ function isJsonContainerPrefix(
         state = "AFTER_VALUE";
         continue;
       }
-      if (ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9")) {
+      if (
+        ch === "-" ||
+        ch === "+" ||
+        ch === "." ||
+        (ch !== undefined && ch >= "0" && ch <= "9")
+      ) {
         if (!readNumber()) return false;
         state = "AFTER_VALUE";
         continue;
       }
       const kw = readIdent();
-      if (kw === "true" || kw === "false" || kw === "null") {
+      if (
+        kw === "true" ||
+        kw === "false" ||
+        kw === "null" ||
+        kw === "True" ||
+        kw === "False" ||
+        kw === "None" ||
+        kw === "undefined" ||
+        kw === "NaN" ||
+        kw === "Infinity"
+      ) {
         state = "AFTER_VALUE";
         continue;
       }

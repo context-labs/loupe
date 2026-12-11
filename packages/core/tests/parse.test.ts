@@ -312,6 +312,16 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
     const stringValueNested = '{"status":"error","msg":"see {\'checked\':[';
     expect(() => parseReviewOutput(stringValueNested)).toThrow();
 
+    const repairableNumericNested =
+      '{"status":"error","ratio":.5,"limit":1.,"extra":None,"metadata":{"checked":[';
+    expect(() => parseReviewOutput(repairableNumericNested)).toThrow(
+      /not a review/i,
+    );
+
+    const signedNumericNested =
+      '{"status":"error","delta":+1,"metadata":{"checked":[';
+    expect(() => parseReviewOutput(signedNumericNested)).toThrow();
+
     // Leading JSON-looking prose (no review key) and inline quoted brace must
     // still allow recovering a subsequent truncated review object.
     const leadingJsonProse =
