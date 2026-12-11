@@ -151,14 +151,21 @@ and only works on same-repo branches, not forks.
 reviewer from `config`; fails with an error listing available reviewers if it
 matches none), `dir`,
 `convention-paths`, `credential-providers`, `ensemble`, `skills`, `timezone`,
-`max-turns`, `verify-command`, `max-comments`, `cross-reviewer-dedup` (default
+`max-turns`, `verify-command`, `verify-command-globs`, `max-comments`, `cross-reviewer-dedup` (default
 `true`), `streaming-publication` (default empty / `false`; overrides
 `.loupe.json`, and when `true` publishes each reviewer as soon as it finishes
 and updates the combined summary progressively), `prompt-cache` (default
-`true`), `prior-comments` (default `resolve`),
+`true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prior-comments` (default `resolve`),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
-directory. `verify-harness`, `verify-model`, and `verify-reasoning` override the
+directory. Explicit Action inputs (`harness`, `dir`, `model`, `reasoning`,
+`verify-harness`, `verify-model`, `verify-reasoning`, `profile`, `ensemble`,
+`max-turns`, `max-comments`, `prior-comments`, `prompt-cache`) follow
+**explicit Action input / `LOUPE_*` env -> per-reviewer `.loupe.json` ->
+top-level `.loupe.json` -> built-in default**; `verify` is the intentional
+exception where per-reviewer `verify` still wins over the Action input. Setting
+an explicit `model` input without `ensemble` suppresses configured `ensemble`
+panels. `verify-harness`, `verify-model`, and `verify-reasoning` override the
 harness, model, and reasoning effort for the verification pass (cross-harness /
 cross-model verification); when unset, verification uses the reviewer's
 `harness`, `model`, and `reasoning`.
@@ -184,7 +191,7 @@ at least one of its scoped changed files matches TS/JS extensions (`.ts`, `.tsx`
 `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), `tsconfig*.json`, or
 `package.json`. Reviewers scoped only to non-matching files (such as docs or SQL
 migrations) skip `verify-command` and start immediately. Override the default
-file globs with comma-separated `LOUPE_VERIFY_COMMAND_GLOBS` (e.g.
+file globs with the `verify-command-globs` input or comma-separated `LOUPE_VERIFY_COMMAND_GLOBS` (omitting `with.verify-command-globs` preserves workflow-level `env.LOUPE_VERIFY_COMMAND_GLOBS`; e.g.
 `**/*.sql,**/*.ts`).
 
 The command is capped at 3 minutes by default. A large monorepo whose cold
@@ -211,7 +218,7 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`,
 `LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
 `.loupe.json` or `false`; `true` enables streaming publication),
-`LOUPE_PROMPT_CACHE`,
+`LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`),
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness run in ms, covering both CLI subprocesses and in-process `pi` runs; default 15 minutes),
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),

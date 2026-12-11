@@ -1,4 +1,10 @@
-import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +13,12 @@ import type { CredentialProvider } from "@loupe/credentials";
 import { resolvePiModel } from "@loupe/harness";
 import { describe, expect, it, vi } from "vitest";
 
-import { asDirs, loadReviewers, loadSettings } from "../src/reviewers";
+import {
+  asDirs,
+  loadReviewers,
+  loadSettings,
+  resolveAutoConfigPath,
+} from "../src/reviewers";
 import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "../src/run";
 
 function config(json: object): string {
@@ -1138,5 +1149,99 @@ describe("heterogeneous ensemble v2 schema and verifyHarness", () => {
     expect(() => loadReviewers(blockedWithoutGuard)).toThrow(
       /job-infrastructure secret/,
     );
+  });
+
+  it("validates cacheRetention on top-level settings, reviewers, and ensemble legs", () => {
+    const file = config({
+      cacheRetention: "long",
+      ensemble: [
+        "openai/gpt-5.4",
+        { model: "anthropic/claude-opus-4-6", cacheRetention: "short" },
+      ],
+      reviewers: [
+        {
+          name: "code",
+          prompt: "Find bugs.",
+          cacheRetention: "none",
+          ensemble: [
+            { model: "openai/gpt-5.4", cacheRetention: "short" },
+            { model: "anthropic/claude-sonnet-4-6", cacheRetention: "long" },
+          ],
+        },
+      ],
+    });
+    const settings = loadSettings(file);
+    expect(settings.cacheRetention).toBe("long");
+    expect(settings.ensemble).toEqual([
+      "openai/gpt-5.4",
+      { model: "anthropic/claude-opus-4-6", cacheRetention: "short" },
+    ]);
+
+    const reviewers = loadReviewers(file);
+    expect(reviewers[0]?.cacheRetention).toBe("none");
+    expect(reviewers[0]?.ensemble).toEqual([
+      { model: "openai/gpt-5.4", cacheRetention: "short" },
+      { model: "anthropic/claude-sonnet-4-6", cacheRetention: "long" },
+    ]);
+
+    const invalidTop = config({
+      cacheRetention: "forever",
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(() => loadSettings(invalidTop)).toThrow();
+
+    const invalidLeg = config({
+      reviewers: [
+        {
+          name: "code",
+          prompt: "x",
+          ensemble: [
+            "openai/gpt-5.4",
+            { model: "anthropic/claude-opus-4-6", cacheRetention: "forever" },
+          ],
+        },
+      ],
+    });
+    expect(() => loadReviewers(invalidLeg)).toThrow();
+  });
+
+  it("auto-discovers .loupe.json before .loupe/config.json and ignores directories", () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), "loupe-auto-empty-"));
+    try {
+      expect(resolveAutoConfigPath(emptyDir)).toBeUndefined();
+
+      // Directory named .loupe.json is ignored in favor of .loupe/config.json file.
+      mkdirSync(join(emptyDir, ".loupe.json"));
+      mkdirSync(join(emptyDir, ".loupe"));
+      writeFileSync(
+        join(emptyDir, ".loupe", "config.json"),
+        JSON.stringify({ reviewers: [{ name: "code", prompt: "x" }] }),
+      );
+      expect(resolveAutoConfigPath(emptyDir)).toBe(
+        join(emptyDir, ".loupe", "config.json"),
+      );
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
+
+    const bothDir = mkdtempSync(join(tmpdir(), "loupe-auto-both-"));
+    try {
+      mkdirSync(join(bothDir, ".loupe"));
+      writeFileSync(
+        join(bothDir, ".loupe", "config.json"),
+        JSON.stringify({ reviewers: [{ name: "nested", prompt: "x" }] }),
+      );
+      expect(resolveAutoConfigPath(bothDir)).toBe(
+        join(bothDir, ".loupe", "config.json"),
+      );
+
+      writeFileSync(
+        join(bothDir, ".loupe.json"),
+        JSON.stringify({ reviewers: [{ name: "root", prompt: "x" }] }),
+      );
+      expect(resolveAutoConfigPath(bothDir)).toBe(join(bothDir, ".loupe.json"));
+    } finally {
+      rmSync(bothDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1594,7 +1594,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         options?.idleTimeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS);
       const cacheRetention: CacheRetention =
-        options?.cacheRetention ?? ctx.cacheRetention ?? "short";
+        ctx.cacheRetention ?? options?.cacheRetention ?? "short";
       const maxTurnRetries = Math.max(
         0,
         Math.floor(options?.maxTurnRetries ?? DEFAULT_MAX_TURN_RETRIES),
@@ -1633,6 +1633,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         workdir: ctx.workdir,
         agentic,
         readOnly,
+        immutableSnapshot: ctx.immutableSnapshot === true,
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
         readCacheEpoch: () => readCacheEpoch,
@@ -2007,7 +2008,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         sessionId: ctx.cacheKey
           ? normalizePromptCacheKey(ctx.cacheKey)
           : undefined,
-        toolExecution: readOnly ? "parallel" : "sequential",
+        // Always allow parallel tool execution on the agent: write_file and
+        // edit_file declare executionMode: "sequential", so pi-agent-core runs
+        // pure read/grep/find turns concurrently (including in @loupe fix) and
+        // automatically serializes any turn containing a write or edit call.
+        toolExecution: "parallel",
         transformContext: async (messages) => {
           try {
             const activeModel = getActiveResolved().model;
@@ -2333,6 +2338,14 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         idleTimer.unref?.();
       };
 
+      if (ctx.signal?.aborted) {
+        throw new HarnessError("pi aborted", "unknown");
+      }
+      const onExternalAbort = (): void => {
+        abortWithTimeout(new HarnessError("pi aborted", "unknown"));
+      };
+      ctx.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
       // Keep wallTimer referenced so a stalled provider stream without other
       // open handles cannot exit the process early with code 0; clearTimers()
       // releases it in finally.
@@ -2510,7 +2523,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         if (timeoutError) {
           const scrubbed = redactSecrets(timeoutError.message, secrets);
           emitErrorOnce(scrubbed);
-          throw new HarnessError(scrubbed, "timeout");
+          throw new HarnessError(
+            scrubbed,
+            timeoutError.kind,
+            timeoutError.status,
+          );
         }
         if (err instanceof HarnessError) {
           const scrubbed = redactSecrets(err.message, secrets);
@@ -2522,6 +2539,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         emitErrorOnce(scrubbed);
         throw new HarnessError(scrubbed, classifyHarnessError(scrubbed));
       } finally {
+        ctx.signal?.removeEventListener("abort", onExternalAbort);
         flushStreamingRedactors();
         clearTimers();
         unsubscribe();
@@ -2573,7 +2591,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       if (timeoutError) {
         const scrubbed = redactSecrets(timeoutError.message, secrets);
         emitErrorOnce(scrubbed);
-        throw new HarnessError(scrubbed, "timeout");
+        throw new HarnessError(
+          scrubbed,
+          timeoutError.kind,
+          timeoutError.status,
+        );
       }
 
       if (!finalAssistant) {

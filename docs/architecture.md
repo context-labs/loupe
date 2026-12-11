@@ -45,12 +45,21 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
    reconciles this reviewer's prior inline threads according to `priorComments`
    (default `resolve`: keeps still-unfixed open threads intact, resolves fixed
    threads, and respects permanently dismissed findings; `delete` and `keep` are
-   opt-in), creates an empty-body review containing only new inline findings, and
-   creates or updates the reviewer's marker-identified summary issue comment.
-   Blockers produce `REQUEST_CHANGES`; other inline reviews use `COMMENT`. After
-   all parallel reviewers finish, a lighter check gates the combined summary
-   against only a merge or close (a head move is already handled per reviewer and
-   needs no separate anchor).
+   opt-in), creates a review containing only new inline findings (empty body on
+   inline `COMMENT` reviews; invisible `<!-- loupe:review:<reviewer> sha=<head> -->`
+   provenance marker on `REQUEST_CHANGES` and body-only reviews), and creates or
+   updates the reviewer's marker-identified summary issue comment with a protected
+   `<!-- loupe:state:... -->` footer recording per-reviewer blocker state and
+   created `REQUEST_CHANGES` review IDs. Blockers produce `REQUEST_CHANGES`;
+   other inline reviews use `COMMENT`. After all parallel reviewers finish, a
+   lighter check gates the combined summary against only a merge or close (a head
+   move is already handled per reviewer and needs no separate anchor). Once a
+   complete, non-degraded, non-filtered run (or `@loupe dismiss` on the last
+   blocker) clears every blocker and all fail-closed provenance, summary,
+   authorized-thread-resolution, pagination, and per-write freshness checks pass
+   (modeled in `formal/review-dismissal/`), `dismissStaleLoupeRequestChanges`
+   dismisses Loupe's own stale `CHANGES_REQUESTED` reviews (failing open on
+   dismiss API errors).
 
 ### core files
 

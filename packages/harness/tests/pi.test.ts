@@ -3672,7 +3672,7 @@ process.exit(2);
       });
     });
 
-    it("forwards explicit cacheRetention option (defaulting to short)", async () => {
+    it("forwards explicit cacheRetention (ctx overrides harness option, defaulting to short)", async () => {
       const workdir = makeTempDir("loupe-pi-cache-ret-");
       const seenRetentions: Array<SimpleStreamOptions["cacheRetention"]> = [];
       const streamFn: StreamFn = (model, _ctx, streamOpts) => {
@@ -3693,11 +3693,13 @@ process.exit(2);
       await piHarness({ streamFn }).review(
         makeHarnessContext(workdir, { agentic: false }),
       );
-      await piHarness({ streamFn }).review(
-        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      await piHarness({ streamFn, cacheRetention: "long" }).review(
+        makeHarnessContext(workdir, { agentic: false }),
       );
-      await piHarness({ streamFn, cacheRetention: "none" }).review(
-        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      // Explicit ctx.cacheRetention (e.g. "none" from promptCache: false) must
+      // beat a harness-level default option.
+      await piHarness({ streamFn, cacheRetention: "long" }).review(
+        makeHarnessContext(workdir, { agentic: false, cacheRetention: "none" }),
       );
 
       expect(seenRetentions).toEqual(["short", "long", "none"]);
@@ -7405,6 +7407,185 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         ),
       ).rejects.toThrow(/stopReason=length/);
       expect(wrapUpTurn).toBe(2);
+    });
+
+    it("enables parallel read turns in readOnly:false fix mode while serializing write_file/edit_file turns", async () => {
+      const workdir = makeTempDir("loupe-pi-fix-parallel-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+      writeFileSync(join(workdir, "b.ts"), "export const b = 2;\n");
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: false,
+      });
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      expect(byName.get("write_file")?.executionMode).toBe("sequential");
+      expect(byName.get("edit_file")?.executionMode).toBe("sequential");
+      expect(byName.get("read_file")?.executionMode).toBe("parallel");
+      expect(byName.get("grep_files")?.executionMode).toBe("parallel");
+
+      const events: string[] = [];
+      let turn = 0;
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "read-1",
+                    name: "read_file",
+                    arguments: { path: "a.ts" },
+                  },
+                  {
+                    type: "toolCall",
+                    id: "read-2",
+                    name: "read_file",
+                    arguments: { path: "b.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          if (turn === 2) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "edit-1",
+                    name: "edit_file",
+                    arguments: {
+                      path: "a.ts",
+                      oldText: "export const a = 1;",
+                      newText: "export const a = 10;",
+                    },
+                  },
+                  {
+                    type: "toolCall",
+                    id: "edit-2",
+                    name: "edit_file",
+                    arguments: {
+                      path: "a.ts",
+                      oldText: "export const a = 10;",
+                      newText: "export const a = 20;",
+                    },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: "updated a.ts" }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          readOnly: false,
+          maxTurns: 4,
+          trace: (ev) => {
+            if (ev.type === "tool_start" || ev.type === "tool_end") {
+              events.push(`${ev.type}:${ev.name}`);
+            }
+          },
+        }),
+      );
+      expect(out).toBe("updated a.ts");
+      // Turn 1's two read_file calls start before either ends (parallel).
+      expect(events.slice(0, 2)).toEqual([
+        "tool_start:read_file",
+        "tool_start:read_file",
+      ]);
+      // Turn 2's two dependent edit_file calls run strictly sequentially so the
+      // second edit sees the file content written by the first.
+      expect(events.slice(4)).toEqual([
+        "tool_start:edit_file",
+        "tool_end:edit_file",
+        "tool_start:edit_file",
+        "tool_end:edit_file",
+      ]);
+      expect(readFileSync(join(workdir, "a.ts"), "utf8")).toBe(
+        "export const a = 20;\n",
+      );
+    });
+
+    it("preserves HarnessError kind='unknown' on external ctx.signal abort vs kind='timeout' on real timeout", async () => {
+      const workdir = makeTempDir("loupe-pi-abort-kind-");
+
+      // Stream that never resolves until aborted.
+      const hangingStreamFn: StreamFn = (_model, _context, options) => {
+        const stream = createAssistantMessageEventStream();
+        options?.signal?.addEventListener(
+          "abort",
+          () => {
+            stream.end();
+          },
+          { once: true },
+        );
+        return stream;
+      };
+
+      // 1) External ctx.signal abort -> HarnessError with kind === "unknown" (not "timeout").
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 40);
+      let abortErr: unknown;
+      try {
+        await piHarness({
+          streamFn: hangingStreamFn,
+          timeoutMs: 10_000,
+          idleTimeoutMs: 10_000,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            signal: ac.signal,
+          }),
+        );
+      } catch (err) {
+        abortErr = err;
+      }
+      expect(abortErr).toBeInstanceOf(HarnessError);
+      expect((abortErr as HarnessError).kind).toBe("unknown");
+      expect((abortErr as HarnessError).message).toContain("aborted");
+
+      // 2) Real timeout -> HarnessError with kind === "timeout".
+      let timeoutErr: unknown;
+      try {
+        await piHarness({
+          streamFn: hangingStreamFn,
+          timeoutMs: 80,
+          idleTimeoutMs: 10_000,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+          }),
+        );
+      } catch (err) {
+        timeoutErr = err;
+      }
+      expect(timeoutErr).toBeInstanceOf(HarnessError);
+      expect((timeoutErr as HarnessError).kind).toBe("timeout");
+      expect((timeoutErr as HarnessError).message).toContain("timed out");
     });
   });
 });

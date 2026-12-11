@@ -165,6 +165,7 @@ vi.mock("../src/run", () => ({
       overflow,
       dropped: p.dropped,
       diagnostics: { ...d, cappedDropped: overflow.length },
+      reviewedHeadSha: p.headSha,
     };
   },
   formatResult: () => "formatted",
@@ -190,8 +191,12 @@ const mockListResolvedLoupeFindings = vi.fn(async () => mockResolvedFindings);
 const mockUpsertCombinedSummary = vi.fn(
   async (_octokit: unknown, _ref: unknown, body: string) => {
     summaryCalls.push(body);
+    return { body, truncated: false };
   },
 );
+const mockDismissStaleLoupeRequestChanges = vi.fn(async () => ({
+  dismissedReviewIds: [] as readonly number[],
+}));
 const mockCheckPublishable = vi.fn(async () =>
   checkPublishableScript
     ? checkPublishableScript()
@@ -225,9 +230,11 @@ vi.mock("@loupe/core", () => ({
   submitRequestChangesReview: mockSubmitRequestChangesReview,
   listResolvedLoupeFindings: mockListResolvedLoupeFindings,
   upsertCombinedSummary: mockUpsertCombinedSummary,
+  dismissStaleLoupeRequestChanges: mockDismissStaleLoupeRequestChanges,
 }));
 
 // Imported after the mocks so runReviews calls our stubs.
+const { encodeSummaryRow, parseSummaryRow } = await import("@loupe/core");
 const { runReviews, renderCombinedSummary, renderProgressiveCombinedSummary } =
   await import("../src/orchestrate");
 
@@ -271,12 +278,12 @@ function baseConfig(
 }
 
 function writeConfig(
-  reviewers: {
+  reviewers: ({
     name: string;
     skipTitlePatterns?: string[];
     onlyTitlePatterns?: string[];
     maxComments?: number;
-  }[],
+  } & Record<string, unknown>)[],
 ): string {
   const dir = mkdtempSync(join(tmpdir(), "loupe-orch-"));
   writeFileSync(join(dir, ".loupe.json"), JSON.stringify({ reviewers }));
@@ -319,6 +326,7 @@ function reset() {
   mockResolvedFindings = [];
   mockListResolvedLoupeFindings.mockClear();
   mockUpsertCombinedSummary.mockClear();
+  mockDismissStaleLoupeRequestChanges.mockClear();
 }
 
 describe("runReviews cross-reviewer dedupe", () => {
@@ -2876,5 +2884,774 @@ describe("streaming upgrade model and consensus threading", () => {
       expect(outcomes.every((o) => o.ok)).toBe(true);
       expect(mockListResolvedLoupeFindings).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("auto-dismisses stale Loupe REQUEST_CHANGES after clean multi-reviewer runs in batch and streaming modes, and skips on failed/degraded/skipped/blocking runs", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+
+    // 1. Clean run in both batch and streaming modes calls dismissStaleLoupeRequestChanges with combinedSummaryBody.
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "feat: clean multi-reviewer dismissal";
+      const cfg: Config = {
+        ...baseConfig(cfgPath, true),
+        streamingPublication,
+      };
+      const outcomes = await runReviews(cfg, logger as any);
+      expect(outcomes.every((o) => o.ok)).toBe(true);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+        expect.anything(),
+        { owner: "acme", repo: "app", pull_number: 7 },
+        expect.anything(),
+        expect.objectContaining({
+          runHeadSha: "b".repeat(40),
+          hasActiveBlockers: false,
+          degraded: false,
+          incomplete: false,
+          requireCombinedSummary: true,
+          combinedSummaryBody: expect.stringContaining(
+            "<!-- loupe:section:alpha:start -->",
+          ),
+        }),
+      );
+    }
+
+    // 2. Degraded reviewer (incremental === "unknown") skips dismissal.
+    reset();
+    mockPullTitle = "feat: degraded reviewer skips dismissal";
+    diagnosticsScript = { beta: { incremental: "unknown" } };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 3. Failed reviewer skips dismissal.
+    reset();
+    mockPullTitle = "feat: failed reviewer skips dismissal";
+    produceHook = async (name) => {
+      if (name === "beta") throw new Error("harness crashed");
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 4. Active blocker in any reviewer skips dismissal.
+    reset();
+    mockPullTitle = "feat: active blocker skips dismissal";
+    findingsScript = {
+      alpha: [f("svc/billing.ts", 10, "blocker", "Null dereference.")],
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 5. Skipped reviewer (stale head on one reviewer) skips dismissal.
+    reset();
+    mockPullTitle = "feat: skipped reviewer skips dismissal";
+    let checkCalls = 0;
+    checkPublishableScript = async () => {
+      checkCalls += 1;
+      return checkCalls === 1
+        ? { publishable: true as const }
+        : { publishable: false as const, reason: "head-moved" as const };
+    };
+    const skippedOutcomes = await runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+    expect(
+      skippedOutcomes.some((o) => o.ok && o.result.skipped !== undefined),
+    ).toBe(true);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 6. Reviewer-filtered run (LOUPE_REVIEWER / --reviewer) skips dismissal.
+    reset();
+    mockPullTitle = "feat: reviewer-filtered run skips dismissal";
+    await runReviews(
+      { ...baseConfig(cfgPath, true), reviewerFilter: "alpha" },
+      logger as any,
+    );
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 7. Mixed run where one reviewer is title-skipped skips dismissal.
+    reset();
+    const titleSkipCfgPath = writeConfig([
+      { name: "alpha" },
+      { name: "beta", skipTitlePatterns: ["^WIP:"] },
+    ]);
+    mockPullTitle = "WIP: mixed run with title-skipped reviewer";
+    const titleSkippedOutcomes = await runReviews(
+      baseConfig(titleSkipCfgPath, true),
+      logger as any,
+    );
+    expect(
+      titleSkippedOutcomes.some((o) => o.ok && o.result.titleSkipped === true),
+    ).toBe(true);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 8. Truncated upsertCombinedSummary scan propagates summaryScanTruncated: true.
+    reset();
+    mockPullTitle = "feat: truncated summary scan propagates to dismissal";
+    mockUpsertCombinedSummary.mockImplementationOnce(
+      async (_octokit: unknown, _ref: unknown, body: string) => ({
+        body,
+        truncated: true,
+      }),
+    );
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      { owner: "acme", repo: "app", pull_number: 7 },
+      expect.anything(),
+      expect.objectContaining({
+        summaryScanTruncated: true,
+      }),
+    );
+  });
+
+  it("applies cacheRetention precedence: explicit Action override > per-reviewer > top-level config", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-ret-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          cacheRetention: "short",
+          reviewers: [
+            { name: "alpha", prompt: "a", cacheRetention: "long" },
+            { name: "beta", prompt: "b" },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Without explicit Action override: reviewer-level beats top-level file default.
+      const fileOnlyCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        cacheRetention: "short",
+      };
+      await runReviews(fileOnlyCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.cacheRetention,
+      ).toBe("long");
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.cacheRetention,
+      ).toBe("short");
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input
+          .cacheRetentionOverride,
+      ).toBeUndefined();
+
+      // With explicit Action override: overrides both per-reviewer and top-level file settings.
+      reset();
+      const overrideCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        cacheRetention: "none",
+        cacheRetentionOverride: "none",
+        explicitInputs: { cacheRetention: "none" },
+      };
+      await runReviews(overrideCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.cacheRetention,
+      ).toBe("none");
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input
+          .cacheRetentionOverride,
+      ).toBe("none");
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.cacheRetention,
+      ).toBe("none");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies promptCache precedence: explicit Action override beats per-reviewer promptCache", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-pc-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          promptCache: false,
+          reviewers: [
+            {
+              name: "alpha",
+              prompt: "a",
+              promptCache: true,
+              cacheRetention: "long",
+            },
+            { name: "beta", prompt: "b" },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Without explicit Action override: reviewer-level promptCache:true wins over top-level false.
+      const fileOnlyCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        promptCache: false,
+      };
+      await runReviews(fileOnlyCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.promptCache,
+      ).toBe(true);
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.promptCache,
+      ).toBe(false);
+
+      // With explicit Action override prompt-cache: false: overrides per-reviewer promptCache:true.
+      reset();
+      const overrideCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        promptCache: false,
+        explicitInputs: { promptCache: false },
+      };
+      await runReviews(overrideCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.promptCache,
+      ).toBe(false);
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.promptCache,
+      ).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses a non-checkpoint marker for blocker upgrade REQUEST_CHANGES reviews in streaming and batch modes", async () => {
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "feat: non-checkpoint blocker upgrade marker";
+      mockSubmitRequestChangesReview.mockResolvedValueOnce(true);
+      findingsScript = {
+        alpha: [
+          {
+            ...f(
+              "svc/billing.ts",
+              42,
+              "warning",
+              "duplicate row crash on index",
+            ),
+            title: "Duplicate row crash",
+          },
+          ...(streamingPublication
+            ? []
+            : [
+                {
+                  ...f(
+                    "svc/billing.ts",
+                    10,
+                    "blocker",
+                    "Missing idempotency key on charge call.",
+                  ),
+                  title: "Missing idempotency key",
+                },
+              ]),
+        ],
+        beta: [
+          {
+            ...f(
+              "svc/billing.ts",
+              42,
+              "blocker",
+              "duplicate row crash on index in prod",
+            ),
+            title: "Duplicate row crash",
+          },
+          ...(streamingPublication
+            ? []
+            : [
+                {
+                  ...f(
+                    "svc/billing.ts",
+                    10,
+                    "warning",
+                    "Missing idempotency key on charge call.",
+                  ),
+                  title: "Missing idempotency key",
+                },
+              ]),
+        ],
+      };
+
+      const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+      const cfg: Config = {
+        ...baseConfig(cfgPath, true),
+        streamingPublication,
+      };
+
+      if (streamingPublication) {
+        let releaseSlow!: () => void;
+        const slowGate = new Promise<void>((resolve) => {
+          releaseSlow = resolve;
+        });
+        let fastPublished!: () => void;
+        const fastPublishedReady = new Promise<void>((resolve) => {
+          fastPublished = resolve;
+        });
+        produceHook = async (name) => {
+          if (name === "beta") await slowGate;
+        };
+        publishHook = async (name) => {
+          if (name === "alpha") fastPublished();
+          if (name === "beta") throw new Error("502 beta publish error");
+        };
+        const runPromise = runReviews(cfg, logger as any);
+        await fastPublishedReady;
+        releaseSlow();
+        const outcomes = await runPromise;
+        expect(outcomes.find((o) => o.name === "beta")?.ok).toBe(false);
+      } else {
+        // In batch mode, force alpha's line 10 to be warning so alpha doesn't already submit REQUEST_CHANGES.
+        findingsScript = {
+          alpha: [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "warning",
+                "duplicate row crash on index",
+              ),
+              title: "Duplicate row crash",
+            },
+          ],
+          beta: [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "blocker",
+                "duplicate row crash on index in prod",
+              ),
+              title: "Duplicate row crash",
+            },
+          ],
+        };
+        // Make alpha publish first by giving alpha a non-overlapping finding that makes beta wait only if cyclic;
+        // actually beta has higher severity on line 42 so beta wins wave 1 unless cyclic.
+        // Add a second finding where alpha wins (warning vs nit) so alpha & beta are cyclic and alpha publishes wave 1 with no blockers.
+        findingsScript.alpha!.push({
+          ...f("svc/billing.ts", 10, "warning", "Unchecked null payload."),
+          title: "Unchecked null payload",
+        });
+        findingsScript.beta!.push({
+          ...f("svc/billing.ts", 10, "nit", "Unchecked null payload."),
+          title: "Unchecked null payload",
+        });
+        const outcomes = await runReviews(cfg, logger as any);
+        expect(outcomes.every((o) => o.ok)).toBe(true);
+      }
+
+      expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+      const rcCall = mockSubmitRequestChangesReview.mock.calls[0] as
+        | [unknown, unknown, unknown, string]
+        | undefined;
+      const reviewBody = rcCall?.[3] ?? "";
+      expect(reviewBody).toBe("<!-- loupe:blocker-upgrade -->");
+      expect(reviewBody).not.toContain("sha=");
+      expect(reviewBody).not.toContain("<!-- loupe:beta ");
+    }
+  });
+
+  it("preserves original owner reviewer marker across chained A -> B -> C in-place upgrades in streaming and batch modes", async () => {
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "feat: chained upgrades keep original owner marker";
+      mockSubmitRequestChangesReview.mockResolvedValueOnce(true);
+
+      const cfgPath = writeConfig([
+        { name: "rev-a" },
+        { name: "rev-b" },
+        { name: "rev-c" },
+      ]);
+      const cfg: Config = {
+        ...baseConfig(cfgPath, true),
+        streamingPublication,
+      };
+
+      if (streamingPublication) {
+        findingsScript = {
+          "rev-a": [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "nit",
+                "Missing guard on empty input array.",
+              ),
+              title: "Missing empty input guard",
+            },
+          ],
+          "rev-b": [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "warning",
+                "Missing guard on empty input array causes NaN.",
+              ),
+              title: "Missing empty input guard",
+            },
+          ],
+          "rev-c": [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "blocker",
+                "Missing guard on empty input array crashes worker.",
+              ),
+              title: "Missing empty input guard",
+            },
+          ],
+        };
+        let releaseB!: () => void;
+        let releaseC!: () => void;
+        const gateB = new Promise<void>((r) => {
+          releaseB = r;
+        });
+        const gateC = new Promise<void>((r) => {
+          releaseC = r;
+        });
+        let aPublished!: () => void;
+        let bPublished!: () => void;
+        const aDone = new Promise<void>((r) => {
+          aPublished = r;
+        });
+        const bDone = new Promise<void>((r) => {
+          bPublished = r;
+        });
+        produceHook = async (name) => {
+          if (name === "rev-b") await gateB;
+          if (name === "rev-c") await gateC;
+        };
+        publishHook = async (name) => {
+          if (name === "rev-a") aPublished();
+          if (name === "rev-b") bPublished();
+        };
+        const runPromise = runReviews(cfg, logger as any);
+        await aDone;
+        releaseB();
+        await bDone;
+        releaseC();
+        const outcomes = await runPromise;
+        expect(outcomes.every((o) => o.ok)).toBe(true);
+      } else {
+        // Cyclic batch waves: wave 1 picks rev-a (publishes line 42 nit),
+        // wave 2 picks rev-b (upgrades line 42 nit -> warning),
+        // wave 3 picks rev-c (upgrades line 42 warning -> blocker).
+        findingsScript = {
+          "rev-a": [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "nit",
+                "Missing guard on empty input array.",
+              ),
+              title: "Missing empty input guard",
+            },
+            {
+              ...f("svc/billing.ts", 10, "warning", "Unchecked null payload."),
+              title: "Unchecked null payload",
+            },
+          ],
+          "rev-b": [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "warning",
+                "Missing guard on empty input array causes NaN.",
+              ),
+              title: "Missing empty input guard",
+            },
+            {
+              ...f("svc/billing.ts", 10, "nit", "Unchecked null payload."),
+              title: "Unchecked null payload",
+            },
+            {
+              ...f("svc/billing.ts", 80, "warning", "Leaked file handle."),
+              title: "Leaked file handle",
+            },
+          ],
+          "rev-c": [
+            {
+              ...f(
+                "svc/billing.ts",
+                42,
+                "blocker",
+                "Missing guard on empty input array crashes worker.",
+              ),
+              title: "Missing empty input guard",
+            },
+            {
+              ...f("svc/billing.ts", 80, "nit", "Leaked file handle."),
+              title: "Leaked file handle",
+            },
+          ],
+        };
+        const outcomes = await runReviews(cfg, logger as any);
+        expect(outcomes.every((o) => o.ok)).toBe(true);
+      }
+
+      expect(mockUpdateReviewComment).toHaveBeenCalledTimes(2);
+      const firstCall = mockUpdateReviewComment.mock.calls[0] as
+        | [unknown, unknown, unknown, string]
+        | undefined;
+      const secondCall = mockUpdateReviewComment.mock.calls[1] as
+        | [unknown, unknown, unknown, string]
+        | undefined;
+      const firstBody = firstCall?.[3] ?? "";
+      const secondBody = secondCall?.[3] ?? "";
+      expect(firstBody).toContain(`<!-- loupe:rev-a sha=${"b".repeat(40)} -->`);
+      expect(secondBody).toContain(
+        `<!-- loupe:rev-a sha=${"b".repeat(40)} -->`,
+      );
+      expect(secondBody).not.toContain(`<!-- loupe:rev-b sha=`);
+      expect(secondBody).not.toContain(`<!-- loupe:rev-c sha=`);
+    }
+  });
+
+  it("lets explicitInputs override per-reviewer settings while preserving verify precedence and suppressing reviewer ensemble on explicit model", async () => {
+    reset();
+    mockPullTitle = "feat: explicitInputs precedence";
+    const cfgPath = writeConfig([
+      {
+        name: "code",
+        prompt: "Review code",
+        harness: "codex",
+        dir: "packages/reviewer-dir",
+        model: "reviewer/model-a",
+        reasoning: "low",
+        verify: false,
+        verifyHarness: "codex",
+        verifyModel: "reviewer/verify-a",
+        verifyReasoning: "low",
+        profile: "quiet",
+        ensemble: ["reviewer/ens-a", "reviewer/ens-b"],
+        maxTurns: 4,
+        maxComments: 3,
+        priorComments: "keep",
+        promptCache: false,
+      },
+    ]);
+
+    // 1. Explicit LOUPE_MODEL without LOUPE_ENSEMBLE overrides reviewer model and suppresses r.ensemble,
+    //    while explicit inputs override all other movable fields and r.verify still wins over config.verify.
+    const cfgWithModel: Config = {
+      ...baseConfig(cfgPath, true),
+      harnessName: "pi",
+      dirs: ["packages/explicit-dir"],
+      model: "explicit/model-x",
+      reasoning: "high",
+      verify: true,
+      verifyHarnessName: "claude",
+      verifyModel: "explicit/verify-x",
+      verifyReasoning: "high",
+      profile: "assertive",
+      ensembleModels: [],
+      maxTurns: 12,
+      maxComments: 9,
+      priorComments: "delete",
+      promptCache: true,
+      explicitInputs: {
+        harnessName: "pi",
+        dirs: ["packages/explicit-dir"],
+        model: "explicit/model-x",
+        reasoning: "high",
+        verifyHarnessName: "claude",
+        verifyModel: "explicit/verify-x",
+        verifyReasoning: "high",
+        profile: "assertive",
+        maxTurns: 12,
+        maxComments: 9,
+        priorComments: "delete",
+        promptCache: true,
+      },
+    };
+    await runReviews(cfgWithModel, logger as any);
+    expect(producedCalls).toHaveLength(1);
+    const call1 = producedCalls[0]!.input;
+    expect(call1.harnessName).toBe("pi");
+    expect(call1.dirs).toEqual(["packages/explicit-dir"]);
+    expect(call1.model).toBe("explicit/model-x");
+    expect(call1.reasoning).toBe("high");
+    expect(call1.verify).toBe(false);
+    expect(call1.verifyHarnessName).toBe("claude");
+    expect(call1.verifyModel).toBe("explicit/verify-x");
+    expect(call1.verifyReasoning).toBe("high");
+    expect(call1.profile).toBe("assertive");
+    expect(call1.ensembleModels).toBeUndefined();
+    expect(call1.maxTurns).toBe(12);
+    expect(call1.maxComments).toBe(9);
+    expect(call1.priorComments).toBe("delete");
+    expect(call1.promptCache).toBe(true);
+
+    // 2. Explicit LOUPE_ENSEMBLE overrides reviewer ensemble (even if explicit model is also set).
+    reset();
+    const cfgWithEnsemble: Config = {
+      ...cfgWithModel,
+      ensembleModels: ["explicit/ens-1", "explicit/ens-2"],
+      explicitInputs: {
+        ...cfgWithModel.explicitInputs,
+        ensembleModels: ["explicit/ens-1", "explicit/ens-2"],
+      },
+    };
+    await runReviews(cfgWithEnsemble, logger as any);
+    expect(producedCalls).toHaveLength(1);
+    expect(producedCalls[0]!.input.ensembleModels).toEqual([
+      "explicit/ens-1",
+      "explicit/ens-2",
+    ]);
+
+    // 3. Without explicitInputs, per-reviewer settings still override top-level config defaults.
+    reset();
+    const cfgNoExplicit: Config = {
+      ...cfgWithModel,
+      explicitInputs: {},
+    };
+    await runReviews(cfgNoExplicit, logger as any);
+    expect(producedCalls).toHaveLength(1);
+    const call3 = producedCalls[0]!.input;
+    expect(call3.harnessName).toBe("codex");
+    expect(call3.dirs).toEqual(["packages/reviewer-dir"]);
+    expect(call3.model).toBe("reviewer/model-a");
+    expect(call3.reasoning).toBe("low");
+    expect(call3.verify).toBe(false);
+    expect(call3.verifyHarnessName).toBe("codex");
+    expect(call3.verifyModel).toBe("reviewer/verify-a");
+    expect(call3.verifyReasoning).toBe("low");
+    expect(call3.profile).toBe("quiet");
+    expect(call3.ensembleModels).toEqual(["reviewer/ens-a", "reviewer/ens-b"]);
+    expect(call3.maxTurns).toBe(4);
+    expect(call3.maxComments).toBe(3);
+    expect(call3.priorComments).toBe("keep");
+    expect(call3.promptCache).toBe(false);
+  });
+
+  it("rejects ensemble legs that become duplicate voters after applying explicit reasoning or harness overrides", async () => {
+    const cfgPath = writeConfig([
+      {
+        name: "code",
+        harness: "pi",
+        reasoning: "low",
+        ensemble: [
+          "openai/gpt-5.4",
+          { model: "openai/gpt-5.4", reasoning: "high" },
+        ],
+      },
+    ]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      harnessName: "pi",
+      reasoning: "high",
+      explicitInputs: { reasoning: "high" },
+    };
+    await expect(runReviews(cfg, logger as any)).rejects.toThrow(
+      /duplicate leg "openai\/gpt-5\.4"/i,
+    );
+  });
+
+  it("updates the exact matching summary row when upgrading the second of two warnings on the same file and line", async () => {
+    reset();
+    mockUpdateReviewComment.mockResolvedValue(undefined);
+    mockSubmitRequestChangesReview.mockResolvedValue(true);
+
+    const cfgPath = writeConfig([{ name: "rev-a" }, { name: "rev-b" }]);
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      streamingPublication: true,
+    };
+    publishBodyScript = {
+      "rev-a": `### rev-a\n${encodeSummaryRow({
+        verdict: "🟡 2 warnings",
+        scope: "1 file",
+        blockers: 0,
+        warnings: 2,
+        nits: 0,
+        clean: false,
+        findings: [
+          {
+            severity: "warning",
+            path: "svc/auth.ts",
+            line: 20,
+            title: "Missing rate limit",
+            url: "https://github.com/acme/app/pull/1#discussion_r1001",
+          },
+          {
+            severity: "warning",
+            path: "svc/auth.ts",
+            line: 20,
+            title: "Unverified JWT signature",
+            url: "https://github.com/acme/app/pull/1#discussion_r1002",
+          },
+        ],
+      })}`,
+    };
+    findingsScript = {
+      "rev-a": [
+        {
+          ...f("svc/auth.ts", 20, "warning", "Missing rate limit on endpoint."),
+          title: "Missing rate limit",
+        },
+        {
+          ...f(
+            "svc/auth.ts",
+            20,
+            "warning",
+            "Unverified JWT signature accepted when header algorithm is none.",
+          ),
+          title: "Unverified JWT signature",
+        },
+      ],
+      "rev-b": [
+        {
+          ...f(
+            "svc/auth.ts",
+            20,
+            "blocker",
+            "Unverified JWT signature accepted when header algorithm is none.",
+          ),
+          title: "Unverified JWT signature",
+        },
+      ],
+    };
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((r) => {
+      releaseB = r;
+    });
+    let aPublished!: () => void;
+    const aDone = new Promise<void>((r) => {
+      aPublished = r;
+    });
+    produceHook = async (name) => {
+      if (name === "rev-b") await gateB;
+    };
+    publishHook = async (name) => {
+      if (name === "rev-a") aPublished();
+    };
+    const runPromise = runReviews(cfg, logger as any);
+    await aDone;
+    releaseB();
+    const outcomes = await runPromise;
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+
+    const revA = outcomes.find((o) => o.name === "rev-a");
+    expect(revA?.ok).toBe(true);
+    if (!revA?.ok || !revA.result.summaryBody) {
+      throw new Error("expected rev-a summaryBody");
+    }
+    const row = parseSummaryRow(revA.result.summaryBody);
+    expect(row?.findings).toHaveLength(2);
+    const rateLimitRow = row?.findings?.find(
+      (item) => item.title === "Missing rate limit",
+    );
+    const jwtRow = row?.findings?.find(
+      (item) => item.title === "Unverified JWT signature",
+    );
+    expect(rateLimitRow?.severity).toBe("warning");
+    expect(jwtRow?.severity).toBe("blocker");
   });
 });

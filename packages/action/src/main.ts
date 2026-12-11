@@ -22,11 +22,11 @@ const COMMENT_EVENTS = new Set([
   "pull_request_review_comment",
 ]);
 
-async function main(): Promise<void> {
+export async function runMain(): Promise<void> {
   const config = loadConfig();
   // loupe is a shared action; a consumer could wire it on pull_request_target,
   // which runs with base-repo secrets while checking out attacker-controlled PR
-  // head content — exactly the combination loupe's defenses assume never holds.
+  // head content - exactly the combination loupe's defenses assume never holds.
   // Refuse outright rather than silently running with secrets exposed.
   if (config.eventName === "pull_request_target") {
     throw new Error(
@@ -44,6 +44,15 @@ async function main(): Promise<void> {
       if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
       annotateFailures(outcomes);
       setOutput("status", statusForOutcomes(outcomes));
+    } else if (
+      process.exitCode !== undefined &&
+      process.exitCode !== null &&
+      Number(process.exitCode) !== 0
+    ) {
+      annotateFailure("loupe chat command failed; see job logs for details");
+      setOutput("status", "failed");
+    } else {
+      setOutput("status", "ok");
     }
     return;
   }
@@ -68,26 +77,28 @@ function annotateFailures(outcomes: readonly ReviewerOutcome[]): void {
   annotateFailure(`${failed.length} reviewer(s) failed: ${detail}`);
 }
 
-main()
-  .catch((err: unknown) => {
-    logger.error("loupe failed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    annotateFailure(
-      `loupe run failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    // The reviewers may have finished before the summary post threw; if so,
-    // surface the run's real status from those outcomes rather than a blanket
-    // "failed", which would hide a quota/rate-limit failure this change targets.
-    // summaryFailed=true means all-ok reviewers still report "failed" (the
-    // summary never posted, so the run did not complete) unless a reviewer hit a
-    // more actionable kind (quota/rate-limit) that outranks it.
-    setOutput(
-      "status",
-      err instanceof CombinedSummaryPublicationError
-        ? statusForOutcomes(err.outcomes, true)
-        : statusForError(err),
-    );
-    process.exitCode = 1;
-  })
-  .finally(() => shutdownLogger());
+if (import.meta.main) {
+  runMain()
+    .catch((err: unknown) => {
+      logger.error("loupe failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      annotateFailure(
+        `loupe run failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      // The reviewers may have finished before the summary post threw; if so,
+      // surface the run's real status from those outcomes rather than a blanket
+      // "failed", which would hide a quota/rate-limit failure this change targets.
+      // summaryFailed=true means all-ok reviewers still report "failed" (the
+      // summary never posted, so the run did not complete) unless a reviewer hit a
+      // more actionable kind (quota/rate-limit) that outranks it.
+      setOutput(
+        "status",
+        err instanceof CombinedSummaryPublicationError
+          ? statusForOutcomes(err.outcomes, true)
+          : statusForError(err),
+      );
+      process.exitCode = 1;
+    })
+    .finally(() => shutdownLogger());
+}

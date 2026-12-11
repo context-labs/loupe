@@ -8,6 +8,7 @@
   "dir": "inference",
   "precedentsFile": "precedents.md",
   "streamingPublication": true,
+  "cacheRetention": "short",
   "whip": {
     "provider": {
       "name": "inference-net",
@@ -73,7 +74,8 @@
           "model": "anthropic/claude-sonnet-4-6",
           "harness": "pi",
           "reasoning": "high",
-          "maxTurns": 15
+          "maxTurns": 15,
+          "cacheRetention": "long"
         }
       ]
     },

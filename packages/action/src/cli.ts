@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 
 import {
   anchorLabel,
@@ -12,6 +12,7 @@ import {
   compareEvalReports,
   createReviewRunCache,
   dedupeFindings,
+  findDuplicateEnsembleLeg,
   formatThreadsText,
   harvestPullRequestOutcomes,
   listLoupeThreads,
@@ -34,6 +35,7 @@ import {
   type PriorComments,
   type ProducedReview,
   type Profile,
+  type PromptCacheRetention,
   type ReasoningEffort,
   type ReviewResult,
   type ReviewerFindings,
@@ -51,6 +53,7 @@ import {
   asDirs,
   loadReviewers,
   loadSettings,
+  resolveAutoConfigPath,
   type LoupeSettings,
   type Reviewer,
 } from "./reviewers";
@@ -64,6 +67,23 @@ import {
 
 const REASONING: readonly ReasoningEffort[] = ["low", "medium", "high"];
 const PRIOR_COMMENTS: readonly PriorComments[] = ["resolve", "delete", "keep"];
+const CACHE_RETENTIONS: readonly PromptCacheRetention[] = [
+  "none",
+  "short",
+  "long",
+];
+
+function parseCacheRetention(
+  raw: string | undefined,
+): PromptCacheRetention | undefined {
+  if (raw === undefined) return undefined;
+  if ((CACHE_RETENTIONS as readonly string[]).includes(raw)) {
+    return raw as PromptCacheRetention;
+  }
+  throw new Error(
+    `Invalid --cache-retention "${raw}". Use: ${CACHE_RETENTIONS.join(", ")}`,
+  );
+}
 
 function parsePriorComments(
   raw: string | undefined,
@@ -243,6 +263,7 @@ export type CliReviewerOverrideInput = {
     readonly agenticExplicit: boolean;
     readonly promptCache: boolean;
     readonly promptCacheExplicit: boolean;
+    readonly cacheRetention?: string;
     readonly explicitEnsemble?: readonly string[];
     readonly skills?: readonly string[];
   };
@@ -255,6 +276,7 @@ export type CliReviewerOverrideInput = {
     readonly maxTurns?: number;
     readonly maxComments?: number;
     readonly priorComments?: PriorComments;
+    readonly cacheRetention?: PromptCacheRetention;
     readonly ensembleModels?: readonly (
       | string
       | {
@@ -262,6 +284,7 @@ export type CliReviewerOverrideInput = {
           readonly harness?: "whip" | "pi" | "claude" | "codex";
           readonly reasoning?: ReasoningEffort;
           readonly maxTurns?: number;
+          readonly cacheRetention?: PromptCacheRetention;
         }
     )[];
   };
@@ -324,8 +347,154 @@ export function resolveCliReviewerOptions({
     promptCache: cli.promptCacheExplicit
       ? cli.promptCache
       : (r.promptCache ?? settings.promptCache),
+    cacheRetention: cli.cacheRetention
+      ? parseCacheRetention(cli.cacheRetention)
+      : (r.cacheRetention ?? base.cacheRetention),
+    cacheRetentionOverride: parseCacheRetention(cli.cacheRetention),
     dirs: explicitDirs ?? r.dirs ?? base.dirs,
   };
+}
+
+export function parseCliEnsemble(
+  raw: string | undefined,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  const models = raw
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  if (models.length < 2) {
+    throw new Error(
+      `Invalid --ensemble "${raw}": at least 2 models are required`,
+    );
+  }
+  const dup = findDuplicateEnsembleLeg(models);
+  if (dup) {
+    throw new Error(
+      `Invalid --ensemble "${raw}": duplicate canonical model "${dup.canonicalModel}"`,
+    );
+  }
+  return models;
+}
+
+export function resolveEvalConfigPath(
+  configPath: string,
+  repoDir: string,
+): string {
+  if (isAbsolute(configPath)) return configPath;
+  const fromCwd = resolve(configPath);
+  if (existsSync(fromCwd)) return fromCwd;
+  return resolve(repoDir, configPath);
+}
+
+export type LocalSpec = {
+  readonly label: string;
+  readonly run: () => Promise<ProducedReview>;
+};
+
+export function buildLocalReviewerSpecs(params: {
+  readonly reviewers: readonly Reviewer[];
+  readonly settings: LoupeSettings;
+  readonly diff: Parameters<typeof produceLocalReview>[0]["diff"];
+  readonly workdir: string;
+  readonly conventionPaths: readonly string[];
+  readonly explicitDirs?: readonly string[];
+  readonly dirs?: readonly string[];
+  readonly harnessName: string;
+  readonly explicitHarness?: string;
+  readonly explicitModel?: string;
+  readonly model: string;
+  readonly explicitReasoning?: string;
+  readonly reasoning?: ReasoningEffort;
+  readonly explicitProfile?: string;
+  readonly profile: Profile;
+  readonly verify: boolean;
+  readonly verifyExplicit: boolean;
+  readonly agentic: boolean;
+  readonly agenticExplicit: boolean;
+  readonly explicitCacheRetention?: PromptCacheRetention;
+  readonly verifyCommand?: string;
+  readonly runCache: ReturnType<typeof createReviewRunCache>;
+  readonly logger: Logger;
+  readonly resolveOne: (
+    harnessName: string,
+  ) => Promise<{ harness: Harness; harnessEnv: Record<string, string> }>;
+  readonly produce?: typeof produceLocalReview;
+}): LocalSpec[] {
+  const produce = params.produce ?? produceLocalReview;
+  return params.reviewers.map((r) => {
+    const reviewerHarnessName =
+      params.explicitHarness ?? r.harness ?? params.harnessName;
+    const verify = params.verifyExplicit
+      ? params.verify
+      : (r.verify ?? params.settings.verify ?? true);
+    return {
+      label: r.name,
+      run: async () => {
+        const resolved = await resolveEnsembleAndVerifyHarnesses({
+          defaultHarnessName: reviewerHarnessName,
+          verify,
+          verifyHarnessName: r.verifyHarness ?? params.settings.verifyHarness,
+          ensembleModels:
+            params.explicitModel === undefined
+              ? (r.ensemble ?? params.settings.ensemble)
+              : undefined,
+          cacheRetentionOverride: params.explicitCacheRetention,
+          resolveOne: params.resolveOne,
+        });
+        return produce({
+          diff: params.diff,
+          harness: resolved.harness,
+          harnessEnv: resolved.harnessEnv,
+          workdir: params.workdir,
+          whipConfig: params.settings.whip,
+          conventionPaths: params.conventionPaths,
+          dirs: params.explicitDirs ?? r.dirs ?? params.dirs,
+          reviewerName: r.name,
+          guidance: r.guidance,
+          include: r.include,
+          exclude: r.exclude,
+          whenChanged: r.whenChanged,
+          agentic: params.agenticExplicit
+            ? params.agentic
+            : (r.agentic ?? true),
+          model: params.explicitModel ?? r.model ?? params.model,
+          reasoning: params.explicitReasoning
+            ? params.reasoning
+            : r.reasoning
+              ? parseReasoning(r.reasoning)
+              : params.reasoning,
+          profile: params.explicitProfile
+            ? params.profile
+            : (r.profile ?? params.profile),
+          verify,
+          verifyHarness: resolved.verifyHarness,
+          verifyHarnessEnv: resolved.verifyHarnessEnv,
+          verifyModel: r.verifyModel ?? params.settings.verifyModel,
+          verifyReasoning: r.verifyReasoning ?? params.settings.verifyReasoning,
+          verifyCommand: params.verifyCommand,
+          pathInstructions: r.pathInstructions,
+          precedentsText: r.precedentsText ?? params.settings.precedentsText,
+          hotspots: r.hotspots ?? params.settings.hotspots,
+          incidentMemoryText:
+            r.incidentMemoryText ?? params.settings.incidentMemoryText,
+          ensembleModels: resolved.ensembleModels,
+          skills: r.skills,
+          timezone: params.settings.timezone ?? "UTC",
+          maxTurns: r.maxTurns ?? params.settings.maxTurns,
+          maxComments: r.maxComments ?? params.settings.maxComments,
+          procedure: r.procedure ?? params.settings.procedure,
+          promptCache: r.promptCache ?? params.settings.promptCache,
+          cacheRetention:
+            params.explicitCacheRetention ??
+            r.cacheRetention ??
+            params.settings.cacheRetention,
+          runCache: params.runCache,
+          logger: params.logger,
+        });
+      },
+    };
+  });
 }
 
 export type LocalFindingEntry = Finding & {
@@ -488,6 +657,10 @@ program
     "don't send a prompt-cache key (for models that reject prompt_cache_key)",
   )
   .option(
+    "--cache-retention <tier>",
+    "prompt cache retention policy: none|short|long",
+  )
+  .option(
     "--prior-comments <policy>",
     "prior inline comments on re-review: resolve (default) | delete | keep",
   )
@@ -523,6 +696,7 @@ program
         skills?: string;
         verify: boolean;
         promptCache: boolean;
+        cacheRetention?: string;
         full: boolean;
         dryRun: boolean;
         priorComments?: string;
@@ -571,13 +745,11 @@ program
         const promptCache = promptCacheExplicit
           ? opts.promptCache
           : settings.promptCache;
+        const cacheRetention = parseCacheRetention(
+          opts.cacheRetention ?? settings.cacheRetention,
+        );
         const verify = verifyExplicit ? opts.verify : (settings.verify ?? true);
-        const explicitEnsemble = opts.ensemble
-          ? opts.ensemble
-              .split(",")
-              .map((m) => m.trim())
-              .filter(Boolean)
-          : undefined;
+        const explicitEnsemble = parseCliEnsemble(opts.ensemble);
         const ensembleModels =
           explicitEnsemble ??
           (opts.model === undefined ? settings.ensemble : undefined);
@@ -610,6 +782,8 @@ program
           verifyReasoning: settings.verifyReasoning,
           full: opts.full,
           promptCache,
+          cacheRetention,
+          cacheRetentionOverride: parseCacheRetention(opts.cacheRetention),
           ensembleModels,
           skills,
           timezone,
@@ -653,6 +827,7 @@ program
                   agenticExplicit,
                   promptCache: opts.promptCache,
                   promptCacheExplicit,
+                  cacheRetention: opts.cacheRetention,
                   explicitEnsemble,
                   skills,
                 },
@@ -665,6 +840,7 @@ program
                   maxTurns,
                   maxComments,
                   priorComments,
+                  cacheRetention,
                   ensembleModels,
                 },
               });
@@ -834,7 +1010,7 @@ program
   )
   .option(
     "--config <path>",
-    "reviewer-profiles config (.loupe.json); auto-detected in workdir if present",
+    "reviewer-profiles config (.loupe.json or .loupe/config.json); auto-detected in workdir if present",
   )
   .option("--reviewer <name>", "run only this named reviewer from config")
   .option(
@@ -865,6 +1041,10 @@ program
   )
   .option("--no-verify", "skip the second-opinion verification pass")
   .option(
+    "--cache-retention <tier>",
+    "prompt cache retention policy: none|short|long",
+  )
+  .option(
     "--no-agentic",
     "review one-shot from the diff only, instead of exploring the checkout with tools",
   )
@@ -893,6 +1073,7 @@ program
         profile?: string;
         verifyCommand?: string;
         verify: boolean;
+        cacheRetention?: string;
         agentic: boolean;
         format: string;
         failOn?: string;
@@ -914,9 +1095,7 @@ program
           ? createStderrLogger()
           : createRootLogger("loupe-local");
       try {
-        const autoConfig = join(opts.workdir, ".loupe.json");
-        const configPath =
-          opts.config ?? (existsSync(autoConfig) ? autoConfig : undefined);
+        const configPath = opts.config ?? resolveAutoConfigPath(opts.workdir);
         const settings = configPath ? loadSettings(configPath) : {};
 
         const harnessName = opts.harness ?? settings.harness ?? "whip";
@@ -930,6 +1109,9 @@ program
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
           : undefined;
+        const cacheRetention = parseCacheRetention(
+          opts.cacheRetention ?? settings.cacheRetention,
+        );
         const profile = parseProfile(
           opts.profile ?? settings.profile ?? "chill",
         );
@@ -975,25 +1157,21 @@ program
         });
         const resolvedHarnesses = new Map<
           string,
-          { harness: Harness; harnessEnv: Record<string, string> }
+          Promise<{ harness: Harness; harnessEnv: Record<string, string> }>
         >();
-        const getResolvedHarness = async (name: string) => {
+        const getResolvedHarness = (name: string) => {
           const cached = resolvedHarnesses.get(name);
           if (cached) return cached;
-          const resolved = await resolveHarness({
+          const pending = resolveHarness({
             harnessName: name,
             providers,
             whipConfig: settings.whip,
             logger,
           });
-          resolvedHarnesses.set(name, resolved);
-          return resolved;
+          resolvedHarnesses.set(name, pending);
+          return pending;
         };
 
-        type LocalSpec = {
-          readonly label: string;
-          readonly run: () => Promise<ProducedReview>;
-        };
         const runCache = createReviewRunCache();
         const specs: LocalSpec[] = [];
 
@@ -1007,74 +1185,38 @@ program
               );
             }
           }
-          for (const r of reviewers) {
-            const reviewerHarnessName =
-              opts.harness ?? r.harness ?? harnessName;
-            const verify = verifyExplicit
-              ? opts.verify
-              : (r.verify ?? settings.verify ?? true);
-            const resolved = await resolveEnsembleAndVerifyHarnesses({
-              defaultHarnessName: reviewerHarnessName,
-              verify,
-              verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
-              ensembleModels:
-                opts.model === undefined
-                  ? (r.ensemble ?? settings.ensemble)
-                  : undefined,
+          specs.push(
+            ...buildLocalReviewerSpecs({
+              reviewers,
+              settings,
+              diff,
+              workdir: opts.workdir,
+              conventionPaths,
+              explicitDirs,
+              dirs,
+              harnessName,
+              explicitHarness: opts.harness,
+              explicitModel: opts.model,
+              model,
+              explicitReasoning: opts.reasoning,
+              reasoning,
+              explicitProfile: opts.profile,
+              profile,
+              verify: opts.verify,
+              verifyExplicit,
+              agentic: opts.agentic,
+              agenticExplicit,
+              explicitCacheRetention: parseCacheRetention(opts.cacheRetention),
+              verifyCommand: opts.verifyCommand,
+              runCache,
+              logger,
               resolveOne: getResolvedHarness,
-            });
-            specs.push({
-              label: r.name,
-              run: () =>
-                produceLocalReview({
-                  diff,
-                  harness: resolved.harness,
-                  harnessEnv: resolved.harnessEnv,
-                  workdir: opts.workdir,
-                  whipConfig: settings.whip,
-                  conventionPaths,
-                  dirs: explicitDirs ?? r.dirs ?? dirs,
-                  reviewerName: r.name,
-                  guidance: r.guidance,
-                  include: r.include,
-                  exclude: r.exclude,
-                  whenChanged: r.whenChanged,
-                  agentic: agenticExplicit ? opts.agentic : (r.agentic ?? true),
-                  model: opts.model ?? r.model ?? model,
-                  reasoning: opts.reasoning
-                    ? reasoning
-                    : r.reasoning
-                      ? parseReasoning(r.reasoning)
-                      : reasoning,
-                  profile: opts.profile ? profile : (r.profile ?? profile),
-                  verify,
-                  verifyHarness: resolved.verifyHarness,
-                  verifyHarnessEnv: resolved.verifyHarnessEnv,
-                  verifyModel: r.verifyModel ?? settings.verifyModel,
-                  verifyReasoning:
-                    r.verifyReasoning ?? settings.verifyReasoning,
-                  verifyCommand: opts.verifyCommand,
-                  pathInstructions: r.pathInstructions,
-                  precedentsText: r.precedentsText ?? settings.precedentsText,
-                  hotspots: r.hotspots ?? settings.hotspots,
-                  incidentMemoryText:
-                    r.incidentMemoryText ?? settings.incidentMemoryText,
-                  ensembleModels: resolved.ensembleModels,
-                  skills: r.skills,
-                  timezone: settings.timezone ?? "UTC",
-                  maxTurns: r.maxTurns ?? settings.maxTurns,
-                  maxComments: r.maxComments ?? settings.maxComments,
-                  procedure: r.procedure ?? settings.procedure,
-                  promptCache: r.promptCache ?? settings.promptCache,
-                  runCache,
-                  logger,
-                }),
-            });
-          }
+            }),
+          );
         } else {
           if (opts.reviewer) {
             throw new Error(
-              `No .loupe.json found for --reviewer "${opts.reviewer}". Pass --config <path>.`,
+              `No .loupe.json or .loupe/config.json found for --reviewer "${opts.reviewer}". Pass --config <path>.`,
             );
           }
           const { harness, harnessEnv } = await getResolvedHarness(harnessName);
@@ -1100,6 +1242,8 @@ program
                 precedentsText: settings.precedentsText,
                 hotspots: settings.hotspots,
                 incidentMemoryText: settings.incidentMemoryText,
+                promptCache: settings.promptCache,
+                cacheRetention,
                 runCache,
                 logger,
               }),
@@ -1486,7 +1630,12 @@ program
             ...(opts.label ? { label: opts.label } : {}),
           });
         } else {
-          const settings = opts.config ? loadSettings(opts.config) : {};
+          const resolvedConfigPath = opts.config
+            ? resolveEvalConfigPath(opts.config, opts.repoDir)
+            : undefined;
+          const settings = resolvedConfigPath
+            ? loadSettings(resolvedConfigPath)
+            : {};
           const harnessName = opts.harness ?? settings.harness ?? "whip";
           const providers = resolveProviders(opts.providers, {
             env: opts.infisicalEnv,
@@ -1543,7 +1692,7 @@ program
             verifyModel: verifyModelOverride,
             verifyReasoning: verifyReasoningOverride,
             reviewerFilter: opts.reviewer,
-            configPath: opts.config,
+            configPath: resolvedConfigPath,
             profile: opts.profile ? parseProfile(opts.profile) : undefined,
             agentic: agenticOverride,
             maxTurns: opts.maxTurns,
@@ -1620,11 +1769,15 @@ program
   .option("--severity <level>", "minimum severity to fix: blocker|warning|nit")
   .option(
     "--config <path>",
-    "optional .loupe.json for default harness/model/whip",
+    "optional .loupe.json or .loupe/config.json for default harness/model/whip",
   )
   .option("-H, --harness <name>", "agent CLI to fix with (default whip)")
   .option("-m, --model <name>", "model id for the fix harness")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
+  .option(
+    "--cache-retention <tier>",
+    "prompt cache retention policy: none|short|long",
+  )
   .option("--max-turns <n>", "cap the fixer tool loop (default 20)", (v) =>
     parsePositiveInt("--max-turns", v),
   )
@@ -1650,6 +1803,7 @@ program
         harness?: string;
         model?: string;
         reasoning?: string;
+        cacheRetention?: string;
         maxTurns?: number;
         timeoutMs?: number;
         format: string;
@@ -1726,9 +1880,7 @@ program
           );
         }
 
-        const autoConfig = join(opts.workdir, ".loupe.json");
-        const configPath =
-          opts.config ?? (existsSync(autoConfig) ? autoConfig : undefined);
+        const configPath = opts.config ?? resolveAutoConfigPath(opts.workdir);
         const settings = configPath ? loadSettings(configPath) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
@@ -1741,6 +1893,9 @@ program
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
           : undefined;
+        const cacheRetention = parseCacheRetention(
+          opts.cacheRetention ?? settings.cacheRetention,
+        );
 
         const providers = resolveProviders(opts.providers, {
           env: opts.infisicalEnv,
@@ -1761,6 +1916,8 @@ program
           whipConfig: settings.whip,
           model,
           reasoning,
+          promptCache: settings.promptCache,
+          cacheRetention,
           verifyCommand: opts.verifyCommand,
           apply: opts.apply,
           maxTurns: opts.maxTurns,

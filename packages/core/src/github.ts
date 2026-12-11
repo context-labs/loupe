@@ -25,6 +25,22 @@ import {
   findingFingerprintMarker,
   parseFindingFingerprint,
 } from "./fingerprint";
+import {
+  getSelfLogin,
+  getStrictSelfLogin,
+  isBotLogin,
+  isExactActor,
+  isSameActor,
+  type PullRef,
+} from "./github-actor";
+export {
+  getSelfLogin,
+  getStrictSelfLogin,
+  isBotLogin,
+  isExactActor,
+  isSameActor,
+  type PullRef,
+} from "./github-actor";
 import { stripDiffPrefix } from "./local";
 import {
   enrichMarkdownCitations,
@@ -34,7 +50,9 @@ import {
   stripLoupeDrawers,
   type AggregatePromptFinding,
 } from "./markdown-enrich";
+import { neutralizeMarkers } from "./parse";
 import { resolveWithin } from "./paths";
+import { listLoupeThreadsWithMeta, type LoupeThread } from "./threads";
 import {
   anchorLabel,
   severityRank,
@@ -46,12 +64,6 @@ import {
   type ReviewOutput,
   type Severity,
 } from "./types";
-
-export type PullRef = {
-  readonly owner: string;
-  readonly repo: string;
-  readonly pull_number: number;
-};
 
 // Cap every paginated fetch. A fork PR can inflate files/comments/reviews
 // without limit, turning each run into a self-DoS (GitHub API + inference-token
@@ -67,6 +79,47 @@ function capPages<T>(): (response: { data: T[] }, done: () => void) => T[] {
     if (++pages >= MAX_PAGES) done();
     return response.data;
   };
+}
+
+/**
+ * Paginate a REST list endpoint capped at MAX_PAGES while reporting whether
+ * pagination hit its cap (truncated). Used by fail-closed security gates.
+ */
+async function paginateWithTruncation<T>(
+  octokit: Octokit,
+  method: unknown,
+  params: Record<string, unknown>,
+): Promise<{ readonly items: readonly T[]; readonly truncated: boolean }> {
+  let pages = 0;
+  let truncated = false;
+  const perPage =
+    typeof params["per_page"] === "number" && params["per_page"] > 0
+      ? params["per_page"]
+      : 100;
+  const items = (await octokit.paginate(
+    method as never,
+    params as never,
+    (
+      response: { data: T[]; headers?: { link?: string } },
+      done: () => void,
+    ) => {
+      pages += 1;
+      if (pages >= MAX_PAGES) {
+        const link = response.headers?.link;
+        const hasNext =
+          typeof link === "string"
+            ? link.includes('rel="next"')
+            : response.data.length >= perPage;
+        if (hasNext) truncated = true;
+        done();
+      }
+      return response.data;
+    },
+  )) as readonly T[];
+  if (!truncated && items.length >= MAX_PAGES * perPage) {
+    truncated = true;
+  }
+  return { items, truncated };
 }
 
 export type PullContext = {
@@ -223,29 +276,6 @@ export async function checkPrOpen(
   if (pr.merged) return { open: false, reason: "merged" };
   if (pr.state === "closed") return { open: false, reason: "closed" };
   return { open: true };
-}
-
-/** Login the workflow token posts as when `GET /user` is unavailable to it. */
-const ACTIONS_BOT_LOGIN = "github-actions[bot]";
-const selfLogins = new WeakMap<Octokit, Promise<string>>();
-
-/**
- * The login loupe's own comments and reviews carry. A PAT or app user token
- * answers `GET /user`; the default Actions token cannot, and posts as
- * github-actions[bot]. Marker text alone is not proof of authorship: a human
- * quoting loupe output carries the marker too, so every "is this mine" check
- * pairs the marker with this login.
- */
-export function getSelfLogin(octokit: Octokit): Promise<string> {
-  let cached = selfLogins.get(octokit);
-  if (!cached) {
-    cached = octokit.users
-      .getAuthenticated()
-      .then((r) => r.data.login)
-      .catch(() => ACTIONS_BOT_LOGIN);
-    selfLogins.set(octokit, cached);
-  }
-  return cached;
 }
 
 /**
@@ -767,12 +797,52 @@ function markerPrefix(reviewerName: string | undefined): string {
   return `<!-- loupe:${reviewerName ?? "default"} `;
 }
 
-/** Parse only inline-finding markers, never summary markers. */
+/** Distinct review-body provenance marker that never matches `markerPrefix` / `getLastReviewed`. */
+export function makeReviewMarker(
+  reviewerName: string | undefined,
+  sha: string,
+): string {
+  return `<!-- loupe:review:${reviewerName ?? "default"} sha=${sha} -->`;
+}
+
+/** Parse a review body that consists strictly of a single Loupe HTML marker (new `loupe:review:` or legacy `loupe:<reviewer>`). */
+export function parseLoupeReviewMarker(
+  body: string | null | undefined,
+): { readonly reviewer: string; readonly sha: string } | undefined {
+  if (!body) return undefined;
+  const trimmed = body.trim();
+  if (!trimmed) return undefined;
+  const reviewMatch =
+    /^<!-- loupe:review:([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(trimmed);
+  if (reviewMatch?.[1] && reviewMatch[2]) {
+    return { reviewer: reviewMatch[1], sha: reviewMatch[2] };
+  }
+  const legacyMatch =
+    /^<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(
+      trimmed,
+    );
+  const reviewer = legacyMatch?.[1];
+  const sha = legacyMatch?.[2];
+  return reviewer && sha ? { reviewer, sha } : undefined;
+}
+
+const BLOCKER_UPGRADE_REVIEW_MARKER = "<!-- loupe:blocker-upgrade -->";
+
+function isLoupeReviewMarkerBody(trimmed: string): boolean {
+  return (
+    trimmed === BLOCKER_UPGRADE_REVIEW_MARKER ||
+    Boolean(parseLoupeReviewMarker(trimmed))
+  );
+}
+
+/** Parse only inline-finding markers, never summary or review-body markers. */
 function parseFindingMarker(
   body: string,
 ): { reviewer: string; sha: string } | undefined {
   const match =
-    /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/.exec(body);
+    /<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/.exec(
+      body,
+    );
   const reviewer = match?.[1];
   const sha = match?.[2];
   return reviewer && sha ? { reviewer, sha } : undefined;
@@ -988,31 +1058,6 @@ async function loadAllThreadComments(
   return { comments: all, truncated: after !== null };
 }
 
-function stripBotSuffix(login: string): string {
-  return login.toLowerCase().replace(/\[bot\]$/, "");
-}
-
-/** True when `login` identifies the same actor as `self` (accounting for GraphQL omitting `[bot]`). */
-export function isSameActor(
-  login: string | null | undefined,
-  self: string,
-): boolean {
-  if (!login) return false;
-  if (login.toLowerCase() === self.toLowerCase()) return true;
-  const loginIsBot = /\[bot\]$/i.test(login);
-  const selfIsBot = /\[bot\]$/i.test(self);
-  if (loginIsBot !== selfIsBot) {
-    return stripBotSuffix(login) === stripBotSuffix(self);
-  }
-  return false;
-}
-
-/** True when a login belongs to a GitHub App / Actions bot rather than a human user. */
-export function isBotLogin(login: string): boolean {
-  const lower = login.toLowerCase();
-  return lower.endsWith("[bot]") || lower === "github-actions";
-}
-
 /**
  * True when a review thread's `resolvedBy.login` represents an attributable
  * human reviewer (not null/missing, not loupe's own token `self`, and not
@@ -1205,24 +1250,24 @@ function parseRootSeverityAndTitle(body: string): {
       "\n",
     )
     .trim();
-  const sevMap: Record<string, Severity> = {
-    blocker: "blocker",
-    warning: "warning",
-    nit: "nit",
-  };
-  const emojiMap: Record<string, Severity> = {
-    "🔴": "blocker",
-    "🟡": "warning",
-    "🔵": "nit",
-  };
+  const sevMap = new Map<string, Severity>([
+    ["blocker", "blocker"],
+    ["warning", "warning"],
+    ["nit", "nit"],
+  ]);
+  const emojiMap = new Map<string, Severity>([
+    ["🔴", "blocker"],
+    ["🟡", "warning"],
+    ["🔵", "nit"],
+  ]);
   const titled =
     /^\s*####\s+(?:(🔴|🟡|🔵)\s+)?([^\r\n]+)\r?\n<sub>\*\*([a-z]+)\*\*/i.exec(
       cleaned,
     );
   if (titled) {
     const severity =
-      sevMap[titled[3]?.toLowerCase() ?? ""] ??
-      (titled[1] ? emojiMap[titled[1]] : undefined);
+      sevMap.get(titled[3]?.toLowerCase() ?? "") ??
+      (titled[1] ? emojiMap.get(titled[1]) : undefined);
     const title = titled[2]?.trim() || undefined;
     return {
       ...(severity ? { severity } : {}),
@@ -1232,8 +1277,8 @@ function parseRootSeverityAndTitle(body: string): {
   const untitled = /^\s*(?:(🔴|🟡|🔵)\s*)?\*\*([a-z]+)\*\*/i.exec(cleaned);
   if (untitled) {
     const severity =
-      sevMap[untitled[2]?.toLowerCase() ?? ""] ??
-      (untitled[1] ? emojiMap[untitled[1]] : undefined);
+      sevMap.get(untitled[2]?.toLowerCase() ?? "") ??
+      (untitled[1] ? emojiMap.get(untitled[1]) : undefined);
     return severity ? { severity } : {};
   }
   return {};
@@ -1565,15 +1610,31 @@ export async function submitRequestChangesReview(
   headSha: string,
   body: string,
   logger: Logger,
+  onReviewCreated?: (reviewId: number) => void,
 ): Promise<boolean> {
+  const trimmed = body.trim();
+  const hasMarker =
+    isLoupeReviewMarkerBody(trimmed) ||
+    Boolean(parseFindingMarker(trimmed)) ||
+    /<!-- loupe:review:[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/.test(trimmed);
+  const stampedBody = trimmed
+    ? hasMarker
+      ? body
+      : `${trimmed}\n\n${makeReviewMarker(undefined, headSha)}`
+    : makeReviewMarker(undefined, headSha);
   try {
-    await octokit.pulls.createReview({
+    const created = await octokit.pulls.createReview({
       ...ref,
       commit_id: headSha,
-      body,
+      body: stampedBody,
       event: "REQUEST_CHANGES",
       comments: [],
     });
+    const reviewId = (created as { data?: { id?: unknown } } | undefined)?.data
+      ?.id;
+    if (typeof reviewId === "number") {
+      onReviewCreated?.(reviewId);
+    }
     return true;
   } catch (err) {
     if (!isOwnPullRequestRejection(err)) throw err;
@@ -3068,7 +3129,14 @@ function findingLead(body: string): string {
 
 /** Extract a crisp 1-line takeaway from a reviewer summary for the overview table. */
 export function summaryTakeaway(summary: string): string | undefined {
-  const withoutCode = summary.replace(/```[\s\S]*?```/g, " ");
+  let withoutCode = summary.replace(/```[\s\S]*?```/g, " ");
+  const innerDetailsRe =
+    /<details\b[^>]*>(?:(?!<details\b)[\s\S])*?<\/details>/gi;
+  for (let i = 0; i < 8; i++) {
+    const next = withoutCode.replace(innerDetailsRe, " ");
+    if (next === withoutCode) break;
+    withoutCode = next;
+  }
   const firstLine = withoutCode
     .split(/\r?\n/)
     .map((line) => line.replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s+)/, "").trim())
@@ -3195,8 +3263,14 @@ function formatLocationLink(
   fullLabel: string,
   url: string,
 ): string {
-  const safeTitle = escapeTableCell(fullLabel).replace(/"/g, "&quot;");
-  const safeDisplay = escapeTableCell(displayLabel).replace(/\]/g, "\\]");
+  const safeTitle = escapeTableCell(neutralizeMarkers(fullLabel)).replace(
+    /"/g,
+    "&quot;",
+  );
+  const safeDisplay = escapeTableCell(neutralizeMarkers(displayLabel)).replace(
+    /\]/g,
+    "\\]",
+  );
   return `[\`${safeDisplay}\`](${url} "${safeTitle}")`;
 }
 
@@ -3276,6 +3350,7 @@ export type CombinedSummaryRow = {
   readonly resolvedCount?: number;
   readonly batchableSuggestions?: number;
   readonly blockers?: number;
+  readonly unanchoredBlockers?: number;
   readonly warnings?: number;
   readonly nits?: number;
   readonly failed?: boolean;
@@ -3324,6 +3399,7 @@ const summaryRowSchema = z.object({
   resolvedCount: z.number().int().nonnegative().optional(),
   batchableSuggestions: z.number().int().nonnegative().optional(),
   blockers: z.number().int().nonnegative().optional(),
+  unanchoredBlockers: z.number().int().nonnegative().optional(),
   warnings: z.number().int().nonnegative().optional(),
   nits: z.number().int().nonnegative().optional(),
   failed: z.boolean().optional(),
@@ -3342,6 +3418,175 @@ const summaryRowSchema = z.object({
 const MAX_PERSISTED_FINDINGS_PER_ROW = 25;
 const MAX_COMBINED_COMMENT_CHARS = 62_000;
 const FULL_SHA_HEX_RE = /^[0-9a-f]{40}$/i;
+
+const DELTA_RUN_MARKER = "<!-- loupe:delta -->";
+const MAX_PERSISTED_REVIEW_IDS = 50;
+
+const persistedReviewerStateSchema = z.object({
+  b: z.number().int().nonnegative(),
+  u: z.number().int().nonnegative(),
+  f: z.literal(1).optional(),
+  d: z.literal(1).optional(),
+  s: z.literal(1).optional(),
+  r: z.literal(1).optional(),
+});
+
+const persistedSummaryStateSchema = z.object({
+  v: z.literal(1),
+  reviewers: z.record(z.string(), persistedReviewerStateSchema),
+  reviewIds: z.array(z.number().int().positive()).optional(),
+});
+
+export type PersistedReviewerState = z.infer<
+  typeof persistedReviewerStateSchema
+>;
+export type PersistedSummaryState = z.infer<typeof persistedSummaryStateSchema>;
+
+export function encodeSummaryState(state: PersistedSummaryState): string {
+  const json = JSON.stringify(state).replace(/-->/g, "--\\u003e");
+  return `<!-- loupe:state:${json} -->`;
+}
+
+export type ParsedSummaryState =
+  | { readonly found: false }
+  | { readonly found: true; readonly valid: false }
+  | {
+      readonly found: true;
+      readonly valid: true;
+      readonly state: PersistedSummaryState;
+    };
+
+export function parseSummaryState(body: string): ParsedSummaryState {
+  const prefix = "<!-- loupe:state:";
+  const idx = body.lastIndexOf(prefix);
+  if (idx < 0) return { found: false };
+  const end = body.indexOf(" -->", idx + prefix.length);
+  if (end < 0) return { found: true, valid: false };
+  const raw = body.slice(idx + prefix.length, end).trim();
+  try {
+    const parsed = persistedSummaryStateSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) return { found: true, valid: false };
+    return { found: true, valid: true, state: parsed.data };
+  } catch {
+    return { found: true, valid: false };
+  }
+}
+
+function mergePersistedReviewIds(
+  priorIds: readonly number[],
+  nextIds: readonly number[],
+): number[] {
+  const seen = new Set<number>();
+  const merged: number[] = [];
+  for (const id of [...priorIds, ...nextIds]) {
+    if (
+      typeof id === "number" &&
+      Number.isInteger(id) &&
+      id > 0 &&
+      !seen.has(id)
+    ) {
+      seen.add(id);
+      merged.push(id);
+    }
+  }
+  return merged.length > MAX_PERSISTED_REVIEW_IDS
+    ? merged.slice(-MAX_PERSISTED_REVIEW_IDS)
+    : merged;
+}
+
+function rowToPersistedReviewerState(
+  row: CombinedSummaryRow,
+  content: string,
+): PersistedReviewerState {
+  const counts = rowCounts(row);
+  let u = row.unanchoredBlockers;
+  if (u === undefined) {
+    if (counts.blockers > 0) {
+      if (hasUnanchoredBlockerMarkup(content)) {
+        u = counts.blockers;
+      } else {
+        const anchored = (row.findings ?? []).filter(
+          (f) => f.severity === "blocker" && Boolean(f.url),
+        ).length;
+        u = Math.max(0, counts.blockers - anchored);
+      }
+    } else {
+      u = hasUnanchoredBlockerMarkup(content) ? 1 : 0;
+    }
+  }
+  return {
+    b: Math.max(counts.blockers, u),
+    u,
+    ...(counts.failed ? { f: 1 as const } : {}),
+    ...(counts.degraded ? { d: 1 as const } : {}),
+    ...(counts.skipped ? { s: 1 as const } : {}),
+    ...(counts.running ? { r: 1 as const } : {}),
+  };
+}
+
+function isPersistedReviewerBlocking(state: PersistedReviewerState): boolean {
+  return (
+    state.b > 0 ||
+    state.u > 0 ||
+    state.f === 1 ||
+    state.d === 1 ||
+    state.s === 1 ||
+    state.r === 1
+  );
+}
+
+function extractPriorUnanchoredBlockers(
+  content: string,
+  priorState?: PersistedReviewerState,
+): number {
+  const fromState = priorState?.u ?? 0;
+  const row = parseSummaryRow(content);
+  if (row) {
+    if (row.unanchoredBlockers !== undefined) {
+      return Math.max(row.unanchoredBlockers, fromState);
+    }
+    const counts = rowCounts(row);
+    if (counts.blockers > 0) {
+      if (hasUnanchoredBlockerMarkup(content)) {
+        return Math.max(counts.blockers, fromState);
+      }
+      const anchored = (row.findings ?? []).filter(
+        (f) => f.severity === "blocker" && Boolean(f.url),
+      ).length;
+      const missing = Math.max(0, counts.blockers - anchored);
+      // Legacy rows without `unanchoredBlockers` may omit findings or hide concerns:
+      // if anchored URLs do not cover all blockers, preserve at least the gap.
+      return Math.max(missing, fromState);
+    }
+    return Math.max(hasUnanchoredBlockerMarkup(content) ? 1 : 0, fromState);
+  }
+  return Math.max(hasUnanchoredBlockerMarkup(content) ? 1 : 0, fromState);
+}
+
+function injectCarriedUnanchoredIntoSection(
+  content: string,
+  carriedUnanchored: number,
+): string {
+  if (carriedUnanchored <= 0) return content;
+  const row = parseSummaryRow(content);
+  if (!row) return content;
+  const currentUnanchored = row.unanchoredBlockers ?? 0;
+  if (currentUnanchored >= carriedUnanchored) return content;
+  const updatedRow: CombinedSummaryRow = {
+    ...row,
+    unanchoredBlockers: carriedUnanchored,
+  };
+  const re = /<!-- loupe:row:\{[^\n]*?\} -->/g;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(content)) !== null) {
+    lastMatch = match;
+  }
+  if (!lastMatch) return content;
+  const start = lastMatch.index;
+  const end = start + lastMatch[0].length;
+  return `${content.slice(0, start)}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
+}
 
 /** Encode overview-table row metadata inside a hidden HTML comment. */
 export function encodeSummaryRow(row: CombinedSummaryRow): string {
@@ -3631,7 +3876,7 @@ function renderTriageCockpit(
         (f.sha && ref ? blobLineUrl(ref, f.sha, f.path, f.line) : f.url));
     const locCell = locUrl
       ? formatLocationLink(locLabel, fullLabel, locUrl)
-      : `\`${escapeTableCell(locLabel)}\``;
+      : `\`${escapeTableCell(neutralizeMarkers(locLabel))}\``;
 
     const cleanTitle = escapeTableCell(f.title);
     const titleLink = f.url ? `[${cleanTitle}](${f.url})` : cleanTitle;
@@ -4301,8 +4546,14 @@ type RenderReviewBodyInput = {
   readonly inline: readonly Finding[];
   readonly inlineUrls: ReadonlyMap<Finding, string>;
   readonly overflow: readonly Finding[];
+  readonly uncertain?: readonly Finding[];
+  readonly commentCap?: number;
   readonly dropped: readonly Note[];
   readonly demotedBy422?: readonly Finding[];
+  /** Unanchored blockers carried forward from a prior summary on delta runs. */
+  readonly carriedUnanchoredBlockers?: number;
+  /** Protected state marker appended in the standalone footer (survives 65k cap). */
+  readonly standaloneStateMarker?: string;
   readonly diagnostics: ReviewDiagnostics | undefined;
   readonly degraded: boolean;
   readonly headSha: string;
@@ -4315,6 +4566,17 @@ type RenderReviewBodyInput = {
   /** True when rendered for the multi-reviewer combined summary comment. */
   readonly combined: boolean;
 };
+
+function formatDrawerModelSuffix(f: Finding): string {
+  const models =
+    f.consensus && f.consensus.agreedModels.length > 0
+      ? formatModelList(f.consensus.agreedModels)
+      : f.model
+        ? [formatModelDisplay(f.model)].filter(Boolean)
+        : [];
+  if (models.length === 0) return "";
+  return ` (${models.map((m) => `\`${m}\``).join(", ")})`;
+}
 
 /** Escape raw HTML `<details>`/`<summary>` tags outside code spans/fences so model text cannot break out of a wrapper drawer. */
 function escapeDetailsMarkup(markdown: string): string {
@@ -4338,8 +4600,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     inline,
     inlineUrls,
     overflow,
+    uncertain = [],
+    commentCap,
     dropped,
     demotedBy422 = [],
+    carriedUnanchoredBlockers = 0,
+    standaloneStateMarker,
     diagnostics,
     degraded,
     headSha,
@@ -4355,6 +4621,16 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const commitLink = `[\`${shortSha}\`](${commitUrl})`;
   const checked = review.checked ?? [];
   const counts = countSeverities(inline, review, overflow, demotedBy422);
+  const currentUnanchoredBlockers = [
+    ...overflow,
+    ...review.concerns,
+    ...demotedBy422,
+  ].filter((item) => item.severity === "blocker").length;
+  const unanchoredBlockers =
+    currentUnanchoredBlockers + Math.max(0, carriedUnanchoredBlockers);
+  const isDeltaRun =
+    diagnostics !== undefined && diagnostics.incremental !== "full";
+  const deltaMarker = isDeltaRun ? DELTA_RUN_MARKER : "";
   const filteredCleanSummary =
     counts.blockers + counts.warnings + counts.nits === 0 &&
     dropped.length === 0
@@ -4418,6 +4694,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     combined &&
     inline.length === 0 &&
     overflow.length === 0 &&
+    uncertain.length === 0 &&
     review.concerns.length === 0 &&
     dropped.length === 0 &&
     !degraded &&
@@ -4455,6 +4732,9 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
       : {}),
     ...(batchableSuggestions > 0 ? { batchableSuggestions } : {}),
     blockers: counts.blockers,
+    ...(counts.blockers > 0 || unanchoredBlockers > 0
+      ? { unanchoredBlockers }
+      : {}),
     warnings: counts.warnings,
     nits: counts.nits,
     ...(degraded ? { degraded: true } : {}),
@@ -4499,7 +4779,9 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
       );
     }
     inner.push(renderCompactMetaLine(diagnostics, commitLink));
-    inner.push(`${rowMarker}\n${summaryTag}`);
+    inner.push(
+      [rowMarker, ...(deltaMarker ? [deltaMarker] : []), summaryTag].join("\n"),
+    );
     return inner.join("\n\n");
   }
 
@@ -4575,6 +4857,44 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         : review.summary.trim();
     parts.push(summaryText);
   }
+  const renderFindingDrawer = (
+    heading: string,
+    items: readonly Finding[],
+  ): string => {
+    const rawItems = items
+      .map((f) => {
+        const safePath = neutralizeMarkers(f.path);
+        const safeBody = escapeDetailsMarkup(neutralizeMarkers(f.body));
+        const itemText = `- \`${safePath}:${f.line}\` [${f.severity}]${formatDrawerModelSuffix(f)} ${safeBody}`;
+        return knownPaths.length > 0
+          ? enrichMarkdownCitations(itemText, {
+              owner: ref.owner,
+              repo: ref.repo,
+              headSha,
+              knownPaths,
+            }).markdown
+          : itemText;
+      })
+      .join("\n");
+    return `<details><summary>${heading}</summary>\n\n${rawItems}\n\n</details>`;
+  };
+  if (uncertain.length > 0) {
+    parts.push(
+      renderFindingDrawer(
+        "Lower-confidence findings (raised by a minority of models)",
+        uncertain,
+      ),
+    );
+  }
+  if (overflow.length > 0) {
+    const cap = commentCap ?? 10;
+    parts.push(
+      renderFindingDrawer(
+        `Additional findings (ranked below the ${cap}-comment cap)`,
+        overflow,
+      ),
+    );
+  }
 
   // Render PR-level concerns as native GitHub Alerts matching severity.
   if (review.concerns.length > 0) {
@@ -4626,10 +4946,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
             blobLineUrl(ref, headSha, f.path, f.line),
           );
           const unanchored = f.line === undefined ? " _unanchored_" : "";
-          const noteTitle = f.title ? ` · **${f.title}**` : "";
+          const noteTitle = f.title
+            ? ` · **${neutralizeMarkers(f.title)}**`
+            : "";
           const noteModelLabel = f.model ? formatModelDisplay(f.model) : "";
           const noteModel = noteModelLabel ? ` · \`${noteModelLabel}\`` : "";
-          return `${SEV_EMOJI[f.severity]} **${SEV_LABEL[f.severity]}** · ${link}${unanchored}${noteTitle}${noteModel}\n\n${f.body.trim()}`;
+          return `${SEV_EMOJI[f.severity]} **${SEV_LABEL[f.severity]}** · ${link}${unanchored}${noteTitle}${noteModel}\n\n${escapeDetailsMarkup(neutralizeMarkers(f.body.trim()))}`;
         })
         .join("\n\n---\n\n")}\n\n</details>`,
     );
@@ -4660,7 +4982,9 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   }
   if (combined) {
     parts.push(`<sub>Commit: ${commitLink}</sub>`);
-    parts.push(`${rowMarker}\n${summaryTag}`);
+    parts.push(
+      [rowMarker, ...(deltaMarker ? [deltaMarker] : []), summaryTag].join("\n"),
+    );
     return parts.join("\n\n");
   }
 
@@ -4669,7 +4993,13 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const actionHint = hasFindings
     ? "Use <kbd>@loupe fix</kbd> to address open findings, or mention <kbd>@loupe</kbd> to ask about this PR."
     : "Mention <kbd>@loupe</kbd> to ask about this PR, or <kbd>@loupe review</kbd> to re-run.";
-  const standaloneFooter = `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${summaryTag}`;
+  const protectedMarkers = [
+    rowMarker,
+    ...(deltaMarker ? [deltaMarker] : []),
+    ...(standaloneStateMarker ? [standaloneStateMarker] : []),
+    summaryTag,
+  ].join("\n");
+  const standaloneFooter = `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${protectedMarkers}`;
 
   const joinStandalone = (bodyParts: readonly string[]): string =>
     [...bodyParts, standaloneFooter].join("\n\n");
@@ -4692,7 +5022,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     if (candidate.length <= MAX_STANDALONE_SUMMARY_CHARS) return candidate;
   }
 
-  // Final marker-safe truncation preserving the footer and summaryTag.
+  // Final marker-safe truncation preserving the footer, state marker, and summaryTag.
   const trimNote = "\n\n_(summary trimmed to fit GitHub comment limit)_";
   const bodyOnly = bodyParts.join("\n\n");
   const footerBlock = `\n\n${standaloneFooter}`;
@@ -4703,9 +5033,16 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   if (maxBody > 0) {
     return `${bodyOnly.slice(0, maxBody).trimEnd()}${trimNote}${footerBlock}`;
   }
-  return `${parts[0] ?? `## 🔍 ${title}`}\n\n${summaryTag}`.slice(
-    -MAX_STANDALONE_SUMMARY_CHARS,
+  const minimalFooter = [
+    ...(standaloneStateMarker ? [standaloneStateMarker] : []),
+    summaryTag,
+  ].join("\n");
+  const maxHead = Math.max(
+    0,
+    MAX_STANDALONE_SUMMARY_CHARS - minimalFooter.length - 2,
   );
+  const head = (parts[0] ?? `## 🔍 ${title}`).slice(0, maxHead);
+  return head ? `${head}\n\n${minimalFooter}` : minimalFooter;
 }
 
 /**
@@ -4768,6 +5105,9 @@ export type PostReviewPublishMeta = {
   readonly requestedChanges: boolean;
   readonly effectiveInline?: readonly Finding[];
   readonly effectiveDropped?: readonly Note[];
+  readonly demotedBy422?: readonly Finding[];
+  /** Numeric GitHub review IDs created with `event: "REQUEST_CHANGES"` in this publish. */
+  readonly createdRequestChangesReviewIds?: readonly number[];
 };
 
 /**
@@ -4798,6 +5138,10 @@ export type PostReviewOptions = {
   readonly fileCount: number;
   /** Findings demoted by the comment cap: counted in tallies, listed collapsed. */
   readonly overflow?: readonly Finding[];
+  /** Ensemble minority findings listed in a collapsed drawer without inflating tallies. */
+  readonly uncertain?: readonly Finding[];
+  /** Inline comment cap used to label the collapsed overflow drawer. */
+  readonly commentCap?: number;
   /** What to do with prior inline comments (default resolve). */
   readonly priorComments?: PriorComments;
   /** Run diagnostics for the summary; omitted = not rendered. */
@@ -4831,15 +5175,18 @@ function priorReviewerSection(
   reviewer: string,
 ): string | undefined {
   const escaped = reviewer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const startMarker = `<!-- loupe:section:${reviewer}:start -->`;
-  const endMarker = `<!-- loupe:section:${reviewer}:end -->`;
-  const markedStart = priorBody.indexOf(startMarker);
-  if (markedStart >= 0) {
-    const markedEnd = priorBody.indexOf(endMarker, markedStart);
-    if (markedEnd >= 0) {
-      const extracted = priorBody
-        .slice(markedStart + startMarker.length + 1, markedEnd)
-        .trim();
+  const startRe = new RegExp(
+    `^<!-- loupe:section:${escaped}:start -->\\r?$`,
+    "m",
+  );
+  const endRe = new RegExp(`^<!-- loupe:section:${escaped}:end -->\\r?$`, "gm");
+  const startMatch = startRe.exec(priorBody);
+  if (startMatch) {
+    const contentStart = startMatch.index + startMatch[0].length;
+    endRe.lastIndex = contentStart;
+    const endMatch = endRe.exec(priorBody);
+    if (endMatch) {
+      const extracted = priorBody.slice(contentStart, endMatch.index).trim();
       return isNoUpdateStub(extracted) ? undefined : extracted;
     }
   }
@@ -4908,27 +5255,111 @@ function markUnchangedSection(priorSection: string): string {
 function preserveSkippedSummarySections(
   body: string,
   priorBody?: string,
+  ref?: PullRef,
 ): string {
   if (!priorBody) return body;
 
-  // New combined summaries have explicit structural boundaries. Replace only
-  // the content inside a skipped reviewer's own pair and retain the new pair.
-  const marked = body.replace(
+  const priorStateParsed = parseSummaryState(priorBody);
+  const priorState =
+    priorStateParsed.found && priorStateParsed.valid
+      ? priorStateParsed.state
+      : undefined;
+  const presentReviewers = new Set<string>();
+
+  // New combined summaries have explicit structural boundaries. Replace the
+  // content inside a skipped reviewer's pair, and carry forward any unanchored
+  // blockers recorded by the prior summary whenever the new section is not a
+  // clean, non-degraded full reassessment (delta, failed, degraded, skipped,
+  // running, or not-run).
+  let marked = body.replace(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
     (section, reviewer: string, content: string) => {
-      if (!isNoUpdateStub(content)) {
+      presentReviewers.add(reviewer);
+      const priorSection = priorReviewerSection(priorBody, reviewer);
+      if (isNoUpdateStub(content)) {
+        if (priorSection) {
+          // Preserve a prior completed section while a reviewer is still running on
+          // a re-review so a later head-moved skip never loses prior findings.
+          const preserved = isPendingStub(content)
+            ? priorSection
+            : markUnchangedSection(priorSection);
+          return `<!-- loupe:section:${reviewer}:start -->\n${preserved}\n<!-- loupe:section:${reviewer}:end -->`;
+        }
+        const carriedFromState = extractPriorUnanchoredBlockers(
+          "",
+          priorState?.reviewers[reviewer],
+        );
+        if (carriedFromState > 0) {
+          const updated = injectCarriedUnanchoredIntoSection(
+            content,
+            carriedFromState,
+          );
+          return `<!-- loupe:section:${reviewer}:start -->\n${updated}\n<!-- loupe:section:${reviewer}:end -->`;
+        }
         return section;
       }
-      const priorSection = priorReviewerSection(priorBody, reviewer);
-      if (!priorSection) return section;
-      // Preserve a prior completed section while a reviewer is still running on
-      // a re-review so a later head-moved skip never loses prior findings.
-      const preserved = isPendingStub(content)
-        ? priorSection
-        : markUnchangedSection(priorSection);
-      return `<!-- loupe:section:${reviewer}:start -->\n${preserved}\n<!-- loupe:section:${reviewer}:end -->`;
+      const parsedRow = parseSummaryRow(content);
+      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      const counts = rowCounts(row);
+      const cannotClearPriorUnanchored =
+        content.includes(DELTA_RUN_MARKER) ||
+        counts.failed ||
+        counts.degraded ||
+        counts.skipped ||
+        counts.running ||
+        Boolean(row.notRun);
+      if (cannotClearPriorUnanchored) {
+        const carried = extractPriorUnanchoredBlockers(
+          priorSection ?? "",
+          priorState?.reviewers[reviewer],
+        );
+        if (carried > 0) {
+          const updated = injectCarriedUnanchoredIntoSection(content, carried);
+          return `<!-- loupe:section:${reviewer}:start -->\n${updated}\n<!-- loupe:section:${reviewer}:end -->`;
+        }
+      }
+      return section;
     },
   );
+
+  // Preserve blocking/degraded/failed/skipped/running sections for reviewers
+  // present in `priorBody` that are absent from this run (e.g. partial
+  // `--reviewer` / `LOUPE_REVIEWER` runs) so they are never silently dropped.
+  if (presentReviewers.size > 0) {
+    const absentPreserved: string[] = [];
+    for (const match of priorBody.matchAll(
+      /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+    )) {
+      const reviewer = match[1];
+      const content = match[2];
+      if (
+        !reviewer ||
+        content === undefined ||
+        presentReviewers.has(reviewer)
+      ) {
+        continue;
+      }
+      if (isNoUpdateStub(content)) continue;
+      const parsedRow = parseSummaryRow(content);
+      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      const persisted = rowToPersistedReviewerState(row, content);
+      const priorFooterState = priorState?.reviewers[reviewer];
+      const shouldPreserve =
+        isPersistedReviewerBlocking(persisted) ||
+        (priorFooterState !== undefined &&
+          isPersistedReviewerBlocking(priorFooterState)) ||
+        (!parsedRow && row.verdict === "Previous review");
+      if (shouldPreserve) {
+        presentReviewers.add(reviewer);
+        absentPreserved.push(
+          `<!-- loupe:section:${reviewer}:start -->\n${markUnchangedSection(content)}\n<!-- loupe:section:${reviewer}:end -->`,
+        );
+      }
+    }
+    if (absentPreserved.length > 0) {
+      marked = `${marked.trimEnd()}\n\n${absentPreserved.join("\n\n")}`;
+    }
+  }
 
   // Backward compatibility for callers/new bodies created before section
   // boundaries were introduced.
@@ -4941,23 +5372,53 @@ function preserveSkippedSummarySections(
   );
 }
 
+export type UpsertCombinedSummaryOptions = {
+  /** Numeric GitHub review IDs created with `event: "REQUEST_CHANGES"` in this run. */
+  readonly createdReviewIds?: readonly number[];
+};
+
+export type UpsertCombinedSummaryResult = {
+  /** Final combined summary body written to GitHub. */
+  readonly body: string;
+  /** True when the issue-comments scan hit the pagination cap while merging prior summaries. */
+  readonly truncated: boolean;
+};
+
+type ListedIssueComment = {
+  readonly id: number;
+  readonly node_id?: string | null;
+  readonly body?: string | null;
+  readonly user?: { readonly login?: string | null } | null;
+};
+
 /** Create or update the single summary assembled after parallel reviewers finish. */
 export async function upsertCombinedSummary(
   octokit: Octokit,
   ref: PullRef,
   body: string,
-): Promise<void> {
+  opts?: UpsertCombinedSummaryOptions,
+): Promise<UpsertCombinedSummaryResult> {
   const self = await getSelfLogin(octokit);
-  const comments = await listIssueComments(octokit, ref);
+  const { items: comments, truncated: commentsTruncated } =
+    await paginateWithTruncation<ListedIssueComment>(
+      octokit,
+      octokit.issues.listComments,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        issue_number: ref.pull_number,
+        per_page: 100,
+      },
+    );
   const prior = [...comments]
     .reverse()
     .find(
       (comment) =>
-        comment.user?.login === self &&
+        isExactActor(comment.user?.login, self) &&
         comment.body?.includes(COMBINED_SUMMARY_MARKER),
     );
   const mergedBody = refreshCombinedOverview(
-    preserveSkippedSummarySections(body, prior?.body),
+    preserveSkippedSummarySections(body, prior?.body ?? undefined, ref),
     ref,
   );
   const currentReviewers = new Set(
@@ -4971,8 +5432,8 @@ export async function upsertCombinedSummary(
   // keeping the most recent marker (preferring non-stale comments over stale
   // legacy comments) so getLastReviewed never regresses to an older SHA.
   const latestRetainedByReviewer = new Map<string, string>();
-  const selfComments = comments.filter(
-    (comment) => comment.user?.login === self,
+  const selfComments = comments.filter((comment) =>
+    isExactActor(comment.user?.login, self),
   );
   const staleSelfComments = selfComments.filter((comment) =>
     comment.body?.includes("<!-- loupe:summary:stale -->"),
@@ -4996,8 +5457,118 @@ export async function upsertCombinedSummary(
       latestRetainedByReviewer.set(reviewer, match[0]);
     }
   }
+
+  const isLegacySummaryComment = (commentBody: string): boolean => {
+    if (
+      commentBody.includes(COMBINED_SUMMARY_MARKER) ||
+      commentBody.includes("<!-- loupe:summary:stale -->")
+    ) {
+      return false;
+    }
+    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->\s*$/.test(
+      commentBody.trim(),
+    );
+  };
+
+  // Build compact protected state footer surviving the 65,000-char body cap.
+  const priorStateParsed =
+    typeof prior?.body === "string"
+      ? parseSummaryState(prior.body)
+      : ({ found: false } as const);
+  const priorState =
+    priorStateParsed.found && priorStateParsed.valid
+      ? priorStateParsed.state
+      : undefined;
+  const persistedReviewers: Record<string, PersistedReviewerState> = {};
+  for (const match of mergedBody.matchAll(
+    /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+  )) {
+    const reviewer = match[1];
+    const content = match[2];
+    if (!reviewer || content === undefined) continue;
+    const parsedRow = parseSummaryRow(content);
+    const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+    let persisted = rowToPersistedReviewerState(row, content);
+    // Only a clean, non-degraded full reassessment may clear prior unanchored
+    // blockers. Failed, degraded, skipped, running, not-run, and delta sections
+    // must carry forward any prior unanchored blocker count.
+    const cannotClearPriorUnanchored =
+      content.includes(DELTA_RUN_MARKER) ||
+      isNoUpdateStub(content) ||
+      Boolean(row.notRun) ||
+      persisted.f === 1 ||
+      persisted.d === 1 ||
+      persisted.s === 1 ||
+      persisted.r === 1;
+    if (cannotClearPriorUnanchored && prior?.body) {
+      const priorSection = priorReviewerSection(prior.body, reviewer);
+      const carried = extractPriorUnanchoredBlockers(
+        priorSection ?? "",
+        priorState?.reviewers[reviewer],
+      );
+      if (carried > persisted.u) {
+        persisted = {
+          ...persisted,
+          u: carried,
+          b: Math.max(persisted.b, carried),
+        };
+      }
+    }
+    persistedReviewers[reviewer] = persisted;
+  }
+  // Retain prior blocking reviewer state entries that were absent from sections
+  // (e.g. after extreme compaction or partial reviewer-filtered runs).
+  if (priorState) {
+    for (const [reviewer, state] of Object.entries(priorState.reviewers)) {
+      if (
+        !Object.hasOwn(persistedReviewers, reviewer) &&
+        isPersistedReviewerBlocking(state)
+      ) {
+        persistedReviewers[reviewer] = state;
+      }
+    }
+  }
+  // Only import recorded review IDs from validated Loupe summary comments
+  // (the existing combined summary or active standalone reviewer summaries),
+  // never from arbitrary comments authored under a shared PAT that happen to
+  // quote a `loupe:state` fragment.
+  const priorReviewIds: number[] = [];
+  if (priorState?.reviewIds) {
+    priorReviewIds.push(...priorState.reviewIds);
+  }
+  for (const comment of activeSelfComments) {
+    if (
+      comment.id === prior?.id ||
+      typeof comment.body !== "string" ||
+      !isLegacySummaryComment(comment.body)
+    ) {
+      continue;
+    }
+    const parsed = parseSummaryState(comment.body);
+    if (parsed.found && parsed.valid && parsed.state.reviewIds) {
+      priorReviewIds.push(...parsed.state.reviewIds);
+    }
+  }
+  const mergedReviewIds = mergePersistedReviewIds(
+    priorReviewIds,
+    opts?.createdReviewIds ?? [],
+  );
+  const hasPersistedState =
+    Object.keys(persistedReviewers).length > 0 || mergedReviewIds.length > 0;
+  const stateMarker = hasPersistedState
+    ? encodeSummaryState({
+        v: 1,
+        reviewers: persistedReviewers,
+        ...(mergedReviewIds.length > 0 ? { reviewIds: mergedReviewIds } : {}),
+      })
+    : "";
+
   const retainedUnique = [...latestRetainedByReviewer.values()];
-  const trailer = [...retainedUnique, COMBINED_SUMMARY_MARKER].join("\n\n");
+  const mandatoryTrailer = [
+    ...(stateMarker ? [stateMarker] : []),
+    COMBINED_SUMMARY_MARKER,
+  ].join("\n\n");
+  const trailer = [...retainedUnique, mandatoryTrailer].join("\n\n");
   const FINAL_COMBINED_CAP = 65_000;
   const maxMergedChars = Math.max(0, FINAL_COMBINED_CAP - trailer.length - 2);
   const trimmedMerged = mergedBody.trim();
@@ -5009,12 +5580,16 @@ export async function upsertCombinedSummary(
     ? [boundedMerged, trailer].join("\n\n")
     : trailer;
   if (markedBody.length > FINAL_COMBINED_CAP) {
+    const trimNote = "\n\n_(summary trimmed to fit GitHub comment limit)_";
     const allowedMerged = Math.max(
       0,
-      FINAL_COMBINED_CAP - COMBINED_SUMMARY_MARKER.length - 2,
+      FINAL_COMBINED_CAP - mandatoryTrailer.length - trimNote.length - 2,
     );
     const compactBody = compactOversizedSections(trimmedMerged, allowedMerged);
-    markedBody = [compactBody.slice(0, allowedMerged), COMBINED_SUMMARY_MARKER]
+    markedBody = [
+      `${compactBody.slice(0, allowedMerged).trimEnd()}${trimNote}`,
+      mandatoryTrailer,
+    ]
       .filter(Boolean)
       .join("\n\n");
   }
@@ -5041,24 +5616,12 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
   }
 }`;
 
-  const isLegacySummaryComment = (commentBody: string): boolean => {
-    if (
-      commentBody.includes(COMBINED_SUMMARY_MARKER) ||
-      commentBody.includes("<!-- loupe:summary:stale -->")
-    ) {
-      return false;
-    }
-    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->\s*$/.test(
-      commentBody.trim(),
-    );
-  };
-
   // Preserve legacy comments for history, tag them as stale, and best-effort
   // minimize them as OUTDATED only after the replacement exists.
   for (const comment of comments) {
     if (
       comment.id !== prior?.id &&
-      comment.user?.login === self &&
+      isExactActor(comment.user?.login, self) &&
       typeof comment.body === "string" &&
       isLegacySummaryComment(comment.body)
     ) {
@@ -5089,6 +5652,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
       }
     }
   }
+  return { body: markedBody, truncated: commentsTruncated };
 }
 
 /** GitHub's 422 for a REQUEST_CHANGES review on a PR the caller authored. */
@@ -5257,6 +5821,7 @@ export async function postReview(
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
   const tag = makeMarker(opts.reviewerName, opts.headSha);
+  const reviewTag = makeReviewMarker(opts.reviewerName, opts.headSha);
   const summaryTag = makeSummaryMarker(opts.reviewerName, opts.headSha);
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
   const scope = scopeLabel(opts.fileCount);
@@ -5275,6 +5840,7 @@ export async function postReview(
   const inlineFids = new Map<Finding, string>();
   const keptFindings = new Set<Finding>();
   let requestedChanges = false;
+  const createdRequestChangesReviewIds: number[] = [];
 
   const fallbackInlineModel =
     opts.diagnostics?.model &&
@@ -5363,13 +5929,20 @@ export async function postReview(
   // Re-assert REQUEST_CHANGES on a new head commit when kept blockers persist
   // and Loupe has no active CHANGES_REQUESTED review on this head (e.g., an
   // earlier REQUEST_CHANGES review was dismissed or belongs to a prior commit).
-  const needsKeptBlockerReassertion =
+  const keptBlockerOnly =
     Boolean(reconciliation) &&
     hasBlocker &&
     toPost.length === 0 &&
     !hasUnanchoredBlocker &&
-    !reconciliation?.upgradedToBlocker &&
-    !(await hasActiveRequestChangesForHead(octokit, ref, opts.headSha));
+    !reconciliation?.upgradedToBlocker;
+  const alreadyRequestedChangesForHead =
+    keptBlockerOnly &&
+    (await hasActiveRequestChangesForHead(octokit, ref, opts.headSha));
+  const needsKeptBlockerReassertion =
+    keptBlockerOnly && !alreadyRequestedChangesForHead;
+  if (alreadyRequestedChangesForHead) {
+    requestedChanges = true;
+  }
 
   const shouldCreateReview =
     toPost.length > 0 ||
@@ -5472,9 +6045,13 @@ export async function postReview(
       const payload = {
         ...ref,
         commit_id: opts.headSha,
-        // GitHub requires content when a review has no inline comments. Keep that
-        // body visually empty while preserving PR-level blocker verdicts.
-        body: batch.length > 0 ? "" : tag,
+        // Stamp a distinct invisible review marker on every REQUEST_CHANGES
+        // review (even when inline comments are present) and on body-only
+        // reviews. Unlike `<!-- loupe:<reviewer> sha=... -->`, this marker
+        // does not match `markerPrefix` so a cancelled run before summary
+        // upsert never poisons `getLastReviewed`. Keep inline COMMENT reviews
+        // visually empty.
+        body: wantChanges || batch.length === 0 ? reviewTag : "",
         comments: batch.map((s) => s.comment),
       };
       try {
@@ -5484,6 +6061,9 @@ export async function postReview(
         });
         if (typeof created?.data?.id === "number") {
           createdReviewIds.push(created.data.id);
+          if (wantChanges) {
+            createdRequestChangesReviewIds.push(created.data.id);
+          }
         }
         for (const item of batch) {
           postedFindings.add(item.finding);
@@ -5767,6 +6347,14 @@ export async function postReview(
           requestedChanges,
           effectiveInline: acceptedInline,
           effectiveDropped: partialDropped,
+          ...(rejectedFindings.size > 0
+            ? {
+                demotedBy422: toPost.filter((f) => rejectedFindings.has(f)),
+              }
+            : {}),
+          ...(createdRequestChangesReviewIds.length > 0
+            ? { createdRequestChangesReviewIds }
+            : {}),
         });
       }
       throw partialFailureError;
@@ -5794,6 +6382,72 @@ export async function postReview(
       ? { ...opts.diagnostics, offDiff: effectiveDropped.length }
       : opts.diagnostics;
 
+  let priorStandaloneSummary:
+    | {
+        readonly id: number;
+        readonly body?: string | null;
+      }
+    | undefined;
+  let carriedUnanchoredBlockers = 0;
+  let standaloneStateMarker: string | undefined;
+
+  if (!opts.deferSummary) {
+    const self = await getSelfLogin(octokit);
+    const comments = await listIssueComments(octokit, ref);
+    priorStandaloneSummary = [...comments]
+      .reverse()
+      .find(
+        (comment) =>
+          comment.user?.login === self &&
+          comment.body?.includes(summaryMarkerPrefix(opts.reviewerName)) &&
+          !comment.body.includes(COMBINED_SUMMARY_MARKER) &&
+          !comment.body.includes("<!-- loupe:summary:stale -->"),
+      );
+    const priorBody = priorStandaloneSummary?.body ?? undefined;
+    const standaloneReviewerKey = opts.reviewerName ?? "default";
+    const priorStateParsed = priorBody
+      ? parseSummaryState(priorBody)
+      : ({ found: false } as const);
+    const priorState =
+      priorStateParsed.found && priorStateParsed.valid
+        ? priorStateParsed.state
+        : undefined;
+    const isDeltaRun =
+      effectiveDiagnostics !== undefined &&
+      effectiveDiagnostics.incremental !== "full";
+    if ((isDeltaRun || degraded) && priorBody) {
+      carriedUnanchoredBlockers = extractPriorUnanchoredBlockers(
+        priorBody,
+        priorState?.reviewers[standaloneReviewerKey],
+      );
+    }
+    const mergedReviewIds = mergePersistedReviewIds(
+      priorState?.reviewIds ?? [],
+      createdRequestChangesReviewIds,
+    );
+    const currentBlockers = [
+      ...effectiveInline,
+      ...overflow,
+      ...review.concerns,
+      ...demotedBy422,
+    ].filter((f) => f.severity === "blocker").length;
+    const currentUnanchoredBlockers =
+      [...overflow, ...review.concerns, ...demotedBy422].filter(
+        (f) => f.severity === "blocker",
+      ).length + carriedUnanchoredBlockers;
+    standaloneStateMarker = encodeSummaryState({
+      v: 1,
+      reviewers: {
+        [standaloneReviewerKey]: {
+          b: Math.max(currentBlockers, currentUnanchoredBlockers),
+          u: currentUnanchoredBlockers,
+          ...(degraded ? { d: 1 as const } : {}),
+        },
+      },
+      ...(mergedReviewIds.length > 0 ? { reviewIds: mergedReviewIds } : {}),
+    });
+  }
+
   const summaryBody = renderReviewBody({
     ref,
     title,
@@ -5805,8 +6459,14 @@ export async function postReview(
     inline: effectiveInline,
     inlineUrls,
     overflow,
+    ...(opts.uncertain && opts.uncertain.length > 0
+      ? { uncertain: opts.uncertain }
+      : {}),
+    ...(opts.commentCap !== undefined ? { commentCap: opts.commentCap } : {}),
     dropped: effectiveDropped,
     ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
+    ...(carriedUnanchoredBlockers > 0 ? { carriedUnanchoredBlockers } : {}),
+    ...(standaloneStateMarker ? { standaloneStateMarker } : {}),
     diagnostics: effectiveDiagnostics,
     degraded,
     headSha: opts.headSha,
@@ -5824,22 +6484,11 @@ export async function postReview(
   });
 
   if (!opts.deferSummary) {
-    const self = await getSelfLogin(octokit);
-    const comments = await listIssueComments(octokit, ref);
-    const priorSummary = [...comments]
-      .reverse()
-      .find(
-        (comment) =>
-          comment.user?.login === self &&
-          comment.body?.includes(summaryMarkerPrefix(opts.reviewerName)) &&
-          !comment.body.includes(COMBINED_SUMMARY_MARKER) &&
-          !comment.body.includes("<!-- loupe:summary:stale -->"),
-      );
-    if (priorSummary) {
+    if (priorStandaloneSummary) {
       await octokit.issues.updateComment({
         owner: ref.owner,
         repo: ref.repo,
-        comment_id: priorSummary.id,
+        comment_id: priorStandaloneSummary.id,
         body: summaryBody,
       });
     } else {
@@ -6026,8 +6675,924 @@ export async function postReview(
       requestedChanges,
       effectiveInline,
       effectiveDropped,
+      ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
+      ...(createdRequestChangesReviewIds.length > 0
+        ? { createdRequestChangesReviewIds }
+        : {}),
     });
   }
 
   return summaryBody;
+}
+
+export type DismissStaleRequestChangesOptions = {
+  /** PR head SHA this clearance decision was computed against. */
+  readonly runHeadSha: string;
+  /** True when this run still has any active blocker (inline, overflow, concern, or 422-demoted). */
+  readonly hasActiveBlockers?: boolean;
+  /** True when any reviewer in this run ran degraded (including incremental === "unknown"). */
+  readonly degraded?: boolean;
+  /** True when any reviewer in this run failed, was skipped, or was filtered out. */
+  readonly incomplete?: boolean;
+  /**
+   * Final merged combined summary body written by the orchestrator. When
+   * omitted, PR issue comments are fetched and checked for Loupe summaries.
+   */
+  readonly combinedSummaryBody?: string;
+  /**
+   * True when the orchestrator's `upsertCombinedSummary` scan hit the
+   * pagination cap while listing PR issue comments. Forces fail-closed skip
+   * (`truncated-comment-scan`) even when `combinedSummaryBody` is supplied.
+   */
+  readonly summaryScanTruncated?: boolean;
+  /**
+   * When true, fail closed if no Loupe combined summary is available to check
+   * preserved non-reassessed reviewers.
+   */
+  readonly requireCombinedSummary?: boolean;
+  /**
+   * When true (used by `@loupe dismiss`), fail closed if no complete, parseable
+   * Loupe summary (combined or standalone) is found on the PR.
+   */
+  readonly requireSummary?: boolean;
+  /**
+   * When true (used by `@loupe dismiss` where no review re-ran to refresh the
+   * summary), anchored inline blockers recorded in summary rows are allowed
+   * when `unanchoredBlockers === 0` (or legacy rows account for every blocker
+   * via anchored inline finding URLs without unanchored blocker markup), since
+   * PR-wide thread checks verify inline threads.
+   */
+  readonly allowAnchoredInlineBlockers?: boolean;
+  /** Optional dismissal message passed to `pulls.dismissReview`. */
+  readonly message?: string;
+};
+
+export type DismissStaleRequestChangesResult = {
+  readonly dismissedReviewIds: readonly number[];
+  readonly skippedReason?: string;
+};
+
+function hasUnanchoredBlockerMarkup(content: string): boolean {
+  const concernsIdx = content.indexOf("#### PR-level concerns");
+  if (concernsIdx >= 0) {
+    const afterConcerns = content.slice(concernsIdx);
+    const headingLen = "#### PR-level concerns".length;
+    const nextSection = afterConcerns
+      .slice(headingLen)
+      .search(/\n(?:###|####|<details>|<sub>)/);
+    const concernsSlice =
+      nextSection >= 0
+        ? afterConcerns.slice(0, headingLen + nextSection)
+        : afterConcerns;
+    if (concernsSlice.includes("🔴") || concernsSlice.includes("[!CAUTION]")) {
+      return true;
+    }
+  }
+  const overflowMatch =
+    /<details><summary>Additional findings \(ranked below the \d+-comment cap\)<\/summary>([\s\S]*?)<\/details>/.exec(
+      content,
+    );
+  if (overflowMatch?.[1] && /\[blocker\]/i.test(overflowMatch[1])) {
+    return true;
+  }
+  const otherNotesMatch =
+    /<details><summary>Other notes \(\d+\)<\/summary>([\s\S]*?)<\/details>/.exec(
+      content,
+    );
+  if (
+    otherNotesMatch?.[1] &&
+    /🔴\s*\*\*Blocker\*\*/i.test(otherNotesMatch[1])
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function checkPersistedReviewerBlocking(
+  state: PersistedReviewerState,
+  allowAnchoredInlineBlockers: boolean,
+): string | undefined {
+  if (state.f === 1) return "preserved-failed";
+  if (state.d === 1) return "preserved-degraded";
+  if (state.r === 1) return "preserved-running";
+  if (state.s === 1) return "preserved-skipped";
+  if (state.u > 0) return "preserved-unanchored-blockers";
+  if (!allowAnchoredInlineBlockers && state.b > 0) return "preserved-blockers";
+  return undefined;
+}
+
+function checkSummaryRowBlocking(
+  row: CombinedSummaryRow,
+  content: string,
+  allowAnchoredInlineBlockers: boolean,
+): string | undefined {
+  const counts = rowCounts(row);
+  if (counts.failed) return "preserved-failed";
+  if (counts.degraded) return "preserved-degraded";
+  if (counts.running) return "preserved-running";
+  if (counts.skipped) return "preserved-skipped";
+  if ((row.unanchoredBlockers ?? 0) > 0) {
+    return "preserved-unanchored-blockers";
+  }
+  if (counts.blockers <= 0) return undefined;
+
+  if (!allowAnchoredInlineBlockers) {
+    return "preserved-blockers";
+  }
+
+  if (row.unanchoredBlockers !== undefined) {
+    return row.unanchoredBlockers > 0
+      ? "preserved-unanchored-blockers"
+      : undefined;
+  }
+
+  if (hasUnanchoredBlockerMarkup(content)) {
+    return "preserved-unanchored-blockers";
+  }
+  const anchoredBlockerCount = (row.findings ?? []).filter(
+    (f) => f.severity === "blocker" && Boolean(f.url),
+  ).length;
+  return anchoredBlockerCount >= counts.blockers
+    ? undefined
+    : "preserved-unanchored-blockers";
+}
+
+function checkCombinedSummaryBlocking(
+  body: string,
+  allowAnchoredInlineBlockers: boolean,
+  ref?: PullRef,
+): string | undefined {
+  const stateParsed = parseSummaryState(body);
+  if (stateParsed.found && !stateParsed.valid) {
+    return "unparseable-combined-summary";
+  }
+  const validState =
+    stateParsed.found && stateParsed.valid ? stateParsed.state : undefined;
+  if (validState) {
+    for (const reviewerState of Object.values(validState.reviewers)) {
+      const stateReason = checkPersistedReviewerBlocking(
+        reviewerState,
+        allowAnchoredInlineBlockers,
+      );
+      if (stateReason) return stateReason;
+    }
+  }
+
+  const startMarkers = [
+    ...body.matchAll(/<!-- loupe:section:([^\s]+):start -->/g),
+  ];
+  const endMarkers = [...body.matchAll(/<!-- loupe:section:([^\s]+):end -->/g)];
+  const sections: Array<{
+    readonly reviewer: string;
+    readonly content: string;
+  }> = [];
+  for (const match of body.matchAll(
+    /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+  )) {
+    const reviewer = match[1];
+    const content = match[2];
+    if (reviewer && content !== undefined) {
+      sections.push({ reviewer, content });
+    }
+  }
+
+  const isCleanlyTrimmedWithState =
+    validState !== undefined &&
+    Object.keys(validState.reviewers).length > 0 &&
+    body.includes("_(summary trimmed to fit GitHub comment limit)_") &&
+    startMarkers.every(
+      (m) => m[1] !== undefined && Object.hasOwn(validState.reviewers, m[1]),
+    );
+
+  if (startMarkers.length > 0 || endMarkers.length > 0) {
+    if (
+      (sections.length !== startMarkers.length ||
+        sections.length !== endMarkers.length) &&
+      !isCleanlyTrimmedWithState
+    ) {
+      return "unparseable-combined-summary";
+    }
+    for (const { reviewer, content } of sections) {
+      const parsedRow = parseSummaryRow(content);
+      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      if (!parsedRow && row.verdict === "Previous review") {
+        return "unparseable-combined-summary";
+      }
+      const reason = checkSummaryRowBlocking(
+        row,
+        content,
+        allowAnchoredInlineBlockers,
+      );
+      if (reason) return reason;
+    }
+    return undefined;
+  }
+
+  const rowMatches = [...body.matchAll(/<!-- loupe:row:(\{[^\n]*?\}) -->/g)];
+  if (rowMatches.length > 0) {
+    for (const match of rowMatches) {
+      const json = match[1];
+      if (!json) return "unparseable-combined-summary";
+      let parsed: CombinedSummaryRow | undefined;
+      try {
+        const res = summaryRowSchema.safeParse(JSON.parse(json));
+        parsed = res.success ? res.data : undefined;
+      } catch {
+        parsed = undefined;
+      }
+      if (!parsed) return "unparseable-combined-summary";
+      const reason = checkSummaryRowBlocking(
+        parsed,
+        body,
+        allowAnchoredInlineBlockers,
+      );
+      if (reason) return reason;
+    }
+    return undefined;
+  }
+
+  if (validState && Object.keys(validState.reviewers).length > 0) {
+    return undefined;
+  }
+
+  return "unparseable-combined-summary";
+}
+
+const CLEAN_LEGACY_STANDALONE_HEADER_RE =
+  /^## 🔍 [^\n]* · (?:✅ No issues|(?:🟡 \d+(?: · 🔵 \d+)?|🔵 \d+))\s*$/m;
+
+function checkStandaloneSummaryBlocking(
+  body: string,
+  allowAnchoredInlineBlockers: boolean,
+): string | undefined {
+  const stateParsed = parseSummaryState(body);
+  if (stateParsed.found && !stateParsed.valid) {
+    return "unparseable-standalone-summary";
+  }
+  const validState =
+    stateParsed.found && stateParsed.valid ? stateParsed.state : undefined;
+  const hasValidStateReviewers =
+    validState !== undefined && Object.keys(validState.reviewers).length > 0;
+  if (validState) {
+    for (const reviewerState of Object.values(validState.reviewers)) {
+      const stateReason = checkPersistedReviewerBlocking(
+        reviewerState,
+        allowAnchoredInlineBlockers,
+      );
+      if (stateReason) return stateReason;
+    }
+  }
+  const row = parseSummaryRow(body);
+  if (!row && body.includes("<!-- loupe:row:")) {
+    return "unparseable-standalone-summary";
+  }
+  if (row) {
+    return checkSummaryRowBlocking(row, body, allowAnchoredInlineBlockers);
+  }
+  if (body.includes("⚠️ degraded run")) {
+    return "preserved-degraded";
+  }
+  if (hasUnanchoredBlockerMarkup(body)) {
+    return "preserved-unanchored-blockers";
+  }
+  if (hasValidStateReviewers) {
+    return undefined;
+  }
+  if (
+    body.includes("**Merge blocked:**") ||
+    /^## 🔍 [^\n]*🔴\s*\d+/m.test(body)
+  ) {
+    return allowAnchoredInlineBlockers
+      ? "preserved-unanchored-blockers"
+      : "preserved-blockers";
+  }
+  // Legacy standalone summaries without `loupe:state` or `loupe:row` must carry
+  // a positively recognized clean Loupe header verdict. A comment with only a
+  // summary SHA marker and damaged or unrecognized prose fails closed.
+  if (CLEAN_LEGACY_STANDALONE_HEADER_RE.test(body)) {
+    return undefined;
+  }
+  return "unparseable-standalone-summary";
+}
+
+type ListedPullReview = {
+  readonly id?: number;
+  readonly state?: string;
+  readonly body?: string | null;
+  readonly user?: { readonly login?: string | null } | null;
+};
+
+type ListedReviewComment = {
+  readonly id?: number;
+  readonly body?: string | null;
+  readonly user?: { readonly login?: string | null } | null;
+};
+
+type ProvenanceCheckResult =
+  | { readonly verdict: "loupe" }
+  | { readonly verdict: "not-loupe" }
+  | { readonly verdict: "truncated" };
+
+async function checkLoupeReviewProvenance(
+  octokit: Octokit,
+  ref: PullRef,
+  review: ListedPullReview,
+  self: string,
+  recordedReviewIds: ReadonlySet<number>,
+  logger: Logger,
+): Promise<ProvenanceCheckResult> {
+  if (typeof review.id !== "number") return { verdict: "not-loupe" };
+
+  // Primary provenance: exact review ID recorded by Loupe in its own summary
+  // state footer (authored by `self`). Immune to shared-PAT human spoofing
+  // and covers both marker-only reviews and `submitRequestChangesReview` prose.
+  if (recordedReviewIds.has(review.id)) {
+    return { verdict: "loupe" };
+  }
+
+  // Fallback for legacy pre-v0.33.0 or unrecorded reviews: ONLY allowed when
+  // `self` is a real bot account (`*[bot]`) where humans cannot post reviews
+  // under the same login. Under a shared non-bot PAT, never dismiss unrecorded
+  // reviews so a human review quoting Loupe markers is never touched.
+  if (!isBotLogin(self)) {
+    return { verdict: "not-loupe" };
+  }
+
+  if (typeof octokit.pulls?.listCommentsForReview !== "function") {
+    const trimmed = typeof review.body === "string" ? review.body.trim() : "";
+    return trimmed.length > 0 && isLoupeReviewMarkerBody(trimmed)
+      ? { verdict: "loupe" }
+      : { verdict: "not-loupe" };
+  }
+
+  let reviewComments: readonly ListedReviewComment[];
+  try {
+    const res = await paginateWithTruncation<ListedReviewComment>(
+      octokit,
+      octokit.pulls.listCommentsForReview,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        review_id: review.id,
+        per_page: 100,
+      },
+    );
+    if (res.truncated) {
+      logger.warn(
+        "Review comment scan hit pagination cap while verifying provenance; failing closed",
+        { reviewId: review.id },
+      );
+      return { verdict: "truncated" };
+    }
+    reviewComments = res.items;
+  } catch (err: unknown) {
+    logger.warn(
+      "Could not inspect review comments for Loupe provenance; skipping review dismissal",
+      {
+        reviewId: review.id,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return { verdict: "not-loupe" };
+  }
+
+  const allCommentsAreLoupe = reviewComments.every(
+    (c) =>
+      isExactActor(c.user?.login, self) &&
+      typeof c.body === "string" &&
+      Boolean(parseFindingMarker(c.body)),
+  );
+  if (!allCommentsAreLoupe) {
+    return { verdict: "not-loupe" };
+  }
+
+  const trimmed = typeof review.body === "string" ? review.body.trim() : "";
+  if (trimmed.length > 0) {
+    return isLoupeReviewMarkerBody(trimmed)
+      ? { verdict: "loupe" }
+      : { verdict: "not-loupe" };
+  }
+
+  // Legacy empty-body inline REQUEST_CHANGES review on a bot account: require
+  // at least one Loupe finding comment (and zero non-Loupe comments, checked above).
+  return reviewComments.length > 0
+    ? { verdict: "loupe" }
+    : { verdict: "not-loupe" };
+}
+
+/**
+ * Strict fail-closed authorization check for review-dismissal clearance.
+ * Unlike `isAuthorizedResolver` (which falls back to `true` when neither
+ * permission API nor association metadata is available in legacy tests),
+ * this check ALWAYS fails closed (`false`) unless write/maintain/admin repo
+ * permission or a trusted `authorAssociation` (`OWNER`/`MEMBER`/`COLLABORATOR`)
+ * is positively established.
+ */
+async function isAuthorizedDismissalResolver(
+  octokit: Octokit,
+  ref: PullRef,
+  resolverLogin: string,
+  replies: LoupeThread["replies"],
+): Promise<boolean> {
+  const permTrusted = await checkCollaboratorWriteAccess(
+    octokit,
+    ref,
+    resolverLogin,
+  );
+  if (permTrusted !== undefined) return permTrusted;
+
+  for (const reply of replies) {
+    if (!isSameActor(reply.author, resolverLogin)) continue;
+    if (isTrustedAssociation(reply.authorAssociation)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const VERIFIED_FIXED_LINE_RE = /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/im;
+const DISMISSAL_SUPERSEDED_MARKER = "<!-- loupe:dismissal-superseded -->";
+
+/**
+ * Determine whether a resolved Loupe blocker/unknown-severity thread was
+ * legitimately cleared (by Loupe itself or an authorized maintainer/collaborator),
+ * rather than unilaterally resolved by an untrusted PR author.
+ */
+async function isResolvedBlockingThreadAuthorized(
+  octokit: Octokit,
+  ref: PullRef,
+  thread: LoupeThread,
+  self: string,
+): Promise<boolean> {
+  if (thread.resolvedBy) {
+    // Bot self-resolution (Verified fixed, outdated re-anchor, stranded sweep,
+    // or @loupe dismiss after respond.ts authorization gate).
+    if (isBotLogin(self) && isSameActor(thread.resolvedBy, self)) {
+      const lastSelfReply = [...thread.replies]
+        .reverse()
+        .find((r) => isSameActor(r.author, self));
+      if (lastSelfReply) {
+        const dismissal = parseTrustedDismissalReply(lastSelfReply.body);
+        if (dismissal) {
+          const actorPerm = await checkCollaboratorWriteAccess(
+            octokit,
+            ref,
+            dismissal.actor,
+          );
+          if (actorPerm === false) return false;
+        }
+      }
+      return true;
+    }
+    return isAuthorizedDismissalResolver(
+      octokit,
+      ref,
+      thread.resolvedBy,
+      thread.replies,
+    );
+  }
+
+  // Fallback when GraphQL `resolvedBy` is null/omitted: only accept explicit
+  // bot-authored `Verified fixed` / `dismissal-superseded` / authorized
+  // `@loupe dismiss` confirmation replies.
+  if (isBotLogin(self)) {
+    const lastSelfReply = [...thread.replies]
+      .reverse()
+      .find((r) => isSameActor(r.author, self));
+    if (lastSelfReply) {
+      if (
+        VERIFIED_FIXED_LINE_RE.test(lastSelfReply.body) ||
+        lastSelfReply.body.includes(DISMISSAL_SUPERSEDED_MARKER)
+      ) {
+        return true;
+      }
+      const dismissal = parseTrustedDismissalReply(lastSelfReply.body);
+      if (dismissal) {
+        const actorPerm = await checkCollaboratorWriteAccess(
+          octokit,
+          ref,
+          dismissal.actor,
+        );
+        return actorPerm !== false;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Dismiss stale Loupe-authored `CHANGES_REQUESTED` reviews once all blockers on
+ * the PR are verified cleared.
+ *
+ * Safety invariants (every check fails closed except the final `dismissReview`
+ * API call, which fails open so permission/422/network errors never fail a run):
+ * 1. Complete, non-degraded, non-filtered run with zero active blockers.
+ * 2. Exact self-actor lookup (`getStrictSelfLogin`, failing closed on non-403
+ *    `/user` errors) and exact actor matching on REST reviews/summaries.
+ * 3. Zero blocking/unanchored/degraded/failed/skipped/running state in combined
+ *    or active standalone summaries (checking both protected `loupe:state`
+ *    footers and visible sections, failing closed on corruption or truncation).
+ * 4. Strict Loupe provenance: recorded review ID from Loupe's own summary state
+ *    footer, or (bot accounts only) pure Loupe marker body / legacy empty-body
+ *    review with >=1 Loupe finding comment and zero non-Loupe comments.
+ * 5. PR-wide thread clearance across ALL Loupe threads (resolved and unresolved),
+ *    allowlisting only explicit `warning`/`nit`, failing closed on pagination
+ *    truncation, and requiring every resolved blocking thread to be cleared by
+ *    Loupe or an authorized collaborator (never an untrusted PR author).
+ * 6. Live PR freshness (`checkPublishable` on `runHeadSha`) revalidated
+ *    immediately before EACH `pulls.dismissReview` call.
+ */
+export async function dismissStaleLoupeRequestChanges(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+  opts: DismissStaleRequestChangesOptions,
+): Promise<DismissStaleRequestChangesResult> {
+  if (opts.hasActiveBlockers) {
+    return { dismissedReviewIds: [], skippedReason: "active-blockers" };
+  }
+  if (opts.incomplete) {
+    return { dismissedReviewIds: [], skippedReason: "incomplete-run" };
+  }
+  if (opts.degraded) {
+    return { dismissedReviewIds: [], skippedReason: "degraded-run" };
+  }
+  if (!opts.runHeadSha) {
+    return { dismissedReviewIds: [], skippedReason: "missing-head-sha" };
+  }
+  if (
+    typeof octokit.paginate !== "function" ||
+    typeof octokit.pulls?.listReviews !== "function" ||
+    typeof octokit.pulls?.dismissReview !== "function"
+  ) {
+    return { dismissedReviewIds: [], skippedReason: "api-unavailable" };
+  }
+
+  const selfResult = await getStrictSelfLogin(octokit);
+  if (!selfResult.ok) {
+    logger.warn(
+      "Could not verify authenticated GitHub actor before stale-review dismissal; failing closed",
+      { reason: selfResult.reason },
+    );
+    return { dismissedReviewIds: [], skippedReason: selfResult.reason };
+  }
+  const self = selfResult.login;
+
+  let reviews: readonly ListedPullReview[];
+  try {
+    const res = await paginateWithTruncation<ListedPullReview>(
+      octokit,
+      octokit.pulls.listReviews,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        per_page: 100,
+      },
+    );
+    if (res.truncated) {
+      logger.warn(
+        "Pull request reviews scan hit pagination cap; failing closed on stale-review dismissal",
+      );
+      return {
+        dismissedReviewIds: [],
+        skippedReason: "truncated-reviews-scan",
+      };
+    }
+    reviews = res.items;
+  } catch (err: unknown) {
+    logger.warn(
+      "Could not list pull request reviews for stale-review dismissal; failing closed",
+      { error: err instanceof Error ? err.message : String(err) },
+    );
+    return { dismissedReviewIds: [], skippedReason: "reviews-lookup-failed" };
+  }
+
+  const candidateReviews = reviews.filter(
+    (r) =>
+      r.state === "CHANGES_REQUESTED" &&
+      typeof r.id === "number" &&
+      isExactActor(r.user?.login, self),
+  );
+  if (candidateReviews.length === 0) {
+    return { dismissedReviewIds: [], skippedReason: "no-stale-reviews" };
+  }
+
+  // Verify no preserved/unanchored blockers remain in combined or active
+  // standalone Loupe summaries, and collect recorded Loupe review IDs from
+  // verified summary state footers authored by `self`.
+  const allowAnchored = Boolean(opts.allowAnchoredInlineBlockers);
+  const recordedReviewIds = new Set<number>();
+  const collectRecordedIds = (body: string): void => {
+    const parsed = parseSummaryState(body);
+    if (parsed.found && parsed.valid && parsed.state.reviewIds) {
+      for (const id of parsed.state.reviewIds) {
+        recordedReviewIds.add(id);
+      }
+    }
+  };
+
+  if (opts.summaryScanTruncated) {
+    logger.warn(
+      "Combined summary issue-comment scan hit pagination cap; failing closed on stale-review dismissal",
+    );
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "truncated-comment-scan",
+    };
+  }
+
+  if (opts.combinedSummaryBody !== undefined) {
+    const summaryReason = checkCombinedSummaryBlocking(
+      opts.combinedSummaryBody,
+      allowAnchored,
+      ref,
+    );
+    if (summaryReason) {
+      logger.debug(
+        "Keeping Loupe REQUEST_CHANGES review: combined summary still records blocking state",
+        { reason: summaryReason },
+      );
+      return { dismissedReviewIds: [], skippedReason: summaryReason };
+    }
+    collectRecordedIds(opts.combinedSummaryBody);
+  } else {
+    if (typeof octokit.issues?.listComments !== "function") {
+      return {
+        dismissedReviewIds: [],
+        skippedReason: "summary-check-unavailable",
+      };
+    }
+    let issueComments: ReadonlyArray<{
+      readonly user?: { readonly login?: string | null } | null;
+      readonly body?: string | null;
+    }>;
+    try {
+      const res = await paginateWithTruncation<{
+        readonly user?: { readonly login?: string | null } | null;
+        readonly body?: string | null;
+      }>(octokit, octokit.issues.listComments, {
+        owner: ref.owner,
+        repo: ref.repo,
+        issue_number: ref.pull_number,
+        per_page: 100,
+      });
+      if (res.truncated) {
+        logger.warn(
+          "PR issue comments scan hit pagination cap; failing closed on stale-review dismissal",
+        );
+        return {
+          dismissedReviewIds: [],
+          skippedReason: "truncated-comment-scan",
+        };
+      }
+      issueComments = res.items;
+    } catch (err: unknown) {
+      logger.warn(
+        "Could not read PR summary comments before stale-review dismissal; failing closed",
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+      return { dismissedReviewIds: [], skippedReason: "summary-check-failed" };
+    }
+
+    const combined = [...issueComments]
+      .reverse()
+      .find(
+        (c) =>
+          isExactActor(c.user?.login, self) &&
+          typeof c.body === "string" &&
+          c.body.includes(COMBINED_SUMMARY_MARKER),
+      );
+    let foundSummary = false;
+    if (combined && typeof combined.body === "string") {
+      foundSummary = true;
+      const summaryReason = checkCombinedSummaryBlocking(
+        combined.body,
+        allowAnchored,
+        ref,
+      );
+      if (summaryReason) {
+        logger.debug(
+          "Keeping Loupe REQUEST_CHANGES review: combined summary still records blocking state",
+          { reason: summaryReason },
+        );
+        return { dismissedReviewIds: [], skippedReason: summaryReason };
+      }
+      collectRecordedIds(combined.body);
+    } else if (opts.requireCombinedSummary) {
+      return {
+        dismissedReviewIds: [],
+        skippedReason: "combined-summary-missing",
+      };
+    }
+
+    const standaloneSummaries = issueComments.filter(
+      (c) =>
+        isExactActor(c.user?.login, self) &&
+        typeof c.body === "string" &&
+        !c.body.includes(COMBINED_SUMMARY_MARKER) &&
+        !c.body.includes("<!-- loupe:summary:stale -->") &&
+        /<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->/.test(
+          c.body,
+        ),
+    );
+    for (const summary of standaloneSummaries) {
+      if (typeof summary.body !== "string") continue;
+      foundSummary = true;
+      const summaryReason = checkStandaloneSummaryBlocking(
+        summary.body,
+        allowAnchored,
+      );
+      if (summaryReason) {
+        logger.debug(
+          "Keeping Loupe REQUEST_CHANGES review: standalone summary still records blocking state",
+          { reason: summaryReason },
+        );
+        return { dismissedReviewIds: [], skippedReason: summaryReason };
+      }
+      collectRecordedIds(summary.body);
+    }
+
+    if (opts.requireSummary && !foundSummary) {
+      return { dismissedReviewIds: [], skippedReason: "summary-missing" };
+    }
+  }
+
+  // Verify Loupe provenance for every candidate review.
+  const verifiedReviewIds: number[] = [];
+  const seenIds = new Set<number>();
+  for (const review of candidateReviews) {
+    if (typeof review.id !== "number" || seenIds.has(review.id)) continue;
+    const provenance = await checkLoupeReviewProvenance(
+      octokit,
+      ref,
+      review,
+      self,
+      recordedReviewIds,
+      logger,
+    );
+    if (provenance.verdict === "truncated") {
+      return {
+        dismissedReviewIds: [],
+        skippedReason: "truncated-review-comments",
+      };
+    }
+    if (provenance.verdict === "loupe") {
+      seenIds.add(review.id);
+      verifiedReviewIds.push(review.id);
+    }
+  }
+  if (verifiedReviewIds.length === 0) {
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "no-loupe-authored-reviews",
+    };
+  }
+
+  // PR-wide check across ALL Loupe threads (resolved and unresolved):
+  // allowlist ONLY explicit `warning` and `nit`. Any other severity (including
+  // `blocker`, `undefined`, or unknown values) blocks unless resolved by Loupe
+  // itself or an authorized maintainer/collaborator. Revalidated immediately
+  // before EACH `dismissReview` call alongside `checkPublishable` so a blocker
+  // thread reopened mid-loop (without advancing headSha) stops remaining writes.
+  if (typeof octokit.graphql !== "function") {
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "thread-check-unavailable",
+    };
+  }
+  const verifyPrWideThreadClearance = async (): Promise<string | undefined> => {
+    try {
+      const { threads: allThreads, truncated: threadsTruncated } =
+        await listLoupeThreadsWithMeta(octokit, ref, {
+          unresolvedOnly: false,
+          selfLogin: self,
+        });
+      if (threadsTruncated) {
+        logger.warn(
+          "Loupe thread scan hit pagination cap; failing closed on stale-review dismissal",
+        );
+        return "truncated-thread-scan";
+      }
+      const blockingThreads = allThreads.filter(
+        (t) => t.severity !== "warning" && t.severity !== "nit",
+      );
+      const unresolvedBlocking = blockingThreads.filter((t) => !t.isResolved);
+      if (unresolvedBlocking.length > 0) {
+        logger.debug(
+          "Keeping Loupe REQUEST_CHANGES review: unresolved Loupe blocker threads remain",
+          {
+            count: unresolvedBlocking.length,
+            unknownSeverity: unresolvedBlocking.filter(
+              (t) => t.severity === undefined,
+            ).length,
+          },
+        );
+        return "open-blocker-threads";
+      }
+      for (const thread of blockingThreads) {
+        if (thread.commentsTruncated) {
+          logger.warn(
+            "Loupe blocker thread replies hit pagination cap; failing closed on stale-review dismissal",
+            { threadId: thread.threadId },
+          );
+          return "truncated-thread-scan";
+        }
+        const authorized = await isResolvedBlockingThreadAuthorized(
+          octokit,
+          ref,
+          thread,
+          self,
+        );
+        if (!authorized) {
+          logger.debug(
+            "Keeping Loupe REQUEST_CHANGES review: resolved blocker thread lacks authorized clearance",
+            { threadId: thread.threadId, resolvedBy: thread.resolvedBy },
+          );
+          return "unauthorized-blocker-resolution";
+        }
+      }
+      return undefined;
+    } catch (err: unknown) {
+      logger.warn(
+        "Could not query Loupe threads before stale-review dismissal; failing closed",
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+      return "thread-check-failed";
+    }
+  };
+
+  // Revalidate both PR-wide blocking-thread clearance and live PR freshness
+  // immediately before EACH `dismissReview` call.
+  const dismissedReviewIds: number[] = [];
+  const message = opts.message ?? "All Loupe blockers resolved.";
+  let stoppedReason: string | undefined;
+  for (const reviewId of verifiedReviewIds) {
+    const threadBlockReason = await verifyPrWideThreadClearance();
+    if (threadBlockReason) {
+      stoppedReason = threadBlockReason;
+      break;
+    }
+
+    if (typeof octokit.pulls?.get !== "function") {
+      stoppedReason = "freshness-check-unavailable";
+      break;
+    }
+
+    try {
+      const publishable = await checkPublishable(octokit, ref, opts.runHeadSha);
+      if (!publishable.publishable) {
+        logger.debug(
+          "Stopping stale Loupe REQUEST_CHANGES dismissal: PR is no longer on the reviewed head",
+          {
+            reason: publishable.reason,
+            runHeadSha: opts.runHeadSha,
+            remainingReviewId: reviewId,
+          },
+        );
+        stoppedReason = publishable.reason;
+        break;
+      }
+    } catch (err: unknown) {
+      logger.warn(
+        "Could not verify PR freshness before stale-review dismissal; failing closed",
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+      stoppedReason = "freshness-check-failed";
+      break;
+    }
+
+    try {
+      await octokit.pulls.dismissReview({
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        review_id: reviewId,
+        message,
+      });
+      dismissedReviewIds.push(reviewId);
+    } catch (err: unknown) {
+      logger.warn("Could not dismiss stale Loupe REQUEST_CHANGES review", {
+        reviewId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (dismissedReviewIds.length > 0) {
+    logger.info("Dismissed stale Loupe REQUEST_CHANGES review(s)", {
+      reviewIds: dismissedReviewIds,
+      headSha: opts.runHeadSha,
+      ...(stoppedReason ? { stoppedReason } : {}),
+    });
+    return {
+      dismissedReviewIds,
+      ...(stoppedReason ? { skippedReason: stoppedReason } : {}),
+    };
+  }
+  return {
+    dismissedReviewIds: [],
+    skippedReason: stoppedReason ?? "dismiss-failed",
+  };
 }

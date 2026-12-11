@@ -11,6 +11,7 @@ import {
   findingFingerprintMarker,
   formatThreadsText,
   listLoupeThreads,
+  listLoupeThreadsWithMeta,
   parseFindingFingerprint,
   parseLoupeThreadComment,
 } from "../src/index";
@@ -24,6 +25,7 @@ type MockThreadNode = {
   line: number | null;
   originalLine?: number | null;
   isResolved: boolean;
+  resolvedBy?: { readonly login?: string | null } | null;
   isOutdated?: boolean;
   comments: {
     nodes: Array<{
@@ -880,5 +882,49 @@ describe("stable code-context fingerprint (loupe:fp)", () => {
     expect(threads[0]?.rootCommentId).toBe(777);
     expect(threads[0]?.fingerprint).toBe(fp);
     expect(threads[0]?.replies[0]?.id).toBe(778);
+  });
+
+  it("never resolves Object.prototype keys like **Constructor** or **toString** as severity", () => {
+    const ctorBody = `**Constructor** · \`code\`\n\nBody\n\n<!-- loupe:code sha=${SHA} -->`;
+    const parsedCtor = parseLoupeThreadComment(ctorBody);
+    expect(parsedCtor?.severity).toBeUndefined();
+
+    const titledProto = `#### Prototype issue\n<sub>**toString** · \`code\`</sub>\n\nBody\n\n<!-- loupe:code sha=${SHA} -->`;
+    const parsedTitled = parseLoupeThreadComment(titledProto);
+    expect(parsedTitled?.severity).toBeUndefined();
+  });
+
+  it("listLoupeThreadsWithMeta returns resolvedBy and sets truncated=true at the 20-page cap", async () => {
+    const pages = Array.from({ length: 20 }, (_, i) => ({
+      hasNextPage: true,
+      endCursor: `c-${i + 1}`,
+      nodes:
+        i === 0
+          ? [
+              {
+                id: "PRRT_RES",
+                path: "src/a.ts",
+                line: 5,
+                isResolved: true,
+                resolvedBy: { login: "alice" },
+                comments: {
+                  nodes: [
+                    {
+                      body: `🔴 **Blocker**\n\nBug.\n\n<!-- loupe:code sha=${SHA} -->`,
+                      url: "https://github.com/context-labs/loupe/pull/42#discussion_r1",
+                      author: { __typename: "Bot", login: "github-actions" },
+                      replyTo: null,
+                    },
+                  ],
+                },
+              },
+            ]
+          : [],
+    }));
+    const { octokit } = makeMockOctokit(pages);
+    const res = await listLoupeThreadsWithMeta(octokit, REF);
+    expect(res.truncated).toBe(true);
+    expect(res.threads).toHaveLength(1);
+    expect(res.threads[0]?.resolvedBy).toBe("alice");
   });
 });
