@@ -3007,6 +3007,118 @@ describe("streaming upgrade model and consensus threading", () => {
     );
   });
 
+  it("applies cacheRetention precedence: explicit Action override > per-reviewer > top-level config", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-ret-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          cacheRetention: "short",
+          reviewers: [
+            { name: "alpha", prompt: "a", cacheRetention: "long" },
+            { name: "beta", prompt: "b" },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Without explicit Action override: reviewer-level beats top-level file default.
+      const fileOnlyCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        cacheRetention: "short",
+      };
+      await runReviews(fileOnlyCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.cacheRetention,
+      ).toBe("long");
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.cacheRetention,
+      ).toBe("short");
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input
+          .cacheRetentionOverride,
+      ).toBeUndefined();
+
+      // With explicit Action override: overrides both per-reviewer and top-level file settings.
+      reset();
+      const overrideCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        cacheRetention: "none",
+        cacheRetentionOverride: "none",
+        explicitInputs: { cacheRetention: "none" },
+      };
+      await runReviews(overrideCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.cacheRetention,
+      ).toBe("none");
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input
+          .cacheRetentionOverride,
+      ).toBe("none");
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.cacheRetention,
+      ).toBe("none");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies promptCache precedence: explicit Action override beats per-reviewer promptCache", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-pc-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          promptCache: false,
+          reviewers: [
+            {
+              name: "alpha",
+              prompt: "a",
+              promptCache: true,
+              cacheRetention: "long",
+            },
+            { name: "beta", prompt: "b" },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Without explicit Action override: reviewer-level promptCache:true wins over top-level false.
+      const fileOnlyCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        promptCache: false,
+      };
+      await runReviews(fileOnlyCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.promptCache,
+      ).toBe(true);
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.promptCache,
+      ).toBe(false);
+
+      // With explicit Action override prompt-cache: false: overrides per-reviewer promptCache:true.
+      reset();
+      const overrideCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        promptCache: false,
+        explicitInputs: { promptCache: false },
+      };
+      await runReviews(overrideCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.promptCache,
+      ).toBe(false);
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.promptCache,
+      ).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("uses a non-checkpoint marker for blocker upgrade REQUEST_CHANGES reviews in streaming and batch modes", async () => {
     for (const streamingPublication of [false, true]) {
       reset();

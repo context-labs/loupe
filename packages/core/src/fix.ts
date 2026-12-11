@@ -16,6 +16,7 @@ import {
   type Harness,
   type HarnessContext,
   type HarnessTraceEvent,
+  type PromptCacheRetention,
   type ReasoningEffort,
   type WhipConfig,
 } from "@loupe/harness";
@@ -24,7 +25,7 @@ import type { Logger } from "@loupe/logger";
 import { verifyCommandEnv } from "./env";
 import { resolveWithin } from "./paths";
 import { buildFixSystemPrompt } from "./prompt";
-import type { Severity } from "./types";
+import { resolveEffectiveCacheRetention, type Severity } from "./types";
 
 const DEFAULT_FIX_MAX_TURNS = 20;
 const DEFAULT_VERIFY_TIMEOUT_MS = 180_000;
@@ -54,6 +55,8 @@ export type VerifiedFixOptions = {
   readonly verifyCommand?: string;
   readonly apply?: boolean;
   readonly maxTurns?: number;
+  readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
   readonly timeoutMs?: number;
   readonly trace?: (event: HarnessTraceEvent) => void;
   readonly logger?: Logger;
@@ -455,6 +458,10 @@ export async function runVerifiedFix(
       whipConfig: opts.whipConfig,
       maxTurns: opts.maxTurns ?? DEFAULT_FIX_MAX_TURNS,
       reasoning: opts.reasoning,
+      cacheRetention: resolveEffectiveCacheRetention(
+        opts.promptCache,
+        opts.cacheRetention,
+      ),
       trace: opts.trace,
       phase: "fix",
       logger,
