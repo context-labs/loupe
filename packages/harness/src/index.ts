@@ -679,6 +679,9 @@ export function buildClaudeArgs(
 ): string[] {
   const args = [
     "-p",
+    // The reviewed worktree is untrusted: never load its project/local
+    // `.claude/settings*.json` (hooks, apiKeyHelper, env) or `.mcp.json`.
+    ...CLAUDE_ISOLATION_ARGS,
     "--permission-mode",
     ctx.readOnly === false ? "acceptEdits" : "plan",
     "--append-system-prompt",
@@ -688,6 +691,15 @@ export function buildClaudeArgs(
   if (ctx.reasoning) args.push("--effort", ctx.reasoning);
   return args;
 }
+
+/** Flags that stop `claude` from loading config out of the reviewed worktree. */
+export const CLAUDE_ISOLATION_ARGS: readonly string[] = [
+  "--setting-sources",
+  "user",
+  "--strict-mcp-config",
+  "--mcp-config",
+  '{"mcpServers":{}}',
+];
 
 /** Claude Code CLI: `claude -p` reads the user prompt from stdin. */
 export function claudeHarness(): Harness {
@@ -718,11 +730,43 @@ export function codexHarness(): Harness {
     name: "codex",
     credentialKeys: ["OPENAI_API_KEY"],
     available: () => commandExists("codex"),
-    review: (ctx) => {
+    review: async (ctx) => {
       // Codex has no system-prompt flag; prepend it to the piped input.
       const stdin = `${ctx.systemPrompt}\n\n---\n\n${ctx.userPrompt}`;
-      return runCli("codex", buildCodexArgs(ctx), stdin, ctx);
+      const home = mkdtempSync(join(tmpdir(), "loupe-codex-"));
+      try {
+        return await runCli("codex", buildCodexArgs(ctx), stdin, {
+          ...ctx,
+          env: codexEnv(ctx.env, home),
+        });
+      } finally {
+        try {
+          rmSync(home, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup so a temp-dir removal error never masks a CLI failure.
+        }
+      }
     },
+  };
+}
+
+/**
+ * Child env for `codex exec`: a throwaway HOME/CODEX_HOME so codex never reads
+ * or mutates the operator's `~/.codex` (auth, config, trusted projects) and
+ * treats the reviewed worktree as untrusted. With an empty CODEX_HOME there is
+ * no `auth.json`, and `codex exec` ignores OPENAI_API_KEY; it reads
+ * CODEX_API_KEY instead, so map the resolved key onto it.
+ */
+export function codexEnv(
+  ctxEnv: Record<string, string>,
+  home: string,
+): Record<string, string> {
+  const codexKey = ctxEnv["CODEX_API_KEY"] || ctxEnv["OPENAI_API_KEY"];
+  return {
+    ...ctxEnv,
+    ...(codexKey ? { CODEX_API_KEY: codexKey } : {}),
+    HOME: home,
+    CODEX_HOME: home,
   };
 }
 

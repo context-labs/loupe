@@ -75,6 +75,12 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
   JSON); the core parses it. Adapters stay dumb.
 - `runCli` (generic) pipes the prompt on stdin — used by `claude`
   (`--append-system-prompt`, `--model`) and `codex` (system prepended to stdin).
+  The reviewed worktree is untrusted: `claude` runs with `--setting-sources user
+  --strict-mcp-config --mcp-config '{"mcpServers":{}}'` so project
+  `.claude/settings*.json` and `.mcp.json` never load, and `codex` runs with a
+  throwaway `HOME`/`CODEX_HOME` (deleted after the run) with `OPENAI_API_KEY`
+  mirrored to `CODEX_API_KEY` (existing `~/.codex/auth.json` logins are not
+  inherited).
 - `runWhipStreaming` runs `whip run --format json` and consumes the NDJSON event
   stream live: `reasoning`/`text` deltas become throttled `thinking` /
   `streaming reply` logs, `tool_start`/`tool_end` become `tool call` logs; it
