@@ -1507,7 +1507,9 @@ async function runFix(
   try {
     const harness = getHarness(config.harnessName);
     const customApiKeyEnvs =
-      harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
+      harness.name === "pi" || harness.name === "whip"
+        ? whipApiKeyEnvs(config.whipConfig)
+        : [];
     const credentialKeys =
       customApiKeyEnvs.length > 0
         ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
@@ -2401,7 +2403,7 @@ export async function handleComment(
         : fixMatch
           ? "fix"
           : "answer";
-    if (isReviewCommand) process.exitCode = 1;
+    process.exitCode = 1;
     try {
       await postFailure(reply, what, err, logger);
     } catch (postErr) {
@@ -2492,7 +2494,14 @@ export async function handleComment(
       }
       await reply.post(confirmation);
     } catch (err) {
-      await postFailure(reply, "dismissal", err, logger);
+      process.exitCode = 1;
+      try {
+        await postFailure(reply, "dismissal", err, logger);
+      } catch (postErr) {
+        logger.warn("Could not post dismissal failure comment", {
+          error: postErr instanceof Error ? postErr.message : String(postErr),
+        });
+      }
     }
     return;
   }
@@ -2737,7 +2746,9 @@ export async function handleComment(
   try {
     const harness = getHarness(config.harnessName);
     const customApiKeyEnvs =
-      harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
+      harness.name === "pi" || harness.name === "whip"
+        ? whipApiKeyEnvs(config.whipConfig)
+        : [];
     const credentialKeys =
       customApiKeyEnvs.length > 0
         ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
@@ -2802,6 +2813,7 @@ export async function handleComment(
       : "I couldn't produce an answer for that.";
     await reply.post(answer);
   } catch (err) {
+    process.exitCode = 1;
     try {
       await postFailure(reply, "answer", err, logger);
     } catch (postErr) {
@@ -2810,7 +2822,6 @@ export async function handleComment(
       });
     }
     if (err instanceof HarnessError) {
-      process.exitCode = 1;
       throw err;
     }
   } finally {

@@ -12,15 +12,15 @@ inputs:
   # .loupe.json wins; set an input here only to override the file. Built-in
   # fallbacks (whip / moonshotai/kimi-k3.1-pro / harness-default effort / chill / UTC) apply when neither is set.
   harness:
-    description: "Which agent harness to review with (whip, pi, claude, codex). Overrides .loupe.json; default whip."
+    description: "Which agent harness to review with (whip, pi, claude, codex). Overrides per-reviewer and top-level .loupe.json; default whip."
     required: false
     default: ""
   model:
-    description: "Model id for the harness (e.g. moonshotai/kimi-k3.1-pro, claude-opus-4-8). Precedence: input -> .loupe.json reviewer/top-level model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro."
+    description: "Model id for the harness (e.g. moonshotai/kimi-k3.1-pro, claude-opus-4-8). Overrides per-reviewer and top-level .loupe.json (and suppresses configured ensemble when ensemble input is unset). Precedence: input -> .loupe.json reviewer -> top-level model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro."
     required: false
     default: ""
   reasoning:
-    description: "Reasoning effort: low, medium, or high, passed to the harness natively. Overrides .loupe.json; unset = the harness's own default."
+    description: "Reasoning effort: low, medium, or high, passed to the harness natively. Overrides per-reviewer and top-level .loupe.json; unset = the harness's own default."
     required: false
     default: ""
   prompt-file:
@@ -36,7 +36,7 @@ inputs:
     required: false
     default: "CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md"
   dir:
-    description: "Restrict the review to one or more repo directories, comma-separated (e.g. inference,elixir_engine). Several are reviewed together from the repo root. Overrides .loupe.json."
+    description: "Restrict the review to one or more repo directories, comma-separated (e.g. inference,elixir_engine). Several are reviewed together from the repo root. Overrides per-reviewer and top-level .loupe.json."
     required: false
     default: ""
   config:
@@ -48,7 +48,7 @@ inputs:
     required: false
     default: ""
   profile:
-    description: "Noise profile: quiet | chill | assertive. Overrides .loupe.json; default chill."
+    description: "Noise profile: quiet | chill | assertive. Overrides per-reviewer and top-level .loupe.json; default chill."
     required: false
     default: ""
   verify:
@@ -56,15 +56,15 @@ inputs:
     required: false
     default: ""
   verify-harness:
-    description: "Optional harness override for the verification pass (whip, pi, claude, codex). Overrides .loupe.json; unset = same as harness."
+    description: "Optional harness override for the verification pass (whip, pi, claude, codex). Overrides per-reviewer and top-level .loupe.json; unset = same as harness."
     required: false
     default: ""
   verify-model:
-    description: "Optional model id for the verification pass (cross-model verification). Overrides .loupe.json; unset = same as model."
+    description: "Optional model id for the verification pass (cross-model verification). Overrides per-reviewer and top-level .loupe.json; unset = same as model."
     required: false
     default: ""
   verify-reasoning:
-    description: "Optional reasoning effort for the verification pass (low, medium, high). Overrides .loupe.json; unset = same as reasoning."
+    description: "Optional reasoning effort for the verification pass (low, medium, high). Overrides per-reviewer and top-level .loupe.json; unset = same as reasoning."
     required: false
     default: ""
   full:
@@ -72,7 +72,7 @@ inputs:
     required: false
     default: "false"
   ensemble:
-    description: "Comma-separated models to ensemble; keep findings a majority agree on."
+    description: "Comma-separated models to ensemble; keep findings a majority agree on. Overrides per-reviewer and top-level .loupe.json."
     required: false
     default: ""
   skills:
@@ -84,7 +84,7 @@ inputs:
     required: false
     default: ""
   max-turns:
-    description: "Cap on the agentic tool loop. Overrides .loupe.json; default 20."
+    description: "Cap on the agentic tool loop. Overrides per-reviewer and top-level .loupe.json; default 20."
     required: false
     default: ""
   verify-command:
@@ -96,11 +96,11 @@ inputs:
     required: false
     default: ""
   max-comments:
-    description: "Max inline comments per review; extras are ranked by severity into a collapsed summary section. Overrides .loupe.json; default 10."
+    description: "Max inline comments per review; extras are ranked by severity into a collapsed summary section. Overrides per-reviewer and top-level .loupe.json; default 10."
     required: false
     default: ""
   prompt-cache:
-    description: "Send a prompt-cache key for prefix caching (true/false). Set false for models whose endpoint rejects prompt_cache_key. Overrides .loupe.json; default true (empty = use .loupe.json or true)."
+    description: "Send a prompt-cache key for prefix caching (true/false). Set false for models whose endpoint rejects prompt_cache_key. Overrides per-reviewer and top-level .loupe.json; default true (empty = use .loupe.json or true)."
     required: false
     default: ""
   cache-retention:
@@ -108,7 +108,7 @@ inputs:
     required: false
     default: ""
   prior-comments:
-    description: "What to do with loupe's prior inline comments on a re-review: resolve (default), delete, or keep. Overrides .loupe.json."
+    description: "What to do with loupe's prior inline comments on a re-review: resolve (default), delete, or keep. Overrides per-reviewer and top-level .loupe.json."
     required: false
     default: ""
   cross-reviewer-dedup:

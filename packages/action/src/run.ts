@@ -120,7 +120,9 @@ export async function resolveHarness(input: {
     throw new Error(`Harness "${harness.name}" CLI is not installed.`);
   }
   const customApiKeyEnvs =
-    harness.name === "pi" ? whipApiKeyEnvs(input.whipConfig) : [];
+    harness.name === "pi" || harness.name === "whip"
+      ? whipApiKeyEnvs(input.whipConfig)
+      : [];
   const credentialKeys =
     customApiKeyEnvs.length > 0
       ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]

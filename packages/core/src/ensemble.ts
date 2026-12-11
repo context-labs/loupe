@@ -971,13 +971,18 @@ export function mergeConsensus(
   const anyVerifiedMinority = withConsensus.some(
     (c) => c.verifiedMinority === true,
   );
+  const allVerifiedMinority = withConsensus.every(
+    (c) => c.verifiedMinority === true,
+  );
+  const keepVerifiedMinority =
+    (agreedModels.length < 2 && anyVerifiedMinority) ||
+    (allVerifiedMinority &&
+      agreedModels.length < majority(Math.max(2, panelModels.length)));
   return {
     agreedModels,
     panelModels,
     agreement,
-    ...(agreedModels.length < 2 && anyVerifiedMinority
-      ? { verifiedMinority: true }
-      : {}),
+    ...(keepVerifiedMinority ? { verifiedMinority: true } : {}),
   };
 }
 

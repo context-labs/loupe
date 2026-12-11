@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
 
 import {
   anchorLabel,
@@ -12,6 +12,7 @@ import {
   compareEvalReports,
   createReviewRunCache,
   dedupeFindings,
+  findDuplicateEnsembleLeg,
   formatThreadsText,
   harvestPullRequestOutcomes,
   listLoupeThreads,
@@ -354,6 +355,148 @@ export function resolveCliReviewerOptions({
   };
 }
 
+export function parseCliEnsemble(
+  raw: string | undefined,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  const models = raw
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  if (models.length < 2) {
+    throw new Error(
+      `Invalid --ensemble "${raw}": at least 2 models are required`,
+    );
+  }
+  const dup = findDuplicateEnsembleLeg(models);
+  if (dup) {
+    throw new Error(
+      `Invalid --ensemble "${raw}": duplicate canonical model "${dup.canonicalModel}"`,
+    );
+  }
+  return models;
+}
+
+export function resolveEvalConfigPath(
+  configPath: string,
+  repoDir: string,
+): string {
+  if (isAbsolute(configPath)) return configPath;
+  const fromCwd = resolve(configPath);
+  if (existsSync(fromCwd)) return fromCwd;
+  return resolve(repoDir, configPath);
+}
+
+export type LocalSpec = {
+  readonly label: string;
+  readonly run: () => Promise<ProducedReview>;
+};
+
+export function buildLocalReviewerSpecs(params: {
+  readonly reviewers: readonly Reviewer[];
+  readonly settings: LoupeSettings;
+  readonly diff: Parameters<typeof produceLocalReview>[0]["diff"];
+  readonly workdir: string;
+  readonly conventionPaths: readonly string[];
+  readonly explicitDirs?: readonly string[];
+  readonly dirs?: readonly string[];
+  readonly harnessName: string;
+  readonly explicitHarness?: string;
+  readonly explicitModel?: string;
+  readonly model: string;
+  readonly explicitReasoning?: string;
+  readonly reasoning?: ReasoningEffort;
+  readonly explicitProfile?: string;
+  readonly profile: Profile;
+  readonly verify: boolean;
+  readonly verifyExplicit: boolean;
+  readonly agentic: boolean;
+  readonly agenticExplicit: boolean;
+  readonly explicitCacheRetention?: PromptCacheRetention;
+  readonly verifyCommand?: string;
+  readonly runCache: ReturnType<typeof createReviewRunCache>;
+  readonly logger: Logger;
+  readonly resolveOne: (
+    harnessName: string,
+  ) => Promise<{ harness: Harness; harnessEnv: Record<string, string> }>;
+  readonly produce?: typeof produceLocalReview;
+}): LocalSpec[] {
+  const produce = params.produce ?? produceLocalReview;
+  return params.reviewers.map((r) => {
+    const reviewerHarnessName =
+      params.explicitHarness ?? r.harness ?? params.harnessName;
+    const verify = params.verifyExplicit
+      ? params.verify
+      : (r.verify ?? params.settings.verify ?? true);
+    return {
+      label: r.name,
+      run: async () => {
+        const resolved = await resolveEnsembleAndVerifyHarnesses({
+          defaultHarnessName: reviewerHarnessName,
+          verify,
+          verifyHarnessName: r.verifyHarness ?? params.settings.verifyHarness,
+          ensembleModels:
+            params.explicitModel === undefined
+              ? (r.ensemble ?? params.settings.ensemble)
+              : undefined,
+          cacheRetentionOverride: params.explicitCacheRetention,
+          resolveOne: params.resolveOne,
+        });
+        return produce({
+          diff: params.diff,
+          harness: resolved.harness,
+          harnessEnv: resolved.harnessEnv,
+          workdir: params.workdir,
+          whipConfig: params.settings.whip,
+          conventionPaths: params.conventionPaths,
+          dirs: params.explicitDirs ?? r.dirs ?? params.dirs,
+          reviewerName: r.name,
+          guidance: r.guidance,
+          include: r.include,
+          exclude: r.exclude,
+          whenChanged: r.whenChanged,
+          agentic: params.agenticExplicit
+            ? params.agentic
+            : (r.agentic ?? true),
+          model: params.explicitModel ?? r.model ?? params.model,
+          reasoning: params.explicitReasoning
+            ? params.reasoning
+            : r.reasoning
+              ? parseReasoning(r.reasoning)
+              : params.reasoning,
+          profile: params.explicitProfile
+            ? params.profile
+            : (r.profile ?? params.profile),
+          verify,
+          verifyHarness: resolved.verifyHarness,
+          verifyHarnessEnv: resolved.verifyHarnessEnv,
+          verifyModel: r.verifyModel ?? params.settings.verifyModel,
+          verifyReasoning: r.verifyReasoning ?? params.settings.verifyReasoning,
+          verifyCommand: params.verifyCommand,
+          pathInstructions: r.pathInstructions,
+          precedentsText: r.precedentsText ?? params.settings.precedentsText,
+          hotspots: r.hotspots ?? params.settings.hotspots,
+          incidentMemoryText:
+            r.incidentMemoryText ?? params.settings.incidentMemoryText,
+          ensembleModels: resolved.ensembleModels,
+          skills: r.skills,
+          timezone: params.settings.timezone ?? "UTC",
+          maxTurns: r.maxTurns ?? params.settings.maxTurns,
+          maxComments: r.maxComments ?? params.settings.maxComments,
+          procedure: r.procedure ?? params.settings.procedure,
+          promptCache: r.promptCache ?? params.settings.promptCache,
+          cacheRetention:
+            params.explicitCacheRetention ??
+            r.cacheRetention ??
+            params.settings.cacheRetention,
+          runCache: params.runCache,
+          logger: params.logger,
+        });
+      },
+    };
+  });
+}
+
 export type LocalFindingEntry = Finding & {
   readonly reviewer: string;
   readonly capped?: boolean;
@@ -606,12 +749,7 @@ program
           opts.cacheRetention ?? settings.cacheRetention,
         );
         const verify = verifyExplicit ? opts.verify : (settings.verify ?? true);
-        const explicitEnsemble = opts.ensemble
-          ? opts.ensemble
-              .split(",")
-              .map((m) => m.trim())
-              .filter(Boolean)
-          : undefined;
+        const explicitEnsemble = parseCliEnsemble(opts.ensemble);
         const ensembleModels =
           explicitEnsemble ??
           (opts.model === undefined ? settings.ensemble : undefined);
@@ -1019,25 +1157,21 @@ program
         });
         const resolvedHarnesses = new Map<
           string,
-          { harness: Harness; harnessEnv: Record<string, string> }
+          Promise<{ harness: Harness; harnessEnv: Record<string, string> }>
         >();
-        const getResolvedHarness = async (name: string) => {
+        const getResolvedHarness = (name: string) => {
           const cached = resolvedHarnesses.get(name);
           if (cached) return cached;
-          const resolved = await resolveHarness({
+          const pending = resolveHarness({
             harnessName: name,
             providers,
             whipConfig: settings.whip,
             logger,
           });
-          resolvedHarnesses.set(name, resolved);
-          return resolved;
+          resolvedHarnesses.set(name, pending);
+          return pending;
         };
 
-        type LocalSpec = {
-          readonly label: string;
-          readonly run: () => Promise<ProducedReview>;
-        };
         const runCache = createReviewRunCache();
         const specs: LocalSpec[] = [];
 
@@ -1051,74 +1185,34 @@ program
               );
             }
           }
-          for (const r of reviewers) {
-            const reviewerHarnessName =
-              opts.harness ?? r.harness ?? harnessName;
-            const verify = verifyExplicit
-              ? opts.verify
-              : (r.verify ?? settings.verify ?? true);
-            const resolved = await resolveEnsembleAndVerifyHarnesses({
-              defaultHarnessName: reviewerHarnessName,
-              verify,
-              verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
-              ensembleModels:
-                opts.model === undefined
-                  ? (r.ensemble ?? settings.ensemble)
-                  : undefined,
-              cacheRetentionOverride: parseCacheRetention(opts.cacheRetention),
+          specs.push(
+            ...buildLocalReviewerSpecs({
+              reviewers,
+              settings,
+              diff,
+              workdir: opts.workdir,
+              conventionPaths,
+              explicitDirs,
+              dirs,
+              harnessName,
+              explicitHarness: opts.harness,
+              explicitModel: opts.model,
+              model,
+              explicitReasoning: opts.reasoning,
+              reasoning,
+              explicitProfile: opts.profile,
+              profile,
+              verify: opts.verify,
+              verifyExplicit,
+              agentic: opts.agentic,
+              agenticExplicit,
+              explicitCacheRetention: parseCacheRetention(opts.cacheRetention),
+              verifyCommand: opts.verifyCommand,
+              runCache,
+              logger,
               resolveOne: getResolvedHarness,
-            });
-            specs.push({
-              label: r.name,
-              run: () =>
-                produceLocalReview({
-                  diff,
-                  harness: resolved.harness,
-                  harnessEnv: resolved.harnessEnv,
-                  workdir: opts.workdir,
-                  whipConfig: settings.whip,
-                  conventionPaths,
-                  dirs: explicitDirs ?? r.dirs ?? dirs,
-                  reviewerName: r.name,
-                  guidance: r.guidance,
-                  include: r.include,
-                  exclude: r.exclude,
-                  whenChanged: r.whenChanged,
-                  agentic: agenticExplicit ? opts.agentic : (r.agentic ?? true),
-                  model: opts.model ?? r.model ?? model,
-                  reasoning: opts.reasoning
-                    ? reasoning
-                    : r.reasoning
-                      ? parseReasoning(r.reasoning)
-                      : reasoning,
-                  profile: opts.profile ? profile : (r.profile ?? profile),
-                  verify,
-                  verifyHarness: resolved.verifyHarness,
-                  verifyHarnessEnv: resolved.verifyHarnessEnv,
-                  verifyModel: r.verifyModel ?? settings.verifyModel,
-                  verifyReasoning:
-                    r.verifyReasoning ?? settings.verifyReasoning,
-                  verifyCommand: opts.verifyCommand,
-                  pathInstructions: r.pathInstructions,
-                  precedentsText: r.precedentsText ?? settings.precedentsText,
-                  hotspots: r.hotspots ?? settings.hotspots,
-                  incidentMemoryText:
-                    r.incidentMemoryText ?? settings.incidentMemoryText,
-                  ensembleModels: resolved.ensembleModels,
-                  skills: r.skills,
-                  timezone: settings.timezone ?? "UTC",
-                  maxTurns: r.maxTurns ?? settings.maxTurns,
-                  maxComments: r.maxComments ?? settings.maxComments,
-                  procedure: r.procedure ?? settings.procedure,
-                  promptCache: r.promptCache ?? settings.promptCache,
-                  cacheRetention: opts.cacheRetention
-                    ? cacheRetention
-                    : (r.cacheRetention ?? settings.cacheRetention),
-                  runCache,
-                  logger,
-                }),
-            });
-          }
+            }),
+          );
         } else {
           if (opts.reviewer) {
             throw new Error(
@@ -1536,7 +1630,12 @@ program
             ...(opts.label ? { label: opts.label } : {}),
           });
         } else {
-          const settings = opts.config ? loadSettings(opts.config) : {};
+          const resolvedConfigPath = opts.config
+            ? resolveEvalConfigPath(opts.config, opts.repoDir)
+            : undefined;
+          const settings = resolvedConfigPath
+            ? loadSettings(resolvedConfigPath)
+            : {};
           const harnessName = opts.harness ?? settings.harness ?? "whip";
           const providers = resolveProviders(opts.providers, {
             env: opts.infisicalEnv,
@@ -1593,7 +1692,7 @@ program
             verifyModel: verifyModelOverride,
             verifyReasoning: verifyReasoningOverride,
             reviewerFilter: opts.reviewer,
-            configPath: opts.config,
+            configPath: resolvedConfigPath,
             profile: opts.profile ? parseProfile(opts.profile) : undefined,
             agentic: agenticOverride,
             maxTurns: opts.maxTurns,

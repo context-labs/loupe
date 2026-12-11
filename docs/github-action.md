@@ -158,7 +158,14 @@ and updates the combined summary progressively), `prompt-cache` (default
 `true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prior-comments` (default `resolve`),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
-directory. `verify-harness`, `verify-model`, and `verify-reasoning` override the
+directory. Explicit Action inputs (`harness`, `dir`, `model`, `reasoning`,
+`verify-harness`, `verify-model`, `verify-reasoning`, `profile`, `ensemble`,
+`max-turns`, `max-comments`, `prior-comments`, `prompt-cache`) follow
+**explicit Action input / `LOUPE_*` env -> per-reviewer `.loupe.json` ->
+top-level `.loupe.json` -> built-in default**; `verify` is the intentional
+exception where per-reviewer `verify` still wins over the Action input. Setting
+an explicit `model` input without `ensemble` suppresses configured `ensemble`
+panels. `verify-harness`, `verify-model`, and `verify-reasoning` override the
 harness, model, and reasoning effort for the verification pass (cross-harness /
 cross-model verification); when unset, verification uses the reviewer's
 `harness`, `model`, and `reasoning`.
