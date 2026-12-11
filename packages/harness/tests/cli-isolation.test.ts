@@ -117,6 +117,13 @@ describe("codex runs against a throwaway HOME/CODEX_HOME", () => {
     ` codexKey: process.env.CODEX_API_KEY === ${JSON.stringify(KEY)} }));\n` +
     `process.exit(stdin.includes("FAIL") ? 1 : 0);`;
 
+  it("declares both OPENAI_API_KEY and CODEX_API_KEY in credentialKeys", () => {
+    expect(codexHarness().credentialKeys).toEqual([
+      "OPENAI_API_KEY",
+      "CODEX_API_KEY",
+    ]);
+  });
+
   it("isolates HOME/CODEX_HOME, forwards the key, and removes the dir on success", async () => {
     vi.stubEnv("HOME", "/operator/home");
     fakeCli("codex", report);

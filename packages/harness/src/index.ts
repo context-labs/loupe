@@ -728,7 +728,7 @@ export function buildCodexArgs(
 export function codexHarness(): Harness {
   return {
     name: "codex",
-    credentialKeys: ["OPENAI_API_KEY"],
+    credentialKeys: ["OPENAI_API_KEY", "CODEX_API_KEY"],
     available: () => commandExists("codex"),
     review: async (ctx) => {
       // Codex has no system-prompt flag; prepend it to the piped input.

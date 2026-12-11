@@ -28,7 +28,7 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 | `whip` | (none) | With a `.loupe.json` `whip` block, loupe forwards each env var named by `provider.apiKeyEnv` and `providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
 | `pi` | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (22 built-in env vars + custom `whip` `apiKeyEnv` vars) | In-process multi-provider harness (no CLI install). Also forwards every `apiKeyEnv` declared on `whip.provider` and `whip.providers[]` (subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
 | `claude` | `ANTHROPIC_API_KEY` | Falls back to the local `claude` login if the key is absent. |
-| `codex` | `OPENAI_API_KEY` (mirrored to `CODEX_API_KEY` when `CODEX_API_KEY` is unset/empty) | Runs in a fresh temporary `HOME`/`CODEX_HOME`, so existing local `~/.codex/auth.json` logins are not inherited; a forwarded API key (`CODEX_API_KEY` or `OPENAI_API_KEY`) is required. |
+| `codex` | `OPENAI_API_KEY`, `CODEX_API_KEY` | Runs in a fresh temporary `HOME`/`CODEX_HOME`, so existing local `~/.codex/auth.json` logins are not inherited; a forwarded `CODEX_API_KEY` or `OPENAI_API_KEY` (mirrored to `CODEX_API_KEY` when `CODEX_API_KEY` is unset/empty) is required. |
 
 ### Pi forwarded provider keys
 
