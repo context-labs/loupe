@@ -4649,16 +4649,24 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         ensembleModels: [
           { model: "google/gemini-4-neon", reasoning: "low" },
           { model: "google/gemini-4-neon", reasoning: "high" },
+          { model: "google/gemini-4-neon/low" },
         ],
       }),
     );
-    expect(seenCacheKeys).toHaveLength(2);
-    expect(seenCacheKeys[0]).not.toBe(seenCacheKeys[1]);
+    expect(seenCacheKeys).toHaveLength(3);
+    expect(new Set(seenCacheKeys).size).toBe(3);
     expect(
-      seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/low")),
+      seenCacheKeys.some((k) =>
+        k.endsWith("/pi/google/gemini-4-neon@reasoning=low"),
+      ),
     ).toBe(true);
     expect(
-      seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/high")),
+      seenCacheKeys.some((k) =>
+        k.endsWith("/pi/google/gemini-4-neon@reasoning=high"),
+      ),
+    ).toBe(true);
+    expect(
+      seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/low")),
     ).toBe(true);
   });
 });

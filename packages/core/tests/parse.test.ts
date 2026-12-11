@@ -285,4 +285,9 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
     expect(parsed.review.findings[0]?.path).toBe("src/a.ts");
     expect(parsed.review.findings[0]?.line).toBe(10);
   });
+
+  it("does not descend into nested properties of a truncated malformed review object", () => {
+    const malformed = '{"findings":"oops","metadata":{"checked":[';
+    expect(() => parseReviewOutput(malformed)).toThrow(/not a review/i);
+  });
 });

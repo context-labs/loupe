@@ -191,12 +191,10 @@ function execTypeCheckRaw(
     let out = "";
     let timedOut = false;
     let settled = false;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (result: RawTypeCheck): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
       resolve(result);
     };
     const append = (chunk: Buffer): void => {
@@ -207,11 +205,12 @@ function execTypeCheckRaw(
     const timer = setTimeout(() => {
       timedOut = true;
       killProcessTree(child, "SIGTERM", detached);
-      killTimer = setTimeout(
+      // Leave the unref'd SIGKILL escalation armed even after the shell closes
+      // so grandchildren that trap or delay SIGTERM are still terminated.
+      setTimeout(
         () => killProcessTree(child, "SIGKILL", detached),
         2_000,
-      );
-      killTimer.unref();
+      ).unref();
     }, timeoutMs);
     timer.unref();
     child.on("error", (err) => {
@@ -2555,7 +2554,7 @@ async function produceReviewCore(input: {
       const legPrompts = promptsForLeg(leg);
       const legCacheKey = cacheKey
         ? tag === "ensemble" && model
-          ? `${cacheKey}/${leg.harness.name}/${model}${leg.reasoning ? `/${leg.reasoning}` : ""}`
+          ? `${cacheKey}/${leg.harness.name}/${model}${leg.reasoning ? `@reasoning=${leg.reasoning}` : ""}`
           : cacheKey
         : undefined;
       logger.info("Running harness", {

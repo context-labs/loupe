@@ -7004,5 +7004,10 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     ];
     const updatedBody = String(updateCalls.at(-1)?.[0]?.body ?? "");
     expect(updatedBody).toContain("Keep this trailing paragraph intact.");
+    expect(
+      summaryTakeaway(
+        "<details>\n\n<details>\n\nInner\n\n</details>\n\n</details>\n\nActual summary.",
+      ),
+    ).toBe("Actual summary.");
   });
 });

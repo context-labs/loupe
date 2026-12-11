@@ -151,12 +151,13 @@ describe("runTypeCheck", () => {
     expect(run2.typeChecks?.has(`${missingDir}\0echo hi`)).toBe(false);
   });
 
-  it("terminates grandchild processes holding stdout open when verifyCommand times out", async () => {
+  it("terminates grandchild processes including SIGTERM-trapping children when verifyCommand times out", async () => {
     const cwd = tmp();
     const pidFile = join(cwd, "grandchild.pid");
-    // Spawn a grandchild process that inherits stdout/stderr; without process-group
-    // termination, killing only /bin/sh leaves the grandchild alive and hangs close.
-    const cmd = `node -e 'const { spawn } = require("node:child_process"); const fs = require("node:fs"); const c = spawn("sleep", ["30"], { stdio: "inherit" }); fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setTimeout(() => {}, 30000);'`;
+    // Spawn a grandchild that ignores SIGTERM and detaches stdio so the parent
+    // shell exits immediately on SIGTERM (firing close), verifying that the
+    // unref'd SIGKILL escalation still kills the surviving process group.
+    const cmd = `(trap '' TERM; exec sleep 30 >/dev/null 2>&1 </dev/null) & echo $! > ${JSON.stringify(pidFile)}; sleep 30`;
     const started = Date.now();
     const res = await runTypeCheck(
       cwd,
@@ -164,29 +165,28 @@ describe("runTypeCheck", () => {
       ["src/a.ts"],
       logger,
       undefined,
-      250,
+      400,
     );
     const elapsedMs = Date.now() - started;
 
     expect(res.status).toBe("skipped");
     expect(elapsedMs).toBeLessThan(5_000);
+    expect(existsSync(pidFile)).toBe(true);
 
-    if (existsSync(pidFile)) {
-      const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
-      if (Number.isInteger(grandchildPid) && grandchildPid > 0) {
-        let alive = true;
-        const deadline = Date.now() + 2_000;
-        while (Date.now() < deadline) {
-          try {
-            process.kill(grandchildPid, 0);
-          } catch {
-            alive = false;
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 25));
-        }
-        expect(alive).toBe(false);
+    const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+
+    let alive = true;
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(grandchildPid, 0);
+      } catch {
+        alive = false;
+        break;
       }
+      await new Promise((r) => setTimeout(r, 50));
     }
-  });
+    expect(alive).toBe(false);
+  }, 10_000);
 });

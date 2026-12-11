@@ -420,9 +420,21 @@ function extractTruncatedJsonObject(
     attempts++;
     const slice = unclosedTail.slice(idx);
     if (slice.length <= MAX_FALLBACK_SCAN_CHARS) {
+      const looksLikeJsonObject = /^\{\s*"(?:[^"\\]|\\.)*"\s*:/.test(slice);
       try {
         const parsed: unknown = parseLenient(slice);
         if (predicate(parsed)) return slice;
+        // Stop when an actual outer JSON object parses cleanly but fails the
+        // review shape predicate (e.g. `{"findings":"oops","metadata":{"checked":[`);
+        // descending into nested properties could fabricate a clean review.
+        if (
+          looksLikeJsonObject &&
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed)
+        ) {
+          return undefined;
+        }
       } catch {
         // Not a repairable JSON object from this offset; try the next `{`.
       }

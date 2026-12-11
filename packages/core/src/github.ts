@@ -3069,9 +3069,14 @@ function findingLead(body: string): string {
 
 /** Extract a crisp 1-line takeaway from a reviewer summary for the overview table. */
 export function summaryTakeaway(summary: string): string | undefined {
-  const withoutCode = summary
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/<details\b[\s\S]*?<\/details>/gi, " ");
+  let withoutCode = summary.replace(/```[\s\S]*?```/g, " ");
+  const innerDetailsRe =
+    /<details\b[^>]*>(?:(?!<details\b)[\s\S])*?<\/details>/gi;
+  for (let i = 0; i < 8; i++) {
+    const next = withoutCode.replace(innerDetailsRe, " ");
+    if (next === withoutCode) break;
+    withoutCode = next;
+  }
   const firstLine = withoutCode
     .split(/\r?\n/)
     .map((line) => line.replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s+)/, "").trim())
