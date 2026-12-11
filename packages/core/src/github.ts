@@ -25,6 +25,18 @@ import {
   findingFingerprintMarker,
   parseFindingFingerprint,
 } from "./fingerprint";
+import {
+  getSelfLogin,
+  isBotLogin,
+  isSameActor,
+  type PullRef,
+} from "./github-actor";
+export {
+  getSelfLogin,
+  isBotLogin,
+  isSameActor,
+  type PullRef,
+} from "./github-actor";
 import { stripDiffPrefix } from "./local";
 import {
   enrichMarkdownCitations,
@@ -35,6 +47,7 @@ import {
   type AggregatePromptFinding,
 } from "./markdown-enrich";
 import { resolveWithin } from "./paths";
+import { listLoupeThreads } from "./threads";
 import {
   anchorLabel,
   severityRank,
@@ -46,12 +59,6 @@ import {
   type ReviewOutput,
   type Severity,
 } from "./types";
-
-export type PullRef = {
-  readonly owner: string;
-  readonly repo: string;
-  readonly pull_number: number;
-};
 
 // Cap every paginated fetch. A fork PR can inflate files/comments/reviews
 // without limit, turning each run into a self-DoS (GitHub API + inference-token
@@ -223,29 +230,6 @@ export async function checkPrOpen(
   if (pr.merged) return { open: false, reason: "merged" };
   if (pr.state === "closed") return { open: false, reason: "closed" };
   return { open: true };
-}
-
-/** Login the workflow token posts as when `GET /user` is unavailable to it. */
-const ACTIONS_BOT_LOGIN = "github-actions[bot]";
-const selfLogins = new WeakMap<Octokit, Promise<string>>();
-
-/**
- * The login loupe's own comments and reviews carry. A PAT or app user token
- * answers `GET /user`; the default Actions token cannot, and posts as
- * github-actions[bot]. Marker text alone is not proof of authorship: a human
- * quoting loupe output carries the marker too, so every "is this mine" check
- * pairs the marker with this login.
- */
-export function getSelfLogin(octokit: Octokit): Promise<string> {
-  let cached = selfLogins.get(octokit);
-  if (!cached) {
-    cached = octokit.users
-      .getAuthenticated()
-      .then((r) => r.data.login)
-      .catch(() => ACTIONS_BOT_LOGIN);
-    selfLogins.set(octokit, cached);
-  }
-  return cached;
 }
 
 /**
@@ -767,6 +751,20 @@ function markerPrefix(reviewerName: string | undefined): string {
   return `<!-- loupe:${reviewerName ?? "default"} `;
 }
 
+/** Parse a review body that consists strictly of a single Loupe HTML marker. */
+export function parseLoupeReviewMarker(
+  body: string | null | undefined,
+): { readonly reviewer: string; readonly sha: string } | undefined {
+  if (!body) return undefined;
+  const trimmed = body.trim();
+  if (!trimmed) return undefined;
+  const match =
+    /^<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(trimmed);
+  const reviewer = match?.[1];
+  const sha = match?.[2];
+  return reviewer && sha ? { reviewer, sha } : undefined;
+}
+
 /** Parse only inline-finding markers, never summary markers. */
 function parseFindingMarker(
   body: string,
@@ -986,31 +984,6 @@ async function loadAllThreadComments(
     pages++;
   }
   return { comments: all, truncated: after !== null };
-}
-
-function stripBotSuffix(login: string): string {
-  return login.toLowerCase().replace(/\[bot\]$/, "");
-}
-
-/** True when `login` identifies the same actor as `self` (accounting for GraphQL omitting `[bot]`). */
-export function isSameActor(
-  login: string | null | undefined,
-  self: string,
-): boolean {
-  if (!login) return false;
-  if (login.toLowerCase() === self.toLowerCase()) return true;
-  const loginIsBot = /\[bot\]$/i.test(login);
-  const selfIsBot = /\[bot\]$/i.test(self);
-  if (loginIsBot !== selfIsBot) {
-    return stripBotSuffix(login) === stripBotSuffix(self);
-  }
-  return false;
-}
-
-/** True when a login belongs to a GitHub App / Actions bot rather than a human user. */
-export function isBotLogin(login: string): boolean {
-  const lower = login.toLowerCase();
-  return lower.endsWith("[bot]") || lower === "github-actions";
 }
 
 /**
@@ -1566,11 +1539,17 @@ export async function submitRequestChangesReview(
   body: string,
   logger: Logger,
 ): Promise<boolean> {
+  const trimmed = body.trim();
+  const stampedBody = trimmed
+    ? parseFindingMarker(trimmed)
+      ? body
+      : `${trimmed}\n\n${makeMarker(undefined, headSha)}`
+    : makeMarker(undefined, headSha);
   try {
     await octokit.pulls.createReview({
       ...ref,
       commit_id: headSha,
-      body,
+      body: stampedBody,
       event: "REQUEST_CHANGES",
       comments: [],
     });
@@ -3276,6 +3255,7 @@ export type CombinedSummaryRow = {
   readonly resolvedCount?: number;
   readonly batchableSuggestions?: number;
   readonly blockers?: number;
+  readonly unanchoredBlockers?: number;
   readonly warnings?: number;
   readonly nits?: number;
   readonly failed?: boolean;
@@ -3324,6 +3304,7 @@ const summaryRowSchema = z.object({
   resolvedCount: z.number().int().nonnegative().optional(),
   batchableSuggestions: z.number().int().nonnegative().optional(),
   blockers: z.number().int().nonnegative().optional(),
+  unanchoredBlockers: z.number().int().nonnegative().optional(),
   warnings: z.number().int().nonnegative().optional(),
   nits: z.number().int().nonnegative().optional(),
   failed: z.boolean().optional(),
@@ -4355,6 +4336,11 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const commitLink = `[\`${shortSha}\`](${commitUrl})`;
   const checked = review.checked ?? [];
   const counts = countSeverities(inline, review, overflow, demotedBy422);
+  const unanchoredBlockers = [
+    ...overflow,
+    ...review.concerns,
+    ...demotedBy422,
+  ].filter((item) => item.severity === "blocker").length;
   const filteredCleanSummary =
     counts.blockers + counts.warnings + counts.nits === 0 &&
     dropped.length === 0
@@ -4455,6 +4441,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
       : {}),
     ...(batchableSuggestions > 0 ? { batchableSuggestions } : {}),
     blockers: counts.blockers,
+    ...(counts.blockers > 0 ? { unanchoredBlockers } : {}),
     warnings: counts.warnings,
     nits: counts.nits,
     ...(degraded ? { degraded: true } : {}),
@@ -4768,6 +4755,7 @@ export type PostReviewPublishMeta = {
   readonly requestedChanges: boolean;
   readonly effectiveInline?: readonly Finding[];
   readonly effectiveDropped?: readonly Note[];
+  readonly demotedBy422?: readonly Finding[];
 };
 
 /**
@@ -4946,7 +4934,7 @@ export async function upsertCombinedSummary(
   octokit: Octokit,
   ref: PullRef,
   body: string,
-): Promise<void> {
+): Promise<string> {
   const self = await getSelfLogin(octokit);
   const comments = await listIssueComments(octokit, ref);
   const prior = [...comments]
@@ -5089,6 +5077,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
       }
     }
   }
+  return markedBody;
 }
 
 /** GitHub's 422 for a REQUEST_CHANGES review on a PR the caller authored. */
@@ -5472,9 +5461,12 @@ export async function postReview(
       const payload = {
         ...ref,
         commit_id: opts.headSha,
-        // GitHub requires content when a review has no inline comments. Keep that
-        // body visually empty while preserving PR-level blocker verdicts.
-        body: batch.length > 0 ? "" : tag,
+        // Stamp Loupe's invisible provenance marker on every REQUEST_CHANGES
+        // review (even when inline comments are present) so stale-review
+        // auto-dismissal can reliably separate Loupe reviews from human reviews
+        // under a shared PAT, and on body-only reviews where GitHub requires
+        // non-empty content. Keep inline COMMENT reviews visually empty.
+        body: wantChanges || batch.length === 0 ? tag : "",
         comments: batch.map((s) => s.comment),
       };
       try {
@@ -5767,6 +5759,11 @@ export async function postReview(
           requestedChanges,
           effectiveInline: acceptedInline,
           effectiveDropped: partialDropped,
+          ...(rejectedFindings.size > 0
+            ? {
+                demotedBy422: toPost.filter((f) => rejectedFindings.has(f)),
+              }
+            : {}),
         });
       }
       throw partialFailureError;
@@ -6026,8 +6023,535 @@ export async function postReview(
       requestedChanges,
       effectiveInline,
       effectiveDropped,
+      ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     });
   }
 
   return summaryBody;
+}
+
+export type DismissStaleRequestChangesOptions = {
+  /** PR head SHA this clearance decision was computed against. */
+  readonly runHeadSha: string;
+  /** True when this run still has any active blocker (inline, overflow, concern, or 422-demoted). */
+  readonly hasActiveBlockers?: boolean;
+  /** True when any reviewer in this run ran degraded (including incremental === "unknown"). */
+  readonly degraded?: boolean;
+  /** True when any reviewer in this run failed or was skipped. */
+  readonly incomplete?: boolean;
+  /**
+   * Final merged combined summary body written by the orchestrator. When
+   * omitted, PR issue comments are fetched and checked for Loupe summaries.
+   */
+  readonly combinedSummaryBody?: string;
+  /**
+   * When true, fail closed if no Loupe combined summary is available to check
+   * preserved non-reassessed reviewers.
+   */
+  readonly requireCombinedSummary?: boolean;
+  /**
+   * When true (used by `@loupe dismiss` where no review re-ran to refresh the
+   * summary), anchored inline blockers recorded in summary rows are allowed
+   * when `unanchoredBlockers === 0` (or legacy rows account for every blocker
+   * via anchored inline finding URLs without unanchored blocker markup), since
+   * PR-wide `listLoupeThreads({ unresolvedOnly: true })` checks inline threads.
+   */
+  readonly allowAnchoredInlineBlockers?: boolean;
+  /** Optional dismissal message passed to `pulls.dismissReview`. */
+  readonly message?: string;
+};
+
+export type DismissStaleRequestChangesResult = {
+  readonly dismissedReviewIds: readonly number[];
+  readonly skippedReason?: string;
+};
+
+function hasUnanchoredBlockerMarkup(content: string): boolean {
+  const concernsIdx = content.indexOf("#### PR-level concerns");
+  if (concernsIdx >= 0) {
+    const afterConcerns = content.slice(concernsIdx);
+    const headingLen = "#### PR-level concerns".length;
+    const nextSection = afterConcerns
+      .slice(headingLen)
+      .search(/\n(?:###|####|<details>|<sub>)/);
+    const concernsSlice =
+      nextSection >= 0
+        ? afterConcerns.slice(0, headingLen + nextSection)
+        : afterConcerns;
+    if (concernsSlice.includes("🔴") || concernsSlice.includes("[!CAUTION]")) {
+      return true;
+    }
+  }
+  const overflowMatch =
+    /<details><summary>Additional findings \(ranked below the \d+-comment cap\)<\/summary>([\s\S]*?)<\/details>/.exec(
+      content,
+    );
+  if (overflowMatch?.[1] && /\[blocker\]/i.test(overflowMatch[1])) {
+    return true;
+  }
+  const otherNotesMatch =
+    /<details><summary>Other notes \(\d+\)<\/summary>([\s\S]*?)<\/details>/.exec(
+      content,
+    );
+  if (
+    otherNotesMatch?.[1] &&
+    /🔴\s*\*\*Blocker\*\*/i.test(otherNotesMatch[1])
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function checkSummaryRowBlocking(
+  row: CombinedSummaryRow,
+  content: string,
+  allowAnchoredInlineBlockers: boolean,
+): string | undefined {
+  const counts = rowCounts(row);
+  if (counts.failed) return "preserved-failed";
+  if (counts.degraded) return "preserved-degraded";
+  if (counts.running) return "preserved-running";
+  if (counts.skipped) return "preserved-skipped";
+  if (counts.blockers <= 0) return undefined;
+
+  if (!allowAnchoredInlineBlockers) {
+    return "preserved-blockers";
+  }
+
+  if (row.unanchoredBlockers !== undefined) {
+    return row.unanchoredBlockers > 0
+      ? "preserved-unanchored-blockers"
+      : undefined;
+  }
+
+  if (hasUnanchoredBlockerMarkup(content)) {
+    return "preserved-unanchored-blockers";
+  }
+  const anchoredBlockerCount = (row.findings ?? []).filter(
+    (f) => f.severity === "blocker" && Boolean(f.url),
+  ).length;
+  return anchoredBlockerCount >= counts.blockers
+    ? undefined
+    : "preserved-unanchored-blockers";
+}
+
+function checkCombinedSummaryBlocking(
+  body: string,
+  allowAnchoredInlineBlockers: boolean,
+  ref?: PullRef,
+): string | undefined {
+  const sections: Array<{
+    readonly reviewer: string;
+    readonly content: string;
+  }> = [];
+  for (const match of body.matchAll(
+    /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+  )) {
+    const reviewer = match[1];
+    const content = match[2];
+    if (reviewer && content !== undefined) {
+      sections.push({ reviewer, content });
+    }
+  }
+  if (sections.length > 0) {
+    for (const { reviewer, content } of sections) {
+      const parsedRow = parseSummaryRow(content);
+      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      if (!parsedRow && row.verdict === "Previous review") {
+        return "unparseable-combined-summary";
+      }
+      const reason = checkSummaryRowBlocking(
+        row,
+        content,
+        allowAnchoredInlineBlockers,
+      );
+      if (reason) return reason;
+    }
+    return undefined;
+  }
+
+  const rowMatches = [...body.matchAll(/<!-- loupe:row:(\{[^\n]*?\}) -->/g)];
+  if (rowMatches.length > 0) {
+    for (const match of rowMatches) {
+      const json = match[1];
+      if (!json) return "unparseable-combined-summary";
+      let parsed: CombinedSummaryRow | undefined;
+      try {
+        const res = summaryRowSchema.safeParse(JSON.parse(json));
+        parsed = res.success ? res.data : undefined;
+      } catch {
+        parsed = undefined;
+      }
+      if (!parsed) return "unparseable-combined-summary";
+      const reason = checkSummaryRowBlocking(
+        parsed,
+        body,
+        allowAnchoredInlineBlockers,
+      );
+      if (reason) return reason;
+    }
+    return undefined;
+  }
+
+  return "unparseable-combined-summary";
+}
+
+function checkStandaloneSummaryBlocking(
+  body: string,
+  allowAnchoredInlineBlockers: boolean,
+): string | undefined {
+  const row = parseSummaryRow(body);
+  if (row) {
+    return checkSummaryRowBlocking(row, body, allowAnchoredInlineBlockers);
+  }
+  if (body.includes("⚠️ degraded run")) {
+    return "preserved-degraded";
+  }
+  if (allowAnchoredInlineBlockers) {
+    return hasUnanchoredBlockerMarkup(body)
+      ? "preserved-unanchored-blockers"
+      : undefined;
+  }
+  if (
+    body.includes("**Merge blocked:**") ||
+    /^## 🔍 [^\n]*🔴\s*\d+/m.test(body) ||
+    hasUnanchoredBlockerMarkup(body)
+  ) {
+    return "preserved-blockers";
+  }
+  return undefined;
+}
+
+type ListedPullReview = {
+  readonly id?: number;
+  readonly state?: string;
+  readonly body?: string | null;
+  readonly user?: { readonly login?: string | null } | null;
+};
+
+type ListedReviewComment = {
+  readonly id?: number;
+  readonly body?: string | null;
+  readonly user?: { readonly login?: string | null } | null;
+};
+
+async function isLoupeAuthoredReview(
+  octokit: Octokit,
+  ref: PullRef,
+  review: ListedPullReview,
+  self: string,
+  logger: Logger,
+): Promise<boolean> {
+  if (typeof review.id !== "number") return false;
+  const trimmed = typeof review.body === "string" ? review.body.trim() : "";
+  if (trimmed.length > 0) {
+    return Boolean(parseLoupeReviewMarker(trimmed));
+  }
+
+  // Legacy pre-v0.33.0 inline REQUEST_CHANGES reviews had an empty review body.
+  // Verify provenance via the review's own comments: require >=1 comment
+  // authored by `self` carrying a Loupe finding marker and zero non-Loupe
+  // comments so human reviews on a shared PAT are never dismissed.
+  if (typeof octokit.pulls?.listCommentsForReview !== "function") {
+    return false;
+  }
+  try {
+    const comments = (await octokit.paginate(
+      octokit.pulls.listCommentsForReview,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        review_id: review.id,
+        per_page: 100,
+      },
+      capPages(),
+    )) as readonly ListedReviewComment[];
+    if (comments.length === 0) return false;
+    return comments.every(
+      (c) =>
+        isSameActor(c.user?.login, self) &&
+        typeof c.body === "string" &&
+        Boolean(parseFindingMarker(c.body)),
+    );
+  } catch (err: unknown) {
+    logger.warn(
+      "Could not inspect review comments for Loupe provenance; skipping review dismissal",
+      {
+        reviewId: review.id,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return false;
+  }
+}
+
+/**
+ * Dismiss stale Loupe-authored `CHANGES_REQUESTED` reviews once all blockers on
+ * the PR are verified cleared.
+ *
+ * Safety invariants (every check fails closed except the final `dismissReview`
+ * API call, which fails open so permission/422/network errors never fail a run):
+ * 1. Complete, non-degraded run with zero active blockers.
+ * 2. Strict Loupe provenance: same actor login AND either a pure Loupe HTML
+ *    review marker body or a legacy empty-body review whose comments are all
+ *    Loupe-authored finding-marker comments (never human reviews on a shared PAT).
+ * 3. Zero blocking/unanchored rows in combined or active standalone summaries.
+ * 4. Zero unresolved Loupe blocker or unknown-severity threads across the PR.
+ * 5. Live PR freshness (`checkPublishable` on `runHeadSha`) immediately before
+ *    calling `pulls.dismissReview`.
+ */
+export async function dismissStaleLoupeRequestChanges(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+  opts: DismissStaleRequestChangesOptions,
+): Promise<DismissStaleRequestChangesResult> {
+  if (opts.hasActiveBlockers) {
+    return { dismissedReviewIds: [], skippedReason: "active-blockers" };
+  }
+  if (opts.incomplete) {
+    return { dismissedReviewIds: [], skippedReason: "incomplete-run" };
+  }
+  if (opts.degraded) {
+    return { dismissedReviewIds: [], skippedReason: "degraded-run" };
+  }
+  if (!opts.runHeadSha) {
+    return { dismissedReviewIds: [], skippedReason: "missing-head-sha" };
+  }
+  if (
+    typeof octokit.paginate !== "function" ||
+    typeof octokit.pulls?.listReviews !== "function" ||
+    typeof octokit.pulls?.dismissReview !== "function"
+  ) {
+    return { dismissedReviewIds: [], skippedReason: "api-unavailable" };
+  }
+
+  const self = await getSelfLogin(octokit);
+
+  let reviews: readonly ListedPullReview[];
+  try {
+    reviews = (await octokit.paginate(
+      octokit.pulls.listReviews,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        per_page: 100,
+      },
+      capPages(),
+    )) as readonly ListedPullReview[];
+  } catch (err: unknown) {
+    logger.warn(
+      "Could not list pull request reviews for stale-review dismissal; failing closed",
+      { error: err instanceof Error ? err.message : String(err) },
+    );
+    return { dismissedReviewIds: [], skippedReason: "reviews-lookup-failed" };
+  }
+
+  const candidateReviews = reviews.filter(
+    (r) =>
+      r.state === "CHANGES_REQUESTED" &&
+      typeof r.id === "number" &&
+      isSameActor(r.user?.login, self),
+  );
+  if (candidateReviews.length === 0) {
+    return { dismissedReviewIds: [], skippedReason: "no-stale-reviews" };
+  }
+
+  const verifiedReviewIds: number[] = [];
+  const seenIds = new Set<number>();
+  for (const review of candidateReviews) {
+    if (typeof review.id !== "number" || seenIds.has(review.id)) continue;
+    if (await isLoupeAuthoredReview(octokit, ref, review, self, logger)) {
+      seenIds.add(review.id);
+      verifiedReviewIds.push(review.id);
+    }
+  }
+  if (verifiedReviewIds.length === 0) {
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "no-loupe-authored-reviews",
+    };
+  }
+
+  // Verify no preserved/unanchored blockers remain in combined or active
+  // standalone Loupe summaries.
+  const allowAnchored = Boolean(opts.allowAnchoredInlineBlockers);
+  if (opts.combinedSummaryBody !== undefined) {
+    const summaryReason = checkCombinedSummaryBlocking(
+      opts.combinedSummaryBody,
+      allowAnchored,
+      ref,
+    );
+    if (summaryReason) {
+      logger.debug(
+        "Keeping Loupe REQUEST_CHANGES review: combined summary still records blocking state",
+        { reason: summaryReason },
+      );
+      return { dismissedReviewIds: [], skippedReason: summaryReason };
+    }
+  } else {
+    if (typeof octokit.issues?.listComments !== "function") {
+      return {
+        dismissedReviewIds: [],
+        skippedReason: "summary-check-unavailable",
+      };
+    }
+    let issueComments: ReadonlyArray<{
+      readonly user?: { readonly login?: string | null } | null;
+      readonly body?: string | null;
+    }>;
+    try {
+      issueComments = await listIssueComments(octokit, ref);
+    } catch (err: unknown) {
+      logger.warn(
+        "Could not read PR summary comments before stale-review dismissal; failing closed",
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+      return { dismissedReviewIds: [], skippedReason: "summary-check-failed" };
+    }
+    const combined = [...issueComments]
+      .reverse()
+      .find(
+        (c) =>
+          isSameActor(c.user?.login, self) &&
+          typeof c.body === "string" &&
+          c.body.includes(COMBINED_SUMMARY_MARKER),
+      );
+    if (combined && typeof combined.body === "string") {
+      const summaryReason = checkCombinedSummaryBlocking(
+        combined.body,
+        allowAnchored,
+        ref,
+      );
+      if (summaryReason) {
+        logger.debug(
+          "Keeping Loupe REQUEST_CHANGES review: combined summary still records blocking state",
+          { reason: summaryReason },
+        );
+        return { dismissedReviewIds: [], skippedReason: summaryReason };
+      }
+    } else if (opts.requireCombinedSummary) {
+      return {
+        dismissedReviewIds: [],
+        skippedReason: "combined-summary-missing",
+      };
+    }
+
+    const standaloneSummaries = issueComments.filter(
+      (c) =>
+        isSameActor(c.user?.login, self) &&
+        typeof c.body === "string" &&
+        !c.body.includes(COMBINED_SUMMARY_MARKER) &&
+        !c.body.includes("<!-- loupe:summary:stale -->") &&
+        /<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->/.test(
+          c.body,
+        ),
+    );
+    for (const summary of standaloneSummaries) {
+      if (typeof summary.body !== "string") continue;
+      const summaryReason = checkStandaloneSummaryBlocking(
+        summary.body,
+        allowAnchored,
+      );
+      if (summaryReason) {
+        logger.debug(
+          "Keeping Loupe REQUEST_CHANGES review: standalone summary still records blocking state",
+          { reason: summaryReason },
+        );
+        return { dismissedReviewIds: [], skippedReason: summaryReason };
+      }
+    }
+  }
+
+  // PR-wide check: zero unresolved Loupe blocker or unknown-severity threads.
+  if (typeof octokit.graphql !== "function") {
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "thread-check-unavailable",
+    };
+  }
+  try {
+    const unresolvedThreads = await listLoupeThreads(octokit, ref, {
+      unresolvedOnly: true,
+    });
+    const blockingThreads = unresolvedThreads.filter(
+      (t) => t.severity === "blocker" || t.severity === undefined,
+    );
+    if (blockingThreads.length > 0) {
+      logger.debug(
+        "Keeping Loupe REQUEST_CHANGES review: unresolved Loupe blocker threads remain",
+        {
+          count: blockingThreads.length,
+          unknownSeverity: blockingThreads.filter(
+            (t) => t.severity === undefined,
+          ).length,
+        },
+      );
+      return {
+        dismissedReviewIds: [],
+        skippedReason: "open-blocker-threads",
+      };
+    }
+  } catch (err: unknown) {
+    logger.warn(
+      "Could not query unresolved Loupe threads before stale-review dismissal; failing closed",
+      { error: err instanceof Error ? err.message : String(err) },
+    );
+    return { dismissedReviewIds: [], skippedReason: "thread-check-failed" };
+  }
+
+  // Live freshness check immediately before dismissing.
+  if (typeof octokit.pulls?.get !== "function") {
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "freshness-check-unavailable",
+    };
+  }
+  try {
+    const publishable = await checkPublishable(octokit, ref, opts.runHeadSha);
+    if (!publishable.publishable) {
+      logger.debug(
+        "Skipping stale Loupe REQUEST_CHANGES dismissal: PR is no longer on the reviewed head",
+        { reason: publishable.reason, runHeadSha: opts.runHeadSha },
+      );
+      return { dismissedReviewIds: [], skippedReason: publishable.reason };
+    }
+  } catch (err: unknown) {
+    logger.warn(
+      "Could not verify PR freshness before stale-review dismissal; failing closed",
+      { error: err instanceof Error ? err.message : String(err) },
+    );
+    return { dismissedReviewIds: [], skippedReason: "freshness-check-failed" };
+  }
+
+  const dismissedReviewIds: number[] = [];
+  const message = opts.message ?? "All Loupe blockers resolved.";
+  for (const reviewId of verifiedReviewIds) {
+    try {
+      await octokit.pulls.dismissReview({
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        review_id: reviewId,
+        message,
+      });
+      dismissedReviewIds.push(reviewId);
+    } catch (err: unknown) {
+      logger.warn("Could not dismiss stale Loupe REQUEST_CHANGES review", {
+        reviewId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (dismissedReviewIds.length > 0) {
+    logger.info("Dismissed stale Loupe REQUEST_CHANGES review(s)", {
+      reviewIds: dismissedReviewIds,
+      headSha: opts.runHeadSha,
+    });
+    return { dismissedReviewIds };
+  }
+  return { dismissedReviewIds: [], skippedReason: "dismiss-failed" };
 }

@@ -25,6 +25,7 @@ import {
   buildFixSystemPrompt,
   buildFixUserPrompt,
   checkPrOpen,
+  dismissStaleLoupeRequestChanges,
   fetchPullContext,
   formatDismissalMarker,
   formatModelDisplay,
@@ -2477,13 +2478,30 @@ export async function handleComment(
     const confirmation = cleanReason
       ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
       : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+    let dismissedThread = false;
     try {
       if (!threadCtx.loupeThread.isResolved) {
         await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
       }
       await reply.post(confirmation);
+      dismissedThread = true;
     } catch (err) {
       await postFailure(reply, "dismissal", err, logger);
+    }
+    if (
+      dismissedThread &&
+      !initialPr.merged &&
+      initialPr.state === "open" &&
+      typeof initialPr.head?.sha === "string" &&
+      initialPr.head.sha.length > 0 &&
+      (threadCtx.loupeThread.severity === "blocker" ||
+        threadCtx.loupeThread.severity === undefined) &&
+      typeof dismissStaleLoupeRequestChanges === "function"
+    ) {
+      await dismissStaleLoupeRequestChanges(octokit, ref, logger, {
+        runHeadSha: initialPr.head.sha,
+        allowAnchoredInlineBlockers: true,
+      });
     }
     return;
   }

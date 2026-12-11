@@ -16,6 +16,7 @@ import {
   countSeverities,
   createReviewRunCache,
   dedupeFindings,
+  dismissStaleLoupeRequestChanges,
   encodeSummaryRow,
   fetchConventions,
   fetchPullContext,
@@ -236,6 +237,9 @@ function reconcileResultWithPublishMeta(
     overflow: postedOverflow,
     dropped: postedDropped,
     droppedCount: postedDropped.length,
+    ...(publishMeta.demotedBy422 && publishMeta.demotedBy422.length > 0
+      ? { demotedBy422: publishMeta.demotedBy422 }
+      : {}),
     diagnostics: {
       ...result.diagnostics,
       cappedDropped: postedOverflow.length,
@@ -2873,8 +2877,9 @@ export async function runReviews(
     return outcomes;
   }
 
+  let combinedSummaryBody: string | undefined;
   try {
-    await upsertCombinedSummary(
+    combinedSummaryBody = await upsertCombinedSummary(
       sharedOctokit,
       ref,
       renderCombinedSummary(outcomes, ref),
@@ -2883,6 +2888,64 @@ export async function runReviews(
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.
     throw new CombinedSummaryPublicationError(err, outcomes);
+  }
+
+  if (typeof dismissStaleLoupeRequestChanges === "function") {
+    const reviewedHeadShas = new Set<string>();
+    let hasActiveBlockers = false;
+    let degraded = false;
+    let incomplete = false;
+    for (const o of outcomes) {
+      if (!o.ok) {
+        incomplete = true;
+        continue;
+      }
+      if (o.result.skipped !== undefined) {
+        incomplete = true;
+      }
+      if (isDegraded(o.result.diagnostics)) {
+        degraded = true;
+      }
+      if (o.result.reviewedHeadSha) {
+        reviewedHeadShas.add(o.result.reviewedHeadSha);
+      }
+      const row = o.result.summaryBody
+        ? parseSummaryRow(o.result.summaryBody)
+        : undefined;
+      if (
+        o.result.requestedChanges ||
+        o.result.inline.some((f) => f.severity === "blocker") ||
+        o.result.overflow.some((f) => f.severity === "blocker") ||
+        (o.result.concerns ?? []).some((c) => c.severity === "blocker") ||
+        (o.result.demotedBy422 ?? []).some((f) => f.severity === "blocker") ||
+        (row?.blockers !== undefined && row.blockers > 0)
+      ) {
+        hasActiveBlockers = true;
+      }
+    }
+    if (
+      !incomplete &&
+      !degraded &&
+      !hasActiveBlockers &&
+      reviewedHeadShas.size === 1
+    ) {
+      const [runHeadSha] = reviewedHeadShas;
+      if (
+        runHeadSha &&
+        (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
+      ) {
+        await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
+          runHeadSha,
+          hasActiveBlockers,
+          degraded,
+          incomplete,
+          ...(typeof combinedSummaryBody === "string"
+            ? { combinedSummaryBody }
+            : {}),
+          requireCombinedSummary: true,
+        });
+      }
+    }
   }
   return outcomes;
 }

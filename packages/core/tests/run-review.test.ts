@@ -111,6 +111,15 @@ type FakeGitHub = {
   description?: string;
   /** Optional repo files served by `repos.getContent` (e.g. `AGENTS.md`). */
   repoFiles?: Record<string, string>;
+  /** Optional stale PR reviews to exercise auto-dismissal on clean runs. */
+  staleReviews?: ReadonlyArray<{
+    readonly id: number;
+    readonly state: string;
+    readonly user: { readonly login: string };
+    readonly body: string;
+  }>;
+  /** Optional error thrown on pulls.createReview to simulate a 422 anchor failure. */
+  createReviewError?: Error;
 };
 
 function fakeOctokit(gh: FakeGitHub) {
@@ -221,6 +230,14 @@ function fakeOctokit(gh: FakeGitHub) {
       }),
       listFiles: vi.fn(),
       listReviews: vi.fn(),
+      ...(gh.staleReviews
+        ? {
+            dismissReview: vi.fn(async (params: { review_id: number }) => {
+              calls.push(`dismissReview:${params.review_id}`);
+              return {};
+            }),
+          }
+        : {}),
       listReviewComments: vi.fn(),
       createReview: vi.fn(
         async (_input?: {
@@ -230,6 +247,7 @@ function fakeOctokit(gh: FakeGitHub) {
             body: string;
           }>;
         }) => {
+          if (gh.createReviewError) throw gh.createReviewError;
           calls.push("createReview");
           return {};
         },
@@ -269,6 +287,7 @@ function fakeOctokit(gh: FakeGitHub) {
     },
     paginate: vi.fn(async (method: unknown) => {
       if (method === api.pulls.listFiles) return gh.files ?? prFiles;
+      if (method === api.pulls.listReviews) return gh.staleReviews ?? [];
       if (method === api.issues.listComments) {
         if (gh.listCommentsError) {
           const err = gh.listCommentsError;
@@ -4565,5 +4584,90 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(sameModelFailComment).toContain(
       "- **Ensemble:** ⚠️ degraded (1 model(s) failed and dropped: gemini-4-neon@low)",
     );
+  });
+
+  it("auto-dismisses stale Loupe REQUEST_CHANGES on clean single-reviewer runReview, and skips when deferSummary, degraded, or 422-demoted blocker applies", async () => {
+    const cleanReview = JSON.stringify({
+      summary: "All blockers resolved.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    });
+    const blockerReview = JSON.stringify({
+      summary: "Found a blocker.",
+      findings: [
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Unhandled null dereference.",
+        },
+      ],
+      concerns: [],
+      highlights: [],
+    });
+    const staleReviews = [
+      {
+        id: 501,
+        state: "CHANGES_REQUESTED",
+        user: { login: "bot" },
+        body: marker,
+      },
+    ];
+
+    // 1. Clean non-degraded standalone runReview dismisses stale Loupe REQUEST_CHANGES.
+    {
+      const api = fakeOctokit({ staleReviews, compare: ["svc/a.ts"] });
+      const { harness } = fakeHarness({ agentic: cleanReview });
+      await runReview(request(api, harness, checkout()));
+      expect(api.calls).toContain("dismissReview:501");
+    }
+
+    // 2. deferSummary: true (orchestrated mode) does not double-dismiss in runReview.
+    {
+      const api = fakeOctokit({ staleReviews, compare: ["svc/a.ts"] });
+      const { harness } = fakeHarness({ agentic: cleanReview });
+      await runReview(
+        request(api, harness, checkout(), { deferSummary: true }),
+      );
+      expect(api.calls).not.toContain("dismissReview:501");
+    }
+
+    // 3. Degraded run (incremental === "unknown" from compare failure) does not dismiss.
+    {
+      const api = fakeOctokit({
+        priorSummarySha: SHA_A,
+        compare: new Error("compare 500"),
+        staleReviews,
+      });
+      const { harness } = fakeHarness({ agentic: cleanReview });
+      const res = await runReview(request(api, harness, checkout()));
+      expect(res.diagnostics.incremental).toBe("unknown");
+      expect(api.calls).not.toContain("dismissReview:501");
+    }
+
+    // 4. 422-demoted blocker does not dismiss stale Loupe REQUEST_CHANGES.
+    {
+      const err422 = Object.assign(
+        new Error(
+          "Validation Failed: Pull request review thread line could not be resolved",
+        ),
+        { status: 422 },
+      );
+      const api = fakeOctokit({
+        staleReviews,
+        compare: ["svc/a.ts"],
+        createReviewError: err422,
+      });
+      const { harness } = fakeHarness({
+        agentic: blockerReview,
+        verify: JSON.stringify({
+          verdicts: [{ index: 0, real: true, reason: "verified" }],
+        }),
+      });
+      const res = await runReview(request(api, harness, checkout()));
+      expect(res.demotedBy422).toHaveLength(1);
+      expect(api.calls).not.toContain("dismissReview:501");
+    }
   });
 });

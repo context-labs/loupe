@@ -165,6 +165,7 @@ vi.mock("../src/run", () => ({
       overflow,
       dropped: p.dropped,
       diagnostics: { ...d, cappedDropped: overflow.length },
+      reviewedHeadSha: p.headSha,
     };
   },
   formatResult: () => "formatted",
@@ -190,8 +191,12 @@ const mockListResolvedLoupeFindings = vi.fn(async () => mockResolvedFindings);
 const mockUpsertCombinedSummary = vi.fn(
   async (_octokit: unknown, _ref: unknown, body: string) => {
     summaryCalls.push(body);
+    return body;
   },
 );
+const mockDismissStaleLoupeRequestChanges = vi.fn(async () => ({
+  dismissedReviewIds: [] as readonly number[],
+}));
 const mockCheckPublishable = vi.fn(async () =>
   checkPublishableScript
     ? checkPublishableScript()
@@ -225,6 +230,7 @@ vi.mock("@loupe/core", () => ({
   submitRequestChangesReview: mockSubmitRequestChangesReview,
   listResolvedLoupeFindings: mockListResolvedLoupeFindings,
   upsertCombinedSummary: mockUpsertCombinedSummary,
+  dismissStaleLoupeRequestChanges: mockDismissStaleLoupeRequestChanges,
 }));
 
 // Imported after the mocks so runReviews calls our stubs.
@@ -319,6 +325,7 @@ function reset() {
   mockResolvedFindings = [];
   mockListResolvedLoupeFindings.mockClear();
   mockUpsertCombinedSummary.mockClear();
+  mockDismissStaleLoupeRequestChanges.mockClear();
 }
 
 describe("runReviews cross-reviewer dedupe", () => {
@@ -2876,5 +2883,81 @@ describe("streaming upgrade model and consensus threading", () => {
       expect(outcomes.every((o) => o.ok)).toBe(true);
       expect(mockListResolvedLoupeFindings).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("auto-dismisses stale Loupe REQUEST_CHANGES after clean multi-reviewer runs in batch and streaming modes, and skips on failed/degraded/skipped/blocking runs", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+
+    // 1. Clean run in both batch and streaming modes calls dismissStaleLoupeRequestChanges with combinedSummaryBody.
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "feat: clean multi-reviewer dismissal";
+      const cfg: Config = {
+        ...baseConfig(cfgPath, true),
+        streamingPublication,
+      };
+      const outcomes = await runReviews(cfg, logger as any);
+      expect(outcomes.every((o) => o.ok)).toBe(true);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+        expect.anything(),
+        { owner: "acme", repo: "app", pull_number: 7 },
+        expect.anything(),
+        expect.objectContaining({
+          runHeadSha: "b".repeat(40),
+          hasActiveBlockers: false,
+          degraded: false,
+          incomplete: false,
+          requireCombinedSummary: true,
+          combinedSummaryBody: expect.stringContaining(
+            "<!-- loupe:section:alpha:start -->",
+          ),
+        }),
+      );
+    }
+
+    // 2. Degraded reviewer (incremental === "unknown") skips dismissal.
+    reset();
+    mockPullTitle = "feat: degraded reviewer skips dismissal";
+    diagnosticsScript = { beta: { incremental: "unknown" } };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 3. Failed reviewer skips dismissal.
+    reset();
+    mockPullTitle = "feat: failed reviewer skips dismissal";
+    produceHook = async (name) => {
+      if (name === "beta") throw new Error("harness crashed");
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 4. Active blocker in any reviewer skips dismissal.
+    reset();
+    mockPullTitle = "feat: active blocker skips dismissal";
+    findingsScript = {
+      alpha: [f("svc/billing.ts", 10, "blocker", "Null dereference.")],
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 5. Skipped reviewer (stale head on one reviewer) skips dismissal.
+    reset();
+    mockPullTitle = "feat: skipped reviewer skips dismissal";
+    let checkCalls = 0;
+    checkPublishableScript = async () => {
+      checkCalls += 1;
+      return checkCalls === 1
+        ? { publishable: true as const }
+        : { publishable: false as const, reason: "head-moved" as const };
+    };
+    const skippedOutcomes = await runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+    expect(
+      skippedOutcomes.some((o) => o.ok && o.result.skipped !== undefined),
+    ).toBe(true);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
   });
 });

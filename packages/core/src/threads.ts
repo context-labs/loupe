@@ -1,7 +1,12 @@
 import type { Octokit } from "@octokit/rest";
 
 import { FINDING_FP_STRIP_RE, parseFindingFingerprint } from "./fingerprint";
-import { getSelfLogin, isBotLogin, isSameActor, type PullRef } from "./github";
+import {
+  getSelfLogin,
+  isBotLogin,
+  isSameActor,
+  type PullRef,
+} from "./github-actor";
 import { stripLoupeDrawers } from "./markdown-enrich";
 import { severityRank, type Severity } from "./types";
 

@@ -4,7 +4,7 @@ Three kinds of object, all owned by loupe's TypeScript, never by the agent.
 
 | Object                         | API                                                                                                                               | Per run                                                | Marker                                                                     |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------- |
-| Pull request review            | `pulls.createReview`                                                                                                              | 0 or 1 normally (only if there are inline findings or a blocker); 422 anchor-bisection recovery may split one reviewer's inline batch across multiple reviews | `<!-- loupe:<reviewer> sha=<head> -->` in the body when no inline comments |
+| Pull request review            | `pulls.createReview` (and `pulls.dismissReview` when stale `REQUEST_CHANGES` reviews clear)                                       | 0 or 1 normally (only if there are inline findings or a blocker); 422 anchor-bisection recovery may split one reviewer's inline batch across multiple reviews | `<!-- loupe:<reviewer> sha=<head> -->` in the body on every `REQUEST_CHANGES` review and on body-only reviews (empty body on inline `COMMENT` reviews) |
 | Inline review comment          | created inside the review above; prior ones resolved via GraphQL `resolveReviewThread` (or deleted, or kept, per `priorComments`) | n                                                      | Same marker appended to every comment body                                 |
 | Combined summary issue comment | `issues.createComment` first time, `issues.updateComment` after                                                                   | exactly 1, updated after all reviewers finish (or progressively in streaming mode) | `<!-- loupe:summary:combined -->`, plus each reviewer's SHA marker         |
 
@@ -43,9 +43,9 @@ flowchart LR
     I -->|no| N[No review object, summary comment only]
 ```
 
-- **`REQUEST_CHANGES`** counts as a blocking review in the PR UI until dismissed. A later run with no blockers posts a `COMMENT` review, which does not dismiss the earlier request. Dismiss it by hand.
+- **`REQUEST_CHANGES`** counts as a blocking review in the PR UI until dismissed. Once a clean, complete, non-degraded run (or `@loupe dismiss` on the last blocker thread) clears every blocker, Loupe automatically dismisses its own stale `CHANGES_REQUESTED` reviews via `pulls.dismissReview` after verifying five fail-closed gates: (1) strict Loupe provenance (same actor login paired with either a pure Loupe HTML review marker body or a legacy empty-body review whose comments are all Loupe finding-marker comments, so human reviews under a shared PAT are never dismissed), (2) zero active inline, overflow, concern, or 422-demoted blockers in the run, (3) zero blocking or unanchored blocker rows across combined and active standalone summaries (including preserved non-reassessed reviewers), (4) zero unresolved PR-wide Loupe threads with `blocker` or unparseable severity, and (5) live PR freshness (`checkPublishable` on `runHeadSha`) immediately before dismissing. Errors from `pulls.dismissReview` (403/422/network) log a warning and fail open so they never fail a run.
 - **Never `APPROVE`.** A bot must not satisfy a required-approver rule.
-- **Review body** is empty when there are inline comments. GitHub requires some body when there are none, so a blocker-only review carries just the marker.
+- **Review body** carries only the invisible Loupe marker (`<!-- loupe:<reviewer> sha=<head> -->`) on every `REQUEST_CHANGES` review (even with inline comments) and on body-only reviews. Inline `COMMENT` reviews keep an empty body (`""`).
 
 ## Inline comment body
 

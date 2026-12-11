@@ -27,11 +27,13 @@ import {
   checkPublishable,
   cleanupStrandedThreads,
   dismissalKey,
+  dismissStaleLoupeRequestChanges,
   ensureGitCommit,
   fetchConventions,
   fetchPullContext,
   getLastReviewed,
   isBotLogin,
+  isDegraded,
   isSemanticallyMatchingFinding,
   listResolvedLoupeFindings,
   normalizeFindingBody,
@@ -994,6 +996,8 @@ export type ReviewResult = {
   /** PR-level concerns not anchored to a single diff line. */
   readonly concerns?: readonly Concern[];
   readonly dropped: readonly Note[];
+  /** Inline findings demoted to summary notes after GitHub rejected their anchor with HTTP 422. */
+  readonly demotedBy422?: readonly Finding[];
   readonly diagnostics: ReviewDiagnostics;
   /** Rich per-reviewer Markdown used by the action's combined summary. */
   readonly summaryBody?: string;
@@ -1383,6 +1387,7 @@ type PublishReviewDetailedResult = {
   readonly inline: readonly Finding[];
   readonly overflow: readonly Finding[];
   readonly dropped: readonly Note[];
+  readonly demotedBy422?: readonly Finding[];
   readonly diagnostics: ReviewDiagnostics;
   readonly requestedChanges: boolean;
 };
@@ -1542,6 +1547,9 @@ async function publishReviewDetailed(
     inline: effectiveInline,
     overflow,
     dropped: effectiveDropped,
+    ...(publishMeta?.demotedBy422 && publishMeta.demotedBy422.length > 0
+      ? { demotedBy422: publishMeta.demotedBy422 }
+      : {}),
     diagnostics: effectiveDiagnostics,
     requestedChanges,
   };
@@ -3808,6 +3816,26 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     diagnostics: published.diagnostics,
   });
 
+  const hasActiveBlockers =
+    published.requestedChanges ||
+    published.inline.some((f) => f.severity === "blocker") ||
+    published.overflow.some((f) => f.severity === "blocker") ||
+    produced.review.concerns.some((c) => c.severity === "blocker") ||
+    (published.demotedBy422 ?? []).some((f) => f.severity === "blocker");
+
+  if (
+    !req.deferSummary &&
+    !hasActiveBlockers &&
+    !isDegraded(published.diagnostics)
+  ) {
+    await dismissStaleLoupeRequestChanges(req.octokit, req.ref, req.logger, {
+      runHeadSha: produced.headSha,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+    });
+  }
+
   return {
     ...result,
     inlineCount: published.inline.length,
@@ -3817,6 +3845,9 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     inline: published.inline,
     overflow: published.overflow,
     dropped: published.dropped,
+    ...(published.demotedBy422 && published.demotedBy422.length > 0
+      ? { demotedBy422: published.demotedBy422 }
+      : {}),
     diagnostics: published.diagnostics,
     summaryBody: published.summaryBody,
     reviewedHeadSha: produced.headSha,

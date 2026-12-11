@@ -1,0 +1,58 @@
+import type { Octokit } from "@octokit/rest";
+
+export type PullRef = {
+  readonly owner: string;
+  readonly repo: string;
+  readonly pull_number: number;
+};
+
+/** Login the workflow token posts as when `GET /user` is unavailable to it. */
+const ACTIONS_BOT_LOGIN = "github-actions[bot]";
+const selfLogins = new WeakMap<Octokit, Promise<string>>();
+
+/**
+ * The login loupe's own comments and reviews carry. A PAT or app user token
+ * answers `GET /user`; the default Actions token cannot, and posts as
+ * github-actions[bot]. Marker text alone is not proof of authorship: a human
+ * quoting loupe output carries the marker too, so every "is this mine" check
+ * pairs the marker with this login.
+ */
+export function getSelfLogin(octokit: Octokit): Promise<string> {
+  let cached = selfLogins.get(octokit);
+  if (!cached) {
+    cached =
+      typeof octokit.users?.getAuthenticated === "function"
+        ? octokit.users
+            .getAuthenticated()
+            .then((r) => r.data.login)
+            .catch(() => ACTIONS_BOT_LOGIN)
+        : Promise.resolve(ACTIONS_BOT_LOGIN);
+    selfLogins.set(octokit, cached);
+  }
+  return cached;
+}
+
+function stripBotSuffix(login: string): string {
+  return login.toLowerCase().replace(/\[bot\]$/, "");
+}
+
+/** True when `login` identifies the same actor as `self` (accounting for GraphQL omitting `[bot]`). */
+export function isSameActor(
+  login: string | null | undefined,
+  self: string,
+): boolean {
+  if (!login) return false;
+  if (login.toLowerCase() === self.toLowerCase()) return true;
+  const loginIsBot = /\[bot\]$/i.test(login);
+  const selfIsBot = /\[bot\]$/i.test(self);
+  if (loginIsBot !== selfIsBot) {
+    return stripBotSuffix(login) === stripBotSuffix(self);
+  }
+  return false;
+}
+
+/** True when a login belongs to a GitHub App / Actions bot rather than a human user. */
+export function isBotLogin(login: string): boolean {
+  const lower = login.toLowerCase();
+  return lower.endsWith("[bot]") || lower === "github-actions";
+}
