@@ -2464,8 +2464,27 @@ export async function handleComment(
         Boolean(parseTrustedDismissalReply(r.body)) &&
         (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
     );
+    const loupeThread = threadCtx.loupeThread;
+    const maybeDismissStaleRequestChanges = async (): Promise<void> => {
+      if (
+        !initialPr.merged &&
+        initialPr.state === "open" &&
+        typeof initialPr.head?.sha === "string" &&
+        initialPr.head.sha.length > 0 &&
+        loupeThread.severity !== "warning" &&
+        loupeThread.severity !== "nit" &&
+        typeof dismissStaleLoupeRequestChanges === "function"
+      ) {
+        await dismissStaleLoupeRequestChanges(octokit, ref, logger, {
+          runHeadSha: initialPr.head.sha,
+          allowAnchoredInlineBlockers: true,
+          requireSummary: true,
+        });
+      }
+    };
     if (threadCtx.loupeThread.isResolved && alreadyHasDismissalMarker) {
       await reply.post("This Loupe review thread is already dismissed.");
+      await maybeDismissStaleRequestChanges();
       return;
     }
     const rawReason = dismissMatch[1]?.trim() || undefined;
@@ -2488,20 +2507,8 @@ export async function handleComment(
     } catch (err) {
       await postFailure(reply, "dismissal", err, logger);
     }
-    if (
-      dismissedThread &&
-      !initialPr.merged &&
-      initialPr.state === "open" &&
-      typeof initialPr.head?.sha === "string" &&
-      initialPr.head.sha.length > 0 &&
-      (threadCtx.loupeThread.severity === "blocker" ||
-        threadCtx.loupeThread.severity === undefined) &&
-      typeof dismissStaleLoupeRequestChanges === "function"
-    ) {
-      await dismissStaleLoupeRequestChanges(octokit, ref, logger, {
-        runHeadSha: initialPr.head.sha,
-        allowAnchoredInlineBlockers: true,
-      });
+    if (dismissedThread) {
+      await maybeDismissStaleRequestChanges();
     }
     return;
   }

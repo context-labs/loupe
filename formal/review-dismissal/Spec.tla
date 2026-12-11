@@ -1,273 +1,356 @@
----- MODULE Spec ----
+---------------------------- MODULE Spec ----------------------------
+EXTENDS Naturals, FiniteSets
+
 (*
- * Formal model of Loupe's stale REQUEST_CHANGES auto-dismissal protocol
- * (`packages/core/src/github.ts`, `packages/core/src/index.ts`,
- * `packages/action/src/orchestrate.ts`, `packages/action/src/respond.ts`).
+ * Formal safety model for Loupe's stale REQUEST_CHANGES auto-dismissal.
  *
- * A PR initially carries two active CHANGES_REQUESTED reviews under the same
- * GitHub login `self` (shared PAT scenario):
- *   1. `loupeReview`: authored by Loupe (stamped with Loupe marker or legacy
- *      empty-body review with Loupe finding-marker comments).
- *   2. `humanSharedPatReview`: authored by a human sharing the same PAT login
- *      (non-Loupe body or non-Loupe comments).
+ * Models:
+ *   - Two Loupe candidate reviews ("r1" recorded in loupe:state, "r2" legacy
+ *     marker-only) plus a human review ("human") with copied Loupe marker text
+ *     under a shared PAT (isBotAccount = FALSE) or separate actor (isBotAccount = TRUE).
+ *   - Two Loupe threads ("t1" blocker, "t2" unknown severity) that may be open,
+ *     resolved by Loupe, resolved by an authorized collaborator, or resolved
+ *     unilaterally by an untrusted PR author, and may reopen between runs.
+ *   - Prior unanchored blockers for both the same reviewer (must be carried
+ *     forward on delta runs until a full run reassesses the PR) and another
+ *     non-reassessed reviewer (preserved in the combined summary).
+ *   - Split observation and per-candidate mutation: ObserveClearance computes
+ *     pendingQueue; CheckFreshnessAndDismiss drains pendingQueue one review at
+ *     a time, allowing concurrent head pushes and PR close/merge mid-loop.
  *
- * The PR also starts with an open Loupe blocker (or unknown-severity) thread
- * and a preserved unanchored blocker from a non-reassessed peer reviewer.
- * External events (commit push, PR close/merge, thread resolution, GraphQL
- * query failure, peer reassessment) can interleave freely with both a review
- * run (`StartRun -> FinishRun -> DismissAfterRun`) and `@loupe dismiss`
- * (`ChatDismiss`).
- *
- * Configuration toggles compare the guarded protocol (`SpecFixed.cfg`) against
- * missing-guard variants (counterexample configs):
- *   CheckProvenance       - verify Loupe marker / legacy Loupe comments before dismissing
- *   CheckFreshness        - gate on `checkPublishable` (prOpen /\ runHead = prHead)
- *   CheckCompleteCleanRun - require zero failed, skipped, degraded, or blocking reviewers
- *   CheckPrWideThreads    - fail closed on open blocker/unknown threads or GraphQL error
- *   CheckPreservedSummary - fail closed when any preserved reviewer still has unanchored blockers
+ * Bug-injection constants (all TRUE in SpecFixed.cfg; flip one to FALSE in each
+ * SpecBroken*.cfg to obtain a minimal counterexample trace):
+ *   CHECK_PROVENANCE          : enforce recorded review ID / bot-only legacy check
+ *   CHECK_THREAD_AUTH         : block on open OR unauthorized-resolved blocking threads
+ *   CHECK_PRESERVED_SUMMARY   : block when another reviewer preserves unanchored blockers
+ *   CHECK_DELTA_CARRY         : delta runs carry forward same-reviewer unanchored blockers
+ *   CHECK_PER_WRITE_FRESHNESS : revalidate PR open + headSha before EACH dismissReview
+ *   CHECK_RUN_COMPLETENESS    : reject degraded, incomplete, or reviewer-filtered runs
  *)
-EXTENDS Naturals
 
 CONSTANTS
-  CheckProvenance,
-  CheckFreshness,
-  CheckCompleteCleanRun,
-  CheckPrWideThreads,
-  CheckPreservedSummary
+  CHECK_PROVENANCE,
+  CHECK_THREAD_AUTH,
+  CHECK_PRESERVED_SUMMARY,
+  CHECK_DELTA_CARRY,
+  CHECK_PER_WRITE_FRESHNESS,
+  CHECK_RUN_COMPLETENESS
 
-Heads == {1, 2}
-ReviewStates == {"changes_requested", "dismissed"}
-ThreadStates == {"none", "blocker", "unknown"}
-RunStates == {"idle", "running", "ready_to_dismiss", "done"}
-RunStatuses == {"clean", "degraded", "failed", "skipped", "active_blocker"}
+ReviewIds == {"r1", "r2", "human"}
+ThreadIds == {"t1", "t2"}
 
 VARIABLES
-  prHead,
-  prOpen,
-  loupeReview,
-  humanSharedPatReview,
-  openBlockerThread,
-  threadQueryFails,
-  preservedUnanchoredBlocker,
-  runState,
-  runHead,
-  runStatus,
-  chatDismissDone,
-  dismissedWithOpenBlocker,
-  dismissedOnDegradedOrStale,
-  dismissedWithPreservedBlocker
+  prState,
+  headSha,
+  isBotAccount,
+  reviews,
+  threads,
+  trueSameUnanchored,
+  summarySameUnanchored,
+  otherReviewerPreserved,
+  runMode,
+  runHeadSha,
+  phase,
+  pendingQueue,
+  observedHeadSha,
+  observedUnauthorizedThread,
+  observedPreservedOther,
+  observedSameUnanchored,
+  observedBadRun,
+  violatedThreadAuth,
+  violatedPreservedOther,
+  violatedSameUnanchored,
+  violatedFreshness,
+  violatedRunCompleteness
 
-vars == <<prHead, prOpen, loupeReview, humanSharedPatReview,
-          openBlockerThread, threadQueryFails, preservedUnanchoredBlocker,
-          runState, runHead, runStatus, chatDismissDone,
-          dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-          dismissedWithPreservedBlocker>>
+vars == <<
+  prState, headSha, isBotAccount, reviews, threads,
+  trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+  runMode, runHeadSha, phase, pendingQueue, observedHeadSha,
+  observedUnauthorizedThread, observedPreservedOther,
+  observedSameUnanchored, observedBadRun,
+  violatedThreadAuth, violatedPreservedOther,
+  violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+>>
 
-TypeOK ==
-  /\ prHead \in Heads
-  /\ prOpen \in BOOLEAN
-  /\ loupeReview \in ReviewStates
-  /\ humanSharedPatReview \in ReviewStates
-  /\ openBlockerThread \in ThreadStates
-  /\ threadQueryFails \in BOOLEAN
-  /\ preservedUnanchoredBlocker \in BOOLEAN
-  /\ runState \in RunStates
-  /\ runHead \in {0} \union Heads
-  /\ runStatus \in RunStatuses
-  /\ chatDismissDone \in BOOLEAN
-  /\ dismissedWithOpenBlocker \in BOOLEAN
-  /\ dismissedOnDegradedOrStale \in BOOLEAN
-  /\ dismissedWithPreservedBlocker \in BOOLEAN
+RecordedReviewIds == {"r1"}
+
+IsBlockingSeverity(sev) == sev /= "warning" /\ sev /= "nit"
+
+ThreadLegitimatelyCleared(t) ==
+  ~IsBlockingSeverity(threads[t].severity)
+  \/ threads[t].status \in {"resolved_loupe", "resolved_authorized"}
+
+AllThreadsAuthorizedCleared ==
+  \A t \in ThreadIds : ThreadLegitimatelyCleared(t)
+
+AllThreadsMerelyNotOpen ==
+  \A t \in ThreadIds :
+    ~IsBlockingSeverity(threads[t].severity) \/ threads[t].status /= "open"
+
+ReviewIsProvenLoupe(r) ==
+  IF r \in RecordedReviewIds THEN
+    TRUE
+  ELSE IF CHECK_PROVENANCE THEN
+    isBotAccount /\ reviews[r].provenance = "loupe_legacy_marker"
+  ELSE
+    (* Broken: trusts copied marker body on a shared non-bot PAT. *)
+    reviews[r].provenance \in {"loupe_legacy_marker", "human_copied_marker"}
+
+ReviewOwnedBySelf(r) ==
+  IF isBotAccount THEN r \in {"r1", "r2"} ELSE TRUE
+
+CandidateReviews ==
+  { r \in ReviewIds :
+      reviews[r].state = "changes_requested"
+      /\ ReviewOwnedBySelf(r)
+      /\ ReviewIsProvenLoupe(r) }
 
 Init ==
-  /\ prHead = 1
-  /\ prOpen = TRUE
-  /\ loupeReview = "changes_requested"
-  /\ humanSharedPatReview = "changes_requested"
-  /\ openBlockerThread \in {"blocker", "unknown"}
-  /\ threadQueryFails \in BOOLEAN
-  /\ preservedUnanchoredBlocker \in BOOLEAN
-  /\ runState = "idle"
-  /\ runHead = 0
-  /\ runStatus = "clean"
-  /\ chatDismissDone = FALSE
-  /\ dismissedWithOpenBlocker = FALSE
-  /\ dismissedOnDegradedOrStale = FALSE
-  /\ dismissedWithPreservedBlocker = FALSE
+  /\ prState = "open"
+  /\ headSha = 1
+  /\ isBotAccount \in {TRUE, FALSE}
+  /\ reviews = [ r \in ReviewIds |->
+       IF r = "r1" THEN
+         [state |-> "changes_requested", provenance |-> "loupe_recorded"]
+       ELSE IF r = "r2" THEN
+         [state |-> "changes_requested", provenance |-> "loupe_legacy_marker"]
+       ELSE
+         [state |-> "changes_requested",
+          provenance |-> IF isBotAccount THEN "other_human" ELSE "human_copied_marker"] ]
+  /\ threads = [ t \in ThreadIds |->
+       IF t = "t1" THEN [status |-> "open", severity |-> "blocker"]
+       ELSE [status |-> "open", severity |-> "unknown"] ]
+  /\ trueSameUnanchored \in {FALSE, TRUE}
+  /\ summarySameUnanchored = trueSameUnanchored
+  /\ otherReviewerPreserved \in {FALSE, TRUE}
+  /\ runMode = "idle"
+  /\ runHeadSha = 0
+  /\ phase = "idle"
+  /\ pendingQueue = {}
+  /\ observedHeadSha = 0
+  /\ observedUnauthorizedThread = FALSE
+  /\ observedPreservedOther = FALSE
+  /\ observedSameUnanchored = FALSE
+  /\ observedBadRun = FALSE
+  /\ violatedThreadAuth = FALSE
+  /\ violatedPreservedOther = FALSE
+  /\ violatedSameUnanchored = FALSE
+  /\ violatedFreshness = FALSE
+  /\ violatedRunCompleteness = FALSE
 
-\* External PR mutations can occur at any step.
+(* Concurrent PR mutations: allowed in ANY phase, including mid-dismissal loop. *)
 PushCommit ==
-  /\ prOpen = TRUE
-  /\ prHead = 1
-  /\ prHead' = 2
-  /\ UNCHANGED <<prOpen, loupeReview, humanSharedPatReview,
-                 openBlockerThread, threadQueryFails, preservedUnanchoredBlocker,
-                 runState, runHead, runStatus, chatDismissDone,
-                 dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-                 dismissedWithPreservedBlocker>>
+  /\ prState = "open"
+  /\ headSha < 2
+  /\ headSha' = headSha + 1
+  /\ UNCHANGED <<
+       prState, isBotAccount, reviews, threads,
+       trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+       runMode, runHeadSha, phase, pendingQueue, observedHeadSha,
+       observedUnauthorizedThread, observedPreservedOther,
+       observedSameUnanchored, observedBadRun,
+       violatedThreadAuth, violatedPreservedOther,
+       violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+     >>
 
-ClosePr ==
-  /\ prOpen = TRUE
-  /\ prOpen' = FALSE
-  /\ UNCHANGED <<prHead, loupeReview, humanSharedPatReview,
-                 openBlockerThread, threadQueryFails, preservedUnanchoredBlocker,
-                 runState, runHead, runStatus, chatDismissDone,
-                 dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-                 dismissedWithPreservedBlocker>>
+CloseOrMergePr ==
+  /\ prState = "open"
+  /\ prState' \in {"closed", "merged"}
+  /\ UNCHANGED <<
+       headSha, isBotAccount, reviews, threads,
+       trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+       runMode, runHeadSha, phase, pendingQueue, observedHeadSha,
+       observedUnauthorizedThread, observedPreservedOther,
+       observedSameUnanchored, observedBadRun,
+       violatedThreadAuth, violatedPreservedOther,
+       violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+     >>
 
-\* Open Loupe thread is resolved (fixed on push or resolved by human).
-ResolveOpenThread ==
-  /\ openBlockerThread # "none"
-  /\ openBlockerThread' = "none"
-  /\ UNCHANGED <<prHead, prOpen, loupeReview, humanSharedPatReview,
-                 threadQueryFails, preservedUnanchoredBlocker,
-                 runState, runHead, runStatus, chatDismissDone,
-                 dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-                 dismissedWithPreservedBlocker>>
+(* Thread resolution and reopening transitions while idle. *)
+AuthorizedResolve(t) ==
+  /\ phase = "idle"
+  /\ threads[t].status \in {"open", "resolved_unauthorized"}
+  /\ \E st \in {"resolved_loupe", "resolved_authorized"} :
+       threads' = [threads EXCEPT ![t].status = st]
+  /\ UNCHANGED <<
+       prState, headSha, isBotAccount, reviews,
+       trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+       runMode, runHeadSha, phase, pendingQueue, observedHeadSha,
+       observedUnauthorizedThread, observedPreservedOther,
+       observedSameUnanchored, observedBadRun,
+       violatedThreadAuth, violatedPreservedOther,
+       violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+     >>
 
-\* Peer reviewer reassesses and clears its preserved unanchored blocker.
-ClearPreservedBlocker ==
-  /\ preservedUnanchoredBlocker = TRUE
-  /\ preservedUnanchoredBlocker' = FALSE
-  /\ UNCHANGED <<prHead, prOpen, loupeReview, humanSharedPatReview,
-                 openBlockerThread, threadQueryFails,
-                 runState, runHead, runStatus, chatDismissDone,
-                 dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-                 dismissedWithPreservedBlocker>>
+UnauthorizedResolve(t) ==
+  /\ phase = "idle"
+  /\ threads[t].status = "open"
+  /\ threads' = [threads EXCEPT ![t].status = "resolved_unauthorized"]
+  /\ UNCHANGED <<
+       prState, headSha, isBotAccount, reviews,
+       trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+       runMode, runHeadSha, phase, pendingQueue, observedHeadSha,
+       observedUnauthorizedThread, observedPreservedOther,
+       observedSameUnanchored, observedBadRun,
+       violatedThreadAuth, violatedPreservedOther,
+       violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+     >>
 
-\* Transient GraphQL query outage toggles on or off.
-ToggleThreadQueryFailure ==
-  /\ threadQueryFails' = ~threadQueryFails
-  /\ UNCHANGED <<prHead, prOpen, loupeReview, humanSharedPatReview,
-                 openBlockerThread, preservedUnanchoredBlocker,
-                 runState, runHead, runStatus, chatDismissDone,
-                 dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-                 dismissedWithPreservedBlocker>>
+ReopenThread(t) ==
+  /\ phase = "idle"
+  /\ threads[t].status /= "open"
+  /\ threads' = [threads EXCEPT ![t].status = "open"]
+  /\ UNCHANGED <<
+       prState, headSha, isBotAccount, reviews,
+       trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+       runMode, runHeadSha, phase, pendingQueue, observedHeadSha,
+       observedUnauthorizedThread, observedPreservedOther,
+       observedSameUnanchored, observedBadRun,
+       violatedThreadAuth, violatedPreservedOther,
+       violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+     >>
 
-\* Phase 1: Start a Loupe review run anchored to the current PR head.
-StartRun ==
-  /\ runState = "idle"
-  /\ runHead' = prHead
-  /\ runState' = "running"
-  /\ UNCHANGED <<prHead, prOpen, loupeReview, humanSharedPatReview,
-                 openBlockerThread, threadQueryFails, preservedUnanchoredBlocker,
-                 runStatus, chatDismissDone,
-                 dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-                 dismissedWithPreservedBlocker>>
+(* Run completion updates runMode, runHeadSha, and summary unanchored state. *)
+CompleteRun(mode) ==
+  /\ phase = "idle"
+  /\ prState = "open"
+  /\ runMode' = mode
+  /\ runHeadSha' = headSha
+  (* Ground truth: same-reviewer unanchored blocker is only cleared by a full run. *)
+  /\ trueSameUnanchored' =
+       IF mode = "full_clean" THEN FALSE ELSE trueSameUnanchored
+  (* Summary state: carries forward on delta only when CHECK_DELTA_CARRY holds. *)
+  /\ summarySameUnanchored' =
+       IF mode = "full_clean" THEN FALSE
+       ELSE IF mode = "delta_clean" THEN
+         IF CHECK_DELTA_CARRY THEN summarySameUnanchored ELSE FALSE
+       ELSE summarySameUnanchored
+  /\ UNCHANGED <<
+       prState, headSha, isBotAccount, reviews, threads,
+       otherReviewerPreserved, phase, pendingQueue, observedHeadSha,
+       observedUnauthorizedThread, observedPreservedOther,
+       observedSameUnanchored, observedBadRun,
+       violatedThreadAuth, violatedPreservedOther,
+       violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+     >>
 
-\* Phase 2: All reviewers complete with a status (clean, degraded, failed, skipped, or active_blocker).
-FinishRun(status) ==
-  /\ runState = "running"
-  /\ status \in RunStatuses
-  /\ runStatus' = status
-  /\ runState' = "ready_to_dismiss"
-  /\ UNCHANGED <<prHead, prOpen, loupeReview, humanSharedPatReview,
-                 openBlockerThread, threadQueryFails, preservedUnanchoredBlocker,
-                 runHead, chatDismissDone,
-                 dismissedWithOpenBlocker, dismissedOnDegradedOrStale,
-                 dismissedWithPreservedBlocker>>
+(* Phase 1: Observe clearance gates and snapshot pendingQueue of verified candidates. *)
+ObserveClearance ==
+  /\ phase = "idle"
+  /\ runMode /= "idle"
+  /\ runHeadSha > 0
+  /\ IF CHECK_RUN_COMPLETENESS THEN
+       runMode \in {"full_clean", "delta_clean"}
+     ELSE
+       TRUE
+  /\ IF CHECK_PRESERVED_SUMMARY THEN
+       ~otherReviewerPreserved
+     ELSE
+       TRUE
+  /\ ~summarySameUnanchored
+  /\ IF CHECK_THREAD_AUTH THEN
+       AllThreadsAuthorizedCleared
+     ELSE
+       AllThreadsMerelyNotOpen
+  (* When per-write freshness is broken, check freshness only once here. *)
+  /\ IF ~CHECK_PER_WRITE_FRESHNESS THEN
+       prState = "open" /\ headSha = runHeadSha
+     ELSE
+       TRUE
+  /\ CandidateReviews /= {}
+  /\ phase' = "observed"
+  /\ pendingQueue' = CandidateReviews
+  /\ observedHeadSha' = runHeadSha
+  /\ observedUnauthorizedThread' = ~AllThreadsAuthorizedCleared
+  /\ observedPreservedOther' = otherReviewerPreserved
+  /\ observedSameUnanchored' = trueSameUnanchored
+  /\ observedBadRun' = (runMode \notin {"full_clean", "delta_clean"})
+  /\ UNCHANGED <<
+       prState, headSha, isBotAccount, reviews, threads,
+       trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+       runMode, runHeadSha,
+       violatedThreadAuth, violatedPreservedOther,
+       violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+     >>
 
-\* Phase 3: Evaluate dismissal gates after review publication & thread reconciliation.
-DismissAfterRun ==
-  /\ runState = "ready_to_dismiss"
-  /\ LET freshnessOk == ~CheckFreshness \/ (prOpen /\ runHead = prHead)
-         runOk == ~CheckCompleteCleanRun \/ (runStatus = "clean")
-         threadsOk == ~CheckPrWideThreads \/ (openBlockerThread = "none" /\ ~threadQueryFails)
-         summaryOk == ~CheckPreservedSummary \/ ~preservedUnanchoredBlocker
-         willDismiss == freshnessOk /\ runOk /\ threadsOk /\ summaryOk /\ (loupeReview = "changes_requested")
-     IN
-       /\ runState' = "done"
-       /\ loupeReview' = IF willDismiss THEN "dismissed" ELSE loupeReview
-       /\ humanSharedPatReview' =
-            IF willDismiss /\ ~CheckProvenance
-            THEN "dismissed"
-            ELSE humanSharedPatReview
-       /\ dismissedWithOpenBlocker' =
-            (dismissedWithOpenBlocker \/
-             (willDismiss /\ (openBlockerThread # "none" \/ threadQueryFails \/ runStatus = "active_blocker")))
-       /\ dismissedOnDegradedOrStale' =
-            (dismissedOnDegradedOrStale \/
-             (willDismiss /\ (~prOpen \/ runHead # prHead \/ runStatus \in {"degraded", "failed", "skipped"})))
-       /\ dismissedWithPreservedBlocker' =
-            (dismissedWithPreservedBlocker \/
-             (willDismiss /\ preservedUnanchoredBlocker))
-       /\ UNCHANGED <<prHead, prOpen, openBlockerThread, threadQueryFails,
-                      preservedUnanchoredBlocker, runHead, runStatus, chatDismissDone>>
-
-\* `@loupe dismiss` resolves the blocker thread on an open PR and runs PR-wide
-\* clearance checks against the live head SHA.
-ChatDismiss ==
-  /\ chatDismissDone = FALSE
-  /\ prOpen = TRUE
-  /\ openBlockerThread # "none"
-  /\ LET nextThread == "none"
-         threadsOk == ~CheckPrWideThreads \/ (nextThread = "none" /\ ~threadQueryFails)
-         summaryOk == ~CheckPreservedSummary \/ ~preservedUnanchoredBlocker
-         willDismiss == threadsOk /\ summaryOk /\ (loupeReview = "changes_requested")
-     IN
-       /\ chatDismissDone' = TRUE
-       /\ openBlockerThread' = nextThread
-       /\ loupeReview' = IF willDismiss THEN "dismissed" ELSE loupeReview
-       /\ humanSharedPatReview' =
-            IF willDismiss /\ ~CheckProvenance
-            THEN "dismissed"
-            ELSE humanSharedPatReview
-       /\ dismissedWithOpenBlocker' =
-            (dismissedWithOpenBlocker \/ (willDismiss /\ threadQueryFails))
-       /\ dismissedWithPreservedBlocker' =
-            (dismissedWithPreservedBlocker \/ (willDismiss /\ preservedUnanchoredBlocker))
-       /\ UNCHANGED <<prHead, prOpen, threadQueryFails, preservedUnanchoredBlocker,
-                      runState, runHead, runStatus, dismissedOnDegradedOrStale>>
-
-Done ==
-  /\ runState = "done"
-  /\ UNCHANGED vars
+(* Phase 2: Revalidate freshness and dismiss one candidate review at a time. *)
+CheckFreshnessAndDismiss(r) ==
+  /\ phase = "observed"
+  /\ r \in pendingQueue
+  /\ IF CHECK_PER_WRITE_FRESHNESS THEN
+       IF prState = "open" /\ headSha = observedHeadSha THEN
+         /\ reviews' = [reviews EXCEPT ![r].state = "dismissed"]
+         /\ pendingQueue' = pendingQueue \ {r}
+         /\ phase' = IF pendingQueue \ {r} = {} THEN "idle" ELSE "observed"
+         /\ violatedThreadAuth' = (violatedThreadAuth \/ observedUnauthorizedThread)
+         /\ violatedPreservedOther' = (violatedPreservedOther \/ observedPreservedOther)
+         /\ violatedSameUnanchored' = (violatedSameUnanchored \/ observedSameUnanchored)
+         /\ violatedFreshness' = (violatedFreshness \/ prState /= "open" \/ headSha /= observedHeadSha)
+         /\ violatedRunCompleteness' = (violatedRunCompleteness \/ observedBadRun)
+       ELSE
+         (* Freshness drifted mid-loop: abort immediately without dismissing r. *)
+         /\ pendingQueue' = {}
+         /\ phase' = "idle"
+         /\ UNCHANGED <<
+              reviews, violatedThreadAuth, violatedPreservedOther,
+              violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
+            >>
+     ELSE
+       (* Broken: dismisses without per-write freshness revalidation. *)
+       /\ reviews' = [reviews EXCEPT ![r].state = "dismissed"]
+       /\ pendingQueue' = pendingQueue \ {r}
+       /\ phase' = IF pendingQueue \ {r} = {} THEN "idle" ELSE "observed"
+       /\ violatedThreadAuth' = (violatedThreadAuth \/ observedUnauthorizedThread)
+       /\ violatedPreservedOther' = (violatedPreservedOther \/ observedPreservedOther)
+       /\ violatedSameUnanchored' = (violatedSameUnanchored \/ observedSameUnanchored)
+       /\ violatedFreshness' = (violatedFreshness \/ prState /= "open" \/ headSha /= observedHeadSha)
+       /\ violatedRunCompleteness' = (violatedRunCompleteness \/ observedBadRun)
+  /\ UNCHANGED <<
+       prState, headSha, isBotAccount, threads,
+       trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,
+       runMode, runHeadSha, observedHeadSha,
+       observedUnauthorizedThread, observedPreservedOther,
+       observedSameUnanchored, observedBadRun
+     >>
 
 Next ==
   \/ PushCommit
-  \/ ClosePr
-  \/ ResolveOpenThread
-  \/ ClearPreservedBlocker
-  \/ ToggleThreadQueryFailure
-  \/ StartRun
-  \/ \E s \in RunStatuses : FinishRun(s)
-  \/ DismissAfterRun
-  \/ ChatDismiss
-  \/ Done
+  \/ CloseOrMergePr
+  \/ \E t \in ThreadIds : AuthorizedResolve(t)
+  \/ \E t \in ThreadIds : UnauthorizedResolve(t)
+  \/ \E t \in ThreadIds : ReopenThread(t)
+  \/ \E m \in {"full_clean", "delta_clean", "filtered_clean", "degraded", "incomplete"} :
+       CompleteRun(m)
+  \/ ObserveClearance
+  \/ \E r \in ReviewIds : CheckFreshnessAndDismiss(r)
 
 Spec == Init /\ [][Next]_vars
 
-(*
- * Invariant 1 (HumanReviewNeverDismissed):
- * A human-authored CHANGES_REQUESTED review sharing the same PAT login must
- * NEVER be dismissed by Loupe.
- *)
+(* Safety invariants *)
 HumanReviewNeverDismissed ==
-  humanSharedPatReview = "changes_requested"
+  reviews["human"].state = "changes_requested"
 
-(*
- * Invariant 2 (NeverDismissWithOpenBlocker):
- * Loupe must never dismiss a CHANGES_REQUESTED review while an active blocker,
- * an open Loupe blocker/unknown-severity thread, or a failed GraphQL thread
- * check exists.
- *)
-NeverDismissWithOpenBlocker ==
-  ~dismissedWithOpenBlocker
+NeverDismissWithUnauthorizedResolution ==
+  ~violatedThreadAuth
 
-(*
- * Invariant 3 (NeverDismissOnDegradedOrStaleRun):
- * Loupe must never dismiss when the PR closed/merged, head moved past runHead,
- * or any reviewer failed, skipped, or ran degraded.
- *)
-NeverDismissOnDegradedOrStaleRun ==
-  ~dismissedOnDegradedOrStale
-
-(*
- * Invariant 4 (NeverDismissWithPreservedUnanchoredBlocker):
- * Loupe must never dismiss while a preserved non-reassessed reviewer still
- * records an unanchored blocker in the combined summary.
- *)
 NeverDismissWithPreservedUnanchoredBlocker ==
-  ~dismissedWithPreservedBlocker
+  ~violatedPreservedOther
 
-====
+NeverDismissWithDeltaErasedUnanchored ==
+  ~violatedSameUnanchored
+
+NeverDismissOnStaleHeadOrClosedPr ==
+  ~violatedFreshness
+
+NeverDismissOnIncompleteOrDegradedRun ==
+  ~violatedRunCompleteness
+
+TypeOK ==
+  /\ prState \in {"open", "closed", "merged"}
+  /\ headSha \in 1..2
+  /\ isBotAccount \in BOOLEAN
+  /\ phase \in {"idle", "observed"}
+  /\ pendingQueue \subseteq ReviewIds
+
+=============================================================================

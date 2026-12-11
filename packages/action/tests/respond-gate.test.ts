@@ -3646,7 +3646,23 @@ describe("respond hardening regressions", () => {
           ];
         }
         if (fn === issuesListComments) {
-          return [];
+          return [
+            {
+              id: 400,
+              user: { login: "github-actions[bot]" },
+              body: [
+                "<!-- loupe:summary:combined -->",
+                "<!-- loupe:section:backend:start -->",
+                `<!-- loupe:row:${JSON.stringify({
+                  verdict: "🔴 1 blocker",
+                  scope: "full",
+                  blockers: 1,
+                  unanchoredBlockers: 0,
+                })} -->`,
+                "<!-- loupe:section:backend:end -->",
+              ].join("\n"),
+            },
+          ];
         }
         return [];
       });
@@ -3742,6 +3758,111 @@ describe("respond hardening regressions", () => {
         logger,
       );
       expect(pullsDismissReview).not.toHaveBeenCalled();
+
+      // Case 3: missing summary on PR fails closed (requireSummary: true).
+      pullsDismissReview.mockClear();
+      octokitGraphql.mockReset();
+      listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+      octokitPaginate.mockImplementation(async (fn: unknown) => {
+        if (fn === pullsListReviews) {
+          return [
+            {
+              id: 913,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: `<!-- loupe:review:backend sha=${headSha} -->`,
+            },
+          ];
+        }
+        return [];
+      });
+      await handleComment(
+        eventConfig("@loupe dismiss ok", "MEMBER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 504,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(pullsDismissReview).not.toHaveBeenCalled();
+
+      // Case 4: already-dismissed idempotent retry still runs guarded stale-review dismissal.
+      pullsDismissReview.mockClear();
+      octokitGraphql.mockReset();
+      const alreadyDismissedThread = {
+        ...sampleLoupeThread,
+        isResolved: true,
+        replies: [
+          {
+            id: 505,
+            author: "github-actions[bot]",
+            body: "✅ Dismissed by @alice.\n\n<!-- loupe:dismissed-by:alice -->",
+          },
+        ],
+      };
+      listLoupeThreads.mockResolvedValueOnce([alreadyDismissedThread]);
+      octokitPaginate.mockImplementation(async (fn: unknown) => {
+        if (fn === pullsListReviews) {
+          return [
+            {
+              id: 914,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: `<!-- loupe:review:backend sha=${headSha} -->`,
+            },
+          ];
+        }
+        if (fn === issuesListComments) {
+          return [
+            {
+              id: 402,
+              user: { login: "github-actions[bot]" },
+              body: [
+                "<!-- loupe:summary:combined -->",
+                "<!-- loupe:section:backend:start -->",
+                `<!-- loupe:row:${JSON.stringify({
+                  verdict: "🔴 1 blocker",
+                  scope: "full",
+                  blockers: 1,
+                  unanchoredBlockers: 0,
+                })} -->`,
+                "<!-- loupe:section:backend:end -->",
+              ].join("\n"),
+            },
+          ];
+        }
+        return [];
+      });
+      octokitGraphql.mockResolvedValueOnce({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      });
+      await handleComment(
+        eventConfig("@loupe dismiss retry", "MEMBER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 506,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(pullsDismissReview).toHaveBeenCalledTimes(1);
+      expect(pullsDismissReview).toHaveBeenCalledWith(
+        expect.objectContaining({ review_id: 914 }),
+      );
     } finally {
       octokitPaginate.mockImplementation(
         async (

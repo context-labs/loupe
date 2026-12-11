@@ -1,41 +1,47 @@
-# Stale REQUEST_CHANGES Auto-Dismissal (TLA+)
+# Formal Spec: Stale `REQUEST_CHANGES` Auto-Dismissal
 
-Model of Loupe's stale `REQUEST_CHANGES` auto-dismissal protocol across
-`packages/core/src/github.ts`, `packages/core/src/index.ts`,
-`packages/action/src/orchestrate.ts`, and `packages/action/src/respond.ts`,
-checked with [everystate](https://github.com/mattzcarey/everystate).
+Models `dismissStaleLoupeRequestChanges` (`packages/core/src/github.ts`), its
+summary state carry-forward (`upsertCombinedSummary` / `postReview`), and its
+call sites (`packages/action/src/orchestrate.ts`, `packages/core/src/index.ts`,
+`packages/action/src/respond.ts`).
 
-## Invariants
+## What it models
 
-- `HumanReviewNeverDismissed`: a human-written `CHANGES_REQUESTED` review
-  authored under the same shared PAT login is never dismissed by Loupe.
-- `NeverDismissWithOpenBlocker`: Loupe never dismisses `CHANGES_REQUESTED`
-  while an active blocker, an unresolved Loupe blocker or unknown-severity
-  thread, or a failed GraphQL thread query exists.
-- `NeverDismissOnDegradedOrStaleRun`: Loupe never dismisses when the PR closed
-  or merged, head moved past `runHeadSha`, or any reviewer failed, skipped, or
-  ran degraded.
-- `NeverDismissWithPreservedUnanchoredBlocker`: Loupe never dismisses while a
-  preserved non-reassessed reviewer still records an unanchored blocker in the
-  combined summary.
+- **Two-phase observation and per-candidate mutation**: `ObserveClearance`
+  verifies run completeness, summary clearance, and PR-wide thread clearance,
+  populating `pendingQueue` with verified candidate reviews (`r1` recorded in
+  `loupe:state`, `r2` legacy marker-only). `CheckFreshnessAndDismiss(r)` drains
+  `pendingQueue` one review at a time so concurrent `PushCommit` and
+  `CloseOrMergePr` transitions can occur mid-loop between dismissals.
+- **Bot vs shared-PAT provenance**: Models a human `REQUEST_CHANGES` review
+  (`human`) carrying copied Loupe marker text under a shared non-bot PAT
+  (`isBotAccount = FALSE`) alongside a real bot account (`isBotAccount = TRUE`).
+- **Authorized vs unauthorized thread resolution**: Two Loupe threads (`t1`
+  blocker, `t2` unknown severity) may be open, resolved by Loupe, resolved by an
+  authorized collaborator, resolved unilaterally by an untrusted PR author
+  (`resolved_unauthorized`), or reopened between runs.
+- **Delta unanchored carry-forward & preserved peers**: Models both
+  same-reviewer unanchored blockers (carried forward on `delta_clean` until
+  `full_clean`) and preserved unanchored blockers from another non-reassessed
+  reviewer, plus `filtered_clean`, `degraded`, and `incomplete` runs.
 
-## Code mapping
+## Safety invariants
 
-| Guard / Action | Code |
+| Invariant | Meaning |
 | --- | --- |
-| `CheckProvenance` | `parseLoupeReviewMarker` + legacy `listCommentsForReview` marker verification in `packages/core/src/github.ts` |
-| `CheckFreshness` | `checkPublishable(octokit, ref, runHeadSha)` immediately before `pulls.dismissReview` in `packages/core/src/github.ts` |
-| `CheckCompleteCleanRun` | Zero failed/skipped/degraded/blocking reviewers in `packages/action/src/orchestrate.ts` and `packages/core/src/index.ts` |
-| `CheckPrWideThreads` | Fail-closed `listLoupeThreads(octokit, ref, { unresolvedOnly: true })` check in `packages/core/src/github.ts` |
-| `CheckPreservedSummary` | Combined and standalone summary row inspection (`blockers` / `unanchoredBlockers`) in `packages/core/src/github.ts` |
-| `ChatDismiss` | `@loupe dismiss` post-resolution clearance check in `packages/action/src/respond.ts` |
+| `HumanReviewNeverDismissed` | A human review under a shared PAT (even copying Loupe markers) is never dismissed. |
+| `NeverDismissWithUnauthorizedResolution` | No dismissal occurs while any blocker or unknown-severity thread is open or resolved without Loupe/collaborator authorization. |
+| `NeverDismissWithPreservedUnanchoredBlocker` | No dismissal occurs while another non-reassessed reviewer preserves an unanchored blocker. |
+| `NeverDismissWithDeltaErasedUnanchored` | No dismissal occurs after a delta run unless a full run cleared prior same-reviewer unanchored blockers. |
+| `NeverDismissOnStaleHeadOrClosedPr` | No individual `dismissReview` call fires after the PR head advances or the PR closes/merges. |
+| `NeverDismissOnIncompleteOrDegradedRun` | No dismissal occurs on degraded, incomplete, or reviewer-filtered runs. |
 
-## Checking
+## Configs
 
-```sh
-everystate -deadlock -config SpecFixed.cfg Spec.tla                      # exit 0
-everystate -deadlock -config SpecBrokenSharedPat.cfg Spec.tla            # exit 12
-everystate -deadlock -config SpecBrokenNoPrWideThreadCheck.cfg Spec.tla  # exit 12
-everystate -deadlock -config SpecBrokenNoPreservedSummary.cfg Spec.tla   # exit 12
-everystate -deadlock -config SpecBrokenNoFreshnessOrClean.cfg Spec.tla   # exit 12
-```
+- `SpecFixed.cfg`: all 6 guards enabled; TLC verifies every invariant holds.
+- `SpecBrokenSharedPat.cfg`: violates `HumanReviewNeverDismissed`.
+- `SpecBrokenUnauthorizedResolve.cfg`: violates `NeverDismissWithUnauthorizedResolution`.
+- `SpecBrokenNoPreservedSummary.cfg`: violates `NeverDismissWithPreservedUnanchoredBlocker`.
+- `SpecBrokenDeltaErasesUnanchored.cfg`: violates `NeverDismissWithDeltaErasedUnanchored`.
+- `SpecBrokenStaleMidLoop.cfg`: violates `NeverDismissOnStaleHeadOrClosedPr`.
+- `SpecBrokenFilteredOrDegradedRun.cfg`: violates `NeverDismissOnIncompleteOrDegradedRun`.

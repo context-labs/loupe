@@ -111,6 +111,8 @@ type FakeGitHub = {
   description?: string;
   /** Optional repo files served by `repos.getContent` (e.g. `AGENTS.md`). */
   repoFiles?: Record<string, string>;
+  /** Optional authenticated actor login (defaults to `"bot"`). */
+  selfLogin?: string;
   /** Optional stale PR reviews to exercise auto-dismissal on clean runs. */
   staleReviews?: ReadonlyArray<{
     readonly id: number;
@@ -186,7 +188,9 @@ function fakeOctokit(gh: FakeGitHub) {
   const api = {
     graphql,
     users: {
-      getAuthenticated: vi.fn(async () => ({ data: { login: "bot" } })),
+      getAuthenticated: vi.fn(async () => ({
+        data: { login: gh.selfLogin ?? "bot" },
+      })),
     },
     pulls: {
       get: vi.fn(async () => {
@@ -298,7 +302,7 @@ function fakeOctokit(gh: FakeGitHub) {
           ? [
               {
                 id: 1,
-                user: { login: "bot" },
+                user: { login: gh.selfLogin ?? "bot" },
                 body: `### summary\n\n<!-- loupe:summary:code sha=${gh.priorSummarySha} -->`,
               },
             ]
@@ -4610,14 +4614,18 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       {
         id: 501,
         state: "CHANGES_REQUESTED",
-        user: { login: "bot" },
-        body: marker,
+        user: { login: "github-actions[bot]" },
+        body: `<!-- loupe:review:code sha=${SHA_A} -->`,
       },
     ];
 
     // 1. Clean non-degraded standalone runReview dismisses stale Loupe REQUEST_CHANGES.
     {
-      const api = fakeOctokit({ staleReviews, compare: ["svc/a.ts"] });
+      const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
+        staleReviews,
+        compare: ["svc/a.ts"],
+      });
       const { harness } = fakeHarness({ agentic: cleanReview });
       await runReview(request(api, harness, checkout()));
       expect(api.calls).toContain("dismissReview:501");
@@ -4625,7 +4633,11 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
 
     // 2. deferSummary: true (orchestrated mode) does not double-dismiss in runReview.
     {
-      const api = fakeOctokit({ staleReviews, compare: ["svc/a.ts"] });
+      const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
+        staleReviews,
+        compare: ["svc/a.ts"],
+      });
       const { harness } = fakeHarness({ agentic: cleanReview });
       await runReview(
         request(api, harness, checkout(), { deferSummary: true }),
@@ -4636,6 +4648,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     // 3. Degraded run (incremental === "unknown" from compare failure) does not dismiss.
     {
       const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
         priorSummarySha: SHA_A,
         compare: new Error("compare 500"),
         staleReviews,
@@ -4655,6 +4668,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         { status: 422 },
       );
       const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
         staleReviews,
         compare: ["svc/a.ts"],
         createReviewError: err422,

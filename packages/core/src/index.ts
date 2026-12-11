@@ -37,6 +37,7 @@ import {
   isSemanticallyMatchingFinding,
   listResolvedLoupeFindings,
   normalizeFindingBody,
+  parseSummaryRow,
   postReview,
   type Conventions,
   type OpenLoupeFinding,
@@ -1010,6 +1011,8 @@ export type ReviewResult = {
    * dead diff. See issue #39.
    */
   readonly skipped?: { readonly reason: SkipReason };
+  /** True when the reviewer was skipped by a configured `skipTitlePatterns` rule. */
+  readonly titleSkipped?: boolean;
 };
 
 /** Default cap on inline comments posted per review; extras go to the summary. */
@@ -3816,12 +3819,14 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     diagnostics: published.diagnostics,
   });
 
+  const publishedSummaryRow = parseSummaryRow(published.summaryBody);
   const hasActiveBlockers =
     published.requestedChanges ||
     published.inline.some((f) => f.severity === "blocker") ||
     published.overflow.some((f) => f.severity === "blocker") ||
     produced.review.concerns.some((c) => c.severity === "blocker") ||
-    (published.demotedBy422 ?? []).some((f) => f.severity === "blocker");
+    (published.demotedBy422 ?? []).some((f) => f.severity === "blocker") ||
+    (publishedSummaryRow?.unanchoredBlockers ?? 0) > 0;
 
   if (
     !req.deferSummary &&

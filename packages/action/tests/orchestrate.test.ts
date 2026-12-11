@@ -2959,5 +2959,30 @@ describe("streaming upgrade model and consensus threading", () => {
       skippedOutcomes.some((o) => o.ok && o.result.skipped !== undefined),
     ).toBe(true);
     expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 6. Reviewer-filtered run (LOUPE_REVIEWER / --reviewer) skips dismissal.
+    reset();
+    mockPullTitle = "feat: reviewer-filtered run skips dismissal";
+    await runReviews(
+      { ...baseConfig(cfgPath, true), reviewerFilter: "alpha" },
+      logger as any,
+    );
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    // 7. Mixed run where one reviewer is title-skipped skips dismissal.
+    reset();
+    const titleSkipCfgPath = writeConfig([
+      { name: "alpha" },
+      { name: "beta", skipTitlePatterns: ["^WIP:"] },
+    ]);
+    mockPullTitle = "WIP: mixed run with title-skipped reviewer";
+    const titleSkippedOutcomes = await runReviews(
+      baseConfig(titleSkipCfgPath, true),
+      logger as any,
+    );
+    expect(
+      titleSkippedOutcomes.some((o) => o.ok && o.result.titleSkipped === true),
+    ).toBe(true);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
   });
 });

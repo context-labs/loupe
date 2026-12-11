@@ -31,6 +31,7 @@ import {
   listResolvedLoupeFindings,
   makeMarker,
   makeOctokit,
+  makeReviewMarker,
   parseSummaryRow,
   planStreamingDedup,
   postIssueComment,
@@ -753,6 +754,7 @@ function makeTitleSkippedOutcome(label: string): ReviewerOutcome {
       overflow: [],
       dropped: [],
       diagnostics: SKIP_CLEAN_DIAGNOSTICS,
+      titleSkipped: true,
     },
   };
 }
@@ -811,6 +813,7 @@ export async function runReviews(
     pull_number: config.pullNumber,
   };
   const sharedOctokit = makeOctokit(config.token, logger);
+  const createdRequestChangesReviewIds: number[] = [];
   const base = {
     token: config.token,
     octokit: sharedOctokit,
@@ -888,6 +891,7 @@ export async function runReviews(
   const resolvedReviewers =
     opts.prefetchedReviewers ??
     (config.configPath ? loadReviewers(config.configPath) : undefined);
+  let isReviewerFilteredRun = Boolean(config.reviewerFilter);
   if (resolvedReviewers) {
     let reviewers = resolvedReviewers;
     if (config.reviewerFilter) {
@@ -898,6 +902,7 @@ export async function runReviews(
           `Reviewer "${config.reviewerFilter}" not found in config (available: ${available || "none"}).`,
         );
       }
+      isReviewerFilteredRun = true;
     }
     logger.info("Running reviewers", {
       reviewers: reviewers.map((r) => r.name),
@@ -1687,8 +1692,11 @@ export async function runReviews(
                       sharedOctokit,
                       ref,
                       producedReview.headSha,
-                      makeMarker(label, producedReview.headSha),
+                      makeReviewMarker(label, producedReview.headSha),
                       logger,
+                      (reviewId) => {
+                        createdRequestChangesReviewIds.push(reviewId);
+                      },
                     );
                     if (sent) {
                       dedupState.requestedChangesSubmitted = true;
@@ -1727,6 +1735,11 @@ export async function runReviews(
                   : {}),
                 onPublishMeta: (meta) => {
                   publishMeta = meta;
+                  if (meta.createdRequestChangesReviewIds) {
+                    createdRequestChangesReviewIds.push(
+                      ...meta.createdRequestChangesReviewIds,
+                    );
+                  }
                 },
               };
 
@@ -1949,6 +1962,9 @@ export async function runReviews(
                 sharedOctokit,
                 ref,
                 renderProgressiveCombinedSummary(inputs, outcomeSlots, ref),
+                ...(createdRequestChangesReviewIds.length > 0
+                  ? [{ createdReviewIds: createdRequestChangesReviewIds }]
+                  : []),
               );
             } catch (err: unknown) {
               logger.warn("Progressive combined summary upsert failed", {
@@ -2223,6 +2239,11 @@ export async function runReviews(
           : {}),
         onPublishMeta: (meta) => {
           publishMeta = meta;
+          if (meta.createdRequestChangesReviewIds) {
+            createdRequestChangesReviewIds.push(
+              ...meta.createdRequestChangesReviewIds,
+            );
+          }
         },
       };
       try {
@@ -2742,8 +2763,11 @@ export async function runReviews(
                   sharedOctokit,
                   ref,
                   producedReview.headSha,
-                  makeMarker(p.label, producedReview.headSha),
+                  makeReviewMarker(p.label, producedReview.headSha),
                   logger,
+                  (reviewId) => {
+                    createdRequestChangesReviewIds.push(reviewId);
+                  },
                 );
                 if (sent) {
                   batchDedupState.requestedChangesSubmitted = true;
@@ -2883,6 +2907,9 @@ export async function runReviews(
       sharedOctokit,
       ref,
       renderCombinedSummary(outcomes, ref),
+      ...(createdRequestChangesReviewIds.length > 0
+        ? [{ createdReviewIds: createdRequestChangesReviewIds }]
+        : []),
     );
   } catch (err) {
     // The reviewers already finished; carry their outcomes so a caller can
@@ -2894,13 +2921,17 @@ export async function runReviews(
     const reviewedHeadShas = new Set<string>();
     let hasActiveBlockers = false;
     let degraded = false;
-    let incomplete = false;
+    let incomplete = isReviewerFilteredRun;
     for (const o of outcomes) {
       if (!o.ok) {
         incomplete = true;
         continue;
       }
-      if (o.result.skipped !== undefined) {
+      if (
+        o.result.skipped !== undefined ||
+        o.result.titleSkipped ||
+        o.result.summary === REVIEWER_TITLE_SKIP_REASON
+      ) {
         incomplete = true;
       }
       if (isDegraded(o.result.diagnostics)) {
@@ -2918,7 +2949,8 @@ export async function runReviews(
         o.result.overflow.some((f) => f.severity === "blocker") ||
         (o.result.concerns ?? []).some((c) => c.severity === "blocker") ||
         (o.result.demotedBy422 ?? []).some((f) => f.severity === "blocker") ||
-        (row?.blockers !== undefined && row.blockers > 0)
+        (row?.blockers !== undefined && row.blockers > 0) ||
+        (row?.unanchoredBlockers !== undefined && row.unanchoredBlockers > 0)
       ) {
         hasActiveBlockers = true;
       }

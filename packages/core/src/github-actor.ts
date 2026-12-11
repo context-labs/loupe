@@ -32,8 +32,49 @@ export function getSelfLogin(octokit: Octokit): Promise<string> {
   return cached;
 }
 
+/**
+ * Strict self-login lookup for security-sensitive provenance checks.
+ * Only falls back to `github-actions[bot]` when `GET /user` specifically
+ * returns HTTP 403 (installation / GITHUB_TOKEN auth). Any other failure
+ * (401, 5xx, network timeout, missing client method) fails closed so an
+ * unexpected auth outage never silently aliases onto `github-actions[bot]`.
+ */
+export async function getStrictSelfLogin(
+  octokit: Octokit,
+): Promise<
+  | { readonly ok: true; readonly login: string }
+  | { readonly ok: false; readonly reason: string }
+> {
+  if (typeof octokit.users?.getAuthenticated !== "function") {
+    return { ok: false, reason: "self-login-unavailable" };
+  }
+  try {
+    const res = await octokit.users.getAuthenticated();
+    const login = res?.data?.login;
+    if (typeof login === "string" && login.trim().length > 0) {
+      return { ok: true, login };
+    }
+    return { ok: false, reason: "self-login-empty" };
+  } catch (err: unknown) {
+    const status = (err as { status?: unknown } | null)?.status;
+    if (status === 403) {
+      return { ok: true, login: ACTIONS_BOT_LOGIN };
+    }
+    return { ok: false, reason: "self-login-failed" };
+  }
+}
+
 function stripBotSuffix(login: string): string {
   return login.toLowerCase().replace(/\[bot\]$/, "");
+}
+
+/** Strict case-insensitive login equality (never conflates `name` with `name[bot]`). */
+export function isExactActor(
+  login: string | null | undefined,
+  self: string,
+): boolean {
+  if (!login || !self) return false;
+  return login.toLowerCase() === self.toLowerCase();
 }
 
 /** True when `login` identifies the same actor as `self` (accounting for GraphQL omitting `[bot]`). */

@@ -4,11 +4,15 @@ import { describe, expect, it, vi } from "vitest";
 import {
   dismissStaleLoupeRequestChanges,
   encodeSummaryRow,
+  getLastReviewed,
   makeMarker,
+  makeReviewMarker,
   parseLoupeReviewMarker,
   postReview,
   submitRequestChangesReview,
+  upsertCombinedSummary,
   type CombinedSummaryRow,
+  type ReviewDiagnostics,
 } from "../src/github";
 import type { Finding, ReviewOutput } from "../src/types";
 
@@ -48,6 +52,8 @@ function makeCombinedSummary(
 
 type FakeDismissOctokitOpts = {
   readonly selfLogin?: string;
+  readonly getAuthenticatedError?: Error;
+  readonly collaboratorPermissions?: Readonly<Record<string, string>>;
   readonly reviews?: readonly Record<string, unknown>[];
   readonly reviewCommentsByReviewId?: Readonly<
     Record<number, readonly Record<string, unknown>[]>
@@ -56,6 +62,7 @@ type FakeDismissOctokitOpts = {
   readonly issueComments?: readonly Record<string, unknown>[];
   readonly listIssueCommentsError?: Error;
   readonly graphqlThreads?: readonly Record<string, unknown>[];
+  readonly graphqlHasNextPage?: boolean;
   readonly graphqlError?: Error;
   readonly omitGraphql?: boolean;
   readonly prState?: {
@@ -63,7 +70,15 @@ type FakeDismissOctokitOpts = {
     readonly merged?: boolean;
     readonly headSha?: string;
   };
+  readonly pullsGetSequence?: ReadonlyArray<{
+    readonly state?: "open" | "closed";
+    readonly merged?: boolean;
+    readonly headSha?: string;
+  }>;
   readonly pullsGetError?: Error;
+  readonly truncateListReviews?: boolean;
+  readonly truncateIssueComments?: boolean;
+  readonly truncateReviewComments?: boolean;
   readonly dismissImpl?: (params: {
     owner: string;
     repo: string;
@@ -80,13 +95,18 @@ function makeDismissOctokit(opts: FakeDismissOctokitOpts = {}) {
   const dismissReview = vi.fn(
     opts.dismissImpl ?? (async () => ({ data: { state: "DISMISSED" } })),
   );
+  let pullsGetIdx = 0;
   const pullsGet = vi.fn(async () => {
     if (opts.pullsGetError) throw opts.pullsGetError;
+    const seq = opts.pullsGetSequence;
+    const current = seq
+      ? seq[Math.min(pullsGetIdx++, seq.length - 1)]
+      : opts.prState;
     return {
       data: {
-        state: opts.prState?.state ?? "open",
-        merged: opts.prState?.merged ?? false,
-        head: { sha: opts.prState?.headSha ?? SHA_HEAD },
+        state: current?.state ?? "open",
+        merged: current?.merged ?? false,
+        head: { sha: current?.headSha ?? SHA_HEAD },
       },
     };
   });
@@ -96,7 +116,10 @@ function makeDismissOctokit(opts: FakeDismissOctokitOpts = {}) {
       repository: {
         pullRequest: {
           reviewThreads: {
-            pageInfo: { hasNextPage: false, endCursor: null },
+            pageInfo: {
+              hasNextPage: Boolean(opts.graphqlHasNextPage),
+              endCursor: opts.graphqlHasNextPage ? "cursor-next" : null,
+            },
             nodes: opts.graphqlThreads ?? [],
           },
         },
@@ -107,20 +130,46 @@ function makeDismissOctokit(opts: FakeDismissOctokitOpts = {}) {
     async (
       fn: unknown,
       params: Record<string, unknown>,
-      mapFn?: (response: { data: unknown[] }, done: () => void) => unknown[],
+      mapFn?: (
+        response: { data: unknown[]; headers?: { link?: string } },
+        done: () => void,
+      ) => unknown[],
     ) => {
       let data: readonly unknown[] = [];
+      let simulateTruncated = false;
       if (fn === listReviews) {
         data = opts.reviews ?? [];
+        simulateTruncated = Boolean(opts.truncateListReviews);
       } else if (fn === listCommentsForReview) {
         if (opts.listCommentsForReviewError) {
           throw opts.listCommentsForReviewError;
         }
         const id = Number(params["review_id"]);
         data = opts.reviewCommentsByReviewId?.[id] ?? [];
+        simulateTruncated = Boolean(opts.truncateReviewComments);
       } else if (fn === listComments) {
         if (opts.listIssueCommentsError) throw opts.listIssueCommentsError;
         data = opts.issueComments ?? [];
+        simulateTruncated = Boolean(opts.truncateIssueComments);
+      }
+      if (simulateTruncated && mapFn) {
+        const collected: unknown[] = [];
+        let stopped = false;
+        const done = () => {
+          stopped = true;
+        };
+        for (let page = 0; page < 25 && !stopped; page++) {
+          collected.push(
+            ...mapFn(
+              {
+                data: page === 0 ? [...data] : [],
+                headers: { link: '<https://api.github.com/next>; rel="next"' },
+              },
+              done,
+            ),
+          );
+        }
+        return collected;
       }
       if (mapFn) return mapFn({ data: [...data] }, () => {});
       return [...data];
@@ -131,10 +180,28 @@ function makeDismissOctokit(opts: FakeDismissOctokitOpts = {}) {
     paginate,
     ...(opts.omitGraphql ? {} : { graphql }),
     users: {
-      getAuthenticated: vi.fn(async () => ({
-        data: { login: opts.selfLogin ?? "github-actions[bot]" },
-      })),
+      getAuthenticated: vi.fn(async () => {
+        if (opts.getAuthenticatedError) throw opts.getAuthenticatedError;
+        return {
+          data: { login: opts.selfLogin ?? "github-actions[bot]" },
+        };
+      }),
     },
+    ...(opts.collaboratorPermissions
+      ? {
+          repos: {
+            getCollaboratorPermissionLevel: vi.fn(
+              async ({ username }: { username: string }) => {
+                const permission = opts.collaboratorPermissions?.[username];
+                if (!permission) {
+                  throw Object.assign(new Error("Not Found"), { status: 404 });
+                }
+                return { data: { permission } };
+              },
+            ),
+          },
+        }
+      : {}),
     pulls: {
       get: pullsGet,
       listReviews,
@@ -254,7 +321,7 @@ describe("Loupe provenance stamping on REQUEST_CHANGES reviews", () => {
     expect(createReview).toHaveBeenCalledTimes(1);
     expect(createReview.mock.calls[0]?.[0]).toMatchObject({
       event: "REQUEST_CHANGES",
-      body: makeMarker("backend", SHA_HEAD),
+      body: makeReviewMarker("backend", SHA_HEAD),
     });
 
     createReview.mockClear();
@@ -280,31 +347,34 @@ describe("Loupe provenance stamping on REQUEST_CHANGES reviews", () => {
     });
   });
 
-  it("ensures submitRequestChangesReview stamps a Loupe HTML marker", async () => {
-    const createReview = vi.fn(async () => ({}));
+  it("ensures submitRequestChangesReview stamps a distinct Loupe review marker and reports reviewId", async () => {
+    const createReview = vi.fn(async () => ({ data: { id: 777 } }));
     const octokit = {
       pulls: { createReview },
     } as unknown as Octokit;
+    const recorded: number[] = [];
 
     await submitRequestChangesReview(
       octokit,
       REF,
       SHA_HEAD,
-      makeMarker("security", SHA_HEAD),
+      makeReviewMarker("security", SHA_HEAD),
       makeLogger(),
+      (id) => recorded.push(id),
     );
     expect(createReview).toHaveBeenLastCalledWith(
       expect.objectContaining({
         event: "REQUEST_CHANGES",
-        body: makeMarker("security", SHA_HEAD),
+        body: makeReviewMarker("security", SHA_HEAD),
       }),
     );
+    expect(recorded).toEqual([777]);
 
     await submitRequestChangesReview(octokit, REF, SHA_HEAD, "", makeLogger());
     expect(createReview).toHaveBeenLastCalledWith(
       expect.objectContaining({
         event: "REQUEST_CHANGES",
-        body: makeMarker(undefined, SHA_HEAD),
+        body: makeReviewMarker(undefined, SHA_HEAD),
       }),
     );
   });
@@ -324,13 +394,20 @@ describe("dismissStaleLoupeRequestChanges", () => {
           id: 10,
           state: "CHANGES_REQUESTED",
           user: { login: "github-actions[bot]" },
-          body: makeMarker("backend", SHA_OLD),
+          body: makeReviewMarker("backend", SHA_OLD),
         },
         {
           id: 11,
           state: "CHANGES_REQUESTED",
-          user: { login: "github-actions" },
+          user: { login: "github-actions[bot]" },
           body: makeMarker("security", SHA_OLD),
+        },
+        // Non-exact login without [bot] on REST must be ignored when self is github-actions[bot].
+        {
+          id: 14,
+          state: "CHANGES_REQUESTED",
+          user: { login: "github-actions" },
+          body: makeReviewMarker("security", SHA_OLD),
         },
         {
           id: 12,
@@ -470,12 +547,34 @@ describe("dismissStaleLoupeRequestChanges", () => {
           user: { login: "shared-maintainer" },
           body: "",
         },
-        // 6. Genuine Loupe review on the same shared PAT (ONLY this one should be dismissed)
+        // 6. Human copying pure Loupe marker body on shared PAT (unrecorded) MUST NOT be dismissed
         {
           id: 35,
           state: "CHANGES_REQUESTED",
           user: { login: "shared-maintainer" },
-          body: makeMarker("backend", SHA_OLD),
+          body: makeReviewMarker("backend", SHA_OLD),
+        },
+        // 7. Genuine Loupe review recorded in Loupe's own summary state footer (even with prose) IS dismissed
+        {
+          id: 36,
+          state: "CHANGES_REQUESTED",
+          user: { login: "shared-maintainer" },
+          body: `Loupe upgraded a finding to blocker.\n\n${makeReviewMarker("backend", SHA_OLD)}`,
+        },
+      ],
+      issueComments: [
+        {
+          id: 901,
+          user: { login: "shared-maintainer" },
+          body: [
+            makeCombinedSummary([
+              {
+                reviewer: "backend",
+                row: { verdict: "✅ LGTM", scope: "full", blockers: 0 },
+              },
+            ]),
+            '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[36]} -->',
+          ].join("\n\n"),
         },
       ],
       reviewCommentsByReviewId: {
@@ -509,10 +608,10 @@ describe("dismissStaleLoupeRequestChanges", () => {
       { runHeadSha: SHA_HEAD },
     );
 
-    expect(res).toEqual({ dismissedReviewIds: [35] });
+    expect(res).toEqual({ dismissedReviewIds: [36] });
     expect(dismissReview).toHaveBeenCalledTimes(1);
     expect(dismissReview).toHaveBeenCalledWith(
-      expect.objectContaining({ review_id: 35 }),
+      expect.objectContaining({ review_id: 36 }),
     );
   });
 
@@ -954,7 +1053,7 @@ describe("dismissStaleLoupeRequestChanges", () => {
       );
       expect(res).toEqual({
         dismissedReviewIds: [],
-        skippedReason: "preserved-blockers",
+        skippedReason: "preserved-unanchored-blockers",
       });
       expect(dismissReview).not.toHaveBeenCalled();
 
@@ -1025,5 +1124,720 @@ describe("dismissStaleLoupeRequestChanges", () => {
     expect(res).toEqual({ dismissedReviewIds: [82] });
     expect(dismissReview).toHaveBeenCalledTimes(3);
     expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks dismissal when an untrusted PR author resolves a Loupe blocker thread, and allows Loupe Verified fixed or authorized collaborator resolution", async () => {
+    const baseReview = [
+      {
+        id: 90,
+        state: "CHANGES_REQUESTED",
+        user: { login: "github-actions[bot]" },
+        body: makeReviewMarker("backend", SHA_OLD),
+      },
+    ];
+
+    // 1. Untrusted PR author (read permission) resolves blocker thread -> blocked
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        collaboratorPermissions: { "pr-author": "read" },
+        graphqlThreads: [
+          {
+            id: "PRRT_UNAUTH",
+            isResolved: true,
+            resolvedBy: { login: "pr-author" },
+            isOutdated: false,
+            path: "src/auth.ts",
+            line: 12,
+            comments: {
+              nodes: [
+                {
+                  databaseId: 901,
+                  url: "https://github.com/acme/app/pull/42#discussion_r901",
+                  author: { login: "github-actions" },
+                  body: `🔴 **Blocker** · \`backend\`\n\nAuth bypass.\n\n${makeMarker("backend", SHA_OLD)}`,
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const res = await dismissStaleLoupeRequestChanges(
+        octokit,
+        REF,
+        makeLogger(),
+        { runHeadSha: SHA_HEAD },
+      );
+      expect(res).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "unauthorized-blocker-resolution",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // 2. Prototype-key severity **Constructor** blocks even if open or resolved by untrusted author
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        graphqlThreads: [
+          {
+            id: "PRRT_CTOR",
+            isResolved: false,
+            isOutdated: false,
+            path: "src/auth.ts",
+            line: 14,
+            comments: {
+              nodes: [
+                {
+                  databaseId: 902,
+                  url: "https://github.com/acme/app/pull/42#discussion_r902",
+                  author: { login: "github-actions" },
+                  body: `**Constructor** · \`backend\`\n\nEdge case.\n\n${makeMarker("backend", SHA_OLD)}`,
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const res = await dismissStaleLoupeRequestChanges(
+        octokit,
+        REF,
+        makeLogger(),
+        { runHeadSha: SHA_HEAD },
+      );
+      expect(res).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "open-blocker-threads",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // 3. Loupe Verified fixed resolution -> allowed
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        graphqlThreads: [
+          {
+            id: "PRRT_LOUPE",
+            isResolved: true,
+            resolvedBy: { login: "github-actions" },
+            isOutdated: false,
+            path: "src/auth.ts",
+            line: 12,
+            comments: {
+              nodes: [
+                {
+                  databaseId: 903,
+                  url: "https://github.com/acme/app/pull/42#discussion_r903",
+                  author: { login: "github-actions" },
+                  body: `🔴 **Blocker**\n\nAuth bypass.\n\n${makeMarker("backend", SHA_OLD)}`,
+                },
+                {
+                  databaseId: 904,
+                  url: "https://github.com/acme/app/pull/42#discussion_r904",
+                  author: { login: "github-actions" },
+                  replyTo: { id: "C_903" },
+                  body: "✅ Verified fixed in `bbbbbbb`.",
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const res = await dismissStaleLoupeRequestChanges(
+        octokit,
+        REF,
+        makeLogger(),
+        { runHeadSha: SHA_HEAD },
+      );
+      expect(res).toEqual({ dismissedReviewIds: [90] });
+      expect(dismissReview).toHaveBeenCalledTimes(1);
+    }
+
+    // 4. Authorized maintainer (write permission) resolving blocker thread -> allowed
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        collaboratorPermissions: { maintainer: "write" },
+        graphqlThreads: [
+          {
+            id: "PRRT_AUTH",
+            isResolved: true,
+            resolvedBy: { login: "maintainer" },
+            isOutdated: false,
+            path: "src/auth.ts",
+            line: 12,
+            comments: {
+              nodes: [
+                {
+                  databaseId: 905,
+                  url: "https://github.com/acme/app/pull/42#discussion_r905",
+                  author: { login: "github-actions" },
+                  body: `🔴 **Blocker**\n\nAuth bypass.\n\n${makeMarker("backend", SHA_OLD)}`,
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const res = await dismissStaleLoupeRequestChanges(
+        octokit,
+        REF,
+        makeLogger(),
+        { runHeadSha: SHA_HEAD },
+      );
+      expect(res).toEqual({ dismissedReviewIds: [90] });
+      expect(dismissReview).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("carries forward same-reviewer unanchored blockers on delta runs until a full run clears them (standalone and combined)", async () => {
+    const cleanReview: ReviewOutput = {
+      summary: "Delta files look good.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const deltaDiagnostics: ReviewDiagnostics = {
+      mode: "agentic",
+      verify: "skipped",
+      incremental: "delta",
+      malformedDropped: { findings: 0, concerns: 0 },
+      outOfScopeDropped: 0,
+      profileDropped: 0,
+      verifyDropped: 0,
+      dismissedDropped: 0,
+      crossReviewerDropped: 0,
+      offDiff: 0,
+      cappedDropped: 0,
+      salvagedFindings: 0,
+      degradedLegs: [],
+    };
+    const fullDiagnostics: ReviewDiagnostics = {
+      ...deltaDiagnostics,
+      incremental: "full",
+    };
+
+    // Standalone: prior summary had an unanchored blocker concern; delta run carries it forward
+    const priorStandaloneBody = [
+      "## 🔍 Loupe · backend · 🔴 1 blocker",
+      "#### PR-level concerns\n\n> [!CAUTION]\n> Missing migration rollback.",
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "full",
+        blockers: 1,
+        unanchoredBlockers: 1,
+      }),
+      `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+    ].join("\n\n");
+
+    let storedStandalone = priorStandaloneBody;
+    const standaloneOctokit = {
+      paginate: vi.fn(async () => [
+        {
+          id: 500,
+          user: { login: "github-actions[bot]" },
+          body: storedStandalone,
+        },
+      ]),
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      pulls: {
+        createReview: vi.fn(async () => ({ data: { id: 1 } })),
+      },
+      issues: {
+        listComments: vi.fn(),
+        updateComment: vi.fn(async ({ body }: { body: string }) => {
+          storedStandalone = body;
+          return {};
+        }),
+        createComment: vi.fn(async () => ({ data: { id: 500 } })),
+      },
+    } as unknown as Octokit;
+
+    const afterDelta = await postReview(
+      standaloneOctokit,
+      REF,
+      cleanReview,
+      [],
+      [],
+      makeLogger(),
+      {
+        headSha: SHA_HEAD,
+        fileCount: 1,
+        reviewerName: "backend",
+        priorComments: "keep",
+        diagnostics: deltaDiagnostics,
+      },
+    );
+    expect(afterDelta).toContain('"unanchoredBlockers":1');
+
+    // Dismissal MUST block on the delta-updated standalone summary
+    const { octokit: dismissApi1, dismissReview: dismiss1 } =
+      makeDismissOctokit({
+        reviews: [
+          {
+            id: 91,
+            state: "CHANGES_REQUESTED",
+            user: { login: "github-actions[bot]" },
+            body: makeReviewMarker("backend", SHA_OLD),
+          },
+        ],
+        issueComments: [
+          {
+            id: 500,
+            user: { login: "github-actions[bot]" },
+            body: afterDelta,
+          },
+        ],
+      });
+    const resDelta = await dismissStaleLoupeRequestChanges(
+      dismissApi1,
+      REF,
+      makeLogger(),
+      { runHeadSha: SHA_HEAD },
+    );
+    expect(resDelta).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "preserved-unanchored-blockers",
+    });
+    expect(dismiss1).not.toHaveBeenCalled();
+
+    // Full run clears the prior unanchored blocker
+    const afterFull = await postReview(
+      standaloneOctokit,
+      REF,
+      cleanReview,
+      [],
+      [],
+      makeLogger(),
+      {
+        headSha: SHA_HEAD,
+        fileCount: 1,
+        reviewerName: "backend",
+        priorComments: "keep",
+        diagnostics: fullDiagnostics,
+      },
+    );
+    const { octokit: dismissApi2, dismissReview: dismiss2 } =
+      makeDismissOctokit({
+        reviews: [
+          {
+            id: 91,
+            state: "CHANGES_REQUESTED",
+            user: { login: "github-actions[bot]" },
+            body: makeReviewMarker("backend", SHA_OLD),
+          },
+        ],
+        issueComments: [
+          {
+            id: 500,
+            user: { login: "github-actions[bot]" },
+            body: afterFull,
+          },
+        ],
+      });
+    const resFull = await dismissStaleLoupeRequestChanges(
+      dismissApi2,
+      REF,
+      makeLogger(),
+      { runHeadSha: SHA_HEAD },
+    );
+    expect(resFull).toEqual({ dismissedReviewIds: [91] });
+    expect(dismiss2).toHaveBeenCalledTimes(1);
+
+    // Combined summary: delta run carries forward prior unanchored blocker AND preserves absent blocking reviewer
+    const priorCombined = [
+      makeCombinedSummary([
+        {
+          reviewer: "backend",
+          row: {
+            verdict: "🔴 1 blocker",
+            scope: "full",
+            blockers: 1,
+            unanchoredBlockers: 1,
+          },
+          extraBody: `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+        },
+        {
+          reviewer: "security",
+          row: {
+            verdict: "🔴 1 blocker",
+            scope: "full",
+            blockers: 1,
+            unanchoredBlockers: 1,
+          },
+          extraBody: `<!-- loupe:summary:security sha=${SHA_OLD} -->`,
+        },
+      ]),
+    ].join("\n\n");
+
+    const nextPartialDeltaCombined = [
+      "<!-- loupe:section:backend:start -->",
+      encodeSummaryRow({ verdict: "✅ LGTM", scope: "delta", blockers: 0 }),
+      "<!-- loupe:delta -->",
+      `<!-- loupe:summary:backend sha=${SHA_HEAD} -->`,
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+
+    const combinedOctokit = {
+      paginate: vi.fn(async () => [
+        {
+          id: 600,
+          user: { login: "github-actions[bot]" },
+          body: priorCombined,
+        },
+      ]),
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(),
+        updateComment: vi.fn(async () => ({})),
+        createComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+
+    const merged = await upsertCombinedSummary(
+      combinedOctokit,
+      REF,
+      nextPartialDeltaCombined,
+      { createdReviewIds: [92] },
+    );
+    expect(merged).toContain("<!-- loupe:state:");
+    expect(merged).toContain('"reviewIds":[92]');
+    expect(merged).toContain('"security":{"b":1,"u":1}');
+    expect(merged).toContain('"backend":{"b":1,"u":1}');
+  });
+
+  it("preserves protected loupe:state footer across 65k truncation and fails closed on section mismatch, malformed state, or missing required summary", async () => {
+    const baseReview = [
+      {
+        id: 93,
+        state: "CHANGES_REQUESTED",
+        user: { login: "github-actions[bot]" },
+        body: makeReviewMarker("backend", SHA_OLD),
+      },
+    ];
+
+    // 1. 65k truncation in upsertCombinedSummary preserves protected loupe:state footer
+    const hugeBody = [
+      "<!-- loupe:section:backend:start -->",
+      "A".repeat(70_000),
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "full",
+        blockers: 1,
+        unanchoredBlockers: 1,
+      }),
+      `<!-- loupe:summary:backend sha=${SHA_HEAD} -->`,
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+    const upsertApi = {
+      paginate: vi.fn(async () => []),
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(),
+        createComment: vi.fn(async () => ({})),
+        updateComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+    const bounded = await upsertCombinedSummary(upsertApi, REF, hugeBody, {
+      createdReviewIds: [93],
+    });
+    expect(bounded.length).toBeLessThanOrEqual(65_000);
+    expect(bounded).toContain("<!-- loupe:state:");
+    expect(bounded).toContain('"u":1');
+    const { octokit: truncApi, dismissReview: truncDismiss } =
+      makeDismissOctokit({
+        reviews: baseReview,
+      });
+    const truncRes = await dismissStaleLoupeRequestChanges(
+      truncApi,
+      REF,
+      makeLogger(),
+      { runHeadSha: SHA_HEAD, combinedSummaryBody: bounded },
+    );
+    expect(truncRes).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "preserved-unanchored-blockers",
+    });
+    expect(truncDismiss).not.toHaveBeenCalled();
+
+    // 2. Unmatched section start/end markers fail closed
+    const corruptedSection = [
+      "<!-- loupe:summary:combined -->",
+      "<!-- loupe:section:backend:start -->",
+      encodeSummaryRow({ verdict: "✅ LGTM", scope: "full", blockers: 0 }),
+      "<!-- loupe:section:backend:end -->",
+      "<!-- loupe:section:security:start -->",
+      "truncated without end marker",
+    ].join("\n");
+    const { octokit: corruptApi, dismissReview: corruptDismiss } =
+      makeDismissOctokit({ reviews: baseReview });
+    expect(
+      await dismissStaleLoupeRequestChanges(corruptApi, REF, makeLogger(), {
+        runHeadSha: SHA_HEAD,
+        combinedSummaryBody: corruptedSection,
+      }),
+    ).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "unparseable-combined-summary",
+    });
+    expect(corruptDismiss).not.toHaveBeenCalled();
+
+    // 3. Malformed loupe:state JSON fails closed
+    const badState = [
+      makeCombinedSummary([
+        {
+          reviewer: "backend",
+          row: { verdict: "✅ LGTM", scope: "full", blockers: 0 },
+        },
+      ]),
+      "<!-- loupe:state:{not-json -->",
+    ].join("\n");
+    expect(
+      await dismissStaleLoupeRequestChanges(corruptApi, REF, makeLogger(), {
+        runHeadSha: SHA_HEAD,
+        combinedSummaryBody: badState,
+      }),
+    ).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "unparseable-combined-summary",
+    });
+
+    // 4. requireSummary: true fails closed when no summary exists on the PR
+    const { octokit: missingApi, dismissReview: missingDismiss } =
+      makeDismissOctokit({ reviews: baseReview, issueComments: [] });
+    expect(
+      await dismissStaleLoupeRequestChanges(missingApi, REF, makeLogger(), {
+        runHeadSha: SHA_HEAD,
+        requireSummary: true,
+      }),
+    ).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "summary-missing",
+    });
+    expect(missingDismiss).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when any required GraphQL or REST scan hits its pagination cap", async () => {
+    const baseReview = [
+      {
+        id: 94,
+        state: "CHANGES_REQUESTED",
+        user: { login: "github-actions[bot]" },
+        body: makeReviewMarker("backend", SHA_OLD),
+      },
+    ];
+
+    // 1. Truncated pulls.listReviews
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        truncateListReviews: true,
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+        }),
+      ).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "truncated-reviews-scan",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // 2. Truncated issues.listComments
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        truncateIssueComments: true,
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+        }),
+      ).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "truncated-comment-scan",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // 3. Truncated pulls.listCommentsForReview
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: [
+          {
+            id: 94,
+            state: "CHANGES_REQUESTED",
+            user: { login: "github-actions[bot]" },
+            body: "",
+          },
+        ],
+        reviewCommentsByReviewId: {
+          94: [
+            {
+              id: 940,
+              user: { login: "github-actions[bot]" },
+              body: `🔴 **Blocker**\n\n${makeMarker("backend", SHA_OLD)}`,
+            },
+          ],
+        },
+        truncateReviewComments: true,
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+        }),
+      ).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "truncated-review-comments",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // 4. Truncated GraphQL listLoupeThreadsWithMeta
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        graphqlHasNextPage: true,
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+        }),
+      ).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "truncated-thread-scan",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("does not poison getLastReviewed when a run cancels after inline REQUEST_CHANGES, and handles /user 403 vs non-403 strictly", async () => {
+    // 1. Distinct review marker does not match getLastReviewed fallback
+    const reviewsOnlyOctokit = {
+      paginate: vi.fn(async (fn: unknown) => {
+        if (fn === listReviews) {
+          return [
+            {
+              id: 95,
+              user: { login: "github-actions[bot]" },
+              body: makeReviewMarker("backend", SHA_HEAD),
+            },
+          ];
+        }
+        return [];
+      }),
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      issues: { listComments: vi.fn() },
+      pulls: { listReviews: vi.fn() },
+    };
+    const listReviews = reviewsOnlyOctokit.pulls.listReviews;
+    await expect(
+      getLastReviewed(reviewsOnlyOctokit as unknown as Octokit, REF, "backend"),
+    ).resolves.toEqual({ unknown: false });
+
+    // 2. Non-403 /user error (e.g. 500) fails closed without falling back to github-actions[bot]
+    const baseReview = [
+      {
+        id: 96,
+        state: "CHANGES_REQUESTED",
+        user: { login: "github-actions[bot]" },
+        body: makeReviewMarker("backend", SHA_OLD),
+      },
+    ];
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        getAuthenticatedError: Object.assign(
+          new Error("Internal Server Error"),
+          {
+            status: 500,
+          },
+        ),
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+        }),
+      ).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "self-login-failed",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // 3. HTTP 403 /user error (Actions GITHUB_TOKEN) falls back to github-actions[bot]
+    {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        reviews: baseReview,
+        getAuthenticatedError: Object.assign(
+          new Error("Resource not accessible by integration"),
+          { status: 403 },
+        ),
+      });
+      expect(
+        await dismissStaleLoupeRequestChanges(octokit, REF, makeLogger(), {
+          runHeadSha: SHA_HEAD,
+        }),
+      ).toEqual({ dismissedReviewIds: [96] });
+      expect(dismissReview).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("revalidates freshness before EACH dismissReview call and aborts mid-loop if head SHA moves", async () => {
+    const { octokit, dismissReview, pullsGet } = makeDismissOctokit({
+      reviews: [
+        {
+          id: 101,
+          state: "CHANGES_REQUESTED",
+          user: { login: "github-actions[bot]" },
+          body: makeReviewMarker("backend", SHA_OLD),
+        },
+        {
+          id: 102,
+          state: "CHANGES_REQUESTED",
+          user: { login: "github-actions[bot]" },
+          body: makeReviewMarker("security", SHA_OLD),
+        },
+      ],
+      pullsGetSequence: [
+        { state: "open", merged: false, headSha: SHA_HEAD },
+        { state: "open", merged: false, headSha: SHA_MOVED },
+      ],
+    });
+
+    const res = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      makeLogger(),
+      { runHeadSha: SHA_HEAD },
+    );
+
+    expect(pullsGet).toHaveBeenCalledTimes(2);
+    expect(dismissReview).toHaveBeenCalledTimes(1);
+    expect(dismissReview).toHaveBeenCalledWith(
+      expect.objectContaining({ review_id: 101 }),
+    );
+    expect(res).toEqual({
+      dismissedReviewIds: [101],
+      skippedReason: "head-moved",
+    });
   });
 });
