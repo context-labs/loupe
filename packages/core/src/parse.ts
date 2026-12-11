@@ -481,14 +481,34 @@ function isJsonContainerPrefix(
     return text.slice(from, i);
   };
 
-  const readNumber = (): boolean => {
-    const rest = text.slice(i, end);
-    const match = rest.match(
-      /^[+-]?(?:0[xX][0-9a-fA-F]+|Infinity|NaN|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?=$|[\s,\]}/])/,
-    );
-    if (!match) return false;
-    i += match[0].length;
-    return true;
+  // Any unquoted primitive value token (numbers, incomplete numbers like `1e` /
+  // `-` / `.` / `0x`, booleans, null/None/NaN/Infinity) that jsonrepair may
+  // repair as a scalar value; AFTER_VALUE still requires `,`, `}`, or `]` next,
+  // so multi-word prose never passes.
+  const readBareValue = (): boolean => {
+    const from = i;
+    while (i < end) {
+      const ch = text[i] ?? "";
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\r" ||
+        ch === "\n" ||
+        ch === "," ||
+        ch === "]" ||
+        ch === "}" ||
+        ch === "[" ||
+        ch === "{" ||
+        ch === ":" ||
+        ch === '"' ||
+        ch === "'" ||
+        ch === "/"
+      ) {
+        break;
+      }
+      i++;
+    }
+    return i > from;
   };
 
   while (true) {
@@ -548,28 +568,7 @@ function isJsonContainerPrefix(
         state = "AFTER_VALUE";
         continue;
       }
-      if (
-        ch === "-" ||
-        ch === "+" ||
-        ch === "." ||
-        (ch !== undefined && ch >= "0" && ch <= "9")
-      ) {
-        if (!readNumber()) return false;
-        state = "AFTER_VALUE";
-        continue;
-      }
-      const kw = readIdent();
-      if (
-        kw === "true" ||
-        kw === "false" ||
-        kw === "null" ||
-        kw === "True" ||
-        kw === "False" ||
-        kw === "None" ||
-        kw === "undefined" ||
-        kw === "NaN" ||
-        kw === "Infinity"
-      ) {
+      if (readBareValue()) {
         state = "AFTER_VALUE";
         continue;
       }
