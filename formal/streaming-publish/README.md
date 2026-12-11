@@ -31,6 +31,9 @@ the same shared finding `F` and race to publish while external PR mutations
   final combined summary never leaves a progressive "Running" row behind.
 - `NoClobberedSummary`: when all active reviewers skip (head moved), progressive
   and final summary upserts preserve the prior valid combined summary.
+- `NoCheckpointOnFailedReviewer`: a reviewer whose own publish failed or was
+  skipped never leaves a reviewer checkpoint marker for head 1 on GitHub (for
+  example via a body-only `REQUEST_CHANGES` upgrade review).
 
 ## Code mapping
 
@@ -52,5 +55,6 @@ everystate -deadlock -config SpecBroken.cfg Spec.tla                        # ex
 everystate -deadlock -config SpecBrokenUpgradeFail.cfg Spec.tla             # exit 12 (NoLostBlockerEscalation violated)
 everystate -deadlock -config SpecBrokenSummarySync.cfg Spec.tla             # exit 12 (SummaryMatchesActiveBlocker violated)
 everystate -deadlock -config SpecBrokenRequestChangesRejection.cfg Spec.tla # exit 12 (RequestedChangesMatchesAccepted violated)
+everystate -deadlock -config SpecBrokenUpgradeCheckpoint.cfg Spec.tla       # exit 12 (NoCheckpointOnFailedReviewer violated)
 everystate -deadlock -config SpecFixed.cfg Spec.tla                         # exit 0
 ```

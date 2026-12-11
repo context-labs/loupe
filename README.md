@@ -120,10 +120,13 @@ every workflow file: `harness`, `model`, `reasoning`, `profile`, `verify`
 input / env -> top-level `verify` -> `true`; CLI precedence: explicit CLI flag
 -> per-reviewer `verify` -> top-level `verify` -> `true`), `timezone`,
 `dir`, and `maxTurns` (the agentic tool-loop cap; also per-reviewer), plus
-`maxComments` (the inline comment cap; also per-reviewer). Precedence
-is **Action input / CLI flag -> `.loupe.json` -> built-in
-default**, so a workflow can still override, but by default the policy lives with
-the repo.
+`maxComments` (the inline comment cap; also per-reviewer). For all other
+overridable review settings (`harness`, `model`, `reasoning`, `verifyHarness`,
+`verifyModel`, `verifyReasoning`, `profile`, `dir`, `ensemble`, `maxTurns`,
+`maxComments`, `priorComments`, and `promptCache`), precedence is **explicit
+Action input / `LOUPE_*` env / CLI flag -> per-reviewer `.loupe.json` ->
+top-level `.loupe.json` -> built-in default**, so a workflow can override any
+reviewer on demand while keeping normal policy in the repo.
 
 It can also declare the **whip provider + model panel** under `whip`, so the
 workflow no longer hand-writes `~/.whip/config.json` in a CI step. loupe

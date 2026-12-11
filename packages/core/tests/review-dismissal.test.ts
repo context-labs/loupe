@@ -378,6 +378,20 @@ describe("Loupe provenance stamping on REQUEST_CHANGES reviews", () => {
         body: makeReviewMarker(undefined, SHA_HEAD),
       }),
     );
+
+    await submitRequestChangesReview(
+      octokit,
+      REF,
+      SHA_HEAD,
+      "<!-- loupe:blocker-upgrade -->",
+      makeLogger(),
+    );
+    expect(createReview).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        body: "<!-- loupe:blocker-upgrade -->",
+      }),
+    );
   });
 });
 

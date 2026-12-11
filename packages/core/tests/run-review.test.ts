@@ -4684,4 +4684,107 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       expect(api.calls).not.toContain("dismissReview:501");
     }
   });
+
+  it("skips minority self-verification in a degraded lone-survivor ensemble and scopes ensemble cacheKey by reasoning", async () => {
+    const api = fakeOctokit({});
+    const reviewWithBlocker = JSON.stringify({
+      summary: "Found a blocker.",
+      findings: [
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          title: "Missing null check",
+          body: "Dereferences value before checking for undefined.",
+        },
+      ],
+      concerns: [],
+      highlights: [],
+    });
+
+    // Case A: degraded lone survivor with req.model unset must NOT invoke
+    // verifyInline with model: undefined or self-promote the minority finding.
+    let verifyCalls = 0;
+    const loneNoModelHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) {
+          verifyCalls += 1;
+          if (!ctx.model) throw new Error("pi requires explicit model");
+          return verifyAll(1);
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          throw new Error("provider outage");
+        }
+        return reviewWithBlocker;
+      },
+    };
+    const degradedUnset = await produceReview(
+      request(api, loneNoModelHarness, checkout(), {
+        model: undefined,
+        ensembleModels: ["anthropic/claude-sonnet-4", "openai/gpt-5.4"],
+      }),
+    );
+    expect(verifyCalls).toBe(0);
+    expect(degradedUnset.inline).toHaveLength(0);
+    expect(degradedUnset.uncertain).toHaveLength(1);
+
+    // Case B: degraded lone survivor whose effectiveModel matches req.model
+    // must NOT self-verify its own minority finding into inline.
+    verifyCalls = 0;
+    const degradedSameModel = await produceReview(
+      request(api, loneNoModelHarness, checkout(), {
+        model: "anthropic/claude-sonnet-4",
+        ensembleModels: ["anthropic/claude-sonnet-4", "openai/gpt-5.4"],
+      }),
+    );
+    expect(verifyCalls).toBe(0);
+    expect(degradedSameModel.inline).toHaveLength(0);
+    expect(degradedSameModel.uncertain).toHaveLength(1);
+
+    // Case C: multi-reasoning legs on the same model/harness get distinct cacheKeys.
+    const seenCacheKeys: string[] = [];
+    const cacheKeyHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (!ctx.phase?.startsWith("verify") && ctx.cacheKey) {
+          seenCacheKeys.push(ctx.cacheKey);
+        }
+        return JSON.stringify({
+          summary: "Clean.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        });
+      },
+    };
+    await produceReview(
+      request(api, cacheKeyHarness, checkout(), {
+        ensembleModels: [
+          { model: "google/gemini-4-neon", reasoning: "low" },
+          { model: "google/gemini-4-neon", reasoning: "high" },
+          { model: "google/gemini-4-neon/low" },
+        ],
+      }),
+    );
+    expect(seenCacheKeys).toHaveLength(3);
+    expect(new Set(seenCacheKeys).size).toBe(3);
+    expect(
+      seenCacheKeys.some((k) =>
+        k.endsWith("/pi/google/gemini-4-neon@reasoning=low"),
+      ),
+    ).toBe(true);
+    expect(
+      seenCacheKeys.some((k) =>
+        k.endsWith("/pi/google/gemini-4-neon@reasoning=high"),
+      ),
+    ).toBe(true);
+    expect(
+      seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/low")),
+    ).toBe(true);
+  });
 });

@@ -525,4 +525,97 @@ describe("summarizeTrace and usage telemetry rendering", () => {
       "| **a\\|b** | ✅ Done | `whip\\|v2` | `provider\\|model-1` | 0 |",
     );
   });
+
+  it("groups interleaved parallel phase events in first-seen order and backfills model", () => {
+    const interleaved: HarnessTraceEvent[] = [
+      {
+        type: "reasoning",
+        delta: "leg A part 1. ",
+        phase: "ensemble:model-a",
+      },
+      {
+        type: "reasoning",
+        delta: "leg B part 1. ",
+        model: "model-b",
+        phase: "ensemble:model-b",
+      },
+      {
+        type: "tool_start",
+        name: "read",
+        args: "a.ts",
+        model: "model-a",
+        phase: "ensemble:model-a",
+      },
+      {
+        type: "tool_end",
+        name: "read",
+        result: "export const a = 1;",
+        phase: "ensemble:model-a",
+      },
+      {
+        type: "done",
+        text: '{"findings":[]}',
+        model: "model-b",
+        phase: "ensemble:model-b",
+      },
+      {
+        type: "done",
+        text: '{"findings":[]}',
+        model: "model-a",
+        phase: "ensemble:model-a",
+      },
+    ];
+
+    const md = renderTraceSection("code", interleaved, { harness: "pi" });
+    expect(md.match(/#### ✅ Independent review/g)).toHaveLength(2);
+    const idxA = md.indexOf("`model-a` · 14 thinking chars · 1 inspection");
+    const idxB = md.indexOf("`model-b` · 14 thinking chars");
+    expect(idxA).toBeGreaterThan(-1);
+    expect(idxB).toBeGreaterThan(idxA);
+  });
+
+  it("distinguishes Failed, Degraded, Done, and Empty trace statuses", () => {
+    const rendered = renderReviewsTrace([
+      {
+        reviewer: "hard-fail",
+        harness: "pi",
+        events: [{ type: "error", error: "503 unavailable", phase: "primary" }],
+      },
+      {
+        reviewer: "recovered-fallback",
+        harness: "pi",
+        events: [
+          {
+            type: "error",
+            error: "429 rate limited",
+            model: "model-primary",
+            phase: "primary",
+          },
+          {
+            type: "done",
+            text: '{"findings":[]}',
+            model: "model-fallback",
+            phase: "fallback",
+          },
+        ],
+      },
+      {
+        reviewer: "clean",
+        harness: "pi",
+        events: [{ type: "done", text: '{"findings":[]}', phase: "primary" }],
+      },
+      {
+        reviewer: "empty",
+        harness: "pi",
+        events: [],
+      },
+    ]);
+
+    expect(rendered).toContain("| **hard-fail** | ⚠️ Failed | `pi` |");
+    expect(rendered).toContain(
+      "| **recovered-fallback** | ⚠️ Degraded | `pi` |",
+    );
+    expect(rendered).toContain("| **clean** | ✅ Done | `pi` |");
+    expect(rendered).toContain("| **empty** | ➖ Empty | `pi` |");
+  });
 });
