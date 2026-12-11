@@ -15,6 +15,7 @@ import {
   type PriorComments,
   type ProducedReview,
   type Profile,
+  type PromptCacheRetention,
   type PullContext,
   type PullHistory,
   type ReasoningEffort,
@@ -88,6 +89,9 @@ export type RunInput = {
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
+  /** Explicit invocation-level cacheRetention override (wins over per-leg config). */
+  readonly cacheRetentionOverride?: PromptCacheRetention;
   readonly deferSummary?: boolean;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
@@ -116,7 +120,9 @@ export async function resolveHarness(input: {
     throw new Error(`Harness "${harness.name}" CLI is not installed.`);
   }
   const customApiKeyEnvs =
-    harness.name === "pi" ? whipApiKeyEnvs(input.whipConfig) : [];
+    harness.name === "pi" || harness.name === "whip"
+      ? whipApiKeyEnvs(input.whipConfig)
+      : [];
   const credentialKeys =
     customApiKeyEnvs.length > 0
       ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
@@ -146,6 +152,7 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
   readonly verify?: boolean;
   readonly verifyHarnessName?: HarnessName;
   readonly ensembleModels?: readonly EnsembleLegSpec[];
+  readonly cacheRetentionOverride?: PromptCacheRetention;
   readonly resolveOne: (
     harnessName: string,
   ) => Promise<{ harness: Harness; harnessEnv: Record<string, string> }>;
@@ -177,8 +184,14 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
   const ensembleModels: EnsembleModelInput[] | undefined = input.ensembleModels
     ? await Promise.all(
         input.ensembleModels.map(async (leg): Promise<EnsembleModelInput> => {
-          if (typeof leg === "string") return leg;
+          if (typeof leg === "string") {
+            return input.cacheRetentionOverride !== undefined
+              ? { model: leg, cacheRetention: input.cacheRetentionOverride }
+              : leg;
+          }
           const legResolved = leg.harness ? await get(leg.harness) : undefined;
+          const legCacheRetention =
+            input.cacheRetentionOverride ?? leg.cacheRetention;
           return {
             model: leg.model,
             ...(legResolved
@@ -191,6 +204,9 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
               ? { reasoning: leg.reasoning }
               : {}),
             ...(leg.maxTurns !== undefined ? { maxTurns: leg.maxTurns } : {}),
+            ...(legCacheRetention !== undefined
+              ? { cacheRetention: legCacheRetention }
+              : {}),
           };
         }),
       )
@@ -217,6 +233,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     verify: input.verify,
     verifyHarnessName: input.verifyHarnessName,
     ensembleModels: input.ensembleModels,
+    cacheRetentionOverride: input.cacheRetentionOverride,
     resolveOne: (harnessName) =>
       resolveHarness({
         harnessName,
@@ -275,6 +292,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     priorComments: input.priorComments,
     procedure: input.procedure,
     promptCache: input.promptCache,
+    cacheRetention: input.cacheRetention,
     deferSummary: input.deferSummary,
     trace: input.trace,
     logger,

@@ -1,7 +1,12 @@
 import type { Octokit } from "@octokit/rest";
 
 import { FINDING_FP_STRIP_RE, parseFindingFingerprint } from "./fingerprint";
-import { getSelfLogin, isBotLogin, isSameActor, type PullRef } from "./github";
+import {
+  getSelfLogin,
+  isBotLogin,
+  isSameActor,
+  type PullRef,
+} from "./github-actor";
 import { stripLoupeDrawers } from "./markdown-enrich";
 import { severityRank, type Severity } from "./types";
 
@@ -17,28 +22,30 @@ export {
 
 const MAX_PAGES = 20;
 
-const SEVERITY_MAP: Record<string, Severity> = {
-  blocker: "blocker",
-  critical: "blocker",
-  high: "blocker",
-  error: "blocker",
-  warning: "warning",
-  major: "warning",
-  medium: "warning",
-  moderate: "warning",
-  nit: "nit",
-  minor: "nit",
-  low: "nit",
-  info: "nit",
-  trivial: "nit",
-  suggestion: "nit",
-};
+const SEVERITY_MAP: ReadonlyMap<string, Severity> = new Map<string, Severity>([
+  ["blocker", "blocker"],
+  ["critical", "blocker"],
+  ["high", "blocker"],
+  ["error", "blocker"],
+  ["warning", "warning"],
+  ["major", "warning"],
+  ["medium", "warning"],
+  ["moderate", "warning"],
+  ["nit", "nit"],
+  ["minor", "nit"],
+  ["low", "nit"],
+  ["info", "nit"],
+  ["trivial", "nit"],
+  ["suggestion", "nit"],
+]);
 
-const EMOJI_SEVERITY: Record<string, Severity> = {
-  "🔴": "blocker",
-  "🟡": "warning",
-  "🔵": "nit",
-};
+const EMOJI_SEVERITY: ReadonlyMap<string, Severity> = new Map<string, Severity>(
+  [
+    ["🔴", "blocker"],
+    ["🟡", "warning"],
+    ["🔵", "nit"],
+  ],
+);
 
 const SEVERITY_EMOJI: Record<Severity, string> = {
   blocker: "🔴",
@@ -68,7 +75,9 @@ export type LoupeThread = {
   readonly path: string;
   readonly line: number | null;
   readonly isResolved: boolean;
+  readonly resolvedBy?: string;
   readonly isOutdated: boolean;
+  readonly commentsTruncated?: boolean;
   readonly url: string;
   readonly sha: string;
   readonly replies: readonly LoupeThreadReply[];
@@ -84,6 +93,12 @@ export type ListLoupeThreadsOptions = {
    * maintainer replies. Callers must still verify repository push permission.
    */
   readonly trustedAssociationsOnly?: boolean;
+  /**
+   * Verified authenticated login to match Loupe-authored threads against.
+   * When provided, bypasses `getSelfLogin(octokit)` so callers with a strict
+   * login lookup cannot be affected by any cached fallback state.
+   */
+  readonly selfLogin?: string;
 };
 
 const MAYBE_TRUSTED_REPLY_ASSOCIATIONS = new Set([
@@ -116,6 +131,7 @@ type ThreadsGraphqlPage = {
           line: number | null;
           originalLine?: number | null;
           isResolved: boolean;
+          resolvedBy?: { readonly login?: string | null } | null;
           isOutdated?: boolean;
           comments: {
             pageInfo?: {
@@ -151,6 +167,7 @@ query LoupeListThreads($owner: String!, $repo: String!, $number: Int!, $after: S
           line
           originalLine
           isResolved
+          resolvedBy { login }
           isOutdated
           comments(first: 50) {
             pageInfo { hasNextPage endCursor }
@@ -196,7 +213,7 @@ const MAX_REPLY_BODY_CHARS = 4_000;
 const REPLY_TRUNCATION_SUFFIX = "... (truncated)";
 
 const FINDING_MARKER_RE =
-  /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
+  /<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
 const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
 const FINDING_MODEL_MARKER_RE = /\n*\s*<!-- loupe:model:[^\n]*? -->\s*/gi;
@@ -212,7 +229,7 @@ export function parseFindingMarker(
 
 function parseSeverityWord(raw: string | undefined): Severity | undefined {
   if (!raw) return undefined;
-  return SEVERITY_MAP[raw.toLowerCase().trim()];
+  return SEVERITY_MAP.get(raw.toLowerCase().trim());
 }
 
 function stripGeneratedDrawers(body: string): string {
@@ -230,7 +247,7 @@ export function parseLoupeThreadComment(rawBody: string): {
 } {
   const withoutMarker = rawBody
     .replace(
-      /\n*\s*<!-- loupe:(?!summary:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
+      /\n*\s*<!-- loupe:(?!summary:|review:)[^\s]+ sha=[0-9a-f]{7,40} -->\s*$/,
       "",
     )
     .replace(FINDING_FID_MARKER_RE, "\n")
@@ -252,7 +269,7 @@ export function parseLoupeThreadComment(rawBody: string): {
     const title = titledMatch[2]?.trim() || undefined;
     const severity =
       parseSeverityWord(titledMatch[3]) ??
-      (emoji ? EMOJI_SEVERITY[emoji] : undefined);
+      (emoji ? EMOJI_SEVERITY.get(emoji) : undefined);
     const body = stripGeneratedDrawers(
       withoutMarker.slice(titledMatch[0].length),
     );
@@ -270,7 +287,7 @@ export function parseLoupeThreadComment(rawBody: string): {
     const emoji = headerMatch[1];
     const severity =
       parseSeverityWord(headerMatch[2]) ??
-      (emoji ? EMOJI_SEVERITY[emoji] : undefined);
+      (emoji ? EMOJI_SEVERITY.get(emoji) : undefined);
     const body = stripGeneratedDrawers(
       withoutMarker.slice(headerMatch[0].length),
     );
@@ -281,7 +298,7 @@ export function parseLoupeThreadComment(rawBody: string): {
   const emojiOnly = /^\s*(🔴|🟡|🔵)\s+/.exec(withoutMarker);
   if (emojiOnly?.[1]) {
     return {
-      severity: EMOJI_SEVERITY[emojiOnly[1]],
+      severity: EMOJI_SEVERITY.get(emojiOnly[1]),
       title: undefined,
       body: stripGeneratedDrawers(withoutMarker.slice(emojiOnly[0].length)),
     };
@@ -308,18 +325,25 @@ function isLoupeAuthor(
   return false;
 }
 
+export type ListLoupeThreadsResult = {
+  readonly threads: LoupeThread[];
+  readonly truncated: boolean;
+};
+
 /**
- * Fetch and parse Loupe-authored review threads on a pull request via GraphQL.
- * Paginates across all review threads (capped at 20 pages) without querying
- * deprecated fields.
+ * Fetch and parse Loupe-authored review threads on a pull request via GraphQL,
+ * returning both the parsed threads and whether pagination hit its cap.
  */
-export async function listLoupeThreads(
+export async function listLoupeThreadsWithMeta(
   octokit: Octokit,
   ref: PullRef,
   opts: ListLoupeThreadsOptions = {},
-): Promise<LoupeThread[]> {
-  let self: string | undefined;
-  if (typeof octokit.users?.getAuthenticated === "function") {
+): Promise<ListLoupeThreadsResult> {
+  let self: string | undefined = opts.selfLogin;
+  if (
+    self === undefined &&
+    typeof octokit.users?.getAuthenticated === "function"
+  ) {
     self = await getSelfLogin(octokit);
   }
 
@@ -374,8 +398,11 @@ export async function listLoupeThreads(
         commentPages++;
       }
 
+      const rawReplies = allComments.slice(1).filter((c) => Boolean(c));
+      const commentsTruncated =
+        Boolean(commentAfter) || rawReplies.length > MAX_REPLIES_PER_THREAD;
       const replies: LoupeThreadReply[] = [];
-      for (const comment of allComments.slice(1)) {
+      for (const comment of rawReplies) {
         if (!comment) continue;
         if (replies.length >= MAX_REPLIES_PER_THREAD) break;
         const trimmed = comment.body.trim();
@@ -416,6 +443,7 @@ export async function listLoupeThreads(
       }
 
       const fingerprint = parseFindingFingerprint(root.body);
+      const resolvedByLogin = thread.resolvedBy?.login ?? undefined;
       threads.push({
         threadId: thread.id,
         ...(typeof root.databaseId === "number"
@@ -429,7 +457,9 @@ export async function listLoupeThreads(
         path: thread.path,
         line: thread.line ?? thread.originalLine ?? null,
         isResolved: thread.isResolved,
+        ...(resolvedByLogin ? { resolvedBy: resolvedByLogin } : {}),
         isOutdated: Boolean(thread.isOutdated),
+        ...(commentsTruncated ? { commentsTruncated: true } : {}),
         url: root.url,
         sha: marker.sha,
         replies,
@@ -438,7 +468,8 @@ export async function listLoupeThreads(
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (after && ++pages < MAX_PAGES);
 
-  return threads.sort((a, b) => {
+  const truncated = Boolean(after);
+  threads.sort((a, b) => {
     if (a.isResolved !== b.isResolved) return a.isResolved ? 1 : -1;
     const rankA = a.severity ? severityRank(a.severity) : 99;
     const rankB = b.severity ? severityRank(b.severity) : 99;
@@ -449,6 +480,21 @@ export async function listLoupeThreads(
       a.reviewer.localeCompare(b.reviewer)
     );
   });
+  return { threads, truncated };
+}
+
+/**
+ * Fetch and parse Loupe-authored review threads on a pull request via GraphQL.
+ * Paginates across all review threads (capped at 20 pages) without querying
+ * deprecated fields.
+ */
+export async function listLoupeThreads(
+  octokit: Octokit,
+  ref: PullRef,
+  opts: ListLoupeThreadsOptions = {},
+): Promise<LoupeThread[]> {
+  const { threads } = await listLoupeThreadsWithMeta(octokit, ref, opts);
+  return threads;
 }
 
 /** Render structured Loupe threads into crisp, scannable terminal output. */

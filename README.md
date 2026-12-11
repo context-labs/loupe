@@ -42,7 +42,7 @@ pull_request event  (or `loupe review` locally, or an @loupe comment)
   └─ @loupe/action        reads config from env/flags, resolves harness credentials
        ├─ @loupe/core     fetch PR + conventions → build prompt → run harness →
        │                  parse + validate findings against the diff →
-       │                  POST /pulls/{n}/reviews (inline comments, empty body)
+       │                  POST /pulls/{n}/reviews (inline comments; review marker on REQUEST_CHANGES, empty on COMMENT)
        │                  POST/PATCH /issues/{n}/comments (persistent summary)
        ├─ @loupe/harness  in-process pi agent or CLI subprocess (whip, claude, codex)
        └─ @loupe/credentials  provider chain: env → dotenv → infisical → your own
@@ -74,7 +74,7 @@ Key flags (defaults in parens): `--harness` (whip), `--model` (flag/input -> con
 `--prompt-file <path>` (custom guidance), `--dir` (subdir scope), `--ensemble`
 (multi-model majority), `--timezone`, `--max-turns` (agentic loop cap),
 `--max-comments` (inline comment cap; extras ranked into the summary),
-`--no-verify`, `--no-agentic`,
+`--cache-retention none|short|long`, `--no-verify`, `--no-agentic`,
 `--providers env,dotenv,infisical`, `--dry-run`.
 
 Use `--dry-run` (with `LOG_LEVEL=debug` to see raw harness output) to compute and
@@ -120,10 +120,13 @@ every workflow file: `harness`, `model`, `reasoning`, `profile`, `verify`
 input / env -> top-level `verify` -> `true`; CLI precedence: explicit CLI flag
 -> per-reviewer `verify` -> top-level `verify` -> `true`), `timezone`,
 `dir`, and `maxTurns` (the agentic tool-loop cap; also per-reviewer), plus
-`maxComments` (the inline comment cap; also per-reviewer). Precedence
-is **Action input / CLI flag -> `.loupe.json` -> built-in
-default**, so a workflow can still override, but by default the policy lives with
-the repo.
+`maxComments` (the inline comment cap; also per-reviewer). For all other
+overridable review settings (`harness`, `model`, `reasoning`, `verifyHarness`,
+`verifyModel`, `verifyReasoning`, `profile`, `dir`, `ensemble`, `maxTurns`,
+`maxComments`, `priorComments`, and `promptCache`), precedence is **explicit
+Action input / `LOUPE_*` env / CLI flag -> per-reviewer `.loupe.json` ->
+top-level `.loupe.json` -> built-in default**, so a workflow can override any
+reviewer on demand while keeping normal policy in the repo.
 
 It can also declare the **whip provider + model panel** under `whip`, so the
 workflow no longer hand-writes `~/.whip/config.json` in a CI step. loupe
@@ -189,7 +192,8 @@ grounded in the diff and thread context), and `@loupe help`. Inputs mirror
 the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
 `prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `full`, `max-turns`,
-`verify-command`, `max-comments`, `prompt-cache`, `prior-comments`,
+`verify-command`, `verify-command-globs`, `max-comments`, `prompt-cache`,
+`cache-retention`, `prior-comments`,
 `cross-reviewer-dedup`, `streaming-publication`, `convention-paths`,
 `credential-providers`, `github-token`.
 

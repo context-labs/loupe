@@ -25,6 +25,7 @@ import {
   buildFixSystemPrompt,
   buildFixUserPrompt,
   checkPrOpen,
+  dismissStaleLoupeRequestChanges,
   fetchPullContext,
   formatDismissalMarker,
   formatModelDisplay,
@@ -41,6 +42,7 @@ import {
   postIssueComment,
   removeDiffFile,
   replyToReviewComment,
+  resolveEffectiveCacheRetention,
   resolveReviewThread,
   updateIssueComment,
   updateReviewComment,
@@ -1508,7 +1510,9 @@ async function runFix(
   try {
     const harness = getHarness(config.harnessName);
     const customApiKeyEnvs =
-      harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
+      harness.name === "pi" || harness.name === "whip"
+        ? whipApiKeyEnvs(config.whipConfig)
+        : [];
     const credentialKeys =
       customApiKeyEnvs.length > 0
         ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
@@ -1614,6 +1618,10 @@ async function runFix(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/fix`
           : undefined,
+      cacheRetention: resolveEffectiveCacheRetention(
+        config.promptCache,
+        config.cacheRetention,
+      ),
       trace: usage.trace,
       onResolvedModel: (m) => {
         resolvedModel = m;
@@ -1690,6 +1698,10 @@ async function runFix(
             config.promptCache !== false
               ? `loupe/${config.owner}/${config.repo}/fix`
               : undefined,
+          cacheRetention: resolveEffectiveCacheRetention(
+            config.promptCache,
+            config.cacheRetention,
+          ),
           trace: usage.trace,
           onResolvedModel: (m) => {
             resolvedModel = m;
@@ -2500,7 +2512,7 @@ export async function handleComment(
         : fixMatch
           ? "fix"
           : "answer";
-    if (isReviewCommand) process.exitCode = 1;
+    process.exitCode = 1;
     try {
       await postFailure(reply, what, err, logger);
     } catch (postErr) {
@@ -2571,8 +2583,27 @@ export async function handleComment(
         Boolean(parseTrustedDismissalReply(r.body)) &&
         (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
     );
+    const loupeThread = threadCtx.loupeThread;
+    const maybeDismissStaleRequestChanges = async (): Promise<void> => {
+      if (
+        !initialPr.merged &&
+        initialPr.state === "open" &&
+        typeof initialPr.head?.sha === "string" &&
+        initialPr.head.sha.length > 0 &&
+        loupeThread.severity !== "warning" &&
+        loupeThread.severity !== "nit" &&
+        typeof dismissStaleLoupeRequestChanges === "function"
+      ) {
+        await dismissStaleLoupeRequestChanges(octokit, ref, logger, {
+          runHeadSha: initialPr.head.sha,
+          allowAnchoredInlineBlockers: true,
+          requireSummary: true,
+        });
+      }
+    };
     if (threadCtx.loupeThread.isResolved && alreadyHasDismissalMarker) {
       await reply.post("This Loupe review thread is already dismissed.");
+      await maybeDismissStaleRequestChanges();
       return;
     }
     const rawReason = dismissMatch[1]?.trim() || undefined;
@@ -2585,13 +2616,25 @@ export async function handleComment(
     const confirmation = cleanReason
       ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
       : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+    let dismissedThread = false;
     try {
       if (!threadCtx.loupeThread.isResolved) {
         await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
       }
       await reply.post(confirmation);
+      dismissedThread = true;
     } catch (err) {
-      await postFailure(reply, "dismissal", err, logger);
+      process.exitCode = 1;
+      try {
+        await postFailure(reply, "dismissal", err, logger);
+      } catch (postErr) {
+        logger.warn("Could not post dismissal failure comment", {
+          error: postErr instanceof Error ? postErr.message : String(postErr),
+        });
+      }
+    }
+    if (dismissedThread) {
+      await maybeDismissStaleRequestChanges();
     }
     return;
   }
@@ -2843,7 +2886,9 @@ export async function handleComment(
   try {
     const harness = getHarness(config.harnessName);
     const customApiKeyEnvs =
-      harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
+      harness.name === "pi" || harness.name === "whip"
+        ? whipApiKeyEnvs(config.whipConfig)
+        : [];
     const credentialKeys =
       customApiKeyEnvs.length > 0
         ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
@@ -2883,6 +2928,10 @@ export async function handleComment(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/chat`
           : undefined,
+      cacheRetention: resolveEffectiveCacheRetention(
+        config.promptCache,
+        config.cacheRetention,
+      ),
       trace: usage.trace,
       onResolvedModel: (m) => {
         resolvedModel = m;
@@ -2904,6 +2953,7 @@ export async function handleComment(
       : "I couldn't produce an answer for that.";
     await reply.post(answer);
   } catch (err) {
+    process.exitCode = 1;
     try {
       await postFailure(reply, "answer", err, logger);
     } catch (postErr) {
@@ -2912,7 +2962,6 @@ export async function handleComment(
       });
     }
     if (err instanceof HarnessError) {
-      process.exitCode = 1;
       throw err;
     }
   } finally {

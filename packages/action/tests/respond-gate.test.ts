@@ -32,6 +32,11 @@ const {
   pullsCreateReplyForReviewComment,
   pullsUpdateReviewComment,
   pullsListReviewComments,
+  pullsListReviews,
+  pullsListCommentsForReview,
+  pullsDismissReview,
+  issuesListComments,
+  usersGetAuthenticated,
   octokitGraphql,
   octokitPaginate,
   checkPrOpen,
@@ -62,6 +67,13 @@ const {
   pullsCreateReplyForReviewComment: vi.fn(async () => ({ data: { id: 777 } })),
   pullsUpdateReviewComment: vi.fn(async () => ({})),
   pullsListReviewComments: vi.fn(async () => ({ data: [] as unknown[] })),
+  pullsListReviews: vi.fn(async () => ({ data: [] as unknown[] })),
+  pullsListCommentsForReview: vi.fn(async () => ({ data: [] as unknown[] })),
+  pullsDismissReview: vi.fn(async () => ({})),
+  issuesListComments: vi.fn(async () => ({ data: [] as unknown[] })),
+  usersGetAuthenticated: vi.fn(async () => ({
+    data: { login: "github-actions[bot]" },
+  })),
   octokitGraphql: vi.fn(async () => ({})),
   octokitPaginate: vi.fn(
     async (
@@ -221,9 +233,19 @@ vi.mock("@loupe/core", async () => {
         createReplyForReviewComment: pullsCreateReplyForReviewComment,
         updateReviewComment: pullsUpdateReviewComment,
         listReviewComments: pullsListReviewComments,
+        listReviews: pullsListReviews,
+        listCommentsForReview: pullsListCommentsForReview,
+        dismissReview: pullsDismissReview,
+      },
+      issues: {
+        listComments: issuesListComments,
+      },
+      users: {
+        getAuthenticated: usersGetAuthenticated,
       },
       repos: { getCollaboratorPermissionLevel },
     }),
+    dismissStaleLoupeRequestChanges: actual.dismissStaleLoupeRequestChanges,
     postIssueComment,
     updateIssueComment,
     replyToReviewComment,
@@ -232,6 +254,7 @@ vi.mock("@loupe/core", async () => {
     listLoupeThreads,
     formatModelDisplay: actual.formatModelDisplay,
     formatModelList: actual.formatModelList,
+    resolveEffectiveCacheRetention: actual.resolveEffectiveCacheRetention,
     parseTrustedDismissalReply: actual.parseTrustedDismissalReply,
     parseFindingMarker: actual.parseFindingMarker,
     parseLoupeThreadComment: actual.parseLoupeThreadComment,
@@ -272,8 +295,8 @@ vi.mock("@loupe/harness", async () => {
   const actual = await vi.importActual<typeof LoupeHarness>("@loupe/harness");
   return {
     ...actual,
-    getHarness: vi.fn(() => ({
-      name: "fake",
+    getHarness: vi.fn((name?: string) => ({
+      name: name ?? "fake",
       credentialKeys: [],
       available: async () => true,
       review: harnessReview,
@@ -1187,22 +1210,29 @@ describe("handleComment same-repository fork guard (INF-9039)", () => {
     }
   });
 
-  it("fails closed on @loupe <question> when pulls.get throws (never resolves credentials)", async () => {
+  it("fails closed on @loupe <question> when pulls.get throws (never resolves credentials) and sets process.exitCode = 1", async () => {
     resolveCredentials.mockClear();
     fetchPullContext.mockClear();
     harnessReview.mockClear();
     postIssueComment.mockClear();
     pullsGet.mockRejectedValueOnce(new Error("GitHub API unavailable"));
 
-    await handleComment(eventConfig("@loupe is this safe?"), logger);
+    const prevExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await handleComment(eventConfig("@loupe is this safe?"), logger);
 
-    expect(resolveCredentials).not.toHaveBeenCalled();
-    expect(fetchPullContext).not.toHaveBeenCalled();
-    expect(harnessReview).not.toHaveBeenCalled();
-    expect(postIssueComment).toHaveBeenCalledTimes(1);
-    expect(postIssueComment.mock.calls[0]![2]).toContain(
-      "GitHub API unavailable",
-    );
+      expect(process.exitCode).toBe(1);
+      expect(resolveCredentials).not.toHaveBeenCalled();
+      expect(fetchPullContext).not.toHaveBeenCalled();
+      expect(harnessReview).not.toHaveBeenCalled();
+      expect(postIssueComment).toHaveBeenCalledTimes(1);
+      expect(postIssueComment.mock.calls[0]![2]).toContain(
+        "GitHub API unavailable",
+      );
+    } finally {
+      process.exitCode = prevExitCode;
+    }
   });
 
   it("allows same-repo PRs when owner/repo casing differs", async () => {
@@ -1795,17 +1825,29 @@ describe("respond hardening regressions", () => {
       },
     ]);
 
-    await handleComment(
-      eventConfig("@loupe dismiss false positive", "OWNER", "alice", {
-        eventName: "pull_request_review_comment",
-        comment: { id: 602, in_reply_to_id: 500, path: "src/db.ts", line: 42 },
-      }),
-      logger,
-    );
-    expect(replyToReviewComment).toHaveBeenCalledTimes(1);
-    const errBody = String(replyToReviewComment.mock.calls[0]?.[3] ?? "");
-    expect(errBody).toContain("couldn't complete the dismissal");
-    expect(errBody).not.toContain("loupe:dismissed-by");
+    const prevExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await handleComment(
+        eventConfig("@loupe dismiss false positive", "OWNER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 602,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(process.exitCode).toBe(1);
+      expect(replyToReviewComment).toHaveBeenCalledTimes(1);
+      const errBody = String(replyToReviewComment.mock.calls[0]?.[3] ?? "");
+      expect(errBody).toContain("couldn't complete the dismissal");
+      expect(errBody).not.toContain("loupe:dismissed-by");
+    } finally {
+      process.exitCode = prevExitCode;
+    }
   });
 
   it("runFix stages only fix changes (never pre-existing untracked files or verify artifacts), fails closed on checkPrOpen error, and passes original fix intent to repair pass", async () => {
@@ -3627,6 +3669,487 @@ describe("respond hardening regressions", () => {
       harnessReview.mockResolvedValue("Looks safe.");
       rmSync(root, { recursive: true, force: true });
       rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-dismisses stale Loupe REQUEST_CHANGES after @loupe dismiss clears the last blocker thread", async () => {
+    state.merged = false;
+    state.closed = false;
+    const headSha = "a".repeat(40);
+    pullsGet.mockImplementation(async () => defaultPr(headSha));
+    pullsDismissReview.mockClear();
+    resolveReviewThread.mockClear();
+    replyToReviewComment.mockClear();
+
+    const combinedSummary = [
+      "<!-- loupe:summary:combined -->",
+      "<!-- loupe:section:backend:start -->",
+      `<!-- loupe:row:${JSON.stringify({
+        verdict: "🔴 1 blocker",
+        scope: "full",
+        blockers: 1,
+        unanchoredBlockers: 0,
+        findings: [
+          {
+            severity: "blocker",
+            title: "SQL injection",
+            path: "src/db.ts",
+            line: 42,
+            url: "https://github.com/acme/app/pull/7#discussion_r500",
+          },
+        ],
+      })} -->`,
+      "<!-- loupe:section:backend:end -->",
+    ].join("\n");
+
+    listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+    octokitPaginate.mockImplementation(async (fn: unknown) => {
+      if (fn === pullsListReviews) {
+        return [
+          {
+            id: 901,
+            state: "CHANGES_REQUESTED",
+            user: { login: "github-actions[bot]" },
+            body: `<!-- loupe:backend sha=${headSha} -->`,
+          },
+          {
+            id: 902,
+            state: "CHANGES_REQUESTED",
+            user: { login: "github-actions[bot]" },
+            body: "Human review on a shared PAT: please add retry jitter.",
+          },
+        ];
+      }
+      if (fn === issuesListComments) {
+        return [
+          {
+            id: 400,
+            user: { login: "github-actions[bot]" },
+            body: combinedSummary,
+          },
+        ];
+      }
+      return [];
+    });
+    octokitGraphql.mockResolvedValueOnce({
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [],
+          },
+        },
+      },
+    });
+
+    try {
+      await handleComment(
+        eventConfig("@loupe dismiss intentional tradeoff", "MEMBER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 504,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+
+      expect(resolveReviewThread).toHaveBeenCalledWith(
+        expect.anything(),
+        sampleLoupeThread.threadId,
+      );
+      expect(pullsDismissReview).toHaveBeenCalledTimes(1);
+      expect(pullsDismissReview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          owner: "acme",
+          repo: "app",
+          pull_number: 7,
+          review_id: 901,
+          message: "All Loupe blockers resolved.",
+        }),
+      );
+    } finally {
+      octokitPaginate.mockImplementation(
+        async (
+          _fn: unknown,
+          _params: unknown,
+          mapFn?: (
+            response: { data: unknown[] },
+            done: () => void,
+          ) => unknown[],
+        ) => {
+          if (mapFn) return mapFn({ data: [] }, () => {});
+          return [];
+        },
+      );
+      octokitGraphql.mockReset();
+      octokitGraphql.mockResolvedValue({});
+      pullsGet.mockImplementation(async () => defaultPr());
+    }
+  });
+
+  it("keeps Loupe REQUEST_CHANGES after @loupe dismiss when another open blocker thread or unanchored blocker remains", async () => {
+    state.merged = false;
+    state.closed = false;
+    const headSha = "a".repeat(40);
+    pullsGet.mockImplementation(async () => defaultPr(headSha));
+
+    try {
+      // Case 1: another open Loupe blocker thread still exists PR-wide.
+      pullsDismissReview.mockClear();
+      listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+      octokitPaginate.mockImplementation(async (fn: unknown) => {
+        if (fn === pullsListReviews) {
+          return [
+            {
+              id: 911,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: `<!-- loupe:backend sha=${headSha} -->`,
+            },
+          ];
+        }
+        if (fn === issuesListComments) {
+          return [
+            {
+              id: 400,
+              user: { login: "github-actions[bot]" },
+              body: [
+                "<!-- loupe:summary:combined -->",
+                "<!-- loupe:section:backend:start -->",
+                `<!-- loupe:row:${JSON.stringify({
+                  verdict: "🔴 1 blocker",
+                  scope: "full",
+                  blockers: 1,
+                  unanchoredBlockers: 0,
+                })} -->`,
+                "<!-- loupe:section:backend:end -->",
+              ].join("\n"),
+            },
+          ];
+        }
+        return [];
+      });
+      octokitGraphql.mockResolvedValueOnce({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  id: "PRRT_LOUPE_2",
+                  isResolved: false,
+                  isOutdated: false,
+                  path: "src/auth.ts",
+                  line: 10,
+                  comments: {
+                    nodes: [
+                      {
+                        databaseId: 600,
+                        url: "https://github.com/acme/app/pull/7#discussion_r600",
+                        author: { login: "github-actions" },
+                        body: `🔴 **Blocker** · \`security\`\n\nAuth bypass.\n\n<!-- loupe:security sha=${headSha} -->`,
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      await handleComment(
+        eventConfig("@loupe dismiss ok", "MEMBER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 504,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(pullsDismissReview).not.toHaveBeenCalled();
+
+      // Case 2: zero open blocker threads, but combined summary records an unanchored blocker on another reviewer.
+      pullsDismissReview.mockClear();
+      listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+      octokitPaginate.mockImplementation(async (fn: unknown) => {
+        if (fn === pullsListReviews) {
+          return [
+            {
+              id: 912,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: `<!-- loupe:backend sha=${headSha} -->`,
+            },
+          ];
+        }
+        if (fn === issuesListComments) {
+          return [
+            {
+              id: 401,
+              user: { login: "github-actions[bot]" },
+              body: [
+                "<!-- loupe:summary:combined -->",
+                "<!-- loupe:section:security:start -->",
+                `<!-- loupe:row:${JSON.stringify({
+                  verdict: "🔴 1 blocker",
+                  scope: "full",
+                  blockers: 1,
+                  unanchoredBlockers: 1,
+                })} -->`,
+                "<!-- loupe:section:security:end -->",
+              ].join("\n"),
+            },
+          ];
+        }
+        return [];
+      });
+
+      await handleComment(
+        eventConfig("@loupe dismiss ok", "MEMBER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 504,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(pullsDismissReview).not.toHaveBeenCalled();
+
+      // Case 3: missing summary on PR fails closed (requireSummary: true).
+      pullsDismissReview.mockClear();
+      octokitGraphql.mockReset();
+      listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
+      octokitPaginate.mockImplementation(async (fn: unknown) => {
+        if (fn === pullsListReviews) {
+          return [
+            {
+              id: 913,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: `<!-- loupe:review:backend sha=${headSha} -->`,
+            },
+          ];
+        }
+        return [];
+      });
+      await handleComment(
+        eventConfig("@loupe dismiss ok", "MEMBER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 504,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(pullsDismissReview).not.toHaveBeenCalled();
+
+      // Case 4: already-dismissed idempotent retry still runs guarded stale-review dismissal.
+      pullsDismissReview.mockClear();
+      octokitGraphql.mockReset();
+      const alreadyDismissedThread = {
+        ...sampleLoupeThread,
+        isResolved: true,
+        replies: [
+          {
+            id: 505,
+            author: "github-actions[bot]",
+            body: "✅ Dismissed by @alice.\n\n<!-- loupe:dismissed-by:alice -->",
+          },
+        ],
+      };
+      listLoupeThreads.mockResolvedValueOnce([alreadyDismissedThread]);
+      octokitPaginate.mockImplementation(async (fn: unknown) => {
+        if (fn === pullsListReviews) {
+          return [
+            {
+              id: 914,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: `<!-- loupe:review:backend sha=${headSha} -->`,
+            },
+          ];
+        }
+        if (fn === issuesListComments) {
+          return [
+            {
+              id: 402,
+              user: { login: "github-actions[bot]" },
+              body: [
+                "<!-- loupe:summary:combined -->",
+                "<!-- loupe:section:backend:start -->",
+                `<!-- loupe:row:${JSON.stringify({
+                  verdict: "🔴 1 blocker",
+                  scope: "full",
+                  blockers: 1,
+                  unanchoredBlockers: 0,
+                })} -->`,
+                "<!-- loupe:section:backend:end -->",
+              ].join("\n"),
+            },
+          ];
+        }
+        return [];
+      });
+      octokitGraphql.mockResolvedValueOnce({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      });
+      await handleComment(
+        eventConfig("@loupe dismiss retry", "MEMBER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 506,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(pullsDismissReview).toHaveBeenCalledTimes(1);
+      expect(pullsDismissReview).toHaveBeenCalledWith(
+        expect.objectContaining({ review_id: 914 }),
+      );
+    } finally {
+      octokitPaginate.mockImplementation(
+        async (
+          _fn: unknown,
+          _params: unknown,
+          mapFn?: (
+            response: { data: unknown[] },
+            done: () => void,
+          ) => unknown[],
+        ) => {
+          if (mapFn) return mapFn({ data: [] }, () => {});
+          return [];
+        },
+      );
+      octokitGraphql.mockReset();
+      octokitGraphql.mockResolvedValue({});
+      pullsGet.mockImplementation(async () => defaultPr());
+    }
+  });
+
+  it("sets process.exitCode = 1 on non-HarnessError failure in @loupe <question> without rethrowing", async () => {
+    state.merged = false;
+    state.closed = false;
+    state.headRepo = "acme/app";
+    state.baseRepo = "acme/app";
+    postIssueComment.mockClear();
+    fetchPullContext.mockRejectedValueOnce(new Error("diff fetch boom"));
+
+    const prevExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await expect(
+        handleComment(eventConfig("@loupe why is this slow?"), logger),
+      ).resolves.toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(postIssueComment).toHaveBeenCalledTimes(1);
+      expect(postIssueComment.mock.calls[0]?.[2]).toContain("diff fetch boom");
+    } finally {
+      process.exitCode = prevExitCode;
+    }
+  });
+
+  it("collects custom whip.providers[*].apiKeyEnv keys for harnessName='whip' in @loupe <question> and @loupe fix", async () => {
+    state.merged = false;
+    state.closed = false;
+    state.headRepo = "acme/app";
+    state.baseRepo = "acme/app";
+    const whipConfig = {
+      provider: {
+        name: "primary-gw",
+        baseUrl: "https://gw.example.com/v1",
+        apiKeyEnv: "PRIMARY_GW_KEY",
+      },
+      providers: [
+        {
+          name: "litellm",
+          baseUrl: "https://litellm.example.com/v1",
+          apiKeyEnv: "LITELLM_CUSTOM_KEY",
+          models: ["openai/gpt-5.4"],
+        },
+      ],
+      models: ["zai/glm-5.3"],
+    };
+
+    // 1. @loupe <question>
+    resolveCredentials.mockClear();
+    await handleComment(
+      {
+        ...eventConfig("@loupe explain this diff"),
+        harnessName: "whip",
+        whipConfig,
+      },
+      logger,
+    );
+    expect(resolveCredentials).toHaveBeenCalledTimes(1);
+    const questionCredCall = resolveCredentials.mock.calls[0] as
+      | unknown[]
+      | undefined;
+    expect(questionCredCall?.[0]).toEqual(
+      expect.arrayContaining(["PRIMARY_GW_KEY", "LITELLM_CUSTOM_KEY"]),
+    );
+
+    // 2. @loupe fix
+    resolveCredentials.mockClear();
+    const { root, workDir, headSha } = setupBareAndClone();
+    const prevExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      pullsGet.mockImplementation(async () => ({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: { repo: { full_name: "acme/app" } },
+        },
+      }));
+      harnessReview.mockResolvedValueOnce("No edits needed.");
+      await handleComment(
+        {
+          ...eventConfig("@loupe fix clean this up"),
+          harnessName: "whip",
+          whipConfig,
+          workdir: workDir,
+        },
+        logger,
+      );
+      expect(resolveCredentials).toHaveBeenCalledTimes(1);
+      const fixCredCall = resolveCredentials.mock.calls[0] as
+        | unknown[]
+        | undefined;
+      expect(fixCredCall?.[0]).toEqual(
+        expect.arrayContaining(["PRIMARY_GW_KEY", "LITELLM_CUSTOM_KEY"]),
+      );
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      process.exitCode = prevExitCode;
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

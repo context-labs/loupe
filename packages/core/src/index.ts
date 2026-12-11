@@ -13,8 +13,10 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   HarnessError,
   isNonRetryableHarnessError,
+  killProcessTree,
   type Harness,
   type HarnessTraceEvent,
+  type PromptCacheRetention,
   type WhipConfig,
 } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
@@ -27,14 +29,17 @@ import {
   checkPublishable,
   cleanupStrandedThreads,
   dismissalKey,
+  dismissStaleLoupeRequestChanges,
   ensureGitCommit,
   fetchConventions,
   fetchPullContext,
   getLastReviewed,
   isBotLogin,
+  isDegraded,
   isSemanticallyMatchingFinding,
   listResolvedLoupeFindings,
   normalizeFindingBody,
+  parseSummaryRow,
   postReview,
   type Conventions,
   type OpenLoupeFinding,
@@ -63,8 +68,6 @@ import {
   bodySimilarity,
   DEDUPE_TIGHT_PROXIMITY,
   dedupeNotes,
-  formatModelDisplay,
-  formatModelList,
   isStrictDuplicateFinding,
   mergeConsensus,
   mergeEnsemble,
@@ -84,6 +87,7 @@ import {
   type VerificationResult,
 } from "./parse";
 import {
+  resolveEffectiveCacheRetention,
   severityRank,
   severitiesForProfile,
   verificationSchema,
@@ -166,12 +170,29 @@ type RawTypeCheck =
 /** In-flight-only coalescing when callers do not supply a per-run cache. */
 const inFlightTypeChecks = new Map<string, Promise<RawTypeCheck>>();
 
-/** Run `cmd` asynchronously in `cwd` with a hard timeout; never blocks the event loop. */
+type SharedTypeCheckState = {
+  readonly controller: AbortController;
+  waiters: number;
+  settled: boolean;
+};
+
+/** Tracks active waiters and cancellation controller for each shared type-check promise. */
+const sharedTypeCheckStates = new WeakMap<
+  Promise<RawTypeCheck>,
+  SharedTypeCheckState
+>();
+
+/** Run `cmd` asynchronously in `cwd` with a hard timeout and abort support; never blocks the event loop. */
 function execTypeCheckRaw(
   cwd: string,
   cmd: string,
   logger: Logger,
+  timeoutMs = TYPE_CHECK_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<RawTypeCheck> {
+  if (signal?.aborted) {
+    return Promise.resolve({ status: "skipped" });
+  }
   if (!existsSync(cwd)) {
     logger.warn("verifyCommand cwd missing; skipping type-check context", {
       cwd,
@@ -180,14 +201,25 @@ function execTypeCheckRaw(
     return Promise.resolve({ status: "skipped" });
   }
   return new Promise((resolve) => {
+    const detached = process.platform !== "win32";
     const child = spawn(cmd, {
       cwd,
       env: verifyCommandEnv(),
       shell: true,
+      detached,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
     let timedOut = false;
+    let settled = false;
+    let onAbort: (() => void) | undefined;
+    const finish = (result: RawTypeCheck): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
     const append = (chunk: Buffer): void => {
       if (out.length < TYPE_CHECK_MAX_BYTES) out += chunk.toString("utf8");
     };
@@ -195,29 +227,47 @@ function execTypeCheckRaw(
     child.stderr.on("data", append);
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
-    }, TYPE_CHECK_TIMEOUT_MS);
+      killProcessTree(child, "SIGTERM", detached);
+      // Leave the unref'd SIGKILL escalation armed even after the shell closes
+      // so grandchildren that trap or delay SIGTERM are still terminated.
+      setTimeout(
+        () => killProcessTree(child, "SIGKILL", detached),
+        2_000,
+      ).unref();
+    }, timeoutMs);
     timer.unref();
+    if (signal) {
+      onAbort = () => {
+        killProcessTree(child, "SIGTERM", detached);
+        setTimeout(
+          () => killProcessTree(child, "SIGKILL", detached),
+          2_000,
+        ).unref();
+        finish({ status: "skipped" });
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     child.on("error", (err) => {
-      clearTimeout(timer);
       logger.warn("verifyCommand did not run; skipping type-check context", {
         error: err.message,
         cmd,
       });
-      resolve({ status: "skipped" });
+      finish({ status: "skipped" });
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
       if (timedOut) {
         logger.warn("verifyCommand timed out; skipping type-check context", {
-          timeoutMs: TYPE_CHECK_TIMEOUT_MS,
+          timeoutMs,
           cmd,
         });
-        resolve({ status: "skipped" });
+        finish({ status: "skipped" });
         return;
       }
-      resolve({
+      finish({
         status: "ran",
         exit: code,
         lines: out.split("\n"),
@@ -294,45 +344,111 @@ export async function runTypeCheck(
   changedPaths: readonly string[],
   logger: Logger,
   cache?: Map<string, Promise<RawTypeCheck>>,
+  timeoutMs = TYPE_CHECK_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<TypeCheckResult> {
+  if (signal?.aborted) {
+    return { status: "skipped" };
+  }
   const key = `${cwd}\0${cmd}`;
-  let raw: RawTypeCheck;
-  if (cache) {
-    let pending = cache.get(key);
-    if (!pending) {
-      pending = execTypeCheckRaw(cwd, cmd, logger);
-      cache.set(key, pending);
-      const tracked = pending;
+  const store = cache ?? inFlightTypeChecks;
+  let pending = store.get(key);
+  if (!pending) {
+    const controller = new AbortController();
+    const state: SharedTypeCheckState = {
+      controller,
+      waiters: 0,
+      settled: false,
+    };
+    pending = execTypeCheckRaw(cwd, cmd, logger, timeoutMs, controller.signal);
+    sharedTypeCheckStates.set(pending, state);
+    store.set(key, pending);
+    const tracked = pending;
+    if (cache) {
       void tracked.then(
         (res) => {
+          state.settled = true;
           if (
-            (res.status === "skipped" || res.exit === null) &&
+            (res.status === "skipped" ||
+              res.exit === null ||
+              controller.signal.aborted) &&
             cache.get(key) === tracked
           ) {
             cache.delete(key);
           }
         },
         () => {
+          state.settled = true;
           if (cache.get(key) === tracked) cache.delete(key);
         },
       );
-    }
-    raw = await pending;
-  } else {
-    let pending = inFlightTypeChecks.get(key);
-    if (!pending) {
-      pending = execTypeCheckRaw(cwd, cmd, logger);
-      inFlightTypeChecks.set(key, pending);
-      const tracked = pending;
+    } else {
       void tracked.finally(() => {
+        state.settled = true;
         if (inFlightTypeChecks.get(key) === tracked) {
           inFlightTypeChecks.delete(key);
         }
       });
     }
-    raw = await pending;
   }
-  if (raw.status === "skipped") return { status: "skipped" };
+
+  const state = sharedTypeCheckStates.get(pending);
+  const raw = await new Promise<RawTypeCheck>((resolveWaiter, rejectWaiter) => {
+    let waiterDone = false;
+    let waiterRegistered = false;
+    if (state && !state.settled) {
+      state.waiters += 1;
+      waiterRegistered = true;
+    }
+    const releaseWaiter = (cancelled: boolean): void => {
+      if (!waiterRegistered || !state) return;
+      waiterRegistered = false;
+      state.waiters = Math.max(0, state.waiters - 1);
+      if (cancelled && state.waiters === 0 && !state.settled) {
+        if (store.get(key) === pending) {
+          store.delete(key);
+        }
+        state.controller.abort();
+      }
+    };
+    const cleanup = (): void => {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = signal
+      ? () => {
+          if (waiterDone) return;
+          waiterDone = true;
+          cleanup();
+          releaseWaiter(true);
+          resolveWaiter({ status: "skipped" });
+        }
+      : undefined;
+    if (onAbort) {
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    }
+    pending.then(
+      (res) => {
+        if (waiterDone) return;
+        waiterDone = true;
+        cleanup();
+        releaseWaiter(false);
+        resolveWaiter(res);
+      },
+      (err) => {
+        if (waiterDone) return;
+        waiterDone = true;
+        cleanup();
+        releaseWaiter(false);
+        rejectWaiter(err);
+      },
+    );
+  });
+
+  if (signal?.aborted || raw.status === "skipped") return { status: "skipped" };
   const { report, relevantCount } = formatTypeCheckReport(raw, changedPaths);
   logger.info("Type-check context attached", {
     cmd,
@@ -796,6 +912,9 @@ export * from "./eval";
 export * from "./graduation";
 export * from "./hotspots";
 
+export { resolveEffectiveCacheRetention };
+export type { PromptCacheRetention };
+
 /** Options shared by GitHub PR review and local shift-left review. */
 export type CommonReviewRequest = {
   readonly harness: Harness;
@@ -942,6 +1061,14 @@ export type CommonReviewRequest = {
    */
   readonly promptCache?: boolean;
   /**
+   * Prompt cache retention policy forwarded to harnesses that support it
+   * (`"none" | "short" | "long"`). Overridden to `"none"` when `promptCache` is
+   * `false`.
+   */
+  readonly cacheRetention?: PromptCacheRetention;
+  /** Optional cancellation signal forwarded to active harness runs. */
+  readonly signal?: AbortSignal;
+  /**
    * Optional trace sink forwarded to every harness call this review makes
    * (its primary run, one-shot fallback, each ensemble model, and the
    * verification pass). When unset, no trace events are emitted.
@@ -994,6 +1121,8 @@ export type ReviewResult = {
   /** PR-level concerns not anchored to a single diff line. */
   readonly concerns?: readonly Concern[];
   readonly dropped: readonly Note[];
+  /** Inline findings demoted to summary notes after GitHub rejected their anchor with HTTP 422. */
+  readonly demotedBy422?: readonly Finding[];
   readonly diagnostics: ReviewDiagnostics;
   /** Rich per-reviewer Markdown used by the action's combined summary. */
   readonly summaryBody?: string;
@@ -1006,6 +1135,8 @@ export type ReviewResult = {
    * dead diff. See issue #39.
    */
   readonly skipped?: { readonly reason: SkipReason };
+  /** True when the reviewer was skipped by a configured `skipTitlePatterns` rule. */
+  readonly titleSkipped?: boolean;
 };
 
 /** Default cap on inline comments posted per review; extras go to the summary. */
@@ -1383,6 +1514,7 @@ type PublishReviewDetailedResult = {
   readonly inline: readonly Finding[];
   readonly overflow: readonly Finding[];
   readonly dropped: readonly Note[];
+  readonly demotedBy422?: readonly Finding[];
   readonly diagnostics: ReviewDiagnostics;
   readonly requestedChanges: boolean;
 };
@@ -1471,13 +1603,8 @@ async function publishReviewDetailed(
     offDiff: droppedFiltered.kept.length,
     cappedDropped: overflow.length,
   };
-  const reviewForPost = reviewForPosting(
-    produced.review,
-    uncertainFiltered.kept,
-    overflow,
-    produced.commentCap ?? DEFAULT_MAX_COMMENTS,
-  );
-  const blastRadius = !reviewForPost.diagram
+  const commentCap = produced.commentCap ?? DEFAULT_MAX_COMMENTS;
+  const blastRadius = !produced.review.diagram
     ? produced.files
       ? buildBlastRadiusDiagram({
           files: produced.files,
@@ -1492,7 +1619,7 @@ async function publishReviewDetailed(
   const summaryBody = await postReview(
     octokit,
     ref,
-    reviewForPost,
+    produced.review,
     inline,
     droppedFiltered.kept,
     logger,
@@ -1506,6 +1633,10 @@ async function publishReviewDetailed(
       headPaths: produced.headPaths,
       fileCount: produced.fileCount,
       overflow,
+      ...(uncertainFiltered.kept.length > 0
+        ? { uncertain: uncertainFiltered.kept }
+        : {}),
+      commentCap,
       priorComments: opts?.priorComments,
       diagnostics,
       deferSummary: opts?.deferSummary,
@@ -1542,6 +1673,9 @@ async function publishReviewDetailed(
     inline: effectiveInline,
     overflow,
     dropped: effectiveDropped,
+    ...(publishMeta?.demotedBy422 && publishMeta.demotedBy422.length > 0
+      ? { demotedBy422: publishMeta.demotedBy422 }
+      : {}),
     diagnostics: effectiveDiagnostics,
     requestedChanges,
   };
@@ -1562,51 +1696,6 @@ export async function publishReview(
     opts,
   );
   return published.summaryBody;
-}
-
-function formatDrawerModelSuffix(f: Finding): string {
-  const models =
-    f.consensus && f.consensus.agreedModels.length > 0
-      ? formatModelList(f.consensus.agreedModels)
-      : f.model
-        ? [formatModelDisplay(f.model)].filter(Boolean)
-        : [];
-  if (models.length === 0) return "";
-  return ` (${models.map((m) => `\`${m}\``).join(", ")})`;
-}
-
-/** Attach the collapsed lower-confidence (ensemble minority) section to a review. */
-function reviewForPosting(
-  review: ReviewOutput,
-  uncertain: readonly Finding[],
-  overflow: readonly Finding[] = [],
-  maxComments?: number,
-): ReviewOutput {
-  const uncertainNote =
-    uncertain.length > 0
-      ? `\n\n<details><summary>Lower-confidence findings (raised by a minority of models)</summary>\n\n${uncertain
-          .map(
-            (f) =>
-              `- \`${f.path}:${f.line}\` [${f.severity}]${formatDrawerModelSuffix(f)} ${f.body}`,
-          )
-          .join("\n")}\n\n</details>`
-      : "";
-  // Findings demoted by the comment cap go in a collapsed section too, so
-  // nothing is lost; they are just no longer inline comments.
-  const cap = maxComments ?? DEFAULT_MAX_COMMENTS;
-  const overflowNote =
-    overflow.length > 0
-      ? `\n\n<details><summary>Additional findings (ranked below the ${cap}-comment cap)</summary>\n\n${overflow
-          .map(
-            (f) =>
-              `- \`${f.path}:${f.line}\` [${f.severity}]${formatDrawerModelSuffix(f)} ${f.body}`,
-          )
-          .join("\n")}\n\n</details>`
-      : "";
-  return {
-    ...review,
-    summary: `${review.summary}${uncertainNote}${overflowNote}`,
-  };
 }
 
 /**
@@ -1798,6 +1887,47 @@ function matchesWhenChanged(
   return scopedFiles.some((f) => trigger(f.path));
 }
 
+/**
+ * Evaluate whether a reviewer with optional `dirs`, `include`, `exclude`, and
+ * `whenChanged` filters matches any of the changed `paths`. Mirrors the scope
+ * filtering applied by {@link produceReview} and {@link produceLocalReview}.
+ */
+export function matchesReviewerScope(
+  paths: readonly string[],
+  scope: {
+    readonly dirs?: readonly string[];
+    readonly include?: readonly string[];
+    readonly exclude?: readonly string[];
+    readonly whenChanged?: readonly string[];
+  },
+): boolean {
+  const prefixes = (scope.dirs ?? [])
+    .map((d) => d.replace(/^\/+|\/+$/g, ""))
+    .filter(Boolean)
+    .map((d) => `${d}/`);
+  if (scope.include !== undefined && scope.include.length === 0) return false;
+  const include =
+    scope.include && scope.include.length > 0
+      ? picomatch([...scope.include], { dot: true })
+      : undefined;
+  const exclude =
+    scope.exclude && scope.exclude.length > 0
+      ? picomatch([...scope.exclude], { dot: true })
+      : undefined;
+  const scoped = paths.filter((p) => {
+    if (prefixes.length > 0 && !prefixes.some((pre) => p.startsWith(pre))) {
+      return false;
+    }
+    if (include && !include(p)) return false;
+    if (exclude && exclude(p)) return false;
+    return true;
+  });
+  if (scoped.length === 0) return false;
+  if (!scope.whenChanged || scope.whenChanged.length === 0) return true;
+  const trigger = picomatch([...scope.whenChanged], { dot: true });
+  return scoped.some((p) => trigger(p));
+}
+
 /** Run the harness and produce a review without posting it. */
 export async function produceReview(
   req: ReviewRequest,
@@ -1976,6 +2106,7 @@ export async function produceReview(
     prefetchedResolved,
     gitToken: req.gitToken,
     pullNumber: req.ref.pull_number,
+    immutableSnapshot: true,
   });
 }
 
@@ -1988,6 +2119,9 @@ export async function produceReview(
 export async function produceLocalReview(
   req: LocalReviewRequest,
 ): Promise<ProducedReview> {
+  if (req.signal?.aborted) {
+    throw new Error("Review aborted");
+  }
   const { logger } = req;
   const scope = resolveScope(req);
   const { dirs, conventionPaths } = scope;
@@ -2085,6 +2219,7 @@ async function produceReviewCore(input: {
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
   readonly gitToken?: string;
   readonly pullNumber?: number;
+  readonly immutableSnapshot?: boolean;
 }): Promise<ProducedReview> {
   const {
     req,
@@ -2100,6 +2235,7 @@ async function produceReviewCore(input: {
     prefetchedResolved,
     gitToken,
     pullNumber,
+    immutableSnapshot,
   } = input;
   const runStartMs = Date.now();
   const usageTotals = {
@@ -2398,6 +2534,8 @@ async function produceReviewCore(input: {
             scopedCwdPaths,
             logger,
             req.runCache?.typeChecks,
+            TYPE_CHECK_TIMEOUT_MS,
+            req.signal,
           )
         : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
       treeMode
@@ -2408,6 +2546,9 @@ async function produceReviewCore(input: {
       hotspotsPromise,
       hotspotsDataPromise,
     ]);
+    if (req.signal?.aborted) {
+      throw new Error("Review aborted");
+    }
     const repoChangedExports = callSiteData?.exports;
     const repoCallSites = callSiteData?.sites;
     const formalSpecs =
@@ -2515,6 +2656,7 @@ async function produceReviewCore(input: {
       readonly harnessEnv: Record<string, string>;
       readonly reasoning: ReasoningEffort | undefined;
       readonly maxTurns: number | undefined;
+      readonly cacheRetention: PromptCacheRetention | undefined;
     };
 
     const headlessSystemPrompt = buildSystemPrompt({
@@ -2587,7 +2729,7 @@ async function produceReviewCore(input: {
       const legPrompts = promptsForLeg(leg);
       const legCacheKey = cacheKey
         ? tag === "ensemble" && model
-          ? `${cacheKey}/${leg.harness.name}/${model}`
+          ? `${cacheKey}/${leg.harness.name}/${model}${leg.reasoning ? `@reasoning=${leg.reasoning}` : ""}`
           : cacheKey
         : undefined;
       logger.info("Running harness", {
@@ -2619,6 +2761,7 @@ async function produceReviewCore(input: {
                 userPrompt: callOpts.userPrompt,
                 model,
                 agentic: callOpts.agentic,
+                immutableSnapshot,
                 allowedReadPaths: callOpts.allowedReadPaths,
                 workdir: harnessCwd,
                 env: leg.harnessEnv,
@@ -2626,6 +2769,11 @@ async function produceReviewCore(input: {
                 maxTurns: callOpts.maxTurns,
                 reasoning: callOpts.reasoning,
                 cacheKey: callOpts.cacheKey,
+                cacheRetention: resolveEffectiveCacheRetention(
+                  req.promptCache,
+                  leg.cacheRetention,
+                ),
+                signal: req.signal,
                 trace: tapTrace,
                 phase: callOpts.phase,
                 reviewer: req.reviewerName ?? "default",
@@ -2865,6 +3013,7 @@ async function produceReviewCore(input: {
                   harnessEnv: req.harnessEnv,
                   reasoning: req.reasoning,
                   maxTurns: req.maxTurns,
+                  cacheRetention: req.cacheRetention,
                 }
               : {
                   model: entry.model,
@@ -2872,6 +3021,7 @@ async function produceReviewCore(input: {
                   harnessEnv: entry.harnessEnv ?? req.harnessEnv,
                   reasoning: entry.reasoning ?? req.reasoning,
                   maxTurns: entry.maxTurns ?? req.maxTurns,
+                  cacheRetention: entry.cacheRetention ?? req.cacheRetention,
                 },
           )
         : undefined;
@@ -3036,6 +3186,7 @@ async function produceReviewCore(input: {
         harnessEnv: req.harnessEnv,
         reasoning: req.reasoning,
         maxTurns: req.maxTurns,
+        cacheRetention: req.cacheRetention,
       });
       singleResolvedModel = one.resolvedModel ?? req.model;
       counts.mode = one.ranFallback
@@ -3120,6 +3271,7 @@ async function produceReviewCore(input: {
       formalVerification: everystateReport,
       precedents: precedents || undefined,
       priorDiscussions: priorDiscussions || undefined,
+      immutableSnapshot,
       trace: tapTrace,
     };
 
@@ -3141,6 +3293,7 @@ async function produceReviewCore(input: {
       readonly model: string | undefined;
       readonly reasoning: ReasoningEffort | undefined;
       readonly maxTurns: number | undefined;
+      readonly cacheRetention: PromptCacheRetention | undefined;
     };
 
     const hasExplicitVerifier =
@@ -3154,6 +3307,7 @@ async function produceReviewCore(input: {
       model: req.verifyModel ?? req.model,
       reasoning: req.verifyReasoning ?? req.reasoning,
       maxTurns: req.maxTurns,
+      cacheRetention: req.cacheRetention,
     };
 
     const legVoterIdMap = new Map<SurvivingLeg, string>();
@@ -3186,14 +3340,18 @@ async function produceReviewCore(input: {
       model: leg.effectiveModel,
       reasoning: req.verifyReasoning ?? leg.reasoning,
       maxTurns: leg.maxTurns,
+      cacheRetention: leg.cacheRetention,
     });
 
     const pickNonAuthorVerifier = (
       authorVotersInput: readonly string[],
       allowAnchorFallback: boolean,
-    ): EnsembleVerifierTarget => {
-      if (hasExplicitVerifier || !ensembleLegs || survivingLegs.length === 0) {
+    ): EnsembleVerifierTarget | undefined => {
+      if (hasExplicitVerifier) {
         return defaultVerifier;
+      }
+      if (!ensembleLegs || survivingLegs.length === 0) {
+        return allowAnchorFallback ? defaultVerifier : undefined;
       }
       const authorVoters = new Set(authorVotersInput);
       const authorModels = new Set(
@@ -3219,28 +3377,33 @@ async function produceReviewCore(input: {
       if (diffVoterLeg) {
         return toLegVerifierTarget(diffVoterLeg);
       }
-      if (allowAnchorFallback) {
-        const anchorModel = req.model ?? survivingLegs[0]?.effectiveModel;
-        const diffAnchorFamilyLeg = anchorModel
+      if (!allowAnchorFallback) {
+        return undefined;
+      }
+      const anchorModel = req.model ?? survivingLegs[0]?.effectiveModel;
+      const diffAnchorFamilyLeg = anchorModel
+        ? survivingLegs.find(
+            (leg) =>
+              modelFamily(leg.effectiveModel) !== modelFamily(anchorModel),
+          )
+        : undefined;
+      const diffAnchorModelLeg =
+        diffAnchorFamilyLeg ??
+        (anchorModel
           ? survivingLegs.find(
               (leg) =>
-                modelFamily(leg.effectiveModel) !== modelFamily(anchorModel),
+                normalizeModelId(leg.effectiveModel) !==
+                normalizeModelId(anchorModel),
             )
-          : undefined;
-        const diffAnchorModelLeg =
-          diffAnchorFamilyLeg ??
-          (anchorModel
-            ? survivingLegs.find(
-                (leg) =>
-                  normalizeModelId(leg.effectiveModel) !==
-                  normalizeModelId(anchorModel),
-              )
-            : undefined);
-        if (diffAnchorModelLeg) {
-          return toLegVerifierTarget(diffAnchorModelLeg);
-        }
+          : undefined);
+      if (diffAnchorModelLeg) {
+        return toLegVerifierTarget(diffAnchorModelLeg);
       }
-      return defaultVerifier;
+      if (defaultVerifier.model !== undefined) {
+        return defaultVerifier;
+      }
+      const fallbackLeg = survivingLegs[0];
+      return fallbackLeg ? toLegVerifierTarget(fallbackLeg) : defaultVerifier;
     };
 
     const findingAuthorVoters = (f: Finding): readonly string[] => {
@@ -3256,14 +3419,33 @@ async function produceReviewCore(input: {
     // verification run concurrently via Promise.all to halve wall-clock latency.
     const shouldVerifyMajority =
       req.verify !== false && (inline.length > 0 || review.concerns.length > 0);
-    const minorityCandidateIndices: number[] = [];
+    const minorityGroups = new Map<
+      string,
+      { target: EnsembleVerifierTarget; indices: number[] }
+    >();
+    let minorityCandidateCount = 0;
+    let skippedUnverifiableMinority = 0;
     if (ensembleLegs && req.verify !== false && uncertain.length > 0) {
       uncertain.forEach((f, idx) => {
         if (f.severity !== "blocker" && f.severity !== "warning") return;
-        minorityCandidateIndices.push(idx);
+        const target = pickNonAuthorVerifier(findingAuthorVoters(f), false);
+        if (!target) {
+          skippedUnverifiableMinority += 1;
+          return;
+        }
+        minorityCandidateCount += 1;
+        const group = minorityGroups.get(target.key);
+        if (group) group.indices.push(idx);
+        else minorityGroups.set(target.key, { target, indices: [idx] });
       });
     }
-    const shouldVerifyMinority = minorityCandidateIndices.length > 0;
+    if (skippedUnverifiableMinority > 0) {
+      logger.debug(
+        "Skipping minority promotion verification without an independent verifier",
+        { skipped: skippedUnverifiableMinority },
+      );
+    }
+    const shouldVerifyMinority = minorityGroups.size > 0;
 
     if (
       (shouldVerifyMajority || shouldVerifyMinority) &&
@@ -3308,12 +3490,12 @@ async function produceReviewCore(input: {
 
           inline.forEach((f, idx) => {
             const target = pickNonAuthorVerifier(findingAuthorVoters(f), true);
-            addToMajorityGroup(target, idx, undefined);
+            if (target) addToMajorityGroup(target, idx, undefined);
           });
           review.concerns.forEach((c, idx) => {
             const concernAuthors = c.model ? [normalizeModelId(c.model)] : [];
             const target = pickNonAuthorVerifier(concernAuthors, true);
-            addToMajorityGroup(target, undefined, idx);
+            if (target) addToMajorityGroup(target, undefined, idx);
           });
 
           const multiGroup = majorityGroups.size > 1;
@@ -3343,6 +3525,7 @@ async function produceReviewCore(input: {
                           model: target.model,
                           reasoning: target.reasoning,
                           maxTurns: target.maxTurns,
+                          cacheRetention: target.cacheRetention,
                         }
                       : {}),
                     ...(multiGroup
@@ -3358,49 +3541,33 @@ async function produceReviewCore(input: {
       : Promise.resolve(undefined);
 
     const minorityPromise = shouldVerifyMinority
-      ? (() => {
-          const groups = new Map<
-            string,
-            { target: EnsembleVerifierTarget; indices: number[] }
-          >();
-          for (const uncertainIdx of minorityCandidateIndices) {
-            const finding = uncertain[uncertainIdx];
-            if (!finding) continue;
-            const target = pickNonAuthorVerifier(
-              findingAuthorVoters(finding),
-              false,
+      ? Promise.all(
+          [...minorityGroups.values()].map(async ({ target, indices }) => {
+            const batchFindings = indices
+              .map((i) => uncertain[i])
+              .filter((f): f is Finding => f !== undefined);
+            const mv = await verifyInline(
+              req,
+              cacheKeyPrefix,
+              files,
+              batchFindings,
+              [],
+              harnessCwd,
+              hasCheckout,
+              {
+                ...effectiveVerifyOpts,
+                harness: target.harness,
+                harnessEnv: target.harnessEnv,
+                model: target.model,
+                reasoning: target.reasoning,
+                maxTurns: target.maxTurns,
+                cacheRetention: target.cacheRetention,
+                cacheSuffix: `minority/${target.harness.name}`,
+              },
             );
-            const group = groups.get(target.key);
-            if (group) group.indices.push(uncertainIdx);
-            else groups.set(target.key, { target, indices: [uncertainIdx] });
-          }
-          return Promise.all(
-            [...groups.values()].map(async ({ target, indices }) => {
-              const batchFindings = indices
-                .map((i) => uncertain[i])
-                .filter((f): f is Finding => f !== undefined);
-              const mv = await verifyInline(
-                req,
-                cacheKeyPrefix,
-                files,
-                batchFindings,
-                [],
-                harnessCwd,
-                hasCheckout,
-                {
-                  ...effectiveVerifyOpts,
-                  harness: target.harness,
-                  harnessEnv: target.harnessEnv,
-                  model: target.model,
-                  reasoning: target.reasoning,
-                  maxTurns: target.maxTurns,
-                  cacheSuffix: `minority/${target.harness.name}`,
-                },
-              );
-              return { indices, mv };
-            }),
-          );
-        })()
+            return { indices, mv };
+          }),
+        )
       : Promise.resolve(undefined);
 
     const [majorityOutcomes, minorityOutcomes] = await Promise.all([
@@ -3614,7 +3781,7 @@ async function produceReviewCore(input: {
         inline = [...mergedInline, ...promoted];
         uncertain = uncertain.filter((_, i) => !removedFromUncertain.has(i));
         logger.info("Minority verification complete", {
-          candidates: minorityCandidateIndices.length,
+          candidates: minorityCandidateCount,
           promoted: promoted.length,
           deduped: totalMinorityDeduped,
           removedFromUncertain: removedFromUncertain.size,
@@ -3808,6 +3975,28 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     diagnostics: published.diagnostics,
   });
 
+  const publishedSummaryRow = parseSummaryRow(published.summaryBody);
+  const hasActiveBlockers =
+    published.requestedChanges ||
+    published.inline.some((f) => f.severity === "blocker") ||
+    published.overflow.some((f) => f.severity === "blocker") ||
+    produced.review.concerns.some((c) => c.severity === "blocker") ||
+    (published.demotedBy422 ?? []).some((f) => f.severity === "blocker") ||
+    (publishedSummaryRow?.unanchoredBlockers ?? 0) > 0;
+
+  if (
+    !req.deferSummary &&
+    !hasActiveBlockers &&
+    !isDegraded(published.diagnostics)
+  ) {
+    await dismissStaleLoupeRequestChanges(req.octokit, req.ref, req.logger, {
+      runHeadSha: produced.headSha,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+    });
+  }
+
   return {
     ...result,
     inlineCount: published.inline.length,
@@ -3817,6 +4006,9 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     inline: published.inline,
     overflow: published.overflow,
     dropped: published.dropped,
+    ...(published.demotedBy422 && published.demotedBy422.length > 0
+      ? { demotedBy422: published.demotedBy422 }
+      : {}),
     diagnostics: published.diagnostics,
     summaryBody: published.summaryBody,
     reviewedHeadSha: produced.headSha,
@@ -4099,6 +4291,10 @@ async function verifyInline(
     readonly model?: string;
     readonly reasoning?: ReasoningEffort;
     readonly maxTurns?: number;
+    readonly cacheRetention?: PromptCacheRetention;
+    readonly immutableSnapshot?: boolean;
+    /** Optional cancellation signal forwarded to active harness runs. */
+    readonly signal?: AbortSignal;
     readonly cacheSuffix?: string;
     readonly trace?: (event: HarnessTraceEvent) => void;
   } = {},
@@ -4147,6 +4343,10 @@ async function verifyInline(
     req.promptCache !== false
       ? `${cacheKeyPrefix}/${verifyScope}/${verifyModel ?? "default"}`
       : undefined;
+  const verifyCacheRetention = resolveEffectiveCacheRetention(
+    req.promptCache,
+    opts.cacheRetention ?? req.cacheRetention,
+  );
   const systemPrompt = buildVerifySystemPrompt({
     agentic: verifyAgentic,
     shell: hasShell,
@@ -4241,6 +4441,7 @@ async function verifyInline(
             }),
             model: verifyModel,
             agentic: verifyAgentic,
+            immutableSnapshot: opts.immutableSnapshot,
             allowedReadPaths:
               verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
             workdir: harnessCwd,
@@ -4249,6 +4450,8 @@ async function verifyInline(
             maxTurns: verifyMaxTurns,
             reasoning: verifyReasoning,
             cacheKey: shardCacheKey,
+            cacheRetention: verifyCacheRetention,
+            signal: req.signal,
             trace: verifyTrace,
             phase: shardPhase,
             reviewer: req.reviewerName ?? "default",
@@ -4306,6 +4509,8 @@ async function verifyInline(
                 maxTurns: 1,
                 reasoning: "low",
                 cacheKey: shardCacheKey ? `${shardCacheKey}/repair` : undefined,
+                cacheRetention: verifyCacheRetention,
+                signal: req.signal,
                 trace: verifyTrace,
                 phase: `${shardPhase}:repair`,
                 reviewer: req.reviewerName ?? "default",

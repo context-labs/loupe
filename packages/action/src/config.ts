@@ -7,6 +7,7 @@ import {
   type HarnessName,
   type PriorComments,
   type Profile,
+  type PromptCacheRetention,
   type ReasoningEffort,
 } from "@loupe/core";
 import {
@@ -95,6 +96,7 @@ const envSchema = z.object({
   LOUPE_PROMPT_CACHE: optionalInput
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
+  LOUPE_CACHE_RETENTION: optionalInput,
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -119,6 +121,7 @@ const HARNESSES = ["whip", "pi", "claude", "codex"] as const;
 const REASONING = ["low", "medium", "high"] as const;
 const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
+const CACHE_RETENTIONS = ["none", "short", "long"] as const;
 
 function asHarnessName(v: string | undefined): HarnessName | undefined {
   if (v === undefined) return undefined;
@@ -149,6 +152,35 @@ function asProfile(v: string | undefined): Profile | undefined {
   if ((PROFILES as readonly string[]).includes(v)) return v as Profile;
   throw new Error(`Invalid profile "${v}". Use: ${PROFILES.join(", ")}`);
 }
+
+function asCacheRetention(
+  v: string | undefined,
+): PromptCacheRetention | undefined {
+  if (v === undefined) return undefined;
+  if ((CACHE_RETENTIONS as readonly string[]).includes(v)) {
+    return v as PromptCacheRetention;
+  }
+  throw new Error(
+    `Invalid cache-retention "${v}". Use: ${CACHE_RETENTIONS.join(", ")}`,
+  );
+}
+
+export type ExplicitConfigInputs = {
+  readonly harnessName?: string;
+  readonly dirs?: readonly string[];
+  readonly model?: string;
+  readonly reasoning?: ReasoningEffort;
+  readonly verifyHarnessName?: HarnessName;
+  readonly verifyModel?: string;
+  readonly verifyReasoning?: ReasoningEffort;
+  readonly profile?: Profile;
+  readonly ensembleModels?: readonly EnsembleLegSpec[];
+  readonly maxTurns?: number;
+  readonly maxComments?: number;
+  readonly priorComments?: PriorComments;
+  readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
+};
 
 export type Config = {
   readonly token: string;
@@ -196,6 +228,12 @@ export type Config = {
   readonly streamingPublication?: boolean;
   /** Input -> file -> builtin true. false skips the prompt-cache key. */
   readonly promptCache?: boolean;
+  /** Prompt cache retention policy ("none" | "short" | "long"). */
+  readonly cacheRetention?: PromptCacheRetention;
+  /** Explicit Action input / LOUPE_CACHE_RETENTION override (wins over per-reviewer and per-leg config). */
+  readonly cacheRetentionOverride?: PromptCacheRetention;
+  /** Explicit LOUPE_* overrides that outrank per-reviewer .loupe.json settings. */
+  readonly explicitInputs?: ExplicitConfigInputs;
   /** Optional top-level precedents file path relative to `configPath`. */
   readonly precedentsFile?: string;
   /** Learned-precedents Markdown pre-loaded from the config checkout. */
@@ -269,63 +307,114 @@ export function loadConfig(
     ? loadSettings(configPath, { allowedProviderHosts, logger })
     : {};
 
+  const explicitHarnessName = env.LOUPE_HARNESS;
+  const explicitDirs = asDirs(env.LOUPE_DIR);
+  const explicitModel = env.LOUPE_MODEL;
+  const explicitReasoning = asReasoning(env.LOUPE_REASONING);
+  const explicitVerifyHarnessName = asHarnessName(env.LOUPE_VERIFY_HARNESS);
+  const explicitVerifyModel = env.LOUPE_VERIFY_MODEL;
+  const explicitVerifyReasoning = asReasoning(env.LOUPE_VERIFY_REASONING);
+  const explicitProfile = asProfile(env.LOUPE_PROFILE);
+  const explicitEnsembleModels = (() => {
+    const fromEnv = env.LOUPE_ENSEMBLE.split(",")
+      .map((m) => m.trim())
+      .filter(Boolean);
+    if (fromEnv.length === 1) {
+      throw new Error(
+        `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": at least 2 models are required`,
+      );
+    }
+    if (fromEnv.length >= 2) {
+      const dup = findDuplicateEnsembleLeg(fromEnv);
+      if (dup) {
+        throw new Error(
+          `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": duplicate canonical model "${dup.canonicalModel}"`,
+        );
+      }
+      return fromEnv;
+    }
+    return undefined;
+  })();
+  const explicitMaxTurns = asMaxTurns(env.LOUPE_MAX_TURNS);
+  const explicitMaxComments = asMaxComments(env.LOUPE_MAX_COMMENTS);
+  const explicitPriorComments = asPriorComments(env.LOUPE_PRIOR_COMMENTS);
+  const explicitPromptCache = env.LOUPE_PROMPT_CACHE;
+  const explicitCacheRetention = asCacheRetention(env.LOUPE_CACHE_RETENTION);
+  const explicitInputs: ExplicitConfigInputs = {
+    ...(explicitHarnessName !== undefined
+      ? { harnessName: explicitHarnessName }
+      : {}),
+    ...(explicitDirs !== undefined ? { dirs: explicitDirs } : {}),
+    ...(explicitModel !== undefined ? { model: explicitModel } : {}),
+    ...(explicitReasoning !== undefined
+      ? { reasoning: explicitReasoning }
+      : {}),
+    ...(explicitVerifyHarnessName !== undefined
+      ? { verifyHarnessName: explicitVerifyHarnessName }
+      : {}),
+    ...(explicitVerifyModel !== undefined
+      ? { verifyModel: explicitVerifyModel }
+      : {}),
+    ...(explicitVerifyReasoning !== undefined
+      ? { verifyReasoning: explicitVerifyReasoning }
+      : {}),
+    ...(explicitProfile !== undefined ? { profile: explicitProfile } : {}),
+    ...(explicitEnsembleModels !== undefined
+      ? { ensembleModels: explicitEnsembleModels }
+      : {}),
+    ...(explicitMaxTurns !== undefined ? { maxTurns: explicitMaxTurns } : {}),
+    ...(explicitMaxComments !== undefined
+      ? { maxComments: explicitMaxComments }
+      : {}),
+    ...(explicitPriorComments !== undefined
+      ? { priorComments: explicitPriorComments }
+      : {}),
+    ...(explicitPromptCache !== undefined
+      ? { promptCache: explicitPromptCache }
+      : {}),
+    ...(explicitCacheRetention !== undefined
+      ? { cacheRetention: explicitCacheRetention }
+      : {}),
+  };
+
   return {
     token: env.GITHUB_TOKEN,
     owner,
     repo,
     pullNumber: resolvePullNumber(env.LOUPE_PR_NUMBER, eventPath),
-    harnessName: env.LOUPE_HARNESS ?? file.harness ?? "whip",
+    harnessName: explicitHarnessName ?? file.harness ?? "whip",
     workdir,
     conventionPaths: env.LOUPE_CONVENTION_PATHS.split(",")
       .map((p) => p.trim())
       .filter(Boolean),
     providers: buildProviders(env),
-    dirs: asDirs(env.LOUPE_DIR) ?? file.dirs,
+    dirs: explicitDirs ?? file.dirs,
     model:
-      env.LOUPE_MODEL ??
+      explicitModel ??
       file.model ??
       file.whip?.defaultModel ??
       file.whip?.models[0] ??
       "moonshotai/kimi-k3.1-pro",
-    reasoning: asReasoning(env.LOUPE_REASONING) ?? file.reasoning,
-    verifyHarnessName:
-      asHarnessName(env.LOUPE_VERIFY_HARNESS) ?? file.verifyHarness,
-    verifyModel: env.LOUPE_VERIFY_MODEL ?? file.verifyModel,
-    verifyReasoning:
-      asReasoning(env.LOUPE_VERIFY_REASONING) ?? file.verifyReasoning,
+    reasoning: explicitReasoning ?? file.reasoning,
+    verifyHarnessName: explicitVerifyHarnessName ?? file.verifyHarness,
+    verifyModel: explicitVerifyModel ?? file.verifyModel,
+    verifyReasoning: explicitVerifyReasoning ?? file.verifyReasoning,
     guidance: env.LOUPE_PROMPT_FILE
       ? readFileSync(inWorkspace(env.LOUPE_PROMPT_FILE), "utf8")
       : undefined,
     configPath,
     reviewerFilter: env.LOUPE_REVIEWER,
-    profile: asProfile(env.LOUPE_PROFILE) ?? file.profile ?? "chill",
+    profile: explicitProfile ?? file.profile ?? "chill",
     verify: env.LOUPE_VERIFY ?? file.verify ?? true,
     full: env.LOUPE_FULL,
-    ensembleModels: (() => {
-      const fromEnv = env.LOUPE_ENSEMBLE.split(",")
-        .map((m) => m.trim())
-        .filter(Boolean);
-      if (fromEnv.length === 1) {
-        throw new Error(
-          `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": at least 2 models are required`,
-        );
-      }
-      if (fromEnv.length >= 2) {
-        const dup = findDuplicateEnsembleLeg(fromEnv);
-        if (dup) {
-          throw new Error(
-            `Invalid LOUPE_ENSEMBLE "${env.LOUPE_ENSEMBLE}": duplicate canonical model "${dup.canonicalModel}"`,
-          );
-        }
-        return fromEnv;
-      }
-      return file.ensemble ?? [];
-    })(),
+    ensembleModels:
+      explicitEnsembleModels ??
+      (explicitModel === undefined ? (file.ensemble ?? []) : []),
     skills: env.LOUPE_SKILLS.split(",")
       .map((s) => s.trim())
       .filter(Boolean),
     timezone: env.LOUPE_TIMEZONE ?? file.timezone ?? "UTC",
-    maxTurns: asMaxTurns(env.LOUPE_MAX_TURNS) ?? file.maxTurns,
+    maxTurns: explicitMaxTurns ?? file.maxTurns,
     // Env-only by design: verifyCommand executes a shell command in the runner,
     // and `file` is the PR-head .loupe.json (attacker-controlled on forks). It
     // must come from the base-controlled workflow env, never from head config.
@@ -335,15 +424,17 @@ export function loadConfig(
           .map((g) => g.trim())
           .filter(Boolean)
       : undefined,
-    maxComments: asMaxComments(env.LOUPE_MAX_COMMENTS) ?? file.maxComments,
-    priorComments:
-      asPriorComments(env.LOUPE_PRIOR_COMMENTS) ?? file.priorComments,
+    maxComments: explicitMaxComments ?? file.maxComments,
+    priorComments: explicitPriorComments ?? file.priorComments,
     procedure: file.procedure,
     crossReviewerDedup:
       env.LOUPE_CROSS_REVIEWER_DEDUP ?? file.crossReviewerDedup ?? true,
     streamingPublication:
       env.LOUPE_STREAMING_PUBLICATION ?? file.streamingPublication ?? false,
-    promptCache: env.LOUPE_PROMPT_CACHE ?? file.promptCache,
+    promptCache: explicitPromptCache ?? file.promptCache,
+    cacheRetention: explicitCacheRetention ?? file.cacheRetention,
+    cacheRetentionOverride: explicitCacheRetention,
+    explicitInputs,
     precedentsFile: file.precedentsFile,
     precedentsText: file.precedentsText,
     hotspots: file.hotspots,

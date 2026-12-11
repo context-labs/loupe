@@ -8,9 +8,23 @@ import type {
 } from "@loupe/core";
 import type { Logger } from "@loupe/logger";
 
-const { publishReviewMock, makeOctokitMock } = vi.hoisted(() => ({
+const {
+  publishReviewMock,
+  makeOctokitMock,
+  getHarnessMock,
+  resolveCredentialsMock,
+} = vi.hoisted(() => ({
   publishReviewMock: vi.fn(async (..._args: unknown[]) => "summary"),
   makeOctokitMock: vi.fn(() => ({ octokit: true })),
+  getHarnessMock: vi.fn((name: string) => ({
+    name,
+    credentialKeys: ["INFERENCE_API_KEY"],
+    available: async () => true,
+    review: vi.fn(),
+  })),
+  resolveCredentialsMock: vi.fn(async (keys: readonly string[]) =>
+    Object.fromEntries(keys.map((k) => [k, `val_${k}`])),
+  ),
 }));
 
 vi.mock("@loupe/core", async (importOriginal) => {
@@ -22,9 +36,26 @@ vi.mock("@loupe/core", async (importOriginal) => {
   };
 });
 
+vi.mock("@loupe/harness", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    getHarness: getHarnessMock,
+  };
+});
+
+vi.mock("@loupe/credentials", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    resolveCredentials: resolveCredentialsMock,
+  };
+});
+
 import {
   formatResult,
   publishReviewPullRequest,
+  resolveHarness,
   type RunInput,
 } from "../src/run.js";
 
@@ -135,5 +166,60 @@ describe("publishReviewPullRequest", () => {
     expect(line).toContain("degraded (mode=agentic");
     expect(line).toContain("failedLegs=model-c");
     expect(line).toContain("fallbackLegs=model-a");
+  });
+
+  it("collects custom whip.providers[*].apiKeyEnv keys for both whip and pi harnesses", async () => {
+    const whipConfig = {
+      provider: {
+        name: "primary-gw",
+        baseUrl: "https://gw.example.com/v1",
+        apiKeyEnv: "PRIMARY_GW_KEY",
+      },
+      providers: [
+        {
+          name: "litellm",
+          baseUrl: "https://litellm.example.com/v1",
+          apiKeyEnv: "LITELLM_CUSTOM_KEY",
+          models: ["openai/gpt-5.4"],
+        },
+      ],
+      models: ["zai/glm-5.3"],
+    };
+
+    for (const harnessName of ["whip", "pi"] as const) {
+      resolveCredentialsMock.mockClear();
+      getHarnessMock.mockClear();
+      const { harnessEnv } = await resolveHarness({
+        harnessName,
+        providers: [],
+        whipConfig,
+        logger: silentLogger,
+      });
+      expect(resolveCredentialsMock).toHaveBeenCalledTimes(1);
+      const requestedKeys = resolveCredentialsMock.mock.calls[0]?.[0] as
+        | readonly string[]
+        | undefined;
+      expect(requestedKeys).toEqual(
+        expect.arrayContaining([
+          "INFERENCE_API_KEY",
+          "PRIMARY_GW_KEY",
+          "LITELLM_CUSTOM_KEY",
+        ]),
+      );
+      expect(harnessEnv["LITELLM_CUSTOM_KEY"]).toBe("val_LITELLM_CUSTOM_KEY");
+    }
+
+    // Non-whip/pi harnesses do not request whip provider keys.
+    resolveCredentialsMock.mockClear();
+    await resolveHarness({
+      harnessName: "claude",
+      providers: [],
+      whipConfig,
+      logger: silentLogger,
+    });
+    const claudeKeys = resolveCredentialsMock.mock.calls[0]?.[0] as
+      | readonly string[]
+      | undefined;
+    expect(claudeKeys).not.toContain("LITELLM_CUSTOM_KEY");
   });
 });

@@ -111,6 +111,17 @@ type FakeGitHub = {
   description?: string;
   /** Optional repo files served by `repos.getContent` (e.g. `AGENTS.md`). */
   repoFiles?: Record<string, string>;
+  /** Optional authenticated actor login (defaults to `"bot"`). */
+  selfLogin?: string;
+  /** Optional stale PR reviews to exercise auto-dismissal on clean runs. */
+  staleReviews?: ReadonlyArray<{
+    readonly id: number;
+    readonly state: string;
+    readonly user: { readonly login: string };
+    readonly body: string;
+  }>;
+  /** Optional error thrown on pulls.createReview to simulate a 422 anchor failure. */
+  createReviewError?: Error;
 };
 
 function fakeOctokit(gh: FakeGitHub) {
@@ -177,7 +188,9 @@ function fakeOctokit(gh: FakeGitHub) {
   const api = {
     graphql,
     users: {
-      getAuthenticated: vi.fn(async () => ({ data: { login: "bot" } })),
+      getAuthenticated: vi.fn(async () => ({
+        data: { login: gh.selfLogin ?? "bot" },
+      })),
     },
     pulls: {
       get: vi.fn(async () => {
@@ -221,6 +234,14 @@ function fakeOctokit(gh: FakeGitHub) {
       }),
       listFiles: vi.fn(),
       listReviews: vi.fn(),
+      ...(gh.staleReviews
+        ? {
+            dismissReview: vi.fn(async (params: { review_id: number }) => {
+              calls.push(`dismissReview:${params.review_id}`);
+              return {};
+            }),
+          }
+        : {}),
       listReviewComments: vi.fn(),
       createReview: vi.fn(
         async (_input?: {
@@ -230,6 +251,7 @@ function fakeOctokit(gh: FakeGitHub) {
             body: string;
           }>;
         }) => {
+          if (gh.createReviewError) throw gh.createReviewError;
           calls.push("createReview");
           return {};
         },
@@ -269,6 +291,7 @@ function fakeOctokit(gh: FakeGitHub) {
     },
     paginate: vi.fn(async (method: unknown) => {
       if (method === api.pulls.listFiles) return gh.files ?? prFiles;
+      if (method === api.pulls.listReviews) return gh.staleReviews ?? [];
       if (method === api.issues.listComments) {
         if (gh.listCommentsError) {
           const err = gh.listCommentsError;
@@ -279,7 +302,7 @@ function fakeOctokit(gh: FakeGitHub) {
           ? [
               {
                 id: 1,
-                user: { login: "bot" },
+                user: { login: gh.selfLogin ?? "bot" },
                 body: `### summary\n\n<!-- loupe:summary:code sha=${gh.priorSummarySha} -->`,
               },
             ]
@@ -4565,5 +4588,277 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(sameModelFailComment).toContain(
       "- **Ensemble:** ⚠️ degraded (1 model(s) failed and dropped: gemini-4-neon@low)",
     );
+  });
+
+  it("auto-dismisses stale Loupe REQUEST_CHANGES on clean single-reviewer runReview, and skips when deferSummary, degraded, or 422-demoted blocker applies", async () => {
+    const cleanReview = JSON.stringify({
+      summary: "All blockers resolved.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    });
+    const blockerReview = JSON.stringify({
+      summary: "Found a blocker.",
+      findings: [
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          body: "Unhandled null dereference.",
+        },
+      ],
+      concerns: [],
+      highlights: [],
+    });
+    const staleReviews = [
+      {
+        id: 501,
+        state: "CHANGES_REQUESTED",
+        user: { login: "github-actions[bot]" },
+        body: `<!-- loupe:review:code sha=${SHA_A} -->`,
+      },
+    ];
+
+    // 1. Clean non-degraded standalone runReview dismisses stale Loupe REQUEST_CHANGES.
+    {
+      const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
+        staleReviews,
+        compare: ["svc/a.ts"],
+      });
+      const { harness } = fakeHarness({ agentic: cleanReview });
+      await runReview(request(api, harness, checkout()));
+      expect(api.calls).toContain("dismissReview:501");
+    }
+
+    // 2. deferSummary: true (orchestrated mode) does not double-dismiss in runReview.
+    {
+      const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
+        staleReviews,
+        compare: ["svc/a.ts"],
+      });
+      const { harness } = fakeHarness({ agentic: cleanReview });
+      await runReview(
+        request(api, harness, checkout(), { deferSummary: true }),
+      );
+      expect(api.calls).not.toContain("dismissReview:501");
+    }
+
+    // 3. Degraded run (incremental === "unknown" from compare failure) does not dismiss.
+    {
+      const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
+        priorSummarySha: SHA_A,
+        compare: new Error("compare 500"),
+        staleReviews,
+      });
+      const { harness } = fakeHarness({ agentic: cleanReview });
+      const res = await runReview(request(api, harness, checkout()));
+      expect(res.diagnostics.incremental).toBe("unknown");
+      expect(api.calls).not.toContain("dismissReview:501");
+    }
+
+    // 4. 422-demoted blocker does not dismiss stale Loupe REQUEST_CHANGES.
+    {
+      const err422 = Object.assign(
+        new Error(
+          "Validation Failed: Pull request review thread line could not be resolved",
+        ),
+        { status: 422 },
+      );
+      const api = fakeOctokit({
+        selfLogin: "github-actions[bot]",
+        staleReviews,
+        compare: ["svc/a.ts"],
+        createReviewError: err422,
+      });
+      const { harness } = fakeHarness({
+        agentic: blockerReview,
+        verify: JSON.stringify({
+          verdicts: [{ index: 0, real: true, reason: "verified" }],
+        }),
+      });
+      const res = await runReview(request(api, harness, checkout()));
+      expect(res.demotedBy422).toHaveLength(1);
+      expect(api.calls).not.toContain("dismissReview:501");
+    }
+  });
+
+  it("forwards cacheRetention across primary, ensemble legs, and verify, and forces 'none' when promptCache is false", async () => {
+    const api = fakeOctokit({});
+    const seen: Array<{
+      readonly phase?: string;
+      readonly model?: string;
+      readonly cacheKey?: string;
+      readonly cacheRetention?: string;
+    }> = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        seen.push({
+          phase: ctx.phase,
+          model: ctx.model,
+          cacheKey: ctx.cacheKey,
+          cacheRetention: ctx.cacheRetention,
+        });
+        if (ctx.phase?.startsWith("verify")) return verifyAll(1);
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "Null pointer dereference on line 2.",
+          },
+        ]);
+      },
+    };
+
+    // Case 1: top-level cacheRetention + per-leg override forwarded to primary/ensemble/verify.
+    await produceReview(
+      request(api, harness, checkout(), {
+        cacheRetention: "short",
+        ensembleModels: [
+          { model: "anthropic/claude-opus-4-6", cacheRetention: "long" },
+          { model: "openai/gpt-5.4" },
+        ],
+      }),
+    );
+    const opusPrimary = seen.find(
+      (c) =>
+        c.phase?.startsWith("ensemble:") &&
+        c.model === "anthropic/claude-opus-4-6",
+    );
+    const gptPrimary = seen.find(
+      (c) => c.phase?.startsWith("ensemble:") && c.model === "openai/gpt-5.4",
+    );
+    const verifyCall = seen.find((c) => c.phase?.startsWith("verify"));
+    expect(opusPrimary?.cacheRetention).toBe("long");
+    expect(gptPrimary?.cacheRetention).toBe("short");
+    expect(verifyCall?.cacheRetention).toBe("short");
+
+    // Case 2: promptCache: false forces cacheRetention: "none" and omits cacheKey
+    // even when cacheRetention: "long" is configured on both top-level and leg.
+    seen.length = 0;
+    await produceReview(
+      request(api, harness, checkout(), {
+        promptCache: false,
+        cacheRetention: "long",
+        ensembleModels: [
+          { model: "anthropic/claude-opus-4-6", cacheRetention: "long" },
+          { model: "openai/gpt-5.4", cacheRetention: "short" },
+        ],
+      }),
+    );
+    expect(seen.length).toBeGreaterThanOrEqual(3);
+    for (const call of seen) {
+      expect(call.cacheKey).toBeUndefined();
+      expect(call.cacheRetention).toBe("none");
+    }
+  });
+
+  it("skips minority self-verification in a degraded lone-survivor ensemble and scopes ensemble cacheKey by reasoning", async () => {
+    const api = fakeOctokit({});
+    const reviewWithBlocker = JSON.stringify({
+      summary: "Found a blocker.",
+      findings: [
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          title: "Missing null check",
+          body: "Dereferences value before checking for undefined.",
+        },
+      ],
+      concerns: [],
+      highlights: [],
+    });
+
+    // Case A: degraded lone survivor with req.model unset must NOT invoke
+    // verifyInline with model: undefined or self-promote the minority finding.
+    let verifyCalls = 0;
+    const loneNoModelHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) {
+          verifyCalls += 1;
+          if (!ctx.model) throw new Error("pi requires explicit model");
+          return verifyAll(1);
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          throw new Error("provider outage");
+        }
+        return reviewWithBlocker;
+      },
+    };
+    const degradedUnset = await produceReview(
+      request(api, loneNoModelHarness, checkout(), {
+        model: undefined,
+        ensembleModels: ["anthropic/claude-sonnet-4", "openai/gpt-5.4"],
+      }),
+    );
+    expect(verifyCalls).toBe(0);
+    expect(degradedUnset.inline).toHaveLength(0);
+    expect(degradedUnset.uncertain).toHaveLength(1);
+
+    // Case B: degraded lone survivor whose effectiveModel matches req.model
+    // must NOT self-verify its own minority finding into inline.
+    verifyCalls = 0;
+    const degradedSameModel = await produceReview(
+      request(api, loneNoModelHarness, checkout(), {
+        model: "anthropic/claude-sonnet-4",
+        ensembleModels: ["anthropic/claude-sonnet-4", "openai/gpt-5.4"],
+      }),
+    );
+    expect(verifyCalls).toBe(0);
+    expect(degradedSameModel.inline).toHaveLength(0);
+    expect(degradedSameModel.uncertain).toHaveLength(1);
+
+    // Case C: multi-reasoning legs on the same model/harness get distinct cacheKeys.
+    const seenCacheKeys: string[] = [];
+    const cacheKeyHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (!ctx.phase?.startsWith("verify") && ctx.cacheKey) {
+          seenCacheKeys.push(ctx.cacheKey);
+        }
+        return JSON.stringify({
+          summary: "Clean.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        });
+      },
+    };
+    await produceReview(
+      request(api, cacheKeyHarness, checkout(), {
+        ensembleModels: [
+          { model: "google/gemini-4-neon", reasoning: "low" },
+          { model: "google/gemini-4-neon", reasoning: "high" },
+          { model: "google/gemini-4-neon/low" },
+        ],
+      }),
+    );
+    expect(seenCacheKeys).toHaveLength(3);
+    expect(new Set(seenCacheKeys).size).toBe(3);
+    expect(
+      seenCacheKeys.some((k) =>
+        k.endsWith("/pi/google/gemini-4-neon@reasoning=low"),
+      ),
+    ).toBe(true);
+    expect(
+      seenCacheKeys.some((k) =>
+        k.endsWith("/pi/google/gemini-4-neon@reasoning=high"),
+      ),
+    ).toBe(true);
+    expect(
+      seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/low")),
+    ).toBe(true);
   });
 });
