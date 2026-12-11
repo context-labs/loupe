@@ -189,7 +189,7 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 
 <details><summary>Other notes (n)</summary> off-diff findings with clickable blob links </details>
 
-<details><summary>Run details · k checks</summary> checked callers/absence notes + mode / verification / scope / non-zero filtered counts </details>
+<details><summary>Run details · k checks</summary> checked callers/absence notes + model / mode / verification / scope / non-zero filtered counts / conditional Ensemble degradation row (naming dropped `degradedLegs` and diff-only `fallbackLegs` with `@harness`/`@reasoning` voter qualifiers preserved) / optional runtime metrics </details>
 
 <sub>Commit: [`abc1234`](link)</sub>
 

@@ -207,16 +207,18 @@ export function resolveWhipModelForCli(
 }
 
 /**
- * Maximum length enforced by OpenAI-compatible endpoints for `prompt_cache_key`.
+ * Maximum UTF-8 byte/character length enforced by OpenAI-compatible endpoints
+ * for `prompt_cache_key`.
  */
 export const MAX_PROMPT_CACHE_KEY_LENGTH = 64;
 
 /**
  * Compact a prompt-cache key to at most {@link MAX_PROMPT_CACHE_KEY_LENGTH}
- * characters so strict providers accept it without a rejected retry. Keys
- * already within the limit pass through unchanged; longer keys keep a readable
- * 47-character prefix plus a deterministic 16-hex SHA-256 suffix so sibling
- * shards stay distinct and cross-run prefix caching remains stable.
+ * UTF-8 bytes so strict providers accept it without a rejected retry. Keys
+ * already within the 64-byte budget pass through unchanged; longer keys keep an
+ * up-to-47-byte, Unicode code-point-safe prefix plus a deterministic 16-hex
+ * SHA-256 suffix so sibling shards stay distinct and cross-run prefix caching
+ * remains stable.
  */
 export function normalizePromptCacheKey(cacheKey: string): string {
   if (Buffer.byteLength(cacheKey, "utf8") <= MAX_PROMPT_CACHE_KEY_LENGTH) {

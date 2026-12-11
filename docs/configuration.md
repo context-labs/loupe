@@ -245,7 +245,10 @@ Two scopes:
   conditional `Model` row (primary model + harness or ensemble panel models,
   plus `verifier: <model>` or `verifiers: <m1>, <m2>` when verification ran), the review mode (agentic,
   headless, or fallback), verification status, scope, any non-zero
-  filtered/off-diff counts (zero counters are omitted), and a conditional
+  filtered/off-diff counts (zero counters are omitted), a conditional `Ensemble`
+  row when any ensemble leg failed and was dropped (`degradedLegs`) or fell back
+  to diff-only (`fallbackLegs`) while preserving `@harness`/`@reasoning` voter
+  qualifiers on repeated-model panels, and a conditional
   `Runtime` row (duration plus token/cache usage when reported). In combined
   summaries, passed (clean) reviewers group into one shared collapsed `<details>`
   drawer that renders each reviewer's `Checked` notes and compact metadata line
