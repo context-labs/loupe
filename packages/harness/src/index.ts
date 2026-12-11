@@ -618,13 +618,6 @@ export function runCli(
     });
     let settled = false;
     let onAbort: (() => void) | undefined;
-    let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
-    const clearEscalationTimer = (): void => {
-      if (killEscalationTimer !== undefined) {
-        clearTimeout(killEscalationTimer);
-        killEscalationTimer = undefined;
-      }
-    };
     const cleanup = (): void => {
       clearTimer();
       if (onAbort) {
@@ -644,16 +637,14 @@ export function runCli(
       reject(err);
     };
     const clearTimer = armTimeout(child, cmd, settleReject, detached);
-    child.once("exit", clearEscalationTimer);
     if (ctx.signal) {
       onAbort = () => {
         killProcessTree(child, "SIGTERM", detached);
-        // Escalate to SIGKILL after a short grace window so a child that traps
-        // or ignores SIGTERM cannot survive indefinitely.
-        killEscalationTimer = setTimeout(() => {
+        // Leave the unref'd SIGKILL escalation armed even after the direct child
+        // exits so grandchildren that trap or delay SIGTERM are still terminated.
+        setTimeout(() => {
           killProcessTree(child, "SIGKILL", detached);
-        }, 2_000);
-        killEscalationTimer.unref?.();
+        }, 2_000).unref?.();
         const msg = `${cmd} aborted`;
         emit({ type: "error", error: msg });
         settleReject(new HarnessError(msg, "unknown"));
@@ -861,13 +852,6 @@ export function runWhipStreaming(
       clear: () => {},
     };
     let onAbort: (() => void) | undefined;
-    let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
-    const clearEscalationTimer = (): void => {
-      if (killEscalationTimer !== undefined) {
-        clearTimeout(killEscalationTimer);
-        killEscalationTimer = undefined;
-      }
-    };
     let inFlightSubagents = 0;
     const clearAllTimers = (): void => {
       clearTimer();
@@ -896,16 +880,14 @@ export function runWhipStreaming(
       idleTimeoutMs,
       detached,
     );
-    child.once("exit", clearEscalationTimer);
     if (ctx.signal) {
       onAbort = () => {
         killProcessTree(child, "SIGTERM", detached);
-        // Escalate to SIGKILL after a short grace window so a child that traps
-        // or ignores SIGTERM cannot survive indefinitely.
-        killEscalationTimer = setTimeout(() => {
+        // Leave the unref'd SIGKILL escalation armed even after the direct child
+        // exits so grandchildren that trap or delay SIGTERM are still terminated.
+        setTimeout(() => {
           killProcessTree(child, "SIGKILL", detached);
-        }, 2_000);
-        killEscalationTimer.unref?.();
+        }, 2_000).unref?.();
         const msg = "whip aborted";
         emit({ type: "error", error: msg });
         settleReject(new HarnessError(msg, "unknown"));
