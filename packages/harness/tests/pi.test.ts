@@ -6617,5 +6617,236 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         toolCalls: 0,
       });
     });
+
+    it("recovers once via cache-safe wrap-up when an agentic inspection turn returns empty text", async () => {
+      const workdir = makeTempDir("loupe-pi-empty-recover-");
+      writeFileSync(join(workdir, "app.ts"), "export const x = 1;\n");
+
+      let turn = 0;
+      const seenToolChoices: Array<string | undefined> = [];
+      const seenUserPrompts: string[] = [];
+      const streamFn: StreamFn = (model, context, streamOptions) => {
+        turn += 1;
+        seenToolChoices.push(
+          typeof streamOptions?.toolChoice === "string"
+            ? streamOptions.toolChoice
+            : undefined,
+        );
+        const lastMsg = context.messages[context.messages.length - 1];
+        if (lastMsg?.role === "user" && typeof lastMsg.content === "string") {
+          seenUserPrompts.push(lastMsg.content);
+        }
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "c1",
+                    name: "read_file",
+                    arguments: { path: "app.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          if (turn === 2) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "thinking", thinking: "pondering with no output" }],
+                "stop",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "text",
+                  text: '{"summary":"recovered","findings":[],"concerns":[]}',
+                },
+              ],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const logger = makeLogger();
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 8,
+          reasoning: "high",
+          logger,
+        }),
+      );
+      expect(out).toBe('{"summary":"recovered","findings":[],"concerns":[]}');
+      expect(turn).toBe(3);
+      // Cache-safe recovery keeps toolChoice unset on Stage 1.
+      expect(seenToolChoices).toEqual([undefined, undefined, undefined]);
+      expect(
+        seenUserPrompts.some((p) =>
+          p.includes("contained no final output text"),
+        ),
+      ).toBe(true);
+      expect(logger.warn).toHaveBeenCalledWith(
+        "agentic turn produced empty text; entering cache-safe recovery wrap-up",
+        expect.objectContaining({ turnCount: 2, maxTurns: 8 }),
+      );
+    });
+
+    it("fails loudly after one empty-text recovery turn without claiming maxTurns when turns remain", async () => {
+      const workdir = makeTempDir("loupe-pi-empty-recover-fail-");
+      let turn = 0;
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "thinking", thinking: "still no text" }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({ streamFn }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 6,
+          }),
+        ),
+      ).rejects.toThrow(/without producing assistant text/);
+      // Exactly 1 initial turn + 1 bounded recovery turn.
+      expect(turn).toBe(2);
+    });
+
+    it("promotes empty-text recovery once to hard toolChoice=none if the recovery turn emits a tool call", async () => {
+      const workdir = makeTempDir("loupe-pi-empty-recover-hard-");
+      writeFileSync(join(workdir, "app.ts"), "export const x = 1;\n");
+
+      let turn = 0;
+      const seenToolChoices: Array<string | undefined> = [];
+      const streamFn: StreamFn = (model, _context, streamOptions) => {
+        turn += 1;
+        seenToolChoices.push(
+          typeof streamOptions?.toolChoice === "string"
+            ? streamOptions.toolChoice
+            : undefined,
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "thinking", thinking: "empty turn" }],
+                "stop",
+              ),
+            );
+            return;
+          }
+          if (turn === 2) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "blocked-1",
+                    name: "read_file",
+                    arguments: { path: "app.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"hard-ok","findings":[]}' }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 6,
+        }),
+      );
+      expect(out).toBe('{"summary":"hard-ok","findings":[]}');
+      expect(turn).toBe(3);
+      expect(seenToolChoices).toEqual([undefined, undefined, "none"]);
+    });
+
+    it("compacts prompt cache keys longer than 64 characters before passing sessionId", async () => {
+      const workdir = makeTempDir("loupe-pi-cache-key-64-");
+      const seenSessionIds: Array<string | undefined> = [];
+      const streamFn: StreamFn = (model, _context, streamOptions) => {
+        seenSessionIds.push(streamOptions?.sessionId);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const longKeyA =
+        "loupe/acme/monorepo/code/verify/minority/pi/gpt-5.6-luna:verify:0";
+      const longKeyB =
+        "loupe/acme/monorepo/code/verify/minority/pi/gpt-5.6-luna:verify:1";
+      expect(longKeyA.length).toBeGreaterThan(64);
+
+      const harness = piHarness({ streamFn });
+      await harness.review(
+        makeHarnessContext(workdir, { agentic: false, cacheKey: longKeyA }),
+      );
+      await harness.review(
+        makeHarnessContext(workdir, { agentic: false, cacheKey: longKeyB }),
+      );
+      await harness.review(
+        makeHarnessContext(workdir, { agentic: false, cacheKey: longKeyA }),
+      );
+
+      expect(seenSessionIds).toHaveLength(3);
+      expect(seenSessionIds[0]?.length).toBe(64);
+      expect(seenSessionIds[1]?.length).toBe(64);
+      expect(seenSessionIds[0]).not.toBe(seenSessionIds[1]);
+      expect(seenSessionIds[2]).toBe(seenSessionIds[0]);
+    });
   });
 });

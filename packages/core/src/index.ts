@@ -2581,6 +2581,7 @@ async function produceReviewCore(input: {
       review: ReviewOutput;
       dropped: Note[];
       resolvedModel: string | undefined;
+      ranFallback: boolean;
     }> => {
       const { model } = leg;
       const legPrompts = promptsForLeg(leg);
@@ -2791,7 +2792,6 @@ async function produceReviewCore(input: {
         parsed = parseReviewOutput(fallbackRaw);
         ranAgentic = false;
         ranFallback = true;
-        counts.mode = "fallback";
       }
       const actualModel = ranFallback
         ? (resolvedFallbackModel ?? model)
@@ -2849,6 +2849,7 @@ async function produceReviewCore(input: {
         review: stampedReview,
         dropped: stampedDropped,
         resolvedModel: actualModel,
+        ranFallback,
       };
     };
 
@@ -2906,6 +2907,7 @@ async function produceReviewCore(input: {
     // a fully-successful one; populated per leg below. Surfaced on the summary as
     // a degraded-run note so a lost leg never reads as silence.
     let failedLegs: string[] = [];
+    let fallbackLegs: string[] = [];
     type SurvivingLeg = ResolvedLeg & {
       readonly model: string;
       readonly effectiveModel: string;
@@ -2929,11 +2931,14 @@ async function produceReviewCore(input: {
         ensembleLegs.map((leg) => produceOne(leg, "ensemble")),
       );
       const runs: {
+        legIndex: number;
         leg: SurvivingLeg;
         inline: Finding[];
         review: ReviewOutput;
         dropped: Note[];
+        ranFallback: boolean;
       }[] = [];
+      const failedLegIndices: number[] = [];
       settled.forEach((result, i) => {
         const leg = ensembleLegs[i];
         if (!leg) return;
@@ -2944,23 +2949,40 @@ async function produceReviewCore(input: {
           };
           survivingLegByConfig.set(leg, surviving);
           runs.push({
+            legIndex: i,
             leg: surviving,
             inline: result.value.inline,
             review: result.value.review,
             dropped: result.value.dropped,
+            ranFallback: result.value.ranFallback,
           });
           return;
         }
-        failedLegs.push(leg.model);
+        failedLegIndices.push(i);
         logger.warn("Ensemble leg failed; degrading to remaining models", {
           model: leg.model,
           harness: leg.harness.name,
+          reasoning: leg.reasoning,
           error:
             result.reason instanceof Error
               ? result.reason.message
               : String(result.reason),
         });
       });
+      // Keep the majority threshold and voter disambiguation relative to the
+      // full configured panel so both failed and fallback legs keep their
+      // @harness/@reasoning qualifiers on repeated-model panels.
+      const resolvedPanelMembers = ensembleLegs.map((l) => ({
+        model: survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
+        harness: l.harness.name,
+        reasoning: l.reasoning,
+      }));
+      ensemblePanelVoterIds = resolveEnsembleVoterIds(resolvedPanelMembers);
+      for (const idx of failedLegIndices) {
+        const leg = ensembleLegs[idx];
+        if (!leg) continue;
+        failedLegs.push(ensemblePanelVoterIds[idx] ?? leg.model);
+      }
       // Borrow the review narrative (summary) from the first surviving leg, not
       // the first configured leg: the first leg may be one that failed.
       // If no leg survived, let the reviewer-level failure path post the warning
@@ -2977,16 +2999,16 @@ async function produceReviewCore(input: {
         checked: mergeHighlights(runs.map((r) => r.review.checked ?? [])),
       };
       dropped = dedupeNotes(runs.map((r) => r.dropped));
-      // Keep the majority threshold relative to the full configured panel of
-      // distinct voters, not surviving legs or duplicate entries: a lone
-      // survivor or identical duplicate stays below quorum and lands in
-      // uncertain rather than falsely claiming majority consensus.
-      const resolvedPanelMembers = ensembleLegs.map((l) => ({
-        model: survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
-        harness: l.harness.name,
-        reasoning: l.reasoning,
-      }));
-      ensemblePanelVoterIds = resolveEnsembleVoterIds(resolvedPanelMembers);
+      fallbackLegs = runs
+        .filter((r) => r.ranFallback)
+        .map(
+          (r) => ensemblePanelVoterIds?.[r.legIndex] ?? r.leg.effectiveModel,
+        );
+      counts.mode = !agentic
+        ? "headless"
+        : fallbackLegs.length === runs.length
+          ? "fallback"
+          : "agentic";
       const merged = mergeEnsemble(
         runs.map((r) => ({
           model: r.leg.effectiveModel,
@@ -3005,6 +3027,7 @@ async function produceReviewCore(input: {
         confirmed: inline.length,
         uncertain: uncertain.length,
         degradedLegs: failedLegs,
+        fallbackLegs,
       });
     } else {
       const one = await produceOne({
@@ -3015,6 +3038,11 @@ async function produceReviewCore(input: {
         maxTurns: req.maxTurns,
       });
       singleResolvedModel = one.resolvedModel ?? req.model;
+      counts.mode = one.ranFallback
+        ? "fallback"
+        : agentic
+          ? "agentic"
+          : "headless";
       review = one.review;
       dropped = one.dropped;
       inline = one.inline;
@@ -3626,6 +3654,7 @@ async function produceReviewCore(input: {
       cappedDropped: 0,
       salvagedFindings: counts.salvagedFindings,
       degradedLegs: failedLegs,
+      ...(fallbackLegs.length > 0 ? { fallbackLegs } : {}),
       durationMs,
       harness: req.harness.name,
       ...(resolvedSingleModel ? { model: resolvedSingleModel } : {}),

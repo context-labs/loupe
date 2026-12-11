@@ -39,6 +39,7 @@ import {
   formatModelList,
   formatProofBlock,
   getLastReviewed,
+  isDegraded,
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
@@ -5343,6 +5344,43 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     );
     expect(cleanSection).not.toContain("verifier:");
     expect(cleanSection).not.toContain("litellm:");
+
+    // Standalone diagnostics with both failed and fallback ensemble legs
+    const fallbackDiag = {
+      ...diag,
+      degradedLegs: ["litellm:claude-sonnet-4"],
+      fallbackLegs: ["inference:moonshotai/kimi-k3.1-pro"],
+    };
+    expect(isDegraded(fallbackDiag)).toBe(true);
+    expect(
+      isDegraded({
+        ...diag,
+        degradedLegs: [],
+        fallbackLegs: ["inference:moonshotai/kimi-k3.1-pro"],
+      }),
+    ).toBe(true);
+    const withFallback = await postReview(
+      mockOctokit as never,
+      ref,
+      {
+        summary: "Found one issue.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 2,
+        diagnostics: fallbackDiag,
+      },
+    );
+    expect(withFallback).toContain(
+      "- **Ensemble:** ⚠️ degraded (1 model(s) failed and dropped: claude-sonnet-4; 1 model(s) fell back to diff-only: kimi-k3.1-pro)",
+    );
     const parsedCleanRow = parseSummaryRow(cleanSection);
     expect(parsedCleanRow?.model).toBe("gemini-4-neon");
     expect(parsedCleanRow?.verifyModel).toBeUndefined();
@@ -6712,6 +6750,49 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     const outsideCode = escapeBody.replace(/`[^`\n]+`/g, "");
     expect(outsideCode.match(/<details\b/gi)?.length).toBe(
       outsideCode.match(/<\/details>/gi)?.length,
+    );
+  });
+
+  it("preserves voter disambiguation suffixes on degraded and fallback ensemble legs", async () => {
+    const api = octokit();
+    const diagBase = {
+      mode: "agentic" as const,
+      verify: "passed" as const,
+      incremental: "full" as const,
+      malformedDropped: { findings: 0, concerns: 0 },
+      outOfScopeDropped: 0,
+      profileDropped: 0,
+      verifyDropped: 0,
+      dismissedDropped: 0,
+      crossReviewerDropped: 0,
+      offDiff: 0,
+      cappedDropped: 0,
+      salvagedFindings: 0,
+      degradedLegs: [],
+    };
+    const body = await postReview(
+      api as never,
+      ref,
+      { summary: "Checked.", findings: [], concerns: [], highlights: [] },
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        diagnostics: {
+          ...diagBase,
+          degradedLegs: [
+            "litellm:gemini-4-neon@whip",
+            "litellm:gemini-4-neon@whip",
+          ],
+          fallbackLegs: ["google/gemini-4-neon@pi:high"],
+        },
+      },
+    );
+    expect(body).toContain(
+      "- **Ensemble:** ⚠️ degraded (2 model(s) failed and dropped: gemini-4-neon@whip, gemini-4-neon@whip; 1 model(s) fell back to diff-only: gemini-4-neon@pi:high)",
     );
   });
 });

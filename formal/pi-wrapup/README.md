@@ -7,6 +7,7 @@ Models the two-stage wrap-up state machine in `piHarness` (`maxTurns >= 2`). Sta
 - `NoToolExecutionInWrapUp` ensures zero tool calls execute during Stage 1 or Stage 2 wrap-up.
 - `SoftWrapUpPreservesCache` ensures Stage 1 preserves cache-sensitive request parameters by default (when no explicit `wrapUpReasoning` override is set).
 - `HardWrapUpAtMostOnce` bounds Stage 2 fallback execution to at most one turn.
+- `EmptyTextRecoveryAtMostOnce` bounds cache-safe empty-text recovery during inspection to at most one nudge before entering wrap-up.
 - `BoundedTurns` guarantees the session never exceeds `MaxTurns + 1` total turns.
 - `TerminalConsistency` ensures `done` and `failed` phases always match valid terminal outcomes.
 
@@ -15,6 +16,7 @@ Models the two-stage wrap-up state machine in `piHarness` (`maxTurns >= 2`). Sta
 | Model | `packages/harness/src/pi.ts` |
 | --- | --- |
 | `InspectToolTurn`, `InspectTruncatedToolTurn` -> `soft_wrapup` | `prepareNextTurnWithContext` sets `inWrapUpTurn = true` at `turnCount >= maxTurns - 1` |
+| `InspectEmptyTextRecover` -> `soft_wrapup` | `finishTurn` sets `pendingEmptyTextRecovery = true` and `usedEmptyTextRecovery = true` on an agentic `stop` turn with empty text and zero tool calls; `prepareNextTurnWithContext` enters `inWrapUpTurn = true` with `EMPTY_TEXT_RECOVERY_PROMPT` |
 | `SoftWrapUpPreservesCache` | `wrapUpThinkingLevel` preserves `level` by default; `effectiveOptions` omits `toolChoice` when `!inHardWrapUpTurn` |
 | `SoftWrapUpToolOnlyPromote` | `beforeToolCall` blocks valid tools without `terminate: true` (`prepareToolCall` rejects unknown/invalid-arg calls before execution); `finishTurn` sets `promoteToHardWrapUp = true` and returns `{ action: "continue" }` |
 | `HardWrapUpSuccess`, `HardWrapUpStubbornTool` | `prepareNextTurnWithContext` flips `inHardWrapUpTurn = true`; `effectiveOptions` sets `toolChoice: "none"`; `finishTurn` always ends |
@@ -27,4 +29,5 @@ everystate -deadlock -config SpecFixed.cfg Spec.tla                      # exit 
 everystate -deadlock -config SpecBrokenCacheBust.cfg Spec.tla            # exit 12
 everystate -deadlock -config SpecBrokenNoHardCap.cfg Spec.tla            # exit 12
 everystate -deadlock -config SpecBrokenExecutesToolOnWrapUp.cfg Spec.tla # exit 12
+everystate -deadlock -config SpecBrokenNoEmptyRecoveryCap.cfg Spec.tla   # exit 12
 ```

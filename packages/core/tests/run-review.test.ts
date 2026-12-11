@@ -4195,4 +4195,155 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       expect(api.pulls.createReview).not.toHaveBeenCalled();
     }
   });
+
+  it("attributes partial and full ensemble fallbacks cleanly without mislabeling surviving agentic legs", async () => {
+    const api = fakeOctokit({});
+    const reviewA = reviewJson([
+      { path: "svc/a.ts", line: 2, severity: "warning", body: "Issue A" },
+    ]);
+    const reviewB = reviewJson([
+      { path: "svc/a.ts", line: 2, severity: "warning", body: "Issue A" },
+    ]);
+
+    // Case 1: model-a returns empty output in agentic mode and recovers via
+    // headless fallback; model-b completes full agentic inspection.
+    const partialHarness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) return verifyAll(1);
+        if (ctx.model === "model-a") {
+          return ctx.agentic ? "" : reviewA;
+        }
+        return reviewB;
+      },
+    };
+    const partial = await runReview(
+      request(api, partialHarness, checkout(), {
+        ensembleModels: ["model-a", "model-b"],
+      }),
+    );
+    expect(partial.diagnostics.mode).toBe("agentic");
+    expect(partial.diagnostics.degradedLegs).toEqual([]);
+    expect(partial.diagnostics.fallbackLegs).toEqual(["model-a"]);
+    expect(isDegraded(partial.diagnostics)).toBe(true);
+    const partialComment = String(
+      api.issues.createComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(partialComment).toContain("⚠️ degraded");
+    expect(partialComment).toContain("- **Mode:** agentic");
+    expect(partialComment).toContain(
+      "- **Ensemble:** ⚠️ degraded (1 model(s) fell back to diff-only: model-a)",
+    );
+
+    // Case 2: every surviving leg falls back -> mode is "fallback" and both are named.
+    const allFallbackHarness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) return verifyAll(1);
+        return ctx.agentic ? "" : reviewA;
+      },
+    };
+    const allFallback = await runReview(
+      request(api, allFallbackHarness, checkout(), {
+        ensembleModels: ["model-a", "model-b"],
+      }),
+    );
+    expect(allFallback.diagnostics.mode).toBe("fallback");
+    expect(allFallback.diagnostics.degradedLegs).toEqual([]);
+    expect(allFallback.diagnostics.fallbackLegs).toEqual([
+      "model-a",
+      "model-b",
+    ]);
+    expect(isDegraded(allFallback.diagnostics)).toBe(true);
+
+    // Case 3: one leg fails completely, one falls back, one runs agentic.
+    const mixedHarness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) return verifyAll(1);
+        if (ctx.model === "model-c") throw new Error("model-c died");
+        if (ctx.model === "model-a") return ctx.agentic ? "" : reviewA;
+        return reviewB;
+      },
+    };
+    const mixed = await runReview(
+      request(api, mixedHarness, checkout(), {
+        ensembleModels: ["model-a", "model-b", "model-c"],
+      }),
+    );
+    expect(mixed.diagnostics.mode).toBe("agentic");
+    expect(mixed.diagnostics.degradedLegs).toEqual(["model-c"]);
+    expect(mixed.diagnostics.fallbackLegs).toEqual(["model-a"]);
+    const mixedComment = String(
+      api.issues.createComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(mixedComment).toContain(
+      "- **Ensemble:** ⚠️ degraded (1 model(s) failed and dropped: model-c; 1 model(s) fell back to diff-only: model-a)",
+    );
+
+    // Case 4: repeated-model heterogeneous panel preserves @reasoning/@harness voter ids.
+    const sameModelHarness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) return verifyAll(1);
+        if (ctx.reasoning === "low") return ctx.agentic ? "" : reviewA;
+        return reviewB;
+      },
+    };
+    const sameModel = await runReview(
+      request(api, sameModelHarness, checkout(), {
+        ensembleModels: [
+          { model: "google/gemini-4-neon", reasoning: "high" },
+          { model: "google/gemini-4-neon", reasoning: "low" },
+        ],
+      }),
+    );
+    expect(sameModel.diagnostics.mode).toBe("agentic");
+    expect(sameModel.diagnostics.fallbackLegs).toEqual([
+      "google/gemini-4-neon@low",
+    ]);
+    const sameModelComment = String(
+      api.issues.createComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(sameModelComment).toContain(
+      "- **Ensemble:** ⚠️ degraded (1 model(s) fell back to diff-only: gemini-4-neon@low)",
+    );
+
+    // Case 5: failed leg on a repeated-model panel also keeps its voter suffix.
+    const sameModelFailHarness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) return verifyAll(1);
+        if (ctx.reasoning === "low") throw new Error("low leg failed");
+        return reviewB;
+      },
+    };
+    const sameModelFail = await runReview(
+      request(api, sameModelFailHarness, checkout(), {
+        ensembleModels: [
+          { model: "google/gemini-4-neon", reasoning: "high" },
+          { model: "google/gemini-4-neon", reasoning: "low" },
+        ],
+      }),
+    );
+    expect(sameModelFail.diagnostics.degradedLegs).toEqual([
+      "google/gemini-4-neon@low",
+    ]);
+    const sameModelFailComment = String(
+      api.issues.createComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(sameModelFailComment).toContain(
+      "- **Ensemble:** ⚠️ degraded (1 model(s) failed and dropped: gemini-4-neon@low)",
+    );
+  });
 });

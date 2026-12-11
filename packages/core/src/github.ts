@@ -16,6 +16,7 @@ import {
   formatModelDisplay,
   formatModelList,
   normalizeModelId,
+  splitModelVoterSuffix,
 } from "./ensemble";
 export { formatModelDisplay, formatModelList } from "./ensemble";
 import { safelistEnv } from "./env";
@@ -2661,6 +2662,12 @@ export type ReviewDiagnostics = {
    * otherwise, so the summary can flag the review as degraded.
    */
   readonly degradedLegs: readonly string[];
+  /**
+   * Surviving ensemble models whose agentic run failed and fell back to a
+   * one-shot diff-only pass. Omitted or empty when all surviving legs stayed
+   * in their configured mode.
+   */
+  readonly fallbackLegs?: readonly string[];
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
   readonly durationMs?: number;
   /** Primary model id for single-model reviews. */
@@ -2742,7 +2749,8 @@ export function isDegraded(d: ReviewDiagnostics): boolean {
     d.incremental === "unknown" ||
     d.malformedDropped.findings + d.malformedDropped.concerns > 0 ||
     d.salvagedFindings > 0 ||
-    d.degradedLegs.length > 0
+    d.degradedLegs.length > 0 ||
+    (d.fallbackLegs?.length ?? 0) > 0
   );
 }
 
@@ -2842,11 +2850,23 @@ function renderDiagnostics(
       }`,
     );
   }
-  // Only surface an ensemble row when a leg was actually lost.
+  // Surface an ensemble row when any leg failed or fell back to diff-only.
+  const ensembleDegradedParts: string[] = [];
   if (d.degradedLegs.length > 0) {
-    const cleanDegraded = formatModelList(d.degradedLegs);
+    const cleanDegraded = formatEnsembleLegIds(d.degradedLegs);
+    ensembleDegradedParts.push(
+      `${d.degradedLegs.length} model(s) failed and dropped: ${cleanDegraded.join(", ")}`,
+    );
+  }
+  if (d.fallbackLegs && d.fallbackLegs.length > 0) {
+    const cleanFallback = formatEnsembleLegIds(d.fallbackLegs);
+    ensembleDegradedParts.push(
+      `${d.fallbackLegs.length} model(s) fell back to diff-only: ${cleanFallback.join(", ")}`,
+    );
+  }
+  if (ensembleDegradedParts.length > 0) {
     rows.push(
-      `- **Ensemble:** ⚠️ degraded (${d.degradedLegs.length} model(s) failed and dropped: ${cleanDegraded.join(", ")})`,
+      `- **Ensemble:** ⚠️ degraded (${ensembleDegradedParts.join("; ")})`,
     );
   }
   const metrics = formatRunMetrics(d);
@@ -2865,6 +2885,18 @@ function renderDiagnostics(
       ? `Run details · ${checked.length} check${checked.length === 1 ? "" : "s"}`
       : "Run details";
   return `<details><summary>${label}</summary>\n\n${sections.join("\n\n")}\n\n</details>`;
+}
+
+function formatEnsembleLegIds(ids: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of ids) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const { suffix } = splitModelVoterSuffix(trimmed);
+    const display = formatModelDisplay(trimmed) || trimmed;
+    out.push(`${display}${suffix}`);
+  }
+  return out;
 }
 
 function renderCheckedDetails(checked: readonly string[]): string {

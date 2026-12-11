@@ -22,7 +22,11 @@ vi.mock("@loupe/core", async (importOriginal) => {
   };
 });
 
-import { publishReviewPullRequest, type RunInput } from "../src/run.js";
+import {
+  formatResult,
+  publishReviewPullRequest,
+  type RunInput,
+} from "../src/run.js";
 
 const silentLogger: Logger = {
   debug: () => {},
@@ -100,5 +104,36 @@ describe("publishReviewPullRequest", () => {
       | undefined;
     expect(opts?.gitToken).toBe("ghs_test_shallow_fetch_token");
     expect("gitToken" in produced).toBe(false);
+  });
+
+  it("includes ensemble failedLegs and fallbackLegs in formatResult degraded summary", () => {
+    const line = formatResult({
+      inlineCount: 1,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: "ok",
+      inline: [],
+      overflow: [],
+      dropped: [],
+      diagnostics: {
+        mode: "agentic",
+        verify: "passed",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+        outOfScopeDropped: 0,
+        profileDropped: 0,
+        verifyDropped: 0,
+        dismissedDropped: 0,
+        crossReviewerDropped: 0,
+        offDiff: 0,
+        cappedDropped: 0,
+        salvagedFindings: 0,
+        degradedLegs: ["model-c"],
+        fallbackLegs: ["model-a"],
+      },
+    });
+    expect(line).toContain("degraded (mode=agentic");
+    expect(line).toContain("failedLegs=model-c");
+    expect(line).toContain("fallbackLegs=model-a");
   });
 });

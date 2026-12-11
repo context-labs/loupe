@@ -23,7 +23,9 @@ if (args[0] === "--version") {
   process.stdin.on("end", () => {
     const emit = (event) => writeSync(1, JSON.stringify(event) + "\n");
     const done = () => emit({ type: "done", text: "review" });
-    const cacheKey = args.includes("-cache-key");
+    const cacheKeyIdx = args.indexOf("-cache-key");
+    const cacheKey = cacheKeyIdx !== -1;
+    const cacheKeyVal = cacheKey ? args[cacheKeyIdx + 1] ?? "" : "";
     const mode = process.env.FAKE_WHIP_MODE;
     appendFileSync("spawns.ndjson", JSON.stringify(args) + "\n");
     if (mode === "system-file-missing" && args.includes("-system-file")) {
@@ -32,8 +34,17 @@ if (args[0] === "--version") {
     } else if (mode === "cache-key-missing" && cacheKey) {
       writeSync(2, "flag provided but not defined: -cache-key\n");
       process.exitCode = 2;
+    } else if (mode === "max-cache-key-64" && cacheKey && cacheKeyVal.length > 64) {
+      emit({ type: "error", error: "400 Bad Request: prompt_cache_key exceeds maximum length of 64" });
+    } else if (mode === "reject-secret" && cacheKey) {
+      emit({ type: "error", error: "400 Unrecognized request argument: prompt_cache_key for token sk-super-secret-123456" });
     } else if (mode === "reject" && cacheKey) {
       emit({ type: "error", error: "400 Unrecognized request argument: prompt_cache_key" });
+    } else if (mode === "empty-reply") {
+      emit({ type: "tool_start", name: "bash", args: { cmd: "git status" } });
+      emit({ type: "tool_end", name: "bash", result: "clean" });
+      emit({ type: "reasoning", delta: "reasoning without visible text" });
+      emit({ type: "done", text: "" });
     } else if (cacheKey && mkdirSync("first-keyed-run", { recursive: true })) {
       if (mode === "accept") {
         let started = false;
@@ -133,6 +144,9 @@ describe("whip capability cache", () => {
     ]);
     expect(warn).toHaveBeenCalledExactlyOnceWith(
       expect.stringContaining("prompt cache key rejected"),
+      expect.objectContaining({
+        error: expect.stringContaining("prompt_cache_key"),
+      }),
     );
   });
 
@@ -330,5 +344,57 @@ describe("whip capability cache", () => {
       true,
       true,
     ]);
+  });
+
+  it("compacts >64-char cache keys so 64-char strict providers succeed on the first try", async () => {
+    const { review, spawns, warn } = setup("max-cache-key-64");
+    const longKey =
+      "loupe/acme/monorepo/code/verify/minority/whip/gpt-5.6-luna:verify:0";
+    expect(longKey.length).toBeGreaterThan(64);
+
+    expect(await review({ cacheKey: longKey })).toBe("review");
+    expect(spawns()).toHaveLength(1);
+    const args = spawns()[0]!;
+    const keyIdx = args.indexOf("-cache-key");
+    expect(keyIdx).toBeGreaterThan(-1);
+    expect(args[keyIdx + 1]?.length).toBe(64);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("redacts secrets (including WHIP_* custom apiKeyEnv) in the logged error when a provider rejects prompt_cache_key", async () => {
+    const { review, warn } = setup("reject-secret");
+    const whipConfig: WhipConfig = {
+      provider: {
+        name: "custom",
+        baseUrl: "https://custom.example/v1",
+        apiKeyEnv: "WHIP_PROVIDER_AUTH",
+      },
+      models: ["test-model"],
+    };
+    vi.stubEnv("WHIP_PROVIDER_AUTH", "sk-super-secret-123456");
+    expect(
+      await review({
+        whipConfig,
+        env: {
+          FAKE_WHIP_MODE: "reject-secret",
+        },
+      }),
+    ).toBe("review");
+    expect(warn).toHaveBeenCalledTimes(1);
+    const [, fields] = warn.mock.calls[0] as [string, { error?: string }];
+    expect(fields?.error).toContain("prompt_cache_key");
+    expect(fields?.error).not.toContain("sk-super-secret-123456");
+    expect(fields?.error).toContain("[REDACTED]");
+  });
+
+  it("warns with reasoning and tool diagnostics when whip exits 0 with an empty reply", async () => {
+    const { review, warn } = setup("empty-reply");
+    expect(await review()).toBe("");
+    expect(warn).toHaveBeenCalledWith("whip exited 0 with empty reply", {
+      thinkingChars: "reasoning without visible text".length,
+      toolCalls: 1,
+      textChars: 0,
+      sawDone: true,
+    });
   });
 });
