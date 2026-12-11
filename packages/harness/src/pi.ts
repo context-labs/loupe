@@ -14,6 +14,7 @@ import {
   createAssistantMessageEventStream,
   createProvider,
   envApiKeyAuth,
+  getSupportedThinkingLevels,
   isRetryableAssistantError,
   normalizeContext,
   type Api,
@@ -114,11 +115,16 @@ const DEFAULT_MAX_TOTAL_RETRIES = 6;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
 
+const DEFAULT_CUSTOM_MAX_TOKENS = 32_768;
+
 const WRAP_UP_PROMPT =
   "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered.";
 
 const EMPTY_TEXT_RECOVERY_PROMPT =
   "Your previous response contained no final output text. Do not call any more tools. Synthesize and return your complete final answer now.";
+
+const LENGTH_RECOVERY_PROMPT =
+  "Your previous response was cut off at the output token limit. Without calling any tools, provide a concise, complete final response in the exact format originally requested.";
 
 const PROVIDER_ALIASES: Record<string, string> = {
   gemini: "google",
@@ -406,7 +412,10 @@ function buildCustomModel(
   // `developer` system role unless explicitly opted in. Leave
   // `supportsReasoningEffort` unset so pi-ai's URL detector still suppresses
   // `reasoning_effort` on endpoints that reject it (xAI, Moonshot, Together,
-  // etc.) while enabling it on generic proxies.
+  // etc.) while enabling it on generic proxies. Keep `cacheControlFormat` and
+  // `sendSessionAffinityHeaders` opt-in because strict OpenAI-compatible
+  // proxies can reject Anthropic `cache_control` blocks or extra custom headers
+  // (such as `session_id`) with HTTP 400 or CORS errors.
   const defaultCompat: WhipProviderCompat = isOpenAiDirectBaseUrl(
     provider.baseUrl,
   )
@@ -430,7 +439,7 @@ function buildCustomModel(
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: positiveInt(provider.contextWindow) ?? 128_000,
-    maxTokens: positiveInt(provider.maxTokens) ?? 16_384,
+    maxTokens: positiveInt(provider.maxTokens) ?? DEFAULT_CUSTOM_MAX_TOKENS,
     ...(Object.keys(compat).length > 0 ? { compat } : {}),
   };
 }
@@ -503,7 +512,7 @@ function resolveBuiltinModel(
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 128_000,
-      maxTokens: 16_384,
+      maxTokens: DEFAULT_CUSTOM_MAX_TOKENS,
     },
     apiKey: resolveProviderApiKey(providerId, ctxEnv),
   };
@@ -1160,6 +1169,46 @@ export function isCompleteJsonObjectText(text: string): boolean {
   }
 }
 
+const THINKING_LEVEL_ORDER: readonly ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/**
+ * Compute the thinking level for a bounded length-recovery turn. Never raises
+ * reasoning above `baseLevel`, and lowers `medium`/`high`/`xhigh`/`max` down to
+ * at most `"low"` (walking downward through supported levels so models lacking
+ * `"low"` fall down to `"minimal"` or `"off"` instead of clamping upward).
+ */
+export function lengthRecoveryThinkingLevel(
+  model: Model<Api>,
+  baseLevel: ThinkingLevel,
+): ThinkingLevel {
+  const baseIdx = THINKING_LEVEL_ORDER.indexOf(baseLevel);
+  const lowIdx = THINKING_LEVEL_ORDER.indexOf("low");
+  if (baseIdx !== -1 && baseIdx <= lowIdx) return baseLevel;
+  const supported = getSupportedThinkingLevels(model);
+  for (let i = lowIdx; i >= 0; i--) {
+    const candidate = THINKING_LEVEL_ORDER[i];
+    if (candidate && supported.includes(candidate)) {
+      return candidate;
+    }
+  }
+  const upperIdx = baseIdx === -1 ? THINKING_LEVEL_ORDER.length - 1 : baseIdx;
+  for (let i = lowIdx + 1; i <= upperIdx; i++) {
+    const candidate = THINKING_LEVEL_ORDER[i];
+    if (candidate && supported.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return baseLevel;
+}
+
 /**
  * Thinking level for wrap-up turns. Preserves the run's thinking level by
  * default so provider KV prompt caches stay warm across the final synthesis
@@ -1493,6 +1542,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         const baseLevel: ThinkingLevel = ctx.reasoning
           ? clampThinkingLevel(model, ctx.reasoning)
           : "off";
+        if (inLengthRecoveryTurn) {
+          return lengthRecoveryThinkingLevel(model, baseLevel);
+        }
         if (!inWrapUpTurn) return baseLevel;
         return clampThinkingLevel(
           model,
@@ -1617,6 +1669,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let usedEmptyTextRecovery = false;
       let inEmptyTextRecoveryWrapUp = false;
       let emptyTextRecoveryFailed = false;
+      let pendingLengthRecovery: "empty" | "partial" | undefined;
+      let usedLengthRecovery = false;
+      let inLengthRecoveryTurn = false;
+      let lengthRecoveryFailed = false;
       let maxTurnsExceeded = false;
       const initialThinkingLevel = getActiveThinkingLevel(primary.model);
       let totalRetriesUsed = 0;
@@ -1976,6 +2032,30 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           }
         },
         prepareNextTurnWithContext: () => {
+          if (pendingLengthRecovery !== undefined && !inHardWrapUpTurn) {
+            const mode = pendingLengthRecovery;
+            pendingLengthRecovery = undefined;
+            inWrapUpTurn = true;
+            inHardWrapUpTurn = true;
+            inLengthRecoveryTurn = true;
+            log.warn(
+              "agentic turn hit output token limit (stopReason=length); entering bounded recovery wrap-up",
+              {
+                turnCount,
+                maxTurns,
+                mode,
+              },
+            );
+            return {
+              messages: [
+                {
+                  role: "user",
+                  content: LENGTH_RECOVERY_PROMPT,
+                  timestamp: Date.now(),
+                },
+              ],
+            };
+          }
           if (promoteToHardWrapUp && !inHardWrapUpTurn) {
             promoteToHardWrapUp = false;
             inHardWrapUpTurn = true;
@@ -2073,7 +2153,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             const canPromoteToHardWrapUp =
               inWrapUpTurn && !inHardWrapUpTurn && !hasCompleteJson;
             if (!hasCompleteJson && !canPromoteToHardWrapUp) {
-              if (inEmptyTextRecoveryWrapUp && turnCount < maxTurns) {
+              if (inLengthRecoveryTurn) {
+                lengthRecoveryFailed = true;
+              } else if (inEmptyTextRecoveryWrapUp && turnCount < maxTurns) {
                 emptyTextRecoveryFailed = true;
               } else {
                 maxTurnsExceeded = true;
@@ -2083,7 +2165,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             return {
               block: true,
               reason:
-                inEmptyTextRecoveryWrapUp && turnCount < maxTurns
+                inLengthRecoveryTurn ||
+                (inEmptyTextRecoveryWrapUp && turnCount < maxTurns)
                   ? "Tool calls are disabled during final response recovery; return your final response now."
                   : `Turn limit (${maxTurns}) reached; stop calling tools and return your final response.`,
               ...(canPromoteToHardWrapUp ? {} : { terminate: true }),
@@ -2141,6 +2224,18 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           );
           const assistantText = extractAssistantText(turn.message);
           const hasText = assistantText.trim().length > 0;
+          if (
+            agentic &&
+            !hasToolCall &&
+            turn.message.stopReason === "length" &&
+            !usedLengthRecovery &&
+            !inHardWrapUpTurn &&
+            turnCount < maxTurns
+          ) {
+            usedLengthRecovery = true;
+            pendingLengthRecovery = hasText ? "partial" : "empty";
+            return { action: "continue" };
+          }
           if (inWrapUpTurn || turnCount >= maxTurns) {
             if (
               inWrapUpTurn &&
@@ -2169,7 +2264,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               return { action: "continue" };
             }
             if (hasToolCall || (inWrapUpTurn && !hasText)) {
-              if (inEmptyTextRecoveryWrapUp && turnCount < maxTurns) {
+              if (inLengthRecoveryTurn) {
+                lengthRecoveryFailed = true;
+              } else if (inEmptyTextRecoveryWrapUp && turnCount < maxTurns) {
                 emptyTextRecoveryFailed = true;
               } else {
                 maxTurnsExceeded = true;
@@ -2376,6 +2473,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                   toolCalls: executedToolCalls,
                   ...(inWrapUpTurn ? { isWrapUp: true } : {}),
                   ...(inHardWrapUpTurn ? { hardWrapUp: true } : {}),
+                  ...(inLengthRecoveryTurn ? { lengthRecovery: true } : {}),
                 });
                 emit(usageEvent);
               }
@@ -2505,7 +2603,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         throw new HarnessError(scrubbed, "unknown");
       }
 
-      if (finalAssistant.stopReason === "length") {
+      if (finalAssistant.stopReason === "length" || lengthRecoveryFailed) {
         const msg =
           "pi response was truncated at the model output token limit (stopReason=length)";
         emitErrorOnce(msg);

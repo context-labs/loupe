@@ -679,22 +679,118 @@ describe("per-reviewer harness and pi credential forwarding", () => {
         models: ["gemini-4-neon"],
         contextWindow: 1_000_000,
         maxTokens: 65_536,
-        compat: { promptCacheKeyMode: "disabled" },
+        compat: {
+          promptCacheKeyMode: "disabled",
+          supportsLongCacheRetention: true,
+        },
       },
     ]);
-    expect(settings.whip?.compat).toEqual({ supportsStore: false });
+    expect(settings.whip?.compat).toEqual({
+      supportsStore: false,
+      sendSessionAffinityHeaders: false,
+      sessionAffinityFormat: "openrouter",
+      requiresReasoningContentOnAssistantMessages: false,
+    });
     expect(settings.whip?.fallbackModels).toEqual([
       "litellm:gemini-4-neon",
       "openai:gpt-5.4",
     ]);
     expect(settings.whip?.contextWindow).toBe(262_144);
-    expect(settings.whip?.maxTokens).toBe(16_384);
+    expect(settings.whip?.maxTokens).toBe(32_768);
     expect(settings.whip?.modelOverrides).toEqual({
       "moonshotai/kimi-k3.1-pro": {
         contextWindow: 262_144,
         maxTokens: 32_768,
       },
+      "anthropic/claude-sonnet-4-6": {
+        compat: {
+          cacheControlFormat: "anthropic",
+        },
+      },
     });
+  });
+
+  it("validates verified pi-ai cache and reasoning compat fields strictly", () => {
+    const validPath = config({
+      reviewers: [{ name: "code", prompt: "x" }],
+      whip: {
+        provider: {
+          name: "proxy",
+          baseUrl: "https://api.inference.net/v1",
+          apiKeyEnv: "INFERENCE_API_KEY",
+          compat: {
+            cacheControlFormat: "anthropic",
+            sendSessionAffinityHeaders: true,
+            sessionAffinityFormat: "openai-nosession",
+            supportsLongCacheRetention: true,
+            requiresReasoningContentOnAssistantMessages: true,
+          },
+        },
+        models: ["claude-sonnet-4-6"],
+        compat: {
+          sessionAffinityFormat: "openai",
+          sendSessionAffinityHeaders: false,
+        },
+        modelOverrides: {
+          "claude-sonnet-4-6": {
+            compat: {
+              cacheControlFormat: "anthropic",
+              sessionAffinityFormat: "openrouter",
+              supportsLongCacheRetention: false,
+              requiresReasoningContentOnAssistantMessages: false,
+            },
+          },
+        },
+      },
+    });
+    const settings = loadSettings(validPath, {
+      allowedProviderHosts: ["api.inference.net"],
+      logger,
+    });
+    expect(settings.whip?.provider.compat).toEqual({
+      cacheControlFormat: "anthropic",
+      sendSessionAffinityHeaders: true,
+      sessionAffinityFormat: "openai-nosession",
+      supportsLongCacheRetention: true,
+      requiresReasoningContentOnAssistantMessages: true,
+    });
+    expect(
+      settings.whip?.modelOverrides?.["claude-sonnet-4-6"]?.compat,
+    ).toEqual({
+      cacheControlFormat: "anthropic",
+      sessionAffinityFormat: "openrouter",
+      supportsLongCacheRetention: false,
+      requiresReasoningContentOnAssistantMessages: false,
+    });
+
+    const invalidCompatCases: object[] = [
+      { cacheControlFormat: "openai" },
+      { sessionAffinityFormat: "anthropic" },
+      { sendSessionAffinityHeaders: "yes" },
+      { supportsLongCacheRetention: 1 },
+      { requiresReasoningContentOnAssistantMessages: "true" },
+      { unverifiedFutureFlag: true },
+    ];
+    for (const badCompat of invalidCompatCases) {
+      const badPath = config({
+        reviewers: [{ name: "code", prompt: "x" }],
+        whip: {
+          provider: {
+            name: "proxy",
+            baseUrl: "https://api.inference.net/v1",
+            apiKeyEnv: "INFERENCE_API_KEY",
+          },
+          models: ["claude-sonnet-4-6"],
+          compat: badCompat,
+        },
+      });
+      expect(() =>
+        loadSettings(badPath, {
+          allowedProviderHosts: ["api.inference.net"],
+          logger,
+        }),
+      ).toThrow();
+    }
   });
 });
 

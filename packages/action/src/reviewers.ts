@@ -145,6 +145,13 @@ const whipProviderCompatSchema = z
     promptCacheKeyMode: z.enum(["auto", "enabled", "disabled"]).optional(),
     maxTokensField: z.enum(["max_completion_tokens", "max_tokens"]).optional(),
     requiresToolsWithToolHistory: z.boolean().optional(),
+    requiresReasoningContentOnAssistantMessages: z.boolean().optional(),
+    cacheControlFormat: z.enum(["anthropic"]).optional(),
+    sendSessionAffinityHeaders: z.boolean().optional(),
+    sessionAffinityFormat: z
+      .enum(["openai", "openai-nosession", "openrouter"])
+      .optional(),
+    supportsLongCacheRetention: z.boolean().optional(),
   })
   .strict();
 

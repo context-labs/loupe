@@ -33,6 +33,7 @@ export {
   estimatePiContextTokens,
   isCompleteJsonObjectText,
   isRetryableTurnError,
+  lengthRecoveryThinkingLevel,
   piHarness,
   resolvePiModel,
   wrapUpThinkingLevel,
@@ -63,6 +64,11 @@ export type WhipProviderCompat = {
   readonly promptCacheKeyMode?: "auto" | "enabled" | "disabled";
   readonly maxTokensField?: "max_completion_tokens" | "max_tokens";
   readonly requiresToolsWithToolHistory?: boolean;
+  readonly requiresReasoningContentOnAssistantMessages?: boolean;
+  readonly cacheControlFormat?: "anthropic";
+  readonly sendSessionAffinityHeaders?: boolean;
+  readonly sessionAffinityFormat?: "openai" | "openai-nosession" | "openrouter";
+  readonly supportsLongCacheRetention?: boolean;
 };
 
 /** Optional per-model context window, output token, and compat overrides for custom or newly released models. */
