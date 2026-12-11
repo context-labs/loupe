@@ -1553,7 +1553,7 @@ function findAstReferences(
 
 const SEARCH_MAX_BYTES = 16 * 1024 * 1024;
 const SEARCH_TIMEOUT_MS = 15_000;
-const MAX_CACHED_SITES_PER_SYMBOL = 200;
+const MAX_CACHED_SITES_PER_SYMBOL = 1_000;
 const MAX_FRONTIER_PER_HOP = 30;
 export const MAX_CALL_SITES_CHARS = 12_000;
 
@@ -1788,6 +1788,7 @@ export async function findCallSites(
   searchDir = "",
   perNameCap = 12,
   cache?: CallSitesCache,
+  accept?: (site: CallSite, name: string) => boolean,
 ): Promise<Map<string, CallSite[]>> {
   const out = new Map<string, CallSite[]>();
   const uniqueNames = [...new Set(names)];
@@ -1850,7 +1851,9 @@ export async function findCallSites(
     for (const site of rawSites) {
       const relPath = relative(absCwd, site.path).replace(/\\/g, "/");
       if (excludePaths.has(relPath) || TEST_PATH.test(relPath)) continue;
-      filtered.push({ ...site, path: relPath });
+      const relSite: CallSite = { ...site, path: relPath };
+      if (accept && !accept(relSite, name)) continue;
+      filtered.push(relSite);
       if (filtered.length >= perNameCap) break;
     }
     if (filtered.length > 0) {
@@ -2069,7 +2072,8 @@ export async function transitiveCallSites(
       [...byRoot.entries()].map(async ([root, fns]) => {
         // Diff files are excluded (the agent reads those hunks anyway), but a
         // later hop's own file is not: a private helper's callers usually sit
-        // in the same file. Its declaration and import lines are dropped below.
+        // in the same file. Filter declaration and import lines before capping
+        // so import statements cannot starve real call sites.
         const found = await findCallSites(
           cwd,
           fns.map((f) => f.name),
@@ -2077,21 +2081,20 @@ export async function transitiveCallSites(
           root,
           hop === 1 ? 12 : 6,
           sharedCache,
+          (s) => {
+            if (FN_DECL.test(s.text) || /^import\b/.test(s.text)) return false;
+            const entry = fileEntryOf(fileCache, cwd, s.path);
+            return !importLinesOf(entry).has(s.line);
+          },
         );
         return { fns, found };
       }),
     );
     for (const { fns, found } of perRootResults) {
       for (const fn of fns) {
-        const sites = (found.get(fn.name) ?? [])
-          .filter((s) => {
-            if (FN_DECL.test(s.text) || /^import\b/.test(s.text)) return false;
-            const entry = fileEntryOf(fileCache, cwd, s.path);
-            return !importLinesOf(entry).has(s.line);
-          })
-          .map((s) =>
-            withContext(fileEntryOf(fileCache, cwd, s.path).lines, s),
-          );
+        const sites = (found.get(fn.name) ?? []).map((s) =>
+          withContext(fileEntryOf(fileCache, cwd, s.path).lines, s),
+        );
         if (sites.length === 0) continue;
         groups.push({
           name: fn.name,
@@ -2127,6 +2130,12 @@ export async function transitiveCallSites(
   // checkout for the changed exports and keep a site only when its file is in a
   // different package AND imports the symbol: the import gate separates a real
   // consumer from an unrelated same-named definition.
+  const declRootsByName = new Map<string, Set<string>>();
+  for (const c of changed) {
+    const roots = declRootsByName.get(c.name) ?? new Set<string>();
+    roots.add(packageRoot(cwd, c.file));
+    declRootsByName.set(c.name, roots);
+  }
   const wide = await findCallSites(
     cwd,
     changed.map((c) => c.name),
@@ -2134,33 +2143,28 @@ export async function transitiveCallSites(
     "",
     12,
     sharedCache,
+    (s, name) => {
+      const ownedRoots = declRootsByName.get(name);
+      if (
+        ownedRoots?.has(packageRoot(cwd, s.path)) ||
+        FN_DECL.test(s.text) ||
+        /^import\b/.test(s.text)
+      ) {
+        return false;
+      }
+      const entry = fileEntryOf(fileCache, cwd, s.path);
+      return (
+        !importLinesOf(entry).has(s.line) && entryImportsSymbol(entry, name)
+      );
+    },
   );
-  const declRootsByName = new Map<string, Set<string>>();
-  for (const c of changed) {
-    const roots = declRootsByName.get(c.name) ?? new Set<string>();
-    roots.add(packageRoot(cwd, c.file));
-    declRootsByName.set(c.name, roots);
-  }
   const crossByExport = new Map<string, CallSite[]>();
   for (const c of changed) {
     const key = rootKey(c);
     if (crossByExport.has(key)) continue;
-    const ownedRoots = declRootsByName.get(c.name);
-    const extra = (wide.get(c.name) ?? [])
-      .filter((s) => {
-        if (
-          ownedRoots?.has(packageRoot(cwd, s.path)) ||
-          FN_DECL.test(s.text) ||
-          /^import\b/.test(s.text)
-        ) {
-          return false;
-        }
-        const entry = fileEntryOf(fileCache, cwd, s.path);
-        return (
-          !importLinesOf(entry).has(s.line) && entryImportsSymbol(entry, c.name)
-        );
-      })
-      .map((s) => withContext(fileEntryOf(fileCache, cwd, s.path).lines, s));
+    const extra = (wide.get(c.name) ?? []).map((s) =>
+      withContext(fileEntryOf(fileCache, cwd, s.path).lines, s),
+    );
     if (extra.length > 0) crossByExport.set(key, extra);
   }
   if (crossByExport.size === 0) return groups;

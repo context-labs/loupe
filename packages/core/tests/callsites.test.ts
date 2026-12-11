@@ -1410,4 +1410,62 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     expect(truncated.stdout.length).toBeGreaterThan(0);
     expect(truncated.stdout.length).toBeLessThanOrEqual(1024);
   });
+
+  it("filters import lines and declaring-package hits before perNameCap so hop-1 and cross-package callers are not starved", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-cap-"));
+    mkdirSync(join(cwd, "packages/alpha/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/beta/src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/alpha/package.json"),
+      '{"name":"@acme/alpha"}\n',
+    );
+    writeFileSync(
+      join(cwd, "packages/beta/package.json"),
+      '{"name":"@acme/beta"}\n',
+    );
+    writeFileSync(
+      join(cwd, "packages/alpha/src/def.ts"),
+      "export function sharedHelper(x: number) { return x + 1; }\n",
+    );
+    // 14 import-only files in packages/alpha that sort alphabetically before
+    // z_real_caller.ts and packages/beta, verifying import lines do not consume
+    // perNameCap (12) and declaring-package hits do not starve sibling packages.
+    for (let i = 0; i < 14; i++) {
+      const pad = String(i).padStart(2, "0");
+      writeFileSync(
+        join(cwd, `packages/alpha/src/a_${pad}_import_only.ts`),
+        `import { sharedHelper } from "./def";\nexport const marker${pad} = ${i};\n`,
+      );
+    }
+    writeFileSync(
+      join(cwd, "packages/alpha/src/z_real_caller.ts"),
+      [
+        'import { sharedHelper } from "./def";',
+        "export function runAlpha() {",
+        "  return sharedHelper(1);",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/beta/src/consumer.ts"),
+      [
+        'import { sharedHelper } from "@acme/alpha";',
+        "export function runBeta() {",
+        "  return sharedHelper(2);",
+        "}",
+      ].join("\n"),
+    );
+
+    const groups = await transitiveCallSites(
+      cwd,
+      [{ name: "sharedHelper", file: "packages/alpha/src/def.ts" }],
+      new Set(["packages/alpha/src/def.ts"]),
+    );
+    const rootGroup = groups.find(
+      (g) => g.name === "sharedHelper" && g.via === undefined,
+    );
+    const paths = (rootGroup?.sites ?? []).map((s) => s.path);
+    expect(paths).toContain("packages/alpha/src/z_real_caller.ts");
+    expect(paths).toContain("packages/beta/src/consumer.ts");
+  });
 });
