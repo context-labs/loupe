@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { lstatSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 
 import {
@@ -17,6 +17,7 @@ import {
   matchesReviewerScope,
   produceLocalReview,
   renderScorecardMarkdown,
+  resolveWithin,
   reviewResultFromProduced,
   type CollectHotspotsOptions,
   type Concern,
@@ -53,13 +54,13 @@ import type {
 import type { Octokit } from "@octokit/rest";
 import { z } from "zod";
 
-import { resolveProviders } from "./config";
+import { parseAllowedProviderHosts, resolveProviders } from "./config";
 import {
   loadReviewers,
   loadSettings,
   readReviewerPromptFile,
-  resolveAutoConfigPath,
   type Reviewer,
+  type WhipGuard,
 } from "./reviewers";
 import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "./run";
 
@@ -156,6 +157,30 @@ export type LoupeMcpDeps = {
     opts: CollectHotspotsOptions,
   ) => Promise<FileHotspot[]>;
   readonly detectChangedFiles?: (workdir: string) => string[];
+  /**
+   * Trusted workspace root directory for local MCP tools (`loupe_review_local`
+   * and `loupe_hotspots`). Defaults to `process.cwd()` when omitted. Caller
+   * `workdir` and `config` paths must stay within this root.
+   */
+  readonly rootDir?: string;
+  /**
+   * Operator-controlled allow-list of hostnames (or host:port) permitted in a
+   * repo `.loupe.json` or `.loupe/config.json` `whip` provider block. Defaults
+   * to `LOUPE_ALLOWED_PROVIDER_HOSTS` (unset/empty fails closed).
+   */
+  readonly allowedProviderHosts?: readonly string[];
+  /**
+   * Optional explicit `WhipGuard` override for `loadSettings`. When omitted, a
+   * fail-closed guard is constructed from `allowedProviderHosts` (or
+   * `LOUPE_ALLOWED_PROVIDER_HOSTS`).
+   */
+  readonly whipGuard?: WhipGuard;
+  /**
+   * Operator-controlled type-check or lint command attached as ground truth
+   * for `loupe_review_local`. Must come from server startup config, never
+   * from MCP tool-call arguments.
+   */
+  readonly verifyCommand?: string;
 };
 
 export type RunLoupeMcpStdioDeps = LoupeMcpDeps & {
@@ -163,6 +188,133 @@ export type RunLoupeMcpStdioDeps = LoupeMcpDeps & {
   readonly output?: Writable;
   readonly stderr?: NodeJS.WritableStream;
 };
+
+/**
+ * Resolve an operator-controlled verification command for the MCP server from
+ * startup configuration only (CLI flag first, then `LOUPE_VERIFY_COMMAND`).
+ * Untrusted MCP tool-call arguments must never supply shell commands.
+ */
+export function resolveMcpVerifyCommand(
+  cliFlag?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+  const fromFlag = cliFlag?.trim();
+  if (fromFlag) return fromFlag;
+  const fromEnv = env["LOUPE_VERIFY_COMMAND"]?.trim();
+  return fromEnv || undefined;
+}
+
+/**
+ * Resolve the trusted workspace root directory for the MCP server from startup
+ * configuration (CLI flag first, then `LOUPE_MCP_WORKDIR`, else `process.cwd()`).
+ */
+export function resolveMcpRootDir(
+  cliFlag?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  cwd: string = process.cwd(),
+): string {
+  const fromFlag = cliFlag?.trim();
+  if (fromFlag) return resolve(fromFlag);
+  const fromEnv = env["LOUPE_MCP_WORKDIR"]?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  return resolve(cwd);
+}
+
+/**
+ * Resolve the operator-controlled allow-list of whip provider hosts for the MCP
+ * server (CLI flag first, then `LOUPE_ALLOWED_PROVIDER_HOSTS`). Empty fails closed.
+ */
+export function resolveMcpAllowedProviderHosts(
+  cliFlag?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): readonly string[] {
+  const fromFlag = cliFlag?.trim();
+  if (fromFlag) return parseAllowedProviderHosts(fromFlag);
+  return parseAllowedProviderHosts(env["LOUPE_ALLOWED_PROVIDER_HOSTS"]);
+}
+
+function resolveMcpWorkdir(rootDir: string, requested?: string): string {
+  const base = resolve(rootDir);
+  if (!requested) {
+    return base;
+  }
+  return resolveWithin(base, requested);
+}
+
+function resolveMcpConfigPath(
+  rootDir: string,
+  workdir: string,
+  requested?: string,
+): string | undefined {
+  const base = resolve(rootDir);
+  if (requested !== undefined) {
+    if (isAbsolute(requested)) {
+      throw new Error(
+        `Config path "${requested}" must be a relative path within the workspace root`,
+      );
+    }
+    const inWorkdir = resolveWithin(workdir, requested);
+    return resolveWithin(base, inWorkdir);
+  }
+
+  for (const relCandidate of [".loupe.json", join(".loupe", "config.json")]) {
+    // When checking `.loupe/config.json`, reject a symlinked `.loupe` directory
+    // escaping `workdir` or `rootDir` before probing inside it.
+    if (relCandidate !== ".loupe.json") {
+      try {
+        const dirStat = lstatSync(join(workdir, ".loupe"));
+        if (dirStat.isSymbolicLink()) {
+          const validatedDir = resolveWithin(workdir, ".loupe");
+          resolveWithin(base, validatedDir);
+        } else if (!dirStat.isDirectory()) {
+          continue;
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const candidate = join(workdir, relCandidate);
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        continue;
+      }
+      throw err;
+    }
+
+    if (stat.isSymbolicLink()) {
+      const validated = resolveWithin(workdir, relCandidate);
+      const inRoot = resolveWithin(base, validated);
+      try {
+        if (!statSync(inRoot).isFile()) {
+          continue;
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          continue;
+        }
+        throw err;
+      }
+      return inRoot;
+    }
+
+    if (stat.isFile()) {
+      const validated = resolveWithin(workdir, relCandidate);
+      return resolveWithin(base, validated);
+    }
+  }
+
+  return undefined;
+}
 
 /** Stderr-only logger so MCP stdio output never receives non-protocol text. */
 export function createMcpStderrLogger(
@@ -302,7 +454,9 @@ const reviewLocalInputSchema = z
       .string()
       .min(1)
       .optional()
-      .describe("Path to the git repository checkout (defaults to cwd)."),
+      .describe(
+        "Path to the git repository checkout within the MCP server workspace root (defaults to the server workspace root).",
+      ),
     base: z
       .string()
       .min(1)
@@ -321,7 +475,7 @@ const reviewLocalInputSchema = z
       .min(1)
       .optional()
       .describe(
-        "Path to Loupe config file (.loupe.json or .loupe/config.json; auto-discovered when omitted).",
+        "Relative path to a Loupe config file (.loupe.json or .loupe/config.json) within workdir (auto-discovered when omitted).",
       ),
     reviewer: z
       .string()
@@ -352,13 +506,6 @@ const reviewLocalInputSchema = z
       .boolean()
       .optional()
       .describe("Run the second-opinion verification pass (default true)."),
-    verifyCommand: z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        "Type-check or lint command whose output is attached as ground truth.",
-      ),
   })
   .strict()
   .refine((v) => !(v.staged && v.uncommitted), {
@@ -430,7 +577,9 @@ const hotspotsInputSchema = z
       .string()
       .min(1)
       .optional()
-      .describe("Path to the git repository checkout (defaults to cwd)."),
+      .describe(
+        "Path to the git repository checkout within the MCP server workspace root (defaults to the server workspace root).",
+      ),
     files: z
       .array(z.string().min(1))
       .optional()
@@ -570,6 +719,18 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
   const collectHotspotsFn = deps.collectChurnHotspots ?? collectChurnHotspots;
   const detectChangedFilesFn =
     deps.detectChangedFiles ?? defaultDetectChangedFiles;
+  const rootDir = resolve(deps.rootDir ?? process.cwd());
+  const allowedProviderHosts =
+    deps.allowedProviderHosts !== undefined
+      ? deps.allowedProviderHosts
+          .map((h) => h.trim().toLowerCase())
+          .filter(Boolean)
+      : resolveMcpAllowedProviderHosts();
+  const whipGuard: WhipGuard = deps.whipGuard ?? {
+    allowedProviderHosts,
+    logger,
+  };
+  const startupVerifyCommand = deps.verifyCommand?.trim() || undefined;
 
   const server = new McpServer(LOUPE_MCP_SERVER_INFO, {
     capabilities: { tools: {} },
@@ -601,11 +762,9 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
         if (signal?.aborted) {
           throw new Error("Review aborted");
         }
-        const workdir = input.workdir ? resolve(input.workdir) : process.cwd();
-        const configPath = input.config
-          ? resolve(workdir, input.config)
-          : resolveAutoConfigPath(workdir);
-        const settings = configPath ? loadSettings(configPath) : {};
+        const workdir = resolveMcpWorkdir(rootDir, input.workdir);
+        const configPath = resolveMcpConfigPath(rootDir, workdir, input.config);
+        const settings = configPath ? loadSettings(configPath, whipGuard) : {};
 
         let configuredReviewers: readonly Reviewer[] | undefined;
         let explicitReviewer: Reviewer | undefined;
@@ -811,7 +970,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   reviewerProfile?.verifyModel ?? settings.verifyModel,
                 verifyReasoning:
                   reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
-                verifyCommand: input.verifyCommand,
+                verifyCommand: startupVerifyCommand,
                 pathInstructions: reviewerProfile?.pathInstructions,
                 precedentsText:
                   reviewerProfile?.precedentsText ?? settings.precedentsText,
@@ -1155,7 +1314,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
     },
     (input) =>
       runTool("loupe_hotspots", async () => {
-        const workdir = input.workdir ? resolve(input.workdir) : process.cwd();
+        const workdir = resolveMcpWorkdir(rootDir, input.workdir);
         const sinceDays = input.sinceDays ?? DEFAULT_HOTSPOTS_SINCE_DAYS;
         const files =
           input.files !== undefined

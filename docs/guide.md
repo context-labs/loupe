@@ -142,8 +142,16 @@ Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--
 Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigravity can invoke Loupe natively mid-session:
 
 ```bash
-bun run packages/action/src/cli.ts mcp
+bun --no-env-file run packages/action/src/cli.ts mcp -w /path/to/repo
 ```
+
+Pass `--no-env-file` (and explicit `-w, --workdir`) when launching against untrusted repositories so Bun does not auto-load `.env` files from the repository directory (which could otherwise supply `LOUPE_VERIFY_COMMAND`, `LOUPE_MCP_WORKDIR`, or `LOUPE_ALLOWED_PROVIDER_HOSTS`).
+
+Security boundaries for `mcp` are operator-controlled at server startup only:
+
+- `-w, --workdir <dir>` (or `LOUPE_MCP_WORKDIR`, defaults to `cwd`): binds `loupe_review_local` and `loupe_hotspots` to a trusted workspace root. Caller-supplied `workdir` and `config` paths escaping this root (including `..`, absolute `config` paths, and symlinks through `.loupe.json`, `.loupe/config.json`, or `.loupe/`) are rejected.
+- `--allowed-provider-hosts <hosts>` (or `LOUPE_ALLOWED_PROVIDER_HOSTS`): comma-separated allow-list required before `loupe_review_local` accepts any `.loupe.json` or `.loupe/config.json` `whip` provider block (unset/empty fails closed; embedded URL credentials, private/local addresses, and infrastructure or workstation secret `apiKeyEnv` names are rejected across `whip.provider` and `whip.providers[]`).
+- `--verify-command <cmd>` (or `LOUPE_VERIFY_COMMAND`): attaches a fixed type-check or lint command as ground truth for `loupe_review_local`. Verification commands are never accepted as MCP tool arguments.
 
 Exposed tools:
 

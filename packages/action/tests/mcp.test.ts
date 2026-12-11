@@ -182,6 +182,10 @@ describe("createLoupeMcpServer protocol", () => {
       expect(tool.inputSchema.additionalProperties).toBe(false);
     }
 
+    const reviewTool = tools.find((t) => t.name === "loupe_review_local");
+    expect(reviewTool?.inputSchema.properties).not.toHaveProperty(
+      "verifyCommand",
+    );
     const listThreads = tools.find((t) => t.name === "loupe_list_threads");
     expect(listThreads?.inputSchema.required).toEqual(["pr"]);
     expect(listThreads?.inputSchema.properties).toHaveProperty(
@@ -269,6 +273,7 @@ describe("createLoupeMcpServer tools/call", () => {
     );
 
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff,
       resolveHarness,
       runLocalReview,
@@ -282,7 +287,6 @@ describe("createLoupeMcpServer tools/call", () => {
         model: "test-model",
         reasoning: "high",
         verify: false,
-        verifyCommand: "bun tsc",
       },
     });
 
@@ -296,7 +300,7 @@ describe("createLoupeMcpServer tools/call", () => {
     expect(callArg.model).toBe("test-model");
     expect(callArg.reasoning).toBe("high");
     expect(callArg.verify).toBe(false);
-    expect(callArg.verifyCommand).toBe("bun tsc");
+    expect(callArg.verifyCommand).toBeUndefined();
 
     expect(toolResult.isError).toBe(false);
     const payload = JSON.parse(textContent(toolResult));
@@ -343,6 +347,7 @@ describe("createLoupeMcpServer tools/call", () => {
     const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
 
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff,
       resolveHarness,
       runLocalReview,
@@ -410,6 +415,7 @@ describe("createLoupeMcpServer tools/call", () => {
     const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
 
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff,
       resolveHarness,
       runLocalReview,
@@ -437,7 +443,11 @@ describe("createLoupeMcpServer tools/call", () => {
     });
     const runLocalReview = vi.fn();
 
-    const client = await connectClient({ collectLocalDiff, runLocalReview });
+    const client = await connectClient({
+      rootDir: workdir,
+      collectLocalDiff,
+      runLocalReview,
+    });
     const toolResult = await client.callTool({
       name: "loupe_review_local",
       arguments: { workdir },
@@ -823,7 +833,7 @@ describe("createLoupeMcpServer tools/call", () => {
     commitFile(repo, "src/core.ts", "v3\n", "fix: core leak");
     commitFile(repo, "src/core.ts", "v4\n", 'Revert "fix: core leak"');
 
-    const client = await connectClient();
+    const client = await connectClient({ rootDir: repo });
 
     // Clean working tree -> falls back to HEAD~1..HEAD automatically.
     const autoRes = await client.callTool({
@@ -1237,6 +1247,7 @@ describe("runLoupeMcpStdio", () => {
     });
 
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff,
       resolveHarness: resolveHarness as any,
       produceLocalReview: produceLocalReview as any,
@@ -1350,6 +1361,7 @@ describe("runLoupeMcpStdio", () => {
     });
 
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff,
       resolveHarness,
       runLocalReview,
@@ -1460,6 +1472,7 @@ describe("runLoupeMcpStdio", () => {
     });
 
     const client1 = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),
@@ -1489,6 +1502,7 @@ describe("runLoupeMcpStdio", () => {
       return makeCleanReviewResult({ summary: "No issues found." });
     });
     const client2 = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),
@@ -1525,6 +1539,7 @@ describe("runLoupeMcpStdio", () => {
       });
     });
     const client3 = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),
@@ -1623,6 +1638,7 @@ describe("runLoupeMcpStdio", () => {
         });
 
       const client = await connectClient({
+        rootDir: workdir,
         collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
         resolveHarness: vi.fn().mockResolvedValue({
           harness: makeFakeHarness(),
@@ -1696,6 +1712,7 @@ describe("runLoupeMcpStdio", () => {
       .mockResolvedValue(makeCleanReviewResult({ summary: "Looks good." }));
 
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),
@@ -1725,6 +1742,7 @@ describe("runLoupeMcpStdio", () => {
     expect(resBoth.isError).toBe(false);
 
     const clientBoth = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue({
         ...fakeDiff,
         files: [
@@ -1805,6 +1823,7 @@ describe("runLoupeMcpStdio", () => {
     );
 
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),
@@ -1867,6 +1886,7 @@ describe("runLoupeMcpStdio", () => {
     };
     const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),
@@ -1914,6 +1934,7 @@ describe("runLoupeMcpStdio", () => {
     };
     const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),
@@ -1964,6 +1985,7 @@ describe("runLoupeMcpStdio", () => {
       },
     });
     const client = await connectClient({
+      rootDir: workdir,
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi.fn().mockResolvedValue({
         harness: makeFakeHarness(),

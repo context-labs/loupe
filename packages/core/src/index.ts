@@ -2293,7 +2293,7 @@ async function produceReviewCore(input: {
   // it actually exists on disk and matches the PR head; fall back to the workdir
   // (or cwd) so a run without a local checkout (where the whole diff is in the
   // prompt) still spawns.
-  const scoped = subdir ? join(req.workdir, subdir) : req.workdir;
+  const scoped = subdir ? resolveWithin(req.workdir, subdir) : req.workdir;
   const hasCheckout = checkoutValid && existsSync(scoped);
   const harnessCwd = hasCheckout
     ? scoped
