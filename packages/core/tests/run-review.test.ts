@@ -4566,4 +4566,78 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       "- **Ensemble:** ⚠️ degraded (1 model(s) failed and dropped: gemini-4-neon@low)",
     );
   });
+
+  it("forwards cacheRetention across primary, ensemble legs, and verify, and forces 'none' when promptCache is false", async () => {
+    const api = fakeOctokit({});
+    const seen: Array<{
+      readonly phase?: string;
+      readonly model?: string;
+      readonly cacheKey?: string;
+      readonly cacheRetention?: string;
+    }> = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        seen.push({
+          phase: ctx.phase,
+          model: ctx.model,
+          cacheKey: ctx.cacheKey,
+          cacheRetention: ctx.cacheRetention,
+        });
+        if (ctx.phase?.startsWith("verify")) return verifyAll(1);
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "Null pointer dereference on line 2.",
+          },
+        ]);
+      },
+    };
+
+    // Case 1: top-level cacheRetention + per-leg override forwarded to primary/ensemble/verify.
+    await produceReview(
+      request(api, harness, checkout(), {
+        cacheRetention: "short",
+        ensembleModels: [
+          { model: "anthropic/claude-opus-4-6", cacheRetention: "long" },
+          { model: "openai/gpt-5.4" },
+        ],
+      }),
+    );
+    const opusPrimary = seen.find(
+      (c) =>
+        c.phase?.startsWith("ensemble:") &&
+        c.model === "anthropic/claude-opus-4-6",
+    );
+    const gptPrimary = seen.find(
+      (c) => c.phase?.startsWith("ensemble:") && c.model === "openai/gpt-5.4",
+    );
+    const verifyCall = seen.find((c) => c.phase?.startsWith("verify"));
+    expect(opusPrimary?.cacheRetention).toBe("long");
+    expect(gptPrimary?.cacheRetention).toBe("short");
+    expect(verifyCall?.cacheRetention).toBe("short");
+
+    // Case 2: promptCache: false forces cacheRetention: "none" and omits cacheKey
+    // even when cacheRetention: "long" is configured on both top-level and leg.
+    seen.length = 0;
+    await produceReview(
+      request(api, harness, checkout(), {
+        promptCache: false,
+        cacheRetention: "long",
+        ensembleModels: [
+          { model: "anthropic/claude-opus-4-6", cacheRetention: "long" },
+          { model: "openai/gpt-5.4", cacheRetention: "short" },
+        ],
+      }),
+    );
+    expect(seen.length).toBeGreaterThanOrEqual(3);
+    for (const call of seen) {
+      expect(call.cacheKey).toBeUndefined();
+      expect(call.cacheRetention).toBe("none");
+    }
+  });
 });

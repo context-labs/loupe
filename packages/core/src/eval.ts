@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
-import type { Harness, WhipConfig } from "@loupe/harness";
+import type { Harness, PromptCacheRetention, WhipConfig } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import { z } from "zod";
 
@@ -178,6 +178,7 @@ const casePredictionRowSchema = z.object({
 });
 
 const evalHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
+const evalCacheRetentionSchema = z.enum(["none", "short", "long"]);
 
 const evalEnsembleEntrySchema = z.union([
   z.string().trim().min(1),
@@ -187,6 +188,7 @@ const evalEnsembleEntrySchema = z.union([
       harness: evalHarnessSchema.optional(),
       reasoning: z.enum(["low", "medium", "high"]).optional(),
       maxTurns: z.number().int().positive().optional(),
+      cacheRetention: evalCacheRetentionSchema.optional(),
     })
     .strict(),
 ]);
@@ -230,6 +232,7 @@ const evalReviewerConfigSchema = z.object({
   maxComments: z.number().int().positive().optional(),
   procedure: z.boolean().optional(),
   promptCache: z.boolean().optional(),
+  cacheRetention: evalCacheRetentionSchema.optional(),
   dir: z.union([z.string(), z.array(z.string())]).optional(),
   precedentsFile: z.string().min(1).optional(),
   hotspots: z.boolean().optional(),
@@ -257,6 +260,7 @@ const evalConfigSchema = z
     maxComments: z.number().int().positive().optional(),
     procedure: z.boolean().optional(),
     promptCache: z.boolean().optional(),
+    cacheRetention: evalCacheRetentionSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
     if (cfg.ensemble && !findDuplicateEnsembleLeg(cfg.ensemble)) {
@@ -465,6 +469,7 @@ type ResolvedEvalReviewer = {
   readonly maxComments?: number;
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
   readonly dirs?: readonly string[];
   readonly timezone?: string;
   readonly precedentsText?: string;
@@ -1606,6 +1611,7 @@ function loadEvalReviewersFromConfig(
       maxComments: r.maxComments ?? cfg.maxComments,
       procedure: r.procedure ?? cfg.procedure,
       promptCache: r.promptCache ?? cfg.promptCache,
+      cacheRetention: r.cacheRetention ?? cfg.cacheRetention,
       dirs: normalizeDirs(r.dir) ?? topDirs,
       timezone: cfg.timezone,
       ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),
@@ -1718,6 +1724,9 @@ async function resolveEvalReviewerHarnesses(
                         : {}),
                       ...(leg.maxTurns !== undefined
                         ? { maxTurns: leg.maxTurns }
+                        : {}),
+                      ...(leg.cacheRetention !== undefined
+                        ? { cacheRetention: leg.cacheRetention }
                         : {}),
                     };
                   },
@@ -1965,6 +1974,9 @@ async function runSingleReplayCase(
           : {}),
         ...(reviewer.promptCache !== undefined
           ? { promptCache: reviewer.promptCache }
+          : {}),
+        ...(reviewer.cacheRetention !== undefined
+          ? { cacheRetention: reviewer.cacheRetention }
           : {}),
         ...(reviewer.timezone ? { timezone: reviewer.timezone } : {}),
         ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),

@@ -1623,4 +1623,182 @@ describe("grep_files native directory-mode rg", () => {
     expect(firstTargets).not.toEqual(["."]);
     expect(firstTargets).not.toContain("nested/gen-1.ts");
   });
+
+  it("memoizes gitignore and symlink scans across repeated and parallel calls and invalidates on write_file/edit_file", async () => {
+    const workdir = makeTempDir("loupe-pi-scan-cache-");
+    const binDir = makeTempDir("loupe-pi-scan-cache-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src", "alpha.ts"),
+      "export const alpha = 'NEEDLE_ONE';\n",
+    );
+    writeFileSync(
+      join(workdir, "src", "beta.ts"),
+      "export const beta = 'NEEDLE_TWO';\n",
+    );
+    symlinkSync(
+      join(workdir, "src", "alpha.ts"),
+      join(workdir, "src", "alpha-link.ts"),
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-cache", argsLogPath);
+    const metrics: PiToolMetrics = {
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    };
+    const tools = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: false,
+      metrics,
+    });
+    const grep = getTool(tools, "grep_files");
+    const find = getTool(tools, "find_files");
+    const write = getTool(tools, "write_file");
+    const edit = getTool(tools, "edit_file");
+
+    // Two parallel grep_files calls share a single in-flight scan for both gitignore and symlinks.
+    const [p1, p2] = await Promise.all([
+      grep.execute("par-1", { pattern: "NEEDLE_ONE" }),
+      grep.execute("par-2", { pattern: "NEEDLE_TWO" }),
+    ]);
+    expect(p1.isError).toBeFalsy();
+    expect(p2.isError).toBeFalsy();
+    expect(metrics.gitignoreScanRuns).toBe(1);
+    expect(metrics.symlinkScanRuns).toBe(1);
+    expect(metrics.gitignoreScanCacheHits).toBe(1);
+    expect(metrics.symlinkScanCacheHits).toBe(1);
+
+    // Subsequent grep_files and find_files calls hit the memoized results without re-scanning.
+    const repGrep = await grep.execute("rep-grep", { pattern: "NEEDLE_ONE" });
+    const repFind = await find.execute("rep-find", { pattern: "*.ts" });
+    expect(repGrep.isError).toBeFalsy();
+    expect(repFind.isError).toBeFalsy();
+    expect(textOf(repFind)).toContain("src/alpha.ts");
+    expect(metrics.gitignoreScanRuns).toBe(1);
+    expect(metrics.symlinkScanRuns).toBe(1);
+    expect(metrics.gitignoreScanCacheHits).toBe(3);
+    expect(metrics.symlinkScanCacheHits).toBe(3);
+
+    // A failed edit_file does NOT invalidate the cached scans.
+    const failedEdit = await edit.execute("bad-edit", {
+      path: "src/alpha.ts",
+      oldText: "NON_EXISTENT_TEXT",
+      newText: "REPLACED",
+    });
+    expect(failedEdit.isError).toBe(true);
+    await grep.execute("after-failed-edit", { pattern: "NEEDLE_ONE" });
+    expect(metrics.gitignoreScanRuns).toBe(1);
+    expect(metrics.symlinkScanRuns).toBe(1);
+
+    // A successful edit_file invalidates the scan cache via writeEpoch.
+    const okEdit = await edit.execute("ok-edit", {
+      path: "src/alpha.ts",
+      oldText: "NEEDLE_ONE",
+      newText: "NEEDLE_UPDATED",
+    });
+    expect(okEdit.isError).toBeFalsy();
+    const afterEdit = await grep.execute("after-edit", {
+      pattern: "NEEDLE_UPDATED",
+    });
+    expect(afterEdit.isError).toBeFalsy();
+    expect(textOf(afterEdit)).toContain("src/alpha.ts:1:");
+    expect(metrics.gitignoreScanRuns).toBe(2);
+    expect(metrics.symlinkScanRuns).toBe(2);
+
+    // A successful write_file also invalidates the scan cache via writeEpoch.
+    const okWrite = await write.execute("ok-write", {
+      path: "src/.gitignore",
+      content: "gen-[[:digit:]].ts\n",
+    });
+    expect(okWrite.isError).toBeFalsy();
+    const afterWrite = await grep.execute("after-write", {
+      pattern: "NEEDLE_TWO",
+    });
+    expect(afterWrite.isError).toBeFalsy();
+    expect(metrics.gitignoreScanRuns).toBe(3);
+  });
+
+  it("does not cache timed-out symlink scans", async () => {
+    const workdir = makeTempDir("loupe-pi-scan-timeout-");
+    const binDir = makeTempDir("loupe-pi-scan-timeout-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real"), { recursive: true });
+    mkdirSync(join(workdir, "sub"), { recursive: true });
+    writeFileSync(join(workdir, "sub", "fast.ts"), "SYMLINK_CACHE_HIT pass1\n");
+    writeFileSync(
+      join(workdir, "real", "target.ts"),
+      "SYMLINK_CACHE_HIT pass2\n",
+    );
+    symlinkSync(
+      join(workdir, "real", "target.ts"),
+      join(workdir, "sub", "linked.ts"),
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-to", argsLogPath);
+    const metrics: PiToolMetrics = {
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    };
+    const grep = getTool(
+      toolsFor(workdir, {
+        rgBinary: mockRg,
+        grepTimeoutMs: 1_000,
+        metrics,
+      }),
+      "grep_files",
+    );
+
+    // Let pass 1 finish, then expire the deadline before the symlink walk.
+    let nowCalls = 0;
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => {
+      nowCalls += 1;
+      if (nowCalls === 1) return baseNow;
+      if (nowCalls === 2) return baseNow + 10;
+      return baseNow + 2_000;
+    });
+    try {
+      const timedOutRes = await grep.execute("timed-out-sym", {
+        path: "sub",
+        pattern: "SYMLINK_CACHE_HIT",
+      });
+      expect(timedOutRes.isError).toBeFalsy();
+      expect(textOf(timedOutRes)).toContain("sub/fast.ts:1:SYMLINK_CACHE_HIT");
+      expect(textOf(timedOutRes)).not.toContain("real/target.ts");
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(metrics.symlinkScanCacheHits ?? 0).toBe(0);
+
+    // Next call with a normal clock must run a fresh symlink scan (not reuse empty/partial).
+    const recoveredRes = await grep.execute("recovered-sym", {
+      path: "sub",
+      pattern: "SYMLINK_CACHE_HIT",
+    });
+    expect(recoveredRes.isError).toBeFalsy();
+    expect(textOf(recoveredRes)).toContain(
+      "real/target.ts:1:SYMLINK_CACHE_HIT",
+    );
+    expect(metrics.symlinkScanRuns).toBe(1);
+    expect(metrics.symlinkScanCacheHits ?? 0).toBe(0);
+
+    // And the completed scan IS cached for subsequent calls.
+    const cachedRes = await grep.execute("cached-sym", {
+      path: "sub",
+      pattern: "SYMLINK_CACHE_HIT",
+    });
+    expect(cachedRes.isError).toBeFalsy();
+    expect(textOf(cachedRes)).toContain("real/target.ts:1:SYMLINK_CACHE_HIT");
+    expect(metrics.symlinkScanRuns).toBe(1);
+    expect(metrics.symlinkScanCacheHits).toBe(1);
+  });
 });

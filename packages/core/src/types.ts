@@ -1,4 +1,8 @@
-import type { Harness, ReasoningEffort } from "@loupe/harness";
+import type {
+  Harness,
+  PromptCacheRetention,
+  ReasoningEffort,
+} from "@loupe/harness";
 import { z } from "zod";
 
 export type HarnessName = "whip" | "pi" | "claude" | "codex";
@@ -8,6 +12,7 @@ export type EnsembleLegConfig = {
   readonly harness?: HarnessName;
   readonly reasoning?: ReasoningEffort;
   readonly maxTurns?: number;
+  readonly cacheRetention?: PromptCacheRetention;
 };
 
 export type EnsembleLegSpec = string | EnsembleLegConfig;
@@ -18,6 +23,7 @@ export type EnsembleLeg = {
   readonly harnessEnv?: Record<string, string>;
   readonly reasoning?: ReasoningEffort;
   readonly maxTurns?: number;
+  readonly cacheRetention?: PromptCacheRetention;
 };
 
 export type EnsembleModelInput = string | EnsembleLeg;

@@ -53,7 +53,7 @@ bun run packages/action/src/cli.ts local --uncommitted --format json
 bun run packages/action/src/cli.ts local --base origin/main --config .loupe.json --reviewer code --verify-command "bun run check"
 ```
 
-Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>`, `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
+Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`), `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--cache-retention <none|short|long>`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
 
 ## Inspect PR threads
 
@@ -133,7 +133,7 @@ gh pr checkout 123 # or: git fetch origin <head-ref> && git checkout <head-sha>
 bun run packages/action/src/cli.ts fix owner/repo#123 --verify-command "bun run check" --apply
 ```
 
-Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--max-turns <n>` (default `20`), `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
+Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`), `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--cache-retention <none|short|long>`, `--max-turns <n>` (default `20`), `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
 
 ## Native coding-agent MCP server (`mcp`)
 
@@ -145,7 +145,7 @@ bun run packages/action/src/cli.ts mcp
 
 Exposed tools:
 
-- `loupe_review_local`: run a shift-left local review and return structured findings and verdict.
+- `loupe_review_local`: run a shift-left local review and return structured findings and verdict. Auto-discovers `.loupe.json` then `.loupe/config.json` when `config` is omitted; when `reviewer` is omitted and a config file is loaded, runs all matching configured reviewers (`dirs`/`include`/`exclude`/`whenChanged`) concurrently with cross-reviewer deduplication. Accepts optional `cacheRetention` (`none` | `short` | `long`).
 - `loupe_list_threads`: list Loupe review threads on a GitHub PR with resolution status and `replyCount`. Participant reply bodies are omitted by default (`includeReplies: false`; pass `includeReplies: true` to opt in), and returned thread/reply bodies are marked with untrusted-data metadata (`untrustedDataNotice`, `contentTrust: "untrusted_external_comment"`) because external PR comments are untrusted input.
 - `loupe_scorecard`: harvest recent PR review outcomes and compute a precision scorecard.
 - `loupe_hotspots`: compute git churn, fix, and revert risk hotspots for changed or specified files.
@@ -168,7 +168,8 @@ Resolved in order: `--token` -> `GITHUB_TOKEN` -> `GH_TOKEN` -> `gh auth token`.
 | `--no-agentic`                           | (agentic on)                                    | Review one-shot from the diff, no tool use.                                                     |
 | `--profile <name>`                       | `chill`                                         | Noise: `quiet` \| `chill` \| `assertive`.                                                       |
 | `--no-verify`                            | (verify on)                                     | Skip the verification pass.                                                                     |
-| `--no-prompt-cache`                      | (cache on)                                      | Don't send a prompt-cache key (for models that reject `prompt_cache_key`).                      |
+| `--no-prompt-cache`                      | (cache on)                                      | Don't send a prompt-cache key and force `cacheRetention: "none"` (for models that reject `prompt_cache_key` or cache control). |
+| `--cache-retention <tier>`               | harness default                                 | Prompt cache retention policy: `none` \| `short` \| `long`.                                     |
 | `--timezone <tz>`                        | `UTC`                                           | Timezone label for the review environment line (e.g. `PST`).                                    |
 | `--ensemble <models>`                    | —                                               | Run several models; keep findings a majority agree on.                                          |
 | `--full`                                 | off                                             | Whole-PR review instead of the incremental delta.                                               |

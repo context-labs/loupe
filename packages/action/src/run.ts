@@ -15,6 +15,7 @@ import {
   type PriorComments,
   type ProducedReview,
   type Profile,
+  type PromptCacheRetention,
   type PullContext,
   type PullHistory,
   type ReasoningEffort,
@@ -88,6 +89,7 @@ export type RunInput = {
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
   readonly deferSummary?: boolean;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
@@ -191,6 +193,9 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
               ? { reasoning: leg.reasoning }
               : {}),
             ...(leg.maxTurns !== undefined ? { maxTurns: leg.maxTurns } : {}),
+            ...(leg.cacheRetention !== undefined
+              ? { cacheRetention: leg.cacheRetention }
+              : {}),
           };
         }),
       )
@@ -275,6 +280,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     priorComments: input.priorComments,
     procedure: input.procedure,
     promptCache: input.promptCache,
+    cacheRetention: input.cacheRetention,
     deferSummary: input.deferSummary,
     trace: input.trace,
     logger,

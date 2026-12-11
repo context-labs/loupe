@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   findDuplicateEnsembleLeg,
@@ -8,6 +8,7 @@ import {
   type HarnessName,
   type PriorComments,
   type Profile,
+  type PromptCacheRetention,
   type ReasoningEffort,
 } from "@loupe/core";
 import type { Logger } from "@loupe/logger";
@@ -36,6 +37,7 @@ const regexPatternSchema = z
 export type ReviewerHarness = HarnessName;
 
 const reviewerHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
+const cacheRetentionSchema = z.enum(["none", "short", "long"]);
 
 const ensembleLegObjectSchema = z
   .object({
@@ -43,6 +45,7 @@ const ensembleLegObjectSchema = z
     harness: reviewerHarnessSchema.optional(),
     reasoning: z.enum(["low", "medium", "high"]).optional(),
     maxTurns: z.number().int().positive().optional(),
+    cacheRetention: cacheRetentionSchema.optional(),
   })
   .strict();
 
@@ -124,6 +127,8 @@ const reviewerSchema = z
     /** false = don't send a prompt-cache key for this reviewer (for models whose
      * endpoint rejects `prompt_cache_key` as an unrecognized argument). */
     promptCache: z.boolean().optional(),
+    /** Prompt cache retention policy ("none" | "short" | "long"). */
+    cacheRetention: cacheRetentionSchema.optional(),
     /** Directory or directories this reviewer covers; overrides the top-level `dir`. */
     dir: z.union([z.string(), z.array(z.string())]).optional(),
     /** Optional path to a learned-precedents Markdown file, relative to the config file. */
@@ -351,6 +356,7 @@ const configSchema = z
     /** true = publish each reviewer as it finishes with post-publish dedup and progressive summary updates. */
     streamingPublication: z.boolean().optional(),
     promptCache: z.boolean().optional(),
+    cacheRetention: cacheRetentionSchema.optional(),
     whip: whipConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
@@ -414,6 +420,7 @@ export type LoupeSettings = {
   readonly crossReviewerDedup?: boolean;
   readonly streamingPublication?: boolean;
   readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
   readonly hotspots?: boolean;
@@ -461,6 +468,7 @@ export function loadSettings(
     crossReviewerDedup: c.crossReviewerDedup,
     streamingPublication: c.streamingPublication,
     promptCache: c.promptCache,
+    cacheRetention: c.cacheRetention,
     precedentsFile: c.precedentsFile,
     precedentsText: topPrecedents
       ? mergePrecedentsTexts([topPrecedents.text])
@@ -500,6 +508,7 @@ export type Reviewer = {
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
   readonly dirs?: readonly string[];
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
@@ -507,6 +516,25 @@ export type Reviewer = {
   readonly incidentMemoryFile?: string;
   readonly incidentMemoryText?: string;
 };
+
+/**
+ * Auto-discover a repo Loupe config file in `workdir`. Checks `.loupe.json`
+ * first and falls back to `.loupe/config.json`, returning the first existing
+ * regular file (or `undefined` when neither exists).
+ */
+export function resolveAutoConfigPath(workdir: string): string | undefined {
+  for (const candidate of [
+    join(workdir, ".loupe.json"),
+    join(workdir, ".loupe", "config.json"),
+  ]) {
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Missing path, non-directory parent, or dangling symlink: try next.
+    }
+  }
+  return undefined;
+}
 
 /** Normalize the `dir` setting (string or list) into a list; undefined stays undefined. */
 export function asDirs(
@@ -590,6 +618,7 @@ export function loadReviewers(configPath: string): Reviewer[] {
       priorComments: r.priorComments,
       procedure: r.procedure,
       promptCache: r.promptCache,
+      cacheRetention: r.cacheRetention,
       dirs: asDirs(r.dir),
       precedentsFile: r.precedentsFile ?? config.precedentsFile,
       precedentsText: mergePrecedentsTexts(precedentParts),

@@ -7406,5 +7406,126 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       ).rejects.toThrow(/stopReason=length/);
       expect(wrapUpTurn).toBe(2);
     });
+
+    it("enables parallel read turns in readOnly:false fix mode while serializing write_file/edit_file turns", async () => {
+      const workdir = makeTempDir("loupe-pi-fix-parallel-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+      writeFileSync(join(workdir, "b.ts"), "export const b = 2;\n");
+
+      const tools = createPiTools({
+        workdir,
+        agentic: true,
+        readOnly: false,
+      });
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      expect(byName.get("write_file")?.executionMode).toBe("sequential");
+      expect(byName.get("edit_file")?.executionMode).toBe("sequential");
+      expect(byName.get("read_file")?.executionMode).toBe("parallel");
+      expect(byName.get("grep_files")?.executionMode).toBe("parallel");
+
+      const events: string[] = [];
+      let turn = 0;
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "read-1",
+                    name: "read_file",
+                    arguments: { path: "a.ts" },
+                  },
+                  {
+                    type: "toolCall",
+                    id: "read-2",
+                    name: "read_file",
+                    arguments: { path: "b.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          if (turn === 2) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "edit-1",
+                    name: "edit_file",
+                    arguments: {
+                      path: "a.ts",
+                      oldText: "export const a = 1;",
+                      newText: "export const a = 10;",
+                    },
+                  },
+                  {
+                    type: "toolCall",
+                    id: "edit-2",
+                    name: "edit_file",
+                    arguments: {
+                      path: "a.ts",
+                      oldText: "export const a = 10;",
+                      newText: "export const a = 20;",
+                    },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: "updated a.ts" }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          readOnly: false,
+          maxTurns: 4,
+          trace: (ev) => {
+            if (ev.type === "tool_start" || ev.type === "tool_end") {
+              events.push(`${ev.type}:${ev.name}`);
+            }
+          },
+        }),
+      );
+      expect(out).toBe("updated a.ts");
+      // Turn 1's two read_file calls start before either ends (parallel).
+      expect(events.slice(0, 2)).toEqual([
+        "tool_start:read_file",
+        "tool_start:read_file",
+      ]);
+      // Turn 2's two dependent edit_file calls run strictly sequentially so the
+      // second edit sees the file content written by the first.
+      expect(events.slice(4)).toEqual([
+        "tool_start:edit_file",
+        "tool_end:edit_file",
+        "tool_start:edit_file",
+        "tool_end:edit_file",
+      ]);
+      expect(readFileSync(join(workdir, "a.ts"), "utf8")).toBe(
+        "export const a = 20;\n",
+      );
+    });
   });
 });

@@ -75,11 +75,13 @@ describe("CLI helpers", () => {
       maxTurns: 5,
       maxComments: 3,
       priorComments: "keep",
+      cacheRetention: "short",
       dirs: ["packages/server"],
     };
     const settings: LoupeSettings = {
       verify: true,
       promptCache: true,
+      cacheRetention: "short",
     };
 
     const resolved = resolveCliReviewerOptions({
@@ -92,6 +94,7 @@ describe("CLI helpers", () => {
         agenticExplicit: true,
         promptCache: false,
         promptCacheExplicit: true,
+        cacheRetention: "long",
         reasoning: "high",
         profile: "assertive",
         maxTurns: 12,
@@ -104,6 +107,7 @@ describe("CLI helpers", () => {
         harnessName: "whip",
         model: "moonshotai/kimi-k3.1-pro",
         profile: "chill",
+        cacheRetention: "none",
       },
     });
 
@@ -112,6 +116,7 @@ describe("CLI helpers", () => {
     expect(resolved.verify).toBe(false);
     expect(resolved.agentic).toBe(false);
     expect(resolved.promptCache).toBe(false);
+    expect(resolved.cacheRetention).toBe("long");
     expect(resolved.reasoning).toBe("high");
     expect(resolved.profile).toBe("assertive");
     expect(resolved.maxTurns).toBe(12);
@@ -121,7 +126,12 @@ describe("CLI helpers", () => {
 
     // Without explicit CLI overrides, reviewer and settings defaults apply.
     const fromConfig = resolveCliReviewerOptions({
-      reviewer: { ...reviewer, verify: undefined, promptCache: undefined },
+      reviewer: {
+        ...reviewer,
+        verify: undefined,
+        promptCache: undefined,
+        cacheRetention: undefined,
+      },
       settings: { verify: false, promptCache: false },
       cli: {
         verify: true,
@@ -135,11 +145,13 @@ describe("CLI helpers", () => {
         harnessName: "whip",
         model: "moonshotai/kimi-k3.1-pro",
         profile: "chill",
+        cacheRetention: "long",
       },
     });
     expect(fromConfig.verify).toBe(false);
     expect(fromConfig.agentic).toBe(true);
     expect(fromConfig.promptCache).toBe(false);
+    expect(fromConfig.cacheRetention).toBe("long");
     expect(fromConfig.reasoning).toBe("low");
     expect(fromConfig.profile).toBe("quiet");
   });

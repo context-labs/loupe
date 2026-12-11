@@ -1612,6 +1612,8 @@ async function runFix(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/fix`
           : undefined,
+      cacheRetention:
+        config.promptCache === false ? "none" : config.cacheRetention,
       trace: usage.trace,
       onResolvedModel: (m) => {
         resolvedModel = m;
@@ -1688,6 +1690,8 @@ async function runFix(
             config.promptCache !== false
               ? `loupe/${config.owner}/${config.repo}/fix`
               : undefined,
+          cacheRetention:
+            config.promptCache === false ? "none" : config.cacheRetention,
           trace: usage.trace,
           onResolvedModel: (m) => {
             resolvedModel = m;
@@ -2768,6 +2772,8 @@ export async function handleComment(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/chat`
           : undefined,
+      cacheRetention:
+        config.promptCache === false ? "none" : config.cacheRetention,
       trace: usage.trace,
       onResolvedModel: (m) => {
         resolvedModel = m;

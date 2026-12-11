@@ -16,6 +16,7 @@ import {
   type Harness,
   type HarnessContext,
   type HarnessTraceEvent,
+  type PromptCacheRetention,
   type ReasoningEffort,
   type WhipConfig,
 } from "@loupe/harness";
@@ -54,6 +55,8 @@ export type VerifiedFixOptions = {
   readonly verifyCommand?: string;
   readonly apply?: boolean;
   readonly maxTurns?: number;
+  readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
   readonly timeoutMs?: number;
   readonly trace?: (event: HarnessTraceEvent) => void;
   readonly logger?: Logger;
@@ -455,6 +458,7 @@ export async function runVerifiedFix(
       whipConfig: opts.whipConfig,
       maxTurns: opts.maxTurns ?? DEFAULT_FIX_MAX_TURNS,
       reasoning: opts.reasoning,
+      cacheRetention: opts.promptCache === false ? "none" : opts.cacheRetention,
       trace: opts.trace,
       phase: "fix",
       logger,

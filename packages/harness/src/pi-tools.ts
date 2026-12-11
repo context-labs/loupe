@@ -1827,14 +1827,36 @@ async function runRgFind(opts: {
   }
 }
 
+type PosixGitignoreScanResult = {
+  readonly hasPosix: boolean;
+  readonly cacheable: boolean;
+};
+
+const MAX_SCAN_CACHE_ENTRIES = 64;
+
+function setBoundedCacheEntry<K, V>(
+  cache: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries: number,
+): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
 async function hasPosixGitignoreInSubtree(opts: {
   readonly rgBinary: string;
   readonly realBase: string;
   readonly searchRoot: string;
-  readonly ancestorIgnoreArgs: readonly string[];
+  readonly ancestorIgnoreArgs?: readonly string[];
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
-}): Promise<boolean> {
+}): Promise<PosixGitignoreScanResult> {
   const scan = await runRgFind({
     rgBinary: opts.rgBinary,
     realBase: opts.realBase,
@@ -1845,19 +1867,24 @@ async function hasPosixGitignoreInSubtree(opts: {
     signal: opts.signal,
     ancestorIgnoreArgs: opts.ancestorIgnoreArgs,
   });
-  if (scan.kind !== "ok" || scan.truncated) {
-    return true;
+  if (scan.kind !== "ok") {
+    return { hasPosix: true, cacheable: false };
+  }
+  if (scan.truncated) {
+    return { hasPosix: true, cacheable: true };
   }
   for (const relPath of scan.found) {
     if (basename(relPath) !== ".gitignore") continue;
     try {
       const content = await readFileAsync(join(opts.realBase, relPath), "utf8");
-      if (hasPosixGitignoreRule(content)) return true;
+      if (hasPosixGitignoreRule(content)) {
+        return { hasPosix: true, cacheable: true };
+      }
     } catch {
-      return true;
+      return { hasPosix: true, cacheable: false };
     }
   }
-  return false;
+  return { hasPosix: false, cacheable: true };
 }
 
 function textResult(
@@ -2758,6 +2785,10 @@ export type PiToolMetrics = {
   readFilesSlices: number;
   readDedupHits: number;
   repoPrefixFallbacks: number;
+  gitignoreScanRuns?: number;
+  gitignoreScanCacheHits?: number;
+  symlinkScanRuns?: number;
+  symlinkScanCacheHits?: number;
 };
 
 export type CreatePiToolsOptions = {
@@ -3054,6 +3085,344 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   };
   const invalidateReadCache = (resolved: string): void => {
     readCache.delete(resolved);
+  };
+
+  // Per-instance write epoch and bounded memo caches for full-subtree
+  // .gitignore and in-jail symlink scans. Always 0 in readOnly mode; bumped
+  // whenever write_file or edit_file mutates disk.
+  type InJailSymlinkEntry = {
+    readonly relPath: string;
+    readonly absPath: string;
+  };
+  type InFlightScan<T> = {
+    readonly epoch: number;
+    readonly controller: AbortController;
+    waiters: number;
+    readonly promise: Promise<T>;
+  };
+
+  let writeEpoch = 0;
+  const gitignoreCache = new Map<string, boolean>();
+  const gitignoreInFlight = new Map<
+    string,
+    InFlightScan<PosixGitignoreScanResult>
+  >();
+  const symlinkCache = new Map<string, readonly InJailSymlinkEntry[]>();
+  const symlinkInFlight = new Map<
+    string,
+    InFlightScan<{
+      readonly entries: readonly InJailSymlinkEntry[];
+      readonly complete: boolean;
+    }>
+  >();
+
+  const scanCacheKey = (realSearchRoot: string): string => {
+    try {
+      const st = statSync(realSearchRoot, { bigint: true });
+      return `${realSearchRoot}\0${writeEpoch}\0${st.nlink}:${st.mtimeNs}:${st.ctimeNs}`;
+    } catch {
+      return `${realSearchRoot}\0${writeEpoch}\0missing`;
+    }
+  };
+
+  const onDiskMutation = (resolved: string): void => {
+    invalidateReadCache(resolved);
+    writeEpoch += 1;
+    gitignoreCache.clear();
+    gitignoreInFlight.clear();
+    symlinkCache.clear();
+    symlinkInFlight.clear();
+  };
+
+  const getPosixGitignoreInSubtree = async (
+    rgBinary: string,
+    realSearchRoot: string,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): Promise<boolean> => {
+    if (signal?.aborted) {
+      throw new Error("find_files aborted");
+    }
+    const cacheKey = scanCacheKey(realSearchRoot);
+    const cached = gitignoreCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (metrics) {
+        metrics.gitignoreScanCacheHits =
+          (metrics.gitignoreScanCacheHits ?? 0) + 1;
+      }
+      return cached;
+    }
+
+    const epochAtStart = writeEpoch;
+    let entry = gitignoreInFlight.get(cacheKey);
+    if (entry && entry.epoch === epochAtStart) {
+      if (metrics) {
+        metrics.gitignoreScanCacheHits =
+          (metrics.gitignoreScanCacheHits ?? 0) + 1;
+      }
+    } else {
+      if (metrics) {
+        metrics.gitignoreScanRuns = (metrics.gitignoreScanRuns ?? 0) + 1;
+      }
+      const controller = new AbortController();
+      const created: InFlightScan<PosixGitignoreScanResult> = {
+        epoch: epochAtStart,
+        controller,
+        waiters: 0,
+        promise: (async () => {
+          const collected = await collectInJailAncestorIgnoreFiles(
+            realBase,
+            realSearchRoot,
+          );
+          try {
+            const result = await hasPosixGitignoreInSubtree({
+              rgBinary,
+              realBase,
+              searchRoot: realSearchRoot,
+              ancestorIgnoreArgs: collected.args,
+              timeoutMs,
+              signal: controller.signal,
+            });
+            if (
+              result.cacheable &&
+              !controller.signal.aborted &&
+              writeEpoch === epochAtStart &&
+              scanCacheKey(realSearchRoot) === cacheKey
+            ) {
+              setBoundedCacheEntry(
+                gitignoreCache,
+                cacheKey,
+                result.hasPosix,
+                MAX_SCAN_CACHE_ENTRIES,
+              );
+            }
+            return result;
+          } finally {
+            await collected.cleanup();
+          }
+        })().finally(() => {
+          if (gitignoreInFlight.get(cacheKey) === created) {
+            gitignoreInFlight.delete(cacheKey);
+          }
+        }),
+      };
+      // Prevent unhandled rejection if all waiters leave early on abort/timeout.
+      void created.promise.catch(() => {});
+      gitignoreInFlight.set(cacheKey, created);
+      entry = created;
+    }
+
+    entry.waiters += 1;
+    let released = false;
+    const release = (abortIfIdle: boolean): void => {
+      if (released) return;
+      released = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (abortIfIdle && entry.waiters === 0) {
+        if (gitignoreInFlight.get(cacheKey) === entry) {
+          gitignoreInFlight.delete(cacheKey);
+        }
+        entry.controller.abort();
+      }
+    };
+
+    const result = await new Promise<PosixGitignoreScanResult>(
+      (resolvePromise, rejectPromise) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanupWaiter = (): void => {
+          if (timer !== undefined) clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanupWaiter();
+          release(true);
+          rejectPromise(new Error("find_files aborted"));
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanupWaiter();
+          release(true);
+          rejectPromise(new Error(`find_files timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref?.();
+
+        entry.promise.then(
+          (val) => {
+            if (settled) return;
+            settled = true;
+            cleanupWaiter();
+            release(false);
+            resolvePromise(val);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cleanupWaiter();
+            release(false);
+            rejectPromise(err);
+          },
+        );
+      },
+    );
+    return result.hasPosix;
+  };
+
+  const getInJailSymlinkFiles = async (
+    realSearchRoot: string,
+    signal: AbortSignal | undefined,
+    deadlineMs?: number,
+  ): Promise<{
+    readonly entries: readonly InJailSymlinkEntry[];
+    readonly timedOut: boolean;
+  }> => {
+    if (signal?.aborted) {
+      return { entries: [], timedOut: false };
+    }
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      return { entries: [], timedOut: true };
+    }
+    const cacheKey = scanCacheKey(realSearchRoot);
+    const cached = symlinkCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (metrics) {
+        metrics.symlinkScanCacheHits = (metrics.symlinkScanCacheHits ?? 0) + 1;
+      }
+      return { entries: cached, timedOut: false };
+    }
+
+    const epochAtStart = writeEpoch;
+    let entry = symlinkInFlight.get(cacheKey);
+    if (entry && entry.epoch === epochAtStart) {
+      if (metrics) {
+        metrics.symlinkScanCacheHits = (metrics.symlinkScanCacheHits ?? 0) + 1;
+      }
+    } else {
+      if (metrics) {
+        metrics.symlinkScanRuns = (metrics.symlinkScanRuns ?? 0) + 1;
+      }
+      const controller = new AbortController();
+      const created: InFlightScan<{
+        readonly entries: readonly InJailSymlinkEntry[];
+        readonly complete: boolean;
+      }> = {
+        epoch: epochAtStart,
+        controller,
+        waiters: 0,
+        promise: (async () => {
+          const collected: InJailSymlinkEntry[] = [];
+          const walkTimedOut = await collectInJailSymlinkFilesAsync(
+            realBase,
+            realSearchRoot,
+            controller.signal,
+            (relPath, absPath) => {
+              if (controller.signal.aborted) return false;
+              collected.push({ relPath, absPath });
+              return true;
+            },
+          );
+          const complete = !walkTimedOut && !controller.signal.aborted;
+          if (
+            complete &&
+            writeEpoch === epochAtStart &&
+            scanCacheKey(realSearchRoot) === cacheKey
+          ) {
+            setBoundedCacheEntry(
+              symlinkCache,
+              cacheKey,
+              collected,
+              MAX_SCAN_CACHE_ENTRIES,
+            );
+          }
+          return { entries: collected, complete };
+        })().finally(() => {
+          if (symlinkInFlight.get(cacheKey) === created) {
+            symlinkInFlight.delete(cacheKey);
+          }
+        }),
+      };
+      void created.promise.catch(() => {});
+      symlinkInFlight.set(cacheKey, created);
+      entry = created;
+    }
+
+    entry.waiters += 1;
+    let released = false;
+    const release = (abortIfIdle: boolean): void => {
+      if (released) return;
+      released = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (abortIfIdle && entry.waiters === 0) {
+        if (symlinkInFlight.get(cacheKey) === entry) {
+          symlinkInFlight.delete(cacheKey);
+        }
+        entry.controller.abort();
+      }
+    };
+
+    return new Promise((resolvePromise) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanupWaiter = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanupWaiter();
+        release(true);
+        resolvePromise({ entries: [], timedOut: false });
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (deadlineMs !== undefined) {
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          settled = true;
+          cleanupWaiter();
+          release(true);
+          resolvePromise({ entries: [], timedOut: true });
+          return;
+        }
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanupWaiter();
+          release(true);
+          resolvePromise({ entries: [], timedOut: true });
+        }, remainingMs);
+        timer.unref?.();
+      }
+
+      entry.promise.then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          cleanupWaiter();
+          release(false);
+          resolvePromise({ entries: res.entries, timedOut: !res.complete });
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanupWaiter();
+          release(false);
+          resolvePromise({ entries: [], timedOut: true });
+        },
+      );
+    });
   };
 
   /**
@@ -3452,14 +3821,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               );
               try {
                 const startedAt = Date.now();
-                const nestedPosixGitignore = await hasPosixGitignoreInSubtree({
+                const nestedPosixGitignore = await getPosixGitignoreInSubtree(
                   rgBinary,
-                  realBase,
-                  searchRoot,
-                  ancestorIgnoreArgs: ancestorIgnore.args,
-                  timeoutMs: grepTimeoutMs,
+                  realSearchRoot,
                   signal,
-                });
+                  grepTimeoutMs,
+                );
                 if (!nestedPosixGitignore) {
                   const elapsedBeforeGrep = Date.now() - startedAt;
                   if (elapsedBeforeGrep >= grepTimeoutMs) {
@@ -3502,28 +3869,30 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                         readonly absPath: string;
                         readonly relPath: string;
                       }[] = [];
-                      const symlinkWalkTimedOut =
-                        await collectInJailSymlinkFilesAsync(
-                          realBase,
-                          searchRoot,
-                          signal,
-                          (relPath, absPath) => {
-                            if (signal?.aborted) return false;
-                            if (
-                              seenSymlinkAbsPaths.has(absPath) ||
-                              matchedFiles.has(absPath)
-                            ) {
-                              return true;
-                            }
-                            if (globMatcher && !globMatcher(relPath)) {
-                              return true;
-                            }
-                            seenSymlinkAbsPaths.add(absPath);
-                            rawSymlinkTargets.push({ absPath, relPath });
-                            return true;
-                          },
-                          deadlineMs,
-                        );
+                      const {
+                        entries: symlinkEntries,
+                        timedOut: symlinkWalkTimedOut,
+                      } = await getInJailSymlinkFiles(
+                        realSearchRoot,
+                        signal,
+                        deadlineMs,
+                      );
+                      if (!symlinkWalkTimedOut) {
+                        for (const { relPath, absPath } of symlinkEntries) {
+                          if (signal?.aborted) break;
+                          if (
+                            seenSymlinkAbsPaths.has(absPath) ||
+                            matchedFiles.has(absPath)
+                          ) {
+                            continue;
+                          }
+                          if (globMatcher && !globMatcher(relPath)) {
+                            continue;
+                          }
+                          seenSymlinkAbsPaths.add(absPath);
+                          rawSymlinkTargets.push({ absPath, relPath });
+                        }
+                      }
 
                       let symlinkPassTimedOut = symlinkWalkTimedOut;
                       const symlinkCandidates: {
@@ -3932,14 +4301,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               realSearchRoot,
             );
             try {
-              const nestedPosixGitignore = await hasPosixGitignoreInSubtree({
+              const nestedPosixGitignore = await getPosixGitignoreInSubtree(
                 rgBinary,
-                realBase,
-                searchRoot,
-                ancestorIgnoreArgs: ancestorIgnore.args,
-                timeoutMs,
+                realSearchRoot,
                 signal,
-              });
+                timeoutMs,
+              );
               if (!nestedPosixGitignore) {
                 const rgOutcome = await runRgFind({
                   rgBinary,
@@ -3959,29 +4326,24 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                   usedRg = true;
                   if (!truncated) {
                     const seen = new Set(found);
-                    await collectInJailSymlinkFilesAsync(
-                      realBase,
-                      searchRoot,
-                      signal,
-                      (relPath) => {
-                        if (signal?.aborted) return false;
-                        if (seen.has(relPath)) return true;
-                        if (globMatcher && !globMatcher(relPath)) return true;
-                        const entryBytes =
-                          Buffer.byteLength(relPath, "utf8") + 1;
-                        if (
-                          found.length >= limit ||
-                          bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
-                        ) {
-                          truncated = true;
-                          return false;
-                        }
-                        seen.add(relPath);
-                        found.push(relPath);
-                        bytes += entryBytes;
-                        return true;
-                      },
-                    );
+                    const { entries: symlinkEntries } =
+                      await getInJailSymlinkFiles(realSearchRoot, signal);
+                    for (const { relPath } of symlinkEntries) {
+                      if (signal?.aborted) break;
+                      if (seen.has(relPath)) continue;
+                      if (globMatcher && !globMatcher(relPath)) continue;
+                      const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
+                      if (
+                        found.length >= limit ||
+                        bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                      ) {
+                        truncated = true;
+                        break;
+                      }
+                      seen.add(relPath);
+                      found.push(relPath);
+                      bytes += entryBytes;
+                    }
                   }
                 }
               }
@@ -4108,7 +4470,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         assertNotGitDir(realBase, resolved, params.path);
         mkdirSync(dirname(resolved), { recursive: true });
         writeFileSync(resolved, params.content, "utf8");
-        invalidateReadCache(resolved);
+        onDiskMutation(resolved);
         const rel = relative(realBase, resolved).replace(/\\/g, "/");
         const lines = params.content.split(/\r?\n/).length;
         const bytes = Buffer.byteLength(params.content, "utf8");
@@ -4182,7 +4544,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           ? original.split(params.oldText).join(params.newText)
           : original.replace(params.oldText, () => params.newText);
         writeFileSync(resolved, updated, "utf8");
-        invalidateReadCache(resolved);
+        onDiskMutation(resolved);
         const rel = relative(realBase, resolved).replace(/\\/g, "/");
         const replaced = params.replaceAll ? occurrences : 1;
         return textResult(

@@ -2007,7 +2007,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         sessionId: ctx.cacheKey
           ? normalizePromptCacheKey(ctx.cacheKey)
           : undefined,
-        toolExecution: readOnly ? "parallel" : "sequential",
+        // Always allow parallel tool execution on the agent: write_file and
+        // edit_file declare executionMode: "sequential", so pi-agent-core runs
+        // pure read/grep/find turns concurrently (including in @loupe fix) and
+        // automatically serializes any turn containing a write or edit call.
+        toolExecution: "parallel",
         transformContext: async (messages) => {
           try {
             const activeModel = getActiveResolved().model;

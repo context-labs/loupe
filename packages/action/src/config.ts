@@ -7,6 +7,7 @@ import {
   type HarnessName,
   type PriorComments,
   type Profile,
+  type PromptCacheRetention,
   type ReasoningEffort,
 } from "@loupe/core";
 import {
@@ -95,6 +96,7 @@ const envSchema = z.object({
   LOUPE_PROMPT_CACHE: optionalInput
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
+  LOUPE_CACHE_RETENTION: optionalInput,
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -119,6 +121,7 @@ const HARNESSES = ["whip", "pi", "claude", "codex"] as const;
 const REASONING = ["low", "medium", "high"] as const;
 const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
+const CACHE_RETENTIONS = ["none", "short", "long"] as const;
 
 function asHarnessName(v: string | undefined): HarnessName | undefined {
   if (v === undefined) return undefined;
@@ -148,6 +151,18 @@ function asProfile(v: string | undefined): Profile | undefined {
   if (v === undefined) return undefined;
   if ((PROFILES as readonly string[]).includes(v)) return v as Profile;
   throw new Error(`Invalid profile "${v}". Use: ${PROFILES.join(", ")}`);
+}
+
+function asCacheRetention(
+  v: string | undefined,
+): PromptCacheRetention | undefined {
+  if (v === undefined) return undefined;
+  if ((CACHE_RETENTIONS as readonly string[]).includes(v)) {
+    return v as PromptCacheRetention;
+  }
+  throw new Error(
+    `Invalid cache-retention "${v}". Use: ${CACHE_RETENTIONS.join(", ")}`,
+  );
 }
 
 export type Config = {
@@ -196,6 +211,8 @@ export type Config = {
   readonly streamingPublication?: boolean;
   /** Input -> file -> builtin true. false skips the prompt-cache key. */
   readonly promptCache?: boolean;
+  /** Prompt cache retention policy ("none" | "short" | "long"). */
+  readonly cacheRetention?: PromptCacheRetention;
   /** Optional top-level precedents file path relative to `configPath`. */
   readonly precedentsFile?: string;
   /** Learned-precedents Markdown pre-loaded from the config checkout. */
@@ -344,6 +361,8 @@ export function loadConfig(
     streamingPublication:
       env.LOUPE_STREAMING_PUBLICATION ?? file.streamingPublication ?? false,
     promptCache: env.LOUPE_PROMPT_CACHE ?? file.promptCache,
+    cacheRetention:
+      asCacheRetention(env.LOUPE_CACHE_RETENTION) ?? file.cacheRetention,
     precedentsFile: file.precedentsFile,
     precedentsText: file.precedentsText,
     hotspots: file.hotspots,

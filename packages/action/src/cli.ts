@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 import {
   anchorLabel,
@@ -34,6 +34,7 @@ import {
   type PriorComments,
   type ProducedReview,
   type Profile,
+  type PromptCacheRetention,
   type ReasoningEffort,
   type ReviewResult,
   type ReviewerFindings,
@@ -51,6 +52,7 @@ import {
   asDirs,
   loadReviewers,
   loadSettings,
+  resolveAutoConfigPath,
   type LoupeSettings,
   type Reviewer,
 } from "./reviewers";
@@ -64,6 +66,23 @@ import {
 
 const REASONING: readonly ReasoningEffort[] = ["low", "medium", "high"];
 const PRIOR_COMMENTS: readonly PriorComments[] = ["resolve", "delete", "keep"];
+const CACHE_RETENTIONS: readonly PromptCacheRetention[] = [
+  "none",
+  "short",
+  "long",
+];
+
+function parseCacheRetention(
+  raw: string | undefined,
+): PromptCacheRetention | undefined {
+  if (raw === undefined) return undefined;
+  if ((CACHE_RETENTIONS as readonly string[]).includes(raw)) {
+    return raw as PromptCacheRetention;
+  }
+  throw new Error(
+    `Invalid --cache-retention "${raw}". Use: ${CACHE_RETENTIONS.join(", ")}`,
+  );
+}
 
 function parsePriorComments(
   raw: string | undefined,
@@ -243,6 +262,7 @@ export type CliReviewerOverrideInput = {
     readonly agenticExplicit: boolean;
     readonly promptCache: boolean;
     readonly promptCacheExplicit: boolean;
+    readonly cacheRetention?: string;
     readonly explicitEnsemble?: readonly string[];
     readonly skills?: readonly string[];
   };
@@ -255,6 +275,7 @@ export type CliReviewerOverrideInput = {
     readonly maxTurns?: number;
     readonly maxComments?: number;
     readonly priorComments?: PriorComments;
+    readonly cacheRetention?: PromptCacheRetention;
     readonly ensembleModels?: readonly (
       | string
       | {
@@ -262,6 +283,7 @@ export type CliReviewerOverrideInput = {
           readonly harness?: "whip" | "pi" | "claude" | "codex";
           readonly reasoning?: ReasoningEffort;
           readonly maxTurns?: number;
+          readonly cacheRetention?: PromptCacheRetention;
         }
     )[];
   };
@@ -324,6 +346,9 @@ export function resolveCliReviewerOptions({
     promptCache: cli.promptCacheExplicit
       ? cli.promptCache
       : (r.promptCache ?? settings.promptCache),
+    cacheRetention: cli.cacheRetention
+      ? parseCacheRetention(cli.cacheRetention)
+      : (r.cacheRetention ?? base.cacheRetention),
     dirs: explicitDirs ?? r.dirs ?? base.dirs,
   };
 }
@@ -488,6 +513,10 @@ program
     "don't send a prompt-cache key (for models that reject prompt_cache_key)",
   )
   .option(
+    "--cache-retention <tier>",
+    "prompt cache retention policy: none|short|long",
+  )
+  .option(
     "--prior-comments <policy>",
     "prior inline comments on re-review: resolve (default) | delete | keep",
   )
@@ -523,6 +552,7 @@ program
         skills?: string;
         verify: boolean;
         promptCache: boolean;
+        cacheRetention?: string;
         full: boolean;
         dryRun: boolean;
         priorComments?: string;
@@ -571,6 +601,9 @@ program
         const promptCache = promptCacheExplicit
           ? opts.promptCache
           : settings.promptCache;
+        const cacheRetention = parseCacheRetention(
+          opts.cacheRetention ?? settings.cacheRetention,
+        );
         const verify = verifyExplicit ? opts.verify : (settings.verify ?? true);
         const explicitEnsemble = opts.ensemble
           ? opts.ensemble
@@ -610,6 +643,7 @@ program
           verifyReasoning: settings.verifyReasoning,
           full: opts.full,
           promptCache,
+          cacheRetention,
           ensembleModels,
           skills,
           timezone,
@@ -653,6 +687,7 @@ program
                   agenticExplicit,
                   promptCache: opts.promptCache,
                   promptCacheExplicit,
+                  cacheRetention: opts.cacheRetention,
                   explicitEnsemble,
                   skills,
                 },
@@ -665,6 +700,7 @@ program
                   maxTurns,
                   maxComments,
                   priorComments,
+                  cacheRetention,
                   ensembleModels,
                 },
               });
@@ -834,7 +870,7 @@ program
   )
   .option(
     "--config <path>",
-    "reviewer-profiles config (.loupe.json); auto-detected in workdir if present",
+    "reviewer-profiles config (.loupe.json or .loupe/config.json); auto-detected in workdir if present",
   )
   .option("--reviewer <name>", "run only this named reviewer from config")
   .option(
@@ -865,6 +901,10 @@ program
   )
   .option("--no-verify", "skip the second-opinion verification pass")
   .option(
+    "--cache-retention <tier>",
+    "prompt cache retention policy: none|short|long",
+  )
+  .option(
     "--no-agentic",
     "review one-shot from the diff only, instead of exploring the checkout with tools",
   )
@@ -893,6 +933,7 @@ program
         profile?: string;
         verifyCommand?: string;
         verify: boolean;
+        cacheRetention?: string;
         agentic: boolean;
         format: string;
         failOn?: string;
@@ -914,9 +955,7 @@ program
           ? createStderrLogger()
           : createRootLogger("loupe-local");
       try {
-        const autoConfig = join(opts.workdir, ".loupe.json");
-        const configPath =
-          opts.config ?? (existsSync(autoConfig) ? autoConfig : undefined);
+        const configPath = opts.config ?? resolveAutoConfigPath(opts.workdir);
         const settings = configPath ? loadSettings(configPath) : {};
 
         const harnessName = opts.harness ?? settings.harness ?? "whip";
@@ -930,6 +969,9 @@ program
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
           : undefined;
+        const cacheRetention = parseCacheRetention(
+          opts.cacheRetention ?? settings.cacheRetention,
+        );
         const profile = parseProfile(
           opts.profile ?? settings.profile ?? "chill",
         );
@@ -1066,6 +1108,9 @@ program
                   maxComments: r.maxComments ?? settings.maxComments,
                   procedure: r.procedure ?? settings.procedure,
                   promptCache: r.promptCache ?? settings.promptCache,
+                  cacheRetention: opts.cacheRetention
+                    ? cacheRetention
+                    : (r.cacheRetention ?? settings.cacheRetention),
                   runCache,
                   logger,
                 }),
@@ -1074,7 +1119,7 @@ program
         } else {
           if (opts.reviewer) {
             throw new Error(
-              `No .loupe.json found for --reviewer "${opts.reviewer}". Pass --config <path>.`,
+              `No .loupe.json or .loupe/config.json found for --reviewer "${opts.reviewer}". Pass --config <path>.`,
             );
           }
           const { harness, harnessEnv } = await getResolvedHarness(harnessName);
@@ -1100,6 +1145,8 @@ program
                 precedentsText: settings.precedentsText,
                 hotspots: settings.hotspots,
                 incidentMemoryText: settings.incidentMemoryText,
+                promptCache: settings.promptCache,
+                cacheRetention,
                 runCache,
                 logger,
               }),
@@ -1620,11 +1667,15 @@ program
   .option("--severity <level>", "minimum severity to fix: blocker|warning|nit")
   .option(
     "--config <path>",
-    "optional .loupe.json for default harness/model/whip",
+    "optional .loupe.json or .loupe/config.json for default harness/model/whip",
   )
   .option("-H, --harness <name>", "agent CLI to fix with (default whip)")
   .option("-m, --model <name>", "model id for the fix harness")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
+  .option(
+    "--cache-retention <tier>",
+    "prompt cache retention policy: none|short|long",
+  )
   .option("--max-turns <n>", "cap the fixer tool loop (default 20)", (v) =>
     parsePositiveInt("--max-turns", v),
   )
@@ -1650,6 +1701,7 @@ program
         harness?: string;
         model?: string;
         reasoning?: string;
+        cacheRetention?: string;
         maxTurns?: number;
         timeoutMs?: number;
         format: string;
@@ -1726,9 +1778,7 @@ program
           );
         }
 
-        const autoConfig = join(opts.workdir, ".loupe.json");
-        const configPath =
-          opts.config ?? (existsSync(autoConfig) ? autoConfig : undefined);
+        const configPath = opts.config ?? resolveAutoConfigPath(opts.workdir);
         const settings = configPath ? loadSettings(configPath) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
@@ -1741,6 +1791,9 @@ program
         const reasoning = reasoningRaw
           ? parseReasoning(reasoningRaw)
           : undefined;
+        const cacheRetention = parseCacheRetention(
+          opts.cacheRetention ?? settings.cacheRetention,
+        );
 
         const providers = resolveProviders(opts.providers, {
           env: opts.infisicalEnv,
@@ -1761,6 +1814,8 @@ program
           whipConfig: settings.whip,
           model,
           reasoning,
+          promptCache: settings.promptCache,
+          cacheRetention,
           verifyCommand: opts.verifyCommand,
           apply: opts.apply,
           maxTurns: opts.maxTurns,

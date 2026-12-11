@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -316,5 +316,50 @@ describe("loadConfig default model with whip provider", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("resolves cacheRetention with env > file precedence and rejects invalid values", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-ret-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          cacheRetention: "long",
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_CACHE_RETENTION", "");
+
+      expect(loadConfig().cacheRetention).toBe("long");
+
+      vi.stubEnv("LOUPE_CACHE_RETENTION", "short");
+      expect(loadConfig().cacheRetention).toBe("short");
+
+      vi.stubEnv("LOUPE_CACHE_RETENTION", "invalid");
+      expect(() => loadConfig()).toThrow(/Invalid cache-retention/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes verify-command-globs and cache-retention inputs and env mappings in action.yml", () => {
+    const actionYml = readFileSync(
+      join(__dirname, "..", "..", "..", "action.yml"),
+      "utf8",
+    );
+    expect(actionYml).toContain("verify-command-globs:");
+    expect(actionYml).toContain(
+      "LOUPE_VERIFY_COMMAND_GLOBS: ${{ inputs.verify-command-globs }}",
+    );
+    expect(actionYml).toContain("cache-retention:");
+    expect(actionYml).toContain(
+      "LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention }}",
+    );
   });
 });
