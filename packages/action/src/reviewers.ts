@@ -487,6 +487,8 @@ export type Reviewer = {
   readonly name: string;
   readonly harness?: ReviewerHarness;
   readonly guidance?: string;
+  /** Original relative promptFile path when configured (used for lazy prompt loading). */
+  readonly promptFile?: string;
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
   readonly whenChanged?: readonly string[];
@@ -548,11 +550,29 @@ export function asDirs(
 }
 
 /**
+ * Read a reviewer's `promptFile` contained inside the directory of `configPath`.
+ * Used both eagerly by {@link loadReviewers} and lazily when callers filter
+ * reviewers by scope before loading prompt files.
+ */
+export function readReviewerPromptFile(
+  configPath: string,
+  promptFile: string,
+): string {
+  // promptFile comes from the reviewed PR's config, so contain it to the
+  // config's own directory before reading it as a reviewer system prompt.
+  return readFileSync(resolveWithin(dirname(configPath), promptFile), "utf8");
+}
+
+/**
  * Load and resolve reviewer profiles from a local config file (the checked-out
  * repo's `.loupe.json`, or a path passed to --config). promptFile paths resolve
- * relative to the config file.
+ * relative to the config file. Pass `{ lazyPrompts: true }` to defer reading
+ * `promptFile` until after scope matching.
  */
-export function loadReviewers(configPath: string): Reviewer[] {
+export function loadReviewers(
+  configPath: string,
+  opts?: { readonly lazyPrompts?: boolean },
+): Reviewer[] {
   const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
   const config = configSchema.parse(raw);
   const dir = dirname(configPath);
@@ -591,11 +611,10 @@ export function loadReviewers(configPath: string): Reviewer[] {
       harness: r.harness,
       guidance:
         r.prompt ??
-        // promptFile comes from the reviewed PR's config, so contain it to the
-        // config's own directory before reading it as a reviewer system prompt.
-        (r.promptFile
-          ? readFileSync(resolveWithin(dir, r.promptFile), "utf8")
+        (!opts?.lazyPrompts && r.promptFile
+          ? readReviewerPromptFile(configPath, r.promptFile)
           : undefined),
+      promptFile: r.promptFile,
       include: r.include,
       exclude: r.exclude,
       whenChanged: r.whenChanged,

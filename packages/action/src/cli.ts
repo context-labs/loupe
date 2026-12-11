@@ -349,6 +349,7 @@ export function resolveCliReviewerOptions({
     cacheRetention: cli.cacheRetention
       ? parseCacheRetention(cli.cacheRetention)
       : (r.cacheRetention ?? base.cacheRetention),
+    cacheRetentionOverride: parseCacheRetention(cli.cacheRetention),
     dirs: explicitDirs ?? r.dirs ?? base.dirs,
   };
 }
@@ -644,6 +645,7 @@ program
           full: opts.full,
           promptCache,
           cacheRetention,
+          cacheRetentionOverride: parseCacheRetention(opts.cacheRetention),
           ensembleModels,
           skills,
           timezone,
@@ -1063,6 +1065,7 @@ program
                 opts.model === undefined
                   ? (r.ensemble ?? settings.ensemble)
                   : undefined,
+              cacheRetentionOverride: parseCacheRetention(opts.cacheRetention),
               resolveOne: getResolvedHarness,
             });
             specs.push({

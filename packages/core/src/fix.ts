@@ -25,7 +25,7 @@ import type { Logger } from "@loupe/logger";
 import { verifyCommandEnv } from "./env";
 import { resolveWithin } from "./paths";
 import { buildFixSystemPrompt } from "./prompt";
-import type { Severity } from "./types";
+import { resolveEffectiveCacheRetention, type Severity } from "./types";
 
 const DEFAULT_FIX_MAX_TURNS = 20;
 const DEFAULT_VERIFY_TIMEOUT_MS = 180_000;
@@ -458,7 +458,10 @@ export async function runVerifiedFix(
       whipConfig: opts.whipConfig,
       maxTurns: opts.maxTurns ?? DEFAULT_FIX_MAX_TURNS,
       reasoning: opts.reasoning,
-      cacheRetention: opts.promptCache === false ? "none" : opts.cacheRetention,
+      cacheRetention: resolveEffectiveCacheRetention(
+        opts.promptCache,
+        opts.cacheRetention,
+      ),
       trace: opts.trace,
       phase: "fix",
       logger,

@@ -145,7 +145,7 @@ bun run packages/action/src/cli.ts mcp
 
 Exposed tools:
 
-- `loupe_review_local`: run a shift-left local review and return structured findings and verdict. Auto-discovers `.loupe.json` then `.loupe/config.json` when `config` is omitted; when `reviewer` is omitted and a config file is loaded, runs all matching configured reviewers (`dirs`/`include`/`exclude`/`whenChanged`) concurrently with cross-reviewer deduplication. Accepts optional `cacheRetention` (`none` | `short` | `long`).
+- `loupe_review_local`: run a shift-left local review and return structured findings and verdict (`approve`, `comment`, `request_changes`, `incomplete` on partial multi-reviewer failure without blockers, or `skipped` with empty `filesReviewed` when zero configured reviewers match). Auto-discovers `.loupe.json` then `.loupe/config.json` when `config` is omitted; when `reviewer` is omitted and a config file is loaded, matches reviewer scopes before lazily loading prompt files and runs matching reviewers concurrently with cross-reviewer deduplication and abort-signal propagation. Accepts optional `cacheRetention` (`none` | `short` | `long`, overriding config and per-leg settings).
 - `loupe_list_threads`: list Loupe review threads on a GitHub PR with resolution status and `replyCount`. Participant reply bodies are omitted by default (`includeReplies: false`; pass `includeReplies: true` to opt in), and returned thread/reply bodies are marked with untrusted-data metadata (`untrustedDataNotice`, `contentTrust: "untrusted_external_comment"`) because external PR comments are untrusted input.
 - `loupe_scorecard`: harvest recent PR review outcomes and compute a precision scorecard.
 - `loupe_hotspots`: compute git churn, fix, and revert risk hotspots for changed or specified files.
@@ -169,7 +169,7 @@ Resolved in order: `--token` -> `GITHUB_TOKEN` -> `GH_TOKEN` -> `gh auth token`.
 | `--profile <name>`                       | `chill`                                         | Noise: `quiet` \| `chill` \| `assertive`.                                                       |
 | `--no-verify`                            | (verify on)                                     | Skip the verification pass.                                                                     |
 | `--no-prompt-cache`                      | (cache on)                                      | Don't send a prompt-cache key and force `cacheRetention: "none"` (for models that reject `prompt_cache_key` or cache control). |
-| `--cache-retention <tier>`               | harness default                                 | Prompt cache retention policy: `none` \| `short` \| `long`.                                     |
+| `--cache-retention <tier>`               | harness default                                 | Prompt cache retention policy: `none` \| `short` \| `long` (overrides top-level, per-reviewer, and per-leg config; forced to `none` when `--no-prompt-cache` or `promptCache: false` applies). |
 | `--timezone <tz>`                        | `UTC`                                           | Timezone label for the review environment line (e.g. `PST`).                                    |
 | `--ensemble <models>`                    | —                                               | Run several models; keep findings a majority agree on.                                          |
 | `--full`                                 | off                                             | Whole-PR review instead of the incremental delta.                                               |

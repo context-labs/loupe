@@ -297,6 +297,8 @@ export type HarnessContext = {
   readonly cacheKey?: string;
   /** Explicit prompt-cache retention preference for supported harnesses (e.g. pi). */
   readonly cacheRetention?: PromptCacheRetention;
+  /** Optional cancellation signal forwarded by callers (e.g. MCP request abort). */
+  readonly signal?: AbortSignal;
   /**
    * Optional trace sink. When supplied, every harness event (reasoning deltas,
    * text, tool_start/tool_end, done/error) is normalized and emitted here so a

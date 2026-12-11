@@ -7,6 +7,20 @@ import { z } from "zod";
 
 export type HarnessName = "whip" | "pi" | "claude" | "codex";
 
+/**
+ * Resolve the effective prompt-cache retention to forward to a harness.
+ * When `promptCache` is explicitly disabled (`false`), always force `"none"`
+ * so harnesses like `pi` do not fall back to `"short"` and inject provider
+ * cache breakpoints.
+ */
+export function resolveEffectiveCacheRetention(
+  promptCache: boolean | undefined,
+  cacheRetention: PromptCacheRetention | undefined,
+): PromptCacheRetention | undefined {
+  if (promptCache === false) return "none";
+  return cacheRetention;
+}
+
 export type EnsembleLegConfig = {
   readonly model: string;
   readonly harness?: HarnessName;

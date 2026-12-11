@@ -1221,11 +1221,13 @@ async function collectInJailSymlinkFilesAsync(
   startDir: string,
   signal: AbortSignal | undefined,
   onFile: (relPath: string, absPath: string) => boolean,
-  deadlineMs?: number,
+  deadlineMs?: number | (() => number | undefined),
 ): Promise<boolean> {
   let timedOut = false;
   const isExpired = (): boolean => {
-    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+    const activeDeadline =
+      typeof deadlineMs === "function" ? deadlineMs() : deadlineMs;
+    if (activeDeadline !== undefined && Date.now() >= activeDeadline) {
       timedOut = true;
       return true;
     }
@@ -1833,6 +1835,7 @@ type PosixGitignoreScanResult = {
 };
 
 const MAX_SCAN_CACHE_ENTRIES = 64;
+const MAX_CACHED_SYMLINK_FILES = 5_000;
 
 function setBoundedCacheEntry<K, V>(
   cache: Map<K, V>,
@@ -2802,6 +2805,10 @@ export type CreatePiToolsOptions = {
   readonly grepTimeoutMs?: number;
   /** Override maximum eligible files scanned per grep_files call (defaults to 5000). */
   readonly maxGrepCandidateFiles?: number;
+  /** Override maximum symlink targets collected per cached scan (defaults to 5000). */
+  readonly maxCachedSymlinkFiles?: number;
+  /** Override maximum cached scan roots per tool instance (defaults to 64). */
+  readonly maxScanCacheEntries?: number;
   /** Override ripgrep binary path; pass `null` to force the async JS fallback. */
   readonly rgBinary?: string | null;
   /**
@@ -3088,19 +3095,28 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   };
 
   // Per-instance write epoch and bounded memo caches for full-subtree
-  // .gitignore and in-jail symlink scans. Always 0 in readOnly mode; bumped
-  // whenever write_file or edit_file mutates disk.
+  // .gitignore and in-jail symlink scans. Completed scans are retained across
+  // calls only in readOnly mode; mutable worktrees still share in-flight scans
+  // for parallel reads and abort + clear on any disk write attempt.
   type InJailSymlinkEntry = {
     readonly relPath: string;
     readonly absPath: string;
   };
   type InFlightScan<T> = {
-    readonly epoch: number;
     readonly controller: AbortController;
     waiters: number;
+    maxDeadlineMs: number | undefined;
     readonly promise: Promise<T>;
   };
 
+  const maxScanCacheEntries = Math.max(
+    1,
+    opts.maxScanCacheEntries ?? MAX_SCAN_CACHE_ENTRIES,
+  );
+  const maxCachedSymlinks = Math.max(
+    1,
+    opts.maxCachedSymlinkFiles ?? MAX_CACHED_SYMLINK_FILES,
+  );
   let writeEpoch = 0;
   const gitignoreCache = new Map<string, boolean>();
   const gitignoreInFlight = new Map<
@@ -3113,6 +3129,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     InFlightScan<{
       readonly entries: readonly InJailSymlinkEntry[];
       readonly complete: boolean;
+      readonly truncated: boolean;
     }>
   >();
 
@@ -3129,9 +3146,28 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     invalidateReadCache(resolved);
     writeEpoch += 1;
     gitignoreCache.clear();
+    for (const entry of gitignoreInFlight.values()) {
+      entry.controller.abort();
+    }
     gitignoreInFlight.clear();
     symlinkCache.clear();
+    for (const entry of symlinkInFlight.values()) {
+      entry.controller.abort();
+    }
     symlinkInFlight.clear();
+  };
+
+  const formatScanError = (
+    toolName: "grep_files" | "find_files",
+    err: unknown,
+  ): Error => {
+    if (err instanceof Error) {
+      if (toolName === "grep_files" && err.message.startsWith("find_files ")) {
+        return new Error(err.message.replace(/^find_files /, "grep_files "));
+      }
+      return err;
+    }
+    return new Error(String(err));
   };
 
   const getPosixGitignoreInSubtree = async (
@@ -3139,23 +3175,26 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     realSearchRoot: string,
     signal: AbortSignal | undefined,
     timeoutMs: number,
+    toolName: "grep_files" | "find_files",
   ): Promise<boolean> => {
     if (signal?.aborted) {
-      throw new Error("find_files aborted");
+      throw new Error(`${toolName} aborted`);
     }
     const cacheKey = scanCacheKey(realSearchRoot);
-    const cached = gitignoreCache.get(cacheKey);
-    if (cached !== undefined) {
-      if (metrics) {
-        metrics.gitignoreScanCacheHits =
-          (metrics.gitignoreScanCacheHits ?? 0) + 1;
+    if (opts.readOnly) {
+      const cached = gitignoreCache.get(cacheKey);
+      if (cached !== undefined) {
+        if (metrics) {
+          metrics.gitignoreScanCacheHits =
+            (metrics.gitignoreScanCacheHits ?? 0) + 1;
+        }
+        return cached;
       }
-      return cached;
     }
 
     const epochAtStart = writeEpoch;
     let entry = gitignoreInFlight.get(cacheKey);
-    if (entry && entry.epoch === epochAtStart) {
+    if (entry) {
       if (metrics) {
         metrics.gitignoreScanCacheHits =
           (metrics.gitignoreScanCacheHits ?? 0) + 1;
@@ -3166,9 +3205,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       }
       const controller = new AbortController();
       const created: InFlightScan<PosixGitignoreScanResult> = {
-        epoch: epochAtStart,
         controller,
         waiters: 0,
+        maxDeadlineMs: undefined,
         promise: (async () => {
           const collected = await collectInJailAncestorIgnoreFiles(
             realBase,
@@ -3184,6 +3223,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               signal: controller.signal,
             });
             if (
+              opts.readOnly &&
               result.cacheable &&
               !controller.signal.aborted &&
               writeEpoch === epochAtStart &&
@@ -3193,7 +3233,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                 gitignoreCache,
                 cacheKey,
                 result.hasPosix,
-                MAX_SCAN_CACHE_ENTRIES,
+                maxScanCacheEntries,
               );
             }
             return result;
@@ -3239,7 +3279,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           settled = true;
           cleanupWaiter();
           release(true);
-          rejectPromise(new Error("find_files aborted"));
+          rejectPromise(new Error(`${toolName} aborted`));
         };
         if (signal?.aborted) {
           onAbort();
@@ -3251,7 +3291,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           settled = true;
           cleanupWaiter();
           release(true);
-          rejectPromise(new Error(`find_files timed out after ${timeoutMs}ms`));
+          rejectPromise(
+            new Error(`${toolName} timed out after ${timeoutMs}ms`),
+          );
         }, timeoutMs);
         timer.unref?.();
 
@@ -3268,7 +3310,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             settled = true;
             cleanupWaiter();
             release(false);
-            rejectPromise(err);
+            rejectPromise(formatScanError(toolName, err));
           },
         );
       },
@@ -3283,54 +3325,81 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   ): Promise<{
     readonly entries: readonly InJailSymlinkEntry[];
     readonly timedOut: boolean;
+    readonly truncated: boolean;
   }> => {
     if (signal?.aborted) {
-      return { entries: [], timedOut: false };
+      return { entries: [], timedOut: false, truncated: false };
     }
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-      return { entries: [], timedOut: true };
+      return { entries: [], timedOut: true, truncated: false };
     }
     const cacheKey = scanCacheKey(realSearchRoot);
-    const cached = symlinkCache.get(cacheKey);
-    if (cached !== undefined) {
-      if (metrics) {
-        metrics.symlinkScanCacheHits = (metrics.symlinkScanCacheHits ?? 0) + 1;
+    if (opts.readOnly) {
+      const cached = symlinkCache.get(cacheKey);
+      if (cached !== undefined) {
+        if (metrics) {
+          metrics.symlinkScanCacheHits =
+            (metrics.symlinkScanCacheHits ?? 0) + 1;
+        }
+        return { entries: cached, timedOut: false, truncated: false };
       }
-      return { entries: cached, timedOut: false };
     }
 
     const epochAtStart = writeEpoch;
     let entry = symlinkInFlight.get(cacheKey);
-    if (entry && entry.epoch === epochAtStart) {
+    if (entry) {
       if (metrics) {
         metrics.symlinkScanCacheHits = (metrics.symlinkScanCacheHits ?? 0) + 1;
+      }
+      if (
+        deadlineMs === undefined ||
+        (entry.maxDeadlineMs !== undefined && deadlineMs > entry.maxDeadlineMs)
+      ) {
+        entry.maxDeadlineMs = deadlineMs;
       }
     } else {
       if (metrics) {
         metrics.symlinkScanRuns = (metrics.symlinkScanRuns ?? 0) + 1;
       }
       const controller = new AbortController();
+      const deadlineState: { maxDeadlineMs: number | undefined } = {
+        maxDeadlineMs: deadlineMs,
+      };
       const created: InFlightScan<{
         readonly entries: readonly InJailSymlinkEntry[];
         readonly complete: boolean;
+        readonly truncated: boolean;
       }> = {
-        epoch: epochAtStart,
         controller,
         waiters: 0,
+        get maxDeadlineMs() {
+          return deadlineState.maxDeadlineMs;
+        },
+        set maxDeadlineMs(v: number | undefined) {
+          deadlineState.maxDeadlineMs = v;
+        },
         promise: (async () => {
           const collected: InJailSymlinkEntry[] = [];
+          let capExceeded = false;
           const walkTimedOut = await collectInJailSymlinkFilesAsync(
             realBase,
             realSearchRoot,
             controller.signal,
             (relPath, absPath) => {
               if (controller.signal.aborted) return false;
+              if (collected.length >= maxCachedSymlinks) {
+                capExceeded = true;
+                return false;
+              }
               collected.push({ relPath, absPath });
               return true;
             },
+            () => deadlineState.maxDeadlineMs,
           );
-          const complete = !walkTimedOut && !controller.signal.aborted;
+          const complete =
+            !walkTimedOut && !capExceeded && !controller.signal.aborted;
           if (
+            opts.readOnly &&
             complete &&
             writeEpoch === epochAtStart &&
             scanCacheKey(realSearchRoot) === cacheKey
@@ -3339,10 +3408,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               symlinkCache,
               cacheKey,
               collected,
-              MAX_SCAN_CACHE_ENTRIES,
+              maxScanCacheEntries,
             );
           }
-          return { entries: collected, complete };
+          return { entries: collected, complete, truncated: capExceeded };
         })().finally(() => {
           if (symlinkInFlight.get(cacheKey) === created) {
             symlinkInFlight.delete(cacheKey);
@@ -3380,7 +3449,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         settled = true;
         cleanupWaiter();
         release(true);
-        resolvePromise({ entries: [], timedOut: false });
+        resolvePromise({ entries: [], timedOut: false, truncated: false });
       };
       if (signal?.aborted) {
         onAbort();
@@ -3393,7 +3462,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           settled = true;
           cleanupWaiter();
           release(true);
-          resolvePromise({ entries: [], timedOut: true });
+          resolvePromise({ entries: [], timedOut: true, truncated: false });
           return;
         }
         timer = setTimeout(() => {
@@ -3401,7 +3470,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           settled = true;
           cleanupWaiter();
           release(true);
-          resolvePromise({ entries: [], timedOut: true });
+          resolvePromise({ entries: [], timedOut: true, truncated: false });
         }, remainingMs);
         timer.unref?.();
       }
@@ -3412,14 +3481,18 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           settled = true;
           cleanupWaiter();
           release(false);
-          resolvePromise({ entries: res.entries, timedOut: !res.complete });
+          resolvePromise({
+            entries: res.entries,
+            timedOut: !res.complete && !res.truncated,
+            truncated: res.truncated,
+          });
         },
         () => {
           if (settled) return;
           settled = true;
           cleanupWaiter();
           release(false);
-          resolvePromise({ entries: [], timedOut: true });
+          resolvePromise({ entries: [], timedOut: true, truncated: false });
         },
       );
     });
@@ -3826,6 +3899,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                   realSearchRoot,
                   signal,
                   grepTimeoutMs,
+                  "grep_files",
                 );
                 if (!nestedPosixGitignore) {
                   const elapsedBeforeGrep = Date.now() - startedAt;
@@ -3872,11 +3946,15 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                       const {
                         entries: symlinkEntries,
                         timedOut: symlinkWalkTimedOut,
+                        truncated: symlinkWalkTruncated,
                       } = await getInJailSymlinkFiles(
                         realSearchRoot,
                         signal,
                         deadlineMs,
                       );
+                      if (symlinkWalkTruncated) {
+                        rgTruncated = true;
+                      }
                       if (!symlinkWalkTimedOut) {
                         for (const { relPath, absPath } of symlinkEntries) {
                           if (signal?.aborted) break;
@@ -3909,9 +3987,20 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                             symlinkPassTimedOut = true;
                             break;
                           }
+                          // Revalidate jail containment on open so a cached
+                          // target replaced externally by an escaping symlink
+                          // can never be read outside the workspace.
+                          let realTarget: string;
+                          try {
+                            realTarget = await realpathAsync(target.absPath);
+                          } catch {
+                            continue;
+                          }
+                          if (!containsPath(realBase, realTarget)) continue;
+                          if (matchedFiles.has(realTarget)) continue;
                           let st: Stats;
                           try {
-                            st = await statAsync(target.absPath);
+                            st = await statAsync(realTarget);
                           } catch {
                             continue;
                           }
@@ -3920,11 +4009,11 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                             symlinkPassTimedOut = true;
                             break;
                           }
-                          if (await isBinaryFileAsync(target.absPath)) continue;
+                          if (await isBinaryFileAsync(realTarget)) continue;
                           symlinkCandidates.push({
-                            absPath: target.absPath,
+                            absPath: realTarget,
                             relPath: target.relPath,
-                            nativeRelPath: relative(realBase, target.absPath),
+                            nativeRelPath: relative(realBase, realTarget),
                           });
                         }
                       }
@@ -4295,6 +4384,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             (await isRgAvailable(rgBinary)) &&
             !(await hasPosixGitignoreInAncestors(realBase, realSearchRoot))
           ) {
+            const startedAt = Date.now();
             const timeoutMs = opts.grepTimeoutMs ?? GREP_TIMEOUT_MS;
             const ancestorIgnore = await collectInJailAncestorIgnoreFiles(
               realBase,
@@ -4306,8 +4396,13 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                 realSearchRoot,
                 signal,
                 timeoutMs,
+                "find_files",
               );
               if (!nestedPosixGitignore) {
+                const elapsedBeforeFind = Date.now() - startedAt;
+                if (elapsedBeforeFind >= timeoutMs) {
+                  throw new Error(`find_files timed out after ${timeoutMs}ms`);
+                }
                 const rgOutcome = await runRgFind({
                   rgBinary,
                   realBase,
@@ -4315,7 +4410,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                   glob: params.pattern,
                   globMatcher,
                   limit,
-                  timeoutMs,
+                  timeoutMs: Math.max(1, timeoutMs - elapsedBeforeFind),
                   signal,
                   ancestorIgnoreArgs: ancestorIgnore.args,
                 });
@@ -4326,23 +4421,153 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                   usedRg = true;
                   if (!truncated) {
                     const seen = new Set(found);
-                    const { entries: symlinkEntries } =
-                      await getInJailSymlinkFiles(realSearchRoot, signal);
-                    for (const { relPath } of symlinkEntries) {
-                      if (signal?.aborted) break;
-                      if (seen.has(relPath)) continue;
-                      if (globMatcher && !globMatcher(relPath)) continue;
-                      const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
-                      if (
-                        found.length >= limit ||
-                        bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
-                      ) {
-                        truncated = true;
-                        break;
+                    const deadlineMs = startedAt + timeoutMs;
+                    const symCacheKey = scanCacheKey(realSearchRoot);
+                    const cachedSymlinks = opts.readOnly
+                      ? symlinkCache.get(symCacheKey)
+                      : undefined;
+                    if (cachedSymlinks !== undefined) {
+                      if (metrics) {
+                        metrics.symlinkScanCacheHits =
+                          (metrics.symlinkScanCacheHits ?? 0) + 1;
                       }
-                      seen.add(relPath);
-                      found.push(relPath);
-                      bytes += entryBytes;
+                      for (const { relPath, absPath } of cachedSymlinks) {
+                        if (signal?.aborted) break;
+                        if (Date.now() >= deadlineMs) {
+                          truncated = true;
+                          break;
+                        }
+                        if (seen.has(relPath)) continue;
+                        if (globMatcher && !globMatcher(relPath)) continue;
+                        let realTarget: string;
+                        try {
+                          realTarget = await realpathAsync(absPath);
+                        } catch {
+                          continue;
+                        }
+                        if (!containsPath(realBase, realTarget)) continue;
+                        const entryBytes =
+                          Buffer.byteLength(relPath, "utf8") + 1;
+                        if (
+                          found.length >= limit ||
+                          bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                        ) {
+                          truncated = true;
+                          break;
+                        }
+                        seen.add(relPath);
+                        found.push(relPath);
+                        bytes += entryBytes;
+                      }
+                    } else if (
+                      opts.readOnly &&
+                      symlinkInFlight.has(symCacheKey)
+                    ) {
+                      const {
+                        entries: symlinkEntries,
+                        timedOut: symlinkWalkTimedOut,
+                        truncated: symlinkWalkTruncated,
+                      } = await getInJailSymlinkFiles(
+                        realSearchRoot,
+                        signal,
+                        deadlineMs,
+                      );
+                      if (symlinkWalkTimedOut) {
+                        if (found.length > 0) {
+                          truncated = true;
+                        } else {
+                          throw new Error(
+                            `find_files timed out after ${timeoutMs}ms`,
+                          );
+                        }
+                      } else if (symlinkWalkTruncated) {
+                        truncated = true;
+                      }
+                      for (const { relPath, absPath } of symlinkEntries) {
+                        if (signal?.aborted) break;
+                        if (seen.has(relPath)) continue;
+                        if (globMatcher && !globMatcher(relPath)) continue;
+                        let realTarget: string;
+                        try {
+                          realTarget = await realpathAsync(absPath);
+                        } catch {
+                          continue;
+                        }
+                        if (!containsPath(realBase, realTarget)) continue;
+                        const entryBytes =
+                          Buffer.byteLength(relPath, "utf8") + 1;
+                        if (
+                          found.length >= limit ||
+                          bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                        ) {
+                          truncated = true;
+                          break;
+                        }
+                        seen.add(relPath);
+                        found.push(relPath);
+                        bytes += entryBytes;
+                      }
+                    } else {
+                      if (metrics) {
+                        metrics.symlinkScanRuns =
+                          (metrics.symlinkScanRuns ?? 0) + 1;
+                      }
+                      const epochAtStart = writeEpoch;
+                      const collected: InJailSymlinkEntry[] = [];
+                      let stoppedEarly = false;
+                      const walkTimedOut = await collectInJailSymlinkFilesAsync(
+                        realBase,
+                        realSearchRoot,
+                        signal,
+                        (relPath, absPath) => {
+                          if (signal?.aborted) return false;
+                          if (collected.length >= maxCachedSymlinks) {
+                            stoppedEarly = true;
+                            truncated = true;
+                            return false;
+                          }
+                          collected.push({ relPath, absPath });
+                          if (seen.has(relPath)) return true;
+                          if (globMatcher && !globMatcher(relPath)) return true;
+                          const entryBytes =
+                            Buffer.byteLength(relPath, "utf8") + 1;
+                          if (
+                            found.length >= limit ||
+                            bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                          ) {
+                            stoppedEarly = true;
+                            truncated = true;
+                            return false;
+                          }
+                          seen.add(relPath);
+                          found.push(relPath);
+                          bytes += entryBytes;
+                          return true;
+                        },
+                        deadlineMs,
+                      );
+                      if (walkTimedOut) {
+                        if (found.length > 0) {
+                          truncated = true;
+                        } else {
+                          throw new Error(
+                            `find_files timed out after ${timeoutMs}ms`,
+                          );
+                        }
+                      } else if (
+                        opts.readOnly &&
+                        !stoppedEarly &&
+                        !signal?.aborted &&
+                        writeEpoch === epochAtStart &&
+                        scanCacheKey(realSearchRoot) === symCacheKey
+                      ) {
+                        setBoundedCacheEntry(
+                          symlinkCache,
+                          symCacheKey,
+                          collected,
+                          maxScanCacheEntries,
+                        );
+                      }
                     }
                   }
                 }
@@ -4468,9 +4693,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       try {
         const resolved = resolveJailedPath(realBase, params.path);
         assertNotGitDir(realBase, resolved, params.path);
-        mkdirSync(dirname(resolved), { recursive: true });
-        writeFileSync(resolved, params.content, "utf8");
-        onDiskMutation(resolved);
+        try {
+          mkdirSync(dirname(resolved), { recursive: true });
+          writeFileSync(resolved, params.content, "utf8");
+        } finally {
+          onDiskMutation(resolved);
+        }
         const rel = relative(realBase, resolved).replace(/\\/g, "/");
         const lines = params.content.split(/\r?\n/).length;
         const bytes = Buffer.byteLength(params.content, "utf8");
@@ -4543,8 +4771,11 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         const updated = params.replaceAll
           ? original.split(params.oldText).join(params.newText)
           : original.replace(params.oldText, () => params.newText);
-        writeFileSync(resolved, updated, "utf8");
-        onDiskMutation(resolved);
+        try {
+          writeFileSync(resolved, updated, "utf8");
+        } finally {
+          onDiskMutation(resolved);
+        }
         const rel = relative(realBase, resolved).replace(/\\/g, "/");
         const replaced = params.replaceAll ? occurrences : 1;
         return textResult(

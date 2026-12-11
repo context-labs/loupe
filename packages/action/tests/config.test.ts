@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { asMaxComments, loadConfig, resolveEventContext } from "../src/config";
+import { resolveEnsembleAndVerifyHarnesses } from "../src/run";
 
 describe("asMaxComments env parsing", () => {
   it("parses a valid positive integer", () => {
@@ -336,10 +337,14 @@ describe("loadConfig default model with whip provider", () => {
       vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
       vi.stubEnv("LOUPE_CACHE_RETENTION", "");
 
-      expect(loadConfig().cacheRetention).toBe("long");
+      const fromFile = loadConfig();
+      expect(fromFile.cacheRetention).toBe("long");
+      expect(fromFile.cacheRetentionOverride).toBeUndefined();
 
       vi.stubEnv("LOUPE_CACHE_RETENTION", "short");
-      expect(loadConfig().cacheRetention).toBe("short");
+      const fromEnv = loadConfig();
+      expect(fromEnv.cacheRetention).toBe("short");
+      expect(fromEnv.cacheRetentionOverride).toBe("short");
 
       vi.stubEnv("LOUPE_CACHE_RETENTION", "invalid");
       expect(() => loadConfig()).toThrow(/Invalid cache-retention/);
@@ -348,18 +353,51 @@ describe("loadConfig default model with whip provider", () => {
     }
   });
 
-  it("exposes verify-command-globs and cache-retention inputs and env mappings in action.yml", () => {
+  it("overrides per-leg ensemble cacheRetention when cacheRetentionOverride is explicitly set", async () => {
+    const fakeHarness = { name: "pi", review: vi.fn() };
+    const resolveOne = vi.fn().mockResolvedValue({
+      harness: fakeHarness,
+      harnessEnv: {},
+    });
+    const legs = [
+      "openai/gpt-5.4",
+      { model: "anthropic/claude-opus-4-6", cacheRetention: "long" as const },
+    ];
+
+    const withoutOverride = await resolveEnsembleAndVerifyHarnesses({
+      defaultHarnessName: "pi",
+      ensembleModels: legs,
+      resolveOne,
+    });
+    expect(withoutOverride.ensembleModels).toEqual([
+      "openai/gpt-5.4",
+      { model: "anthropic/claude-opus-4-6", cacheRetention: "long" },
+    ]);
+
+    const withOverride = await resolveEnsembleAndVerifyHarnesses({
+      defaultHarnessName: "pi",
+      ensembleModels: legs,
+      cacheRetentionOverride: "none",
+      resolveOne,
+    });
+    expect(withOverride.ensembleModels).toEqual([
+      { model: "openai/gpt-5.4", cacheRetention: "none" },
+      { model: "anthropic/claude-opus-4-6", cacheRetention: "none" },
+    ]);
+  });
+
+  it("exposes verify-command-globs and cache-retention inputs with job-level env fallbacks in action.yml", () => {
     const actionYml = readFileSync(
       join(__dirname, "..", "..", "..", "action.yml"),
       "utf8",
     );
     expect(actionYml).toContain("verify-command-globs:");
     expect(actionYml).toContain(
-      "LOUPE_VERIFY_COMMAND_GLOBS: ${{ inputs.verify-command-globs }}",
+      "LOUPE_VERIFY_COMMAND_GLOBS: ${{ inputs.verify-command-globs || env.LOUPE_VERIFY_COMMAND_GLOBS }}",
     );
     expect(actionYml).toContain("cache-retention:");
     expect(actionYml).toContain(
-      "LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention }}",
+      "LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}",
     );
   });
 });

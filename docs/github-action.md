@@ -155,7 +155,7 @@ matches none), `dir`,
 `true`), `streaming-publication` (default empty / `false`; overrides
 `.loupe.json`, and when `true` publishes each reviewer as soon as it finishes
 and updates the combined summary progressively), `prompt-cache` (default
-`true`), `cache-retention` (`none` | `short` | `long`), `prior-comments` (default `resolve`),
+`true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prior-comments` (default `resolve`),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
 directory. `verify-harness`, `verify-model`, and `verify-reasoning` override the
@@ -184,7 +184,7 @@ at least one of its scoped changed files matches TS/JS extensions (`.ts`, `.tsx`
 `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), `tsconfig*.json`, or
 `package.json`. Reviewers scoped only to non-matching files (such as docs or SQL
 migrations) skip `verify-command` and start immediately. Override the default
-file globs with the `verify-command-globs` input or comma-separated `LOUPE_VERIFY_COMMAND_GLOBS` (e.g.
+file globs with the `verify-command-globs` input or comma-separated `LOUPE_VERIFY_COMMAND_GLOBS` (omitting `with.verify-command-globs` preserves workflow-level `env.LOUPE_VERIFY_COMMAND_GLOBS`; e.g.
 `**/*.sql,**/*.ts`).
 
 The command is capped at 3 minutes by default. A large monorepo whose cold

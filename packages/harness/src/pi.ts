@@ -1594,7 +1594,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         options?.idleTimeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS);
       const cacheRetention: CacheRetention =
-        options?.cacheRetention ?? ctx.cacheRetention ?? "short";
+        ctx.cacheRetention ?? options?.cacheRetention ?? "short";
       const maxTurnRetries = Math.max(
         0,
         Math.floor(options?.maxTurnRetries ?? DEFAULT_MAX_TURN_RETRIES),
@@ -2337,6 +2337,14 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         idleTimer.unref?.();
       };
 
+      if (ctx.signal?.aborted) {
+        throw new HarnessError("pi aborted", "unknown");
+      }
+      const onExternalAbort = (): void => {
+        abortWithTimeout(new HarnessError("pi aborted", "unknown"));
+      };
+      ctx.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
       // Keep wallTimer referenced so a stalled provider stream without other
       // open handles cannot exit the process early with code 0; clearTimers()
       // releases it in finally.
@@ -2526,6 +2534,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         emitErrorOnce(scrubbed);
         throw new HarnessError(scrubbed, classifyHarnessError(scrubbed));
       } finally {
+        ctx.signal?.removeEventListener("abort", onExternalAbort);
         flushStreamingRedactors();
         clearTimers();
         unsubscribe();

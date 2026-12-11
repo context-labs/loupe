@@ -2877,4 +2877,61 @@ describe("streaming upgrade model and consensus threading", () => {
       expect(mockListResolvedLoupeFindings).toHaveBeenCalledTimes(1);
     }
   });
+
+  it("applies cacheRetention precedence: explicit Action override > per-reviewer > top-level config", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-ret-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          cacheRetention: "short",
+          reviewers: [
+            { name: "alpha", prompt: "a", cacheRetention: "long" },
+            { name: "beta", prompt: "b" },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Without explicit Action override: reviewer-level beats top-level file default.
+      const fileOnlyCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        cacheRetention: "short",
+      };
+      await runReviews(fileOnlyCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.cacheRetention,
+      ).toBe("long");
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.cacheRetention,
+      ).toBe("short");
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input
+          .cacheRetentionOverride,
+      ).toBeUndefined();
+
+      // With explicit Action override: overrides both per-reviewer and top-level file settings.
+      reset();
+      const overrideCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        cacheRetention: "none",
+        cacheRetentionOverride: "none",
+      };
+      await runReviews(overrideCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.cacheRetention,
+      ).toBe("none");
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input
+          .cacheRetentionOverride,
+      ).toBe("none");
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.cacheRetention,
+      ).toBe("none");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

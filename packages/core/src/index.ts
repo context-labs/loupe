@@ -85,6 +85,7 @@ import {
   type VerificationResult,
 } from "./parse";
 import {
+  resolveEffectiveCacheRetention,
   severityRank,
   severitiesForProfile,
   verificationSchema,
@@ -797,21 +798,8 @@ export * from "./eval";
 export * from "./graduation";
 export * from "./hotspots";
 
+export { resolveEffectiveCacheRetention };
 export type { PromptCacheRetention };
-
-/**
- * Resolve the effective prompt-cache retention to forward to a harness.
- * When `promptCache` is explicitly disabled (`false`), always force `"none"`
- * so harnesses like `pi` do not fall back to `"short"` and inject provider
- * cache breakpoints.
- */
-export function resolveEffectiveCacheRetention(
-  promptCache: boolean | undefined,
-  cacheRetention: PromptCacheRetention | undefined,
-): PromptCacheRetention | undefined {
-  if (promptCache === false) return "none";
-  return cacheRetention;
-}
 
 /** Options shared by GitHub PR review and local shift-left review. */
 export type CommonReviewRequest = {
@@ -964,6 +952,8 @@ export type CommonReviewRequest = {
    * `false`.
    */
   readonly cacheRetention?: PromptCacheRetention;
+  /** Optional cancellation signal forwarded to active harness runs. */
+  readonly signal?: AbortSignal;
   /**
    * Optional trace sink forwarded to every harness call this review makes
    * (its primary run, one-shot fallback, each ensemble model, and the
@@ -2052,6 +2042,9 @@ export async function produceReview(
 export async function produceLocalReview(
   req: LocalReviewRequest,
 ): Promise<ProducedReview> {
+  if (req.signal?.aborted) {
+    throw new Error("Review aborted");
+  }
   const { logger } = req;
   const scope = resolveScope(req);
   const { dirs, conventionPaths } = scope;
@@ -2695,6 +2688,7 @@ async function produceReviewCore(input: {
                   req.promptCache,
                   leg.cacheRetention,
                 ),
+                signal: req.signal,
                 trace: tapTrace,
                 phase: callOpts.phase,
                 reviewer: req.reviewerName ?? "default",
@@ -4177,6 +4171,8 @@ async function verifyInline(
     readonly reasoning?: ReasoningEffort;
     readonly maxTurns?: number;
     readonly cacheRetention?: PromptCacheRetention;
+    /** Optional cancellation signal forwarded to active harness runs. */
+    readonly signal?: AbortSignal;
     readonly cacheSuffix?: string;
     readonly trace?: (event: HarnessTraceEvent) => void;
   } = {},
@@ -4332,6 +4328,7 @@ async function verifyInline(
             reasoning: verifyReasoning,
             cacheKey: shardCacheKey,
             cacheRetention: verifyCacheRetention,
+            signal: req.signal,
             trace: verifyTrace,
             phase: shardPhase,
             reviewer: req.reviewerName ?? "default",
@@ -4390,6 +4387,7 @@ async function verifyInline(
                 reasoning: "low",
                 cacheKey: shardCacheKey ? `${shardCacheKey}/repair` : undefined,
                 cacheRetention: verifyCacheRetention,
+                signal: req.signal,
                 trace: verifyTrace,
                 phase: `${shardPhase}:repair`,
                 reviewer: req.reviewerName ?? "default",

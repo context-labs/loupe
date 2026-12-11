@@ -3672,7 +3672,7 @@ process.exit(2);
       });
     });
 
-    it("forwards explicit cacheRetention option (defaulting to short)", async () => {
+    it("forwards explicit cacheRetention (ctx overrides harness option, defaulting to short)", async () => {
       const workdir = makeTempDir("loupe-pi-cache-ret-");
       const seenRetentions: Array<SimpleStreamOptions["cacheRetention"]> = [];
       const streamFn: StreamFn = (model, _ctx, streamOpts) => {
@@ -3693,11 +3693,13 @@ process.exit(2);
       await piHarness({ streamFn }).review(
         makeHarnessContext(workdir, { agentic: false }),
       );
-      await piHarness({ streamFn }).review(
-        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      await piHarness({ streamFn, cacheRetention: "long" }).review(
+        makeHarnessContext(workdir, { agentic: false }),
       );
-      await piHarness({ streamFn, cacheRetention: "none" }).review(
-        makeHarnessContext(workdir, { agentic: false, cacheRetention: "long" }),
+      // Explicit ctx.cacheRetention (e.g. "none" from promptCache: false) must
+      // beat a harness-level default option.
+      await piHarness({ streamFn, cacheRetention: "long" }).review(
+        makeHarnessContext(workdir, { agentic: false, cacheRetention: "none" }),
       );
 
       expect(seenRetentions).toEqual(["short", "long", "none"]);

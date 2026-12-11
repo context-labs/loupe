@@ -104,7 +104,7 @@ inputs:
     required: false
     default: ""
   cache-retention:
-    description: "Prompt cache retention policy for harnesses that support it (none, short, or long). Overrides .loupe.json; forced to none when prompt-cache is false."
+    description: "Prompt cache retention policy for harnesses that support it (none, short, or long). Overrides top-level, per-reviewer, and per-leg .loupe.json settings; always forced to none when prompt-cache is false."
     required: false
     default: ""
   prior-comments:
@@ -157,11 +157,11 @@ runs:
         LOUPE_TIMEZONE: ${{ inputs.timezone }}
         LOUPE_MAX_TURNS: ${{ inputs.max-turns }}
         LOUPE_VERIFY_COMMAND: ${{ inputs.verify-command }}
-        LOUPE_VERIFY_COMMAND_GLOBS: ${{ inputs.verify-command-globs }}
+        LOUPE_VERIFY_COMMAND_GLOBS: ${{ inputs.verify-command-globs || env.LOUPE_VERIFY_COMMAND_GLOBS }}
         LOUPE_MAX_COMMENTS: ${{ inputs.max-comments }}
         LOUPE_PRIOR_COMMENTS: ${{ inputs.prior-comments }}
         LOUPE_CROSS_REVIEWER_DEDUP: ${{ inputs.cross-reviewer-dedup }}
         LOUPE_STREAMING_PUBLICATION: ${{ inputs.streaming-publication }}
         LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache }}
-        LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention }}
+        LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}
       run: bun run packages/action/src/main.ts

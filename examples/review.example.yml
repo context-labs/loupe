@@ -69,6 +69,9 @@ jobs:
         with:
           config: .loupe.json # harness/model/timezone/dir/whip all live here
           # streaming-publication: true # optional: publish each reviewer as it finishes and update the combined summary progressively
+          # verify-command: "bunx tsc --noEmit" # optional: run typecheck before review and after @loupe fix
+          # verify-command-globs: "**/*.ts,**/*.tsx,tsconfig*.json,package.json" # optional: limit which reviewers wait on verify-command
+          # cache-retention: short # optional: none | short | long (overrides .loupe.json; forced to none when prompt-cache is false)
         env:
           # only the secret value stays in the workflow; its NAME is in .loupe.json
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}

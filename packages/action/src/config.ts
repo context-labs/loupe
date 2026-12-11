@@ -213,6 +213,8 @@ export type Config = {
   readonly promptCache?: boolean;
   /** Prompt cache retention policy ("none" | "short" | "long"). */
   readonly cacheRetention?: PromptCacheRetention;
+  /** Explicit Action input / LOUPE_CACHE_RETENTION override (wins over per-reviewer and per-leg config). */
+  readonly cacheRetentionOverride?: PromptCacheRetention;
   /** Optional top-level precedents file path relative to `configPath`. */
   readonly precedentsFile?: string;
   /** Learned-precedents Markdown pre-loaded from the config checkout. */
@@ -363,6 +365,7 @@ export function loadConfig(
     promptCache: env.LOUPE_PROMPT_CACHE ?? file.promptCache,
     cacheRetention:
       asCacheRetention(env.LOUPE_CACHE_RETENTION) ?? file.cacheRetention,
+    cacheRetentionOverride: asCacheRetention(env.LOUPE_CACHE_RETENTION),
     precedentsFile: file.precedentsFile,
     precedentsText: file.precedentsText,
     hotspots: file.hotspots,

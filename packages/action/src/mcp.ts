@@ -56,6 +56,7 @@ import { resolveProviders } from "./config";
 import {
   loadReviewers,
   loadSettings,
+  readReviewerPromptFile,
   resolveAutoConfigPath,
   type Reviewer,
 } from "./reviewers";
@@ -98,12 +99,14 @@ async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   fn: (item: T, idx: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
+  signal?: AbortSignal,
+): Promise<Array<R | undefined>> {
+  const results = new Array<R | undefined>(items.length);
   let nextIdx = 0;
   const worker = async () => {
-    while (nextIdx < items.length) {
+    while (nextIdx < items.length && !signal?.aborted) {
       const idx = nextIdx++;
+      if (signal?.aborted) break;
       results[idx] = await fn(items[idx] as T, idx);
     }
   };
@@ -516,8 +519,12 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
         "Run a local Loupe code review on staged, uncommitted, or branch changes and return structured findings and verdict.",
       inputSchema: reviewLocalInputSchema,
     },
-    (input) =>
+    (input, extra) =>
       runTool("loupe_review_local", async () => {
+        const signal = extra?.signal;
+        if (signal?.aborted) {
+          throw new Error("Review aborted");
+        }
         const workdir = input.workdir ? resolve(input.workdir) : process.cwd();
         const configPath = input.config
           ? resolve(workdir, input.config)
@@ -532,7 +539,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
               `No .loupe.json or .loupe/config.json found for reviewer "${input.reviewer}". Pass config.`,
             );
           }
-          const reviewers = loadReviewers(configPath);
+          const reviewers = loadReviewers(configPath, { lazyPrompts: true });
           explicitReviewer = reviewers.find((r) => r.name === input.reviewer);
           if (!explicitReviewer) {
             throw new Error(
@@ -540,7 +547,9 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
             );
           }
         } else if (configPath) {
-          configuredReviewers = loadReviewers(configPath);
+          configuredReviewers = loadReviewers(configPath, {
+            lazyPrompts: true,
+          });
         }
 
         const diff = collectLocalDiffFn(workdir, {
@@ -580,8 +589,8 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
               findings: [],
               concerns: [],
               summary: "No configured reviewers matched the changed files.",
-              filesReviewed,
-              verdict: "approve",
+              filesReviewed: [],
+              verdict: "skipped",
               counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
               offDiffNotes: [],
               reviewers: [],
@@ -619,7 +628,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
               readonly name: string;
               readonly ok: true;
               readonly empty: boolean;
-              readonly result: ReviewResult;
+              readonly result?: ReviewResult;
               readonly produced?: ProducedReview;
               readonly concerns: readonly Concern[];
             }
@@ -629,12 +638,23 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
               readonly error: string;
             };
 
-        const settled = await mapWithConcurrency(
+        const rawSettled = await mapWithConcurrency(
           activeTargets,
           MAX_CONCURRENT_MCP_REVIEWERS,
           async (reviewerProfile): Promise<SettledMcpReviewer> => {
             const label = reviewerProfile?.name ?? "default";
+            if (signal?.aborted) {
+              return { name: label, ok: false, error: "Review aborted" };
+            }
             try {
+              const guidance =
+                reviewerProfile?.guidance ??
+                (configPath && reviewerProfile?.promptFile
+                  ? readReviewerPromptFile(
+                      configPath,
+                      reviewerProfile.promptFile,
+                    )
+                  : undefined);
               const harnessName =
                 input.harness ??
                 reviewerProfile?.harness ??
@@ -654,8 +674,12 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   input.model === undefined
                     ? (reviewerProfile?.ensemble ?? settings.ensemble)
                     : undefined,
+                cacheRetentionOverride: input.cacheRetention,
                 resolveOne: getResolvedHarness,
               });
+              if (signal?.aborted) {
+                return { name: label, ok: false, error: "Review aborted" };
+              }
 
               const localReq: LocalReviewRequest = {
                 diff,
@@ -666,7 +690,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                 conventionPaths: DEFAULT_CONVENTION_PATHS,
                 dirs: reviewerProfile?.dirs ?? settings.dirs,
                 reviewerName: reviewerProfile?.name,
-                guidance: reviewerProfile?.guidance,
+                guidance,
                 include: reviewerProfile?.include,
                 exclude: reviewerProfile?.exclude,
                 whenChanged: reviewerProfile?.whenChanged,
@@ -712,6 +736,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   input.cacheRetention ??
                   reviewerProfile?.cacheRetention ??
                   settings.cacheRetention,
+                signal,
                 runCache,
                 logger,
               };
@@ -733,12 +758,10 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                 };
               }
               const produced = await produceLocalReviewFn(localReq);
-              const result = reviewResultFromProduced(produced);
               return {
                 name: label,
                 ok: true,
                 empty: Boolean(produced.empty),
-                result,
                 produced,
                 concerns: produced.review.concerns,
               };
@@ -750,6 +773,15 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
               };
             }
           },
+          signal,
+        );
+
+        if (signal?.aborted) {
+          throw new Error("Review aborted");
+        }
+
+        const settled = rawSettled.filter(
+          (s): s is SettledMcpReviewer => s !== undefined,
         );
 
         const succeeded = settled.filter(
@@ -765,15 +797,18 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
 
         if (activeTargets.length === 1) {
           const only = firstSucceeded;
+          const onlyResult = only.produced
+            ? reviewResultFromProduced(only.produced)
+            : (only.result as ReviewResult);
           const findings: readonly Finding[] = [
-            ...only.result.inline,
-            ...only.result.overflow,
+            ...onlyResult.inline,
+            ...onlyResult.overflow,
           ];
           const hasBlockerConcern = only.concerns.some(
             (c) => c.severity === "blocker",
           );
           const verdict =
-            only.result.requestedChanges || hasBlockerConcern
+            onlyResult.requestedChanges || hasBlockerConcern
               ? "request_changes"
               : findings.length > 0 || only.concerns.length > 0
                 ? "comment"
@@ -781,14 +816,14 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           return toolJsonResult({
             findings,
             concerns: only.concerns,
-            summary: only.result.summary,
+            summary: onlyResult.summary,
             filesReviewed,
             verdict,
             counts: summarizeFindingsCounts(findings, only.concerns),
-            offDiffNotes: only.result.dropped,
+            offDiffNotes: onlyResult.dropped,
             baseRef: diff.baseRef,
             headSha: diff.headSha,
-            diagnostics: only.result.diagnostics,
+            diagnostics: onlyResult.diagnostics,
           });
         }
 
@@ -799,7 +834,9 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           ? dedupeFindings(
               activeForDedup.map((s): ReviewerFindings => ({
                 reviewer: s.name,
-                findings: [...s.result.inline],
+                findings: s.produced
+                  ? [...s.produced.inline]
+                  : [...(s.result as ReviewResult).inline],
               })),
             )
           : undefined;
@@ -837,25 +874,40 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
             continue;
           }
           const d = dedupedMap.get(item.name);
-          const inline = d ? d.inline : item.result.inline;
-          const diagnostics = d
-            ? {
-                ...item.result.diagnostics,
-                crossReviewerDropped: d.suppressed,
-              }
-            : item.result.diagnostics;
-          const finalResult = item.produced
-            ? reviewResultFromProduced(item.produced, inline, diagnostics)
-            : {
-                ...item.result,
-                inline,
-                inlineCount: inline.length,
-                requestedChanges:
-                  inline.some((f) => f.severity === "blocker") ||
-                  item.result.overflow.some((f) => f.severity === "blocker") ||
-                  item.concerns.some((c) => c.severity === "blocker"),
-                diagnostics,
-              };
+          let finalResult: ReviewResult;
+          if (item.produced) {
+            const inline = d ? d.inline : item.produced.inline;
+            const diagnostics = d
+              ? {
+                  ...item.produced.diagnostics,
+                  crossReviewerDropped: d.suppressed,
+                }
+              : item.produced.diagnostics;
+            finalResult = reviewResultFromProduced(
+              item.produced,
+              inline,
+              diagnostics,
+            );
+          } else {
+            const baseResult = item.result as ReviewResult;
+            const inline = d ? d.inline : baseResult.inline;
+            const diagnostics = d
+              ? {
+                  ...baseResult.diagnostics,
+                  crossReviewerDropped: d.suppressed,
+                }
+              : baseResult.diagnostics;
+            finalResult = {
+              ...baseResult,
+              inline,
+              inlineCount: inline.length,
+              requestedChanges:
+                inline.some((f) => f.severity === "blocker") ||
+                baseResult.overflow.some((f) => f.severity === "blocker") ||
+                item.concerns.some((c) => c.severity === "blocker"),
+              diagnostics,
+            };
+          }
           if (finalResult.requestedChanges) anyRequestedChanges = true;
           if (finalResult.summary.trim()) {
             summaryParts.push(`[${item.name}] ${finalResult.summary.trim()}`);
@@ -884,15 +936,18 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           }
         }
 
+        const failedCount = settled.length - succeeded.length;
         const hasBlockerConcern = mergedConcerns.some(
           (c) => c.severity === "blocker",
         );
         const verdict =
           anyRequestedChanges || hasBlockerConcern
             ? "request_changes"
-            : mergedFindings.length > 0 || mergedConcerns.length > 0
-              ? "comment"
-              : "approve";
+            : failedCount > 0
+              ? "incomplete"
+              : mergedFindings.length > 0 || mergedConcerns.length > 0
+                ? "comment"
+                : "approve";
 
         return toolJsonResult({
           findings: mergedFindings,

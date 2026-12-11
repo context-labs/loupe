@@ -948,7 +948,11 @@ export async function runReviews(
           priorComments: r.priorComments ?? config.priorComments,
           procedure: r.procedure ?? config.procedure,
           promptCache: r.promptCache ?? config.promptCache,
-          cacheRetention: r.cacheRetention ?? config.cacheRetention,
+          cacheRetention:
+            config.cacheRetentionOverride ??
+            r.cacheRetention ??
+            config.cacheRetention,
+          cacheRetentionOverride: config.cacheRetentionOverride,
           deferSummary: true,
           logger,
         },
@@ -982,6 +986,7 @@ export async function runReviews(
         procedure: config.procedure,
         promptCache: config.promptCache,
         cacheRetention: config.cacheRetention,
+        cacheRetentionOverride: config.cacheRetentionOverride,
         deferSummary: true,
         logger,
       },

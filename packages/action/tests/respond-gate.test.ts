@@ -232,6 +232,7 @@ vi.mock("@loupe/core", async () => {
     listLoupeThreads,
     formatModelDisplay: actual.formatModelDisplay,
     formatModelList: actual.formatModelList,
+    resolveEffectiveCacheRetention: actual.resolveEffectiveCacheRetention,
     parseTrustedDismissalReply: actual.parseTrustedDismissalReply,
     isSameActor: actual.isSameActor,
     isBotLogin: actual.isBotLogin,
