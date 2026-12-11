@@ -1,10 +1,13 @@
 # GitHub Action
 
 `action.yml` is a composite action: it sets up Bun, installs loupe's production
-deps, and runs the reviewer against the PR. External CLI harnesses (`whip`,
-`claude`, `codex`) must be installed by the consuming workflow (though `whip`
-falls back to a pinned release binary if absent). The built-in `pi` harness runs
-in-process and requires no CLI installation step.
+deps, and runs the reviewer against the PR. External CLI harnesses (`claude`,
+`codex`) must be installed by the consuming workflow. For `whip`, CI runs
+(`CI=true` or `GITHUB_ACTIONS=true`) always skip `PATH` lookup and download
+the SHA-256-verified pinned `whip` release automatically (failing closed if
+verification or download fails), so workflows do not need a separate `whip`
+install step. The built-in `pi` harness runs in-process and requires no CLI
+installation step.
 
 ## Minimal workflow
 
@@ -24,10 +27,6 @@ jobs:
     continue-on-error: true # advisory: never block a PR
     steps:
       - uses: actions/checkout@v4
-      - name: Install whip
-        run: |
-          curl -fsSL -o whip https://github.com/context-labs/whip/releases/download/v0.6.5/whip-linux-x64
-          chmod +x whip && sudo mv whip /usr/local/bin/whip
       - uses: context-labs/loupe@v0
         with:
           harness: whip
@@ -224,7 +223,8 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),
 `LOUPE_VERIFY_COMMAND` (base-controlled command for type-check ground truth),
 `LOUPE_VERIFY_COMMAND_GLOBS` (comma-separated globs gating which reviewers run `verify-command`; defaults to TS/JS files, `tsconfig*.json`, and `package.json`),
-`LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes).
+`LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes),
+`LOUPE_PINNED_WHIP_ONLY` (trimmed, case-insensitive `1` or `true` skips `PATH` probing for `whip` and requires the SHA-256-verified pinned release; always enforced in CI when `CI=true` or `GITHUB_ACTIONS=true`).
 Comment/chat mode is auto-detected from `GITHUB_EVENT_NAME` (`issue_comment` /
 `pull_request_review_comment`), which the runner sets. Under `workflow_dispatch`
 only, a gated runner workflow may pass `LOUPE_EVENT_NAME`

@@ -16,7 +16,7 @@ import {
   forwardedSecretValues,
   redactSecrets,
 } from "./trace";
-import { resolveWhipBinary } from "./whip-binary";
+import { PINNED_WHIP_TAG, resolveWhipBinary } from "./whip-binary";
 
 export {
   HarnessError,
@@ -1427,7 +1427,13 @@ export function whipHarness(options?: {
     available: () => resolveWhipBinary(null).then((b) => b !== null),
     review: async (ctx) => {
       const deadlineMs = Date.now() + timeoutMs;
-      const binary = (await resolveWhipBinary(ctx.logger)) ?? "whip";
+      const binary = await resolveWhipBinary(ctx.logger);
+      if (!binary) {
+        throw new HarnessError(
+          `whip binary unavailable (pinned release ${PINNED_WHIP_TAG} could not be verified or installed)`,
+          "unknown",
+        );
+      }
       const target = resolveWhipTargetForCli(ctx.model, ctx.whipConfig);
       const effectiveModelSpec =
         ctx.model?.trim() ||
