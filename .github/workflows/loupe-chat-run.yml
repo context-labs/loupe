@@ -3,11 +3,12 @@ name: "loupe chat runner"
 # Privileged runner for @loupe PR comments on loupe's own PRs, dispatched by
 # loupe-chat.yml after authorization and same-repo PR verification. Kept in a
 # separate workflow_dispatch workflow so the public issue_comment workflow
-# never requests id-token: write or contents: write (INF-8987).
+# never requests id-token: write or contents: write.
 #
 # Defense in depth: the unprivileged `verify` job re-verifies comment binding,
-# @loupe mention, admin/write collaborator permission, and same-repo PR head
-# from the GitHub API before the `chat` job receives OIDC/Infisical secrets.
+# @loupe mention, non-bot admin/maintain/write collaborator permission, and
+# same-repo PR head from the GitHub API before the `chat` job receives
+# OIDC secrets.
 
 on:
   workflow_dispatch:
@@ -138,15 +139,23 @@ jobs:
                 deny("Comment has no author login; skipping.");
                 return;
               }
+              if (
+                comment.user?.type?.toLowerCase() === "bot" ||
+                /\[bot\]$/i.test(login) ||
+                login.toLowerCase() === "github-actions"
+              ) {
+                deny(`Commenter ${login} is a bot account; skipping.`);
+                return;
+              }
               const { data: perm } =
                 await github.rest.repos.getCollaboratorPermissionLevel({
                   owner,
                   repo,
                   username: login,
                 });
-              if (!["admin", "write"].includes(perm.permission)) {
+              if (!["admin", "maintain", "write"].includes(perm.permission)) {
                 deny(
-                  `Commenter ${login} has permission '${perm.permission}' (need admin/write); skipping.`,
+                  `Commenter ${login} has permission '${perm.permission}' (need admin/maintain/write); skipping.`,
                 );
                 return;
               }
@@ -265,7 +274,10 @@ jobs:
                 ...(comment.html_url ? { html_url: comment.html_url } : {}),
                 body: comment.body ?? "",
                 author_association: comment.author_association ?? "NONE",
-                user: { login: comment.user?.login ?? "" },
+                user: {
+                  login: comment.user?.login ?? "",
+                  ...(comment.user?.type ? { type: comment.user.type } : {}),
+                },
               },
             };
             fs.writeFileSync(outPath, JSON.stringify(payload), {

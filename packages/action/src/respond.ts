@@ -36,6 +36,8 @@ import {
   listLoupeThreads,
   listOpenLoupeFindings,
   makeOctokit,
+  parseFindingMarker,
+  parseLoupeThreadComment,
   parseTrustedDismissalReply,
   postIssueComment,
   removeDiffFile,
@@ -1959,7 +1961,7 @@ async function runFix(
 }
 
 /** The triggering comment plus the actor and optional inline review thread fields. */
-interface CommentEvent {
+export interface CommentEvent {
   id?: number;
   inReplyToId?: number;
   path?: string;
@@ -1970,9 +1972,10 @@ interface CommentEvent {
   body: string;
   authorAssociation: string;
   login: string;
+  authorIsBot?: boolean;
 }
 
-type InlineThreadResolution = {
+export type InlineThreadResolution = {
   readonly replyRootCommentId?: number;
   readonly loupeThread?: LoupeThread;
   readonly promptContext?: ThreadPromptContext;
@@ -1988,13 +1991,15 @@ type InlineThreadResolution = {
 const MAYBE_TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 /** Repository permission levels that grant push access (GitHub's `permission`). */
-const PUSH_PERMISSIONS = new Set(["admin", "write"]);
+const PUSH_PERMISSIONS = new Set(["admin", "maintain", "write"]);
+
+const pushAccessCache = new WeakMap<Octokit, Map<string, Promise<boolean>>>();
 
 /**
- * Authoritative authz for chat: the command reaches agent execution, the full
- * job secret set, and a branch push, so the actor must hold real push access
- * (`admin`/`write`) on the repo (not merely org membership or read-only
- * collaborator access). Fails closed: any API error denies.
+ * Authoritative authz for chat and thread context: checks that `username`
+ * holds real push access (`admin`/`maintain`/`write`) on `owner/repo` via
+ * GitHub's collaborator permission API, caching results per `(octokit, owner,
+ * repo, username)`. Fails closed: any missing API or error denies.
  */
 async function hasPushAccess(
   octokit: Octokit,
@@ -2003,20 +2008,100 @@ async function hasPushAccess(
   username: string,
   logger: Logger,
 ): Promise<boolean> {
-  try {
-    const { data } = await octokit.repos.getCollaboratorPermissionLevel({
-      owner,
-      repo,
-      username,
-    });
-    return PUSH_PERMISSIONS.has(data.permission);
-  } catch (err) {
-    logger.warn("Could not resolve repository permission; denying", {
+  if (typeof octokit.repos?.getCollaboratorPermissionLevel !== "function") {
+    logger.warn("Repository permission API unavailable; denying", {
       login: username,
-      error: err instanceof Error ? err.message : String(err),
     });
     return false;
   }
+  let perOctokit = pushAccessCache.get(octokit);
+  if (!perOctokit) {
+    perOctokit = new Map<string, Promise<boolean>>();
+    pushAccessCache.set(octokit, perOctokit);
+  }
+  const cacheKey = `${owner.toLowerCase()}/${repo.toLowerCase()}/${username.toLowerCase()}`;
+  let pending = perOctokit.get(cacheKey);
+  if (!pending) {
+    pending = Promise.resolve()
+      .then(() =>
+        octokit.repos.getCollaboratorPermissionLevel({
+          owner,
+          repo,
+          username,
+        }),
+      )
+      .then(({ data }) =>
+        typeof data?.permission === "string"
+          ? PUSH_PERMISSIONS.has(data.permission.toLowerCase())
+          : false,
+      )
+      .catch((err: unknown) => {
+        logger.warn("Could not resolve repository permission; denying", {
+          login: username,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      });
+    perOctokit.set(cacheKey, pending);
+  }
+  return pending;
+}
+
+type ThreadAuthorCandidate = {
+  readonly login?: string | null;
+  readonly authorAssociation?: string | null;
+  readonly isBot?: boolean;
+};
+
+/**
+ * Server-side authorization gate for triggering commenters and inline review
+ * thread participants. Fails closed on missing login, bot accounts, missing or
+ * untrusted `authorAssociation`, or missing/failing push-access lookup.
+ */
+async function isAuthorizedThreadAuthor(
+  octokit: Octokit,
+  ref: Pick<PullRef, "owner" | "repo">,
+  author: ThreadAuthorCandidate,
+  logger: Logger,
+  pushAccessCache?: Map<string, boolean>,
+): Promise<boolean> {
+  const login = author.login?.trim();
+  if (!login) return false;
+  if (author.isBot || isBotLogin(login)) return false;
+  const association = author.authorAssociation?.trim().toUpperCase();
+  if (!association || !MAYBE_TRUSTED_ASSOCIATIONS.has(association)) {
+    return false;
+  }
+  const cacheKey = login.toLowerCase();
+  const cached = pushAccessCache?.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const allowed = await hasPushAccess(
+    octokit,
+    ref.owner,
+    ref.repo,
+    login,
+    logger,
+  );
+  pushAccessCache?.set(cacheKey, allowed);
+  return allowed;
+}
+
+const MAX_REST_REVIEW_COMMENT_PAGES = 20;
+const MAX_THREAD_REPLIES = 10;
+const MAX_THREAD_REPLY_CHARS = 1_500;
+
+function capRestPages<T>(): (response: { data: T[] }, done: () => void) => T[] {
+  let pages = 0;
+  return (response, done) => {
+    if (++pages >= MAX_REST_REVIEW_COMMENT_PAGES) done();
+    return response.data;
+  };
+}
+
+function truncateThreadReply(body: string): string {
+  const trimmed = body.trim();
+  if (trimmed.length <= MAX_THREAD_REPLY_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_THREAD_REPLY_CHARS)}...`;
 }
 
 /** Extract the triggering comment, actor, and inline thread metadata from the GitHub event payload. */
@@ -2035,13 +2120,17 @@ function readCommentEvent(eventPath: string): CommentEvent | undefined {
           html_url: z.string().optional(),
           body: z.string(),
           author_association: z.string(),
-          user: z.object({ login: z.string() }),
+          user: z.object({
+            login: z.string(),
+            type: z.string().optional(),
+          }),
         })
         .optional(),
     })
     .safeParse(event);
   if (!parsed.success || !parsed.data.comment) return undefined;
   const c = parsed.data.comment;
+  const authorIsBot = c.user.type?.toLowerCase() === "bot";
   return {
     ...(c.id !== undefined ? { id: c.id } : {}),
     ...(typeof c.in_reply_to_id === "number"
@@ -2055,86 +2144,38 @@ function readCommentEvent(eventPath: string): CommentEvent | undefined {
     body: c.body,
     authorAssociation: c.author_association,
     login: c.user.login,
+    ...(authorIsBot ? { authorIsBot: true } : {}),
   };
-}
-
-const MAX_REST_COMMENT_PAGES = 20;
-const MAX_THREAD_REPLIES = 10;
-const MAX_THREAD_REPLY_CHARS = 1_500;
-
-function capPages<T>(): (response: { data: T[] }, done: () => void) => T[] {
-  let pages = 0;
-  return (response, done) => {
-    pages++;
-    if (pages >= MAX_REST_COMMENT_PAGES) done();
-    return response.data;
-  };
-}
-
-function truncateThreadReply(body: string): string {
-  const trimmed = body.trim();
-  if (trimmed.length <= MAX_THREAD_REPLY_CHARS) return trimmed;
-  return `${trimmed.slice(0, MAX_THREAD_REPLY_CHARS)}...`;
 }
 
 /**
  * Resolve full inline review thread context for a `pull_request_review_comment`
  * trigger: locates the matching Loupe thread (if Loupe-authored) and collects
- * bounded, trust-filtered thread comment history + root comment ID for in-thread
- * replies.
+ * bounded, authorized thread comment history + root comment ID for in-thread
+ * replies. Unauthorized, bot, or missing-association replies and non-Loupe root
+ * comments are excluded (fail closed) before prompt construction.
  */
-async function resolveInlineThreadContext(
+export async function resolveInlineThreadContext(
   octokit: Octokit,
   ref: PullRef,
   comment: CommentEvent,
   logger: Logger,
-  opts?: { readonly isFix?: boolean },
+  opts?: { readonly isDismiss?: boolean },
 ): Promise<InlineThreadResolution> {
-  const isFix = opts?.isFix ?? false;
   let replyRootCommentId = comment.inReplyToId ?? comment.id;
   let loupeThread: LoupeThread | undefined;
-
-  const pushAccessCache = new Map<string, boolean>([[comment.login, true]]);
-  const hasCachedPushAccess = async (login: string): Promise<boolean> => {
-    const cached = pushAccessCache.get(login);
-    if (cached !== undefined) return cached;
-    const allowed = await hasPushAccess(
-      octokit,
-      ref.owner,
-      ref.repo,
-      login,
-      logger,
-    );
-    pushAccessCache.set(login, allowed);
-    return allowed;
-  };
-
-  const isTrustedThreadAuthor = async (
-    login: string | null | undefined,
-    authorAssociation: string | null | undefined,
-  ): Promise<boolean> => {
-    if (login && login === comment.login) return true;
-    if (
-      authorAssociation &&
-      !MAYBE_TRUSTED_ASSOCIATIONS.has(authorAssociation)
-    ) {
-      return false;
-    }
-    if (isFix) {
-      return login ? hasCachedPushAccess(login) : false;
-    }
-    if (
-      authorAssociation &&
-      MAYBE_TRUSTED_ASSOCIATIONS.has(authorAssociation)
-    ) {
-      return true;
-    }
-    return login ? hasCachedPushAccess(login) : false;
-  };
+  const pushAccessCache = new Map<string, boolean>();
 
   if (typeof octokit.graphql === "function") {
     try {
-      const threads = await listLoupeThreads(octokit, ref);
+      const threads = await listLoupeThreads(octokit, ref, {
+        // `@loupe dismiss` inspects `loupeThread.replies` for Loupe's own bot
+        // confirmation marker to short-circuit already-dismissed threads; prompt
+        // replies below still pass through `isAuthorizedThreadAuthor` before
+        // applying `MAX_THREAD_REPLIES`, so disable the premature 50-reply cap.
+        trustedAssociationsOnly: !opts?.isDismiss,
+        ...(opts?.isDismiss ? {} : { maxRepliesPerThread: null }),
+      });
       loupeThread = threads.find(
         (t) =>
           (replyRootCommentId !== undefined &&
@@ -2157,7 +2198,8 @@ async function resolveInlineThreadContext(
   }
 
   let restRootBody: string | undefined;
-  let restReplies: { readonly author: string; readonly body: string }[] = [];
+  let restLoupeReviewer: string | undefined;
+  const restReplies: { readonly author: string; readonly body: string }[] = [];
   if (
     !loupeThread &&
     replyRootCommentId !== undefined &&
@@ -2173,59 +2215,132 @@ async function resolveInlineThreadContext(
           pull_number: ref.pull_number,
           per_page: 100,
         },
-        capPages(),
+        capRestPages(),
       )) as ReadonlyArray<{
         readonly id: number;
         readonly in_reply_to_id?: number | null;
         readonly body?: string | null;
         readonly html_url?: string | null;
         readonly author_association?: string | null;
-        readonly user?: { readonly login?: string | null } | null;
+        readonly user?: {
+          readonly login?: string | null;
+          readonly type?: string | null;
+        } | null;
       }>;
       const byId = new Map(all.map((c) => [c.id, c]));
+      const findRootId = (startId: number): number => {
+        let current = startId;
+        const visited = new Set<number>([current]);
+        while (true) {
+          const parent = byId.get(current)?.in_reply_to_id;
+          if (typeof parent !== "number" || visited.has(parent)) break;
+          visited.add(parent);
+          current = parent;
+        }
+        return current;
+      };
       // Walk up `in_reply_to_id` in case the webhook pointed to a nested reply.
-      let rootId = replyRootCommentId;
-      const visited = new Set<number>([rootId]);
-      while (true) {
-        const parent = byId.get(rootId)?.in_reply_to_id;
-        if (typeof parent !== "number" || visited.has(parent)) break;
-        visited.add(parent);
-        rootId = parent;
-      }
+      const rootId = findRootId(replyRootCommentId);
       replyRootCommentId = rootId;
       const rootComment = byId.get(rootId);
-      if (
-        rootComment?.body &&
-        (await isTrustedThreadAuthor(
-          rootComment.user?.login,
-          rootComment.author_association,
-        ))
-      ) {
-        restRootBody = truncateThreadReply(rootComment.body);
+      const trimmedRoot = rootComment?.body?.trim();
+      if (rootComment && trimmedRoot) {
+        const rootMarker = parseFindingMarker(trimmedRoot);
+        let isVerifiedLoupeRoot = false;
+        if (rootMarker && rootComment.user?.login) {
+          if (typeof octokit.users?.getAuthenticated === "function") {
+            try {
+              const selfLogin = await getSelfLogin(octokit);
+              isVerifiedLoupeRoot = isSameActor(
+                rootComment.user.login,
+                selfLogin,
+              );
+            } catch (err) {
+              logger.debug(
+                "Failed to verify authenticated login for REST thread root; falling back to maintainer authorization",
+                {
+                  commentId: rootComment.id,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+            }
+          } else {
+            isVerifiedLoupeRoot = isSameActor(
+              rootComment.user.login,
+              "github-actions[bot]",
+            );
+          }
+        }
+        if (isVerifiedLoupeRoot && rootMarker) {
+          const parsed = parseLoupeThreadComment(trimmedRoot);
+          const parsedBody = [parsed.title, parsed.body]
+            .filter(Boolean)
+            .join("\n\n")
+            .trim();
+          if (parsedBody) {
+            restRootBody = parsedBody;
+          }
+          restLoupeReviewer = rootMarker.reviewer;
+        } else {
+          const rootAuthorized = await isAuthorizedThreadAuthor(
+            octokit,
+            ref,
+            {
+              login: rootComment.user?.login,
+              authorAssociation: rootComment.author_association,
+              isBot: rootComment.user?.type?.toLowerCase() === "bot",
+            },
+            logger,
+            pushAccessCache,
+          );
+          if (rootAuthorized) {
+            restRootBody = truncateThreadReply(trimmedRoot);
+          } else {
+            logger.debug("Omitting unauthorized non-Loupe root comment", {
+              commentId: rootComment.id,
+              login: rootComment.user?.login ?? null,
+              authorAssociation: rootComment.author_association ?? null,
+            });
+          }
+        }
       }
-      const candidates = all.filter(
-        (c) =>
-          c.in_reply_to_id === rootId &&
-          Boolean(c.body?.trim()) &&
-          (comment.id === undefined || c.id !== comment.id) &&
-          (comment.htmlUrl === undefined || c.html_url !== comment.htmlUrl),
-      );
-      const trustedRestReplies: {
-        readonly author: string;
-        readonly body: string;
-      }[] = [];
-      for (const c of candidates) {
+      for (const c of all) {
+        if (c.id === rootId) continue;
         if (
-          !(await isTrustedThreadAuthor(c.user?.login, c.author_association))
+          (comment.id !== undefined && c.id === comment.id) ||
+          (comment.htmlUrl !== undefined && c.html_url === comment.htmlUrl)
         ) {
           continue;
         }
-        trustedRestReplies.push({
-          author: c.user?.login ?? "unknown",
-          body: truncateThreadReply(c.body ?? ""),
+        if (c.in_reply_to_id !== rootId && findRootId(c.id) !== rootId) {
+          continue;
+        }
+        const trimmed = c.body?.trim();
+        if (!trimmed) continue;
+        const authorized = await isAuthorizedThreadAuthor(
+          octokit,
+          ref,
+          {
+            login: c.user?.login,
+            authorAssociation: c.author_association,
+            isBot: c.user?.type?.toLowerCase() === "bot",
+          },
+          logger,
+          pushAccessCache,
+        );
+        if (!authorized) {
+          logger.debug("Omitting unauthorized REST reply from thread context", {
+            commentId: c.id,
+            login: c.user?.login ?? null,
+            authorAssociation: c.author_association ?? null,
+          });
+          continue;
+        }
+        restReplies.push({
+          author: c.user?.login?.trim() ?? "unknown",
+          body: truncateThreadReply(trimmed),
         });
       }
-      restReplies = trustedRestReplies;
     } catch (err) {
       logger.debug("Could not fetch REST review comments for thread context", {
         error: err instanceof Error ? err.message : String(err),
@@ -2233,37 +2348,59 @@ async function resolveInlineThreadContext(
     }
   }
 
+  const authorizedGraphqlReplies: {
+    readonly author: string;
+    readonly body: string;
+  }[] = [];
+  if (loupeThread) {
+    for (const r of loupeThread.replies) {
+      if (
+        (comment.id !== undefined && r.id === comment.id) ||
+        (comment.htmlUrl !== undefined && r.url === comment.htmlUrl)
+      ) {
+        continue;
+      }
+      const trimmed = r.body.trim();
+      if (!trimmed) continue;
+      const authorized = await isAuthorizedThreadAuthor(
+        octokit,
+        ref,
+        {
+          login: r.authorMissing ? undefined : r.author,
+          authorAssociation: r.authorAssociation,
+          isBot: r.isBot,
+        },
+        logger,
+        pushAccessCache,
+      );
+      if (!authorized) {
+        logger.debug(
+          "Omitting unauthorized GraphQL reply from thread context",
+          {
+            author: r.author,
+            authorAssociation: r.authorAssociation ?? null,
+          },
+        );
+        continue;
+      }
+      authorizedGraphqlReplies.push({
+        author: r.author,
+        body: truncateThreadReply(trimmed),
+      });
+    }
+  }
+
   const path = loupeThread?.path ?? comment.path;
   const line =
     loupeThread?.line ?? comment.line ?? comment.originalLine ?? null;
-  let replies: { readonly author: string; readonly body: string }[];
-  if (loupeThread) {
-    const filteredGraphql = loupeThread.replies.filter(
-      (r) =>
-        (comment.id === undefined || r.id !== comment.id) &&
-        (comment.htmlUrl === undefined || r.url !== comment.htmlUrl),
-    );
-    const trustedGraphql: {
-      readonly author: string;
-      readonly body: string;
-    }[] = [];
-    for (const r of filteredGraphql) {
-      if (await isTrustedThreadAuthor(r.author, r.authorAssociation)) {
-        trustedGraphql.push({
-          author: r.author,
-          body: truncateThreadReply(r.body),
-        });
-      }
-    }
-    replies = trustedGraphql;
-  } else {
-    replies = restReplies;
-  }
-  const boundedReplies = replies.slice(-MAX_THREAD_REPLIES);
+  const boundedReplies = (
+    loupeThread ? authorizedGraphqlReplies : restReplies
+  ).slice(-MAX_THREAD_REPLIES);
   const findingBody = loupeThread
     ? [loupeThread.title, loupeThread.body].filter(Boolean).join("\n\n")
     : restRootBody;
 
+  const reviewer = loupeThread?.reviewer ?? restLoupeReviewer;
   const promptContext: ThreadPromptContext | undefined = path
     ? {
         path,
@@ -2273,7 +2410,7 @@ async function resolveInlineThreadContext(
           : {}),
         ...(comment.diffHunk ? { diffHunk: comment.diffHunk } : {}),
         ...(findingBody ? { findingBody } : {}),
-        ...(loupeThread?.reviewer ? { reviewer: loupeThread.reviewer } : {}),
+        ...(reviewer ? { reviewer } : {}),
         ...(boundedReplies.length > 0 ? { replies: boundedReplies } : {}),
       }
     : undefined;
@@ -2328,12 +2465,14 @@ export async function handleComment(
   // gate. Ignore silently so unauthorized actors cannot trigger writes.
   const octokit = makeOctokit(config.token, logger);
   if (
-    !MAYBE_TRUSTED_ASSOCIATIONS.has(comment.authorAssociation) ||
-    !(await hasPushAccess(
+    !(await isAuthorizedThreadAuthor(
       octokit,
-      config.owner,
-      config.repo,
-      comment.login,
+      { owner: config.owner, repo: config.repo },
+      {
+        login: comment.login,
+        authorAssociation: comment.authorAssociation,
+        isBot: comment.authorIsBot,
+      },
       logger,
     ))
   ) {
@@ -2376,7 +2515,7 @@ export async function handleComment(
     Boolean(comment.path);
   const threadCtx = isReviewThread
     ? await resolveInlineThreadContext(octokit, ref, comment, logger, {
-        isFix: Boolean(fixMatch),
+        isDismiss: Boolean(dismissMatch),
       })
     : undefined;
   const reply = makeReplySink(octokit, ref, threadCtx?.replyRootCommentId);
@@ -2652,6 +2791,8 @@ export async function handleComment(
       if (isReviewThread && threadCtx?.promptContext) {
         // Thread-scoped fix: target ONLY this single review thread's finding.
         findingsHead = initialPr.head.sha;
+        const explicitInstruction =
+          requested && !/^all$/i.test(requested) ? requested : "";
         if (threadCtx.loupeThread) {
           const t = threadCtx.loupeThread;
           findings = [
@@ -2665,8 +2806,8 @@ export async function handleComment(
               ...(t.fingerprint ? { fingerprint: t.fingerprint } : {}),
             },
           ];
-          if (requested && !/^all$/i.test(requested)) {
-            extraInstruction = requested;
+          if (explicitInstruction) {
+            extraInstruction = explicitInstruction;
           }
           const loc = t.line !== null ? `${t.path}:${t.line}` : t.path;
           await reply.update(
@@ -2674,6 +2815,13 @@ export async function handleComment(
             `🔧 Fixing this thread finding on \`${loc}\`. I'll reply here when the commit is pushed.`,
           );
         } else {
+          if (!explicitInstruction && !threadCtx.promptContext.findingBody) {
+            await reply.update(
+              ackId,
+              "I didn't find an authorized finding or fix instruction in this review thread. Specify what to change with `@loupe fix <what to change>`.",
+            );
+            return;
+          }
           await reply.update(
             ackId,
             `🔧 Working on the fix for this review thread on \`${threadCtx.promptContext.path}\`. I'll reply here when the commit is pushed.`,
@@ -2685,7 +2833,7 @@ export async function handleComment(
           ref,
           findings
             ? `fix finding on ${threadCtx.promptContext.path}`
-            : requested ||
+            : explicitInstruction ||
                 `fix review thread on ${threadCtx.promptContext.path}`,
           logger,
           findings,
