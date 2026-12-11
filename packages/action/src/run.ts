@@ -359,7 +359,15 @@ export function formatResult(result: ReviewResult): string {
       : "") +
     (result.requestedChanges ? " — requested changes" : "") +
     (isDegraded(d)
-      ? ` — degraded (mode=${d.mode}, verify=${d.verify}, scope=${d.incremental}, malformed=${d.malformedDropped.findings + d.malformedDropped.concerns})`
+      ? ` — degraded (mode=${d.mode}, verify=${d.verify}, scope=${d.incremental}, malformed=${d.malformedDropped.findings + d.malformedDropped.concerns}${
+          d.degradedLegs.length > 0
+            ? `, failedLegs=${d.degradedLegs.join("|")}`
+            : ""
+        }${
+          d.fallbackLegs && d.fallbackLegs.length > 0
+            ? `, fallbackLegs=${d.fallbackLegs.join("|")}`
+            : ""
+        })`
       : "")
   );
 }

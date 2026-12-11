@@ -35,6 +35,7 @@ import { HarnessError, classifyHarnessError } from "./errors";
 import {
   harnessChildLogger,
   listWhipProviders,
+  normalizePromptCacheKey,
   whipProviderModels,
   type Harness,
   type HarnessContext,
@@ -115,6 +116,9 @@ const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
 
 const WRAP_UP_PROMPT =
   "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered.";
+
+const EMPTY_TEXT_RECOVERY_PROMPT =
+  "Your previous response contained no final output text. Do not call any more tools. Synthesize and return your complete final answer now.";
 
 const PROVIDER_ALIASES: Record<string, string> = {
   gemini: "google",
@@ -1609,6 +1613,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let inWrapUpTurn = false;
       let promoteToHardWrapUp = false;
       let inHardWrapUpTurn = false;
+      let pendingEmptyTextRecovery = false;
+      let usedEmptyTextRecovery = false;
+      let inEmptyTextRecoveryWrapUp = false;
+      let emptyTextRecoveryFailed = false;
       let maxTurnsExceeded = false;
       const initialThinkingLevel = getActiveThinkingLevel(primary.model);
       let totalRetriesUsed = 0;
@@ -1940,7 +1948,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         },
         streamFn,
         getApiKey: () => getActiveResolved().apiKey,
-        sessionId: ctx.cacheKey,
+        sessionId: ctx.cacheKey
+          ? normalizePromptCacheKey(ctx.cacheKey)
+          : undefined,
         toolExecution: readOnly ? "parallel" : "sequential",
         transformContext: async (messages) => {
           try {
@@ -1980,7 +1990,30 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               messages: [
                 {
                   role: "user",
-                  content: WRAP_UP_PROMPT,
+                  content: inEmptyTextRecoveryWrapUp
+                    ? EMPTY_TEXT_RECOVERY_PROMPT
+                    : WRAP_UP_PROMPT,
+                  timestamp: Date.now(),
+                },
+              ],
+            };
+          }
+          if (pendingEmptyTextRecovery && !inWrapUpTurn) {
+            pendingEmptyTextRecovery = false;
+            inWrapUpTurn = true;
+            inEmptyTextRecoveryWrapUp = true;
+            log.warn(
+              "agentic turn produced empty text; entering cache-safe recovery wrap-up",
+              {
+                turnCount,
+                maxTurns,
+              },
+            );
+            return {
+              messages: [
+                {
+                  role: "user",
+                  content: EMPTY_TEXT_RECOVERY_PROMPT,
                   timestamp: Date.now(),
                 },
               ],
@@ -2002,7 +2035,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               messages: [
                 {
                   role: "user",
-                  content: WRAP_UP_PROMPT,
+                  content: inEmptyTextRecoveryWrapUp
+                    ? EMPTY_TEXT_RECOVERY_PROMPT
+                    : WRAP_UP_PROMPT,
                   timestamp: Date.now(),
                 },
               ],
@@ -2038,12 +2073,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             const canPromoteToHardWrapUp =
               inWrapUpTurn && !inHardWrapUpTurn && !hasCompleteJson;
             if (!hasCompleteJson && !canPromoteToHardWrapUp) {
-              maxTurnsExceeded = true;
+              if (inEmptyTextRecoveryWrapUp && turnCount < maxTurns) {
+                emptyTextRecoveryFailed = true;
+              } else {
+                maxTurnsExceeded = true;
+              }
             }
             blockedToolCallIds.add(beforeCtx.toolCall.id);
             return {
               block: true,
-              reason: `Turn limit (${maxTurns}) reached; stop calling tools and return your final response.`,
+              reason:
+                inEmptyTextRecoveryWrapUp && turnCount < maxTurns
+                  ? "Tool calls are disabled during final response recovery; return your final response now."
+                  : `Turn limit (${maxTurns}) reached; stop calling tools and return your final response.`,
               ...(canPromoteToHardWrapUp ? {} : { terminate: true }),
             };
           }
@@ -2094,12 +2136,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           };
         },
         finishTurn: (turn) => {
+          const hasToolCall = turn.message.content.some(
+            (block) => block.type === "toolCall",
+          );
+          const assistantText = extractAssistantText(turn.message);
+          const hasText = assistantText.trim().length > 0;
           if (inWrapUpTurn || turnCount >= maxTurns) {
-            const hasToolCall = turn.message.content.some(
-              (block) => block.type === "toolCall",
-            );
-            const assistantText = extractAssistantText(turn.message);
-            const hasText = assistantText.trim().length > 0;
             if (
               inWrapUpTurn &&
               hasToolCall &&
@@ -2127,9 +2169,24 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               return { action: "continue" };
             }
             if (hasToolCall || (inWrapUpTurn && !hasText)) {
-              maxTurnsExceeded = true;
+              if (inEmptyTextRecoveryWrapUp && turnCount < maxTurns) {
+                emptyTextRecoveryFailed = true;
+              } else {
+                maxTurnsExceeded = true;
+              }
             }
             return { action: "end" };
+          }
+          if (
+            agentic &&
+            !usedEmptyTextRecovery &&
+            !hasToolCall &&
+            !hasText &&
+            turn.message.stopReason === "stop"
+          ) {
+            pendingEmptyTextRecovery = true;
+            usedEmptyTextRecovery = true;
+            return { action: "continue" };
           }
           return undefined;
         },
@@ -2457,6 +2514,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
 
       if (maxTurnsExceeded) {
         const msg = `pi reached maxTurns (${maxTurns}) without completing a final response`;
+        emitErrorOnce(msg);
+        throw new HarnessError(msg, "unknown");
+      }
+
+      if (emptyTextRecoveryFailed) {
+        const msg = "pi finished without producing assistant text";
         emitErrorOnce(msg);
         throw new HarnessError(msg, "unknown");
       }

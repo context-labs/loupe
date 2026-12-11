@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { HarnessError, classifyHarnessError } from "./errors";
 import { piHarness } from "./pi";
 import type { HarnessTraceEvent } from "./trace";
 import {
+  MIN_SECRET_LENGTH,
   createStreamingRedactor,
   envSecretValues,
   forwardedSecretValues,
@@ -202,6 +204,42 @@ export function resolveWhipModelForCli(
   cfg: WhipConfig | undefined,
 ): string | undefined {
   return resolveWhipTargetForCli(model, cfg).model;
+}
+
+/**
+ * Maximum UTF-8 byte/character length enforced by OpenAI-compatible endpoints
+ * for `prompt_cache_key`.
+ */
+export const MAX_PROMPT_CACHE_KEY_LENGTH = 64;
+
+/**
+ * Compact a prompt-cache key to at most {@link MAX_PROMPT_CACHE_KEY_LENGTH}
+ * UTF-8 bytes so strict providers accept it without a rejected retry. Keys
+ * already within the 64-byte budget pass through unchanged; longer keys keep an
+ * up-to-47-byte, Unicode code-point-safe prefix plus a deterministic 16-hex
+ * SHA-256 suffix so sibling shards stay distinct and cross-run prefix caching
+ * remains stable.
+ */
+export function normalizePromptCacheKey(cacheKey: string): string {
+  if (Buffer.byteLength(cacheKey, "utf8") <= MAX_PROMPT_CACHE_KEY_LENGTH) {
+    return cacheKey;
+  }
+  const digest = createHash("sha256")
+    .update(cacheKey)
+    .digest("hex")
+    .slice(0, 16);
+  // Slice by Unicode code point while keeping UTF-8 byte length <= 47 so we
+  // never split surrogate pairs or exceed 64 bytes/characters on any provider.
+  const maxPrefixBytes = MAX_PROMPT_CACHE_KEY_LENGTH - 17;
+  let prefix = "";
+  let prefixBytes = 0;
+  for (const ch of cacheKey) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (prefixBytes + chBytes > maxPrefixBytes) break;
+    prefix += ch;
+    prefixBytes += chBytes;
+  }
+  return `${prefix}-${digest}`;
 }
 
 /**
@@ -682,6 +720,27 @@ export function codexHarness(): Harness {
   };
 }
 
+function whipSecretValues(ctx: HarnessContext): string[] {
+  const out = [
+    ...envSecretValues(process.env),
+    ...forwardedSecretValues(ctx.env),
+  ];
+  if (ctx.whipConfig) {
+    for (const key of whipApiKeyEnvs(ctx.whipConfig)) {
+      for (const val of [ctx.env[key], process.env[key]]) {
+        if (
+          typeof val === "string" &&
+          val.length >= MIN_SECRET_LENGTH &&
+          !out.includes(val)
+        ) {
+          out.push(val);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Stream whip's `--format json` NDJSON event stream, logging activity live
  * (tool calls at info, reply text as it arrives at debug) so a long run is
@@ -697,13 +756,11 @@ export function runWhipStreaming(
   timeoutMs = HARNESS_TIMEOUT_MS,
 ): Promise<string> {
   const log = harnessChildLogger(ctx, "whip");
-  // Known secrets (resolved credential values handed to the subprocess via env)
-  // are scrubbed from every trace payload downstream so an API key that happens
-  // to surface in a tool result or reasoning chunk never lands in the summary.
-  const secrets = [
-    ...envSecretValues(process.env),
-    ...forwardedSecretValues(ctx.env),
-  ];
+  // Known secrets (resolved credential values handed to the subprocess via env,
+  // plus every provider apiKeyEnv configured in whipConfig even if its name
+  // starts with WHIP_ or lacks a generic secret suffix) are scrubbed from every
+  // trace payload and diagnostic log.
+  const secrets = whipSecretValues(ctx);
   const scrub = (s: string | undefined): string | undefined =>
     s === undefined ? undefined : redactSecrets(s, secrets);
   // Scrub every string field on an event (delta/args/result/text/error).
@@ -774,6 +831,8 @@ export function runWhipStreaming(
     let logged = 0; // chars already flushed to the log
     let thinking = 0; // reasoning chars seen
     let thinkingLogged = 0; // reasoning chars already flushed to the log
+    let toolCalls = 0;
+    let sawDone = false;
     let stderr = "";
     let final: string | undefined;
     let firstActivity = onFirstActivity;
@@ -834,6 +893,7 @@ export function runWhipStreaming(
           }
           break;
         case "tool_start":
+          toolCalls += 1;
           if (event["name"] === "subagent") {
             inFlightSubagents += 1;
             if (inFlightSubagents === 1) idleTimer.pause();
@@ -865,6 +925,7 @@ export function runWhipStreaming(
           });
           break;
         case "done":
+          sawDone = true;
           final =
             typeof event["text"] === "string"
               ? (scrub(event["text"]) ?? "")
@@ -922,9 +983,24 @@ export function runWhipStreaming(
       flushDebugLogs();
       if (settled) return;
       const out = scrub(final ?? text) ?? "";
-      log.debug("Harness exited", { code, replyChars: out.length });
-      if (code === 0) settleResolve(out);
-      else {
+      log.debug("Harness exited", {
+        code,
+        replyChars: out.length,
+        thinkingChars: thinking,
+        toolCalls,
+        sawDone,
+      });
+      if (code === 0) {
+        if (out.trim().length === 0) {
+          log.warn("whip exited 0 with empty reply", {
+            thinkingChars: thinking,
+            toolCalls,
+            textChars: text.length,
+            sawDone,
+          });
+        }
+        settleResolve(out);
+      } else {
         const message = `whip exited ${code}: ${redactSecrets(stderr, secrets).slice(0, 2000)}`;
         settleReject(new HarnessError(message, classifyHarnessError(message)));
       }
@@ -1200,7 +1276,9 @@ export function buildWhipArgs(opts: {
   }
   if (opts.model) args.push("-m", opts.model);
   if (opts.provider) args.push("-p", opts.provider);
-  if (opts.cacheKey) args.push("-cache-key", opts.cacheKey);
+  if (opts.cacheKey) {
+    args.push("-cache-key", normalizePromptCacheKey(opts.cacheKey));
+  }
   return args;
 }
 
@@ -1290,7 +1368,9 @@ export function whipHarness(options?: {
         whipEnv["WHIP_HOME"] ?? mkdtempSync(join(tmpdir(), "loupe-whip-"));
       const systemFilePath = join(tempDir, "system-prompt.txt");
       let useSystemFile = !unsupportedSystemFileBinaries.has(binary);
-      let cacheKey = ctx.cacheKey;
+      let cacheKey = ctx.cacheKey
+        ? normalizePromptCacheKey(ctx.cacheKey)
+        : undefined;
       try {
         if (useSystemFile)
           writeFileSync(systemFilePath, ctx.systemPrompt, "utf8");
@@ -1392,9 +1472,12 @@ export function whipHarness(options?: {
                 settledUnsupported = true;
               }
               releaseProbe(settledUnsupported ? "unsupported" : "inconclusive");
+              const whipSecrets = whipSecretValues(runCtx);
               harnessChildLogger(ctx, "whip").warn(
-                "prompt cache key rejected; retrying without it. " +
-                  "Set promptCache:false to skip this retry.",
+                "prompt cache key rejected; retrying without -cache-key. Set promptCache:false to skip this retry.",
+                {
+                  error: redactSecrets(String(err), whipSecrets).slice(0, 300),
+                },
               );
               cacheKey = undefined;
               continue;

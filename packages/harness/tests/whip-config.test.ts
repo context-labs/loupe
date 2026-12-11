@@ -4,10 +4,12 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  MAX_PROMPT_CACHE_KEY_LENGTH,
   buildClaudeArgs,
   buildCodexArgs,
   buildWhipArgs,
   materializeWhipHome,
+  normalizePromptCacheKey,
   resolveWhipModelForCli,
   resolveWhipTargetForCli,
   shouldRetryWithoutCacheKey,
@@ -370,5 +372,49 @@ describe("multi-provider whip config", () => {
     });
     expect(prefixedSecondary.config["defaultModel"]).toBe("gemini-4-neon");
     expect(prefixedSecondary.config["defaultProvider"]).toBe("litellm");
+  });
+
+  it("compacts prompt cache keys longer than 64 characters deterministically without shard collisions", () => {
+    const shortKey = "loupe/acme/app/side-effects/verify/gpt-5.6-luna";
+    expect(shortKey.length).toBeLessThanOrEqual(MAX_PROMPT_CACHE_KEY_LENGTH);
+    expect(normalizePromptCacheKey(shortKey)).toBe(shortKey);
+
+    const exact64 = "a".repeat(MAX_PROMPT_CACHE_KEY_LENGTH);
+    expect(normalizePromptCacheKey(exact64)).toBe(exact64);
+
+    const shard0 =
+      "loupe/acme/monorepo/code/verify/minority/whip/gpt-5.6-luna:verify:0";
+    const shard1 =
+      "loupe/acme/monorepo/code/verify/minority/whip/gpt-5.6-luna:verify:1";
+    expect(shard0.length).toBeGreaterThan(MAX_PROMPT_CACHE_KEY_LENGTH);
+    const compacted0 = normalizePromptCacheKey(shard0);
+    const compacted1 = normalizePromptCacheKey(shard1);
+    expect(compacted0.length).toBe(MAX_PROMPT_CACHE_KEY_LENGTH);
+    expect(compacted1.length).toBe(MAX_PROMPT_CACHE_KEY_LENGTH);
+    expect(compacted0).toBe(normalizePromptCacheKey(shard0));
+    expect(compacted0).not.toBe(compacted1);
+    expect(compacted0.startsWith(shard0.slice(0, 47) + "-")).toBe(true);
+
+    const args = buildWhipArgs({
+      maxTurns: "10",
+      systemFile: "/tmp/sys.txt",
+      cacheKey: shard0,
+    });
+    const idx = args.indexOf("-cache-key");
+    expect(idx).toBeGreaterThan(-1);
+    expect(args[idx + 1]).toBe(compacted0);
+
+    // Multi-byte / surrogate-pair Unicode characters must never produce lone
+    // surrogates or exceed 64 UTF-8 bytes after compaction.
+    const unicodeKey = `${"a".repeat(46)}😀${"b".repeat(20)}`;
+    const compactedUnicode = normalizePromptCacheKey(unicodeKey);
+    expect(compactedUnicode.isWellFormed()).toBe(true);
+    expect(Buffer.byteLength(compactedUnicode, "utf8")).toBeLessThanOrEqual(
+      MAX_PROMPT_CACHE_KEY_LENGTH,
+    );
+    expect(compactedUnicode.length).toBeLessThanOrEqual(
+      MAX_PROMPT_CACHE_KEY_LENGTH,
+    );
+    expect(compactedUnicode.startsWith("a".repeat(46) + "-")).toBe(true);
   });
 });
