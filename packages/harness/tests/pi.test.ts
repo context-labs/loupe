@@ -4430,7 +4430,13 @@ process.exit(2);
       chmodSync(fakeWhip, 0o755);
 
       const prevPath = process.env["PATH"];
+      const prevCi = process.env["CI"];
+      const prevGhActions = process.env["GITHUB_ACTIONS"];
+      const prevPinnedOnly = process.env["LOUPE_PINNED_WHIP_ONLY"];
       process.env["PATH"] = `${binDir}:${prevPath ?? ""}`;
+      delete process.env["CI"];
+      delete process.env["GITHUB_ACTIONS"];
+      delete process.env["LOUPE_PINNED_WHIP_ONLY"];
       const resolvedModels: string[] = [];
       try {
         const res = await whipHarness().review(
@@ -4445,6 +4451,13 @@ process.exit(2);
       } finally {
         if (prevPath === undefined) delete process.env["PATH"];
         else process.env["PATH"] = prevPath;
+        if (prevCi === undefined) delete process.env["CI"];
+        else process.env["CI"] = prevCi;
+        if (prevGhActions === undefined) delete process.env["GITHUB_ACTIONS"];
+        else process.env["GITHUB_ACTIONS"] = prevGhActions;
+        if (prevPinnedOnly === undefined)
+          delete process.env["LOUPE_PINNED_WHIP_ONLY"];
+        else process.env["LOUPE_PINNED_WHIP_ONLY"] = prevPinnedOnly;
       }
     });
 
@@ -4477,8 +4490,14 @@ process.stdin.on("end", () => {
 
       const prevPath = process.env["PATH"];
       const prevKey = process.env["INFERENCE_API_KEY"];
+      const prevCi = process.env["CI"];
+      const prevGhActions = process.env["GITHUB_ACTIONS"];
+      const prevPinnedOnly = process.env["LOUPE_PINNED_WHIP_ONLY"];
       process.env["PATH"] = `${binDir}:${prevPath ?? ""}`;
       process.env["INFERENCE_API_KEY"] = "sk-process-env-stale-key";
+      delete process.env["CI"];
+      delete process.env["GITHUB_ACTIONS"];
+      delete process.env["LOUPE_PINNED_WHIP_ONLY"];
       try {
         const res = await whipHarness().review(
           makeHarnessContext(workdir, {
@@ -4498,6 +4517,13 @@ process.stdin.on("end", () => {
         else process.env["PATH"] = prevPath;
         if (prevKey === undefined) delete process.env["INFERENCE_API_KEY"];
         else process.env["INFERENCE_API_KEY"] = prevKey;
+        if (prevCi === undefined) delete process.env["CI"];
+        else process.env["CI"] = prevCi;
+        if (prevGhActions === undefined) delete process.env["GITHUB_ACTIONS"];
+        else process.env["GITHUB_ACTIONS"] = prevGhActions;
+        if (prevPinnedOnly === undefined)
+          delete process.env["LOUPE_PINNED_WHIP_ONLY"];
+        else process.env["LOUPE_PINNED_WHIP_ONLY"] = prevPinnedOnly;
       }
     });
 
