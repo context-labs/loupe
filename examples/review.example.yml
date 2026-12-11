@@ -52,10 +52,12 @@ jobs:
           prompt-file: .github/loupe-prompt.md
 
   # --- Variant D: config-driven (recommended for multiple repos) ------------
-  # Put ALL review policy in .loupe.json — harness, model, timezone, dir, the
-  # whip provider + model panel, and the reviewers. The workflow then only
-  # provisions: checkout, the harness binary, and the secret. Nothing to repeat
-  # across repos or between the review and chat workflows.
+  # Put ALL review policy in .loupe.json (harness, model, timezone, dir, the
+  # whip provider + model panel, and the reviewers). The workflow then only
+  # provisions: checkout, the secret, and (for claude/codex only) the CLI
+  # binary. For whip, CI automatically downloads and SHA-256-verifies the
+  # pinned release; pi runs in-process. Nothing to repeat across repos or
+  # between the review and chat workflows.
   review-config:
     runs-on: ubuntu-latest
     permissions:
@@ -64,7 +66,8 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
-      # install your harness binary here (e.g. curl the whip release), then:
+      # If using claude or codex, install that CLI here (whip is downloaded and
+      # SHA-256-verified automatically in CI; pi runs in-process). Then:
       - uses: context-labs/loupe@v0
         with:
           config: .loupe.json # harness/model/timezone/dir/whip all live here

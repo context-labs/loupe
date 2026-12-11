@@ -21,7 +21,7 @@
 bun install
 ```
 
-Requires [Bun](https://bun.sh) 1.4.5. The built-in `pi` harness runs in-process with no external CLI install; CLI harnesses (`whip`, `claude`, `codex`; default: [whip](https://github.com/context-labs/whip)) must be installed on `PATH`.
+Requires [Bun](https://bun.sh) 1.4.5. The built-in `pi` harness runs in-process with no external CLI install; `claude` and `codex` must be installed on `PATH`. Locally (non-CI), `whip` (default: [whip](https://github.com/context-labs/whip)) prefers a genuine `whip` binary on `PATH` (probed with a stripped non-secret env) and falls back to the SHA-256-verified pinned release. Set `LOUPE_PINNED_WHIP_ONLY=1` or `LOUPE_PINNED_WHIP_ONLY=true` (trimmed, case-insensitive) to skip `PATH` probing and require the pinned release locally (this is always enforced in CI when `CI=true` or `GITHUB_ACTIONS=true`).
 
 ## Run a review locally
 
