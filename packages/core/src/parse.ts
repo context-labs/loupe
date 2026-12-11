@@ -418,25 +418,29 @@ function extractTruncatedJsonObject(
   let idx = unclosedTail.indexOf("{");
   while (idx !== -1 && attempts < MAX_UNCLOSED_ATTEMPTS) {
     attempts++;
-    const slice = unclosedTail.slice(idx);
-    if (slice.length <= MAX_FALLBACK_SCAN_CHARS) {
-      const looksLikeJsonObject = /^\{\s*"(?:[^"\\]|\\.)*"\s*:/.test(slice);
-      try {
-        const parsed: unknown = parseLenient(slice);
-        if (predicate(parsed)) return slice;
-        // Stop when an actual outer JSON object parses cleanly but fails the
-        // review shape predicate (e.g. `{"findings":"oops","metadata":{"checked":[`);
-        // descending into nested properties could fabricate a clean review.
-        if (
-          looksLikeJsonObject &&
-          typeof parsed === "object" &&
-          parsed !== null &&
-          !Array.isArray(parsed)
-        ) {
-          return undefined;
+    // Skip nested JSON property values (e.g. `"metadata": {"checked":[`) so a
+    // malformed outer object cannot be bypassed by repairing one of its fields.
+    const prefix = unclosedTail.slice(0, idx);
+    if (!/"\s*:\s*$/.test(prefix)) {
+      const slice = unclosedTail.slice(idx);
+      if (slice.length <= MAX_FALLBACK_SCAN_CHARS) {
+        try {
+          const parsed: unknown = parseLenient(slice);
+          if (predicate(parsed)) return slice;
+          // Stop when an outer JSON object already carries a review key with a
+          // wrong type (e.g. `{"findings":"oops","items":[{"checked":[`), rather
+          // than descending into nested objects and fabricating a clean review.
+          if (
+            typeof parsed === "object" &&
+            parsed !== null &&
+            !Array.isArray(parsed) &&
+            REVIEW_KEYS.some((k) => k in parsed)
+          ) {
+            return undefined;
+          }
+        } catch {
+          // Not a repairable JSON object from this offset; try the next `{`.
         }
-      } catch {
-        // Not a repairable JSON object from this offset; try the next `{`.
       }
     }
     idx = unclosedTail.indexOf("{", idx + 1);

@@ -289,5 +289,16 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
   it("does not descend into nested properties of a truncated malformed review object", () => {
     const malformed = '{"findings":"oops","metadata":{"checked":[';
     expect(() => parseReviewOutput(malformed)).toThrow(/not a review/i);
+
+    const nonReviewNested = '{"status":"error","metadata":{"checked":[';
+    expect(() => parseReviewOutput(nonReviewNested)).toThrow(/not a review/i);
+
+    // Leading JSON-looking prose (no review key) must still allow recovering a
+    // subsequent truncated review object.
+    const leadingJsonProse =
+      'Preparing {"pattern":"src/**" before final review:\n{"summary":"Found null dereference","findings":[{"path":"src/a.ts","line":10,"severity":"warning","body":"Value may be null';
+    const recovered = parseReviewOutput(leadingJsonProse);
+    expect(recovered.review.summary).toBe("Found null dereference");
+    expect(recovered.review.findings).toHaveLength(1);
   });
 });
