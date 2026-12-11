@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import {
   mkdtemp as mkdtempAsync,
+  open as openAsync,
   readdir as readdirAsync,
   readFile as readFileAsync,
   realpath as realpathAsync,
@@ -72,6 +73,68 @@ const SKIP_DIR_RG_GLOBS: readonly string[] = [...SKIP_DIRS].flatMap((dir) => [
   "--glob",
   `!${dir}/**`,
 ]);
+
+function buildSkipDirRgGlobs(searchRootRel: string): readonly string[] {
+  if (!searchRootRel || searchRootRel === ".") {
+    return SKIP_DIR_RG_GLOBS;
+  }
+  const rootSegments = new Set(searchRootRel.split("/"));
+  let hasOverlap = false;
+  for (const seg of rootSegments) {
+    if (SKIP_DIRS.has(seg)) {
+      hasOverlap = true;
+      break;
+    }
+  }
+  if (!hasOverlap) {
+    return SKIP_DIR_RG_GLOBS;
+  }
+  const escapedRoot = searchRootRel.replace(/([\\*?[\]{}])/g, "\\$1");
+  const args: string[] = [];
+  for (const dir of SKIP_DIRS) {
+    if (rootSegments.has(dir)) {
+      args.push(
+        "--glob",
+        `!${escapedRoot}/**/${dir}`,
+        "--glob",
+        `!${escapedRoot}/**/${dir}/**`,
+      );
+    } else {
+      args.push("--glob", `!${dir}`, "--glob", `!${dir}/**`);
+    }
+  }
+  return args;
+}
+
+const BINARY_SNIFF_BYTES = 8192;
+
+function toDisplayRelPath(baseDir: string, targetPath: string): string {
+  const rel = relative(baseDir, targetPath);
+  return sep === "/" ? rel : rel.split(sep).join("/");
+}
+
+async function isBinaryFileAsync(absPath: string): Promise<boolean> {
+  let fh;
+  try {
+    fh = await openAsync(absPath, "r");
+    const buf = Buffer.allocUnsafe(BINARY_SNIFF_BYTES);
+    const { bytesRead } = await fh.read(buf, 0, BINARY_SNIFF_BYTES, 0);
+    // Recognize UTF-16 LE / BE BOM-marked text files so explicit-operand rg
+    // matches directory-mode rg instead of rejecting them on embedded NUL bytes.
+    if (
+      bytesRead >= 2 &&
+      ((buf[0] === 0xff && buf[1] === 0xfe) ||
+        (buf[0] === 0xfe && buf[1] === 0xff))
+    ) {
+      return false;
+    }
+    return buf.subarray(0, bytesRead).includes(0);
+  } catch {
+    return true;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
 
 const MAX_READ_LINES = 400;
 const MAX_READ_BYTES = 48 * 1024;
@@ -1064,7 +1127,7 @@ async function walkJailedFilesAsync(
     }
     visitedDirs.add(realDir);
 
-    const relDir = relative(realBase, realDir).replace(/\\/g, "/");
+    const relDir = toDisplayRelPath(realBase, realDir);
     const localRules =
       relDir === ""
         ? []
@@ -1088,7 +1151,7 @@ async function walkJailedFilesAsync(
       const fullPath = join(realDir, entry.name);
 
       if (entry.isDirectory()) {
-        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        const rel = toDisplayRelPath(realBase, fullPath);
         if (rules.length > 0 && isGitignored(rel, true, rules)) {
           continue;
         }
@@ -1097,7 +1160,7 @@ async function walkJailedFilesAsync(
       }
 
       if (entry.isFile()) {
-        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        const rel = toDisplayRelPath(realBase, fullPath);
         if (rules.length > 0 && isGitignored(rel, false, rules)) {
           continue;
         }
@@ -1124,7 +1187,7 @@ async function walkJailedFilesAsync(
         } catch {
           continue;
         }
-        const rel = relative(realBase, realEntry).replace(/\\/g, "/");
+        const rel = toDisplayRelPath(realBase, realEntry);
         if (st.isDirectory()) {
           if (rules.length > 0 && isGitignored(rel, true, rules)) {
             continue;
@@ -1157,17 +1220,29 @@ async function collectInJailSymlinkFilesAsync(
   realBase: string,
   startDir: string,
   signal: AbortSignal | undefined,
-  onFile: (relPath: string) => boolean,
-): Promise<void> {
+  onFile: (relPath: string, absPath: string) => boolean,
+  deadlineMs?: number,
+): Promise<boolean> {
+  let timedOut = false;
+  const isExpired = (): boolean => {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      timedOut = true;
+      return true;
+    }
+    return false;
+  };
+  if (isExpired()) return true;
+
   const visitedDirs = new Set<string>();
   const emittedFiles = new Set<string>();
   let realStart: string;
   try {
     realStart = await realpathAsync(startDir);
   } catch {
-    return;
+    return false;
   }
-  if (!containsPath(realBase, realStart)) return;
+  if (!containsPath(realBase, realStart)) return false;
+  if (isExpired()) return true;
 
   const initialRules = await collectAncestorGitignoreRules(realBase, realStart);
 
@@ -1176,13 +1251,13 @@ async function collectInJailSymlinkFilesAsync(
     inheritedRules: readonly GitignoreRule[],
     insideSymlinkDir: boolean,
   ): Promise<boolean> => {
-    if (signal?.aborted) return false;
+    if (signal?.aborted || isExpired()) return false;
     if (!containsPath(realBase, realDir) || visitedDirs.has(realDir)) {
       return true;
     }
     visitedDirs.add(realDir);
 
-    const relDir = relative(realBase, realDir).replace(/\\/g, "/");
+    const relDir = toDisplayRelPath(realBase, realDir);
     const localRules =
       relDir === ""
         ? []
@@ -1201,12 +1276,12 @@ async function collectInJailSymlinkFilesAsync(
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
-      if (signal?.aborted) return false;
+      if (signal?.aborted || isExpired()) return false;
       if (SKIP_DIRS.has(entry.name)) continue;
       const fullPath = join(realDir, entry.name);
 
       if (entry.isDirectory()) {
-        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        const rel = toDisplayRelPath(realBase, fullPath);
         if (rules.length > 0 && isGitignored(rel, true, rules)) {
           continue;
         }
@@ -1216,13 +1291,13 @@ async function collectInJailSymlinkFilesAsync(
 
       if (entry.isFile()) {
         if (!insideSymlinkDir) continue;
-        const rel = relative(realBase, fullPath).replace(/\\/g, "/");
+        const rel = toDisplayRelPath(realBase, fullPath);
         if (rules.length > 0 && isGitignored(rel, false, rules)) {
           continue;
         }
         if (emittedFiles.has(fullPath)) continue;
         emittedFiles.add(fullPath);
-        if (!onFile(rel)) return false;
+        if (!onFile(rel, fullPath)) return false;
         continue;
       }
 
@@ -1231,12 +1306,14 @@ async function collectInJailSymlinkFilesAsync(
         let st: Stats;
         try {
           realEntry = await realpathAsync(fullPath);
+          if (isExpired()) return false;
           if (!containsPath(realBase, realEntry)) continue;
           st = await statAsync(realEntry);
+          if (isExpired()) return false;
         } catch {
           continue;
         }
-        const rel = relative(realBase, realEntry).replace(/\\/g, "/");
+        const rel = toDisplayRelPath(realBase, realEntry);
         if (st.isDirectory()) {
           if (rules.length > 0 && isGitignored(rel, true, rules)) {
             continue;
@@ -1248,7 +1325,7 @@ async function collectInJailSymlinkFilesAsync(
           }
           if (emittedFiles.has(realEntry)) continue;
           emittedFiles.add(realEntry);
-          if (!onFile(rel)) return false;
+          if (!onFile(rel, realEntry)) return false;
         }
       }
     }
@@ -1256,6 +1333,7 @@ async function collectInJailSymlinkFilesAsync(
   };
 
   await visit(realStart, initialRules, false);
+  return timedOut;
 }
 
 const rgAvailabilityCache = new Map<string, Promise<boolean>>();
@@ -1318,6 +1396,7 @@ type RgGrepOutcome =
       readonly matches: string[];
       readonly bytes: number;
       readonly truncated: boolean;
+      readonly matchedFiles: ReadonlySet<string>;
     }
   | { readonly kind: "fallback" };
 
@@ -1329,13 +1408,14 @@ async function runRgGrep(opts: {
   readonly files?: readonly string[];
   readonly pattern: string;
   readonly caseSensitive: boolean;
-  readonly glob?: string;
   readonly globMatcher?: (relPath: string) => boolean;
   readonly maxFileBytes: number;
   readonly limit: number;
   readonly maxBytes?: number;
   readonly timeoutMs: number;
+  readonly reportedTimeoutMs?: number;
   readonly signal: AbortSignal | undefined;
+  readonly ancestorIgnoreArgs?: readonly string[];
 }): Promise<RgGrepOutcome> {
   if (opts.signal?.aborted) {
     throw new Error("grep_files aborted");
@@ -1344,10 +1424,16 @@ async function runRgGrep(opts: {
   const realSearchRoot = opts.external
     ? opts.searchRoot
     : await realpathAsync(opts.searchRoot).catch(() => opts.searchRoot);
-  const ancestorIgnore =
-    !opts.external && !opts.files
-      ? await collectInJailAncestorIgnoreFiles(opts.realBase, realSearchRoot)
-      : { args: [] as readonly string[], cleanup: async () => {} };
+  let ancestorIgnoreArgs = opts.ancestorIgnoreArgs;
+  let ownedCleanup: (() => Promise<void>) | undefined;
+  if (!ancestorIgnoreArgs && !opts.external && !opts.files) {
+    const collected = await collectInJailAncestorIgnoreFiles(
+      opts.realBase,
+      realSearchRoot,
+    );
+    ancestorIgnoreArgs = collected.args;
+    ownedCleanup = collected.cleanup;
+  }
 
   try {
     return await new Promise<RgGrepOutcome>((resolvePromise, rejectPromise) => {
@@ -1359,12 +1445,16 @@ async function runRgGrep(opts: {
       const cwd = opts.external ? dirname(opts.searchRoot) : opts.realBase;
       const target = opts.external
         ? opts.searchRoot
-        : relative(opts.realBase, opts.searchRoot).replace(/\\/g, "/") || ".";
-      const normalizedGlob = opts.glob
-        ? normalizeGlobPattern(opts.glob)
-        : undefined;
+        : relative(opts.realBase, opts.searchRoot) || ".";
+      const searchRootRel = opts.external
+        ? ""
+        : relative(opts.realBase, realSearchRoot).replace(/\\/g, "/");
       const maxBytes = opts.maxBytes ?? MAX_TOOL_OUTPUT_BYTES;
+      const reportedTimeoutMs = opts.reportedTimeoutMs ?? opts.timeoutMs;
 
+      // Never pass positive user `--glob` flags to `rg` in grep mode because
+      // ripgrep lets positive `--glob` override `.gitignore` exclusions. Rely
+      // on `globMatcher` post-filtering in `handleLine` instead.
       const args = [
         "--json",
         "--hidden",
@@ -1376,18 +1466,15 @@ async function runRgGrep(opts: {
         "--no-require-git",
         "--no-ignore-global",
         "--no-ignore-dot",
+        "--no-ignore-exclude",
         ...(!opts.external
-          ? ["--no-ignore-parent", ...ancestorIgnore.args]
+          ? ["--no-ignore-parent", ...(ancestorIgnoreArgs ?? [])]
           : []),
         "--max-filesize",
         String(opts.maxFileBytes),
         opts.caseSensitive ? "--case-sensitive" : "--ignore-case",
-        ...(!opts.external && !opts.files ? SKIP_DIR_RG_GLOBS : []),
-        ...(!opts.external &&
-        !opts.files &&
-        normalizedGlob &&
-        canPassGlobToRg(normalizedGlob)
-          ? ["--glob", normalizedGlob]
+        ...(!opts.external && !opts.files
+          ? buildSkipDirRgGlobs(searchRootRel)
           : []),
         "--regexp",
         opts.pattern,
@@ -1402,6 +1489,7 @@ async function runRgGrep(opts: {
       });
 
       const matches: string[] = [];
+      const matchedFiles = new Set<string>();
       let bytes = 0;
       let truncated = false;
       let settled = false;
@@ -1443,7 +1531,7 @@ async function runRgGrep(opts: {
       const timer = setTimeout(() => {
         fail(
           new Error(
-            `grep_files timed out after ${opts.timeoutMs}ms (pattern backtracking or oversized search)`,
+            `grep_files timed out after ${reportedTimeoutMs}ms (pattern backtracking or oversized search)`,
           ),
         );
       }, opts.timeoutMs);
@@ -1479,12 +1567,27 @@ async function runRgGrep(opts: {
         }
 
         let relPath: string;
+        let matchedKey: string;
         if (opts.external) {
           relPath = basename(opts.searchRoot);
+          matchedKey = opts.searchRoot;
+          if (opts.globMatcher && !opts.globMatcher(relPath)) return;
         } else {
           const absCandidate = resolve(opts.realBase, rawPath);
           if (!containsPath(opts.realBase, absCandidate)) return;
-          relPath = relative(opts.realBase, absCandidate).replace(/\\/g, "/");
+          relPath = toDisplayRelPath(opts.realBase, absCandidate);
+          matchedKey = absCandidate;
+          if (!opts.files) {
+            const relFromRoot = toDisplayRelPath(realSearchRoot, absCandidate);
+            if (
+              relFromRoot &&
+              relFromRoot !== "." &&
+              !relFromRoot.startsWith("..") &&
+              relFromRoot.split("/").some((seg) => SKIP_DIRS.has(seg))
+            ) {
+              return;
+            }
+          }
           if (opts.globMatcher && !opts.globMatcher(relPath)) return;
         }
 
@@ -1501,6 +1604,7 @@ async function runRgGrep(opts: {
           return;
         }
         matches.push(entry);
+        matchedFiles.add(matchedKey);
         bytes += entryBytes;
       };
 
@@ -1520,18 +1624,30 @@ async function runRgGrep(opts: {
         if (settled) return;
         if (!truncated && buffer.trim()) handleLine(buffer);
         if (truncated) {
-          finish({ kind: "ok", matches, bytes, truncated: true });
+          finish({
+            kind: "ok",
+            matches,
+            bytes,
+            truncated: true,
+            matchedFiles,
+          });
           return;
         }
         if (code === 0 || code === 1) {
-          finish({ kind: "ok", matches, bytes, truncated: false });
+          finish({
+            kind: "ok",
+            matches,
+            bytes,
+            truncated: false,
+            matchedFiles,
+          });
           return;
         }
         finish({ kind: "fallback" });
       });
     });
   } finally {
-    await ancestorIgnore.cleanup();
+    await ownedCleanup?.();
   }
 }
 
@@ -1596,7 +1712,7 @@ async function runRgFind(opts: {
         "--no-ignore-dot",
         "--no-ignore-parent",
         ...ancestorIgnoreArgs,
-        ...SKIP_DIR_RG_GLOBS,
+        ...buildSkipDirRgGlobs(relRoot),
         ...(normalizedGlob && canPassGlobToRg(normalizedGlob)
           ? ["--glob", normalizedGlob]
           : []),
@@ -2193,6 +2309,7 @@ function runGrepInWorker(opts: {
   readonly flags: string;
   readonly limit: number;
   readonly timeoutMs: number;
+  readonly reportedTimeoutMs?: number;
   readonly signal: AbortSignal | undefined;
 }): Promise<{ readonly matches: string[]; readonly truncated: boolean }> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -2202,6 +2319,7 @@ function runGrepInWorker(opts: {
     }
 
     let settled = false;
+    const reportedTimeoutMs = opts.reportedTimeoutMs ?? opts.timeoutMs;
     const worker = new Worker(GREP_WORKER_SOURCE, {
       eval: true,
       workerData: {
@@ -2235,7 +2353,7 @@ function runGrepInWorker(opts: {
     const timer = setTimeout(() => {
       fail(
         new Error(
-          `grep_files timed out after ${opts.timeoutMs}ms (pattern backtracking or oversized search)`,
+          `grep_files timed out after ${reportedTimeoutMs}ms (pattern backtracking or oversized search)`,
         ),
       );
     }, opts.timeoutMs);
@@ -3253,150 +3371,487 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           : undefined;
         const grepTimeoutMs = opts.grepTimeoutMs ?? GREP_TIMEOUT_MS;
         const rgBinary = opts.rgBinary === undefined ? "rg" : opts.rgBinary;
+        const rgAvailable =
+          rgBinary !== null && (await isRgAvailable(rgBinary));
         const maxCandidateFiles = Math.max(
           1,
           opts.maxGrepCandidateFiles ?? MAX_GREP_CANDIDATE_FILES,
         );
 
-        const candidateFiles: { absPath: string; relPath: string }[] = [];
+        let matches: string[] | undefined;
+        let truncated = false;
         let candidateCapReached = false;
-        const collectCandidate = (
-          absPath: string,
-          relPath: string,
-          st: Stats,
-        ): boolean => {
-          if (signal?.aborted) return false;
-          if (globMatcher && !globMatcher(relPath)) return true;
-          if (!st.isFile() || st.size > maxFileBytes) return true;
-          if (candidateFiles.length >= maxCandidateFiles) {
-            candidateCapReached = true;
-            return false;
-          }
-          candidateFiles.push({ absPath, relPath });
-          return true;
-        };
+        let candidateFilesCount = 0;
 
         const rootStat = await statAsync(searchRoot);
         if (rootStat.isFile()) {
           const rel = external
             ? basename(searchRoot)
-            : relative(realBase, searchRoot).replace(/\\/g, "/");
-          collectCandidate(searchRoot, rel, rootStat);
-        } else {
-          await walkJailedFilesAsync(
-            realBase,
-            searchRoot,
-            signal,
-            collectCandidate,
-            globMatcher,
-          );
-        }
+            : toDisplayRelPath(realBase, searchRoot);
+          if (
+            (globMatcher && !globMatcher(rel)) ||
+            rootStat.size > maxFileBytes
+          ) {
+            return textResult("No matches found.", secrets);
+          }
+          if (await isBinaryFileAsync(searchRoot)) {
+            return textResult("No matches found.", secrets);
+          }
 
-        if (candidateFiles.length === 0) {
-          return textResult("No matches found.", secrets);
-        }
-
-        let matches: string[] | undefined;
-        let truncated = false;
-
-        if (rgBinary !== null && (await isRgAvailable(rgBinary))) {
-          if (external) {
+          if (rgAvailable && rgBinary !== null) {
+            const nativeFileArg = external
+              ? undefined
+              : [relative(realBase, searchRoot)];
             const rgOutcome = await runRgGrep({
               rgBinary,
               realBase,
               searchRoot,
-              external: true,
+              external,
+              ...(nativeFileArg ? { files: nativeFileArg } : {}),
               pattern: params.pattern,
               caseSensitive: params.caseSensitive !== false,
+              globMatcher,
               maxFileBytes,
               limit,
               timeoutMs: grepTimeoutMs,
+              reportedTimeoutMs: grepTimeoutMs,
               signal,
             });
             if (rgOutcome.kind === "ok") {
               matches = rgOutcome.matches;
               truncated = rgOutcome.truncated;
             }
-          } else {
-            const collectedMatches: string[] = [];
-            let collectedBytes = 0;
-            let rgTruncated = false;
-            let rgSucceeded = true;
-            const startedAt = Date.now();
+          }
 
-            for (
-              let offset = 0;
-              offset < candidateFiles.length;
-              offset += RG_FILE_BATCH_SIZE
+          if (matches === undefined) {
+            const workerOutcome = await runGrepInWorker({
+              files: [{ absPath: searchRoot, relPath: rel }],
+              pattern: params.pattern,
+              flags,
+              limit,
+              timeoutMs: grepTimeoutMs,
+              reportedTimeoutMs: grepTimeoutMs,
+              signal,
+            });
+            matches = workerOutcome.matches;
+            truncated = workerOutcome.truncated;
+          }
+        } else {
+          let rgReturnedFallback = false;
+
+          if (!external && rgAvailable && rgBinary !== null) {
+            const realSearchRoot = await realpathAsync(searchRoot).catch(
+              () => searchRoot,
+            );
+            if (
+              !(await hasPosixGitignoreInAncestors(realBase, realSearchRoot))
             ) {
-              const remainingLimit = limit - collectedMatches.length;
-              const remainingBytes = MAX_TOOL_OUTPUT_BYTES - collectedBytes;
-              if (remainingLimit <= 0 || remainingBytes <= 0) {
-                rgTruncated = true;
-                break;
-              }
-              const elapsed = Date.now() - startedAt;
-              const remainingTimeoutMs = Math.max(1, grepTimeoutMs - elapsed);
-              if (elapsed >= grepTimeoutMs) {
-                throw new Error(
-                  `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
-                );
-              }
-              const chunk = candidateFiles
-                .slice(offset, offset + RG_FILE_BATCH_SIZE)
-                .map((f) => f.relPath);
-              const rgOutcome = await runRgGrep({
-                rgBinary,
+              const ancestorIgnore = await collectInJailAncestorIgnoreFiles(
                 realBase,
-                searchRoot,
-                external: false,
-                files: chunk,
-                pattern: params.pattern,
-                caseSensitive: params.caseSensitive !== false,
-                glob: params.glob,
-                globMatcher,
-                maxFileBytes,
-                limit: remainingLimit,
-                maxBytes: remainingBytes,
-                timeoutMs: remainingTimeoutMs,
-                signal,
-              });
-              if (rgOutcome.kind !== "ok") {
-                rgSucceeded = false;
-                break;
-              }
-              collectedMatches.push(...rgOutcome.matches);
-              collectedBytes += rgOutcome.bytes;
-              if (rgOutcome.truncated) {
-                rgTruncated = true;
-                break;
-              }
-            }
+                realSearchRoot,
+              );
+              try {
+                const startedAt = Date.now();
+                const nestedPosixGitignore = await hasPosixGitignoreInSubtree({
+                  rgBinary,
+                  realBase,
+                  searchRoot,
+                  ancestorIgnoreArgs: ancestorIgnore.args,
+                  timeoutMs: grepTimeoutMs,
+                  signal,
+                });
+                if (!nestedPosixGitignore) {
+                  const elapsedBeforeGrep = Date.now() - startedAt;
+                  if (elapsedBeforeGrep >= grepTimeoutMs) {
+                    throw new Error(
+                      `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
+                    );
+                  }
+                  const rgOutcome = await runRgGrep({
+                    rgBinary,
+                    realBase,
+                    searchRoot,
+                    external: false,
+                    pattern: params.pattern,
+                    caseSensitive: params.caseSensitive !== false,
+                    globMatcher,
+                    maxFileBytes,
+                    limit,
+                    maxBytes: MAX_TOOL_OUTPUT_BYTES,
+                    timeoutMs: Math.max(1, grepTimeoutMs - elapsedBeforeGrep),
+                    reportedTimeoutMs: grepTimeoutMs,
+                    signal,
+                    ancestorIgnoreArgs: ancestorIgnore.args,
+                  });
+                  if (rgOutcome.kind === "fallback") {
+                    rgReturnedFallback = true;
+                  } else {
+                    const collectedMatches = [...rgOutcome.matches];
+                    let collectedBytes = rgOutcome.bytes;
+                    let rgTruncated = rgOutcome.truncated;
+                    const matchedFiles = rgOutcome.matchedFiles;
 
-            if (rgSucceeded) {
-              matches = collectedMatches;
-              truncated = rgTruncated;
+                    // Even when pass 1 filled exactly `limit` matches with
+                    // `truncated: false`, probe in-jail symlinks so additional
+                    // matches accurately report truncation rather than dropping
+                    // silently.
+                    if (!rgTruncated) {
+                      const deadlineMs = startedAt + grepTimeoutMs;
+                      const seenSymlinkAbsPaths = new Set<string>();
+                      const rawSymlinkTargets: {
+                        readonly absPath: string;
+                        readonly relPath: string;
+                      }[] = [];
+                      const symlinkWalkTimedOut =
+                        await collectInJailSymlinkFilesAsync(
+                          realBase,
+                          searchRoot,
+                          signal,
+                          (relPath, absPath) => {
+                            if (signal?.aborted) return false;
+                            if (
+                              seenSymlinkAbsPaths.has(absPath) ||
+                              matchedFiles.has(absPath)
+                            ) {
+                              return true;
+                            }
+                            if (globMatcher && !globMatcher(relPath)) {
+                              return true;
+                            }
+                            seenSymlinkAbsPaths.add(absPath);
+                            rawSymlinkTargets.push({ absPath, relPath });
+                            return true;
+                          },
+                          deadlineMs,
+                        );
+
+                      let symlinkPassTimedOut = symlinkWalkTimedOut;
+                      const symlinkCandidates: {
+                        readonly absPath: string;
+                        readonly relPath: string;
+                        readonly nativeRelPath: string;
+                      }[] = [];
+                      if (!symlinkPassTimedOut) {
+                        for (const target of rawSymlinkTargets) {
+                          if (signal?.aborted) {
+                            throw new Error("grep_files aborted");
+                          }
+                          if (Date.now() >= deadlineMs) {
+                            symlinkPassTimedOut = true;
+                            break;
+                          }
+                          let st: Stats;
+                          try {
+                            st = await statAsync(target.absPath);
+                          } catch {
+                            continue;
+                          }
+                          if (!st.isFile() || st.size > maxFileBytes) continue;
+                          if (Date.now() >= deadlineMs) {
+                            symlinkPassTimedOut = true;
+                            break;
+                          }
+                          if (await isBinaryFileAsync(target.absPath)) continue;
+                          symlinkCandidates.push({
+                            absPath: target.absPath,
+                            relPath: target.relPath,
+                            nativeRelPath: relative(realBase, target.absPath),
+                          });
+                        }
+                      }
+
+                      if (symlinkPassTimedOut) {
+                        if (collectedMatches.length > 0) {
+                          rgTruncated = true;
+                        } else {
+                          throw new Error(
+                            `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
+                          );
+                        }
+                      }
+
+                      for (
+                        let offset = 0;
+                        !symlinkPassTimedOut &&
+                        offset < symlinkCandidates.length;
+                        offset += RG_FILE_BATCH_SIZE
+                      ) {
+                        const remainingLimit = Math.max(
+                          0,
+                          limit - collectedMatches.length,
+                        );
+                        const remainingBytes = Math.max(
+                          0,
+                          MAX_TOOL_OUTPUT_BYTES - collectedBytes,
+                        );
+                        const probeOnly =
+                          remainingLimit === 0 || remainingBytes === 0;
+                        const elapsed = Date.now() - startedAt;
+                        if (elapsed >= grepTimeoutMs) {
+                          if (collectedMatches.length > 0) {
+                            rgTruncated = true;
+                            break;
+                          }
+                          throw new Error(
+                            `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
+                          );
+                        }
+                        const remainingTimeoutMs = Math.max(
+                          1,
+                          grepTimeoutMs - elapsed,
+                        );
+                        const chunk = symlinkCandidates
+                          .slice(offset, offset + RG_FILE_BATCH_SIZE)
+                          .map((f) => f.nativeRelPath);
+                        let symlinkOutcome: RgGrepOutcome;
+                        try {
+                          symlinkOutcome = await runRgGrep({
+                            rgBinary,
+                            realBase,
+                            searchRoot,
+                            external: false,
+                            files: chunk,
+                            pattern: params.pattern,
+                            caseSensitive: params.caseSensitive !== false,
+                            globMatcher,
+                            maxFileBytes,
+                            limit: probeOnly ? 0 : remainingLimit,
+                            maxBytes: probeOnly ? 0 : remainingBytes,
+                            timeoutMs: remainingTimeoutMs,
+                            reportedTimeoutMs: grepTimeoutMs,
+                            signal,
+                          });
+                        } catch (err) {
+                          if (
+                            !signal?.aborted &&
+                            collectedMatches.length > 0 &&
+                            err instanceof Error &&
+                            /timed out/i.test(err.message)
+                          ) {
+                            rgTruncated = true;
+                            break;
+                          }
+                          throw err;
+                        }
+                        if (symlinkOutcome.kind !== "ok") {
+                          let workerOutcome: {
+                            readonly matches: string[];
+                            readonly truncated: boolean;
+                          };
+                          try {
+                            workerOutcome = await runGrepInWorker({
+                              files: symlinkCandidates.slice(offset),
+                              pattern: params.pattern,
+                              flags,
+                              limit: probeOnly ? 1 : remainingLimit,
+                              timeoutMs: remainingTimeoutMs,
+                              reportedTimeoutMs: grepTimeoutMs,
+                              signal,
+                            });
+                          } catch (err) {
+                            if (
+                              !signal?.aborted &&
+                              collectedMatches.length > 0 &&
+                              err instanceof Error &&
+                              /timed out/i.test(err.message)
+                            ) {
+                              rgTruncated = true;
+                              break;
+                            }
+                            throw err;
+                          }
+                          if (probeOnly) {
+                            if (
+                              workerOutcome.matches.length > 0 ||
+                              workerOutcome.truncated
+                            ) {
+                              rgTruncated = true;
+                            }
+                            break;
+                          }
+                          for (const entry of workerOutcome.matches) {
+                            const entryBytes =
+                              Buffer.byteLength(entry, "utf8") + 1;
+                            if (
+                              collectedMatches.length >= limit ||
+                              collectedBytes + entryBytes >
+                                MAX_TOOL_OUTPUT_BYTES
+                            ) {
+                              rgTruncated = true;
+                              break;
+                            }
+                            collectedMatches.push(entry);
+                            collectedBytes += entryBytes;
+                          }
+                          if (workerOutcome.truncated) {
+                            rgTruncated = true;
+                          }
+                          break;
+                        }
+                        if (probeOnly) {
+                          if (symlinkOutcome.truncated) {
+                            rgTruncated = true;
+                            break;
+                          }
+                          continue;
+                        }
+                        collectedMatches.push(...symlinkOutcome.matches);
+                        collectedBytes += symlinkOutcome.bytes;
+                        if (symlinkOutcome.truncated) {
+                          rgTruncated = true;
+                          break;
+                        }
+                      }
+                    }
+
+                    matches = collectedMatches;
+                    truncated = rgTruncated;
+                  }
+                }
+              } finally {
+                await ancestorIgnore.cleanup();
+              }
             }
           }
-        }
 
-        if (matches === undefined) {
-          const workerOutcome = await runGrepInWorker({
-            files: candidateFiles,
-            pattern: params.pattern,
-            flags,
-            limit,
-            timeoutMs: grepTimeoutMs,
-            signal,
-          });
-          matches = workerOutcome.matches;
-          truncated = workerOutcome.truncated;
+          if (matches === undefined) {
+            const candidateFiles: { absPath: string; relPath: string }[] = [];
+            const collectCandidate = (
+              absPath: string,
+              relPath: string,
+              st: Stats,
+            ): boolean => {
+              if (signal?.aborted) return false;
+              if (globMatcher && !globMatcher(relPath)) return true;
+              if (!st.isFile() || st.size > maxFileBytes) return true;
+              if (candidateFiles.length >= maxCandidateFiles) {
+                candidateCapReached = true;
+                return false;
+              }
+              candidateFiles.push({ absPath, relPath });
+              return true;
+            };
+
+            await walkJailedFilesAsync(
+              realBase,
+              searchRoot,
+              signal,
+              collectCandidate,
+              globMatcher,
+            );
+            candidateFilesCount = candidateFiles.length;
+
+            if (candidateFiles.length === 0) {
+              return textResult("No matches found.", secrets);
+            }
+
+            if (rgAvailable && rgBinary !== null && !rgReturnedFallback) {
+              const collectedMatches: string[] = [];
+              let collectedBytes = 0;
+              let rgTruncated = false;
+              let rgSucceeded = true;
+              const startedAt = Date.now();
+
+              for (
+                let offset = 0;
+                offset < candidateFiles.length;
+                offset += RG_FILE_BATCH_SIZE
+              ) {
+                const remainingLimit = Math.max(
+                  0,
+                  limit - collectedMatches.length,
+                );
+                const remainingBytes = Math.max(
+                  0,
+                  MAX_TOOL_OUTPUT_BYTES - collectedBytes,
+                );
+                const probeOnly = remainingLimit === 0 || remainingBytes === 0;
+                const elapsed = Date.now() - startedAt;
+                const remainingTimeoutMs = Math.max(1, grepTimeoutMs - elapsed);
+                if (elapsed >= grepTimeoutMs) {
+                  throw new Error(
+                    `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
+                  );
+                }
+                const chunkEntries = candidateFiles.slice(
+                  offset,
+                  offset + RG_FILE_BATCH_SIZE,
+                );
+                const chunk: string[] = [];
+                for (const entry of chunkEntries) {
+                  if (signal?.aborted) {
+                    throw new Error("grep_files aborted");
+                  }
+                  if (Date.now() - startedAt >= grepTimeoutMs) {
+                    throw new Error(
+                      `grep_files timed out after ${grepTimeoutMs}ms (pattern backtracking or oversized search)`,
+                    );
+                  }
+                  if (await isBinaryFileAsync(entry.absPath)) continue;
+                  chunk.push(relative(realBase, entry.absPath));
+                }
+                if (chunk.length === 0) continue;
+                const rgOutcome = await runRgGrep({
+                  rgBinary,
+                  realBase,
+                  searchRoot,
+                  external: false,
+                  files: chunk,
+                  pattern: params.pattern,
+                  caseSensitive: params.caseSensitive !== false,
+                  globMatcher,
+                  maxFileBytes,
+                  limit: probeOnly ? 0 : remainingLimit,
+                  maxBytes: probeOnly ? 0 : remainingBytes,
+                  timeoutMs: remainingTimeoutMs,
+                  reportedTimeoutMs: grepTimeoutMs,
+                  signal,
+                });
+                if (rgOutcome.kind !== "ok") {
+                  rgSucceeded = false;
+                  break;
+                }
+                if (probeOnly) {
+                  if (rgOutcome.truncated) {
+                    rgTruncated = true;
+                    break;
+                  }
+                  continue;
+                }
+                collectedMatches.push(...rgOutcome.matches);
+                collectedBytes += rgOutcome.bytes;
+                if (rgOutcome.truncated) {
+                  rgTruncated = true;
+                  break;
+                }
+              }
+
+              if (rgSucceeded) {
+                matches = collectedMatches;
+                truncated = rgTruncated;
+              }
+            }
+
+            if (matches === undefined) {
+              const workerOutcome = await runGrepInWorker({
+                files: candidateFiles,
+                pattern: params.pattern,
+                flags,
+                limit,
+                timeoutMs: grepTimeoutMs,
+                reportedTimeoutMs: grepTimeoutMs,
+                signal,
+              });
+              matches = workerOutcome.matches;
+              truncated = workerOutcome.truncated;
+            }
+          }
         }
 
         if (matches.length === 0) {
           if (candidateCapReached) {
             return textResult(
-              `No matches found in the first ${candidateFiles.length} eligible files (truncated; narrow path or glob to search remaining files).`,
+              `No matches found in the first ${candidateFilesCount} eligible files (truncated; narrow path or glob to search remaining files).`,
               secrets,
             );
           }
@@ -3404,11 +3859,11 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         }
         let suffix = "";
         if (truncated && candidateCapReached) {
-          suffix = `\n... [truncated at ${matches.length} match(es); search also stopped after ${candidateFiles.length} eligible files]`;
+          suffix = `\n... [truncated at ${matches.length} match(es); search also stopped after ${candidateFilesCount} eligible files]`;
         } else if (truncated) {
           suffix = `\n... [truncated at ${matches.length} match(es)]`;
         } else if (candidateCapReached) {
-          suffix = `\n... [truncated: searched only the first ${candidateFiles.length} eligible files; narrow path or glob to search remaining files]`;
+          suffix = `\n... [truncated: searched only the first ${candidateFilesCount} eligible files; narrow path or glob to search remaining files]`;
         }
         return textResult(`${matches.join("\n")}${suffix}`, secrets);
       } catch (err) {

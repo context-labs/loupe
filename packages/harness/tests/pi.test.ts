@@ -48,6 +48,7 @@ import {
   clearPiPromptCacheKeyMemo,
   createPiAuthContext,
   isCompleteJsonObjectText,
+  lengthRecoveryThinkingLevel,
   wrapUpThinkingLevel,
 } from "../src/pi";
 import {
@@ -1131,6 +1132,7 @@ describe("pi-tools gating and execution", () => {
       workdir,
       agentic: true,
       readOnly: true,
+      rgBinary: null,
       maxGrepCandidateFiles: 2,
     });
     const cappedGrep = cappedTools.find((t) => t.name === "grep_files");
@@ -2809,8 +2811,15 @@ if (args.includes("--follow") || args.includes("-L")) {
   process.exit(2);
 }
 if (args.includes("--files")) {
-  // Real rg --hidden with !.git returns hidden dotfiles + regular files in cwd, not symlinks when --follow is off.
-  if (path.basename(process.cwd()) === "sub") {
+  // Real rg --hidden with !.git returns hidden dotfiles + regular files in target, not symlinks when --follow is off.
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  if (globVal === "**/.gitignore") {
+    process.exit(1);
+  }
+  const sep = args.indexOf("--");
+  const target = sep >= 0 ? args[sep + 1] : ".";
+  if (target === "sub") {
     process.exit(0);
   }
   process.stdout.write(".env.example\\n.github/workflows/ci.yml\\nreal/target.ts\\n");
@@ -2818,22 +2827,40 @@ if (args.includes("--files")) {
 }
 if (args.includes("--json")) {
   const sep = args.indexOf("--");
-  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const targets = sep >= 0 ? args.slice(sep + 1) : [];
   const pattern = sep >= 1 ? args[sep - 1] : "";
   const re = new RegExp(pattern);
-  for (const rel of files) {
-    const content = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
-    const lines = content.split("\\n");
-    for (let i = 0; i < lines.length; i++) {
-      if (re.test(lines[i])) {
-        process.stdout.write(JSON.stringify({
-          type: "match",
-          data: {
-            path: { text: rel },
-            line_number: i + 1,
-            lines: { text: lines[i] + "\\n" },
-          },
-        }) + "\\n");
+  const expand = (rel) => {
+    const abs = path.join(process.cwd(), rel);
+    const st = fs.lstatSync(abs);
+    if (!st.isDirectory()) return [rel];
+    const out = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === ".git") continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile()) out.push(path.relative(process.cwd(), full).replace(/\\\\/g, "/"));
+      }
+    };
+    walk(abs);
+    return out;
+  };
+  for (const target of targets) {
+    for (const rel of expand(target)) {
+      const content = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+      const lines = content.split("\\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (re.test(lines[i])) {
+          process.stdout.write(JSON.stringify({
+            type: "match",
+            data: {
+              path: { text: rel },
+              line_number: i + 1,
+              lines: { text: lines[i] + "\\n" },
+            },
+          }) + "\\n");
+        }
       }
     }
   }
@@ -2962,6 +2989,9 @@ fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
 if (args.includes("--files")) {
   const globIdx = args.lastIndexOf("--glob");
   const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  if (globVal === "**/.gitignore") {
+    process.exit(1);
+  }
   // Simulate real rg: "./src/*.ts" fails to match "src/a.ts", whereas "src/*.ts" matches.
   if (globVal === "src/*.ts") {
     process.stdout.write("src/a.ts\\n");
@@ -2969,8 +2999,13 @@ if (args.includes("--files")) {
   process.exit(0);
 }
 if (args.includes("--json")) {
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
   const sep = args.indexOf("--");
-  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const targets = sep >= 0 ? args.slice(sep + 1) : [];
+  const files = targets.length === 1 && targets[0] === "."
+    ? (globVal === "src/*.ts" ? ["src/a.ts"] : ["src/a.ts", "src/b.js"])
+    : targets;
   for (const rel of files) {
     const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
     if (line.includes("hit")) {
@@ -3256,6 +3291,9 @@ if (args.includes("--files")) {
   // Simulate real rg: if --glob receives "a[b].txt", character-class matching drops "a[b].txt" and matches "ab.txt".
   const globIdx = args.lastIndexOf("--glob");
   const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  if (globVal === "**/.gitignore") {
+    process.exit(1);
+  }
   if (globVal === "a[b].txt") {
     process.stdout.write("ab.txt\\n");
   } else {
@@ -3264,10 +3302,15 @@ if (args.includes("--files")) {
   process.exit(0);
 }
 if (args.includes("--json")) {
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
   const sep = args.indexOf("--");
-  const files = sep >= 0 ? args.slice(sep + 1) : [];
+  const targets = sep >= 0 ? args.slice(sep + 1) : [];
   const pattern = sep >= 1 ? args[sep - 1] : "";
   const re = new RegExp(pattern);
+  const files = targets.length === 1 && targets[0] === "."
+    ? (globVal === "a[b].txt" ? ["ab.txt"] : ["a[b].txt", "ab.txt"])
+    : targets;
   for (const rel of files) {
     const line = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
     if (re.test(line)) {
@@ -6847,6 +6890,521 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(seenSessionIds[1]?.length).toBe(64);
       expect(seenSessionIds[0]).not.toBe(seenSessionIds[1]);
       expect(seenSessionIds[2]).toBe(seenSessionIds[0]);
+    });
+  });
+
+  describe("default maxTokens, pi-ai cache compat, and stopReason=length recovery", () => {
+    it("defaults custom model maxTokens to 32768 while preserving explicit provider, whip, and modelOverrides", () => {
+      const baseWhip: WhipConfig = {
+        provider: {
+          name: "proxy",
+          baseUrl: "https://proxy.example.com/v1",
+          apiKeyEnv: "PROXY_API_KEY",
+        },
+        models: ["custom/model-a", "custom/model-b"],
+      };
+      const defaultResolved = resolvePiModel(
+        "proxy:custom/model-a",
+        makeHarnessContext("/tmp", { whipConfig: baseWhip }),
+      );
+      expect(defaultResolved.model.maxTokens).toBe(32_768);
+
+      const providerOverride = resolvePiModel(
+        "proxy:custom/model-a",
+        makeHarnessContext("/tmp", {
+          whipConfig: {
+            ...baseWhip,
+            provider: { ...baseWhip.provider, maxTokens: 24_000 },
+          },
+        }),
+      );
+      expect(providerOverride.model.maxTokens).toBe(24_000);
+
+      const whipAndModelOverride = resolvePiModel(
+        "proxy:custom/model-b",
+        makeHarnessContext("/tmp", {
+          whipConfig: {
+            ...baseWhip,
+            maxTokens: 20_000,
+            modelOverrides: {
+              "custom/model-b": { maxTokens: 65_536 },
+            },
+          },
+        }),
+      );
+      expect(whipAndModelOverride.model.maxTokens).toBe(65_536);
+    });
+
+    it("keeps cacheControlFormat and sendSessionAffinityHeaders opt-in on custom providers and forwards all verified compat fields", () => {
+      const whipConfig: WhipConfig = {
+        provider: {
+          name: "proxy",
+          baseUrl: "https://proxy.example.com/v1",
+          apiKeyEnv: "PROXY_API_KEY",
+        },
+        models: ["claude-opus-4-6", "anthropic/claude-sonnet-4-6", "gpt-5.4"],
+      };
+
+      const claudeDirect = resolvePiModel(
+        "proxy:claude-opus-4-6",
+        makeHarnessContext("/tmp", { whipConfig }),
+      );
+      const claudeDirectCompat = (
+        claudeDirect.model as Model<"openai-completions">
+      ).compat;
+      expect(claudeDirectCompat?.cacheControlFormat).toBeUndefined();
+      expect(claudeDirectCompat?.sendSessionAffinityHeaders).toBeUndefined();
+
+      const claudePrefixed = resolvePiModel(
+        "proxy:anthropic/claude-sonnet-4-6",
+        makeHarnessContext("/tmp", { whipConfig }),
+      );
+      expect(
+        (claudePrefixed.model as Model<"openai-completions">).compat
+          ?.cacheControlFormat,
+      ).toBeUndefined();
+
+      const nonClaude = resolvePiModel(
+        "proxy:gpt-5.4",
+        makeHarnessContext("/tmp", { whipConfig }),
+      );
+      const nonClaudeCompat = (nonClaude.model as Model<"openai-completions">)
+        .compat;
+      expect(nonClaudeCompat?.cacheControlFormat).toBeUndefined();
+      expect(nonClaudeCompat?.sendSessionAffinityHeaders).toBeUndefined();
+
+      const optedIn = resolvePiModel(
+        "proxy:gpt-5.4",
+        makeHarnessContext("/tmp", {
+          whipConfig: {
+            ...whipConfig,
+            compat: {
+              sendSessionAffinityHeaders: true,
+              sessionAffinityFormat: "openrouter",
+              supportsLongCacheRetention: true,
+              requiresReasoningContentOnAssistantMessages: true,
+            },
+            modelOverrides: {
+              "gpt-5.4": {
+                compat: {
+                  sessionAffinityFormat: "openai-nosession",
+                  cacheControlFormat: "anthropic",
+                },
+              },
+            },
+          },
+        }),
+      );
+      const optedInCompat = (optedIn.model as Model<"openai-completions">)
+        .compat;
+      expect(optedInCompat).toMatchObject({
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        cacheControlFormat: "anthropic",
+        sendSessionAffinityHeaders: true,
+        sessionAffinityFormat: "openai-nosession",
+        supportsLongCacheRetention: true,
+        requiresReasoningContentOnAssistantMessages: true,
+      });
+    });
+
+    it("lowers thinking level for length recovery without ever raising it", () => {
+      const standardReasoningModel = {
+        id: "test-reasoning",
+        name: "test-reasoning",
+        api: "openai-completions",
+        provider: "proxy",
+        baseUrl: "https://proxy.example.com/v1",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128_000,
+        maxTokens: 32_768,
+      } satisfies Model<"openai-completions">;
+
+      expect(lengthRecoveryThinkingLevel(standardReasoningModel, "off")).toBe(
+        "off",
+      );
+      expect(
+        lengthRecoveryThinkingLevel(standardReasoningModel, "minimal"),
+      ).toBe("minimal");
+      expect(lengthRecoveryThinkingLevel(standardReasoningModel, "low")).toBe(
+        "low",
+      );
+      expect(
+        lengthRecoveryThinkingLevel(standardReasoningModel, "medium"),
+      ).toBe("low");
+      expect(lengthRecoveryThinkingLevel(standardReasoningModel, "high")).toBe(
+        "low",
+      );
+      expect(lengthRecoveryThinkingLevel(standardReasoningModel, "xhigh")).toBe(
+        "low",
+      );
+      expect(lengthRecoveryThinkingLevel(standardReasoningModel, "max")).toBe(
+        "low",
+      );
+
+      // Model lacking "low" must step down (never clamp upward to "medium").
+      const noLowModel = {
+        ...standardReasoningModel,
+        thinkingLevelMap: { low: null },
+      } as unknown as Model<"openai-completions">;
+      expect(lengthRecoveryThinkingLevel(noLowModel, "high")).toBe("minimal");
+      expect(lengthRecoveryThinkingLevel(noLowModel, "max")).toBe("minimal");
+      expect(lengthRecoveryThinkingLevel(noLowModel, "off")).toBe("off");
+
+      const noLowOrMinimalModel = {
+        ...standardReasoningModel,
+        thinkingLevelMap: { low: null, minimal: null },
+      } as unknown as Model<"openai-completions">;
+      expect(lengthRecoveryThinkingLevel(noLowOrMinimalModel, "high")).toBe(
+        "off",
+      );
+
+      const nonReasoningModel = {
+        ...standardReasoningModel,
+        reasoning: false,
+      };
+      expect(lengthRecoveryThinkingLevel(nonReasoningModel, "high")).toBe(
+        "off",
+      );
+    });
+
+    it("recovers in 1 turn with toolChoice=none, lowered reasoning, and a format-neutral prompt when thinking burns budget", async () => {
+      const workdir = makeTempDir("loupe-pi-length-empty-");
+      let turn = 0;
+      const seenToolChoices: Array<string | undefined> = [];
+      const seenReasonings: Array<string | undefined> = [];
+      const seenLastUsers: string[] = [];
+
+      const streamFn: StreamFn = (model, context, streamOptions) => {
+        turn += 1;
+        seenToolChoices.push(
+          typeof streamOptions?.toolChoice === "string"
+            ? streamOptions.toolChoice
+            : undefined,
+        );
+        seenReasonings.push(streamOptions?.reasoning);
+        const lastMsg = context.messages[context.messages.length - 1];
+        seenLastUsers.push(
+          lastMsg?.role === "user" && typeof lastMsg.content === "string"
+            ? lastMsg.content
+            : "",
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "thinking", thinking: "long chain of thought" }],
+                "length",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "text",
+                  text: '{"summary":"recovered after length","findings":[]}',
+                },
+              ],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 6,
+          reasoning: "high",
+        }),
+      );
+      expect(out).toBe('{"summary":"recovered after length","findings":[]}');
+      expect(turn).toBe(2);
+      expect(seenToolChoices).toEqual([undefined, "none"]);
+      expect(seenReasonings).toEqual(["high", "low"]);
+      expect(seenLastUsers[1]).toContain("output token limit");
+      expect(seenLastUsers[1]).toContain("exact format originally requested");
+      expect(seenLastUsers[1]).not.toMatch(/JSON review object/i);
+    });
+
+    it("keeps reasoning off during length recovery and supports prose responses (PR chat / fix summaries)", async () => {
+      const workdir = makeTempDir("loupe-pi-length-prose-");
+      let turn = 0;
+      const seenReasonings: Array<string | undefined> = [];
+
+      const streamFn: StreamFn = (model, _context, streamOptions) => {
+        turn += 1;
+        seenReasonings.push(streamOptions?.reasoning);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "text", text: "Partial explanation cut off..." }],
+                "length",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "text",
+                  text: "Fixed the null check in `src/auth.ts` and added a regression test.",
+                },
+              ],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const out = await piHarness({ streamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 6,
+        }),
+      );
+      expect(out).toBe(
+        "Fixed the null check in `src/auth.ts` and added a regression test.",
+      );
+      expect(turn).toBe(2);
+      // Unset reasoning maps to thinkingLevel "off" (streamOptions.reasoning undefined); never raised to "low".
+      expect(seenReasonings).toEqual([undefined, undefined]);
+    });
+
+    it("recovers on partial-text length truncation when recovery completes, and throws instead of salvaging truncated JSON", async () => {
+      const workdir = makeTempDir("loupe-pi-length-partial-");
+      const truncatedJson =
+        '{"summary":"Found a race condition in the session refresh path across handlers","findings":[{"file":"src/auth.ts","line":42,"title":"Missing lock"';
+
+      // Case 1: recovery turn completes cleanly with stopReason=stop.
+      let turn = 0;
+      const seenToolChoices: Array<string | undefined> = [];
+      const seenReasonings: Array<string | undefined> = [];
+      const okStreamFn: StreamFn = (model, _context, streamOptions) => {
+        turn += 1;
+        seenToolChoices.push(
+          typeof streamOptions?.toolChoice === "string"
+            ? streamOptions.toolChoice
+            : undefined,
+        );
+        seenReasonings.push(streamOptions?.reasoning);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "text", text: truncatedJson }],
+                "length",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "text",
+                  text: '{"summary":"complete concise JSON","findings":[]}',
+                },
+              ],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const okOut = await piHarness({ streamFn: okStreamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 6,
+          reasoning: "high",
+        }),
+      );
+      expect(okOut).toBe('{"summary":"complete concise JSON","findings":[]}');
+      expect(turn).toBe(2);
+      expect(seenToolChoices).toEqual([undefined, "none"]);
+      expect(seenReasonings).toEqual(["high", "low"]);
+
+      // Case 2: recovery turn ALSO truncates -> must throw HarnessError (never salvage truncated JSON).
+      let doubleTruncTurns = 0;
+      const doubleTruncStreamFn: StreamFn = (model) => {
+        doubleTruncTurns += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: truncatedJson }],
+              "length",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({ streamFn: doubleTruncStreamFn }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 6,
+            reasoning: "high",
+          }),
+        ),
+      ).rejects.toThrow(/stopReason=length/);
+      expect(doubleTruncTurns).toBe(2);
+
+      // Case 3: recovery turn returns quota error -> must throw HarnessError preserving kind="quota".
+      let quotaTurns = 0;
+      const quotaStreamFn: StreamFn = (model) => {
+        quotaTurns += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (quotaTurns === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "text", text: truncatedJson }],
+                "length",
+              ),
+            );
+            return;
+          }
+          const errMsg: AssistantMessage = {
+            ...makeAssistantMessage(model, [], "error"),
+            errorMessage: "402 Payment Required: insufficient_quota",
+          };
+          stream.push({ type: "error", reason: "error", error: errMsg });
+          stream.end(errMsg);
+        });
+        return stream;
+      };
+
+      let caughtQuota: unknown;
+      try {
+        await piHarness({
+          streamFn: quotaStreamFn,
+          maxTurnRetries: 0,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 6,
+          }),
+        );
+      } catch (err) {
+        caughtQuota = err;
+      }
+      expect(caughtQuota).toBeInstanceOf(HarnessError);
+      expect((caughtQuota as HarnessError).kind).toBe("quota");
+      expect(quotaTurns).toBe(2);
+    });
+
+    it("caps length recovery at 1 turn and throws HarnessError when recovery still truncates", async () => {
+      const workdir = makeTempDir("loupe-pi-length-cap-");
+      let turns = 0;
+      const streamFn: StreamFn = (model) => {
+        turns += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "thinking", thinking: "burned budget again" }],
+              "length",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({ streamFn }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 6,
+          }),
+        ),
+      ).rejects.toThrow(/stopReason=length/);
+      // Exactly 1 initial turn + 1 bounded length-recovery turn.
+      expect(turns).toBe(2);
+    });
+
+    it("throws HarnessError when the final wrap-up turn hits stopReason=length even with partial JSON", async () => {
+      const workdir = makeTempDir("loupe-pi-length-final-wrapup-");
+      writeFileSync(join(workdir, "app.ts"), "export const x = 1;\n");
+      const truncatedJson =
+        '{"summary":"Completed inspection of app.ts and dependent modules","findings":[{"file":"app.ts","line":1,"body":"Detail"';
+
+      let wrapUpTurn = 0;
+      const wrapUpStreamFn: StreamFn = (model) => {
+        wrapUpTurn += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (wrapUpTurn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "tc-1",
+                    name: "read_file",
+                    arguments: { path: "app.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          // Turn 2 === maxTurns (final wrap-up): truncated partial JSON must NOT publish as done.
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: truncatedJson }],
+              "length",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({ streamFn: wrapUpStreamFn }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            maxTurns: 2,
+          }),
+        ),
+      ).rejects.toThrow(/stopReason=length/);
+      expect(wrapUpTurn).toBe(2);
     });
   });
 });

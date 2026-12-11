@@ -1,7 +1,9 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -12,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MAX_READ_FILES_BATCH,
@@ -812,5 +814,813 @@ describe("git_inspect show revision-count flags", () => {
     });
     expect(typoArg.isError).toBe(true);
     expect(textOf(typoArg)).not.toContain("shallow or partial clone");
+  });
+});
+
+function createMockDirectoryRg(
+  binDir: string,
+  name: string,
+  argsLogPath: string,
+  opts?: {
+    readonly emitBinaryOnExplicitOperands?: boolean;
+    readonly sleepOnDirMs?: number;
+    readonly sleepOnExplicitOperandsMs?: number;
+  },
+): string {
+  const scriptPath = join(binDir, name);
+  const emitBinaryOnExplicit = opts?.emitBinaryOnExplicitOperands === true;
+  const sleepOnDirMs = opts?.sleepOnDirMs ?? 0;
+  const sleepOnExplicitMs = opts?.sleepOnExplicitOperandsMs ?? 0;
+  writeFileSync(
+    scriptPath,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("ripgrep 14.1.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("--follow") || args.includes("-L")) {
+  process.stderr.write("must never pass --follow\\n");
+  process.exit(2);
+}
+
+const globs = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--glob" && i + 1 < args.length) {
+    globs.push(args[i + 1]);
+    i += 1;
+  }
+}
+const positiveGlobs = globs.filter((g) => !g.startsWith("!"));
+const negativeGlobs = globs.filter((g) => g.startsWith("!")).map((g) => g.slice(1));
+
+const globToRegExp = (pattern) => {
+  const escaped = pattern
+    .replace(/[.+^$()|[\\]\\\\]/g, "\\\\$&")
+    .replace(/\\*\\*\\//g, "(?:.*/)?")
+    .replace(/\\*\\*/g, ".*")
+    .replace(/\\*/g, "[^/]*")
+    .replace(/\\?/g, "[^/]");
+  return new RegExp("^" + escaped + "$");
+};
+const negativeRes = negativeGlobs.map(globToRegExp);
+const isNegated = (rel) => negativeRes.some((re) => re.test(rel));
+
+const loadSimpleGitignore = (cwd) => {
+  const p = path.join(cwd, ".gitignore");
+  if (!fs.existsSync(p)) return [];
+  return fs
+    .readFileSync(p, "utf8")
+    .split(/\\r?\\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("#"))
+    .map(globToRegExp);
+};
+
+const walkRegularFiles = (cwd, target, ignoreRes) => {
+  const absTarget = path.resolve(cwd, target);
+  const st = fs.lstatSync(absTarget);
+  if (st.isFile()) {
+    return [path.relative(cwd, absTarget)];
+  }
+  if (!st.isDirectory()) return [];
+  const out = [];
+  const walk = (dir) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const relSlash = path.relative(cwd, full).replace(/\\\\/g, "/");
+      if (isNegated(relSlash) || isNegated(relSlash + "/")) continue;
+      if (ignoreRes.some((re) => re.test(relSlash) || re.test(entry.name))) continue;
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        out.push(path.relative(cwd, full));
+      }
+    }
+  };
+  walk(absTarget);
+  return out;
+};
+
+const sep = args.indexOf("--");
+const targets = sep >= 0 ? args.slice(sep + 1) : ["."];
+
+if (args.includes("--files")) {
+  const globIdx = args.lastIndexOf("--glob");
+  const globVal = globIdx >= 0 ? args[globIdx + 1] : "";
+  const allFiles = targets.flatMap((t) => walkRegularFiles(process.cwd(), t, []));
+  const filtered = globVal === "**/.gitignore"
+    ? allFiles.filter((f) => path.basename(f) === ".gitignore")
+    : allFiles;
+  if (filtered.length > 0) {
+    process.stdout.write(filtered.join("\\n") + "\\n");
+    process.exit(0);
+  }
+  process.exit(1);
+}
+
+const runJsonSearch = () => {
+  const patternIdx = args.indexOf("--regexp");
+  const pattern = patternIdx >= 0 ? args[patternIdx + 1] : "";
+  // Simulate Rust regex engine rejecting PCRE lookarounds and backreferences.
+  if (/\\(\\?[=!<]|\\\\[1-9]/.test(pattern)) {
+    process.stderr.write("regex parse error: look-around or backreference is not supported\\n");
+    process.exit(2);
+  }
+  const caseInsensitive = args.includes("--ignore-case");
+  const re = new RegExp(pattern, caseInsensitive ? "i" : "");
+  // Mirror real ripgrep: positive --glob overrides .gitignore rules!
+  const ignoreRes = positiveGlobs.length > 0 ? [] : loadSimpleGitignore(process.cwd());
+  let matched = false;
+  for (const target of targets) {
+    const absTarget = path.resolve(process.cwd(), target);
+    const isExplicitFile = fs.lstatSync(absTarget).isFile();
+    for (const relNative of walkRegularFiles(process.cwd(), target, isExplicitFile ? [] : ignoreRes)) {
+      const buf = fs.readFileSync(path.join(process.cwd(), relNative));
+      let text;
+      if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+        text = buf.subarray(2).toString("utf16le");
+      } else if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+        const swapped = Buffer.from(buf.subarray(2));
+        swapped.swap16();
+        text = swapped.toString("utf16le");
+      } else {
+        if (buf.includes(0) && !(isExplicitFile && ${emitBinaryOnExplicit})) continue;
+        text = buf.toString("utf8");
+      }
+      const lines = text.split("\\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (re.test(lines[i])) {
+          matched = true;
+          process.stdout.write(JSON.stringify({
+            type: "match",
+            data: {
+              path: { text: relNative },
+              line_number: i + 1,
+              lines: { text: lines[i] + "\\n" },
+            },
+          }) + "\\n");
+        }
+      }
+    }
+  }
+  process.exit(matched ? 0 : 1);
+};
+
+if (args.includes("--json")) {
+  const firstAbs = path.resolve(process.cwd(), targets[0] ?? ".");
+  const isDirCall = fs.lstatSync(firstAbs).isDirectory();
+  const delayMs = isDirCall ? ${sleepOnDirMs} : ${sleepOnExplicitMs};
+  if (delayMs > 0) {
+    setTimeout(runJsonSearch, delayMs);
+  } else {
+    runJsonSearch();
+  }
+  return;
+}
+
+process.exit(2);
+`,
+    "utf8",
+  );
+  chmodSync(scriptPath, 0o755);
+  return scriptPath;
+}
+
+describe("grep_files native directory-mode rg", () => {
+  it("runs a single directory-mode rg spawn bypassing maxGrepCandidateFiles with --no-ignore-exclude and no positive --glob", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-dir-bypass-");
+    const binDir = makeTempDir("loupe-pi-rg-dir-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    for (let i = 0; i < 12; i++) {
+      writeFileSync(
+        join(workdir, "src", `f${String(i).padStart(2, "0")}.ts`),
+        `export const x = ${i};\n`,
+      );
+    }
+    writeFileSync(
+      join(workdir, "src", "z-late.ts"),
+      'export const needle = "PAST_CAP_MATCH";\n',
+    );
+    // Binary file containing a NUL byte must be skipped.
+    writeFileSync(
+      join(workdir, "src", "binary.bin"),
+      Buffer.from("PAST_CAP_MATCH\0binary\n"),
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-bypass", argsLogPath);
+
+    const grep = getTool(
+      toolsFor(workdir, {
+        rgBinary: mockRg,
+        // Cap set far below the 13 files on disk to prove directory-mode rg
+        // bypasses the JS candidate-file walk and truncation cap completely.
+        maxGrepCandidateFiles: 2,
+      }),
+      "grep_files",
+    );
+
+    const res = await grep.execute("dir-bypass", {
+      pattern: "PAST_CAP_MATCH",
+      glob: "*.ts",
+    });
+    expect(res.isError).toBeFalsy();
+    const out = textOf(res);
+    expect(out).toContain("src/z-late.ts:1:");
+    expect(out).not.toContain("binary.bin");
+    expect(out).not.toContain("eligible files");
+
+    const calls = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    const jsonCalls = calls.filter((argv) => argv.includes("--json"));
+    expect(jsonCalls).toHaveLength(1);
+    const argv = jsonCalls[0]!;
+    expect(argv).toContain("--no-ignore-exclude");
+    const sep = argv.indexOf("--");
+    expect(argv.slice(sep + 1)).toEqual(["."]);
+    // Every --glob flag passed to rg must be a negative SKIP_DIRS exclusion (never positive "*.ts").
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === "--glob") {
+        expect(argv[i + 1]?.startsWith("!")).toBe(true);
+      }
+    }
+  });
+
+  it("excludes gitignored files even when glob filter is set (both rg and JS fallback)", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-gitignore-glob-");
+    const binDir = makeTempDir("loupe-pi-rg-gitignore-glob-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(join(workdir, ".gitignore"), "src/ignored.ts\n");
+    writeFileSync(
+      join(workdir, "src", "ignored.ts"),
+      'export const a = "GITIGNORE_GLOB_NEEDLE";\n',
+    );
+    writeFileSync(
+      join(workdir, "src", "kept.ts"),
+      'export const b = "GITIGNORE_GLOB_NEEDLE";\n',
+    );
+    writeFileSync(
+      join(workdir, "src", "other.js"),
+      'export const c = "GITIGNORE_GLOB_NEEDLE";\n',
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-gi", argsLogPath);
+
+    for (const [label, rgBinary] of [
+      ["mock-rg", mockRg],
+      ["js-fallback", null],
+    ] as const) {
+      const grep = getTool(toolsFor(workdir, { rgBinary }), "grep_files");
+      const res = await grep.execute(`gi-glob-${label}`, {
+        pattern: "GITIGNORE_GLOB_NEEDLE",
+        glob: "*.ts",
+      });
+      expect(res.isError).toBeFalsy();
+      const out = textOf(res);
+      expect(out).toContain("src/kept.ts:1:");
+      expect(out).not.toContain("src/ignored.ts");
+      expect(out).not.toContain("src/other.js");
+    }
+  });
+
+  it("scopes SKIP_DIRS exclusions below explicit searchRoot (e.g. path='tools/build')", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-skipdirs-");
+    const binDir = makeTempDir("loupe-pi-rg-skipdirs-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "tools", "build", "build"), { recursive: true });
+    mkdirSync(join(workdir, "tools", "build", "dist"), { recursive: true });
+    writeFileSync(
+      join(workdir, "tools", "build", "app.ts"),
+      'export const x = "SKIP_DIR_NEEDLE";\n',
+    );
+    writeFileSync(
+      join(workdir, "tools", "build", "build", "nested.ts"),
+      'export const y = "SKIP_DIR_NEEDLE";\n',
+    );
+    writeFileSync(
+      join(workdir, "tools", "build", "dist", "out.ts"),
+      'export const z = "SKIP_DIR_NEEDLE";\n',
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-skip", argsLogPath);
+
+    for (const [label, rgBinary] of [
+      ["rg", mockRg],
+      ["js-fallback", null],
+    ] as const) {
+      const grep = getTool(toolsFor(workdir, { rgBinary }), "grep_files");
+      const res = await grep.execute(`skip-${label}`, {
+        path: "tools/build",
+        pattern: "SKIP_DIR_NEEDLE",
+      });
+      expect(res.isError).toBeFalsy();
+      const out = textOf(res);
+      expect(out).toContain("tools/build/app.ts:1:");
+      expect(out).not.toContain("tools/build/build/nested.ts");
+      expect(out).not.toContain("tools/build/dist/out.ts");
+    }
+
+    const jsonCalls = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[])
+      .filter((argv) => argv.includes("--json"));
+    expect(jsonCalls).toHaveLength(1);
+    const rgGlobs: string[] = [];
+    for (let i = 0; i < jsonCalls[0]!.length; i++) {
+      if (jsonCalls[0]![i] === "--glob") {
+        rgGlobs.push(jsonCalls[0]![i + 1]!);
+      }
+    }
+    expect(rgGlobs).toContain("!tools/build/**/build");
+    expect(rgGlobs).toContain("!tools/build/**/build/**");
+    expect(rgGlobs).not.toContain("!build");
+    expect(rgGlobs).not.toContain("!build/**");
+  });
+
+  it("blocks out-of-jail symlinks and scans in-jail symlinks without duplicating pass-1 matches", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-sym-");
+    const outside = makeTempDir("loupe-pi-rg-sym-out-");
+    const binDir = makeTempDir("loupe-pi-rg-sym-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real"), { recursive: true });
+    mkdirSync(join(workdir, "shared"), { recursive: true });
+    mkdirSync(join(workdir, "sub"), { recursive: true });
+    mkdirSync(join(outside, "dir"), { recursive: true });
+
+    writeFileSync(
+      join(workdir, "real", "inside.ts"),
+      'export const a = "SYMLINK_NEEDLE_INSIDE";\n',
+    );
+    writeFileSync(
+      join(workdir, "shared", "from-dir-link.ts"),
+      'export const b = "SYMLINK_NEEDLE_DIR";\n',
+    );
+    writeFileSync(
+      join(outside, "secret.ts"),
+      'export const secret = "SYMLINK_NEEDLE_OUTSIDE_FILE";\n',
+    );
+    writeFileSync(
+      join(outside, "dir", "nested.ts"),
+      'export const secret = "SYMLINK_NEEDLE_OUTSIDE_DIR";\n',
+    );
+
+    // In-jail file + dir symlinks inside sub/, plus out-of-jail escapes.
+    symlinkSync(
+      join(workdir, "real", "inside.ts"),
+      join(workdir, "sub", "link-file.ts"),
+    );
+    symlinkSync(join(workdir, "shared"), join(workdir, "sub", "link-dir"));
+    symlinkSync(
+      join(outside, "secret.ts"),
+      join(workdir, "sub", "escape-file.ts"),
+    );
+    symlinkSync(join(outside, "dir"), join(workdir, "sub", "escape-dir"));
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-sym", argsLogPath);
+    const grep = getTool(toolsFor(workdir, { rgBinary: mockRg }), "grep_files");
+
+    // Searching root finds real/inside.ts and shared/from-dir-link.ts exactly once each.
+    const rootRes = await grep.execute("sym-root", {
+      pattern: "SYMLINK_NEEDLE",
+    });
+    expect(rootRes.isError).toBeFalsy();
+    const rootLines = textOf(rootRes).trim().split("\n");
+    expect(
+      rootLines.filter((l) => l.startsWith("real/inside.ts:1:")),
+    ).toHaveLength(1);
+    expect(
+      rootLines.filter((l) => l.startsWith("shared/from-dir-link.ts:1:")),
+    ).toHaveLength(1);
+    expect(textOf(rootRes)).not.toContain("OUTSIDE_FILE");
+    expect(textOf(rootRes)).not.toContain("OUTSIDE_DIR");
+
+    // Searching sub/ (which only has symlinks) resolves both in-jail file and
+    // dir symlinks while blocking out-of-jail escapes.
+    const subRes = await grep.execute("sym-sub", {
+      path: "sub",
+      pattern: "SYMLINK_NEEDLE",
+    });
+    expect(subRes.isError).toBeFalsy();
+    const subOut = textOf(subRes);
+    expect(subOut).toContain("real/inside.ts:1:");
+    expect(subOut).toContain("shared/from-dir-link.ts:1:");
+    expect(subOut).not.toContain("OUTSIDE_FILE");
+    expect(subOut).not.toContain("OUTSIDE_DIR");
+  });
+
+  it("preserves validated native paths for POSIX symlink targets containing literal backslashes", async () => {
+    if (process.platform === "win32") return;
+    const workdir = makeTempDir("loupe-pi-rg-backslash-");
+    const binDir = makeTempDir("loupe-pi-rg-backslash-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real", "a"), { recursive: true });
+    mkdirSync(join(workdir, "sub"), { recursive: true });
+    writeFileSync(
+      join(workdir, "real", "a\\b.ts"),
+      'export const ok = "BACKSLASH_TARGET_NEEDLE";\n',
+    );
+    writeFileSync(
+      join(workdir, "real", "a", "b.ts"),
+      'export const decoy = "DECOY_SUBDIR_NEEDLE";\n',
+    );
+    symlinkSync(
+      join(workdir, "real", "a\\b.ts"),
+      join(workdir, "sub", "link.ts"),
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-bs", argsLogPath);
+
+    for (const [label, rgBinary] of [
+      ["rg", mockRg],
+      ["js-fallback", null],
+    ] as const) {
+      const grep = getTool(toolsFor(workdir, { rgBinary }), "grep_files");
+      const res = await grep.execute(`bs-${label}`, {
+        path: "sub",
+        pattern: "NEEDLE",
+      });
+      expect(res.isError).toBeFalsy();
+      const out = textOf(res);
+      expect(out).toContain("real/a\\b.ts:1:");
+      expect(out).toContain("BACKSLASH_TARGET_NEEDLE");
+      expect(out).not.toContain("real/a/b.ts:");
+      expect(out).not.toContain("DECOY_SUBDIR_NEEDLE");
+    }
+  });
+
+  it("skips binary files before batching explicit symlink operands to rg", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-sym-bin-skip-");
+    const binDir = makeTempDir("loupe-pi-rg-sym-bin-skip-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real"), { recursive: true });
+    mkdirSync(join(workdir, "sub"), { recursive: true });
+    // Put matching text BEFORE the NUL byte to reproduce real rg emitting matches on explicit operands.
+    writeFileSync(
+      join(workdir, "real", "blob.dat"),
+      Buffer.from("BINARY_SYMLINK_NEEDLE\n\0binary-payload\n"),
+    );
+    symlinkSync(
+      join(workdir, "real", "blob.dat"),
+      join(workdir, "sub", "link.dat"),
+    );
+
+    const mockRg = createMockDirectoryRg(
+      binDir,
+      "mock-rg-bin-explicit",
+      argsLogPath,
+      { emitBinaryOnExplicitOperands: true },
+    );
+    const grep = getTool(toolsFor(workdir, { rgBinary: mockRg }), "grep_files");
+
+    const res = await grep.execute("sym-binary", {
+      path: "sub",
+      pattern: "BINARY_SYMLINK_NEEDLE",
+    });
+    expect(res.isError).toBeFalsy();
+    expect(textOf(res)).toBe("No matches found.");
+
+    // Verify blob.dat was never passed as an explicit operand to rg.
+    const jsonCalls = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[])
+      .filter((argv) => argv.includes("--json"));
+    expect(jsonCalls.some((argv) => argv.includes("real/blob.dat"))).toBe(
+      false,
+    );
+  });
+
+  it("allows BOM-marked UTF-16 LE and BE symlink targets through the binary pre-check", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-utf16-");
+    const binDir = makeTempDir("loupe-pi-rg-utf16-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real"), { recursive: true });
+    mkdirSync(join(workdir, "sub"), { recursive: true });
+
+    const leBody = Buffer.from("UTF16_LE_NEEDLE\n", "utf16le");
+    const leBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), leBody]);
+    const beBody = Buffer.from("UTF16_BE_NEEDLE\n", "utf16le");
+    beBody.swap16();
+    const beBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+
+    writeFileSync(join(workdir, "real", "le.txt"), leBuf);
+    writeFileSync(join(workdir, "real", "be.txt"), beBuf);
+    symlinkSync(
+      join(workdir, "real", "le.txt"),
+      join(workdir, "sub", "link-le.txt"),
+    );
+    symlinkSync(
+      join(workdir, "real", "be.txt"),
+      join(workdir, "sub", "link-be.txt"),
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-utf16", argsLogPath);
+    const grep = getTool(toolsFor(workdir, { rgBinary: mockRg }), "grep_files");
+
+    const res = await grep.execute("utf16-bom", {
+      path: "sub",
+      pattern: "UTF16_.*_NEEDLE",
+    });
+    expect(res.isError).toBeFalsy();
+    const out = textOf(res);
+    expect(out).toContain("real/le.txt:1:UTF16_LE_NEEDLE");
+    expect(out).toContain("real/be.txt:1:UTF16_BE_NEEDLE");
+  });
+
+  it("applies glob filter when grepping an allowlisted external file", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-ext-glob-work-");
+    const outside = makeTempDir("loupe-pi-rg-ext-glob-out-");
+    const binDir = makeTempDir("loupe-pi-rg-ext-glob-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    const extFile = join(outside, "README.md");
+    writeFileSync(extFile, "EXTERNAL_GLOB_NEEDLE\n");
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-ext", argsLogPath);
+
+    for (const [label, rgBinary] of [
+      ["rg", mockRg],
+      ["js-fallback", null],
+    ] as const) {
+      const grep = getTool(
+        toolsFor(workdir, { rgBinary, allowedReadPaths: [extFile] }),
+        "grep_files",
+      );
+      const mismatch = await grep.execute(`ext-miss-${label}`, {
+        path: extFile,
+        pattern: "EXTERNAL_GLOB_NEEDLE",
+        glob: "*.ts",
+      });
+      expect(mismatch.isError).toBeFalsy();
+      expect(textOf(mismatch)).toBe("No matches found.");
+
+      const hit = await grep.execute(`ext-hit-${label}`, {
+        path: extFile,
+        pattern: "EXTERNAL_GLOB_NEEDLE",
+        glob: "*.md",
+      });
+      expect(hit.isError).toBeFalsy();
+      expect(textOf(hit)).toContain("EXTERNAL_GLOB_NEEDLE");
+    }
+  });
+
+  it("probes remaining symlinks for accurate truncation when pass 1 hits exact maxMatches", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-exact-limit-");
+    const binDir = makeTempDir("loupe-pi-rg-exact-limit-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real"), { recursive: true });
+    mkdirSync(join(workdir, "sub"), { recursive: true });
+    writeFileSync(
+      join(workdir, "sub", "a.ts"),
+      "EXACT_LIMIT_NEEDLE line1\nEXACT_LIMIT_NEEDLE line2\n",
+    );
+    writeFileSync(
+      join(workdir, "real", "extra.ts"),
+      "EXACT_LIMIT_NEEDLE line3\n",
+    );
+    symlinkSync(
+      join(workdir, "real", "extra.ts"),
+      join(workdir, "sub", "link.ts"),
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-limit", argsLogPath);
+    const grep = getTool(toolsFor(workdir, { rgBinary: mockRg }), "grep_files");
+
+    // Pass 1 returns exactly 2 matches; symlink target has a 3rd -> must report truncation.
+    const truncatedRes = await grep.execute("exact-limit-trunc", {
+      path: "sub",
+      pattern: "EXACT_LIMIT_NEEDLE",
+      maxMatches: 2,
+    });
+    expect(truncatedRes.isError).toBeFalsy();
+    const truncatedOut = textOf(truncatedRes);
+    expect(truncatedOut).toContain("sub/a.ts:1:");
+    expect(truncatedOut).toContain("sub/a.ts:2:");
+    expect(truncatedOut).toContain("[truncated at 2 match(es)]");
+
+    // Now make the symlink target NOT match -> exact 2 matches must NOT claim truncation.
+    writeFileSync(join(workdir, "real", "extra.ts"), "no match here\n");
+    const exactRes = await grep.execute("exact-limit-no-trunc", {
+      path: "sub",
+      pattern: "EXACT_LIMIT_NEEDLE",
+      maxMatches: 2,
+    });
+    expect(exactRes.isError).toBeFalsy();
+    const exactOut = textOf(exactRes);
+    expect(exactOut).toContain("sub/a.ts:1:");
+    expect(exactOut).toContain("sub/a.ts:2:");
+    expect(exactOut).not.toContain("[truncated");
+  });
+
+  it("preserves pass-1 matches on symlink-pass timeout and reports configured timeout budget on full timeout", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-timeout-");
+    const binDir = makeTempDir("loupe-pi-rg-timeout-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real"), { recursive: true });
+    mkdirSync(join(workdir, "sub"), { recursive: true });
+    writeFileSync(join(workdir, "sub", "fast.ts"), "TIMEOUT_NEEDLE pass1\n");
+    writeFileSync(join(workdir, "real", "slow.ts"), "TIMEOUT_NEEDLE pass2\n");
+    symlinkSync(
+      join(workdir, "real", "slow.ts"),
+      join(workdir, "sub", "link.ts"),
+    );
+
+    // Case 1: pass 1 succeeds quickly, pass 2 symlink scan times out -> keep pass 1 + truncation notice.
+    const slowSymlinkRg = createMockDirectoryRg(
+      binDir,
+      "mock-rg-slow-sym",
+      argsLogPath,
+      { sleepOnExplicitOperandsMs: 2_000 },
+    );
+    const grepPartial = getTool(
+      toolsFor(workdir, { rgBinary: slowSymlinkRg, grepTimeoutMs: 250 }),
+      "grep_files",
+    );
+    const partialRes = await grepPartial.execute("slow-sym", {
+      path: "sub",
+      pattern: "TIMEOUT_NEEDLE",
+    });
+    expect(partialRes.isError).toBeFalsy();
+    const partialOut = textOf(partialRes);
+    expect(partialOut).toContain("sub/fast.ts:1:TIMEOUT_NEEDLE pass1");
+    expect(partialOut).toContain("[truncated at 1 match(es)]");
+
+    // Case 2: pass 1 has 0 matches and pass 2 times out -> throws reporting configured 250ms budget (not shrunk remaining ms).
+    const zeroPass1Res = await grepPartial.execute("slow-sym-zero-pass1", {
+      path: "sub",
+      pattern: "TIMEOUT_NEEDLE pass2",
+    });
+    expect(zeroPass1Res.isError).toBe(true);
+    expect(textOf(zeroPass1Res)).toContain("grep_files timed out after 250ms");
+
+    // Case 3: pass 1 itself times out -> error reports the configured 250ms budget.
+    const slowDirRg = createMockDirectoryRg(
+      binDir,
+      "mock-rg-slow-dir",
+      argsLogPath,
+      { sleepOnDirMs: 2_000 },
+    );
+    const grepFullTimeout = getTool(
+      toolsFor(workdir, { rgBinary: slowDirRg, grepTimeoutMs: 250 }),
+      "grep_files",
+    );
+    const timeoutRes = await grepFullTimeout.execute("slow-dir", {
+      path: "sub",
+      pattern: "TIMEOUT_NEEDLE",
+    });
+    expect(timeoutRes.isError).toBe(true);
+    expect(textOf(timeoutRes)).toContain("grep_files timed out after 250ms");
+
+    // Case 4: deadline expires before/during symlink walk after pass 1 finishes.
+    const fastRg = createMockDirectoryRg(
+      binDir,
+      "mock-rg-deadline",
+      argsLogPath,
+    );
+    const grepDeadline = getTool(
+      toolsFor(workdir, { rgBinary: fastRg, grepTimeoutMs: 250 }),
+      "grep_files",
+    );
+    const beforeDeadlineCalls = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n").length;
+    let nowCalls = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => {
+      nowCalls += 1;
+      // Call 1: startedAt=1000; Call 2: elapsedBeforeGrep=10 (pass 1 runs); Call 3+: 1500 >= deadlineMs (1250).
+      if (nowCalls === 1) return 1_000;
+      if (nowCalls === 2) return 1_010;
+      return 1_500;
+    });
+    try {
+      const walkExpiredWithPass1 = await grepDeadline.execute(
+        "walk-expired-pass1",
+        {
+          path: "sub",
+          pattern: "TIMEOUT_NEEDLE",
+        },
+      );
+      expect(walkExpiredWithPass1.isError).toBeFalsy();
+      expect(textOf(walkExpiredWithPass1)).toContain(
+        "sub/fast.ts:1:TIMEOUT_NEEDLE pass1",
+      );
+      expect(textOf(walkExpiredWithPass1)).toContain(
+        "[truncated at 1 match(es)]",
+      );
+
+      // Reset counter for 0 pass-1 matches -> must error with configured 250ms budget.
+      nowCalls = 0;
+      const walkExpiredZeroPass1 = await grepDeadline.execute(
+        "walk-expired-zero",
+        {
+          path: "sub",
+          pattern: "TIMEOUT_NEEDLE pass2",
+        },
+      );
+      expect(walkExpiredZeroPass1.isError).toBe(true);
+      expect(textOf(walkExpiredZeroPass1)).toContain(
+        "grep_files timed out after 250ms",
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const deadlineJsonCalls = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .slice(beforeDeadlineCalls)
+      .map((line) => JSON.parse(line) as string[])
+      .filter((argv) => argv.includes("--json"));
+    // Both runs stopped at the symlink-walk deadline without spawning pass-2 rg on real/slow.ts.
+    expect(deadlineJsonCalls).toHaveLength(2);
+    expect(
+      deadlineJsonCalls.some((argv) => argv.includes("real/slow.ts")),
+    ).toBe(false);
+  });
+
+  it("falls back to JS gitignore matching on POSIX character classes and to JS worker on PCRE regexes", async () => {
+    const workdir = makeTempDir("loupe-pi-rg-fallback-");
+    const binDir = makeTempDir("loupe-pi-rg-fallback-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src", "match.ts"),
+      "const token = 'foo bar';\nconst dup = 'hello hello';\n",
+    );
+    writeFileSync(
+      join(workdir, "src", "other.ts"),
+      "const token = 'foo baz';\n",
+    );
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-fb", argsLogPath);
+    const grep = getTool(toolsFor(workdir, { rgBinary: mockRg }), "grep_files");
+
+    // PCRE lookahead causes rg to exit 2 -> fallback directly to JS worker without retrying batched rg.
+    const pcreRes = await grep.execute("pcre-lookahead", {
+      pattern: "foo(?= bar)",
+    });
+    expect(pcreRes.isError).toBeFalsy();
+    expect(textOf(pcreRes)).toContain("src/match.ts:1:");
+    expect(textOf(pcreRes)).not.toContain("src/other.ts");
+
+    const pcreCalls = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[])
+      .filter((argv) => argv.includes("--json"));
+    // Exactly 1 failed directory-mode rg attempt (no redundant batched rg retry).
+    expect(pcreCalls).toHaveLength(1);
+
+    // Now add a nested POSIX .gitignore ([[:digit:]]) so directory-mode rg is bypassed
+    // and walkJailedFilesAsync enforces the POSIX rule before grepping.
+    mkdirSync(join(workdir, "nested"), { recursive: true });
+    writeFileSync(
+      join(workdir, "nested", ".gitignore"),
+      "gen-[[:digit:]].ts\n",
+    );
+    writeFileSync(join(workdir, "nested", "gen-1.ts"), "POSIX_NEEDLE\n");
+    writeFileSync(join(workdir, "nested", "keep-a.ts"), "POSIX_NEEDLE\n");
+
+    const beforePosixCount = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n").length;
+    const posixRes = await grep.execute("posix-gitignore", {
+      pattern: "POSIX_NEEDLE",
+    });
+    expect(posixRes.isError).toBeFalsy();
+    const posixOut = textOf(posixRes);
+    expect(posixOut).toContain("nested/keep-a.ts:1:POSIX_NEEDLE");
+    expect(posixOut).not.toContain("nested/gen-1.ts");
+
+    const afterPosixCalls = readFileSync(argsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .slice(beforePosixCount)
+      .map((line) => JSON.parse(line) as string[])
+      .filter((argv) => argv.includes("--json"));
+    // Batched rg received the JS-filtered file list, not "." directory mode.
+    expect(afterPosixCalls.length).toBeGreaterThanOrEqual(1);
+    const firstTargets = afterPosixCalls[0]!.slice(
+      afterPosixCalls[0]!.indexOf("--") + 1,
+    );
+    expect(firstTargets).not.toEqual(["."]);
+    expect(firstTargets).not.toContain("nested/gen-1.ts");
   });
 });
