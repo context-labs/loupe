@@ -3105,6 +3105,11 @@ async function produceReviewCore(input: {
 
     const baseVerifyOpts = {
       cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+      conventions: conventions.text || undefined,
+      title: pull.title || undefined,
+      description: pull.description || undefined,
+      pathInstructions:
+        pathInstructions.length > 0 ? pathInstructions : undefined,
       diffPath,
       diffLineRanges: diffPath ? diffLineRanges(scopedFiles) : undefined,
       workdir: hasCheckout ? req.workdir : undefined,
@@ -3945,7 +3950,7 @@ const VERIFY_SHARD_MAX_SIZE = 3;
 const VERIFY_SHARD_CONCURRENCY = 3;
 export const DEFAULT_VERIFY_MAX_TURNS = 6;
 
-type VerifyShard = {
+export type VerifyShard = {
   readonly shardIdx: number;
   readonly findingIndices: readonly number[];
   readonly findings: readonly Finding[];
@@ -3966,7 +3971,7 @@ type VerifyShardOutcome = {
   readonly resolvedModel?: string;
 };
 
-function buildVerifyShards(
+export function buildVerifyShards(
   findings: readonly Finding[],
   concerns: readonly Concern[],
 ): VerifyShard[] {
@@ -3981,26 +3986,55 @@ function buildVerifyShards(
       },
     ];
   }
-  const numShards = Math.ceil(findings.length / VERIFY_SHARD_MAX_SIZE);
-  const shards: VerifyShard[] = [];
-  let offset = 0;
-  for (let s = 0; s < numShards; s++) {
-    const remaining = findings.length - offset;
-    const shardsLeft = numShards - s;
-    const size = Math.ceil(remaining / shardsLeft);
-    const shardFindings = findings.slice(offset, offset + size);
-    const findingIndices = Array.from({ length: size }, (_, k) => offset + k);
-    const isLast = s === numShards - 1;
-    shards.push({
+
+  // Group findings by file path in deterministic order of first appearance so
+  // same-file findings stay together in one shard (avoiding redundant file
+  // reads and keeping intra-file duplicate rejection intact).
+  const byPath = new Map<
+    string,
+    Array<{ readonly globalIdx: number; readonly finding: Finding }>
+  >();
+  findings.forEach((finding, globalIdx) => {
+    const bucket = byPath.get(finding.path);
+    if (bucket) bucket.push({ globalIdx, finding });
+    else byPath.set(finding.path, [{ globalIdx, finding }]);
+  });
+
+  // Split oversized single-file groups into chunks of at most
+  // VERIFY_SHARD_MAX_SIZE, then first-fit pack intact chunks into shards.
+  const chunks: Array<
+    Array<{ readonly globalIdx: number; readonly finding: Finding }>
+  > = [];
+  for (const group of byPath.values()) {
+    for (let i = 0; i < group.length; i += VERIFY_SHARD_MAX_SIZE) {
+      chunks.push(group.slice(i, i + VERIFY_SHARD_MAX_SIZE));
+    }
+  }
+
+  const bins: Array<
+    Array<{ readonly globalIdx: number; readonly finding: Finding }>
+  > = [];
+  for (const chunk of chunks) {
+    const target = bins.find(
+      (bin) => bin.length + chunk.length <= VERIFY_SHARD_MAX_SIZE,
+    );
+    if (target) {
+      target.push(...chunk);
+    } else {
+      bins.push([...chunk]);
+    }
+  }
+
+  return bins.map((bin, s) => {
+    const isLast = s === bins.length - 1;
+    return {
       shardIdx: s,
-      findingIndices,
-      findings: shardFindings,
+      findingIndices: bin.map((entry) => entry.globalIdx),
+      findings: bin.map((entry) => entry.finding),
       concernIndices: isLast ? concerns.map((_, j) => j) : [],
       concerns: isLast ? concerns : [],
-    });
-    offset += size;
-  }
-  return shards;
+    };
+  });
 }
 
 async function mapWithConcurrency<T, R>(
@@ -4029,9 +4063,12 @@ async function mapWithConcurrency<T, R>(
 /** Ask the harness to judge each finding real or not (and optionally calibrate
  * inflated severities down); drop the ones it rejects. Agentic whenever a real
  * checkout exists; one-shot from the diff otherwise. When there are 4+
- * findings, shards verification into bounded-parallel batches with distinct
- * `cacheKey` suffixes (`:verify:<shardIdx>`). Fail-open: a failed or invalid
- * shard keeps its findings unchanged and reports degraded status. */
+ * findings, groups findings by file path into bounded-parallel shards that
+ * share `baseVerifyCacheKey` on stateless `whip` (`-no-session -cache-key`)
+ * for KV-cache reuse while keeping distinct `:verify:<idx>` keys on stateful
+ * harnesses like `pi` and distinct per-shard telemetry phases. Fail-open: a
+ * failed or invalid shard keeps its findings unchanged and reports degraded
+ * status. */
 async function verifyInline(
   req: CommonReviewRequest,
   cacheKeyPrefix: string,
@@ -4042,6 +4079,10 @@ async function verifyInline(
   hasCheckout: boolean,
   opts: {
     readonly cwdSubdir?: string;
+    readonly conventions?: string;
+    readonly title?: string;
+    readonly description?: string;
+    readonly pathInstructions?: readonly string[];
     readonly diffPath?: string;
     readonly diffLineRanges?: DiffLineRangeMap;
     readonly workdir?: string;
@@ -4110,6 +4151,7 @@ async function verifyInline(
     agentic: verifyAgentic,
     shell: hasShell,
     everystateAvailable: verifyEverystateAvailable,
+    conventions: opts.conventions,
   });
 
   const shards = buildVerifyShards(findings, concerns);
@@ -4149,11 +4191,18 @@ async function verifyInline(
       (j) => findings.length + j,
     );
     const expectedGlobalIds = [...shard.findingIndices, ...concernGlobalIds];
-    const shardCacheKey = baseVerifyCacheKey
-      ? sharded
-        ? `${baseVerifyCacheKey}:verify:${shard.shardIdx}`
-        : baseVerifyCacheKey
-      : undefined;
+    // Only stateless `whip` (`-no-session -cache-key`) safely shares
+    // `baseVerifyCacheKey` across concurrent shards so providers reuse the
+    // identical system + PR prefix KV cache. Stateful harnesses like `pi`
+    // (where `@earendil-works/pi-ai` keys process-wide continuation/websocket
+    // state on `sessionId`) must keep distinct per-shard keys when sharded so
+    // parallel shards cannot clobber each other's state.
+    const shardCacheKey =
+      baseVerifyCacheKey === undefined
+        ? undefined
+        : sharded && verifyHarness.name !== "whip"
+          ? `${baseVerifyCacheKey}:verify:${shard.shardIdx}`
+          : baseVerifyCacheKey;
     const phasePrefix = opts.cacheSuffix
       ? `verify-${opts.cacheSuffix}`
       : "verify";
@@ -4172,6 +4221,9 @@ async function verifyInline(
             systemPrompt,
             userPrompt: buildVerifyUserPrompt(shard.findings, files, {
               cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
+              title: opts.title,
+              description: opts.description,
+              pathInstructions: opts.pathInstructions,
               diffPath: verifyAgentic ? opts.diffPath : undefined,
               diffLineRanges: verifyAgentic ? opts.diffLineRanges : undefined,
               workdir: verifyAgentic ? opts.workdir : undefined,

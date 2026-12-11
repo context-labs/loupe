@@ -206,8 +206,12 @@ Two scopes:
   (e.g. whether an early return makes a crash unreachable, whether a caller
   nulls a value), so outside-diff claims are checked against the real code
   instead of acquitting them. When 4 or more inline findings reach
-  verification, loupe shards them into parallel batches of up to 3 findings
-  (concurrency 3) using global finding IDs and per-shard fail-open isolation.
+  verification, loupe groups findings by file path (in deterministic
+  first-appearance order) and packs them into parallel shards of up to 3
+  findings (concurrency 3) using global finding IDs and per-shard fail-open
+  isolation; stateless `whip` shards share the verifier's base `cacheKey` for
+  KV-cache prefix reuse while stateful harnesses like `pi` keep distinct
+  `:verify:<idx>` shard keys.
   When a verifier shard returns non-empty malformed JSON or prose, loupe runs
   a single-turn headless JSON syntax repair attempt (`agentic: false`,
   `maxTurns: 1`, `reasoning: "low"`, omitting unjudged indices rather than

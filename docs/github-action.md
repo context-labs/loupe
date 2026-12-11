@@ -191,6 +191,12 @@ The command is capped at 3 minutes by default. A large monorepo whose cold
 type-check runs longer needs `LOUPE_TYPE_CHECK_TIMEOUT_MS` raised (ms), or the
 command is killed and the review proceeds without type-check context.
 
+When `@loupe fix` runs in the chat workflow with `verify-command` set, the
+command also gates committing and pushing the fix: on failure, loupe runs one
+automatic repair pass and re-checks `verify-command`; if verification still
+fails, loupe rolls the checkout back cleanly without committing or pushing,
+posts the verification output plus a collapsible diff patch, and exits nonzero.
+
 ## Env vars
 
 The entrypoint reads only these (parsed in `packages/action/src/config.ts`):

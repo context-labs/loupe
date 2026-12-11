@@ -88,7 +88,7 @@ inputs:
     required: false
     default: ""
   verify-command:
-    description: "Opt-in: a shell command (e.g. 'bunx tsc --noEmit') run once in the checkout before an agentic review; its diagnostics are attached as ground truth so the model confirms type-dependent findings against the real compiler. Requires your workflow to install the repo's deps first. SECURITY: honored only from this input (base-controlled), never from a PR's .loupe.json."
+    description: "Opt-in: a shell command (e.g. 'bunx tsc --noEmit') run once in the checkout before an agentic review (attaching compiler diagnostics as ground truth) and after `@loupe fix` edits (gating commit and push on passing after up to one repair pass). Requires your workflow to install the repo's deps first. SECURITY: honored only from this input (base-controlled), never from a PR's .loupe.json."
     required: false
     default: ""
   max-comments:

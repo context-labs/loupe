@@ -1,8 +1,11 @@
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,9 +23,11 @@ import type { ReviewerOutcome } from "../src/orchestrate";
 import {
   VERIFY_ENV_SAFELIST,
   closureMessageIfPrNotOpen,
+  findBlockedFixPaths,
   gitAuthHeader,
   gitFetch,
   isSameRepoPull,
+  isSensitiveFixPath,
   redactGitAuth,
   renderReviewCompletion,
 } from "../src/respond";
@@ -260,6 +265,12 @@ describe("gitFetch auth extraheader and redaction", () => {
       expect(withToken.status).toBe(0);
       expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
         "-c",
+        `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "safe.directory=*",
+        "-c",
         "http.https://github.com/.extraheader=",
         "-c",
         `http.https://github.com/.extraheader=${expectedHeader}`,
@@ -272,6 +283,12 @@ describe("gitFetch auth extraheader and redaction", () => {
       const withoutToken = gitFetch(binDir, ["origin", "main"]);
       expect(withoutToken.status).toBe(0);
       expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
+        "-c",
+        `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "safe.directory=*",
         "fetch",
         "origin",
         "main",
@@ -429,5 +446,219 @@ describe("public repo chat workflow OIDC isolation (INF-8987)", () => {
     expect(activeYaml).toContain("persist-credentials: false");
     expect(activeYaml).toContain("LOUPE_EVENT_NAME:");
     expect(activeYaml).toContain("LOUPE_EVENT_PATH:");
+  });
+});
+
+describe("sensitive-path guard for @loupe fix", () => {
+  it("classifies workflow, action, CODEOWNERS, and loupe config paths case-insensitively", () => {
+    expect(isSensitiveFixPath(".github/workflows/ci.yml")).toBe(true);
+    expect(isSensitiveFixPath(".GITHUB/Workflows/release.yaml")).toBe(true);
+    expect(isSensitiveFixPath(".github/actions/setup/action.yml")).toBe(true);
+    expect(isSensitiveFixPath("action.yml")).toBe(true);
+    expect(isSensitiveFixPath("ACTION.YAML")).toBe(true);
+    expect(isSensitiveFixPath(".github/CODEOWNERS")).toBe(true);
+    expect(isSensitiveFixPath("CODEOWNERS")).toBe(true);
+    expect(isSensitiveFixPath("docs/CODEOWNERS")).toBe(true);
+    expect(isSensitiveFixPath(".loupe/config.json")).toBe(true);
+    expect(isSensitiveFixPath(".loupe/reviewers/sec.md")).toBe(true);
+    expect(isSensitiveFixPath(".loupe.json")).toBe(true);
+    expect(isSensitiveFixPath(".LOUPE.JSON")).toBe(true);
+
+    expect(isSensitiveFixPath("src/app.ts")).toBe(false);
+    expect(isSensitiveFixPath(".github/ISSUE_TEMPLATE/bug.md")).toBe(false);
+    expect(isSensitiveFixPath("docs/.loupe.json.example")).toBe(false);
+  });
+
+  it("enforces exact-case allowlist, resolves symlinked ancestors for missing leaves, and blocks protected paths", () => {
+    const root = mkdtempSync(join(tmpdir(), "loupe-sensitive-guard-"));
+    const outside = mkdtempSync(join(tmpdir(), "loupe-outside-"));
+    try {
+      mkdirSync(join(root, ".github", "workflows"), { recursive: true });
+      mkdirSync(join(root, ".github", "actions", "setup"), { recursive: true });
+      mkdirSync(join(root, ".loupe"), { recursive: true });
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(outside, "secret.txt"), "secret\n");
+      writeFileSync(join(root, "src", "ok.ts"), "export const ok = 1;\n");
+      writeFileSync(join(root, ".github", "workflows", "ci.yml"), "name: ci\n");
+      writeFileSync(
+        join(root, ".github", "workflows", "deploy.yml"),
+        "name: deploy\n",
+      );
+      writeFileSync(
+        join(root, ".github", "actions", "setup", "action.yml"),
+        "name: setup\n",
+      );
+      writeFileSync(join(root, "action.yml"), "name: root-action\n");
+      writeFileSync(join(root, ".github", "CODEOWNERS"), "* @team\n");
+      writeFileSync(join(root, ".loupe.json"), "{}\n");
+      writeFileSync(join(root, ".loupe", "extra.json"), "{}\n");
+
+      // Symlink escaping outside worktree root (existing target and dangling target).
+      symlinkSync(join(outside, "secret.txt"), join(root, "src", "escape.ts"));
+      symlinkSync(
+        join(outside, "nonexistent", "file.ts"),
+        join(root, "src", "dangling-escape.ts"),
+      );
+      // Symlinked parent directory + missing leaf pointing outside repo and aliasing workflows.
+      symlinkSync(outside, join(root, "src", "outside-dir"));
+      symlinkSync(
+        join(root, ".github", "workflows"),
+        join(root, "src", "wf-dir"),
+      );
+      // Symlink inside repo aliasing a protected workflow path.
+      symlinkSync(
+        "../.github/workflows/deploy.yml",
+        join(root, "src", "alias-wf.yml"),
+      );
+      // Benign symlink pointing to another non-sensitive file inside the repo.
+      symlinkSync("ok.ts", join(root, "src", "benign-link.ts"));
+
+      const blocked = findBlockedFixPaths(
+        root,
+        [
+          "src/ok.ts",
+          "src/benign-link.ts",
+          ".github/workflows/ci.yml",
+          ".github/workflows/deploy.yml",
+          ".github/actions/setup/action.yml",
+          "action.yml",
+          ".github/CODEOWNERS",
+          ".loupe.json",
+          ".loupe/extra.json",
+          "src/escape.ts",
+          "src/dangling-escape.ts",
+          "src/outside-dir/missing-leaf.ts",
+          "src/wf-dir/missing-workflow.yml",
+          "src/alias-wf.yml",
+        ],
+        // `.LOUPE.JSON` differs in case from `.loupe.json` and MUST NOT allow `.loupe.json`.
+        new Set([".github/workflows/ci.yml", ".LOUPE.JSON"]),
+      );
+
+      expect(blocked).toEqual([
+        {
+          path: ".github/workflows/deploy.yml",
+          reason: "sensitive-path",
+        },
+        {
+          path: ".github/actions/setup/action.yml",
+          reason: "sensitive-path",
+        },
+        {
+          path: "action.yml",
+          reason: "sensitive-path",
+        },
+        {
+          path: ".github/CODEOWNERS",
+          reason: "sensitive-path",
+        },
+        { path: ".loupe.json", reason: "sensitive-path" },
+        {
+          path: ".loupe/extra.json",
+          reason: "sensitive-path",
+        },
+        {
+          path: "src/escape.ts",
+          reason: "symlink-escape",
+        },
+        {
+          path: "src/dangling-escape.ts",
+          reason: "symlink-escape",
+        },
+        {
+          path: "src/outside-dir/missing-leaf.ts",
+          reason: "symlink-escape",
+        },
+        {
+          path: "src/wf-dir/missing-workflow.yml",
+          reason: "sensitive-path",
+          resolvedTarget: ".github/workflows/missing-workflow.yml",
+        },
+        {
+          path: "src/alias-wf.yml",
+          reason: "sensitive-path",
+          resolvedTarget: ".github/workflows/deploy.yml",
+        },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves symlinks in POSIX component order without prematurely collapsing '..' and fails closed on unresolved symlink ancestors", () => {
+    const root = mkdtempSync(join(tmpdir(), "loupe-posix-symlink-"));
+    const outside = mkdtempSync(join(tmpdir(), "loupe-posix-outside-"));
+    try {
+      mkdirSync(join(outside, "nested"), { recursive: true });
+      writeFileSync(join(outside, "secret.txt"), "top-secret\n");
+      mkdirSync(join(root, ".github", "workflows", "nested"), {
+        recursive: true,
+      });
+      writeFileSync(join(root, ".github", "workflows", "ci.yml"), "name: ci\n");
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "src", "ok.ts"), "export const ok = 1;\n");
+
+      // `src/sub-outside` -> outside/nested; in POSIX `sub-outside/../secret.txt`
+      // resolves `sub-outside` FIRST to `outside/nested`, then `..` to `outside`.
+      symlinkSync(join(outside, "nested"), join(root, "src", "sub-outside"));
+      symlinkSync(
+        "sub-outside/../secret.txt",
+        join(root, "src", "link-via-outside"),
+      );
+
+      // `src/sub-wf` -> ../.github/workflows/nested; in POSIX `sub-wf/../ci.yml`
+      // resolves `sub-wf` FIRST to `.github/workflows/nested`, then `..` to `.github/workflows`.
+      symlinkSync("../.github/workflows/nested", join(root, "src", "sub-wf"));
+      symlinkSync("sub-wf/../ci.yml", join(root, "src", "link-via-wf"));
+
+      // Dangling symlink ancestor inside repo root: must fail closed.
+      symlinkSync("missing-target-dir", join(root, "src", "dangling-sub"));
+
+      const blocked = findBlockedFixPaths(
+        root,
+        [
+          "src/sub-outside/../secret.txt",
+          "src/link-via-outside",
+          "src/sub-wf/../ci.yml",
+          "src/link-via-wf",
+          "src/dangling-sub/child.ts",
+          "src/dangling-sub/../ok.ts",
+        ],
+        new Set(),
+      );
+
+      expect(blocked).toEqual([
+        {
+          path: "src/sub-outside/../secret.txt",
+          reason: "symlink-escape",
+        },
+        {
+          path: "src/link-via-outside",
+          reason: "symlink-escape",
+        },
+        {
+          path: "src/sub-wf/../ci.yml",
+          reason: "sensitive-path",
+          resolvedTarget: ".github/workflows/ci.yml",
+        },
+        {
+          path: "src/link-via-wf",
+          reason: "sensitive-path",
+          resolvedTarget: ".github/workflows/ci.yml",
+        },
+        {
+          path: "src/dangling-sub/child.ts",
+          reason: "symlink-escape",
+        },
+        {
+          path: "src/dangling-sub/../ok.ts",
+          reason: "symlink-escape",
+        },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
