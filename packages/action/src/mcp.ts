@@ -239,10 +239,44 @@ function tryParsePrRef(input: string): {
   readonly pullNumber: number;
 } | null {
   const trimmed = input.trim();
-  const match =
-    /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:\/(?:files|commits|checks))?\/?(?:[?#][^\s]*)?$/.exec(
-      trimmed,
-    ) ?? /^([^/\s]+)\/([^#\s]+)#(\d+)$/.exec(trimmed);
+  if (/^https?:\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    if (
+      url.protocol !== "https:" ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.port !== "" ||
+      (host !== "github.com" && host !== "www.github.com")
+    ) {
+      return null;
+    }
+    const match =
+      /^\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:\/(?:files|commits|checks|changes)(?:\/.*)?)?\/?$/.exec(
+        url.pathname,
+      );
+    const [, owner, repo, num] = match ?? [];
+    if (
+      owner &&
+      repo &&
+      num &&
+      isValidGitHubSegment(owner) &&
+      isValidGitHubSegment(repo)
+    ) {
+      const pullNumber = Number(num);
+      if (Number.isInteger(pullNumber) && pullNumber > 0) {
+        return { owner, repo, pullNumber };
+      }
+    }
+    return null;
+  }
+
+  const match = /^([^/\s]+)\/([^#\s]+)#(\d+)$/.exec(trimmed);
   const [, owner, repo, num] = match ?? [];
   if (
     owner &&
@@ -277,13 +311,43 @@ function tryParseRepoRef(input: string): {
   readonly owner: string;
   readonly repo: string;
 } | null {
-  const cleaned = input
-    .trim()
-    .replace(/\/+$/, "")
-    .replace(/\.git$/, "");
-  const match =
-    /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)$/.exec(cleaned) ??
-    /^([^/\s]+)\/([^/\s]+)$/.exec(cleaned);
+  const trimmed = input.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    if (
+      url.protocol !== "https:" ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.port !== "" ||
+      url.search !== "" ||
+      url.hash !== "" ||
+      (host !== "github.com" && host !== "www.github.com")
+    ) {
+      return null;
+    }
+    const cleanedPath = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+    const match = /^\/([^/\s]+)\/([^/\s]+)$/.exec(cleanedPath);
+    const [, owner, repo] = match ?? [];
+    if (
+      owner &&
+      repo &&
+      isValidGitHubSegment(owner) &&
+      isValidGitHubSegment(repo)
+    ) {
+      return { owner, repo };
+    }
+    return null;
+  }
+
+  if (/[?#]/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/\/+$/, "").replace(/\.git$/i, "");
+  const match = /^([^/\s]+)\/([^/\s]+)$/.exec(cleaned);
   const [, owner, repo] = match ?? [];
   if (
     owner &&
@@ -317,18 +381,44 @@ function parseRepoRef(input: string): {
 export function parseGitHubRemoteUrl(
   rawUrl: string,
 ): { readonly owner: string; readonly repo: string } | null {
-  const cleaned = rawUrl
-    .trim()
-    .replace(/\/+$/, "")
-    .replace(/\.git$/, "");
-  const match =
-    /^https:\/\/(?:[^/@\s]+@)?github\.com(?::\d+)?\/([^/\s]+)\/([^/\s]+)$/.exec(
-      cleaned,
-    ) ??
-    /^ssh:\/\/(?:[^/@\s]+@)?(?:ssh\.)?github\.com(?::\d+)?\/([^/\s]+)\/([^/\s]+)$/.exec(
-      cleaned,
-    ) ??
-    /^git@github\.com:([^/\s]+)\/([^/\s]+)$/.exec(cleaned);
+  const trimmed = rawUrl.trim();
+  if (/^(?:https|ssh):\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (url.search !== "" || url.hash !== "") {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    const allowedHost =
+      url.protocol === "https:"
+        ? host === "github.com"
+        : url.protocol === "ssh:"
+          ? host === "github.com" || host === "ssh.github.com"
+          : false;
+    if (!allowedHost) {
+      return null;
+    }
+    const cleanedPath = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+    const match = /^\/([^/\s]+)\/([^/\s]+)$/.exec(cleanedPath);
+    const [, owner, repo] = match ?? [];
+    if (
+      owner &&
+      repo &&
+      isValidGitHubSegment(owner) &&
+      isValidGitHubSegment(repo)
+    ) {
+      return { owner: owner.toLowerCase(), repo: repo.toLowerCase() };
+    }
+    return null;
+  }
+
+  if (/[?#]/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/\/+$/, "").replace(/\.git$/i, "");
+  const match = /^git@github\.com:([^/\s]+)\/([^/\s]+)$/i.exec(cleaned);
   const [, owner, repo] = match ?? [];
   if (
     owner &&

@@ -145,9 +145,11 @@ Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigrav
 bun run packages/action/src/cli.ts mcp
 ```
 
-Repository scope for GitHub-backed MCP tools (`loupe_list_threads`, `loupe_scorecard`):
+Pass `--no-env-file` when launching against untrusted repositories so Bun does not auto-load `.env` files from the repository directory (which could otherwise supply `LOUPE_MCP_WORKDIR` or `LOUPE_MCP_ALLOWED_REPOS`).
 
-- `--allowed-repos <repos>` (or `LOUPE_MCP_ALLOWED_REPOS`): comma-separated GitHub `owner/repo` allow-list for `loupe_list_threads` and `loupe_scorecard`. When omitted, `loupe mcp` binds automatically to the startup workspace's GitHub `origin` git remote (`LOUPE_MCP_WORKDIR` or `cwd`) and rejects requests for any other repository before resolving a GitHub token or calling Octokit (failing closed when started outside a GitHub git checkout).
+Repository scope for GitHub-backed MCP tools (`loupe_list_threads`, `loupe_scorecard`) is operator-controlled at server startup only:
+
+- `--allowed-repos <repos>` (or `LOUPE_MCP_ALLOWED_REPOS`): comma-separated GitHub `owner/repo` allow-list for `loupe_list_threads` and `loupe_scorecard`. When omitted, `loupe mcp` binds automatically to the startup workspace's GitHub `origin` git remote (`LOUPE_MCP_WORKDIR` or `cwd`) and rejects requests for any other repository before resolving a GitHub token or calling Octokit (failing closed when started outside a GitHub git checkout). Fork checkouts targeting an upstream repository, custom SSH host aliases (e.g. `git@github.com-work:`), and `git://` remotes must pass `--allowed-repos` explicitly.
 
 Exposed tools:
 

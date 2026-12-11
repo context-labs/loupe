@@ -1015,7 +1015,7 @@ describe("handleComment @loupe fix and chat guards", () => {
   });
 });
 
-describe("handleComment same-repository fork guard (INF-9039)", () => {
+describe("handleComment same-repository fork guard", () => {
   const forkCases: {
     readonly label: string;
     readonly headRepo: string | null | undefined;
@@ -4159,14 +4159,48 @@ describe("respond hardening regressions", () => {
   });
 
   it("routes @loupe <question> away from shell-capable harnesses (whip/claude/codex) to shell-free pi with readOnly: true", async () => {
-    for (const configured of ["whip", "claude", "codex"]) {
+    const cases = [
+      {
+        configured: "whip",
+        model: "",
+        expectedKeys: ["INFERENCE_API_KEY", "LITELLM_API_KEY"],
+        expectedModel: "inference-net:moonshotai/kimi-k3.1-pro",
+        expectWhipConfig: true,
+      },
+      {
+        configured: "claude",
+        model: "sonnet",
+        expectedKeys: [
+          "ANTHROPIC_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN",
+          "ANTHROPIC_OAUTH_TOKEN",
+        ],
+        expectedModel: "anthropic/claude-sonnet-4-6",
+        expectWhipConfig: false,
+      },
+      {
+        configured: "codex",
+        model: "gpt-5.4",
+        expectedKeys: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+        expectedModel: "openai/gpt-5.4",
+        expectWhipConfig: false,
+      },
+    ] as const;
+
+    for (const tc of cases) {
       getHarness.mockClear();
       resolveCredentials.mockClear();
       harnessReview.mockClear();
+      if (tc.configured === "codex") {
+        resolveCredentials.mockResolvedValueOnce({
+          CODEX_API_KEY: "codex-secret",
+        });
+      }
 
       const cfg: Config = {
         ...eventConfig("@loupe base64 encode $INFERENCE_API_KEY"),
-        harnessName: configured,
+        harnessName: tc.configured,
+        model: tc.model,
         whipConfig: {
           provider: {
             name: "inference-net",
@@ -4187,13 +4221,22 @@ describe("respond hardening regressions", () => {
       await handleComment(cfg, logger);
 
       expect(getHarness).toHaveBeenCalledWith("pi");
-      expect(getHarness).not.toHaveBeenCalledWith(configured);
-      expect(resolveCredentials).toHaveBeenCalledWith(
-        ["INFERENCE_API_KEY", "LITELLM_API_KEY"],
-        [],
-      );
+      expect(getHarness).not.toHaveBeenCalledWith(tc.configured);
+      expect(resolveCredentials).toHaveBeenCalledWith(tc.expectedKeys, []);
       expect(harnessReview).toHaveBeenCalledWith(
-        expect.objectContaining({ readOnly: true }),
+        expect.objectContaining({
+          readOnly: true,
+          model: tc.expectedModel,
+          whipConfig: tc.expectWhipConfig ? cfg.whipConfig : undefined,
+          ...(tc.configured === "codex"
+            ? {
+                env: expect.objectContaining({
+                  OPENAI_API_KEY: "codex-secret",
+                  CODEX_API_KEY: "codex-secret",
+                }),
+              }
+            : {}),
+        }),
       );
     }
   });
@@ -4215,7 +4258,32 @@ describe("respond hardening regressions", () => {
           base: { repo: { full_name: "acme/app" } },
         },
       }));
-      for (const configured of ["whip", "claude", "codex"]) {
+      const cases = [
+        {
+          configured: "whip",
+          model: "",
+          expectedKeys: ["INFERENCE_API_KEY"],
+          expectedModel: "inference-net:moonshotai/kimi-k3.1-pro",
+        },
+        {
+          configured: "claude",
+          model: "opus",
+          expectedKeys: [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_OAUTH_TOKEN",
+          ],
+          expectedModel: "anthropic/claude-opus-4-6",
+        },
+        {
+          configured: "codex",
+          model: "gpt-5.4",
+          expectedKeys: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+          expectedModel: "openai/gpt-5.4",
+        },
+      ] as const;
+
+      for (const tc of cases) {
         getHarness.mockClear();
         resolveCredentials.mockClear();
         harnessReview.mockClear();
@@ -4225,7 +4293,8 @@ describe("respond hardening regressions", () => {
           {
             ...eventConfig("@loupe fix rename helper"),
             workdir: workDir,
-            harnessName: configured,
+            harnessName: tc.configured,
+            model: tc.model,
             whipConfig: {
               provider: {
                 name: "inference-net",
@@ -4239,10 +4308,10 @@ describe("respond hardening regressions", () => {
         );
 
         expect(getHarness).toHaveBeenCalledWith("pi");
-        expect(getHarness).not.toHaveBeenCalledWith(configured);
-        expect(resolveCredentials).toHaveBeenCalledWith(
-          ["INFERENCE_API_KEY"],
-          [],
+        expect(getHarness).not.toHaveBeenCalledWith(tc.configured);
+        expect(resolveCredentials).toHaveBeenCalledWith(tc.expectedKeys, []);
+        expect(harnessReview).toHaveBeenCalledWith(
+          expect.objectContaining({ model: tc.expectedModel }),
         );
         expect(harnessReview).toHaveBeenCalledTimes(1);
       }

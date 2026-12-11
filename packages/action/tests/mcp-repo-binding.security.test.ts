@@ -200,6 +200,24 @@ describe("MCP repository binding", () => {
     expect(allowedWithFragment.isError).toBe(false);
     expect(listLoupeThreads).toHaveBeenCalledTimes(2);
 
+    const allowedCommitPermalink = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: {
+        pr: "https://www.GitHub.com/acme/app/pull/7/commits/0123456789abcdef",
+      },
+    });
+    expect(allowedCommitPermalink.isError).toBe(false);
+    expect(listLoupeThreads).toHaveBeenCalledTimes(3);
+
+    const allowedChangesTab = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: {
+        pr: "https://github.com/acme/app/pull/7/changes",
+      },
+    });
+    expect(allowedChangesTab.isError).toBe(false);
+    expect(listLoupeThreads).toHaveBeenCalledTimes(4);
+
     const allowedScorecard = await client.callTool({
       name: "loupe_scorecard",
       arguments: { repo: "ACME/APP" },
@@ -213,7 +231,7 @@ describe("MCP repository binding", () => {
     });
     expect(blockedOther.isError).toBe(true);
     expect(textContent(blockedOther)).toContain("acme/app");
-    expect(listLoupeThreads).toHaveBeenCalledTimes(2);
+    expect(listLoupeThreads).toHaveBeenCalledTimes(4);
   });
 
   it("rejects spoofed non-GitHub URLs containing github.com in their path", async () => {
@@ -234,6 +252,23 @@ describe("MCP repository binding", () => {
       arguments: { repo: "https://evil.example/github.com/acme/app" },
     });
     expect(spoofedRepo.isError).toBe(true);
+
+    const authoritySpoofedPr = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: {
+        pr: "https://evil.example?x=@github.com/acme/app/pull/7",
+      },
+    });
+    expect(authoritySpoofedPr.isError).toBe(true);
+
+    const userinfoPr = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: {
+        pr: "https://user@github.com/acme/app/pull/7",
+      },
+    });
+    expect(userinfoPr.isError).toBe(true);
+
     expect(resolveToken).not.toHaveBeenCalled();
   });
 
@@ -284,10 +319,24 @@ describe("MCP repository binding", () => {
       owner: "acme",
       repo: "app",
     });
+    expect(parseGitHubRemoteUrl("https://GITHUB.COM/Acme/App.git")).toEqual({
+      owner: "acme",
+      repo: "app",
+    });
     expect(parseGitHubRemoteUrl("https://gitlab.com/acme/app.git")).toBeNull();
     expect(
       parseGitHubRemoteUrl("https://evil.example/github.com/acme/app.git"),
     ).toBeNull();
+    expect(
+      parseGitHubRemoteUrl("https://evil.com?x=@github.com/acme/app.git"),
+    ).toBeNull();
+    expect(
+      parseGitHubRemoteUrl("https://evil.com#x=@github.com/acme/app.git"),
+    ).toBeNull();
+    expect(
+      parseGitHubRemoteUrl("ssh://evil.com?x=@github.com/acme/app.git"),
+    ).toBeNull();
+    expect(parseGitHubRemoteUrl("git@github.com:acme/app?x=1")).toBeNull();
 
     const fakeOctokit = {} as Octokit;
     const listLoupeThreads = vi.fn(async (): Promise<LoupeThread[]> => []);
