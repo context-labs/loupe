@@ -260,4 +260,29 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
       '{"outer":{"inner":1}}',
     );
   });
+
+  it("rejects trailing objects with non-array highlights or non-string diagram in favor of valid review JSON", () => {
+    const stdout = [
+      JSON.stringify({
+        summary: "Real review summary.",
+        findings: [],
+        concerns: [],
+        highlights: ["Good error handling"],
+      }),
+      'Trailing debug snippet: {"diagram":{"nodes":3}} and {"highlights":"not-an-array"}',
+    ].join("\n");
+    const parsed = parseReviewOutput(stdout);
+    expect(parsed.review.summary).toBe("Real review summary.");
+    expect(parsed.review.highlights).toEqual(["Good error handling"]);
+  });
+
+  it("recovers a truncated review JSON object even after a stray opening brace in leading prose", () => {
+    const truncated =
+      'Inspecting template {config before writing JSON:\n{"summary":"Found null deref","findings":[{"path":"src/a.ts","line":10,"severity":"warning","body":"Value may be null';
+    const parsed = parseReviewOutput(truncated);
+    expect(parsed.review.summary).toBe("Found null deref");
+    expect(parsed.review.findings).toHaveLength(1);
+    expect(parsed.review.findings[0]?.path).toBe("src/a.ts");
+    expect(parsed.review.findings[0]?.line).toBe(10);
+  });
 });

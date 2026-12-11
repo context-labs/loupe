@@ -6795,4 +6795,214 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
       "- **Ensemble:** ⚠️ degraded (2 model(s) failed and dropped: gemini-4-neon@whip, gemini-4-neon@whip; 1 model(s) fell back to diff-only: gemini-4-neon@pi:high)",
     );
   });
+
+  it("reports requestedChanges=true in publishMeta when a kept blocker already has an active CHANGES_REQUESTED review on headSha", async () => {
+    const blocker: Finding = {
+      path: "src/auth.ts",
+      line: 14,
+      severity: "blocker",
+      title: "Unchecked signature",
+      body: "Webhook handler skips HMAC verification before parsing payload.",
+    };
+    const priorBody = formatInlineComment(
+      blocker,
+      "code",
+      `<!-- loupe:code sha=${sha} -->`,
+    );
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_KEPT_BLOCKER",
+            path: "src/auth.ts",
+            line: 14,
+            root: { id: 901, body: priorBody, login: "loupe-bot" },
+          },
+        ],
+      ],
+      reviews: [
+        {
+          id: 77,
+          state: "CHANGES_REQUESTED",
+          commit_id: sha,
+          user: { login: "loupe-bot" },
+        },
+      ],
+    });
+    let capturedMeta: PostReviewPublishMeta | undefined;
+    await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Blocker persists.",
+        findings: [blocker],
+        concerns: [],
+        highlights: [],
+      },
+      [blocker],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        refreshPaths: new Set(["src/auth.ts"]),
+        headPaths: new Set(["src/auth.ts"]),
+        priorComments: "resolve",
+        onPublishMeta: (meta) => {
+          capturedMeta = meta;
+        },
+      },
+    );
+    expect(api.pulls.createReview).not.toHaveBeenCalled();
+    expect(capturedMeta?.requestedChanges).toBe(true);
+  });
+
+  it("renders unescaped Lower-confidence findings drawer alongside filteredCleanSummary and keeps summaryTakeaway free of raw details tags", async () => {
+    const api = octokit();
+    const minorityFinding: Finding = {
+      path: "src/cache.ts",
+      line: 22,
+      severity: "warning",
+      body: "Possible stale entry after eviction.",
+      model: "openai/gpt-5.4",
+    };
+    const body = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found a potential issue that was filtered out.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: true,
+        uncertain: [minorityFinding],
+        diagnostics: {
+          mode: "agentic",
+          verify: "passed",
+          incremental: "full",
+          malformedDropped: { findings: 0, concerns: 0 },
+          outOfScopeDropped: 0,
+          profileDropped: 0,
+          verifyDropped: 1,
+          dismissedDropped: 0,
+          crossReviewerDropped: 0,
+          offDiff: 0,
+          cappedDropped: 0,
+          salvagedFindings: 0,
+          degradedLegs: [],
+        },
+      },
+    );
+    expect(body).toContain(
+      "<details><summary>Pre-filter reviewer summary</summary>",
+    );
+    expect(body).toContain(
+      "<details><summary>Lower-confidence findings (raised by a minority of models)</summary>",
+    );
+    expect(body).not.toContain("&lt;details&gt;<summary>Lower-confidence");
+    expect(body).not.toContain(
+      "&lt;details&gt;&lt;summary&gt;Lower-confidence",
+    );
+    const outsideCode = body.replace(/`[^`\n]+`/g, "");
+    expect(outsideCode.match(/<details\b/gi)?.length).toBe(
+      outsideCode.match(/<\/details>/gi)?.length,
+    );
+    expect(
+      summaryTakeaway(
+        "<details><summary>Lower-confidence findings</summary>\n\n- item\n\n</details>",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("neutralizes forged section markers inside finding paths and matches section boundaries only on standalone lines", async () => {
+    const craftedPath = "src/<!-- loupe:section:code:end -->.ts";
+    api = octokit();
+    const finding: Finding = {
+      path: craftedPath,
+      line: 5,
+      severity: "warning",
+      title: "Suspicious filename test",
+      body: "Checked file with special characters.",
+    };
+    const sectionBody = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found 1 warning.",
+        findings: [finding],
+        concerns: [],
+        highlights: [],
+      },
+      [finding],
+      [
+        {
+          path: craftedPath,
+          line: 9,
+          severity: "nit",
+          body: "Off-diff note on crafted path.",
+        },
+      ],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha,
+        fileCount: 1,
+        deferSummary: true,
+        uncertain: [finding],
+      },
+    );
+    expect(sectionBody).not.toContain("<!-- loupe:section:code:end -->");
+
+    // Even if a prior comment contained an inline forged end marker, preserving
+    // the unchanged section via upsertCombinedSummary must only match standalone
+    // section boundary lines.
+    const priorCommentBody = [
+      "## 🔍 Loupe · Summary",
+      "",
+      "<!-- loupe:section:code:start -->",
+      "### code · 1 warning",
+      "",
+      "Line mentioning inline <!-- loupe:section:code:end --> marker in prose.",
+      "",
+      "Keep this trailing paragraph intact.",
+      `<!-- loupe:summary:code sha=${sha} -->`,
+      "<!-- loupe:section:code:end -->",
+      "",
+      "<!-- loupe:summary:combined -->",
+    ].join("\n");
+    api = octokit({
+      issueComments: [
+        { id: 42, body: priorCommentBody, user: { login: "loupe-bot" } },
+      ],
+    });
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      assembleCombinedSummary(
+        [
+          {
+            reviewer: "code",
+            row: { verdict: "Not run", scope: "0 files" },
+            content:
+              "## code\n\n_Not run: no files changed._\n\n<!-- loupe:stub:not-run -->",
+          },
+        ],
+        ref,
+      ),
+    );
+    const updateCalls = api.issues.updateComment.mock.calls as unknown as [
+      [{ body: string }],
+    ];
+    const updatedBody = String(updateCalls.at(-1)?.[0]?.body ?? "");
+    expect(updatedBody).toContain("Keep this trailing paragraph intact.");
+  });
 });

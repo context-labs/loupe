@@ -150,4 +150,43 @@ describe("runTypeCheck", () => {
     expect(r1.status).toBe("skipped");
     expect(run2.typeChecks?.has(`${missingDir}\0echo hi`)).toBe(false);
   });
+
+  it("terminates grandchild processes holding stdout open when verifyCommand times out", async () => {
+    const cwd = tmp();
+    const pidFile = join(cwd, "grandchild.pid");
+    // Spawn a grandchild process that inherits stdout/stderr; without process-group
+    // termination, killing only /bin/sh leaves the grandchild alive and hangs close.
+    const cmd = `node -e 'const { spawn } = require("node:child_process"); const fs = require("node:fs"); const c = spawn("sleep", ["30"], { stdio: "inherit" }); fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setTimeout(() => {}, 30000);'`;
+    const started = Date.now();
+    const res = await runTypeCheck(
+      cwd,
+      cmd,
+      ["src/a.ts"],
+      logger,
+      undefined,
+      250,
+    );
+    const elapsedMs = Date.now() - started;
+
+    expect(res.status).toBe("skipped");
+    expect(elapsedMs).toBeLessThan(5_000);
+
+    if (existsSync(pidFile)) {
+      const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(grandchildPid) && grandchildPid > 0) {
+        let alive = true;
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(grandchildPid, 0);
+          } catch {
+            alive = false;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(alive).toBe(false);
+      }
+    }
+  });
 });

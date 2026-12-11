@@ -24,8 +24,8 @@ import {
  * token with a zero-width space keeps the text a hidden HTML comment but stops it
  * matching the parsers, so loupe's own trailing markers stay authoritative.
  */
-function neutralizeMarkers(s: string): string {
-  return s.replace(/<!--(\s*)loupe:/gi, "<!--$1loupe​:");
+export function neutralizeMarkers(s: string): string {
+  return s.replace(/<!--(\s*)loupe:/gi, "<!--$1loupe\u200B:");
 }
 
 function sanitizeSuggestion(
@@ -110,7 +110,10 @@ export function parseReviewOutput(stdout: string): ParsedReview {
   const { unclosedTail } = scanJsonObjects(stdout);
   const candidate =
     extractLastJsonObject(stdout, isReviewShape) ??
-    unclosedTail ??
+    (unclosedTail
+      ? (extractTruncatedJsonObject(unclosedTail, isReviewShape) ??
+        unclosedTail)
+      : undefined) ??
     extractLastJsonObject(stdout) ??
     stdout.slice(start);
   const parsed: unknown = parseLenient(candidate);
@@ -303,7 +306,11 @@ function isReviewShape(parsed: unknown): boolean {
       typeof shape.summary === "string") &&
     isArrayOrAbsent(shape.findings) &&
     isArrayOrAbsent(shape.concerns) &&
-    isArrayOrAbsent(shape.checked)
+    isArrayOrAbsent(shape.highlights) &&
+    isArrayOrAbsent(shape.checked) &&
+    (shape.diagram === undefined ||
+      shape.diagram === null ||
+      typeof shape.diagram === "string")
   );
 }
 
@@ -395,6 +402,35 @@ function findBalancedJsonEnd(
 }
 
 const MAX_FALLBACK_SCAN_CHARS = 2_000_000;
+const MAX_UNCLOSED_ATTEMPTS = 64;
+
+/**
+ * Recover a truncated trailing JSON object when leading prose contained a stray
+ * `{` that started `unclosedTail` too early. Walks `{` offsets left-to-right
+ * (bounded) and returns the first slice that repairs to an object matching
+ * `predicate`.
+ */
+function extractTruncatedJsonObject(
+  unclosedTail: string,
+  predicate: (parsed: unknown) => boolean,
+): string | undefined {
+  let attempts = 0;
+  let idx = unclosedTail.indexOf("{");
+  while (idx !== -1 && attempts < MAX_UNCLOSED_ATTEMPTS) {
+    attempts++;
+    const slice = unclosedTail.slice(idx);
+    if (slice.length <= MAX_FALLBACK_SCAN_CHARS) {
+      try {
+        const parsed: unknown = parseLenient(slice);
+        if (predicate(parsed)) return slice;
+      } catch {
+        // Not a repairable JSON object from this offset; try the next `{`.
+      }
+    }
+    idx = unclosedTail.indexOf("{", idx + 1);
+  }
+  return undefined;
+}
 
 /**
  * Scan for top-level `{...}` spans and return the last valid JSON object

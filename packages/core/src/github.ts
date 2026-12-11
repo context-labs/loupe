@@ -34,6 +34,7 @@ import {
   stripLoupeDrawers,
   type AggregatePromptFinding,
 } from "./markdown-enrich";
+import { neutralizeMarkers } from "./parse";
 import { resolveWithin } from "./paths";
 import {
   anchorLabel,
@@ -3068,7 +3069,9 @@ function findingLead(body: string): string {
 
 /** Extract a crisp 1-line takeaway from a reviewer summary for the overview table. */
 export function summaryTakeaway(summary: string): string | undefined {
-  const withoutCode = summary.replace(/```[\s\S]*?```/g, " ");
+  const withoutCode = summary
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/<details\b[\s\S]*?<\/details>/gi, " ");
   const firstLine = withoutCode
     .split(/\r?\n/)
     .map((line) => line.replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s+)/, "").trim())
@@ -3195,8 +3198,14 @@ function formatLocationLink(
   fullLabel: string,
   url: string,
 ): string {
-  const safeTitle = escapeTableCell(fullLabel).replace(/"/g, "&quot;");
-  const safeDisplay = escapeTableCell(displayLabel).replace(/\]/g, "\\]");
+  const safeTitle = escapeTableCell(neutralizeMarkers(fullLabel)).replace(
+    /"/g,
+    "&quot;",
+  );
+  const safeDisplay = escapeTableCell(neutralizeMarkers(displayLabel)).replace(
+    /\]/g,
+    "\\]",
+  );
   return `[\`${safeDisplay}\`](${url} "${safeTitle}")`;
 }
 
@@ -3631,7 +3640,7 @@ function renderTriageCockpit(
         (f.sha && ref ? blobLineUrl(ref, f.sha, f.path, f.line) : f.url));
     const locCell = locUrl
       ? formatLocationLink(locLabel, fullLabel, locUrl)
-      : `\`${escapeTableCell(locLabel)}\``;
+      : `\`${escapeTableCell(neutralizeMarkers(locLabel))}\``;
 
     const cleanTitle = escapeTableCell(f.title);
     const titleLink = f.url ? `[${cleanTitle}](${f.url})` : cleanTitle;
@@ -4301,6 +4310,8 @@ type RenderReviewBodyInput = {
   readonly inline: readonly Finding[];
   readonly inlineUrls: ReadonlyMap<Finding, string>;
   readonly overflow: readonly Finding[];
+  readonly uncertain?: readonly Finding[];
+  readonly commentCap?: number;
   readonly dropped: readonly Note[];
   readonly demotedBy422?: readonly Finding[];
   readonly diagnostics: ReviewDiagnostics | undefined;
@@ -4315,6 +4326,17 @@ type RenderReviewBodyInput = {
   /** True when rendered for the multi-reviewer combined summary comment. */
   readonly combined: boolean;
 };
+
+function formatDrawerModelSuffix(f: Finding): string {
+  const models =
+    f.consensus && f.consensus.agreedModels.length > 0
+      ? formatModelList(f.consensus.agreedModels)
+      : f.model
+        ? [formatModelDisplay(f.model)].filter(Boolean)
+        : [];
+  if (models.length === 0) return "";
+  return ` (${models.map((m) => `\`${m}\``).join(", ")})`;
+}
 
 /** Escape raw HTML `<details>`/`<summary>` tags outside code spans/fences so model text cannot break out of a wrapper drawer. */
 function escapeDetailsMarkup(markdown: string): string {
@@ -4338,6 +4360,8 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     inline,
     inlineUrls,
     overflow,
+    uncertain = [],
+    commentCap,
     dropped,
     demotedBy422 = [],
     diagnostics,
@@ -4418,6 +4442,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     combined &&
     inline.length === 0 &&
     overflow.length === 0 &&
+    uncertain.length === 0 &&
     review.concerns.length === 0 &&
     dropped.length === 0 &&
     !degraded &&
@@ -4575,6 +4600,44 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         : review.summary.trim();
     parts.push(summaryText);
   }
+  const renderFindingDrawer = (
+    heading: string,
+    items: readonly Finding[],
+  ): string => {
+    const rawItems = items
+      .map((f) => {
+        const safePath = neutralizeMarkers(f.path);
+        const safeBody = escapeDetailsMarkup(neutralizeMarkers(f.body));
+        const itemText = `- \`${safePath}:${f.line}\` [${f.severity}]${formatDrawerModelSuffix(f)} ${safeBody}`;
+        return knownPaths.length > 0
+          ? enrichMarkdownCitations(itemText, {
+              owner: ref.owner,
+              repo: ref.repo,
+              headSha,
+              knownPaths,
+            }).markdown
+          : itemText;
+      })
+      .join("\n");
+    return `<details><summary>${heading}</summary>\n\n${rawItems}\n\n</details>`;
+  };
+  if (uncertain.length > 0) {
+    parts.push(
+      renderFindingDrawer(
+        "Lower-confidence findings (raised by a minority of models)",
+        uncertain,
+      ),
+    );
+  }
+  if (overflow.length > 0) {
+    const cap = commentCap ?? 10;
+    parts.push(
+      renderFindingDrawer(
+        `Additional findings (ranked below the ${cap}-comment cap)`,
+        overflow,
+      ),
+    );
+  }
 
   // Render PR-level concerns as native GitHub Alerts matching severity.
   if (review.concerns.length > 0) {
@@ -4626,10 +4689,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
             blobLineUrl(ref, headSha, f.path, f.line),
           );
           const unanchored = f.line === undefined ? " _unanchored_" : "";
-          const noteTitle = f.title ? ` · **${f.title}**` : "";
+          const noteTitle = f.title
+            ? ` · **${neutralizeMarkers(f.title)}**`
+            : "";
           const noteModelLabel = f.model ? formatModelDisplay(f.model) : "";
           const noteModel = noteModelLabel ? ` · \`${noteModelLabel}\`` : "";
-          return `${SEV_EMOJI[f.severity]} **${SEV_LABEL[f.severity]}** · ${link}${unanchored}${noteTitle}${noteModel}\n\n${f.body.trim()}`;
+          return `${SEV_EMOJI[f.severity]} **${SEV_LABEL[f.severity]}** · ${link}${unanchored}${noteTitle}${noteModel}\n\n${escapeDetailsMarkup(neutralizeMarkers(f.body.trim()))}`;
         })
         .join("\n\n---\n\n")}\n\n</details>`,
     );
@@ -4798,6 +4863,10 @@ export type PostReviewOptions = {
   readonly fileCount: number;
   /** Findings demoted by the comment cap: counted in tallies, listed collapsed. */
   readonly overflow?: readonly Finding[];
+  /** Ensemble minority findings listed in a collapsed drawer without inflating tallies. */
+  readonly uncertain?: readonly Finding[];
+  /** Inline comment cap used to label the collapsed overflow drawer. */
+  readonly commentCap?: number;
   /** What to do with prior inline comments (default resolve). */
   readonly priorComments?: PriorComments;
   /** Run diagnostics for the summary; omitted = not rendered. */
@@ -4831,15 +4900,18 @@ function priorReviewerSection(
   reviewer: string,
 ): string | undefined {
   const escaped = reviewer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const startMarker = `<!-- loupe:section:${reviewer}:start -->`;
-  const endMarker = `<!-- loupe:section:${reviewer}:end -->`;
-  const markedStart = priorBody.indexOf(startMarker);
-  if (markedStart >= 0) {
-    const markedEnd = priorBody.indexOf(endMarker, markedStart);
-    if (markedEnd >= 0) {
-      const extracted = priorBody
-        .slice(markedStart + startMarker.length + 1, markedEnd)
-        .trim();
+  const startRe = new RegExp(
+    `^<!-- loupe:section:${escaped}:start -->\\r?$`,
+    "m",
+  );
+  const endRe = new RegExp(`^<!-- loupe:section:${escaped}:end -->\\r?$`, "gm");
+  const startMatch = startRe.exec(priorBody);
+  if (startMatch) {
+    const contentStart = startMatch.index + startMatch[0].length;
+    endRe.lastIndex = contentStart;
+    const endMatch = endRe.exec(priorBody);
+    if (endMatch) {
+      const extracted = priorBody.slice(contentStart, endMatch.index).trim();
       return isNoUpdateStub(extracted) ? undefined : extracted;
     }
   }
@@ -5363,13 +5435,20 @@ export async function postReview(
   // Re-assert REQUEST_CHANGES on a new head commit when kept blockers persist
   // and Loupe has no active CHANGES_REQUESTED review on this head (e.g., an
   // earlier REQUEST_CHANGES review was dismissed or belongs to a prior commit).
-  const needsKeptBlockerReassertion =
+  const keptBlockerOnly =
     Boolean(reconciliation) &&
     hasBlocker &&
     toPost.length === 0 &&
     !hasUnanchoredBlocker &&
-    !reconciliation?.upgradedToBlocker &&
-    !(await hasActiveRequestChangesForHead(octokit, ref, opts.headSha));
+    !reconciliation?.upgradedToBlocker;
+  const alreadyRequestedChangesForHead =
+    keptBlockerOnly &&
+    (await hasActiveRequestChangesForHead(octokit, ref, opts.headSha));
+  const needsKeptBlockerReassertion =
+    keptBlockerOnly && !alreadyRequestedChangesForHead;
+  if (alreadyRequestedChangesForHead) {
+    requestedChanges = true;
+  }
 
   const shouldCreateReview =
     toPost.length > 0 ||
@@ -5805,6 +5884,10 @@ export async function postReview(
     inline: effectiveInline,
     inlineUrls,
     overflow,
+    ...(opts.uncertain && opts.uncertain.length > 0
+      ? { uncertain: opts.uncertain }
+      : {}),
+    ...(opts.commentCap !== undefined ? { commentCap: opts.commentCap } : {}),
     dropped: effectiveDropped,
     ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     diagnostics: effectiveDiagnostics,

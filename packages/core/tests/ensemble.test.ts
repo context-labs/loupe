@@ -5,6 +5,7 @@ import {
   formatModelDisplay,
   formatModelList,
   majority,
+  mergeConsensus,
   mergeEnsemble,
   modelFamily,
   normalizeModelId,
@@ -660,5 +661,40 @@ describe("planStreamingDedup consensus and provenance merging", () => {
     expect(plan.inline).toEqual([blockerCandidate]);
     expect(plan.suppressed).toBe(0);
     expect(plan.upgrades).toHaveLength(0);
+  });
+
+  it("preserves verifiedMinority in mergeConsensus for 4-model panels below majority and clears it at majority", () => {
+    const panel = [
+      "openai/gpt-5.4",
+      "anthropic/claude-sonnet-4",
+      "google/gemini-4-neon",
+      "moonshotai/kimi-k3.1-pro",
+    ];
+    const mk = (model: string): Finding => ({
+      path: "src/pay.ts",
+      line: 10,
+      severity: "blocker",
+      body: "Missing idempotency check.",
+      consensus: {
+        agreedModels: [model],
+        panelModels: panel,
+        agreement: 0.25,
+        verifiedMinority: true,
+      },
+    });
+    const twoOfFour = mergeConsensus([
+      mk("openai/gpt-5.4"),
+      mk("anthropic/claude-sonnet-4"),
+    ]);
+    expect(twoOfFour?.agreedModels).toHaveLength(2);
+    expect(twoOfFour?.verifiedMinority).toBe(true);
+
+    const threeOfFour = mergeConsensus([
+      mk("openai/gpt-5.4"),
+      mk("anthropic/claude-sonnet-4"),
+      mk("google/gemini-4-neon"),
+    ]);
+    expect(threeOfFour?.agreedModels).toHaveLength(3);
+    expect(threeOfFour?.verifiedMinority).toBeUndefined();
   });
 });
