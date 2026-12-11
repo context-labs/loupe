@@ -3,17 +3,25 @@ import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmdirSync,
   rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 import {
   buildChatSystemPrompt,
   buildChatUserPrompt,
   buildFixFindingsUserPrompt,
+  buildFixRepairUserPrompt,
   buildFixSystemPrompt,
   buildFixUserPrompt,
   checkPrOpen,
@@ -270,9 +278,46 @@ const HELP = `**loupe commands** (mention \`@loupe\`):
 - \`@loupe <question>\` - ask about this PR or this review thread.
 - \`@loupe help\` - this message.`;
 
+const SAFE_GIT_CONFIG_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+] as const;
+
+function safeGitEnv(): Record<string, string> {
+  return { ...verifyEnv(), GIT_TERMINAL_PROMPT: "0" };
+}
+
+function gitSubcommand(args: readonly string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "-c" || arg === "-C") {
+      i += 1;
+      continue;
+    }
+    if (arg && !arg.startsWith("-")) return arg;
+  }
+  return args[0] ?? "command";
+}
+
+function runSafeGit(
+  cwd: string,
+  args: readonly string[],
+  opts?: { readonly maxBuffer?: number; readonly timeout?: number },
+): SpawnSyncReturns<string> {
+  return spawnSync("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
+    cwd,
+    encoding: "utf8",
+    env: safeGitEnv(),
+    ...(opts?.maxBuffer !== undefined ? { maxBuffer: opts.maxBuffer } : {}),
+    ...(opts?.timeout !== undefined ? { timeout: opts.timeout } : {}),
+  });
+}
+
 /** Run a git command in the checkout; returns trimmed stdout ("" on failure). */
 function git(cwd: string, args: readonly string[]): string {
-  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  const res = runSafeGit(cwd, args);
   return res.status === 0 ? res.stdout.trim() : "";
 }
 
@@ -282,11 +327,7 @@ export function gitOrThrow(
   args: readonly string[],
   token?: string,
 ): string {
-  const res = spawnSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-  });
+  const res = runSafeGit(cwd, args);
   if (res.status !== 0) {
     const stderr = redactGitAuth(
       res.stderr || res.error?.message || "git command failed",
@@ -294,40 +335,101 @@ export function gitOrThrow(
     )
       .trim()
       .slice(0, 300);
-    const subcommand = args[0] ?? "command";
+    const subcommand = gitSubcommand(args);
     throw new Error(`git ${subcommand} failed: ${stderr || "unknown error"}`);
   }
   return res.stdout.trim();
 }
 
-/** List current untracked, non-ignored repo-relative file paths. */
-function listUntrackedFiles(cwd: string): Set<string> {
-  const res = spawnSync(
-    "git",
+const GIT_LIST_MAX_BUFFER = 16 * 1024 * 1024;
+const GIT_CLEAN_CHUNK_SIZE = 200;
+
+/** List current untracked, non-ignored repo-relative file paths (fails closed on git error). */
+function listUntrackedFilesOrThrow(cwd: string): Set<string> {
+  const res = runSafeGit(
+    cwd,
     ["ls-files", "--others", "--exclude-standard", "-z"],
-    { cwd, encoding: "utf8" },
+    { maxBuffer: GIT_LIST_MAX_BUFFER },
   );
-  if (res.status !== 0 || !res.stdout) return new Set();
+  if (res.status !== 0) {
+    const stderr = (res.stderr || res.error?.message || "git ls-files failed")
+      .trim()
+      .slice(0, 300);
+    throw new Error(`git ls-files failed: ${stderr}`);
+  }
+  if (!res.stdout) return new Set();
   return new Set(res.stdout.split("\0").filter((p) => p.length > 0));
 }
 
-/** Snapshot current untracked, non-ignored repo-relative files with content digests. */
-function snapshotUntrackedFiles(cwd: string): Map<string, string> {
+type InitialUntrackedEntry =
+  | {
+      readonly kind: "file";
+      readonly content: Buffer;
+      readonly mode: number;
+      readonly digest: string;
+    }
+  | {
+      readonly kind: "symlink";
+      readonly target: string;
+      readonly digest: string;
+    };
+
+function hashEntry(prefix: string, data: Buffer | string): string {
+  return createHash("sha256").update(prefix).update(data).digest("hex");
+}
+
+/**
+ * Snapshot pre-existing untracked, non-ignored files with their original bytes
+ * (or symlink targets) and digests. Immutable and fail-closed so rollback can
+ * delete only newly created untracked files and restore pre-existing ones.
+ */
+function snapshotInitialUntrackedOrThrow(
+  cwd: string,
+): ReadonlyMap<string, InitialUntrackedEntry> {
+  const snapshot = new Map<string, InitialUntrackedEntry>();
+  for (const relPath of listUntrackedFilesOrThrow(cwd)) {
+    const absPath = join(cwd, relPath);
+    const st = lstatSync(absPath);
+    if (st.isSymbolicLink()) {
+      const target = readlinkSync(absPath);
+      snapshot.set(relPath, {
+        kind: "symlink",
+        target,
+        digest: hashEntry("symlink:", target),
+      });
+    } else if (st.isFile()) {
+      const content = readFileSync(absPath);
+      snapshot.set(relPath, {
+        kind: "file",
+        content,
+        mode: st.mode & 0o777,
+        digest: hashEntry("file:", content),
+      });
+    } else {
+      throw new Error(
+        `Unsupported pre-existing untracked entry at ${relPath}; refusing to snapshot for rollback.`,
+      );
+    }
+  }
+  return snapshot;
+}
+
+/** Snapshot current untracked, non-ignored repo-relative files with content digests (fail-closed). */
+function snapshotUntrackedDigestsOrThrow(cwd: string): Map<string, string> {
   const snapshot = new Map<string, string>();
-  for (const relPath of listUntrackedFiles(cwd)) {
+  for (const relPath of listUntrackedFilesOrThrow(cwd)) {
     const absPath = join(cwd, relPath);
     try {
-      const digest = createHash("sha256")
-        .update(readFileSync(absPath))
-        .digest("hex");
-      snapshot.set(relPath, digest);
-    } catch {
-      try {
-        const st = lstatSync(absPath);
+      const st = lstatSync(absPath);
+      if (st.isSymbolicLink()) {
+        snapshot.set(relPath, hashEntry("symlink:", readlinkSync(absPath)));
+      } else if (st.isFile()) {
+        snapshot.set(relPath, hashEntry("file:", readFileSync(absPath)));
+      } else {
         snapshot.set(relPath, `stat:${st.size}:${st.mtimeMs}`);
-      } catch {
-        snapshot.set(relPath, "unreadable");
       }
+    } catch {
+      snapshot.set(relPath, "unreadable");
     }
   }
   return snapshot;
@@ -346,19 +448,554 @@ function pruneTouchedExclusions(
   }
 }
 
-/** True when tracked files changed or new non-ignored files were created beyond `excludedUntracked`. */
-function hasFixWorktreeChanges(
-  cwd: string,
-  excludedUntracked: ReadonlySet<string>,
-): boolean {
-  const trackedDiff = spawnSync("git", ["diff", "--quiet"], { cwd });
-  if (trackedDiff.status === 1) return true;
-  const cachedDiff = spawnSync("git", ["diff", "--cached", "--quiet"], { cwd });
-  if (cachedDiff.status === 1) return true;
-  for (const path of listUntrackedFiles(cwd)) {
-    if (!excludedUntracked.has(path)) return true;
+/** Verify tracked working tree and index have no uncommitted changes (fail-closed). */
+function assertCleanTrackedTree(repoRoot: string): void {
+  const res = runSafeGit(
+    repoRoot,
+    ["status", "--porcelain", "--untracked-files=no"],
+    { maxBuffer: GIT_LIST_MAX_BUFFER },
+  );
+  if (res.status !== 0) {
+    const stderr = (res.stderr || res.error?.message || "git status failed")
+      .trim()
+      .slice(0, 300);
+    throw new Error(
+      `Could not verify clean git working tree before fix: ${stderr}`,
+    );
   }
-  return false;
+  if (res.stdout.trim().length > 0) {
+    throw new Error(
+      "Refusing to run `@loupe fix` on a repository with uncommitted tracked changes.",
+    );
+  }
+}
+
+/** Verify canonical `fixCwd` is an existing directory contained inside canonical `repoRoot`. */
+function assertCanonicalFixCwd(repoRoot: string, fixCwd: string): void {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(repoRoot);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not resolve canonical repository root: ${reason}`);
+  }
+  if (!existsSync(fixCwd)) {
+    throw new Error(
+      `Fix working directory does not exist after checkout or edits: ${fixCwd}`,
+    );
+  }
+  let realFixCwd: string;
+  try {
+    realFixCwd = realpathSync(fixCwd);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Could not resolve canonical fix working directory: ${reason}`,
+    );
+  }
+  if (realFixCwd !== realRoot && !realFixCwd.startsWith(realRoot + sep)) {
+    throw new Error(
+      `Refusing to operate outside repository root: fix working directory resolves outside ${realRoot}`,
+    );
+  }
+  if (!statSync(realFixCwd).isDirectory()) {
+    throw new Error(`Fix working directory is not a directory: ${realFixCwd}`);
+  }
+}
+
+type GitConfigSnapshot = ReadonlyMap<string, Buffer | null>;
+
+function resolveGitConfigPaths(
+  repoRoot: string,
+  token?: string,
+): {
+  readonly required: readonly string[];
+  readonly optional: readonly string[];
+} {
+  const required = new Set<string>();
+  const localConfig = resolve(
+    repoRoot,
+    gitOrThrow(repoRoot, ["rev-parse", "--git-path", "config"], token),
+  );
+  required.add(localConfig);
+  const commonDir = resolve(
+    repoRoot,
+    gitOrThrow(repoRoot, ["rev-parse", "--git-common-dir"], token),
+  );
+  required.add(join(commonDir, "config"));
+
+  const optional = new Set<string>();
+  const worktreeConfig = resolve(
+    repoRoot,
+    gitOrThrow(repoRoot, ["rev-parse", "--git-path", "config.worktree"], token),
+  );
+  if (!required.has(worktreeConfig)) {
+    optional.add(worktreeConfig);
+  }
+  return { required: [...required], optional: [...optional] };
+}
+
+function snapshotGitConfigFiles(
+  repoRoot: string,
+  token?: string,
+): GitConfigSnapshot {
+  const { required, optional } = resolveGitConfigPaths(repoRoot, token);
+  const snapshot = new Map<string, Buffer | null>();
+  for (const cfgPath of required) {
+    const st = lstatSync(cfgPath);
+    if (!st.isFile()) {
+      throw new Error(`Unexpected non-regular git config file: ${cfgPath}`);
+    }
+    snapshot.set(cfgPath, readFileSync(cfgPath));
+  }
+  for (const cfgPath of optional) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cfgPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        snapshot.set(cfgPath, null);
+        continue;
+      }
+      throw err;
+    }
+    if (!st.isFile()) {
+      throw new Error(`Unexpected non-regular git config file: ${cfgPath}`);
+    }
+    snapshot.set(cfgPath, readFileSync(cfgPath));
+  }
+  return snapshot;
+}
+
+function findTamperedGitConfigPaths(snapshot: GitConfigSnapshot): string[] {
+  const tampered: string[] = [];
+  for (const [cfgPath, expectedBytes] of snapshot) {
+    if (expectedBytes === null) {
+      try {
+        lstatSync(cfgPath);
+        tampered.push(cfgPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          tampered.push(cfgPath);
+        }
+      }
+      continue;
+    }
+    try {
+      const st = lstatSync(cfgPath);
+      if (!st.isFile()) {
+        tampered.push(cfgPath);
+        continue;
+      }
+      if (!readFileSync(cfgPath).equals(expectedBytes)) {
+        tampered.push(cfgPath);
+      }
+    } catch {
+      tampered.push(cfgPath);
+    }
+  }
+  return tampered;
+}
+
+function restoreGitConfigFiles(
+  snapshot: GitConfigSnapshot,
+  logger: Logger,
+): void {
+  for (const [cfgPath, expectedBytes] of snapshot) {
+    try {
+      if (expectedBytes === null) {
+        try {
+          lstatSync(cfgPath);
+          rmSync(cfgPath, { recursive: true, force: true });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw err;
+          }
+        }
+        continue;
+      }
+      let needsRestore = false;
+      let removeExisting = false;
+      let currentIsDir = false;
+      try {
+        const st = lstatSync(cfgPath);
+        if (!st.isFile()) {
+          needsRestore = true;
+          removeExisting = true;
+          currentIsDir = st.isDirectory();
+        } else if (!readFileSync(cfgPath).equals(expectedBytes)) {
+          needsRestore = true;
+        }
+      } catch {
+        needsRestore = true;
+      }
+      if (!needsRestore) continue;
+      if (removeExisting) {
+        rmSync(cfgPath, { recursive: currentIsDir, force: true });
+      }
+      writeFileSync(cfgPath, expectedBytes);
+    } catch (err) {
+      logger.warn("Fix rollback could not restore git config file", {
+        path: cfgPath,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
+const FIX_FAILED_DIFF_MAX_CHARS = 12_000;
+const SYMLINK_MAX_HOPS = 32;
+const REL_TARGET_END = Symbol("rel-target-end");
+const ABS_TARGET_END = Symbol("abs-target-end");
+
+type PathQueueItem = string | typeof REL_TARGET_END | typeof ABS_TARGET_END;
+
+function normalizeExactRepoPath(p: string): string {
+  let norm = p;
+  while (norm.startsWith("./")) norm = norm.slice(2);
+  while (norm.endsWith("/") && norm.length > 1) norm = norm.slice(0, -1);
+  return norm;
+}
+
+/**
+ * True when a repo-relative path points to a protected CI workflow, GitHub
+ * Action definition, CODEOWNERS file, or Loupe config path. Case-folding and
+ * slash normalization are applied strictly for sensitivity classification,
+ * never for allowlist matching.
+ */
+export function isSensitiveFixPath(relPath: string): boolean {
+  let norm = relPath.replace(/\\/g, "/");
+  while (norm.startsWith("./")) norm = norm.slice(2);
+  while (norm.endsWith("/") && norm.length > 1) norm = norm.slice(0, -1);
+  norm = norm.toLowerCase();
+  return (
+    norm === ".github/workflows" ||
+    norm.startsWith(".github/workflows/") ||
+    norm === ".github/actions" ||
+    norm.startsWith(".github/actions/") ||
+    norm === "action.yml" ||
+    norm === "action.yaml" ||
+    norm === ".github/codeowners" ||
+    norm === "codeowners" ||
+    norm === "docs/codeowners" ||
+    norm === ".loupe" ||
+    norm.startsWith(".loupe/") ||
+    norm === ".loupe.json"
+  );
+}
+
+export type BlockedFixPath = {
+  readonly path: string;
+  readonly reason: "sensitive-path" | "symlink-escape";
+  readonly resolvedTarget?: string;
+};
+
+/**
+ * Inspect repo-relative paths modified or created by `@loupe fix` inside
+ * `worktreeRoot`. Blocks edits to protected CI/action/CODEOWNERS/Loupe paths
+ * unless exact-matched in `allowedSensitivePaths` (a finding's `path` or a
+ * file already in the PR diff), and unconditionally blocks symlink escapes
+ * outside `worktreeRoot` (including dangling leaves under symlinked parents)
+ * or symlinks aliasing protected paths.
+ */
+export function findBlockedFixPaths(
+  worktreeRoot: string,
+  changedPaths: readonly string[],
+  allowedSensitivePaths: ReadonlySet<string>,
+): BlockedFixPath[] {
+  const allowed = new Set<string>();
+  for (const p of allowedSensitivePaths) {
+    const exact = normalizeExactRepoPath(p);
+    if (exact) allowed.add(exact);
+  }
+  const absRoot = resolve(worktreeRoot);
+  const realRoot = existsSync(absRoot) ? realpathSync(absRoot) : absRoot;
+  const contains = (parent: string, child: string): boolean =>
+    child === parent || child.startsWith(parent + sep);
+
+  const toExactRepoRel = (base: string, targetAbs: string): string =>
+    normalizeExactRepoPath(relative(base, targetAbs).split(sep).join("/"));
+
+  // Resolve path components strictly in POSIX filesystem order so intermediate
+  // symlinks are expanded before any following `..` is applied (never collapse
+  // `..` lexically via `resolve()` before checking symlinks). Fails closed on
+  // any escape outside `realRoot`, hop limit, or unresolved symlink ancestor.
+  const resolvePosixPath = (
+    exactRepoPath: string,
+  ):
+    | { readonly escaped: true }
+    | { readonly escaped: false; readonly resolvedAbs: string } => {
+    if (exactRepoPath.startsWith("/")) {
+      return { escaped: true };
+    }
+    const queue: PathQueueItem[] = exactRepoPath.split("/");
+    let cur = realRoot;
+    const missingTail: string[] = [];
+    let hops = 0;
+    let absTargetDepth = 0;
+
+    const hasRemainingPathComponent = (): boolean =>
+      queue.some(
+        (item) => typeof item === "string" && item.length > 0 && item !== ".",
+      );
+
+    const currentEffectiveAbs = (): string =>
+      missingTail.length > 0 ? join(cur, ...missingTail) : cur;
+
+    while (queue.length > 0) {
+      const item = queue.shift();
+      if (item === undefined) break;
+
+      if (item === ABS_TARGET_END || item === REL_TARGET_END) {
+        if (item === ABS_TARGET_END) {
+          absTargetDepth = Math.max(0, absTargetDepth - 1);
+        }
+        if (absTargetDepth === 0) {
+          const eff = currentEffectiveAbs();
+          if (!contains(realRoot, eff)) {
+            return { escaped: true };
+          }
+          if (missingTail.length > 0 && hasRemainingPathComponent()) {
+            return { escaped: true };
+          }
+        }
+        continue;
+      }
+
+      if (item === "" || item === ".") continue;
+
+      if (item === "..") {
+        if (missingTail.length > 0) {
+          return { escaped: true };
+        }
+        if (!contains(realRoot, cur)) {
+          return { escaped: true };
+        }
+        const parent = dirname(cur);
+        if (!contains(realRoot, parent)) {
+          return { escaped: true };
+        }
+        cur = parent;
+        continue;
+      }
+
+      if (missingTail.length > 0) {
+        missingTail.push(item);
+        continue;
+      }
+
+      const next = join(cur, item);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(next);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          missingTail.push(item);
+          continue;
+        }
+        return { escaped: true };
+      }
+
+      if (!st.isSymbolicLink()) {
+        cur = next;
+        continue;
+      }
+
+      hops += 1;
+      if (hops > SYMLINK_MAX_HOPS) {
+        return { escaped: true };
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = readlinkSync(next);
+      } catch {
+        return { escaped: true };
+      }
+      const targetParts = linkTarget.split("/");
+      if (linkTarget.startsWith("/")) {
+        cur = sep;
+        absTargetDepth += 1;
+        queue.unshift(...targetParts, ABS_TARGET_END);
+      } else {
+        queue.unshift(...targetParts, REL_TARGET_END);
+      }
+    }
+
+    const finalAbs = currentEffectiveAbs();
+    if (!contains(realRoot, finalAbs)) {
+      return { escaped: true };
+    }
+    return { escaped: false, resolvedAbs: finalAbs };
+  };
+
+  const blocked: BlockedFixPath[] = [];
+  const seen = new Set<string>();
+
+  for (const rawPath of changedPaths) {
+    const exact = normalizeExactRepoPath(rawPath);
+    if (!exact || seen.has(exact)) continue;
+    seen.add(exact);
+
+    const resolved = resolvePosixPath(exact);
+    if (resolved.escaped) {
+      blocked.push({ path: exact, reason: "symlink-escape" });
+      continue;
+    }
+
+    const realRel = toExactRepoRel(realRoot, resolved.resolvedAbs);
+    if (isSensitiveFixPath(realRel) && !allowed.has(realRel)) {
+      blocked.push({
+        path: exact,
+        reason: "sensitive-path",
+        ...(realRel !== exact ? { resolvedTarget: realRel } : {}),
+      });
+      continue;
+    }
+
+    if (isSensitiveFixPath(exact) && !allowed.has(exact)) {
+      blocked.push({ path: exact, reason: "sensitive-path" });
+    }
+  }
+
+  return blocked;
+}
+
+/**
+ * List all repo-relative paths changed relative to `baselineSha`, including
+ * working-tree edits, staged changes, direct commits made by shell-capable
+ * harnesses (`HEAD !== baselineSha`), and newly created non-excluded untracked
+ * files. Uses `--no-renames` so moved protected paths expose their original
+ * deleted path, and fails closed on git errors.
+ */
+function listFixChangedPaths(
+  repoRoot: string,
+  baselineSha: string,
+  excludedUntracked: ReadonlySet<string>,
+): string[] {
+  const paths = new Set<string>();
+  const diffRes = runSafeGit(
+    repoRoot,
+    ["diff", "--no-renames", "--name-only", "-z", baselineSha],
+    { maxBuffer: GIT_LIST_MAX_BUFFER },
+  );
+  if (diffRes.status !== 0) {
+    const stderr = (
+      diffRes.stderr ||
+      diffRes.error?.message ||
+      "git diff failed"
+    )
+      .trim()
+      .slice(0, 300);
+    throw new Error(`git diff failed while inspecting fix changes: ${stderr}`);
+  }
+  if (diffRes.stdout) {
+    for (const p of diffRes.stdout.split("\0")) {
+      if (p.length > 0) paths.add(p);
+    }
+  }
+  const cachedRes = runSafeGit(
+    repoRoot,
+    ["diff", "--no-renames", "--cached", "--name-only", "-z", baselineSha],
+    { maxBuffer: GIT_LIST_MAX_BUFFER },
+  );
+  if (cachedRes.status !== 0) {
+    const stderr = (
+      cachedRes.stderr ||
+      cachedRes.error?.message ||
+      "git diff --cached failed"
+    )
+      .trim()
+      .slice(0, 300);
+    throw new Error(
+      `git diff --cached failed while inspecting fix changes: ${stderr}`,
+    );
+  }
+  if (cachedRes.stdout) {
+    for (const p of cachedRes.stdout.split("\0")) {
+      if (p.length > 0) paths.add(p);
+    }
+  }
+  for (const p of listUntrackedFilesOrThrow(repoRoot)) {
+    if (!excludedUntracked.has(p)) paths.add(p);
+  }
+  return [...paths].sort();
+}
+
+function markdownFenceFor(text: string): string {
+  const matches = text.match(/`{3,}/g);
+  const longest = matches ? Math.max(...matches.map((m) => m.length)) : 2;
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
+function formatFixBlockedPathsMessage(
+  blocked: readonly BlockedFixPath[],
+  headRef: string,
+  modelFooter: string,
+): string {
+  const bullets = blocked.map((entry) => {
+    if (entry.reason === "symlink-escape") {
+      return `- \`${entry.path}\` (symlink escape outside repository root)`;
+    }
+    if (entry.resolvedTarget) {
+      return `- \`${entry.path}\` -> \`${entry.resolvedTarget}\` (protected path)`;
+    }
+    return `- \`${entry.path}\` (protected path)`;
+  });
+  return [
+    `⚠️ Refused to commit or push to \`${headRef}\` because the fix modified protected path(s) not targeted by a finding or the PR diff:`,
+    bullets.join("\n"),
+    `Protected paths (\`.github/workflows/**\`, \`.github/actions/**\`, \`action.yml\`, \`action.yaml\`, \`CODEOWNERS\`, \`.loupe/**\`, \`.loupe.json\`) require an exact finding or PR-diff match, and symlink escapes are always blocked.${modelFooter}`,
+  ].join("\n\n");
+}
+
+function formatFixVerifyFailedMessage(opts: {
+  readonly headRef: string;
+  readonly verifyOutput: string;
+  readonly patch: string;
+  readonly fileCount: number;
+  readonly token: string;
+  readonly modelFooter: string;
+}): string {
+  const rawOutput = opts.verifyOutput.trim() || "(no output)";
+  const redactedOutput =
+    opts.token.length > 0 ? redactGitAuth(rawOutput, opts.token) : rawOutput;
+  const outputFence = markdownFenceFor(redactedOutput);
+
+  const parts: string[] = [
+    `⚠️ \`verify-command\` still failed after the repair pass, so I did not commit or push changes to \`${opts.headRef}\`.`,
+    `Verification output:\n${outputFence}\n${redactedOutput}\n${outputFence}`,
+  ];
+
+  const trimmedPatch = opts.patch.trimEnd();
+  if (trimmedPatch.length > 0) {
+    const redactedPatch =
+      opts.token.length > 0
+        ? redactGitAuth(trimmedPatch, opts.token)
+        : trimmedPatch;
+    const boundedPatch =
+      redactedPatch.length > FIX_FAILED_DIFF_MAX_CHARS
+        ? `${redactedPatch.slice(0, FIX_FAILED_DIFF_MAX_CHARS).trimEnd()}\n... (diff truncated)`
+        : redactedPatch;
+    const patchFence = markdownFenceFor(boundedPatch);
+    const countLabel =
+      opts.fileCount === 1 ? "1 file" : `${opts.fileCount} files`;
+    parts.push(
+      [
+        "<details>",
+        `<summary>Unapplied fix diff (${countLabel})</summary>`,
+        "",
+        `${patchFence}diff`,
+        boundedPatch,
+        patchFence,
+        "",
+        "</details>",
+      ].join("\n"),
+    );
+  } else {
+    parts.push("No diff remained after the repair pass.");
+  }
+
+  return `${parts.join("\n\n")}${opts.modelFooter}`;
 }
 
 /**
@@ -403,6 +1040,7 @@ export function gitFetch(
   // send exactly one Authorization header.
   const args = token
     ? [
+        ...SAFE_GIT_CONFIG_ARGS,
         "-c",
         "http.https://github.com/.extraheader=",
         "-c",
@@ -410,11 +1048,11 @@ export function gitFetch(
         "fetch",
         ...fetchArgs,
       ]
-    : ["fetch", ...fetchArgs];
+    : [...SAFE_GIT_CONFIG_ARGS, "fetch", ...fetchArgs];
   const res = spawnSync("git", args, {
     cwd,
     encoding: "utf8",
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    env: safeGitEnv(),
   });
   return {
     status: res.status,
@@ -704,8 +1342,36 @@ async function runFix(
   }
   const originalHead = pr.head.sha;
   const cwd = config.workdir;
+  const repoRoot = gitOrThrow(
+    cwd,
+    ["rev-parse", "--show-toplevel"],
+    config.token,
+  );
+  // Derive subdir via git itself so symlinked workdirs preserve the exact
+  // subdirectory rather than silently dropping it via lexical `relative()`.
+  const rawPrefix = gitOrThrow(
+    cwd,
+    ["rev-parse", "--show-prefix"],
+    config.token,
+  );
+  const subdir = rawPrefix.replace(/\/+$/, "");
+  const fixCwd = subdir ? join(repoRoot, subdir) : repoRoot;
 
-  const preFetch = gitFetch(cwd, ["origin", headRef], config.token);
+  assertCleanTrackedTree(repoRoot);
+  const trustedRemoteUrl = gitOrThrow(
+    repoRoot,
+    ["remote", "get-url", "origin"],
+    config.token,
+  );
+  if (!trustedRemoteUrl) {
+    throw new Error("Could not resolve origin remote URL before fix.");
+  }
+
+  const preFetch = gitFetch(
+    repoRoot,
+    [trustedRemoteUrl, headRef],
+    config.token,
+  );
   if (preFetch.status !== 0) {
     const stderr = preFetch.stderr.trim().slice(0, 300);
     logger.warn("Fix pre-fetch failed", { headRef, stderr });
@@ -713,30 +1379,198 @@ async function runFix(
       `Could not fetch PR branch \`${headRef}\`: ${stderr || "git fetch failed"}`,
     );
   }
-  const fetchedHead = git(cwd, ["rev-parse", "FETCH_HEAD"]);
+  const fetchedHead = git(repoRoot, ["rev-parse", "FETCH_HEAD"]);
   if (fetchedHead !== originalHead) {
     throw new Error(
       "The PR changed before the fix started. Please run `@loupe fix` again.",
     );
   }
-  gitOrThrow(cwd, ["checkout", "-B", headRef, originalHead], config.token);
-  const preExistingUntracked = snapshotUntrackedFiles(cwd);
-  const verifyArtifacts = new Map<string, string>();
 
-  const harness = getHarness(config.harnessName);
-  const customApiKeyEnvs =
-    harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
-  const credentialKeys =
-    customApiKeyEnvs.length > 0
-      ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
-      : harness.credentialKeys;
-  const env = await resolveCredentials(credentialKeys, config.providers);
-  const pull = await fetchPullContext(octokit, ref);
-  const diffPath = writeDiffFile(pull.files, logger);
-  let verifyNote = "";
+  gitOrThrow(repoRoot, ["checkout", "-B", headRef, originalHead], config.token);
+  assertCanonicalFixCwd(repoRoot, fixCwd);
+  const gitConfigSnapshot = snapshotGitConfigFiles(repoRoot, config.token);
+  const baselineSha = originalHead;
+  const initialUntracked = snapshotInitialUntrackedOrThrow(repoRoot);
+  const preExistingUntrackedExclusions = new Map<string, string>(
+    [...initialUntracked.entries()].map(([p, entry]) => [p, entry.digest]),
+  );
+  const verifyArtifacts = new Map<string, string>();
+  let diffPath: string | undefined;
   let resolvedModel: string | undefined;
+  let pushed = false;
   const usage = createUsageTracker();
+
+  const formatModelFooter = (): string => {
+    const modelUsed = resolvedModel ?? config.model;
+    const displayModel = modelUsed ? formatModelDisplay(modelUsed) : "";
+    return displayModel ? `\n\n<sub>Model: \`${displayModel}\`</sub>` : "";
+  };
+
+  const currentExcludedUntracked = (): Set<string> =>
+    new Set<string>([
+      ...preExistingUntrackedExclusions.keys(),
+      ...verifyArtifacts.keys(),
+    ]);
+
+  const rollbackFixCheckout = (): void => {
+    // Restore any tampered git config before invoking rollback git commands.
+    restoreGitConfigFiles(gitConfigSnapshot, logger);
+    runSafeGit(repoRoot, ["reset", "--hard", baselineSha]);
+
+    // Delete only newly created non-ignored untracked files not present in
+    // immutable `initialUntracked`. Never pass `-x` (preserve gitignored deps
+    // like `node_modules`) and never fall back to unrestricted `git clean -fd`.
+    let currentUntracked: Set<string> | undefined;
+    try {
+      currentUntracked = listUntrackedFilesOrThrow(repoRoot);
+    } catch (err) {
+      logger.warn(
+        "Fix rollback could not list untracked files; skipping bulk clean",
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+    }
+    if (currentUntracked) {
+      const newlyCreated = [...currentUntracked].filter(
+        (p) => !initialUntracked.has(p),
+      );
+      for (let i = 0; i < newlyCreated.length; i += GIT_CLEAN_CHUNK_SIZE) {
+        const chunk = newlyCreated.slice(i, i + GIT_CLEAN_CHUNK_SIZE);
+        runSafeGit(repoRoot, ["clean", "-fd", "--", ...chunk]);
+      }
+      const realRoot = realpathSync(repoRoot);
+      for (const relPath of newlyCreated) {
+        let dir = dirname(join(realRoot, relPath));
+        while (dir !== realRoot && dir.startsWith(realRoot + sep)) {
+          try {
+            rmdirSync(dir);
+            dir = dirname(dir);
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+
+    // Restore pre-existing untracked files if modified, replaced, or deleted.
+    for (const [relPath, orig] of initialUntracked) {
+      const absPath = join(repoRoot, relPath);
+      try {
+        let needsRestore = false;
+        let exists = false;
+        let currentIsDir = false;
+        try {
+          const st = lstatSync(absPath);
+          exists = true;
+          currentIsDir = st.isDirectory();
+          if (orig.kind === "file") {
+            needsRestore =
+              !st.isFile() || !readFileSync(absPath).equals(orig.content);
+          } else {
+            needsRestore =
+              !st.isSymbolicLink() || readlinkSync(absPath) !== orig.target;
+          }
+        } catch {
+          needsRestore = true;
+        }
+        if (!needsRestore) continue;
+        if (exists) {
+          rmSync(absPath, { recursive: currentIsDir, force: true });
+        }
+        mkdirSync(dirname(absPath), { recursive: true });
+        if (orig.kind === "file") {
+          writeFileSync(absPath, orig.content, { mode: orig.mode });
+        } else {
+          symlinkSync(orig.target, absPath);
+        }
+      } catch (err) {
+        logger.warn(
+          "Fix rollback could not restore pre-existing untracked file",
+          {
+            path: relPath,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+      }
+    }
+  };
+
   try {
+    const harness = getHarness(config.harnessName);
+    const customApiKeyEnvs =
+      harness.name === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
+    const credentialKeys =
+      customApiKeyEnvs.length > 0
+        ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
+        : harness.credentialKeys;
+    const env = await resolveCredentials(credentialKeys, config.providers);
+    const pull = await fetchPullContext(octokit, ref);
+    diffPath = writeDiffFile(pull.files, logger);
+
+    const allowedSensitivePaths = new Set<string>();
+    for (const f of findings ?? []) {
+      allowedSensitivePaths.add(f.path);
+    }
+    for (const f of pull.files) {
+      allowedSensitivePaths.add(f.path);
+      if (f.previousPath) allowedSensitivePaths.add(f.previousPath);
+    }
+
+    const stageFixChanges = (
+      excludedUntracked: ReadonlySet<string>,
+    ): string[] => {
+      // Collapse any direct commits created by a shell-capable harness back
+      // onto `baselineSha` so Loupe produces one clean fast-forward commit
+      // (or captures one exact diff relative to `baselineSha`).
+      const currentHead = git(repoRoot, ["rev-parse", "HEAD"]);
+      if (currentHead && currentHead !== baselineSha) {
+        gitOrThrow(repoRoot, ["reset", "--soft", baselineSha], config.token);
+      }
+      gitOrThrow(repoRoot, ["add", "-u"], config.token);
+      const newFixFiles = [...listUntrackedFilesOrThrow(repoRoot)].filter(
+        (p) => !excludedUntracked.has(p),
+      );
+      if (newFixFiles.length > 0) {
+        gitOrThrow(repoRoot, ["add", "--", ...newFixFiles], config.token);
+      }
+      const stagedRes = runSafeGit(
+        repoRoot,
+        ["diff", "--no-renames", "--cached", "--name-only", "-z"],
+        { maxBuffer: GIT_LIST_MAX_BUFFER },
+      );
+      if (stagedRes.status !== 0) {
+        const stderr = (
+          stagedRes.stderr ||
+          stagedRes.error?.message ||
+          "git diff --cached failed"
+        )
+          .trim()
+          .slice(0, 300);
+        throw new Error(
+          `git diff --cached failed while staging fix changes: ${stderr}`,
+        );
+      }
+      return stagedRes.stdout
+        ? stagedRes.stdout.split("\0").filter((p) => p.length > 0)
+        : [];
+    };
+
+    const runTrackedVerify = async (
+      verifyCommand: string,
+    ): Promise<{
+      readonly ok: boolean;
+      readonly output: string;
+    }> => {
+      assertCanonicalFixCwd(repoRoot, fixCwd);
+      const beforeVerify = snapshotUntrackedDigestsOrThrow(repoRoot);
+      const res = await runFixVerify(fixCwd, verifyCommand, config.token);
+      const afterVerify = snapshotUntrackedDigestsOrThrow(repoRoot);
+      for (const [p, digest] of afterVerify) {
+        if (!beforeVerify.has(p)) verifyArtifacts.set(p, digest);
+      }
+      return res;
+    };
+
+    let verifyNote = "";
     logger.info("Fix: running agentic harness", { chars: instruction.length });
     await harness.review({
       systemPrompt: buildFixSystemPrompt(),
@@ -760,7 +1594,7 @@ async function runFix(
       agentic: true,
       readOnly: false,
       allowedReadPaths: [diffPath],
-      workdir: cwd,
+      workdir: fixCwd,
       env,
       whipConfig: config.whipConfig,
       maxTurns: config.maxTurns,
@@ -776,63 +1610,67 @@ async function runFix(
       logger,
     });
 
-    pruneTouchedExclusions(preExistingUntracked, snapshotUntrackedFiles(cwd));
-    if (!hasFixWorktreeChanges(cwd, new Set(preExistingUntracked.keys()))) {
+    const afterPass1 = snapshotUntrackedDigestsOrThrow(repoRoot);
+    pruneTouchedExclusions(preExistingUntrackedExclusions, afterPass1);
+
+    const changedAfterPass1 = listFixChangedPaths(
+      repoRoot,
+      baselineSha,
+      currentExcludedUntracked(),
+    );
+    if (changedAfterPass1.length === 0) {
       await reply.post(
         "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
       );
       return;
     }
 
+    const blockedAfterPass1 = findBlockedFixPaths(
+      repoRoot,
+      changedAfterPass1,
+      allowedSensitivePaths,
+    );
+    if (blockedAfterPass1.length > 0) {
+      logger.warn("Fix blocked by sensitive-path guard", {
+        blocked: blockedAfterPass1,
+      });
+      process.exitCode = 1;
+      await reply.post(
+        formatFixBlockedPathsMessage(
+          blockedAfterPass1,
+          headRef,
+          formatModelFooter(),
+        ),
+      );
+      return;
+    }
+
     // If the repo workflow supplies a trusted verifyCommand, run it after the
     // edit; on failure give the agent one repair pass with the diagnostics.
+    // Gate commit and push on check.ok so broken code is never pushed.
     if (config.verifyCommand) {
       const verifyCommand = config.verifyCommand;
-      const runTrackedVerify = async (): Promise<{
-        readonly ok: boolean;
-        readonly output: string;
-      }> => {
-        const beforeVerify = snapshotUntrackedFiles(cwd);
-        const res = await runFixVerify(cwd, verifyCommand, config.token);
-        const afterVerify = snapshotUntrackedFiles(cwd);
-        for (const [p, digest] of afterVerify) {
-          if (!beforeVerify.has(p)) verifyArtifacts.set(p, digest);
-        }
-        return res;
-      };
-      let check = await runTrackedVerify();
+      let check = await runTrackedVerify(verifyCommand);
       if (!check.ok) {
         logger.info("Fix verifyCommand failed; running one repair pass", {
-          cmd: config.verifyCommand,
+          cmd: verifyCommand,
         });
-        const originalFixSummary =
-          findings && findings.length > 0
-            ? [
-                `Original fix request: ${instruction}`,
-                ...(opts?.extraInstruction
-                  ? [`Additional guidance: ${opts.extraInstruction}`]
-                  : []),
-                "Findings being fixed:",
-                ...findings.map(
-                  (f, i) =>
-                    `${i + 1}. \`${f.path}${f.line !== undefined ? `:${f.line}` : ""}\` (${f.reviewer}): ${f.body.split("\n")[0]?.slice(0, 200) ?? ""}`,
-                ),
-              ].join("\n")
-            : `Original fix request: ${instruction}`;
         await harness.review({
           systemPrompt: buildFixSystemPrompt(),
-          userPrompt: [
-            `The verification command (\`${config.verifyCommand}\`) failed after your edit. Fix the errors below without undoing the requested fix:`,
-            originalFixSummary,
-            "```",
-            check.output || "(no output)",
-            "```",
-          ].join("\n\n"),
+          userPrompt: buildFixRepairUserPrompt({
+            verifyCommand,
+            verifyOutput: check.output,
+            instruction,
+            ...(opts?.extraInstruction
+              ? { extraInstruction: opts.extraInstruction }
+              : {}),
+            ...(findings && findings.length > 0 ? { findings } : {}),
+          }),
           model: config.model,
           agentic: true,
           readOnly: false,
           allowedReadPaths: [diffPath],
-          workdir: cwd,
+          workdir: fixCwd,
           env,
           whipConfig: config.whipConfig,
           maxTurns: Math.min(config.maxTurns ?? 10, 8),
@@ -848,20 +1686,242 @@ async function runFix(
           logger,
         });
         // If the repair pass modified or rewrote a path previously observed
-        // during verification, treat it as an intentional fix file rather than
-        // a disposable verify artifact.
-        const afterRepair = snapshotUntrackedFiles(cwd);
+        // during verification or pre-existing untracked files, treat it as an
+        // intentional fix file rather than a disposable artifact.
+        const afterRepair = snapshotUntrackedDigestsOrThrow(repoRoot);
+        pruneTouchedExclusions(preExistingUntrackedExclusions, afterRepair);
         pruneTouchedExclusions(verifyArtifacts, afterRepair);
-        pruneTouchedExclusions(preExistingUntracked, afterRepair);
-        check = await runTrackedVerify();
+
+        const changedAfterRepair = listFixChangedPaths(
+          repoRoot,
+          baselineSha,
+          currentExcludedUntracked(),
+        );
+        const blockedAfterRepair = findBlockedFixPaths(
+          repoRoot,
+          changedAfterRepair,
+          allowedSensitivePaths,
+        );
+        if (blockedAfterRepair.length > 0) {
+          logger.warn("Fix repair blocked by sensitive-path guard", {
+            blocked: blockedAfterRepair,
+          });
+          process.exitCode = 1;
+          await reply.post(
+            formatFixBlockedPathsMessage(
+              blockedAfterRepair,
+              headRef,
+              formatModelFooter(),
+            ),
+          );
+          return;
+        }
+        check = await runTrackedVerify(verifyCommand);
       }
       if (!check.ok) {
+        const stagedPaths = stageFixChanges(currentExcludedUntracked());
+        const diffPatchRes =
+          stagedPaths.length > 0
+            ? runSafeGit(
+                repoRoot,
+                ["diff", "--no-renames", "--cached", baselineSha],
+                { maxBuffer: 16 * 1024 * 1024 },
+              )
+            : undefined;
+        const rawPatch =
+          diffPatchRes && diffPatchRes.status === 0 ? diffPatchRes.stdout : "";
+        logger.warn(
+          "Fix verifyCommand still failed after repair; refusing to commit or push",
+          {
+            cmd: verifyCommand,
+            files: stagedPaths.length,
+          },
+        );
         process.exitCode = 1;
+        await reply.post(
+          formatFixVerifyFailedMessage({
+            headRef,
+            verifyOutput: check.output,
+            patch: rawPatch,
+            fileCount: stagedPaths.length,
+            token: config.token,
+            modelFooter: formatModelFooter(),
+          }),
+        );
+        return;
       }
-      verifyNote = check.ok
-        ? " (`verify-command` passed)"
-        : " (⚠️ `verify-command` still reported errors - check CI)";
+      verifyNote = " (`verify-command` passed)";
     }
+
+    const excludedUntracked = currentExcludedUntracked();
+    const finalChangedPaths = listFixChangedPaths(
+      repoRoot,
+      baselineSha,
+      excludedUntracked,
+    );
+    if (finalChangedPaths.length === 0) {
+      await reply.post(
+        "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
+      );
+      return;
+    }
+
+    const blockedBeforeCommit = findBlockedFixPaths(
+      repoRoot,
+      finalChangedPaths,
+      allowedSensitivePaths,
+    );
+    if (blockedBeforeCommit.length > 0) {
+      logger.warn("Fix blocked by pre-commit sensitive-path guard", {
+        blocked: blockedBeforeCommit,
+      });
+      process.exitCode = 1;
+      await reply.post(
+        formatFixBlockedPathsMessage(
+          blockedBeforeCommit,
+          headRef,
+          formatModelFooter(),
+        ),
+      );
+      return;
+    }
+
+    let open: Awaited<ReturnType<typeof checkPrOpen>>;
+    try {
+      open = await checkPrOpen(octokit, ref);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Could not verify that the PR is still open before pushing: ${reason}`,
+      );
+    }
+    if (!open.open) {
+      await reply.post(
+        `⏸️ The PR ${open.reason} while I was working, so I did not push the fix.`,
+      );
+      return;
+    }
+
+    const stagedPaths = stageFixChanges(excludedUntracked);
+    if (stagedPaths.length === 0) {
+      await reply.post(
+        "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
+      );
+      return;
+    }
+    const blockedStaged = findBlockedFixPaths(
+      repoRoot,
+      stagedPaths,
+      allowedSensitivePaths,
+    );
+    if (blockedStaged.length > 0) {
+      logger.warn("Fix staged paths blocked by sensitive-path guard", {
+        blocked: blockedStaged,
+      });
+      process.exitCode = 1;
+      await reply.post(
+        formatFixBlockedPathsMessage(
+          blockedStaged,
+          headRef,
+          formatModelFooter(),
+        ),
+      );
+      return;
+    }
+
+    gitOrThrow(
+      repoRoot,
+      [
+        "-c",
+        "user.name=loupe",
+        "-c",
+        "user.email=loupe@users.noreply.github.com",
+        "commit",
+        "-m",
+        `loupe: ${instruction.slice(0, 60)}`,
+      ],
+      config.token,
+    );
+    const newHead = gitOrThrow(repoRoot, ["rev-parse", "HEAD"], config.token);
+    if (!newHead || newHead === originalHead) {
+      throw new Error("Fix commit did not advance HEAD; refusing to push.");
+    }
+    const tamperedBeforeFetch = findTamperedGitConfigPaths(gitConfigSnapshot);
+    if (tamperedBeforeFetch.length > 0) {
+      logger.warn(
+        "Fix blocked: git config was modified during fix or verification",
+        { tamperedConfigs: tamperedBeforeFetch },
+      );
+      process.exitCode = 1;
+      await reply.post(
+        `⚠️ Refused to push to \`${headRef}\` because git repository configuration was modified while running the fix or verification.${formatModelFooter()}`,
+      );
+      return;
+    }
+
+    const postFetch = gitFetch(
+      repoRoot,
+      [trustedRemoteUrl, headRef],
+      config.token,
+    );
+    if (postFetch.status !== 0) {
+      const stderr = postFetch.stderr.trim().slice(0, 300);
+      logger.warn("Fix post-fetch failed", { headRef, stderr });
+      throw new Error(
+        `Could not verify PR branch \`${headRef}\` before pushing: ${stderr || "git fetch failed"}`,
+      );
+    }
+    if (git(repoRoot, ["rev-parse", "FETCH_HEAD"]) !== originalHead) {
+      await reply.post(
+        "I made the change, but the PR branch changed while I was working. I did not push over the newer commit; run `@loupe fix` again.",
+      );
+      return;
+    }
+
+    const tamperedBeforePush = findTamperedGitConfigPaths(gitConfigSnapshot);
+    if (tamperedBeforePush.length > 0) {
+      logger.warn(
+        "Fix blocked: git config was modified before authenticated push",
+        { tamperedConfigs: tamperedBeforePush },
+      );
+      process.exitCode = 1;
+      await reply.post(
+        `⚠️ Refused to push to \`${headRef}\` because git repository configuration was modified while running the fix or verification.${formatModelFooter()}`,
+      );
+      return;
+    }
+
+    const token = config.token;
+    // Pass the token as an auth header scoped to github.com, not in the remote
+    // URL: a URL-embedded token is visible in git's own error text and persists
+    // if written to `.git/config`. We still redact both the token and the encoded
+    // header from any logged stderr before truncating.
+    const authHeader = gitAuthHeader(token);
+    const push = runSafeGit(repoRoot, [
+      "-c",
+      "credential.helper=",
+      "-c",
+      "http.https://github.com/.extraheader=",
+      "-c",
+      `http.https://github.com/.extraheader=${authHeader}`,
+      "push",
+      trustedRemoteUrl,
+      `HEAD:${headRef}`,
+    ]);
+    if (push.status !== 0) {
+      const stderr = redactGitAuth(push.stderr, token).slice(0, 500);
+      logger.warn("Fix push failed", { stderr });
+      process.exitCode = 1;
+      await reply.post(
+        "I made the change but couldn't push it (branch protection or permissions). The job needs `contents: write`.",
+      );
+      return;
+    }
+    pushed = true;
+    const sha = git(repoRoot, ["rev-parse", "--short", "HEAD"]);
+    await reply.post(
+      `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`)${verifyNote}. Re-review with \`@loupe review\`.${formatModelFooter()}`,
+    );
   } finally {
     const modelUsed = resolvedModel ?? config.model;
     const displayModel = modelUsed ? formatModelDisplay(modelUsed) : "";
@@ -870,119 +1930,11 @@ async function runFix(
       "Fix usage",
       displayModel ? { model: displayModel } : undefined,
     );
-    removeDiffFile(diffPath);
+    if (diffPath) removeDiffFile(diffPath);
+    if (!pushed) {
+      rollbackFixCheckout();
+    }
   }
-
-  const excludedUntracked = new Set<string>([
-    ...preExistingUntracked.keys(),
-    ...verifyArtifacts.keys(),
-  ]);
-  if (!hasFixWorktreeChanges(cwd, excludedUntracked)) {
-    await reply.post(
-      "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
-    );
-    return;
-  }
-
-  let open: Awaited<ReturnType<typeof checkPrOpen>>;
-  try {
-    open = await checkPrOpen(octokit, ref);
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Could not verify that the PR is still open before pushing: ${reason}`,
-    );
-  }
-  if (!open.open) {
-    await reply.post(
-      `⏸️ The PR ${open.reason} while I was working, so I did not push the fix.`,
-    );
-    return;
-  }
-
-  gitOrThrow(cwd, ["config", "user.name", "loupe"], config.token);
-  gitOrThrow(
-    cwd,
-    ["config", "user.email", "loupe@users.noreply.github.com"],
-    config.token,
-  );
-  gitOrThrow(cwd, ["add", "-u"], config.token);
-  const newFixFiles = [...listUntrackedFiles(cwd)].filter(
-    (p) => !excludedUntracked.has(p),
-  );
-  if (newFixFiles.length > 0) {
-    gitOrThrow(cwd, ["add", "--", ...newFixFiles], config.token);
-  }
-  if (!git(cwd, ["diff", "--cached", "--name-only"])) {
-    await reply.post(
-      "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
-    );
-    return;
-  }
-  gitOrThrow(
-    cwd,
-    ["commit", "-m", `loupe: ${instruction.slice(0, 60)}`],
-    config.token,
-  );
-  const newHead = gitOrThrow(cwd, ["rev-parse", "HEAD"], config.token);
-  if (!newHead || newHead === originalHead) {
-    throw new Error("Fix commit did not advance HEAD; refusing to push.");
-  }
-  const postFetch = gitFetch(cwd, ["origin", headRef], config.token);
-  if (postFetch.status !== 0) {
-    const stderr = postFetch.stderr.trim().slice(0, 300);
-    logger.warn("Fix post-fetch failed", { headRef, stderr });
-    throw new Error(
-      `Could not verify PR branch \`${headRef}\` before pushing: ${stderr || "git fetch failed"}`,
-    );
-  }
-  if (git(cwd, ["rev-parse", "FETCH_HEAD"]) !== originalHead) {
-    await reply.post(
-      "I made the change, but the PR branch changed while I was working. I did not push over the newer commit; run `@loupe fix` again.",
-    );
-    return;
-  }
-  const token = config.token;
-  // Pass the token as an auth header scoped to github.com, not in the remote
-  // URL: a URL-embedded token is visible in git's own error text and persists
-  // if written to `.git/config`. We still redact both the token and the encoded
-  // header from any logged stderr before truncating.
-  const authHeader = gitAuthHeader(token);
-  const push = spawnSync(
-    "git",
-    [
-      "-c",
-      "http.https://github.com/.extraheader=",
-      "-c",
-      `http.https://github.com/.extraheader=${authHeader}`,
-      "push",
-      `https://github.com/${ref.owner}/${ref.repo}.git`,
-      `HEAD:${headRef}`,
-    ],
-    {
-      cwd,
-      encoding: "utf8",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    },
-  );
-  if (push.status !== 0) {
-    const stderr = redactGitAuth(push.stderr, token).slice(0, 500);
-    logger.warn("Fix push failed", { stderr });
-    process.exitCode = 1;
-    await reply.post(
-      "I made the change but couldn't push it (branch protection or permissions). The job needs `contents: write`.",
-    );
-    return;
-  }
-  const sha = git(cwd, ["rev-parse", "--short", "HEAD"]);
-  const modelUsed = resolvedModel ?? config.model;
-  const displayModel = modelUsed ? formatModelDisplay(modelUsed) : "";
-  const modelFooter = displayModel
-    ? `\n\n<sub>Model: \`${displayModel}\`</sub>`
-    : "";
-  await reply.post(
-    `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`)${verifyNote}. Re-review with \`@loupe review\`.${modelFooter}`,
-  );
 }
 
 /** The triggering comment plus the actor and optional inline review thread fields. */

@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   assembleCombinedSummary,
+  buildVerifyShards,
   calibrateSeverity,
   createReviewRunCache,
   dedupeFindings,
@@ -104,6 +105,12 @@ type FakeGitHub = {
   headSha?: string;
   /** Optional custom PR files list (defaults to prFiles). */
   files?: ReadonlyArray<{ readonly filename: string; readonly patch?: string }>;
+  /** Optional custom PR title (defaults to "Change A and B"). */
+  title?: string;
+  /** Optional custom PR description (defaults to "desc"). */
+  description?: string;
+  /** Optional repo files served by `repos.getContent` (e.g. `AGENTS.md`). */
+  repoFiles?: Record<string, string>;
 };
 
 function fakeOctokit(gh: FakeGitHub) {
@@ -206,8 +213,8 @@ function fakeOctokit(gh: FakeGitHub) {
         }
         return {
           data: {
-            title: "Change A and B",
-            body: "desc",
+            title: gh.title ?? "Change A and B",
+            body: gh.description ?? "desc",
             head: { sha: effectiveHeadSha },
           },
         };
@@ -241,7 +248,16 @@ function fakeOctokit(gh: FakeGitHub) {
       }),
     },
     repos: {
-      getContent: vi.fn(async () => {
+      getContent: vi.fn(async (params?: { path?: string }) => {
+        const content = params?.path ? gh.repoFiles?.[params.path] : undefined;
+        if (content !== undefined) {
+          return {
+            data: {
+              type: "file",
+              content: Buffer.from(content, "utf8").toString("base64"),
+            },
+          };
+        }
         throw new Error("404");
       }),
       compareCommits: vi.fn(async () => {
@@ -2588,7 +2604,7 @@ describe("combined summary handling for in-progress Running rows", () => {
 });
 
 describe("parallel sharded verification, cache coalescing, AST verifier suggestions, and scope-gated verifyCommand", () => {
-  it("shards verification for >= 4 findings with unique :verify:<idx> cacheKeys, bounded concurrency <= 3, and stable global IDs/order", async () => {
+  it("shards verification for >= 4 findings grouped by file with shared cacheKey, distinct phases, bounded concurrency <= 3, and stable global IDs/order", async () => {
     const api = fakeOctokit({});
     const tenFindings = Array.from({ length: 10 }, (_, i) => ({
       path: i % 2 === 0 ? "svc/a.ts" : "svc/b.ts",
@@ -2598,11 +2614,12 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     }));
 
     const verifyCalls: HarnessContext[] = [];
+    const shardIds: number[][] = [];
     let activeVerify = 0;
     let maxActiveVerify = 0;
 
     const harness: Harness = {
-      name: "sharded-fake",
+      name: "whip",
       credentialKeys: [],
       available: async () => true,
       review: async (ctx) => {
@@ -2632,6 +2649,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
           Number(m[1]),
         );
+        shardIds.push(ids);
         return JSON.stringify({
           verdicts: ids.map((id) => ({
             index: id,
@@ -2649,19 +2667,38 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       }),
     );
 
-    // 10 findings -> 4 shards ([3, 3, 2, 2]) with concurrency capped at 3.
+    // 10 alternating findings (5 in svc/a.ts, 5 in svc/b.ts) -> 4 file-grouped shards
+    // ([0,2,4], [6,8], [1,3,5], [7,9]) with concurrency capped at 3.
     expect(verifyCalls).toHaveLength(4);
     expect(maxActiveVerify).toBeGreaterThan(1);
     expect(maxActiveVerify).toBeLessThanOrEqual(3);
 
-    // Every shard gets a distinct `:verify:<shardIdx>` cacheKey suffix.
+    // Stateless `whip` shards share the verifier base cacheKey for prompt KV-cache reuse
+    // while keeping distinct telemetry phases.
     const cacheKeys = verifyCalls.map((c) => c.cacheKey);
-    expect(new Set(cacheKeys).size).toBe(4);
-    for (let s = 0; s < 4; s++) {
-      expect(cacheKeys).toContain(
-        `loupe/acme/app/code/verify/default:verify:${s}`,
-      );
-    }
+    expect(new Set(cacheKeys)).toEqual(
+      new Set(["loupe/acme/app/code/verify/default"]),
+    );
+    const phases = verifyCalls.map((c) => c.phase);
+    expect(new Set(phases)).toEqual(
+      new Set([
+        "verify:shard-0",
+        "verify:shard-1",
+        "verify:shard-2",
+        "verify:shard-3",
+      ]),
+    );
+
+    // Each shard's findings are grouped by file (even IDs = svc/a.ts, odd IDs = svc/b.ts).
+    const sortedFindingGroups = shardIds
+      .map((ids) => ids.filter((id) => id < 10))
+      .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
+    expect(sortedFindingGroups).toEqual([
+      [0, 2, 4],
+      [1, 3, 5],
+      [6, 8],
+      [7, 9],
+    ]);
 
     // Global finding IDs and original ordering are preserved across shards.
     expect(produced.diagnostics.verify).toBe("passed");
@@ -2695,15 +2732,15 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         ) {
           return reviewJson(fiveFindings);
         }
-        // Shard 0 rejects #0 and keeps #1, #2; Shard 1 throws!
-        if (ctx.cacheKey?.endsWith(":verify:1")) {
+        // Shard 0 has svc/a.ts ([0, 2, 4]); Shard 1 has svc/b.ts ([1, 3]) and throws.
+        if (ctx.phase === "verify:shard-1") {
           throw new Error("shard 1 transient crash");
         }
         return JSON.stringify({
           verdicts: [
             { index: 0, real: false, reason: "false positive" },
-            { index: 1, real: true, reason: "real" },
             { index: 2, real: true, reason: "real" },
+            { index: 4, real: true, reason: "real" },
           ],
         });
       },
@@ -2714,13 +2751,196 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     );
 
     expect(produced.diagnostics.verify).toBe("failed");
-    // Shard 0's rejection (#0) applied, Shard 1's findings (#3, #4) kept intact!
+    // Shard 0's rejection (#0) applied, Shard 1's findings (#1, #3) kept intact in original order.
     expect(produced.inline.map((f) => f.body)).toEqual([
       "f-1",
       "f-2",
       "f-3",
       "f-4",
     ]);
+  });
+
+  it("groups findings by file in deterministic first-appearance order before bin-packing shards", () => {
+    const mk = (path: string, idx: number): Finding => ({
+      path,
+      line: idx + 1,
+      severity: "warning",
+      body: `${path}#${idx}`,
+    });
+
+    // Interleaved 6 findings across 3 files (2 each): each file stays together in one shard.
+    const interleaved = [
+      mk("src/a.ts", 0),
+      mk("src/b.ts", 1),
+      mk("src/c.ts", 2),
+      mk("src/a.ts", 3),
+      mk("src/b.ts", 4),
+      mk("src/c.ts", 5),
+    ];
+    const shards = buildVerifyShards(interleaved, [
+      { title: "PR concern", detail: "check", severity: "warning" },
+    ]);
+    expect(shards.map((s) => s.findingIndices)).toEqual([
+      [0, 3],
+      [1, 4],
+      [2, 5],
+    ]);
+    // Concerns attach to the last shard only.
+    expect(shards[0]?.concerns).toEqual([]);
+    expect(shards[1]?.concerns).toEqual([]);
+    expect(shards[2]?.concerns).toHaveLength(1);
+
+    // Small groups pack together via first-fit (2 + 1 = 3, 1 + 1 = 2) without splitting any file.
+    const packable = [
+      mk("src/a.ts", 0),
+      mk("src/b.ts", 1),
+      mk("src/a.ts", 2),
+      mk("src/c.ts", 3),
+      mk("src/d.ts", 4),
+    ];
+    expect(
+      buildVerifyShards(packable, []).map((s) => s.findingIndices),
+    ).toEqual([
+      [0, 2, 1],
+      [3, 4],
+    ]);
+
+    // Single file with 4 findings splits into [3, 1].
+    const singleFile = [0, 1, 2, 3].map((i) => mk("src/big.ts", i));
+    expect(
+      buildVerifyShards(singleFile, []).map((s) => s.findingIndices),
+    ).toEqual([[0, 1, 2], [3]]);
+
+    // Fewer than 4 findings stays in a single unsharded batch.
+    const small = [mk("src/a.ts", 0), mk("src/b.ts", 1), mk("src/a.ts", 2)];
+    expect(buildVerifyShards(small, []).map((s) => s.findingIndices)).toEqual([
+      [0, 1, 2],
+    ]);
+  });
+
+  it("passes fenced repo conventions, PR title/description, and matching pathInstructions to the verifier with a shared prefix across shards", async () => {
+    const api = fakeOctokit({
+      title: "feat: async billing pipeline",
+      description: "Intentional shift from sync to queued execution.",
+      repoFiles: {
+        "svc/AGENTS.md": "Always validate tenantId before querying Postgres.\n",
+      },
+    });
+    const dir = checkout();
+    const fourFindings = [
+      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-0" },
+      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-1" },
+      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-2" },
+      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-3" },
+    ];
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return reviewJson(fourFindings);
+        }
+        verifyCalls.push(ctx);
+        const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+          Number(m[1]),
+        );
+        return JSON.stringify({
+          verdicts: ids.map((index) => ({ index, real: true, reason: "ok" })),
+        });
+      },
+    };
+
+    await produceReview(
+      request(api, harness, dir, {
+        verify: true,
+        pathInstructions: [
+          {
+            glob: "svc/**",
+            instruction: "All svc handlers must propagate abort signals.",
+          },
+          {
+            glob: "docs/**",
+            instruction: "Unmatched docs rule should not appear.",
+          },
+        ],
+      }),
+    );
+
+    expect(verifyCalls).toHaveLength(2);
+    expect(verifyCalls[0]?.cacheKey).toBe("loupe/acme/app/code/verify/default");
+    expect(verifyCalls[1]?.cacheKey).toBe("loupe/acme/app/code/verify/default");
+    for (const ctx of verifyCalls) {
+      expect(ctx.systemPrompt).toContain("<untrusted-repo-docs>");
+      expect(ctx.systemPrompt).toContain(
+        "Always validate tenantId before querying Postgres.",
+      );
+      expect(ctx.userPrompt).toContain(
+        "PR title: feat: async billing pipeline",
+      );
+      expect(ctx.userPrompt).toContain(
+        "Intentional shift from sync to queued execution.",
+      );
+      expect(ctx.userPrompt).toContain(
+        "All svc handlers must propagate abort signals.",
+      );
+      expect(ctx.userPrompt).not.toContain(
+        "Unmatched docs rule should not appear.",
+      );
+    }
+    const marker = "\nFindings to verify:";
+    const p0 = verifyCalls[0]!.userPrompt.slice(
+      0,
+      verifyCalls[0]!.userPrompt.indexOf(marker),
+    );
+    const p1 = verifyCalls[1]!.userPrompt.slice(
+      0,
+      verifyCalls[1]!.userPrompt.indexOf(marker),
+    );
+    expect(p0).toBe(p1);
+  });
+
+  it("keeps distinct :verify:<idx> cacheKeys across parallel shards for stateful harnesses like pi", async () => {
+    const api = fakeOctokit({});
+    const fourFindings = [
+      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-0" },
+      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-1" },
+      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-2" },
+      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-3" },
+    ];
+    const piVerifyCalls: HarnessContext[] = [];
+    const piHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return reviewJson(fourFindings);
+        }
+        piVerifyCalls.push(ctx);
+        const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+          Number(m[1]),
+        );
+        return JSON.stringify({
+          verdicts: ids.map((index) => ({ index, real: true, reason: "ok" })),
+        });
+      },
+    };
+
+    await produceReview(request(api, piHarness, checkout(), { verify: true }));
+
+    expect(piVerifyCalls).toHaveLength(2);
+    expect(new Set(piVerifyCalls.map((c) => c.cacheKey))).toEqual(
+      new Set([
+        "loupe/acme/app/code/verify/default:verify:0",
+        "loupe/acme/app/code/verify/default:verify:1",
+      ]),
+    );
   });
 
   it("drops verifier-synthesized TS suggestions that fail AST validation while keeping the finding", async () => {
