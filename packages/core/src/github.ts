@@ -7453,92 +7453,93 @@ export async function dismissStaleLoupeRequestChanges(
   // PR-wide check across ALL Loupe threads (resolved and unresolved):
   // allowlist ONLY explicit `warning` and `nit`. Any other severity (including
   // `blocker`, `undefined`, or unknown values) blocks unless resolved by Loupe
-  // itself or an authorized maintainer/collaborator.
+  // itself or an authorized maintainer/collaborator. Revalidated immediately
+  // before EACH `dismissReview` call alongside `checkPublishable` so a blocker
+  // thread reopened mid-loop (without advancing headSha) stops remaining writes.
   if (typeof octokit.graphql !== "function") {
     return {
       dismissedReviewIds: [],
       skippedReason: "thread-check-unavailable",
     };
   }
-  try {
-    const { threads: allThreads, truncated: threadsTruncated } =
-      await listLoupeThreadsWithMeta(octokit, ref, {
-        unresolvedOnly: false,
-        selfLogin: self,
-      });
-    if (threadsTruncated) {
-      logger.warn(
-        "Loupe thread scan hit pagination cap; failing closed on stale-review dismissal",
-      );
-      return { dismissedReviewIds: [], skippedReason: "truncated-thread-scan" };
-    }
-    const blockingThreads = allThreads.filter(
-      (t) => t.severity !== "warning" && t.severity !== "nit",
-    );
-    const unresolvedBlocking = blockingThreads.filter((t) => !t.isResolved);
-    if (unresolvedBlocking.length > 0) {
-      logger.debug(
-        "Keeping Loupe REQUEST_CHANGES review: unresolved Loupe blocker threads remain",
-        {
-          count: unresolvedBlocking.length,
-          unknownSeverity: unresolvedBlocking.filter(
-            (t) => t.severity === undefined,
-          ).length,
-        },
-      );
-      return {
-        dismissedReviewIds: [],
-        skippedReason: "open-blocker-threads",
-      };
-    }
-    for (const thread of blockingThreads) {
-      if (thread.commentsTruncated) {
+  const verifyPrWideThreadClearance = async (): Promise<string | undefined> => {
+    try {
+      const { threads: allThreads, truncated: threadsTruncated } =
+        await listLoupeThreadsWithMeta(octokit, ref, {
+          unresolvedOnly: false,
+          selfLogin: self,
+        });
+      if (threadsTruncated) {
         logger.warn(
-          "Loupe blocker thread replies hit pagination cap; failing closed on stale-review dismissal",
-          { threadId: thread.threadId },
+          "Loupe thread scan hit pagination cap; failing closed on stale-review dismissal",
         );
-        return {
-          dismissedReviewIds: [],
-          skippedReason: "truncated-thread-scan",
-        };
+        return "truncated-thread-scan";
       }
-      const authorized = await isResolvedBlockingThreadAuthorized(
-        octokit,
-        ref,
-        thread,
-        self,
+      const blockingThreads = allThreads.filter(
+        (t) => t.severity !== "warning" && t.severity !== "nit",
       );
-      if (!authorized) {
+      const unresolvedBlocking = blockingThreads.filter((t) => !t.isResolved);
+      if (unresolvedBlocking.length > 0) {
         logger.debug(
-          "Keeping Loupe REQUEST_CHANGES review: resolved blocker thread lacks authorized clearance",
-          { threadId: thread.threadId, resolvedBy: thread.resolvedBy },
+          "Keeping Loupe REQUEST_CHANGES review: unresolved Loupe blocker threads remain",
+          {
+            count: unresolvedBlocking.length,
+            unknownSeverity: unresolvedBlocking.filter(
+              (t) => t.severity === undefined,
+            ).length,
+          },
         );
-        return {
-          dismissedReviewIds: [],
-          skippedReason: "unauthorized-blocker-resolution",
-        };
+        return "open-blocker-threads";
       }
+      for (const thread of blockingThreads) {
+        if (thread.commentsTruncated) {
+          logger.warn(
+            "Loupe blocker thread replies hit pagination cap; failing closed on stale-review dismissal",
+            { threadId: thread.threadId },
+          );
+          return "truncated-thread-scan";
+        }
+        const authorized = await isResolvedBlockingThreadAuthorized(
+          octokit,
+          ref,
+          thread,
+          self,
+        );
+        if (!authorized) {
+          logger.debug(
+            "Keeping Loupe REQUEST_CHANGES review: resolved blocker thread lacks authorized clearance",
+            { threadId: thread.threadId, resolvedBy: thread.resolvedBy },
+          );
+          return "unauthorized-blocker-resolution";
+        }
+      }
+      return undefined;
+    } catch (err: unknown) {
+      logger.warn(
+        "Could not query Loupe threads before stale-review dismissal; failing closed",
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+      return "thread-check-failed";
     }
-  } catch (err: unknown) {
-    logger.warn(
-      "Could not query Loupe threads before stale-review dismissal; failing closed",
-      { error: err instanceof Error ? err.message : String(err) },
-    );
-    return { dismissedReviewIds: [], skippedReason: "thread-check-failed" };
-  }
+  };
 
-  // Revalidate live PR freshness immediately before EACH `dismissReview` call.
-  if (typeof octokit.pulls?.get !== "function") {
-    return {
-      dismissedReviewIds: [],
-      skippedReason: "freshness-check-unavailable",
-    };
-  }
-
+  // Revalidate both PR-wide blocking-thread clearance and live PR freshness
+  // immediately before EACH `dismissReview` call.
   const dismissedReviewIds: number[] = [];
   const message = opts.message ?? "All Loupe blockers resolved.";
   let stoppedReason: string | undefined;
   for (const reviewId of verifiedReviewIds) {
+    const threadBlockReason = await verifyPrWideThreadClearance();
+    if (threadBlockReason) {
+      stoppedReason = threadBlockReason;
+      break;
+    }
+
+    if (typeof octokit.pulls?.get !== "function") {
+      stoppedReason = "freshness-check-unavailable";
+      break;
+    }
+
     try {
       const publishable = await checkPublishable(octokit, ref, opts.runHeadSha);
       if (!publishable.publishable) {

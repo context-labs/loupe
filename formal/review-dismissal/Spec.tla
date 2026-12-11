@@ -16,16 +16,18 @@ EXTENDS Naturals, FiniteSets
  *     non-reassessed reviewer (preserved in the combined summary).
  *   - Split observation and per-candidate mutation: ObserveClearance computes
  *     pendingQueue; CheckFreshnessAndDismiss drains pendingQueue one review at
- *     a time, allowing concurrent head pushes and PR close/merge mid-loop.
+ *     a time, allowing concurrent head pushes, PR close/merge, and blocker
+ *     thread reopenings mid-loop.
  *
  * Bug-injection constants (all TRUE in SpecFixed.cfg; flip one to FALSE in each
  * SpecBroken*.cfg to obtain a minimal counterexample trace):
- *   CHECK_PROVENANCE          : enforce recorded review ID / bot-only legacy check
- *   CHECK_THREAD_AUTH         : block on open OR unauthorized-resolved blocking threads
- *   CHECK_PRESERVED_SUMMARY   : block when another reviewer preserves unanchored blockers
- *   CHECK_DELTA_CARRY         : delta runs carry forward same-reviewer unanchored blockers
- *   CHECK_PER_WRITE_FRESHNESS : revalidate PR open + headSha before EACH dismissReview
- *   CHECK_RUN_COMPLETENESS    : reject degraded, incomplete, or reviewer-filtered runs
+ *   CHECK_PROVENANCE               : enforce recorded review ID / bot-only legacy check
+ *   CHECK_THREAD_AUTH              : block on open OR unauthorized-resolved blocking threads
+ *   CHECK_PRESERVED_SUMMARY        : block when another reviewer preserves unanchored blockers
+ *   CHECK_DELTA_CARRY              : delta runs carry forward same-reviewer unanchored blockers
+ *   CHECK_PER_WRITE_FRESHNESS      : revalidate PR open + headSha before EACH dismissReview
+ *   CHECK_PER_WRITE_THREAD_RECHECK : revalidate blocking-thread clearance before EACH dismissReview
+ *   CHECK_RUN_COMPLETENESS         : reject degraded, incomplete, or reviewer-filtered runs
  *)
 
 CONSTANTS
@@ -34,6 +36,7 @@ CONSTANTS
   CHECK_PRESERVED_SUMMARY,
   CHECK_DELTA_CARRY,
   CHECK_PER_WRITE_FRESHNESS,
+  CHECK_PER_WRITE_THREAD_RECHECK,
   CHECK_RUN_COMPLETENESS
 
 ReviewIds == {"r1", "r2", "human"}
@@ -197,8 +200,9 @@ UnauthorizedResolve(t) ==
        violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
      >>
 
+(* Thread reopening can occur at ANY time, including mid-dismissal loop without changing headSha. *)
 ReopenThread(t) ==
-  /\ phase = "idle"
+  /\ phase \in {"idle", "observed"}
   /\ threads[t].status /= "open"
   /\ threads' = [threads EXCEPT ![t].status = "open"]
   /\ UNCHANGED <<
@@ -274,38 +278,38 @@ ObserveClearance ==
        violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
      >>
 
-(* Phase 2: Revalidate freshness and dismiss one candidate review at a time. *)
+(* Phase 2: Revalidate thread clearance and freshness before EACH candidate dismissal. *)
 CheckFreshnessAndDismiss(r) ==
   /\ phase = "observed"
   /\ r \in pendingQueue
-  /\ IF CHECK_PER_WRITE_FRESHNESS THEN
-       IF prState = "open" /\ headSha = observedHeadSha THEN
+  /\ LET freshnessOK == (prState = "open" /\ headSha = observedHeadSha)
+         threadClearanceOK ==
+           IF CHECK_THREAD_AUTH THEN
+             AllThreadsAuthorizedCleared
+           ELSE
+             AllThreadsMerelyNotOpen
+         perWriteGuardsOK ==
+           /\ (~CHECK_PER_WRITE_FRESHNESS \/ freshnessOK)
+           /\ (~CHECK_PER_WRITE_THREAD_RECHECK \/ threadClearanceOK)
+     IN
+       IF perWriteGuardsOK THEN
          /\ reviews' = [reviews EXCEPT ![r].state = "dismissed"]
          /\ pendingQueue' = pendingQueue \ {r}
          /\ phase' = IF pendingQueue \ {r} = {} THEN "idle" ELSE "observed"
-         /\ violatedThreadAuth' = (violatedThreadAuth \/ observedUnauthorizedThread)
+         /\ violatedThreadAuth' =
+              (violatedThreadAuth \/ observedUnauthorizedThread \/ ~AllThreadsAuthorizedCleared)
          /\ violatedPreservedOther' = (violatedPreservedOther \/ observedPreservedOther)
          /\ violatedSameUnanchored' = (violatedSameUnanchored \/ observedSameUnanchored)
-         /\ violatedFreshness' = (violatedFreshness \/ prState /= "open" \/ headSha /= observedHeadSha)
+         /\ violatedFreshness' = (violatedFreshness \/ ~freshnessOK)
          /\ violatedRunCompleteness' = (violatedRunCompleteness \/ observedBadRun)
        ELSE
-         (* Freshness drifted mid-loop: abort immediately without dismissing r. *)
+         (* Freshness drifted or a blocking thread reopened mid-loop: abort without dismissing r. *)
          /\ pendingQueue' = {}
          /\ phase' = "idle"
          /\ UNCHANGED <<
               reviews, violatedThreadAuth, violatedPreservedOther,
               violatedSameUnanchored, violatedFreshness, violatedRunCompleteness
             >>
-     ELSE
-       (* Broken: dismisses without per-write freshness revalidation. *)
-       /\ reviews' = [reviews EXCEPT ![r].state = "dismissed"]
-       /\ pendingQueue' = pendingQueue \ {r}
-       /\ phase' = IF pendingQueue \ {r} = {} THEN "idle" ELSE "observed"
-       /\ violatedThreadAuth' = (violatedThreadAuth \/ observedUnauthorizedThread)
-       /\ violatedPreservedOther' = (violatedPreservedOther \/ observedPreservedOther)
-       /\ violatedSameUnanchored' = (violatedSameUnanchored \/ observedSameUnanchored)
-       /\ violatedFreshness' = (violatedFreshness \/ prState /= "open" \/ headSha /= observedHeadSha)
-       /\ violatedRunCompleteness' = (violatedRunCompleteness \/ observedBadRun)
   /\ UNCHANGED <<
        prState, headSha, isBotAccount, threads,
        trueSameUnanchored, summarySameUnanchored, otherReviewerPreserved,

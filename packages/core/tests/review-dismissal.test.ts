@@ -1860,6 +1860,111 @@ describe("dismissStaleLoupeRequestChanges", () => {
     });
   });
 
+  it("revalidates blocking-thread clearance before EACH dismissReview call and aborts mid-loop if a blocker thread reopens without headSha changing", async () => {
+    let graphqlCalls = 0;
+    const dismissReview = vi.fn(async () => ({}));
+    const listReviews = vi.fn();
+    const listComments = vi.fn();
+    const pullsGet = vi.fn(async () => ({
+      data: { state: "open", merged: false, head: { sha: SHA_HEAD } },
+    }));
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "github-actions[bot]" },
+        })),
+      },
+      paginate: vi.fn(async (fn: unknown) => {
+        if (fn === listReviews) {
+          return [
+            {
+              id: 111,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: makeReviewMarker("backend", SHA_OLD),
+            },
+            {
+              id: 112,
+              state: "CHANGES_REQUESTED",
+              user: { login: "github-actions[bot]" },
+              body: makeReviewMarker("security", SHA_OLD),
+            },
+          ];
+        }
+        if (fn === listComments) return [];
+        return [];
+      }),
+      pulls: {
+        listReviews,
+        listCommentsForReview: vi.fn(),
+        dismissReview,
+        get: pullsGet,
+      },
+      issues: { listComments },
+      graphql: vi.fn(async () => {
+        graphqlCalls += 1;
+        // First check (before review 111): thread is legitimately resolved by Loupe.
+        // Second check (before review 112): blocker thread was reopened while headSha stayed unchanged.
+        const isResolved = graphqlCalls === 1;
+        return {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: "thread-reopen-mid-loop",
+                    isResolved,
+                    resolvedBy: isResolved
+                      ? { login: "github-actions[bot]" }
+                      : null,
+                    isOutdated: false,
+                    path: "src/app.ts",
+                    line: 10,
+                    originalLine: 10,
+                    comments: {
+                      nodes: [
+                        {
+                          databaseId: 801,
+                          body: `🔴 **Blocker**: Race condition\n\n${makeMarker("backend", SHA_OLD)}`,
+                          url: "https://github.com/acme/app/pull/42#discussion_r801",
+                          author: {
+                            __typename: "Bot",
+                            login: "github-actions",
+                          },
+                          replyTo: null,
+                        },
+                      ],
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                    },
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }),
+    } as unknown as Octokit;
+
+    const res = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      makeLogger(),
+      { runHeadSha: SHA_HEAD },
+    );
+
+    expect(graphqlCalls).toBe(2);
+    expect(pullsGet).toHaveBeenCalledTimes(1);
+    expect(dismissReview).toHaveBeenCalledTimes(1);
+    expect(dismissReview).toHaveBeenCalledWith(
+      expect.objectContaining({ review_id: 111 }),
+    );
+    expect(res).toEqual({
+      dismissedReviewIds: [111],
+      skippedReason: "open-blocker-threads",
+    });
+  });
+
   it("preserves prior unanchored blockers across reviewer failure and degraded runs until a clean full run clears them", async () => {
     let storedCombined = "";
     const makeUpsertApi = () =>
