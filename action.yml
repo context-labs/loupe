@@ -162,6 +162,6 @@ runs:
         LOUPE_PRIOR_COMMENTS: ${{ inputs.prior-comments }}
         LOUPE_CROSS_REVIEWER_DEDUP: ${{ inputs.cross-reviewer-dedup }}
         LOUPE_STREAMING_PUBLICATION: ${{ inputs.streaming-publication }}
-        LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache }}
+        LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache || env.LOUPE_PROMPT_CACHE }}
         LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}
       run: bun run packages/action/src/main.ts

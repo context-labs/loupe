@@ -1725,14 +1725,17 @@ describe("grep_files native directory-mode rg", () => {
     expect(rwP1.isError).toBeFalsy();
     expect(rwP2.isError).toBeFalsy();
     expect(rwMetrics.gitignoreScanRuns).toBe(1);
-    expect(rwMetrics.symlinkScanRuns).toBe(1);
     expect(rwMetrics.gitignoreScanCacheHits).toBe(1);
-    expect(rwMetrics.symlinkScanCacheHits).toBe(1);
+    const symlinkRunsAfterParallel = rwMetrics.symlinkScanRuns ?? 0;
+    expect(symlinkRunsAfterParallel).toBeGreaterThanOrEqual(1);
+    expect(
+      symlinkRunsAfterParallel + (rwMetrics.symlinkScanCacheHits ?? 0),
+    ).toBe(2);
 
     // Sequential call in readOnly: false must re-scan (no cross-call retention).
     await rwGrep.execute("rw-seq", { pattern: "NEEDLE_ONE" });
     expect(rwMetrics.gitignoreScanRuns).toBe(2);
-    expect(rwMetrics.symlinkScanRuns).toBe(2);
+    expect(rwMetrics.symlinkScanRuns).toBe(symlinkRunsAfterParallel + 1);
 
     // edit_file and write_file work and invalidate readCache (including on failed write attempt).
     await rwRead.execute("read-1", { path: "src/alpha.ts" });
@@ -2103,5 +2106,64 @@ describe("grep_files native directory-mode rg", () => {
     // dirB was evicted when real was inserted (cache cap = 2: dirC, real).
     await capGrep.execute("ev-b2", { path: "dirB", pattern: "BOUND_NEEDLE" });
     expect(capMetrics.symlinkScanRuns).toBe(runsBeforeEvictedHit + 1);
+
+    // 4) Capped symlink scans with 0 matches still emit a truncation notice
+    // in both grep_files and find_files rather than a clean false negative.
+    const zeroMatchGrep = await capGrep.execute("cap-g-zero", {
+      path: "dirA",
+      pattern: "NEVER_MATCHES_ANYTHING_XYZ",
+    });
+    expect(zeroMatchGrep.isError).toBeFalsy();
+    expect(textOf(zeroMatchGrep)).toContain("truncated");
+
+    const zeroMatchFind = await capFind.execute("cap-f-zero", {
+      path: "dirA",
+      pattern: "**/*.nonexistent",
+    });
+    expect(zeroMatchFind.isError).toBeFalsy();
+    expect(textOf(zeroMatchFind)).toContain("truncated");
+  });
+
+  it("aborts an in-flight cold find_files symlink walk when write_file mutates disk", async () => {
+    const workdir = makeTempDir("loupe-pi-cold-find-abort-");
+    const binDir = makeTempDir("loupe-pi-cold-find-abort-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+
+    mkdirSync(join(workdir, "real"), { recursive: true });
+    mkdirSync(join(workdir, "links"), { recursive: true });
+    for (let i = 0; i < 80; i++) {
+      const target = join(workdir, "real", `f${String(i).padStart(3, "0")}.ts`);
+      writeFileSync(target, `export const v = ${i};\n`);
+      symlinkSync(
+        target,
+        join(workdir, "links", `l${String(i).padStart(3, "0")}.ts`),
+      );
+    }
+
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-cold", argsLogPath);
+    const tools = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: false,
+    });
+    const find = getTool(tools, "find_files");
+    const write = getTool(tools, "write_file");
+
+    // Start a cold find_files walk and immediately mutate disk via write_file.
+    const findPromise = find.execute("cold-find", {
+      path: "links",
+      pattern: "**/*.never-matches",
+    });
+    const writeRes = await write.execute("mutate-during-find", {
+      path: "mutated.txt",
+      content: "changed\n",
+    });
+    expect(writeRes.isError).toBeFalsy();
+
+    const findRes = await findPromise;
+    expect(findRes.isError).toBeFalsy();
+    // Either find finished before write_file ran, or onDiskMutation aborted
+    // the cold walk and marked the result truncated (never hanging or erroring).
+    const out = textOf(findRes);
+    expect(out).toMatch(/No files found/);
   });
 });

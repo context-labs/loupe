@@ -592,6 +592,11 @@ export function runCli(
       model: event.model ?? ctx.model,
       phase: event.phase ?? ctx.phase,
     });
+  if (ctx.signal?.aborted) {
+    const msg = `${cmd} aborted`;
+    emit({ type: "error", error: msg });
+    return Promise.reject(new HarnessError(msg, "unknown"));
+  }
   log.debug("Spawning harness", {
     args: args.map((a) => redactSecrets(a, secrets)),
     cwd: ctx.workdir,
@@ -605,19 +610,39 @@ export function runCli(
       detached,
     });
     let settled = false;
+    let onAbort: (() => void) | undefined;
+    const cleanup = (): void => {
+      clearTimer();
+      if (onAbort) {
+        ctx.signal?.removeEventListener("abort", onAbort);
+      }
+    };
     const settleResolve = (value: string): void => {
       if (settled) return;
       settled = true;
-      clearTimer();
+      cleanup();
       resolve(value);
     };
     const settleReject = (err: HarnessError): void => {
       if (settled) return;
       settled = true;
-      clearTimer();
+      cleanup();
       reject(err);
     };
     const clearTimer = armTimeout(child, cmd, settleReject, detached);
+    if (ctx.signal) {
+      onAbort = () => {
+        killProcessTree(child, "SIGTERM", detached);
+        const msg = `${cmd} aborted`;
+        emit({ type: "error", error: msg });
+        settleReject(new HarnessError(msg, "unknown"));
+      };
+      ctx.signal.addEventListener("abort", onAbort, { once: true });
+      if (ctx.signal.aborted) {
+        onAbort();
+        return;
+      }
+    }
     let stdout = "";
     let stderr = "";
     const stdoutLogRedactor = createStreamingRedactor(secrets);
@@ -789,6 +814,11 @@ export function runWhipStreaming(
       model: event.model ?? ctx.model,
       phase: event.phase ?? ctx.phase,
     });
+  if (ctx.signal?.aborted) {
+    const msg = "whip aborted";
+    emit({ type: "error", error: msg });
+    return Promise.reject(new HarnessError(msg, "unknown"));
+  }
   log.debug("Spawning harness", {
     args: args.map((a) => scrub(a) ?? a),
     cwd: ctx.workdir,
@@ -809,10 +839,14 @@ export function runWhipStreaming(
       resume: () => {},
       clear: () => {},
     };
+    let onAbort: (() => void) | undefined;
     let inFlightSubagents = 0;
     const clearAllTimers = (): void => {
       clearTimer();
       idleTimer.clear();
+      if (onAbort) {
+        ctx.signal?.removeEventListener("abort", onAbort);
+      }
     };
     const settleResolve = (value: string): void => {
       if (settled) return;
@@ -834,6 +868,19 @@ export function runWhipStreaming(
       idleTimeoutMs,
       detached,
     );
+    if (ctx.signal) {
+      onAbort = () => {
+        killProcessTree(child, "SIGTERM", detached);
+        const msg = "whip aborted";
+        emit({ type: "error", error: msg });
+        settleReject(new HarnessError(msg, "unknown"));
+      };
+      ctx.signal.addEventListener("abort", onAbort, { once: true });
+      if (ctx.signal.aborted) {
+        onAbort();
+        return;
+      }
+    }
     let buffer = ""; // partial NDJSON line
     let text = ""; // accumulated assistant reply
     let logged = 0; // chars already flushed to the log

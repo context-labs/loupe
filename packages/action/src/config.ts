@@ -211,6 +211,8 @@ export type Config = {
   readonly streamingPublication?: boolean;
   /** Input -> file -> builtin true. false skips the prompt-cache key. */
   readonly promptCache?: boolean;
+  /** Explicit Action input / LOUPE_PROMPT_CACHE override (wins over per-reviewer config). */
+  readonly promptCacheOverride?: boolean;
   /** Prompt cache retention policy ("none" | "short" | "long"). */
   readonly cacheRetention?: PromptCacheRetention;
   /** Explicit Action input / LOUPE_CACHE_RETENTION override (wins over per-reviewer and per-leg config). */
@@ -363,6 +365,7 @@ export function loadConfig(
     streamingPublication:
       env.LOUPE_STREAMING_PUBLICATION ?? file.streamingPublication ?? false,
     promptCache: env.LOUPE_PROMPT_CACHE ?? file.promptCache,
+    promptCacheOverride: env.LOUPE_PROMPT_CACHE,
     cacheRetention:
       asCacheRetention(env.LOUPE_CACHE_RETENTION) ?? file.cacheRetention,
     cacheRetentionOverride: asCacheRetention(env.LOUPE_CACHE_RETENTION),

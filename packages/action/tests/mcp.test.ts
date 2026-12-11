@@ -1721,4 +1721,98 @@ describe("runLoupeMcpStdio", () => {
       { model: "anthropic/claude-opus-4-6", cacheRetention: "none" },
     ]);
   });
+
+  it("returns skipped with empty filesReviewed when a named reviewer does not match diff scope (and skips reading its promptFile)", async () => {
+    const workdir = makeTempDir("loupe-mcp-named-out-of-scope-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        reviewers: [
+          {
+            name: "sql",
+            promptFile: "missing-sql-prompt.md",
+            include: ["migrations/**"],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "App tweak",
+      description: "",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/app.ts"]),
+    };
+    const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir, reviewer: "sql" },
+    });
+    expect(res.isError).toBe(false);
+    expect(runLocalReview).not.toHaveBeenCalled();
+    const payload = JSON.parse(textContent(res));
+    expect(payload.verdict).toBe("skipped");
+    expect(payload.filesReviewed).toEqual([]);
+    expect(payload.reviewers).toEqual([]);
+    expect(payload.summary).toContain('Reviewer "sql"');
+  });
+
+  it("returns skipped with empty filesReviewed when a single-reviewer produceLocalReview returns empty on a non-empty diff", async () => {
+    const workdir = makeTempDir("loupe-mcp-single-empty-");
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Docs tweak",
+      description: "",
+      files: [{ path: "README.md", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["README.md"]),
+    };
+    const produceLocalReview = vi.fn().mockResolvedValue({
+      empty: true,
+      review: {
+        summary: "No files in scope.",
+        findings: [],
+        concerns: [],
+      },
+      inline: [],
+      overflow: [],
+      dropped: [],
+      requestedChanges: false,
+      diagnostics: {
+        mode: "agentic",
+        verify: "skipped",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+      },
+    });
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      produceLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(res.isError).toBe(false);
+    const payload = JSON.parse(textContent(res));
+    expect(payload.verdict).toBe("skipped");
+    expect(payload.filesReviewed).toEqual([]);
+  });
 });

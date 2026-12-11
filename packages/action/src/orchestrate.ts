@@ -947,7 +947,8 @@ export async function runReviews(
           maxComments: r.maxComments ?? config.maxComments,
           priorComments: r.priorComments ?? config.priorComments,
           procedure: r.procedure ?? config.procedure,
-          promptCache: r.promptCache ?? config.promptCache,
+          promptCache:
+            config.promptCacheOverride ?? r.promptCache ?? config.promptCache,
           cacheRetention:
             config.cacheRetentionOverride ??
             r.cacheRetention ??

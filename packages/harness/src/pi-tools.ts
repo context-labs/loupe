@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -113,24 +114,52 @@ function toDisplayRelPath(baseDir: string, targetPath: string): string {
   return sep === "/" ? rel : rel.split(sep).join("/");
 }
 
+function isBinaryPrefix(buf: Buffer, bytesRead: number): boolean {
+  // Recognize UTF-16 LE / BE BOM-marked text files so explicit-operand rg
+  // matches directory-mode rg instead of rejecting them on embedded NUL bytes.
+  if (
+    bytesRead >= 2 &&
+    ((buf[0] === 0xff && buf[1] === 0xfe) ||
+      (buf[0] === 0xfe && buf[1] === 0xff))
+  ) {
+    return false;
+  }
+  return buf.subarray(0, bytesRead).includes(0);
+}
+
 async function isBinaryFileAsync(absPath: string): Promise<boolean> {
   let fh;
   try {
     fh = await openAsync(absPath, "r");
     const buf = Buffer.allocUnsafe(BINARY_SNIFF_BYTES);
     const { bytesRead } = await fh.read(buf, 0, BINARY_SNIFF_BYTES, 0);
-    // Recognize UTF-16 LE / BE BOM-marked text files so explicit-operand rg
-    // matches directory-mode rg instead of rejecting them on embedded NUL bytes.
-    if (
-      bytesRead >= 2 &&
-      ((buf[0] === 0xff && buf[1] === 0xfe) ||
-        (buf[0] === 0xfe && buf[1] === 0xff))
-    ) {
-      return false;
-    }
-    return buf.subarray(0, bytesRead).includes(0);
+    return isBinaryPrefix(buf, bytesRead);
   } catch {
     return true;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function inspectTextFileHandleAsync(
+  absPath: string,
+  maxFileBytes: number,
+  noFollow: boolean,
+): Promise<boolean> {
+  const openFlags =
+    noFollow && typeof fsConstants.O_NOFOLLOW === "number"
+      ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
+      : fsConstants.O_RDONLY;
+  let fh;
+  try {
+    fh = await openAsync(absPath, openFlags);
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxFileBytes) return false;
+    const buf = Buffer.allocUnsafe(BINARY_SNIFF_BYTES);
+    const { bytesRead } = await fh.read(buf, 0, BINARY_SNIFF_BYTES, 0);
+    return !isBinaryPrefix(buf, bytesRead);
+  } catch {
+    return false;
   } finally {
     await fh?.close().catch(() => {});
   }
@@ -3132,6 +3161,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       readonly truncated: boolean;
     }>
   >();
+  const coldSymlinkControllers = new Set<AbortController>();
 
   const scanCacheKey = (realSearchRoot: string): string => {
     try {
@@ -3155,6 +3185,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       entry.controller.abort();
     }
     symlinkInFlight.clear();
+    for (const controller of coldSymlinkControllers) {
+      controller.abort();
+    }
+    coldSymlinkControllers.clear();
   };
 
   const formatScanError = (
@@ -3979,6 +4013,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                         readonly nativeRelPath: string;
                       }[] = [];
                       if (!symlinkPassTimedOut) {
+                        const seenRealTargets = new Set<string>();
                         for (const target of rawSymlinkTargets) {
                           if (signal?.aborted) {
                             throw new Error("grep_files aborted");
@@ -3987,9 +4022,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                             symlinkPassTimedOut = true;
                             break;
                           }
-                          // Revalidate jail containment on open so a cached
-                          // target replaced externally by an escaping symlink
-                          // can never be read outside the workspace.
+                          // Revalidate jail containment and inspect via one
+                          // O_NOFOLLOW handle so a cached target swapped for
+                          // an escaping symlink can never be read outside the
+                          // workspace.
                           let realTarget: string;
                           try {
                             realTarget = await realpathAsync(target.absPath);
@@ -3997,22 +4033,36 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                             continue;
                           }
                           if (!containsPath(realBase, realTarget)) continue;
-                          if (matchedFiles.has(realTarget)) continue;
-                          let st: Stats;
-                          try {
-                            st = await statAsync(realTarget);
-                          } catch {
+                          if (
+                            matchedFiles.has(realTarget) ||
+                            seenRealTargets.has(realTarget)
+                          ) {
                             continue;
                           }
-                          if (!st.isFile() || st.size > maxFileBytes) continue;
+                          const displayRelPath = toDisplayRelPath(
+                            realBase,
+                            realTarget,
+                          );
+                          if (globMatcher && !globMatcher(displayRelPath)) {
+                            continue;
+                          }
                           if (Date.now() >= deadlineMs) {
                             symlinkPassTimedOut = true;
                             break;
                           }
-                          if (await isBinaryFileAsync(realTarget)) continue;
+                          if (
+                            !(await inspectTextFileHandleAsync(
+                              realTarget,
+                              maxFileBytes,
+                              true,
+                            ))
+                          ) {
+                            continue;
+                          }
+                          seenRealTargets.add(realTarget);
                           symlinkCandidates.push({
                             absPath: realTarget,
-                            relPath: target.relPath,
+                            relPath: displayRelPath,
                             nativeRelPath: relative(realBase, realTarget),
                           });
                         }
@@ -4313,6 +4363,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               secrets,
             );
           }
+          if (truncated) {
+            return textResult(
+              "No matches found (truncated; search hit symlink cap or limit; narrow path or glob to search remaining files).",
+              secrets,
+            );
+          }
           return textResult("No matches found.", secrets);
         }
         let suffix = "";
@@ -4483,10 +4539,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                       } else if (symlinkWalkTruncated) {
                         truncated = true;
                       }
-                      for (const { relPath, absPath } of symlinkEntries) {
+                      for (const { absPath } of symlinkEntries) {
                         if (signal?.aborted) break;
-                        if (seen.has(relPath)) continue;
-                        if (globMatcher && !globMatcher(relPath)) continue;
                         let realTarget: string;
                         try {
                           realTarget = await realpathAsync(absPath);
@@ -4494,8 +4548,16 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           continue;
                         }
                         if (!containsPath(realBase, realTarget)) continue;
+                        const displayRelPath = toDisplayRelPath(
+                          realBase,
+                          realTarget,
+                        );
+                        if (seen.has(displayRelPath)) continue;
+                        if (globMatcher && !globMatcher(displayRelPath)) {
+                          continue;
+                        }
                         const entryBytes =
-                          Buffer.byteLength(relPath, "utf8") + 1;
+                          Buffer.byteLength(displayRelPath, "utf8") + 1;
                         if (
                           found.length >= limit ||
                           bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
@@ -4503,8 +4565,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           truncated = true;
                           break;
                         }
-                        seen.add(relPath);
-                        found.push(relPath);
+                        seen.add(displayRelPath);
+                        found.push(displayRelPath);
                         bytes += entryBytes;
                       }
                     } else {
@@ -4515,38 +4577,54 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                       const epochAtStart = writeEpoch;
                       const collected: InJailSymlinkEntry[] = [];
                       let stoppedEarly = false;
-                      const walkTimedOut = await collectInJailSymlinkFilesAsync(
-                        realBase,
-                        realSearchRoot,
-                        signal,
-                        (relPath, absPath) => {
-                          if (signal?.aborted) return false;
-                          if (collected.length >= maxCachedSymlinks) {
-                            stoppedEarly = true;
-                            truncated = true;
-                            return false;
-                          }
-                          collected.push({ relPath, absPath });
-                          if (seen.has(relPath)) return true;
-                          if (globMatcher && !globMatcher(relPath)) return true;
-                          const entryBytes =
-                            Buffer.byteLength(relPath, "utf8") + 1;
-                          if (
-                            found.length >= limit ||
-                            bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
-                          ) {
-                            stoppedEarly = true;
-                            truncated = true;
-                            return false;
-                          }
-                          seen.add(relPath);
-                          found.push(relPath);
-                          bytes += entryBytes;
-                          return true;
-                        },
-                        deadlineMs,
-                      );
-                      if (walkTimedOut) {
+                      const mutationController = new AbortController();
+                      coldSymlinkControllers.add(mutationController);
+                      const walkSignal = signal
+                        ? AbortSignal.any([signal, mutationController.signal])
+                        : mutationController.signal;
+                      let walkTimedOut = false;
+                      try {
+                        walkTimedOut = await collectInJailSymlinkFilesAsync(
+                          realBase,
+                          realSearchRoot,
+                          walkSignal,
+                          (relPath, absPath) => {
+                            if (walkSignal.aborted) return false;
+                            if (collected.length >= maxCachedSymlinks) {
+                              stoppedEarly = true;
+                              truncated = true;
+                              return false;
+                            }
+                            collected.push({ relPath, absPath });
+                            if (seen.has(relPath)) return true;
+                            if (globMatcher && !globMatcher(relPath))
+                              return true;
+                            const entryBytes =
+                              Buffer.byteLength(relPath, "utf8") + 1;
+                            if (
+                              found.length >= limit ||
+                              bytes + entryBytes > MAX_TOOL_OUTPUT_BYTES
+                            ) {
+                              stoppedEarly = true;
+                              truncated = true;
+                              return false;
+                            }
+                            seen.add(relPath);
+                            found.push(relPath);
+                            bytes += entryBytes;
+                            return true;
+                          },
+                          deadlineMs,
+                        );
+                      } finally {
+                        coldSymlinkControllers.delete(mutationController);
+                      }
+                      if (signal?.aborted) {
+                        throw new Error("find_files aborted");
+                      }
+                      if (mutationController.signal.aborted) {
+                        truncated = true;
+                      } else if (walkTimedOut) {
                         if (found.length > 0) {
                           truncated = true;
                         } else {
@@ -4604,6 +4682,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         }
 
         if (found.length === 0) {
+          if (truncated) {
+            return textResult(
+              "No files found (truncated; search hit symlink cap or limit; narrow path or pattern to search remaining files).",
+              secrets,
+            );
+          }
           return textResult("No files found.", secrets);
         }
         const suffix = truncated

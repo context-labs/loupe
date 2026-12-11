@@ -574,6 +574,26 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
 
         let activeTargets: readonly (Reviewer | undefined)[];
         if (explicitReviewer) {
+          const matchesExplicit = matchesReviewerScope(filesReviewed, {
+            dirs: explicitReviewer.dirs ?? settings.dirs,
+            include: explicitReviewer.include,
+            exclude: explicitReviewer.exclude,
+            whenChanged: explicitReviewer.whenChanged,
+          });
+          if (!matchesExplicit) {
+            return toolJsonResult({
+              findings: [],
+              concerns: [],
+              summary: `Reviewer "${explicitReviewer.name}" did not match the changed files.`,
+              filesReviewed: [],
+              verdict: "skipped",
+              counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
+              offDiffNotes: [],
+              reviewers: [],
+              baseRef: diff.baseRef,
+              headSha: diff.headSha,
+            });
+          }
           activeTargets = [explicitReviewer];
         } else if (configuredReviewers) {
           const matching = configuredReviewers.filter((r) =>
@@ -800,6 +820,22 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           const onlyResult = only.produced
             ? reviewResultFromProduced(only.produced)
             : (only.result as ReviewResult);
+          if (only.empty) {
+            return toolJsonResult({
+              findings: [],
+              concerns: [],
+              summary:
+                onlyResult.summary ||
+                "No changed files matched the review scope.",
+              filesReviewed: [],
+              verdict: "skipped",
+              counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
+              offDiffNotes: onlyResult.dropped,
+              baseRef: diff.baseRef,
+              headSha: diff.headSha,
+              diagnostics: onlyResult.diagnostics,
+            });
+          }
           const findings: readonly Finding[] = [
             ...onlyResult.inline,
             ...onlyResult.overflow,

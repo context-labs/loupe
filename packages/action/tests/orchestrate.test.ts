@@ -2934,4 +2934,58 @@ describe("streaming upgrade model and consensus threading", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("applies promptCache precedence: explicit Action promptCacheOverride beats per-reviewer promptCache", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-pc-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          promptCache: false,
+          reviewers: [
+            {
+              name: "alpha",
+              prompt: "a",
+              promptCache: true,
+              cacheRetention: "long",
+            },
+            { name: "beta", prompt: "b" },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Without explicit Action override: reviewer-level promptCache:true wins over top-level false.
+      const fileOnlyCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        promptCache: false,
+      };
+      await runReviews(fileOnlyCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.promptCache,
+      ).toBe(true);
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.promptCache,
+      ).toBe(false);
+
+      // With explicit Action override prompt-cache: false: overrides per-reviewer promptCache:true.
+      reset();
+      const overrideCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        promptCache: false,
+        promptCacheOverride: false,
+      };
+      await runReviews(overrideCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.promptCache,
+      ).toBe(false);
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.promptCache,
+      ).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

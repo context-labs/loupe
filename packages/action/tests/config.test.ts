@@ -386,7 +386,7 @@ describe("loadConfig default model with whip provider", () => {
     ]);
   });
 
-  it("exposes verify-command-globs and cache-retention inputs with job-level env fallbacks in action.yml", () => {
+  it("exposes verify-command-globs, prompt-cache, and cache-retention inputs with job-level env fallbacks in action.yml", () => {
     const actionYml = readFileSync(
       join(__dirname, "..", "..", "..", "action.yml"),
       "utf8",
@@ -395,9 +395,45 @@ describe("loadConfig default model with whip provider", () => {
     expect(actionYml).toContain(
       "LOUPE_VERIFY_COMMAND_GLOBS: ${{ inputs.verify-command-globs || env.LOUPE_VERIFY_COMMAND_GLOBS }}",
     );
+    expect(actionYml).toContain("prompt-cache:");
+    expect(actionYml).toContain(
+      "LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache || env.LOUPE_PROMPT_CACHE }}",
+    );
     expect(actionYml).toContain("cache-retention:");
     expect(actionYml).toContain(
       "LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}",
     );
+  });
+
+  it("tracks promptCacheOverride separately from .loupe.json top-level promptCache", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-pc-override-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          promptCache: false,
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_PROMPT_CACHE", "");
+
+      const fromFile = loadConfig();
+      expect(fromFile.promptCache).toBe(false);
+      expect(fromFile.promptCacheOverride).toBeUndefined();
+
+      vi.stubEnv("LOUPE_PROMPT_CACHE", "false");
+      const fromEnv = loadConfig();
+      expect(fromEnv.promptCache).toBe(false);
+      expect(fromEnv.promptCacheOverride).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

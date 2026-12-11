@@ -7,6 +7,7 @@ import {
   armTimeout,
   HarnessError,
   killProcessTree,
+  runCli,
   runWhipStreaming,
 } from "../src/index";
 
@@ -264,5 +265,100 @@ describe("killProcessTree", () => {
       }
     }
     expect(alive).toBe(false);
+  });
+});
+
+describe("subprocess ctx.signal abort wiring", () => {
+  const noopLogger = {
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+    child: () => noopLogger,
+  };
+
+  it("runCli rejects immediately when ctx.signal is already aborted and kills active subprocess on abort", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      runCli(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], "", {
+        systemPrompt: "",
+        userPrompt: "",
+        workdir: process.cwd(),
+        env: {},
+        signal: preAborted.signal,
+        logger: noopLogger,
+      }),
+    ).rejects.toMatchObject({
+      name: "HarnessError",
+      message: expect.stringContaining("aborted"),
+    });
+
+    const ac = new AbortController();
+    const startedAt = Date.now();
+    const runPromise = runCli(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 30000)"],
+      "",
+      {
+        systemPrompt: "",
+        userPrompt: "",
+        workdir: process.cwd(),
+        env: {},
+        signal: ac.signal,
+        logger: noopLogger,
+      },
+    );
+    setTimeout(() => ac.abort(), 60);
+    await expect(runPromise).rejects.toMatchObject({
+      name: "HarnessError",
+      message: expect.stringContaining("aborted"),
+    });
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+  });
+
+  it("runWhipStreaming rejects immediately when ctx.signal is already aborted and kills active subprocess on abort", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      runWhipStreaming(
+        ["-e", "setTimeout(() => {}, 30000)"],
+        {
+          systemPrompt: "",
+          userPrompt: "",
+          workdir: process.cwd(),
+          env: {},
+          signal: preAborted.signal,
+          logger: noopLogger,
+        },
+        process.execPath,
+        10_000,
+      ),
+    ).rejects.toMatchObject({
+      name: "HarnessError",
+      message: "whip aborted",
+    });
+
+    const ac = new AbortController();
+    const startedAt = Date.now();
+    const runPromise = runWhipStreaming(
+      ["-e", "setTimeout(() => {}, 30000)"],
+      {
+        systemPrompt: "",
+        userPrompt: "",
+        workdir: process.cwd(),
+        env: {},
+        signal: ac.signal,
+        logger: noopLogger,
+      },
+      process.execPath,
+      10_000,
+    );
+    setTimeout(() => ac.abort(), 60);
+    await expect(runPromise).rejects.toMatchObject({
+      name: "HarnessError",
+      message: "whip aborted",
+    });
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
 });
