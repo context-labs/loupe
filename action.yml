@@ -91,12 +91,20 @@ inputs:
     description: "Opt-in: a shell command (e.g. 'bunx tsc --noEmit') run once in the checkout before an agentic review (attaching compiler diagnostics as ground truth) and after `@loupe fix` edits (gating commit and push on passing after up to one repair pass). Requires your workflow to install the repo's deps first. SECURITY: honored only from this input (base-controlled), never from a PR's .loupe.json."
     required: false
     default: ""
+  verify-command-globs:
+    description: "Comma-separated file globs that gate which reviewers wait on verify-command (defaults to TS/JS extensions, tsconfig*.json, and package.json). Reviewers whose scoped files do not match skip waiting on verify-command."
+    required: false
+    default: ""
   max-comments:
     description: "Max inline comments per review; extras are ranked by severity into a collapsed summary section. Overrides per-reviewer and top-level .loupe.json; default 10."
     required: false
     default: ""
   prompt-cache:
     description: "Send a prompt-cache key for prefix caching (true/false). Set false for models whose endpoint rejects prompt_cache_key. Overrides per-reviewer and top-level .loupe.json; default true (empty = use .loupe.json or true)."
+    required: false
+    default: ""
+  cache-retention:
+    description: "Prompt cache retention policy for harnesses that support it (none, short, or long). Overrides top-level, per-reviewer, and per-leg .loupe.json settings; always forced to none when prompt-cache is false."
     required: false
     default: ""
   prior-comments:
@@ -149,9 +157,11 @@ runs:
         LOUPE_TIMEZONE: ${{ inputs.timezone }}
         LOUPE_MAX_TURNS: ${{ inputs.max-turns }}
         LOUPE_VERIFY_COMMAND: ${{ inputs.verify-command }}
+        LOUPE_VERIFY_COMMAND_GLOBS: ${{ inputs.verify-command-globs || env.LOUPE_VERIFY_COMMAND_GLOBS }}
         LOUPE_MAX_COMMENTS: ${{ inputs.max-comments }}
         LOUPE_PRIOR_COMMENTS: ${{ inputs.prior-comments }}
         LOUPE_CROSS_REVIEWER_DEDUP: ${{ inputs.cross-reviewer-dedup }}
         LOUPE_STREAMING_PUBLICATION: ${{ inputs.streaming-publication }}
-        LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache }}
+        LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache || env.LOUPE_PROMPT_CACHE }}
+        LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}
       run: bun run packages/action/src/main.ts

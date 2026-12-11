@@ -1,16 +1,19 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 
 import {
   buildScorecard,
   collectChurnHotspots,
   collectLocalDiff,
+  createReviewRunCache,
+  dedupeFindings,
   DEFAULT_HOTSPOTS_SINCE_DAYS,
   harvestPullRequestOutcomes,
   listLoupeThreads,
   makeOctokit,
+  matchesReviewerScope,
   produceLocalReview,
   renderScorecardMarkdown,
   reviewResultFromProduced,
@@ -25,9 +28,11 @@ import {
   type LocalDiffOptions,
   type LocalReviewRequest,
   type LoupeThread,
+  type Note,
   type ProducedReview,
   type PullRef,
   type ReviewResult,
+  type ReviewerFindings,
   type ScorecardReport,
 } from "@loupe/core";
 import type { CredentialProvider } from "@loupe/credentials";
@@ -48,7 +53,13 @@ import type { Octokit } from "@octokit/rest";
 import { z } from "zod";
 
 import { resolveProviders } from "./config";
-import { loadReviewers, loadSettings } from "./reviewers";
+import {
+  loadReviewers,
+  loadSettings,
+  readReviewerPromptFile,
+  resolveAutoConfigPath,
+  type Reviewer,
+} from "./reviewers";
 import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "./run";
 
 function readPackageVersion(): string {
@@ -80,8 +91,30 @@ const DEFAULT_CONVENTION_PATHS = [
 const DEFAULT_HARNESS = "whip";
 const DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro";
 const DEFAULT_SCORECARD_LIMIT = 50;
+const MAX_CONCURRENT_MCP_REVIEWERS = 4;
 const GIT_TIMEOUT_MS = 15_000;
 const GH_AUTH_TOKEN_TIMEOUT_MS = 10_000;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, idx: number) => Promise<R>,
+  signal?: AbortSignal,
+): Promise<Array<R | undefined>> {
+  const results = new Array<R | undefined>(items.length);
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < items.length && !signal?.aborted) {
+      const idx = nextIdx++;
+      if (signal?.aborted) break;
+      results[idx] = await fn(items[idx] as T, idx);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, () => worker()),
+  );
+  return results;
+}
 
 export type LoupeMcpDeps = {
   readonly logger?: Logger;
@@ -286,12 +319,16 @@ const reviewLocalInputSchema = z
       .string()
       .min(1)
       .optional()
-      .describe("Path to .loupe.json config file."),
+      .describe(
+        "Path to Loupe config file (.loupe.json or .loupe/config.json; auto-discovered when omitted).",
+      ),
     reviewer: z
       .string()
       .min(1)
       .optional()
-      .describe("Named reviewer profile from .loupe.json to execute."),
+      .describe(
+        "Named reviewer profile from config to execute (when omitted with a config file, all matching reviewers run).",
+      ),
     harness: z
       .string()
       .min(1)
@@ -306,6 +343,10 @@ const reviewLocalInputSchema = z
       .enum(["low", "medium", "high"])
       .optional()
       .describe("Reasoning effort level."),
+    cacheRetention: z
+      .enum(["none", "short", "long"])
+      .optional()
+      .describe("Prompt cache retention policy (none, short, or long)."),
     verify: z
       .boolean()
       .optional()
@@ -475,34 +516,40 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
     "loupe_review_local",
     {
       description:
-        "Run a local Loupe code review on staged, uncommitted, or branch changes and return structured findings and verdict.",
+        "Run a local Loupe code review on staged, uncommitted, or branch changes and return structured findings, verdict (approve, comment, request_changes, incomplete, or skipped when zero configured reviewers match or a named reviewer does not match), and per-reviewer summaries (reviewers[] with name, ok, error, summary, inlineCount, overflowCount, droppedCount, requestedChanges, and diagnostics in multi-reviewer mode).",
       inputSchema: reviewLocalInputSchema,
     },
-    (input) =>
+    (input, extra) =>
       runTool("loupe_review_local", async () => {
+        const signal = extra?.signal;
+        if (signal?.aborted) {
+          throw new Error("Review aborted");
+        }
         const workdir = input.workdir ? resolve(input.workdir) : process.cwd();
-        const autoConfig = join(workdir, ".loupe.json");
         const configPath = input.config
           ? resolve(workdir, input.config)
-          : existsSync(autoConfig)
-            ? autoConfig
-            : undefined;
+          : resolveAutoConfigPath(workdir);
         const settings = configPath ? loadSettings(configPath) : {};
 
-        let reviewerProfile;
+        let configuredReviewers: readonly Reviewer[] | undefined;
+        let explicitReviewer: Reviewer | undefined;
         if (input.reviewer) {
           if (!configPath) {
             throw new Error(
-              `No .loupe.json found for reviewer "${input.reviewer}". Pass config.`,
+              `No .loupe.json or .loupe/config.json found for reviewer "${input.reviewer}". Pass config.`,
             );
           }
-          const reviewers = loadReviewers(configPath);
-          reviewerProfile = reviewers.find((r) => r.name === input.reviewer);
-          if (!reviewerProfile) {
+          const reviewers = loadReviewers(configPath, { lazyPrompts: true });
+          explicitReviewer = reviewers.find((r) => r.name === input.reviewer);
+          if (!explicitReviewer) {
             throw new Error(
               `No reviewer named "${input.reviewer}" in config "${configPath}".`,
             );
           }
+        } else if (configPath) {
+          configuredReviewers = loadReviewers(configPath, {
+            lazyPrompts: true,
+          });
         }
 
         const diff = collectLocalDiffFn(workdir, {
@@ -525,120 +572,430 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           });
         }
 
-        const harnessName =
-          input.harness ??
-          reviewerProfile?.harness ??
-          settings.harness ??
-          DEFAULT_HARNESS;
+        let activeTargets: readonly (Reviewer | undefined)[];
+        if (explicitReviewer) {
+          const matchesExplicit = matchesReviewerScope(filesReviewed, {
+            dirs: explicitReviewer.dirs ?? settings.dirs,
+            include: explicitReviewer.include,
+            exclude: explicitReviewer.exclude,
+            whenChanged: explicitReviewer.whenChanged,
+          });
+          if (!matchesExplicit) {
+            return toolJsonResult({
+              findings: [],
+              concerns: [],
+              summary: `Reviewer "${explicitReviewer.name}" did not match the changed files.`,
+              filesReviewed: [],
+              verdict: "skipped",
+              counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
+              offDiffNotes: [],
+              reviewers: [],
+              baseRef: diff.baseRef,
+              headSha: diff.headSha,
+            });
+          }
+          activeTargets = [explicitReviewer];
+        } else if (configuredReviewers) {
+          const matching = configuredReviewers.filter((r) =>
+            matchesReviewerScope(filesReviewed, {
+              dirs: r.dirs ?? settings.dirs,
+              include: r.include,
+              exclude: r.exclude,
+              whenChanged: r.whenChanged,
+            }),
+          );
+          if (matching.length === 0) {
+            return toolJsonResult({
+              findings: [],
+              concerns: [],
+              summary: "No configured reviewers matched the changed files.",
+              filesReviewed: [],
+              verdict: "skipped",
+              counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
+              offDiffNotes: [],
+              reviewers: [],
+              baseRef: diff.baseRef,
+              headSha: diff.headSha,
+            });
+          }
+          activeTargets = matching;
+        } else {
+          activeTargets = [undefined];
+        }
+
         const providers = resolveProviders("env,dotenv");
-        const verify =
-          input.verify ?? reviewerProfile?.verify ?? settings.verify ?? true;
-        const resolved = await resolveEnsembleAndVerifyHarnesses({
-          defaultHarnessName: harnessName,
-          verify,
-          verifyHarnessName:
-            reviewerProfile?.verifyHarness ?? settings.verifyHarness,
-          ensembleModels:
-            input.model === undefined
-              ? (reviewerProfile?.ensemble ?? settings.ensemble)
-              : undefined,
-          resolveOne: (name) =>
-            resolveHarnessFn({
+        const runCache = createReviewRunCache();
+        const resolvedHarnesses = new Map<
+          string,
+          Promise<{ harness: Harness; harnessEnv: Record<string, string> }>
+        >();
+        const getResolvedHarness = (name: string) => {
+          let pending = resolvedHarnesses.get(name);
+          if (!pending) {
+            pending = resolveHarnessFn({
               harnessName: name,
               providers,
               whipConfig: settings.whip,
               logger,
-            }),
-        });
-
-        const localReq: LocalReviewRequest = {
-          diff,
-          harness: resolved.harness,
-          harnessEnv: resolved.harnessEnv,
-          workdir,
-          whipConfig: settings.whip,
-          conventionPaths: DEFAULT_CONVENTION_PATHS,
-          dirs: reviewerProfile?.dirs ?? settings.dirs,
-          reviewerName: reviewerProfile?.name,
-          guidance: reviewerProfile?.guidance,
-          include: reviewerProfile?.include,
-          exclude: reviewerProfile?.exclude,
-          whenChanged: reviewerProfile?.whenChanged,
-          agentic: reviewerProfile?.agentic ?? true,
-          model:
-            input.model ??
-            reviewerProfile?.model ??
-            settings.model ??
-            settings.whip?.defaultModel ??
-            settings.whip?.models[0] ??
-            DEFAULT_MODEL,
-          reasoning:
-            input.reasoning ?? reviewerProfile?.reasoning ?? settings.reasoning,
-          profile: reviewerProfile?.profile ?? settings.profile ?? "chill",
-          verify,
-          verifyHarness: resolved.verifyHarness,
-          verifyHarnessEnv: resolved.verifyHarnessEnv,
-          verifyModel: reviewerProfile?.verifyModel ?? settings.verifyModel,
-          verifyReasoning:
-            reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
-          verifyCommand: input.verifyCommand,
-          pathInstructions: reviewerProfile?.pathInstructions,
-          precedentsText:
-            reviewerProfile?.precedentsText ?? settings.precedentsText,
-          hotspots: reviewerProfile?.hotspots ?? settings.hotspots,
-          incidentMemoryText:
-            reviewerProfile?.incidentMemoryText ?? settings.incidentMemoryText,
-          ensembleModels: resolved.ensembleModels,
-          skills: reviewerProfile?.skills,
-          timezone: settings.timezone ?? "UTC",
-          maxTurns: reviewerProfile?.maxTurns ?? settings.maxTurns,
-          maxComments: reviewerProfile?.maxComments ?? settings.maxComments,
-          procedure: reviewerProfile?.procedure ?? settings.procedure,
-          promptCache: reviewerProfile?.promptCache ?? settings.promptCache,
-          logger,
+            });
+            resolvedHarnesses.set(name, pending);
+          }
+          return pending;
         };
 
-        let result: ReviewResult;
-        let concerns: readonly Concern[];
-        if (deps.runLocalReview) {
-          result = await deps.runLocalReview(localReq);
-          concerns =
-            (
-              result as ReviewResult & {
-                readonly concerns?: readonly Concern[];
+        type SettledMcpReviewer =
+          | {
+              readonly name: string;
+              readonly ok: true;
+              readonly empty: boolean;
+              readonly result?: ReviewResult;
+              readonly produced?: ProducedReview;
+              readonly concerns: readonly Concern[];
+            }
+          | {
+              readonly name: string;
+              readonly ok: false;
+              readonly error: string;
+            };
+
+        const rawSettled = await mapWithConcurrency(
+          activeTargets,
+          MAX_CONCURRENT_MCP_REVIEWERS,
+          async (reviewerProfile): Promise<SettledMcpReviewer> => {
+            const label = reviewerProfile?.name ?? "default";
+            if (signal?.aborted) {
+              return { name: label, ok: false, error: "Review aborted" };
+            }
+            try {
+              const guidance =
+                reviewerProfile?.guidance ??
+                (configPath && reviewerProfile?.promptFile
+                  ? readReviewerPromptFile(
+                      configPath,
+                      reviewerProfile.promptFile,
+                    )
+                  : undefined);
+              const harnessName =
+                input.harness ??
+                reviewerProfile?.harness ??
+                settings.harness ??
+                DEFAULT_HARNESS;
+              const verify =
+                input.verify ??
+                reviewerProfile?.verify ??
+                settings.verify ??
+                true;
+              const resolved = await resolveEnsembleAndVerifyHarnesses({
+                defaultHarnessName: harnessName,
+                verify,
+                verifyHarnessName:
+                  reviewerProfile?.verifyHarness ?? settings.verifyHarness,
+                ensembleModels:
+                  input.model === undefined
+                    ? (reviewerProfile?.ensemble ?? settings.ensemble)
+                    : undefined,
+                cacheRetentionOverride: input.cacheRetention,
+                resolveOne: getResolvedHarness,
+              });
+              if (signal?.aborted) {
+                return { name: label, ok: false, error: "Review aborted" };
               }
-            ).concerns ?? [];
-        } else {
-          const produced = await produceLocalReviewFn(localReq);
-          result = reviewResultFromProduced(produced);
-          concerns = produced.review.concerns;
+
+              const localReq: LocalReviewRequest = {
+                diff,
+                harness: resolved.harness,
+                harnessEnv: resolved.harnessEnv,
+                workdir,
+                whipConfig: settings.whip,
+                conventionPaths: DEFAULT_CONVENTION_PATHS,
+                dirs: reviewerProfile?.dirs ?? settings.dirs,
+                reviewerName: reviewerProfile?.name,
+                guidance,
+                include: reviewerProfile?.include,
+                exclude: reviewerProfile?.exclude,
+                whenChanged: reviewerProfile?.whenChanged,
+                agentic: reviewerProfile?.agentic ?? true,
+                model:
+                  input.model ??
+                  reviewerProfile?.model ??
+                  settings.model ??
+                  settings.whip?.defaultModel ??
+                  settings.whip?.models[0] ??
+                  DEFAULT_MODEL,
+                reasoning:
+                  input.reasoning ??
+                  reviewerProfile?.reasoning ??
+                  settings.reasoning,
+                profile:
+                  reviewerProfile?.profile ?? settings.profile ?? "chill",
+                verify,
+                verifyHarness: resolved.verifyHarness,
+                verifyHarnessEnv: resolved.verifyHarnessEnv,
+                verifyModel:
+                  reviewerProfile?.verifyModel ?? settings.verifyModel,
+                verifyReasoning:
+                  reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
+                verifyCommand: input.verifyCommand,
+                pathInstructions: reviewerProfile?.pathInstructions,
+                precedentsText:
+                  reviewerProfile?.precedentsText ?? settings.precedentsText,
+                hotspots: reviewerProfile?.hotspots ?? settings.hotspots,
+                incidentMemoryText:
+                  reviewerProfile?.incidentMemoryText ??
+                  settings.incidentMemoryText,
+                ensembleModels: resolved.ensembleModels,
+                skills: reviewerProfile?.skills,
+                timezone: settings.timezone ?? "UTC",
+                maxTurns: reviewerProfile?.maxTurns ?? settings.maxTurns,
+                maxComments:
+                  reviewerProfile?.maxComments ?? settings.maxComments,
+                procedure: reviewerProfile?.procedure ?? settings.procedure,
+                promptCache:
+                  reviewerProfile?.promptCache ?? settings.promptCache,
+                cacheRetention:
+                  input.cacheRetention ??
+                  reviewerProfile?.cacheRetention ??
+                  settings.cacheRetention,
+                signal,
+                runCache,
+                logger,
+              };
+
+              if (deps.runLocalReview) {
+                const result = await deps.runLocalReview(localReq);
+                const concerns =
+                  (
+                    result as ReviewResult & {
+                      readonly concerns?: readonly Concern[];
+                    }
+                  ).concerns ?? [];
+                return {
+                  name: label,
+                  ok: true,
+                  empty: false,
+                  result,
+                  concerns,
+                };
+              }
+              const produced = await produceLocalReviewFn(localReq);
+              return {
+                name: label,
+                ok: true,
+                empty: Boolean(produced.empty),
+                produced,
+                concerns: produced.review.concerns,
+              };
+            } catch (err: unknown) {
+              return {
+                name: label,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          },
+          signal,
+        );
+
+        if (signal?.aborted) {
+          throw new Error("Review aborted");
         }
 
-        const findings: readonly Finding[] = [
-          ...result.inline,
-          ...result.overflow,
-        ];
-        const hasBlockerConcern = concerns.some(
+        const settled = rawSettled.filter(
+          (s): s is SettledMcpReviewer => s !== undefined,
+        );
+
+        const succeeded = settled.filter(
+          (s): s is Extract<SettledMcpReviewer, { ok: true }> => s.ok,
+        );
+        const firstSucceeded = succeeded[0];
+        if (!firstSucceeded) {
+          const firstFailure = settled.find(
+            (s): s is Extract<SettledMcpReviewer, { ok: false }> => !s.ok,
+          );
+          throw new Error(firstFailure?.error ?? "All reviewers failed.");
+        }
+
+        if (activeTargets.length === 1) {
+          const only = firstSucceeded;
+          const onlyResult = only.produced
+            ? reviewResultFromProduced(only.produced)
+            : (only.result as ReviewResult);
+          if (only.empty) {
+            return toolJsonResult({
+              findings: [],
+              concerns: [],
+              summary:
+                onlyResult.summary ||
+                "No changed files matched the review scope.",
+              filesReviewed: [],
+              verdict: "skipped",
+              counts: { blocker: 0, warning: 0, nit: 0, total: 0 },
+              offDiffNotes: onlyResult.dropped,
+              baseRef: diff.baseRef,
+              headSha: diff.headSha,
+              diagnostics: onlyResult.diagnostics,
+            });
+          }
+          const findings: readonly Finding[] = [
+            ...onlyResult.inline,
+            ...onlyResult.overflow,
+          ];
+          const hasBlockerConcern = only.concerns.some(
+            (c) => c.severity === "blocker",
+          );
+          const verdict =
+            onlyResult.requestedChanges || hasBlockerConcern
+              ? "request_changes"
+              : findings.length > 0 || only.concerns.length > 0
+                ? "comment"
+                : "approve";
+          return toolJsonResult({
+            findings,
+            concerns: only.concerns,
+            summary: onlyResult.summary,
+            filesReviewed,
+            verdict,
+            counts: summarizeFindingsCounts(findings, only.concerns),
+            offDiffNotes: onlyResult.dropped,
+            baseRef: diff.baseRef,
+            headSha: diff.headSha,
+            diagnostics: onlyResult.diagnostics,
+          });
+        }
+
+        const activeForDedup = succeeded.filter((s) => !s.empty);
+        const shouldDedup =
+          settings.crossReviewerDedup !== false && activeForDedup.length >= 2;
+        const deduped = shouldDedup
+          ? dedupeFindings(
+              activeForDedup.map((s): ReviewerFindings => ({
+                reviewer: s.name,
+                findings: s.produced
+                  ? [...s.produced.inline]
+                  : [...(s.result as ReviewResult).inline],
+              })),
+            )
+          : undefined;
+        const dedupedMap = new Map(deduped?.map((d) => [d.reviewer, d]) ?? []);
+
+        const mergedFindings: Array<Finding & { readonly reviewer: string }> =
+          [];
+        const mergedConcerns: Array<Concern & { readonly reviewer: string }> =
+          [];
+        const mergedOffDiffNotes: Note[] = [];
+        const summaryParts: string[] = [];
+        let anyRequestedChanges = false;
+        const reviewerEntries: Array<
+          | {
+              readonly name: string;
+              readonly ok: true;
+              readonly summary: string;
+              readonly inlineCount: number;
+              readonly overflowCount: number;
+              readonly droppedCount: number;
+              readonly requestedChanges: boolean;
+              readonly diagnostics: ReviewResult["diagnostics"];
+            }
+          | {
+              readonly name: string;
+              readonly ok: false;
+              readonly error: string;
+            }
+        > = [];
+
+        for (const item of settled) {
+          if (!item.ok) {
+            reviewerEntries.push(item);
+            summaryParts.push(`[${item.name}] Failed: ${item.error}`);
+            continue;
+          }
+          const d = dedupedMap.get(item.name);
+          let finalResult: ReviewResult;
+          if (item.produced) {
+            const inline = d ? d.inline : item.produced.inline;
+            const diagnostics = d
+              ? {
+                  ...item.produced.diagnostics,
+                  crossReviewerDropped: d.suppressed,
+                }
+              : item.produced.diagnostics;
+            finalResult = reviewResultFromProduced(
+              item.produced,
+              inline,
+              diagnostics,
+            );
+          } else {
+            const baseResult = item.result as ReviewResult;
+            const inline = d ? d.inline : baseResult.inline;
+            const diagnostics = d
+              ? {
+                  ...baseResult.diagnostics,
+                  crossReviewerDropped: d.suppressed,
+                }
+              : baseResult.diagnostics;
+            finalResult = {
+              ...baseResult,
+              inline,
+              inlineCount: inline.length,
+              requestedChanges:
+                inline.some((f) => f.severity === "blocker") ||
+                baseResult.overflow.some((f) => f.severity === "blocker") ||
+                item.concerns.some((c) => c.severity === "blocker"),
+              diagnostics,
+            };
+          }
+          if (finalResult.requestedChanges) anyRequestedChanges = true;
+          if (finalResult.summary.trim()) {
+            summaryParts.push(`[${item.name}] ${finalResult.summary.trim()}`);
+          }
+          reviewerEntries.push({
+            name: item.name,
+            ok: true,
+            summary: finalResult.summary,
+            inlineCount: finalResult.inlineCount,
+            overflowCount: finalResult.overflow.length,
+            droppedCount: finalResult.droppedCount,
+            requestedChanges: finalResult.requestedChanges,
+            diagnostics: finalResult.diagnostics,
+          });
+          for (const f of finalResult.inline) {
+            mergedFindings.push({ ...f, reviewer: item.name });
+          }
+          for (const f of finalResult.overflow) {
+            mergedFindings.push({ ...f, reviewer: item.name });
+          }
+          for (const c of item.concerns) {
+            mergedConcerns.push({ ...c, reviewer: item.name });
+          }
+          for (const n of finalResult.dropped) {
+            mergedOffDiffNotes.push(n);
+          }
+        }
+
+        const failedCount = settled.length - succeeded.length;
+        const hasBlockerConcern = mergedConcerns.some(
           (c) => c.severity === "blocker",
         );
         const verdict =
-          result.requestedChanges || hasBlockerConcern
+          anyRequestedChanges || hasBlockerConcern
             ? "request_changes"
-            : findings.length > 0 || concerns.length > 0
-              ? "comment"
-              : "approve";
+            : failedCount > 0
+              ? "incomplete"
+              : mergedFindings.length > 0 || mergedConcerns.length > 0
+                ? "comment"
+                : "approve";
 
         return toolJsonResult({
-          findings,
-          concerns,
-          summary: result.summary,
+          findings: mergedFindings,
+          concerns: mergedConcerns,
+          summary: summaryParts.join("\n\n"),
           filesReviewed,
           verdict,
-          counts: summarizeFindingsCounts(findings, concerns),
-          offDiffNotes: result.dropped,
+          counts: summarizeFindingsCounts(mergedFindings, mergedConcerns),
+          offDiffNotes: mergedOffDiffNotes,
+          reviewers: reviewerEntries,
           baseRef: diff.baseRef,
           headSha: diff.headSha,
-          diagnostics: result.diagnostics,
         });
       }),
   );

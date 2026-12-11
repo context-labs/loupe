@@ -74,7 +74,7 @@ Key flags (defaults in parens): `--harness` (whip), `--model` (flag/input -> con
 `--prompt-file <path>` (custom guidance), `--dir` (subdir scope), `--ensemble`
 (multi-model majority), `--timezone`, `--max-turns` (agentic loop cap),
 `--max-comments` (inline comment cap; extras ranked into the summary),
-`--no-verify`, `--no-agentic`,
+`--cache-retention none|short|long`, `--no-verify`, `--no-agentic`,
 `--providers env,dotenv,infisical`, `--dry-run`.
 
 Use `--dry-run` (with `LOG_LEVEL=debug` to see raw harness output) to compute and
@@ -192,7 +192,8 @@ grounded in the diff and thread context), and `@loupe help`. Inputs mirror
 the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
 `prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `full`, `max-turns`,
-`verify-command`, `max-comments`, `prompt-cache`, `prior-comments`,
+`verify-command`, `verify-command-globs`, `max-comments`, `prompt-cache`,
+`cache-retention`, `prior-comments`,
 `cross-reviewer-dedup`, `streaming-publication`, `convention-paths`,
 `credential-providers`, `github-token`.
 

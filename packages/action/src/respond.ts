@@ -39,6 +39,7 @@ import {
   postIssueComment,
   removeDiffFile,
   replyToReviewComment,
+  resolveEffectiveCacheRetention,
   resolveReviewThread,
   updateIssueComment,
   updateReviewComment,
@@ -1614,6 +1615,10 @@ async function runFix(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/fix`
           : undefined,
+      cacheRetention: resolveEffectiveCacheRetention(
+        config.promptCache,
+        config.cacheRetention,
+      ),
       trace: usage.trace,
       onResolvedModel: (m) => {
         resolvedModel = m;
@@ -1690,6 +1695,10 @@ async function runFix(
             config.promptCache !== false
               ? `loupe/${config.owner}/${config.repo}/fix`
               : undefined,
+          cacheRetention: resolveEffectiveCacheRetention(
+            config.promptCache,
+            config.cacheRetention,
+          ),
           trace: usage.trace,
           onResolvedModel: (m) => {
             resolvedModel = m;
@@ -2779,6 +2788,10 @@ export async function handleComment(
         config.promptCache !== false
           ? `loupe/${config.owner}/${config.repo}/chat`
           : undefined,
+      cacheRetention: resolveEffectiveCacheRetention(
+        config.promptCache,
+        config.cacheRetention,
+      ),
       trace: usage.trace,
       onResolvedModel: (m) => {
         resolvedModel = m;

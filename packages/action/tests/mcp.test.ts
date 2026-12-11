@@ -14,6 +14,7 @@ import type {
   HarvestedPrSummary,
   LocalDiffContext,
   LoupeThread,
+  ProducedReview,
   ReviewResult,
 } from "@loupe/core";
 import type { Harness } from "@loupe/harness";
@@ -1095,5 +1096,723 @@ describe("runLoupeMcpStdio", () => {
     expect(optInPayload.threads[0].replies[0].contentTrust).toBe(
       "untrusted_external_comment",
     );
+  });
+
+  it("auto-discovers .loupe/config.json, runs matching multi-reviewers with dedup, and forwards cacheRetention", async () => {
+    const workdir = makeTempDir("loupe-mcp-multi-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        cacheRetention: "short",
+        reviewers: [
+          {
+            name: "bugs",
+            prompt: "Find runtime bugs.",
+            include: ["src/**"],
+            cacheRetention: "long",
+          },
+          {
+            name: "security",
+            prompt: "Audit auth.",
+            whenChanged: ["src/auth/**"],
+          },
+          {
+            name: "sql",
+            prompt: "Audit SQL migrations.",
+            include: ["migrations/**"],
+            harness: "claude",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Update auth",
+      description: "",
+      files: [{ path: "src/auth/login.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/auth/login.ts"]),
+    };
+    const collectLocalDiff = vi.fn().mockReturnValue(fakeDiff);
+    const resolveHarness = vi
+      .fn()
+      .mockImplementation(async ({ harnessName }: { harnessName: string }) => ({
+        harness: { ...makeFakeHarness(), name: harnessName },
+        harnessEnv: {},
+      }));
+    const runLocalReview = vi.fn().mockImplementation(async (req) => {
+      if (req.reviewerName === "bugs") {
+        return makeCleanReviewResult({
+          inlineCount: 2,
+          requestedChanges: true,
+          summary: "Found auth token issue and null bug.",
+          inline: [
+            {
+              path: "src/auth/login.ts",
+              line: 10,
+              severity: "blocker",
+              title: "Signature check skipped",
+              body: "Token signature is not verified before trusting payload claims.",
+            },
+            {
+              path: "src/auth/login.ts",
+              line: 25,
+              severity: "warning",
+              title: "Unchecked null",
+              body: "session.user can be undefined here.",
+            },
+          ],
+        });
+      }
+      return makeCleanReviewResult({
+        inlineCount: 1,
+        requestedChanges: true,
+        summary: "Found auth token issue.",
+        inline: [
+          {
+            path: "src/auth/login.ts",
+            line: 10,
+            severity: "blocker",
+            title: "Signature check skipped",
+            body: "Token signature is not verified before trusting payload claims.",
+          },
+        ],
+      });
+    });
+
+    const client = await connectClient({
+      collectLocalDiff,
+      resolveHarness,
+      runLocalReview,
+    });
+
+    // Omitting reviewer runs both matching reviewers ("bugs" and "security"),
+    // skips non-matching "sql" without resolving its "claude" harness, and dedupes
+    // the duplicate line-10 finding.
+    const multiRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(multiRes.isError).toBe(false);
+    expect(runLocalReview).toHaveBeenCalledTimes(2);
+    const calledReviewers = runLocalReview.mock.calls.map(
+      (c) => c[0].reviewerName,
+    );
+    expect(calledReviewers).toEqual(["bugs", "security"]);
+    expect(runLocalReview.mock.calls[0]?.[0].cacheRetention).toBe("long");
+    expect(runLocalReview.mock.calls[1]?.[0].cacheRetention).toBe("short");
+    // "sql" did not match so "claude" was never resolved.
+    expect(resolveHarness).toHaveBeenCalledTimes(1);
+
+    const payload = JSON.parse(textContent(multiRes));
+    expect(payload.verdict).toBe("request_changes");
+    expect(payload.findings).toHaveLength(2);
+    expect(payload.counts).toEqual({
+      blocker: 1,
+      warning: 1,
+      nit: 0,
+      total: 2,
+    });
+    expect(payload.reviewers).toHaveLength(2);
+    expect(payload.reviewers.map((r: { name: string }) => r.name)).toEqual([
+      "bugs",
+      "security",
+    ]);
+
+    // Explicit input.reviewer runs only that reviewer and input.cacheRetention overrides config.
+    runLocalReview.mockClear();
+    const singleRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir, reviewer: "security", cacheRetention: "none" },
+    });
+    expect(singleRes.isError).toBe(false);
+    expect(runLocalReview).toHaveBeenCalledTimes(1);
+    expect(runLocalReview.mock.calls[0]?.[0].reviewerName).toBe("security");
+    expect(runLocalReview.mock.calls[0]?.[0].cacheRetention).toBe("none");
+
+    // Non-matching changed files short-circuit cleanly with 0 reviewer calls.
+    runLocalReview.mockClear();
+    collectLocalDiff.mockReturnValueOnce({
+      ...fakeDiff,
+      files: [{ path: "README.md", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["README.md"]),
+    });
+    const noMatchRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(noMatchRes.isError).toBe(false);
+    expect(runLocalReview).not.toHaveBeenCalled();
+    const noMatchPayload = JSON.parse(textContent(noMatchRes));
+    expect(noMatchPayload.verdict).toBe("skipped");
+    expect(noMatchPayload.filesReviewed).toEqual([]);
+    expect(noMatchPayload.reviewers).toEqual([]);
+  });
+
+  it("preserves surviving reviewer findings on partial failure and never emits approve", async () => {
+    const workdir = makeTempDir("loupe-mcp-partial-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        reviewers: [
+          { name: "bugs", prompt: "Find bugs." },
+          { name: "security", prompt: "Audit security." },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Fix",
+      description: "",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/app.ts"]),
+    };
+
+    // Case 1: survivor has a warning + peer fails -> verdict is "incomplete" (never "approve").
+    const runWithWarning = vi.fn().mockImplementation(async (req) => {
+      if (req.reviewerName === "security") {
+        throw new Error("provider 503");
+      }
+      return makeCleanReviewResult({
+        inlineCount: 1,
+        summary: "One warning.",
+        inline: [
+          {
+            path: "src/app.ts",
+            line: 1,
+            severity: "warning",
+            body: "Check return value.",
+          },
+        ],
+      });
+    });
+
+    const client1 = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview: runWithWarning,
+    });
+
+    const res1 = await client1.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(res1.isError).toBe(false);
+    const payload1 = JSON.parse(textContent(res1));
+    expect(payload1.verdict).toBe("incomplete");
+    expect(payload1.findings).toHaveLength(1);
+    expect(payload1.reviewers).toEqual([
+      expect.objectContaining({ name: "bugs", ok: true }),
+      { name: "security", ok: false, error: "provider 503" },
+    ]);
+
+    // Case 2: clean survivor (0 findings) + failed peer -> STILL "incomplete", NEVER "approve".
+    const runCleanSurvivor = vi.fn().mockImplementation(async (req) => {
+      if (req.reviewerName === "security") {
+        throw new Error("timeout");
+      }
+      return makeCleanReviewResult({ summary: "No issues found." });
+    });
+    const client2 = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview: runCleanSurvivor,
+    });
+    const res2 = await client2.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(res2.isError).toBe(false);
+    const payload2 = JSON.parse(textContent(res2));
+    expect(payload2.verdict).toBe("incomplete");
+    expect(payload2.findings).toEqual([]);
+
+    // Case 3: blocker survivor + failed peer -> preserves "request_changes".
+    const runBlockerSurvivor = vi.fn().mockImplementation(async (req) => {
+      if (req.reviewerName === "security") {
+        throw new Error("timeout");
+      }
+      return makeCleanReviewResult({
+        inlineCount: 1,
+        requestedChanges: true,
+        summary: "Critical bug.",
+        inline: [
+          {
+            path: "src/app.ts",
+            line: 1,
+            severity: "blocker",
+            body: "Null pointer crash.",
+          },
+        ],
+      });
+    });
+    const client3 = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview: runBlockerSurvivor,
+    });
+    const res3 = await client3.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(res3.isError).toBe(false);
+    expect(JSON.parse(textContent(res3)).verdict).toBe("request_changes");
+  });
+
+  it("caps maxComments once after dedup without dropping overflow (dedup enabled and disabled)", async () => {
+    for (const crossReviewerDedup of [true, false]) {
+      const workdir = makeTempDir(
+        `loupe-mcp-cap-${String(crossReviewerDedup)}-`,
+      );
+      mkdirSync(join(workdir, ".loupe"), { recursive: true });
+      writeFileSync(
+        join(workdir, ".loupe", "config.json"),
+        JSON.stringify({
+          crossReviewerDedup,
+          reviewers: [
+            { name: "bugs", prompt: "Find bugs.", maxComments: 1 },
+            { name: "style", prompt: "Check style.", maxComments: 5 },
+          ],
+        }),
+        "utf8",
+      );
+      const fakeDiff: LocalDiffContext = {
+        baseRef: "main",
+        headSha: "abcdef1234567890",
+        title: "Refactor",
+        description: "",
+        files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+        headPaths: new Set(["src/app.ts"]),
+      };
+
+      const produceLocalReview = vi
+        .fn()
+        .mockImplementation(async (req): Promise<ProducedReview> => {
+          const isBugs = req.reviewerName === "bugs";
+          const findings = isBugs
+            ? [
+                {
+                  path: "src/app.ts",
+                  line: 5,
+                  severity: "warning" as const,
+                  title: "First warning",
+                  body: "First distinct warning on line 5.",
+                },
+                {
+                  path: "src/app.ts",
+                  line: 20,
+                  severity: "warning" as const,
+                  title: "Second warning",
+                  body: "Second distinct warning on line 20.",
+                },
+              ]
+            : [
+                {
+                  path: "src/app.ts",
+                  line: 40,
+                  severity: "nit" as const,
+                  title: "Naming nit",
+                  body: "Prefer clearer identifier on line 40.",
+                },
+              ];
+          return {
+            review: {
+              summary: isBugs ? "Two warnings." : "One nit.",
+              findings,
+              concerns: [],
+              highlights: [],
+            },
+            inline: findings,
+            dropped: [],
+            commentCap: req.maxComments ?? 10,
+            diagnostics: {
+              model: "test-model",
+              harness: "fake",
+              profile: "chill",
+              verified: false,
+              rawFindings: findings.length,
+              verifiedDropped: 0,
+              filteredByProfile: 0,
+              offDiffDropped: 0,
+              cappedDropped: 0,
+              crossReviewerDropped: 0,
+              reconciledDropped: 0,
+            },
+          } as unknown as ProducedReview;
+        });
+
+      const client = await connectClient({
+        collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+        resolveHarness: vi.fn().mockResolvedValue({
+          harness: makeFakeHarness(),
+          harnessEnv: {},
+        }),
+        produceLocalReview,
+      });
+
+      const res = await client.callTool({
+        name: "loupe_review_local",
+        arguments: { workdir },
+      });
+      expect(res.isError).toBe(false);
+      const payload = JSON.parse(textContent(res));
+      const bugsEntry = payload.reviewers.find(
+        (r: { name: string }) => r.name === "bugs",
+      );
+      expect(bugsEntry).toMatchObject({
+        name: "bugs",
+        ok: true,
+        inlineCount: 1,
+        overflowCount: 1,
+      });
+      // Both inline and overflow findings are preserved in merged findings.
+      expect(payload.findings).toHaveLength(3);
+      expect(payload.counts).toEqual({
+        blocker: 0,
+        warning: 2,
+        nit: 1,
+        total: 3,
+      });
+    }
+  });
+
+  it("loads reviewer promptFiles lazily after scope matching so missing unused prompts never break reviews", async () => {
+    const workdir = makeTempDir("loupe-mcp-lazy-prompt-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "bugs.md"),
+      "Focus on runtime correctness.",
+      "utf8",
+    );
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        reviewers: [
+          {
+            name: "bugs",
+            promptFile: "bugs.md",
+            include: ["src/**"],
+          },
+          {
+            name: "sql",
+            promptFile: "does-not-exist.md",
+            include: ["migrations/**"],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "App fix",
+      description: "",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/app.ts"]),
+    };
+    const runLocalReview = vi
+      .fn()
+      .mockResolvedValue(makeCleanReviewResult({ summary: "Looks good." }));
+
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(res.isError).toBe(false);
+    expect(runLocalReview).toHaveBeenCalledTimes(1);
+    expect(runLocalReview.mock.calls[0]?.[0].reviewerName).toBe("bugs");
+    expect(runLocalReview.mock.calls[0]?.[0].guidance).toBe(
+      "Focus on runtime correctness.",
+    );
+
+    // If a matching reviewer has a missing promptFile alongside a valid matching
+    // reviewer, the missing prompt fails inside its per-reviewer boundary.
+    runLocalReview.mockClear();
+    const resBoth = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(resBoth.isError).toBe(false);
+
+    const clientBoth = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue({
+        ...fakeDiff,
+        files: [
+          { path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" },
+          { path: "migrations/001.sql", patch: "@@ -1 +1 @@\n-a\n+b" },
+        ],
+        headPaths: new Set(["src/app.ts", "migrations/001.sql"]),
+      }),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview,
+    });
+    const partialRes = await clientBoth.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(partialRes.isError).toBe(false);
+    const partialPayload = JSON.parse(textContent(partialRes));
+    expect(partialPayload.verdict).toBe("incomplete");
+    expect(partialPayload.reviewers).toEqual([
+      expect.objectContaining({ name: "bugs", ok: true }),
+      expect.objectContaining({ name: "sql", ok: false }),
+    ]);
+  });
+
+  it("propagates MCP abort signal to stop queued reviewers and notify active runs", async () => {
+    const workdir = makeTempDir("loupe-mcp-abort-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        reviewers: [
+          { name: "r1", prompt: "p1" },
+          { name: "r2", prompt: "p2" },
+          { name: "r3", prompt: "p3" },
+          { name: "r4", prompt: "p4" },
+          { name: "r5", prompt: "p5" },
+          { name: "r6", prompt: "p6" },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Big change",
+      description: "",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/app.ts"]),
+    };
+
+    const startedReviewers: string[] = [];
+    const observedSignals: Array<AbortSignal | undefined> = [];
+    let releaseStarted!: () => void;
+    const firstBatchStarted = new Promise<void>((res) => {
+      releaseStarted = res;
+    });
+
+    const runLocalReview = vi.fn().mockImplementation(
+      (req) =>
+        new Promise<ReviewResult>((resolveRun, rejectRun) => {
+          startedReviewers.push(String(req.reviewerName));
+          observedSignals.push(req.signal);
+          if (startedReviewers.length === 4) {
+            releaseStarted();
+          }
+          const onAbort = (): void => rejectRun(new Error("aborted"));
+          if (req.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          req.signal?.addEventListener("abort", onAbort, { once: true });
+          // Safety fallback so test never hangs.
+          setTimeout(() => resolveRun(makeCleanReviewResult()), 5_000).unref();
+        }),
+    );
+
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview,
+    });
+
+    const ac = new AbortController();
+    const callPromise = client.callTool(
+      {
+        name: "loupe_review_local",
+        arguments: { workdir },
+      },
+      undefined,
+      { signal: ac.signal },
+    );
+
+    await firstBatchStarted;
+    ac.abort(new Error("client cancelled"));
+
+    await expect(callPromise).rejects.toThrow();
+    // Allow microtasks/abort callbacks to settle.
+    await new Promise((r) => setTimeout(r, 20));
+    // Queued reviewers r5 and r6 must NEVER have been claimed.
+    expect(startedReviewers).toHaveLength(4);
+    expect(startedReviewers).not.toContain("r5");
+    expect(startedReviewers).not.toContain("r6");
+    expect(observedSignals.every((s) => s?.aborted === true)).toBe(true);
+  });
+
+  it("overrides per-leg ensemble cacheRetention when input.cacheRetention is explicitly provided", async () => {
+    const workdir = makeTempDir("loupe-mcp-ret-override-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        cacheRetention: "long",
+        reviewers: [
+          {
+            name: "bugs",
+            prompt: "Find bugs.",
+            cacheRetention: "long",
+            ensemble: [
+              "openai/gpt-5.4",
+              { model: "anthropic/claude-opus-4-6", cacheRetention: "long" },
+            ],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Fix",
+      description: "",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/app.ts"]),
+    };
+    const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir, cacheRetention: "none" },
+    });
+    expect(res.isError).toBe(false);
+    const req = runLocalReview.mock.calls[0]?.[0];
+    expect(req.cacheRetention).toBe("none");
+    expect(req.ensembleModels).toEqual([
+      { model: "openai/gpt-5.4", cacheRetention: "none" },
+      { model: "anthropic/claude-opus-4-6", cacheRetention: "none" },
+    ]);
+  });
+
+  it("returns skipped with empty filesReviewed when a named reviewer does not match diff scope (and skips reading its promptFile)", async () => {
+    const workdir = makeTempDir("loupe-mcp-named-out-of-scope-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        reviewers: [
+          {
+            name: "sql",
+            promptFile: "missing-sql-prompt.md",
+            include: ["migrations/**"],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "App tweak",
+      description: "",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/app.ts"]),
+    };
+    const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      runLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir, reviewer: "sql" },
+    });
+    expect(res.isError).toBe(false);
+    expect(runLocalReview).not.toHaveBeenCalled();
+    const payload = JSON.parse(textContent(res));
+    expect(payload.verdict).toBe("skipped");
+    expect(payload.filesReviewed).toEqual([]);
+    expect(payload.reviewers).toEqual([]);
+    expect(payload.summary).toContain('Reviewer "sql"');
+  });
+
+  it("returns skipped with empty filesReviewed when a single-reviewer produceLocalReview returns empty on a non-empty diff", async () => {
+    const workdir = makeTempDir("loupe-mcp-single-empty-");
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Docs tweak",
+      description: "",
+      files: [{ path: "README.md", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["README.md"]),
+    };
+    const produceLocalReview = vi.fn().mockResolvedValue({
+      empty: true,
+      review: {
+        summary: "No files in scope.",
+        findings: [],
+        concerns: [],
+      },
+      inline: [],
+      overflow: [],
+      dropped: [],
+      requestedChanges: false,
+      diagnostics: {
+        mode: "agentic",
+        verify: "skipped",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+      },
+    });
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      produceLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(res.isError).toBe(false);
+    const payload = JSON.parse(textContent(res));
+    expect(payload.verdict).toBe("skipped");
+    expect(payload.filesReviewed).toEqual([]);
   });
 });

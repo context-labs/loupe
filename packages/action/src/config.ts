@@ -7,6 +7,7 @@ import {
   type HarnessName,
   type PriorComments,
   type Profile,
+  type PromptCacheRetention,
   type ReasoningEffort,
 } from "@loupe/core";
 import {
@@ -95,6 +96,7 @@ const envSchema = z.object({
   LOUPE_PROMPT_CACHE: optionalInput
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
+  LOUPE_CACHE_RETENTION: optionalInput,
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -119,6 +121,7 @@ const HARNESSES = ["whip", "pi", "claude", "codex"] as const;
 const REASONING = ["low", "medium", "high"] as const;
 const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
+const CACHE_RETENTIONS = ["none", "short", "long"] as const;
 
 function asHarnessName(v: string | undefined): HarnessName | undefined {
   if (v === undefined) return undefined;
@@ -150,6 +153,18 @@ function asProfile(v: string | undefined): Profile | undefined {
   throw new Error(`Invalid profile "${v}". Use: ${PROFILES.join(", ")}`);
 }
 
+function asCacheRetention(
+  v: string | undefined,
+): PromptCacheRetention | undefined {
+  if (v === undefined) return undefined;
+  if ((CACHE_RETENTIONS as readonly string[]).includes(v)) {
+    return v as PromptCacheRetention;
+  }
+  throw new Error(
+    `Invalid cache-retention "${v}". Use: ${CACHE_RETENTIONS.join(", ")}`,
+  );
+}
+
 export type ExplicitConfigInputs = {
   readonly harnessName?: string;
   readonly dirs?: readonly string[];
@@ -164,6 +179,7 @@ export type ExplicitConfigInputs = {
   readonly maxComments?: number;
   readonly priorComments?: PriorComments;
   readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
 };
 
 export type Config = {
@@ -212,6 +228,10 @@ export type Config = {
   readonly streamingPublication?: boolean;
   /** Input -> file -> builtin true. false skips the prompt-cache key. */
   readonly promptCache?: boolean;
+  /** Prompt cache retention policy ("none" | "short" | "long"). */
+  readonly cacheRetention?: PromptCacheRetention;
+  /** Explicit Action input / LOUPE_CACHE_RETENTION override (wins over per-reviewer and per-leg config). */
+  readonly cacheRetentionOverride?: PromptCacheRetention;
   /** Explicit LOUPE_* overrides that outrank per-reviewer .loupe.json settings. */
   readonly explicitInputs?: ExplicitConfigInputs;
   /** Optional top-level precedents file path relative to `configPath`. */
@@ -319,6 +339,7 @@ export function loadConfig(
   const explicitMaxComments = asMaxComments(env.LOUPE_MAX_COMMENTS);
   const explicitPriorComments = asPriorComments(env.LOUPE_PRIOR_COMMENTS);
   const explicitPromptCache = env.LOUPE_PROMPT_CACHE;
+  const explicitCacheRetention = asCacheRetention(env.LOUPE_CACHE_RETENTION);
   const explicitInputs: ExplicitConfigInputs = {
     ...(explicitHarnessName !== undefined
       ? { harnessName: explicitHarnessName }
@@ -350,6 +371,9 @@ export function loadConfig(
       : {}),
     ...(explicitPromptCache !== undefined
       ? { promptCache: explicitPromptCache }
+      : {}),
+    ...(explicitCacheRetention !== undefined
+      ? { cacheRetention: explicitCacheRetention }
       : {}),
   };
 
@@ -408,6 +432,8 @@ export function loadConfig(
     streamingPublication:
       env.LOUPE_STREAMING_PUBLICATION ?? file.streamingPublication ?? false,
     promptCache: explicitPromptCache ?? file.promptCache,
+    cacheRetention: explicitCacheRetention ?? file.cacheRetention,
+    cacheRetentionOverride: explicitCacheRetention,
     explicitInputs,
     precedentsFile: file.precedentsFile,
     precedentsText: file.precedentsText,
