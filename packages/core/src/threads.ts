@@ -399,18 +399,12 @@ export async function listLoupeThreadsWithMeta(
       }
 
       const rawReplies = allComments.slice(1).filter((c) => Boolean(c));
-      const commentsTruncated =
-        Boolean(commentAfter) || rawReplies.length > MAX_REPLIES_PER_THREAD;
+      let keptTruncated = false;
       const replies: LoupeThreadReply[] = [];
       for (const comment of rawReplies) {
         if (!comment) continue;
-        if (replies.length >= MAX_REPLIES_PER_THREAD) break;
         const trimmed = comment.body.trim();
         if (!trimmed) continue;
-        const body =
-          trimmed.length > MAX_REPLY_BODY_CHARS
-            ? `${trimmed.slice(0, MAX_REPLY_BODY_CHARS - REPLY_TRUNCATION_SUFFIX.length)}${REPLY_TRUNCATION_SUFFIX}`
-            : trimmed;
         const rawLogin = comment.author?.login?.trim();
         const replyIsBot =
           comment.author?.__typename === "Bot" ||
@@ -426,6 +420,14 @@ export async function listLoupeThreadsWithMeta(
             continue;
           }
         }
+        if (replies.length >= MAX_REPLIES_PER_THREAD) {
+          keptTruncated = true;
+          break;
+        }
+        const body =
+          trimmed.length > MAX_REPLY_BODY_CHARS
+            ? `${trimmed.slice(0, MAX_REPLY_BODY_CHARS - REPLY_TRUNCATION_SUFFIX.length)}${REPLY_TRUNCATION_SUFFIX}`
+            : trimmed;
         replies.push({
           ...(typeof comment.databaseId === "number"
             ? { id: comment.databaseId }
@@ -441,6 +443,7 @@ export async function listLoupeThreadsWithMeta(
           ...(comment.createdAt ? { createdAt: comment.createdAt } : {}),
         });
       }
+      const commentsTruncated = Boolean(commentAfter) || keptTruncated;
 
       const fingerprint = parseFindingFingerprint(root.body);
       const resolvedByLogin = thread.resolvedBy?.login ?? undefined;

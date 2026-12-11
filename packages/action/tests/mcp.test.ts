@@ -663,6 +663,86 @@ describe("createLoupeMcpServer tools/call", () => {
     expect(thread.replies[1].authorAssociation).toBe("UNKNOWN");
   });
 
+  it("preserves resolvedBy and commentsTruncated metadata and accepts deprecated includeReplies alias", async () => {
+    const fakeOctokit = {} as Octokit;
+    const threads: LoupeThread[] = [
+      {
+        threadId: "PRRT_100",
+        rootCommentId: 600,
+        reviewer: "code",
+        severity: "warning",
+        title: "Check timeout",
+        body: "Use AbortController.",
+        path: "src/net.ts",
+        line: 22,
+        isResolved: true,
+        resolvedBy: "alice",
+        isOutdated: false,
+        commentsTruncated: true,
+        url: "https://github.com/acme/app/pull/10#discussion_r600",
+        sha: "1234567",
+        replies: [
+          {
+            id: 601,
+            author: "alice",
+            authorAssociation: "MEMBER",
+            body: "Done.",
+          },
+        ],
+      },
+    ];
+    const listLoupeThreads = vi.fn().mockResolvedValue(threads);
+    const client = await connectClient({
+      resolveToken: () => "ghp_test",
+      makeOctokit: () => fakeOctokit,
+      listLoupeThreads,
+    });
+
+    // Legacy includeReplies=false must be accepted (no strict-schema error) and stay metadata-only.
+    const legacyFalse = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: { pr: "acme/app#10", includeReplies: false },
+    });
+    expect(legacyFalse.isError).toBe(false);
+    const legacyFalsePayload = JSON.parse(textContent(legacyFalse));
+    expect(legacyFalsePayload.includesUntrustedContent).toBe(false);
+    expect(legacyFalsePayload.threads[0]).toMatchObject({
+      threadId: "PRRT_100",
+      isResolved: true,
+      resolvedBy: "alice",
+      commentsTruncated: true,
+    });
+    expect(legacyFalsePayload.threads[0].body).toBeUndefined();
+
+    // Legacy includeReplies=true maps to fenced untrusted content when includeUntrustedContent is omitted.
+    const legacyTrue = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: { pr: "acme/app#10", includeReplies: true },
+    });
+    expect(legacyTrue.isError).toBe(false);
+    const legacyTruePayload = JSON.parse(textContent(legacyTrue));
+    expect(legacyTruePayload.includesUntrustedContent).toBe(true);
+    expect(legacyTruePayload.threads[0].resolvedBy).toBe("alice");
+    expect(legacyTruePayload.threads[0].commentsTruncated).toBe(true);
+    expect(legacyTruePayload.threads[0].body).toContain(
+      "<untrusted-github-comment>",
+    );
+
+    // Explicit includeUntrustedContent=false overrides includeReplies=true.
+    const explicitFalse = await client.callTool({
+      name: "loupe_list_threads",
+      arguments: {
+        pr: "acme/app#10",
+        includeUntrustedContent: false,
+        includeReplies: true,
+      },
+    });
+    expect(explicitFalse.isError).toBe(false);
+    expect(
+      JSON.parse(textContent(explicitFalse)).includesUntrustedContent,
+    ).toBe(false);
+  });
+
   it("runs loupe_scorecard and returns scorecard JSON plus summary Markdown", async () => {
     const fakeOctokit = {} as Octokit;
     const prs: HarvestedPrSummary[] = [

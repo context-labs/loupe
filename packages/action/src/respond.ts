@@ -2233,15 +2233,28 @@ export async function resolveInlineThreadContext(
         const rootMarker = parseFindingMarker(trimmedRoot);
         let isVerifiedLoupeRoot = false;
         if (rootMarker && rootComment.user?.login) {
-          let selfLogin = "github-actions[bot]";
           if (typeof octokit.users?.getAuthenticated === "function") {
             try {
-              selfLogin = await getSelfLogin(octokit);
-            } catch {
-              selfLogin = "github-actions[bot]";
+              const selfLogin = await getSelfLogin(octokit);
+              isVerifiedLoupeRoot = isSameActor(
+                rootComment.user.login,
+                selfLogin,
+              );
+            } catch (err) {
+              logger.debug(
+                "Failed to verify authenticated login for REST thread root; falling back to maintainer authorization",
+                {
+                  commentId: rootComment.id,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
             }
+          } else {
+            isVerifiedLoupeRoot = isSameActor(
+              rootComment.user.login,
+              "github-actions[bot]",
+            );
           }
-          isVerifiedLoupeRoot = isSameActor(rootComment.user.login, selfLogin);
         }
         if (isVerifiedLoupeRoot && rootMarker) {
           const parsed = parseLoupeThreadComment(trimmedRoot);

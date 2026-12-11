@@ -388,9 +388,14 @@ const listThreadsInputSchema = z
     includeUntrustedContent: z
       .boolean()
       .optional()
-      .default(false)
       .describe(
         "Opt in to include untrusted GitHub thread title, body, and reply text wrapped in explicit untrusted-data fences (default false; metadata only).",
+      ),
+    includeReplies: z
+      .boolean()
+      .optional()
+      .describe(
+        "Deprecated alias for includeUntrustedContent. When true and includeUntrustedContent is omitted, opts in to fenced untrusted title, body, and reply text.",
       ),
   })
   .strict();
@@ -477,7 +482,11 @@ function toSafeThreadMetadata(t: LoupeThread) {
     path: t.path,
     line: t.line,
     isResolved: t.isResolved,
+    ...(t.resolvedBy !== undefined ? { resolvedBy: t.resolvedBy } : {}),
     isOutdated: t.isOutdated,
+    ...(t.commentsTruncated !== undefined
+      ? { commentsTruncated: t.commentsTruncated }
+      : {}),
     url: t.url,
     sha: t.sha,
     ...(t.fingerprint !== undefined ? { fingerprint: t.fingerprint } : {}),
@@ -1087,7 +1096,8 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
             reviewer: input.reviewer,
           },
         );
-        const includeUntrustedContent = input.includeUntrustedContent === true;
+        const includeUntrustedContent =
+          input.includeUntrustedContent ?? input.includeReplies ?? false;
 
         return toolJsonResult({
           pr: `${owner}/${repo}#${pullNumber}`,

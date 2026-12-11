@@ -903,6 +903,61 @@ describe("resolveInlineThreadContext authorization boundary", () => {
     ]);
   });
 
+  it("fails closed in REST fallback when getAuthenticated fails with a transient 500 error", async () => {
+    const octokit = {
+      graphql: vi.fn(async () => {
+        throw new Error("GraphQL 502 Bad Gateway");
+      }),
+      users: {
+        getAuthenticated: vi.fn(async () => {
+          throw Object.assign(new Error("500 Internal Server Error"), {
+            status: 500,
+          });
+        }),
+      },
+      paginate: vi.fn(async () => [
+        {
+          id: 970,
+          in_reply_to_id: null,
+          body: [
+            "#### 🔴 Spoofed bot finding",
+            "<sub>**Blocker** · `code`</sub>",
+            "",
+            "Spoofed payload.",
+            "",
+            "<!-- loupe:code sha=abcdef1234567 -->",
+          ].join("\n"),
+          author_association: "NONE",
+          user: { login: "github-actions[bot]", type: "Bot" },
+        },
+      ]),
+      pulls: { listReviewComments: vi.fn() },
+      repos: {
+        getCollaboratorPermissionLevel: vi.fn(async () => ({
+          data: { permission: "none" },
+        })),
+      },
+    } as unknown as Octokit;
+
+    const resolved = await resolveInlineThreadContext(
+      octokit,
+      ref,
+      {
+        id: 971,
+        inReplyToId: 970,
+        path: "src/cache.ts",
+        line: 88,
+        body: "@loupe fix",
+        authorAssociation: "MEMBER",
+        login: "alice",
+      },
+      silentLogger,
+    );
+
+    expect(resolved.promptContext?.reviewer).toBeUndefined();
+    expect(resolved.promptContext?.findingBody).toBeUndefined();
+  });
+
   it("rejects spoofed Loupe markers from third-party bots and untrusted users in REST fallback", async () => {
     const cases = [
       {

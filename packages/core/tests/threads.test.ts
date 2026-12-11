@@ -1048,4 +1048,56 @@ describe("stable code-context fingerprint (loupe:fp)", () => {
     expect(res.threads).toHaveLength(1);
     expect(res.threads[0]?.resolvedBy).toBe("alice");
   });
+
+  it("does not mark commentsTruncated when trustedAssociationsOnly drops spam above 50 replies", async () => {
+    const spamReplies = Array.from({ length: 55 }, (_, i) => ({
+      databaseId: 1000 + i,
+      body: `spam ${i}`,
+      url: `https://github.com/context-labs/loupe/pull/42#discussion_r${1000 + i}`,
+      author: { __typename: "User", login: `spammer-${i}` },
+      authorAssociation: "NONE",
+      replyTo: { id: "C_1" },
+    }));
+    const { octokit } = makeMockOctokit([
+      {
+        hasNextPage: false,
+        endCursor: null,
+        nodes: [
+          {
+            id: "PRRT_SPAM",
+            path: "src/a.ts",
+            line: 5,
+            isResolved: false,
+            comments: {
+              nodes: [
+                {
+                  databaseId: 1,
+                  body: `🔴 **Blocker**\n\nBug.\n\n<!-- loupe:code sha=${SHA} -->`,
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r1",
+                  author: { __typename: "Bot", login: "github-actions" },
+                  replyTo: null,
+                },
+                ...spamReplies,
+                {
+                  databaseId: 2000,
+                  body: "Maintainer follow-up.",
+                  url: "https://github.com/context-labs/loupe/pull/42#discussion_r2000",
+                  author: { __typename: "User", login: "alice" },
+                  authorAssociation: "MEMBER",
+                  replyTo: { id: "C_1" },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+    const res = await listLoupeThreadsWithMeta(octokit, REF, {
+      trustedAssociationsOnly: true,
+    });
+    expect(res.threads).toHaveLength(1);
+    expect(res.threads[0]?.replies).toHaveLength(1);
+    expect(res.threads[0]?.replies[0]?.author).toBe("alice");
+    expect(res.threads[0]?.commentsTruncated).toBeUndefined();
+  });
 });

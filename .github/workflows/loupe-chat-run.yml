@@ -3,12 +3,12 @@ name: "loupe chat runner"
 # Privileged runner for @loupe PR comments on loupe's own PRs, dispatched by
 # loupe-chat.yml after authorization and same-repo PR verification. Kept in a
 # separate workflow_dispatch workflow so the public issue_comment workflow
-# never requests id-token: write or contents: write (INF-8987).
+# never requests id-token: write or contents: write.
 #
 # Defense in depth: the unprivileged `verify` job re-verifies comment binding,
 # @loupe mention, non-bot admin/maintain/write collaborator permission, and
 # same-repo PR head from the GitHub API before the `chat` job receives
-# OIDC/Infisical secrets.
+# OIDC secrets.
 
 on:
   workflow_dispatch:
