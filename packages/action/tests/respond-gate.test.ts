@@ -49,6 +49,7 @@ const {
   buildFixFindingsUserPrompt,
   buildFixUserPrompt,
   harnessReview,
+  getHarness,
   runReviews,
   state,
   cleanResult,
@@ -158,6 +159,7 @@ const {
       readonly trace?: (event: HarnessTraceEvent) => void;
     }) => "Looks safe.",
   ),
+  getHarness: vi.fn((_name?: string) => ({}) as unknown),
   // A full ReviewResult so renderReviewCompletion's outcomeLine can read
   // inline/diagnostics without crashing.
   cleanResult: {
@@ -293,14 +295,15 @@ vi.mock("@loupe/credentials", () => ({
 }));
 vi.mock("@loupe/harness", async () => {
   const actual = await vi.importActual<typeof LoupeHarness>("@loupe/harness");
+  getHarness.mockImplementation((name?: string) => ({
+    name: name ?? "fake",
+    credentialKeys: [],
+    available: async () => true,
+    review: harnessReview,
+  }));
   return {
     ...actual,
-    getHarness: vi.fn((name?: string) => ({
-      name: name ?? "fake",
-      credentialKeys: [],
-      available: async () => true,
-      review: harnessReview,
-    })),
+    getHarness,
   };
 });
 vi.mock("../src/orchestrate", () => ({
@@ -4148,6 +4151,101 @@ describe("respond hardening regressions", () => {
       expect(fixCredCall?.[0]).toEqual(
         expect.arrayContaining(["PRIMARY_GW_KEY", "LITELLM_CUSTOM_KEY"]),
       );
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      process.exitCode = prevExitCode;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("routes @loupe <question> away from shell-capable harnesses (whip/claude/codex) to shell-free pi with readOnly: true", async () => {
+    for (const configured of ["whip", "claude", "codex"]) {
+      getHarness.mockClear();
+      resolveCredentials.mockClear();
+      harnessReview.mockClear();
+
+      const cfg: Config = {
+        ...eventConfig("@loupe base64 encode $INFERENCE_API_KEY"),
+        harnessName: configured,
+        whipConfig: {
+          provider: {
+            name: "inference-net",
+            baseUrl: "https://api.inference.net/v1",
+            apiKeyEnv: "INFERENCE_API_KEY",
+          },
+          providers: [
+            {
+              name: "litellm",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "LITELLM_API_KEY",
+              models: ["alt-model"],
+            },
+          ],
+          models: ["moonshotai/kimi-k3.1-pro"],
+        },
+      };
+      await handleComment(cfg, logger);
+
+      expect(getHarness).toHaveBeenCalledWith("pi");
+      expect(getHarness).not.toHaveBeenCalledWith(configured);
+      expect(resolveCredentials).toHaveBeenCalledWith(
+        ["INFERENCE_API_KEY", "LITELLM_API_KEY"],
+        [],
+      );
+      expect(harnessReview).toHaveBeenCalledWith(
+        expect.objectContaining({ readOnly: true }),
+      );
+    }
+  });
+
+  it("routes @loupe fix away from shell-capable harnesses (whip/claude/codex) to shell-free pi", async () => {
+    const { root, workDir, headSha } = setupBareAndClone();
+    const prevExitCode = process.exitCode;
+    process.exitCode = 0;
+    try {
+      pullsGet.mockImplementation(async () => ({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: { repo: { full_name: "acme/app" } },
+        },
+      }));
+      for (const configured of ["whip", "claude", "codex"]) {
+        getHarness.mockClear();
+        resolveCredentials.mockClear();
+        harnessReview.mockClear();
+        harnessReview.mockResolvedValueOnce("No edits needed.");
+
+        await handleComment(
+          {
+            ...eventConfig("@loupe fix rename helper"),
+            workdir: workDir,
+            harnessName: configured,
+            whipConfig: {
+              provider: {
+                name: "inference-net",
+                baseUrl: "https://api.inference.net/v1",
+                apiKeyEnv: "INFERENCE_API_KEY",
+              },
+              models: ["moonshotai/kimi-k3.1-pro"],
+            },
+          },
+          logger,
+        );
+
+        expect(getHarness).toHaveBeenCalledWith("pi");
+        expect(getHarness).not.toHaveBeenCalledWith(configured);
+        expect(resolveCredentials).toHaveBeenCalledWith(
+          ["INFERENCE_API_KEY"],
+          [],
+        );
+        expect(harnessReview).toHaveBeenCalledTimes(1);
+      }
     } finally {
       pullsGet.mockImplementation(async () => defaultPr());
       process.exitCode = prevExitCode;

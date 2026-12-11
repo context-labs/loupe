@@ -1306,6 +1306,31 @@ const FORK_CHAT_REFUSAL =
   "I can't run `@loupe` commands on a fork PR from this workflow. Push the branch to this repository or run Loupe locally instead.";
 
 /**
+ * External CLI harnesses that expose unrestricted shell/bash tools with the
+ * provider API key present in the child process environment. Untrusted PR
+ * comment prompts (`@loupe <question>` and `@loupe fix`) must never execute
+ * on these harnesses; route them to the shell-free in-process `pi` harness
+ * instead.
+ */
+export const SHELL_CAPABLE_CHAT_HARNESSES: ReadonlySet<string> = new Set([
+  "whip",
+  "claude",
+  "codex",
+]);
+
+/**
+ * Map a configured harness name to a shell-free harness for PR-comment-driven
+ * chat and fix commands. Shell-capable CLI harnesses (`whip`, `claude`,
+ * `codex`) are transparently downgraded to the in-process `pi` harness, which
+ * keeps provider credentials out of all tools and subprocesses.
+ */
+export function resolveSafeChatHarnessName(harnessName: string): string {
+  return SHELL_CAPABLE_CHAT_HARNESSES.has(harnessName.trim().toLowerCase())
+    ? "pi"
+    : harnessName;
+}
+
+/**
  * `@loupe fix`: check out the PR branch, let the agentic harness make the
  * requested change, then commit and push it back to the PR. Refuses on forks
  * (no push access) and reports when nothing changed.
@@ -1508,9 +1533,21 @@ async function runFix(
   };
 
   try {
-    const harness = getHarness(config.harnessName);
+    const safeHarnessName = resolveSafeChatHarnessName(config.harnessName);
+    if (safeHarnessName !== config.harnessName) {
+      logger.info(
+        "Routing @loupe fix through shell-free in-process pi harness instead of shell-capable harness",
+        {
+          configuredHarness: config.harnessName,
+          effectiveHarness: safeHarnessName,
+        },
+      );
+    }
+    const harness = getHarness(safeHarnessName);
     const customApiKeyEnvs =
-      harness.name === "pi" || harness.name === "whip"
+      harness.name === "pi" ||
+      safeHarnessName === "pi" ||
+      harness.name === "whip"
         ? whipApiKeyEnvs(config.whipConfig)
         : [];
     const credentialKeys =
@@ -2917,9 +2954,21 @@ export async function handleComment(
   let chatDiffPath: string | undefined;
   let headlessWorkdir: string | undefined;
   try {
-    const harness = getHarness(config.harnessName);
+    const safeHarnessName = resolveSafeChatHarnessName(config.harnessName);
+    if (safeHarnessName !== config.harnessName) {
+      logger.info(
+        "Routing @loupe chat question through shell-free in-process pi harness instead of shell-capable harness",
+        {
+          configuredHarness: config.harnessName,
+          effectiveHarness: safeHarnessName,
+        },
+      );
+    }
+    const harness = getHarness(safeHarnessName);
     const customApiKeyEnvs =
-      harness.name === "pi" || harness.name === "whip"
+      harness.name === "pi" ||
+      safeHarnessName === "pi" ||
+      harness.name === "whip"
         ? whipApiKeyEnvs(config.whipConfig)
         : [];
     const credentialKeys =
@@ -2951,6 +3000,7 @@ export async function handleComment(
       }),
       model: config.model,
       agentic: agenticChat,
+      readOnly: true,
       allowedReadPaths: chatDiffPath ? [chatDiffPath] : undefined,
       workdir: chatWorkdir,
       env,

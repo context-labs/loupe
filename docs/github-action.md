@@ -130,7 +130,12 @@ jobs:
 > the `issue_comment` workflow unprivileged (`actions: write`, `contents: read`,
 > `pull-requests: read`) and dispatch a separate `workflow_dispatch` runner
 > workflow with `LOUPE_EVENT_NAME` and `LOUPE_EVENT_PATH` (see this repo's
-> `.github/workflows/loupe-chat.yml` and `.github/workflows/loupe-chat-run.yml`).
+> `.github/workflows/loupe-chat.yml` and `.github/workflows/loupe-chat-run.yml`),
+> with your OIDC trust policy pinned to `refs/heads/main`. For chat
+> (`@loupe <question>`) and `@loupe fix`, Loupe automatically routes
+> shell-capable CLI harnesses (`whip`, `claude`, `codex`) through the shell-free
+> in-process `pi` harness so untrusted PR comments cannot shell-read provider
+> credentials.
 
 Commands: `@loupe review` (re-review the whole PR), `@loupe fix` (top-level fixes
 all open Loupe findings in one commit; inside a review thread fixes only that

@@ -33,6 +33,7 @@ import {
   gitFetch,
   isSameRepoPull,
   isSensitiveFixPath,
+  resolveSafeChatHarnessName,
   redactGitAuth,
   renderReviewCompletion,
   resolveInlineThreadContext,
@@ -404,6 +405,16 @@ describe("isSameRepoPull", () => {
         "context-labs/loupe",
       ),
     ).toBe(false);
+  });
+});
+
+describe("resolveSafeChatHarnessName", () => {
+  it("routes shell-capable CLI harnesses to shell-free pi while preserving pi and custom harnesses", () => {
+    expect(resolveSafeChatHarnessName("whip")).toBe("pi");
+    expect(resolveSafeChatHarnessName("WHIP")).toBe("pi");
+    expect(resolveSafeChatHarnessName("claude")).toBe("pi");
+    expect(resolveSafeChatHarnessName("codex")).toBe("pi");
+    expect(resolveSafeChatHarnessName("pi")).toBe("pi");
   });
 });
 
