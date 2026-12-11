@@ -82,22 +82,44 @@ every configured provider host (comma-separated, fail closed; see below). See
 
 ## Repo-supplied provider block (`.loupe.json` `whip`)
 
-`.loupe.json` is read from the checked-out PR head, so on a fork/untrusted PR
-the `whip.provider` block is attacker-controlled. It selects where model traffic
-goes (`baseUrl`) and which env var's value is sent as the credential
-(`apiKeyEnv`), so it is constrained:
+`.loupe.json` (or `.loupe/config.json`) is read from the checked-out PR head or
+local repo, so on a fork/untrusted PR or an MCP workspace the `whip.provider`
+and `whip.providers[]` blocks may be attacker-controlled. They select where
+model traffic goes (`baseUrl`) and which env var's value is sent as the
+credential (`apiKeyEnv`).
+
+Unconditional config-schema rules (enforced everywhere, including direct local
+CLI, GitHub Action, and `loupe mcp`, across both `whip.provider` and
+`whip.providers[]`):
 
 - `baseUrl` must be an `https:` URL.
-- Host allow-list — env `LOUPE_ALLOWED_PROVIDER_HOSTS` (comma-separated, Action
-  only). **Set** → the `baseUrl` host must be a member or the run fails.
-  **Unset/empty** → a PR-supplied whip block is refused (fail closed); set
-  `LOUPE_ALLOWED_PROVIDER_HOSTS` to list its host before the Action will use it.
-- `apiKeyEnv` must be an env-var name and may not name a job-infrastructure
-  secret (`GITHUB_*`, `GH_*`, `ACTIONS_*`, `RUNNER_*`, `AWS_*`, `AZURE_*`,
-  `GOOGLE_*`, `GCP_*`, `INFISICAL_*`, `LOUPE_*`) — those are present in the job
-  env but are never a provider key, and naming one would send it to `baseUrl`.
+- `apiKeyEnv` must be an env-var name (`[A-Z][A-Z0-9_]*`) and may not name an
+  infrastructure or workstation secret (`BLOCKED_API_KEY_ENVS`: `GITHUB_*`,
+  `GH_*`, `ACTIONS_*`, `RUNNER_*`, `AWS_*`, `AZURE_*`, `GOOGLE_*`, `GCP_*`,
+  `INFISICAL_*`, `LOUPE_*`, `SSH_*`, `NPM_*`, `NODE_AUTH_TOKEN`, `KUBE*`,
+  `VAULT_*`, `CLOUDFLARE_*`, `SLACK_*`, `LINEAR_*`, `STRIPE_*`, `DATABASE_URL`,
+  `PGPASSWORD`, `POSTGRES_*`, `TAILSCALE_*`, `TS_AUTHKEY`, `GITLAB_*`,
+  `SENTRY_*`). Those variables may be present in the runner or workstation env
+  but are never a model-provider key, and naming one would send it to `baseUrl`.
 
-Reserved job-infrastructure credential env names (`BLOCKED_API_KEY_ENVS`) are
-always rejected by the config schema, including in local CLI and MCP runs. The
-`LOUPE_ALLOWED_PROVIDER_HOSTS` allow-list remains specific to untrusted GitHub
-Action config (local CLI configs are the operator's own, not an untrusted PR).
+Additional `WhipGuard` rules enforced in **GitHub Action** and **`loupe mcp`**
+runs (which always attach a `WhipGuard`, checked across every provider in
+`whip.provider` and `whip.providers[]`, alongside a defense-in-depth re-check
+of `BLOCKED_API_KEY_ENVS`):
+
+- `baseUrl` must not contain embedded credentials (`username`/`password`) and
+  may not target private, loopback, link-local, metadata, or local network
+  addresses (including IPv6-mapped IPv4 addresses).
+- Host allow-list: env `LOUPE_ALLOWED_PROVIDER_HOSTS` (comma-separated,
+  enforced in both the GitHub Action and `loupe mcp`, or via
+  `--allowed-provider-hosts` for `loupe mcp`). **Set** -> every configured
+  provider `baseUrl` host must be a member or the run fails. **Unset/empty** ->
+  any repo-supplied `whip` block is refused (fail closed); set
+  `LOUPE_ALLOWED_PROVIDER_HOSTS` to list every configured host before the
+  Action or MCP server will use it.
+
+The direct local CLI (`loupe review`, `loupe local`, `loupe fix`) runs without a
+`WhipGuard` because the operator invokes it directly on their own config, so it
+skips the host allow-list, embedded-credential, and private/local-address
+checks (schema validation, including requiring an `https:` `baseUrl` and
+rejecting `BLOCKED_API_KEY_ENVS` names, still applies).

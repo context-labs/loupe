@@ -13,10 +13,12 @@ import type { CredentialProvider } from "@loupe/credentials";
 import { resolvePiModel } from "@loupe/harness";
 import { describe, expect, it, vi } from "vitest";
 
+import { parseAllowedProviderHosts as parseAllowedProviderHostsFromConfig } from "../src/config";
 import {
   asDirs,
   loadReviewers,
   loadSettings,
+  parseAllowedProviderHosts,
   resolveAutoConfigPath,
 } from "../src/reviewers";
 import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "../src/run";
@@ -242,6 +244,173 @@ describe("whip provider egress validation (F-90)", () => {
     expect(() => loadSettings(p, { allowedProviderHosts: [], logger })).toThrow(
       /job-infrastructure secret/,
     );
+  });
+
+  it("rejects expanded workstation and infra secret apiKeyEnv names at schema parse time and in WhipGuard", () => {
+    const blockedEnvs = [
+      "SSH_AUTH_SOCK",
+      "NPM_TOKEN",
+      "NODE_AUTH_TOKEN",
+      "KUBECONFIG",
+      "VAULT_TOKEN",
+      "CLOUDFLARE_API_TOKEN",
+      "SLACK_BOT_TOKEN",
+      "LINEAR_API_KEY",
+      "STRIPE_SECRET_KEY",
+      "DATABASE_URL",
+      "PGPASSWORD",
+      "POSTGRES_PASSWORD",
+      "TAILSCALE_AUTHKEY",
+      "TS_AUTHKEY",
+      "GITLAB_TOKEN",
+      "SENTRY_DSN",
+    ];
+    for (const apiKeyEnv of blockedEnvs) {
+      const p = config(
+        whip({
+          baseUrl: "https://api.inference.net/v1",
+          apiKeyEnv,
+        }),
+      );
+      // Rejected unconditionally by schema even without WhipGuard.
+      expect(() => loadSettings(p)).toThrow(/job-infrastructure secret/);
+      // Also rejected with WhipGuard and allow-listed host.
+      expect(() =>
+        loadSettings(p, {
+          allowedProviderHosts: ["api.inference.net"],
+          logger,
+        }),
+      ).toThrow(/job-infrastructure secret/);
+    }
+  });
+
+  it("rejects private, loopback, link-local, metadata, and embedded-credential provider URLs", () => {
+    const privateUrls = [
+      "https://localhost/v1",
+      "https://api.localhost/v1",
+      "https://service.local/v1",
+      "https://metadata.google.internal/v1",
+      "https://127.0.0.1/v1",
+      "https://10.0.0.5/v1",
+      "https://100.64.0.1/v1",
+      "https://169.254.169.254/v1",
+      "https://172.16.0.1/v1",
+      "https://192.168.1.1/v1",
+      "https://[::1]/v1",
+      "https://[::ffff:127.0.0.1]/v1",
+      "https://[::ffff:169.254.169.254]/v1",
+      "https://[fe80::1]/v1",
+      "https://[fd00::1]/v1",
+    ];
+    for (const baseUrl of privateUrls) {
+      const host = new URL(baseUrl).host.toLowerCase();
+      const p = config(whip({ baseUrl, apiKeyEnv: "INFERENCE_API_KEY" }));
+      expect(() =>
+        loadSettings(p, { allowedProviderHosts: [host], logger }),
+      ).toThrow(/private or local network address/);
+    }
+
+    const withCreds = config(
+      whip({
+        baseUrl: "https://user:pass@api.inference.net/v1",
+        apiKeyEnv: "INFERENCE_API_KEY",
+      }),
+    );
+    expect(() =>
+      loadSettings(withCreds, {
+        allowedProviderHosts: ["api.inference.net"],
+        logger,
+      }),
+    ).toThrow(/embedded credentials/);
+  });
+
+  it("rejects embedded credentials, private/local hosts, and blocked apiKeyEnv on secondary providers in whip.providers[]", () => {
+    const withSecondary = (secondary: { baseUrl: string; apiKeyEnv: string }) =>
+      config({
+        reviewers: [{ name: "code", prompt: "x" }],
+        whip: {
+          provider: {
+            name: "primary",
+            baseUrl: "https://api.inference.net/v1",
+            apiKeyEnv: "INFERENCE_API_KEY",
+          },
+          providers: [
+            {
+              name: "secondary",
+              baseUrl: secondary.baseUrl,
+              apiKeyEnv: secondary.apiKeyEnv,
+              models: ["secondary-model"],
+            },
+          ],
+          models: ["moonshotai/kimi-k3.1-pro"],
+        },
+      });
+
+    // Embedded credentials in secondary provider baseUrl.
+    expect(() =>
+      loadSettings(
+        withSecondary({
+          baseUrl: "https://user:pass@gw.example.com/v1",
+          apiKeyEnv: "SECONDARY_API_KEY",
+        }),
+        {
+          allowedProviderHosts: ["api.inference.net", "gw.example.com"],
+          logger,
+        },
+      ),
+    ).toThrow(/embedded credentials/);
+
+    // Private/loopback/metadata/IPv6-mapped hosts in secondary provider baseUrl even when allow-listed.
+    for (const badUrl of [
+      "https://127.0.0.1/v1",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::ffff:127.0.0.1]/v1",
+      "https://localhost/v1",
+      "https://10.0.0.1/v1",
+    ]) {
+      const host = new URL(badUrl).host.toLowerCase();
+      expect(() =>
+        loadSettings(
+          withSecondary({
+            baseUrl: badUrl,
+            apiKeyEnv: "SECONDARY_API_KEY",
+          }),
+          {
+            allowedProviderHosts: ["api.inference.net", host],
+            logger,
+          },
+        ),
+      ).toThrow(/private or local network address/);
+    }
+
+    // Expanded blocked secret env var in secondary provider apiKeyEnv.
+    for (const secretEnv of ["SSH_AUTH_SOCK", "DATABASE_URL", "NPM_TOKEN"]) {
+      expect(() =>
+        loadSettings(
+          withSecondary({
+            baseUrl: "https://gw.example.com/v1",
+            apiKeyEnv: secretEnv,
+          }),
+          {
+            allowedProviderHosts: ["api.inference.net", "gw.example.com"],
+            logger,
+          },
+        ),
+      ).toThrow(/job-infrastructure secret/);
+    }
+  });
+
+  it("normalizes comma-separated allowed provider hosts", () => {
+    expect(
+      parseAllowedProviderHosts(" Api.Inference.Net , , gw.example.com:8443 "),
+    ).toEqual(["api.inference.net", "gw.example.com:8443"]);
+    expect(
+      parseAllowedProviderHostsFromConfig(
+        " Api.Inference.Net , gw.example.com ",
+      ),
+    ).toEqual(["api.inference.net", "gw.example.com"]);
+    expect(parseAllowedProviderHosts(undefined)).toEqual([]);
+    expect(parseAllowedProviderHosts("   ")).toEqual([]);
   });
 
   it("parses whenChanged, verifyModel, and verifyReasoning at top level and per reviewer", () => {

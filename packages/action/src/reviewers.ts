@@ -167,12 +167,13 @@ const whipModelOverrideSchema = z.object({
 });
 
 /**
- * Job-infrastructure secrets that are present in the harness env (it inherits
- * `process.env`) but are never a legitimate model-provider key. `apiKeyEnv` is
- * the variable whose VALUE whip sends to `baseUrl` as the credential, so a PR
- * that names one of these would exfiltrate the job's own token/cloud creds to
- * the provider host. Enforced unconditionally in the schema regardless of
- * whether a host guard is supplied.
+ * Job-infrastructure and workstation secrets that may be present in the parent
+ * process env (the harness inherits `process.env`) but are never a legitimate
+ * model-provider key. `apiKeyEnv` is the variable whose VALUE whip sends to
+ * `baseUrl` as the credential, so a config that names one of these would
+ * exfiltrate tokens or cloud/infra credentials to the provider host. Enforced
+ * unconditionally in the schema and in `enforceWhipGuard` regardless of the
+ * host allow-list.
  */
 const BLOCKED_API_KEY_ENVS: readonly RegExp[] = [
   /^GITHUB_/,
@@ -185,6 +186,22 @@ const BLOCKED_API_KEY_ENVS: readonly RegExp[] = [
   /^GCP_/,
   /^INFISICAL_/,
   /^LOUPE_/,
+  /^SSH_/,
+  /^NPM_/,
+  /^NODE_AUTH_TOKEN$/,
+  /^KUBE/,
+  /^VAULT_/,
+  /^CLOUDFLARE_/,
+  /^SLACK_/,
+  /^LINEAR_/,
+  /^STRIPE_/,
+  /^DATABASE_URL$/,
+  /^PGPASSWORD$/,
+  /^POSTGRES_/,
+  /^TAILSCALE_/,
+  /^TS_AUTHKEY$/,
+  /^GITLAB_/,
+  /^SENTRY_/,
 ];
 
 const whipProviderBaseSchema = z.object({
@@ -256,26 +273,177 @@ const whipConfigSchema = z
     }
   });
 
-/** Operator-controlled constraints for the PR-supplied whip provider block. */
+/**
+ * Parse a comma-separated provider host allow-list (e.g. from
+ * `LOUPE_ALLOWED_PROVIDER_HOSTS` or `--allowed-provider-hosts`) into normalized
+ * lowercase host entries.
+ */
+export function parseAllowedProviderHosts(raw?: string): readonly string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** Operator-controlled constraints for a repo-supplied whip provider block. */
 export type WhipGuard = {
-  /** Permitted provider hosts; empty/unset refuses any PR-supplied whip block. */
+  /** Permitted provider hosts; empty/unset refuses any repo-supplied whip block. */
   readonly allowedProviderHosts: readonly string[];
   readonly logger: Logger;
 };
 
+function isPrivateIpv4(a: number, b: number, c: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+function parseIpv4Octets(
+  value: string,
+): readonly [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
+  if (!match) return null;
+  const octets = [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    Number(match[4]),
+  ] as const;
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+    return null;
+  }
+  return octets;
+}
+
+function parseIpv6Groups(raw: string): readonly number[] | null {
+  const addr = raw.split("%")[0] ?? "";
+  if (!addr) return null;
+  const doubleColonParts = addr.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === undefined) return null;
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const ipv4 = parseIpv4Octets(token);
+        if (!ipv4) return null;
+        groups.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+        groups.push(Number.parseInt(token, 16));
+      }
+    }
+    return groups;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSide(doubleColonParts[0] ?? "");
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSide(doubleColonParts[0] ?? "");
+  const right = parseSide(doubleColonParts[1] ?? "");
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (
+    !normalized ||
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized.endsWith(".local") ||
+    normalized.endsWith(".internal")
+  ) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4Octets(normalized);
+  if (ipv4) {
+    return isPrivateIpv4(ipv4[0], ipv4[1], ipv4[2]);
+  }
+
+  if (normalized.includes(":")) {
+    const groups = parseIpv6Groups(normalized);
+    if (!groups) return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ];
+    const allZeroPrefix =
+      g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+    if (allZeroPrefix && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+      return true;
+    }
+    if (
+      (g0 & 0xfe00) === 0xfc00 ||
+      (g0 & 0xffc0) === 0xfe80 ||
+      (g0 & 0xffc0) === 0xfec0 ||
+      (g0 & 0xff00) === 0xff00
+    ) {
+      return true;
+    }
+    // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), or NAT64 (64:ff9b::/96).
+    const isMappedIpv4 =
+      (allZeroPrefix && (g5 === 0xffff || g5 === 0)) ||
+      (g0 === 0x0064 &&
+        g1 === 0xff9b &&
+        g2 === 0 &&
+        g3 === 0 &&
+        g4 === 0 &&
+        g5 === 0);
+    if (isMappedIpv4) {
+      return isPrivateIpv4((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff);
+    }
+  }
+
+  return false;
+}
+
 /**
- * Enforce the operator constraints on the PR-supplied whip provider block.
- * `apiKeyEnv` may never name a job-infrastructure secret (also enforced in
- * schema). For the host: the allow-list is a hard requirement - the host must
- * be a member, and an UNSET/empty list fails closed (the block is refused), so
- * an operator must opt in by naming the host in `LOUPE_ALLOWED_PROVIDER_HOSTS`
- * before a PR-supplied provider key can egress. baseUrl is already a validated
- * https URL by the schema.
+ * Enforce operator constraints on every repo-supplied whip provider entry
+ * (`whip.provider` and `whip.providers[]`). `apiKeyEnv` may never name an
+ * infrastructure or workstation secret (also enforced in schema), `baseUrl`
+ * may never carry embedded credentials or target private/local addresses, and
+ * every host must appear in a non-empty operator allow-list (fail closed when
+ * empty). `baseUrl` is already validated as an `https:` URL by
+ * `whipConfigSchema`.
  */
-function enforceWhipGuard(
+export function enforceWhipGuard(
   whip: z.infer<typeof whipConfigSchema>,
   guard: WhipGuard,
 ): void {
+  const allowedHosts = guard.allowedProviderHosts
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
   const allProviders = [whip.provider, ...(whip.providers ?? [])];
   for (const prov of allProviders) {
     const apiKeyEnv = prov.apiKeyEnv;
@@ -284,13 +452,24 @@ function enforceWhipGuard(
         `provider apiKeyEnv "${apiKeyEnv}" names a job-infrastructure secret and cannot be used as a provider credential`,
       );
     }
-    const host = new URL(prov.baseUrl).host.toLowerCase();
-    if (guard.allowedProviderHosts.length === 0) {
+    const parsedUrl = new URL(prov.baseUrl);
+    if (parsedUrl.username || parsedUrl.password) {
       throw new Error(
-        `a PR-supplied whip provider block requires LOUPE_ALLOWED_PROVIDER_HOSTS to be set; refusing to route a provider credential to unvalidated host "${host}"`,
+        `provider baseUrl for host "${parsedUrl.host.toLowerCase()}" must not contain embedded credentials`,
       );
     }
-    if (!guard.allowedProviderHosts.includes(host)) {
+    const host = parsedUrl.host.toLowerCase();
+    if (isPrivateOrLocalHost(parsedUrl.hostname)) {
+      throw new Error(
+        `provider baseUrl host "${host}" targets a private or local network address and cannot be used`,
+      );
+    }
+    if (allowedHosts.length === 0) {
+      throw new Error(
+        `a repo-supplied whip provider block requires LOUPE_ALLOWED_PROVIDER_HOSTS to be set; refusing to route a provider credential to unvalidated host "${host}"`,
+      );
+    }
+    if (!allowedHosts.includes(host)) {
       throw new Error(
         `provider baseUrl host "${host}" is not in the allowed provider hosts`,
       );

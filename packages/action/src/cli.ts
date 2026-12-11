@@ -48,7 +48,12 @@ import { z } from "zod";
 
 import { resolveProviders } from "./config";
 import { assertLocalCheckoutMatchesPr } from "./fix-guard";
-import { runLoupeMcpStdio } from "./mcp";
+import {
+  resolveMcpAllowedProviderHosts,
+  resolveMcpRootDir,
+  resolveMcpVerifyCommand,
+  runLoupeMcpStdio,
+} from "./mcp";
 import {
   asDirs,
   loadReviewers,
@@ -1966,9 +1971,33 @@ program
   .description(
     "Start Loupe's native JSON-RPC 2.0 MCP server over stdio for coding agents",
   )
-  .action(async () => {
-    await runLoupeMcpStdio();
-  });
+  .option(
+    "-w, --workdir <dir>",
+    "Trusted workspace root directory for local MCP tools (falls back to LOUPE_MCP_WORKDIR or cwd)",
+  )
+  .option(
+    "--allowed-provider-hosts <hosts>",
+    "Comma-separated allow-list of whip provider hosts for .loupe.json / .loupe/config.json configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+  )
+  .option(
+    "--verify-command <cmd>",
+    "Operator-controlled type-check or lint command attached as ground truth for loupe_review_local (falls back to LOUPE_VERIFY_COMMAND)",
+  )
+  .action(
+    async (opts: {
+      workdir?: string;
+      allowedProviderHosts?: string;
+      verifyCommand?: string;
+    }) => {
+      await runLoupeMcpStdio({
+        rootDir: resolveMcpRootDir(opts.workdir),
+        allowedProviderHosts: resolveMcpAllowedProviderHosts(
+          opts.allowedProviderHosts,
+        ),
+        verifyCommand: resolveMcpVerifyCommand(opts.verifyCommand),
+      });
+    },
+  );
 
 if (import.meta.main) {
   program.parseAsync().catch((err: unknown) => {

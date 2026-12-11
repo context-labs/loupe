@@ -145,6 +145,12 @@ Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigrav
 bun run packages/action/src/cli.ts mcp
 ```
 
+Security boundaries for `mcp` are operator-controlled at server startup only:
+
+- `-w, --workdir <dir>` (or `LOUPE_MCP_WORKDIR`, defaults to `cwd`): binds `loupe_review_local` and `loupe_hotspots` to a trusted workspace root. Caller-supplied `workdir` and `config` paths escaping this root (including `..`, absolute `config` paths, and symlinks through `.loupe.json`, `.loupe/config.json`, or `.loupe/`) are rejected.
+- `--allowed-provider-hosts <hosts>` (or `LOUPE_ALLOWED_PROVIDER_HOSTS`): comma-separated allow-list required before `loupe_review_local` accepts any `.loupe.json` or `.loupe/config.json` `whip` provider block (unset/empty fails closed; embedded URL credentials, private/local addresses, and infrastructure or workstation secret `apiKeyEnv` names are rejected across `whip.provider` and `whip.providers[]`).
+- `--verify-command <cmd>` (or `LOUPE_VERIFY_COMMAND`): attaches a fixed type-check or lint command as ground truth for `loupe_review_local`. Verification commands are never accepted as MCP tool arguments.
+
 Exposed tools:
 
 - `loupe_review_local`: run a shift-left local review and return structured findings and verdict (`approve`, `comment`, `request_changes`, `incomplete` on partial multi-reviewer failure without blockers, or `skipped` with empty `filesReviewed` when zero configured reviewers match or when an explicitly named `reviewer` does not match any changed files). Auto-discovers `.loupe.json` then `.loupe/config.json` when `config` is omitted; when `reviewer` is omitted and a config file is loaded, matches reviewer scopes before lazily loading prompt files and runs matching reviewers concurrently with cross-reviewer deduplication and abort-signal propagation. In multi-reviewer mode, each merged finding/concern carries `reviewer` and the response includes a `reviewers` array with `{ name, ok, summary, inlineCount, overflowCount, droppedCount, requestedChanges, diagnostics }` on success or `{ name, ok: false, error }` on failure. Accepts optional `cacheRetention` (`none` | `short` | `long`, overriding config and per-leg settings).
