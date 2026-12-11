@@ -405,43 +405,226 @@ const MAX_FALLBACK_SCAN_CHARS = 2_000_000;
 const MAX_UNCLOSED_ATTEMPTS = 64;
 
 /**
+ * Return true when `text.slice(start, end)` is a syntactically valid
+ * JSON/JSON5 prefix that leaves at least one open object or array expecting a
+ * value right at `end`. Used to detect whether a `{` at `end` is nested inside
+ * an earlier malformed outer JSON object (including array items, JSON5 unquoted
+ * keys, single-quoted strings, and comments) rather than starting a new
+ * top-level review object after prose.
+ */
+function isJsonContainerPrefix(
+  text: string,
+  start: number,
+  end: number,
+): boolean {
+  type State =
+    | "OBJ_KEY_OR_END"
+    | "OBJ_KEY"
+    | "OBJ_COLON"
+    | "VALUE"
+    | "ARR_VAL_OR_END"
+    | "AFTER_VALUE";
+
+  const stack: ("{" | "[")[] = [];
+  let state: State = "VALUE";
+  let i = start;
+
+  const skipTrivia = (): "ok" | "unclosed-comment" => {
+    while (i < end) {
+      const ch = text[i];
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        i++;
+        continue;
+      }
+      if (ch === "/" && text[i + 1] === "/") {
+        i += 2;
+        while (i < end && text[i] !== "\n" && text[i] !== "\r") i++;
+        if (i >= end) return "unclosed-comment";
+        continue;
+      }
+      if (ch === "/" && text[i + 1] === "*") {
+        const close = text.indexOf("*/", i + 2);
+        if (close === -1 || close + 2 > end) return "unclosed-comment";
+        i = close + 2;
+        continue;
+      }
+      break;
+    }
+    return "ok";
+  };
+
+  const readString = (quote: '"' | "'"): "closed" | "unclosed" | "invalid" => {
+    i++; // opening quote
+    while (i < end) {
+      const ch = text[i];
+      if (ch === "\\") {
+        i += 2;
+        if (i >= end) return "unclosed";
+        continue;
+      }
+      if (ch === quote) {
+        i++;
+        return "closed";
+      }
+      if (ch === "\n" || ch === "\r") return "invalid";
+      i++;
+    }
+    return "unclosed";
+  };
+
+  const readIdent = (): string | undefined => {
+    const first = text[i];
+    if (!first || !/[A-Za-z_$]/.test(first)) return undefined;
+    const from = i;
+    i++;
+    while (i < end && /[A-Za-z0-9_$]/.test(text[i] ?? "")) i++;
+    return text.slice(from, i);
+  };
+
+  const readNumber = (): boolean => {
+    const rest = text.slice(i, end);
+    const match = rest.match(
+      /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?=$|[\s,\]}/])/,
+    );
+    if (!match) return false;
+    i += match[0].length;
+    return true;
+  };
+
+  while (true) {
+    const trivia = skipTrivia();
+    if (trivia === "unclosed-comment") return stack.length > 0;
+    if (i >= end) break;
+    const ch = text[i];
+    if (state === "OBJ_KEY_OR_END" || state === "OBJ_KEY") {
+      if (ch === "}") {
+        if (stack.pop() !== "{") return false;
+        i++;
+        state = "AFTER_VALUE";
+        if (stack.length === 0) return false;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        if (readString(ch) !== "closed") return false;
+        state = "OBJ_COLON";
+        continue;
+      }
+      if (readIdent() !== undefined) {
+        state = "OBJ_COLON";
+        continue;
+      }
+      return false;
+    }
+    if (state === "OBJ_COLON") {
+      if (ch !== ":") return false;
+      i++;
+      state = "VALUE";
+      continue;
+    }
+    if (state === "ARR_VAL_OR_END" && ch === "]") {
+      if (stack.pop() !== "[") return false;
+      i++;
+      state = "AFTER_VALUE";
+      if (stack.length === 0) return false;
+      continue;
+    }
+    if (state === "VALUE" || state === "ARR_VAL_OR_END") {
+      if (ch === "{") {
+        stack.push("{");
+        i++;
+        state = "OBJ_KEY_OR_END";
+        continue;
+      }
+      if (ch === "[") {
+        stack.push("[");
+        i++;
+        state = "ARR_VAL_OR_END";
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const str = readString(ch);
+        if (str === "invalid") return false;
+        if (str === "unclosed") return stack.length > 0;
+        state = "AFTER_VALUE";
+        continue;
+      }
+      if (ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9")) {
+        if (!readNumber()) return false;
+        state = "AFTER_VALUE";
+        continue;
+      }
+      const kw = readIdent();
+      if (kw === "true" || kw === "false" || kw === "null") {
+        state = "AFTER_VALUE";
+        continue;
+      }
+      return false;
+    }
+    // state === "AFTER_VALUE"
+    if (ch === ",") {
+      const top = stack[stack.length - 1];
+      if (!top) return false;
+      i++;
+      state = top === "{" ? "OBJ_KEY" : "VALUE";
+      continue;
+    }
+    if (ch === "}") {
+      if (stack.pop() !== "{") return false;
+      i++;
+      if (stack.length === 0) return false;
+      continue;
+    }
+    if (ch === "]") {
+      if (stack.pop() !== "[") return false;
+      i++;
+      if (stack.length === 0) return false;
+      continue;
+    }
+    return false;
+  }
+
+  return stack.length > 0 && (state === "VALUE" || state === "ARR_VAL_OR_END");
+}
+
+/**
  * Recover a truncated trailing JSON object when leading prose contained a stray
  * `{` that started `unclosedTail` too early. Walks `{` offsets left-to-right
- * (bounded) and returns the first slice that repairs to an object matching
- * `predicate`.
+ * (bounded), skipping offsets that are structurally nested inside an earlier
+ * valid JSON/JSON5 container prefix, and returns the first top-level slice that
+ * repairs to an object matching `predicate`.
  */
 function extractTruncatedJsonObject(
   unclosedTail: string,
   predicate: (parsed: unknown) => boolean,
 ): string | undefined {
   let attempts = 0;
+  let activeOuterStarts: number[] = [];
   let idx = unclosedTail.indexOf("{");
   while (idx !== -1 && attempts < MAX_UNCLOSED_ATTEMPTS) {
     attempts++;
-    // Skip nested JSON property values (e.g. `"metadata": {"checked":[`) so a
-    // malformed outer object cannot be bypassed by repairing one of its fields.
-    const prefix = unclosedTail.slice(0, idx);
-    if (!/"\s*:\s*$/.test(prefix)) {
+    // Keep only earlier `{` offsets that remain syntactically valid JSON/JSON5
+    // container prefixes up to `idx`; if any does, `idx` is a nested value and
+    // must not be extracted as a standalone review object.
+    let nested = false;
+    const nextActive: number[] = [];
+    for (const outerStart of activeOuterStarts) {
+      if (isJsonContainerPrefix(unclosedTail, outerStart, idx)) {
+        nextActive.push(outerStart);
+        nested = true;
+      }
+    }
+    activeOuterStarts = nextActive;
+    if (!nested) {
       const slice = unclosedTail.slice(idx);
       if (slice.length <= MAX_FALLBACK_SCAN_CHARS) {
         try {
           const parsed: unknown = parseLenient(slice);
           if (predicate(parsed)) return slice;
-          // Stop when an outer JSON object already carries a review key with a
-          // wrong type (e.g. `{"findings":"oops","items":[{"checked":[`), rather
-          // than descending into nested objects and fabricating a clean review.
-          if (
-            typeof parsed === "object" &&
-            parsed !== null &&
-            !Array.isArray(parsed) &&
-            REVIEW_KEYS.some((k) => k in parsed)
-          ) {
-            return undefined;
-          }
         } catch {
           // Not a repairable JSON object from this offset; try the next `{`.
         }
       }
+      activeOuterStarts.push(idx);
     }
     idx = unclosedTail.indexOf("{", idx + 1);
   }

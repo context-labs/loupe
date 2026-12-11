@@ -293,12 +293,37 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
     const nonReviewNested = '{"status":"error","metadata":{"checked":[';
     expect(() => parseReviewOutput(nonReviewNested)).toThrow(/not a review/i);
 
-    // Leading JSON-looking prose (no review key) must still allow recovering a
-    // subsequent truncated review object.
+    const arrayNested = '{"status":"error","items":[{"checked":[';
+    expect(() => parseReviewOutput(arrayNested)).toThrow(/not a review/i);
+
+    const json5KeyNested = '{"status":"error", metadata: {"checked":[';
+    expect(() => parseReviewOutput(json5KeyNested)).toThrow(/not a review/i);
+
+    const commentedNested =
+      '{"status":"error", /* note */ "items": [{"a":1}, {"checked":[';
+    expect(() => parseReviewOutput(commentedNested)).toThrow(/not a review/i);
+
+    const proseBeforeMalformedNested =
+      'Prose { note\n{"status":"error","items":[{"checked":[';
+    expect(() => parseReviewOutput(proseBeforeMalformedNested)).toThrow(
+      /not a review/i,
+    );
+
+    const stringValueNested = '{"status":"error","msg":"see {\'checked\':[';
+    expect(() => parseReviewOutput(stringValueNested)).toThrow();
+
+    // Leading JSON-looking prose (no review key) and inline quoted brace must
+    // still allow recovering a subsequent truncated review object.
     const leadingJsonProse =
       'Preparing {"pattern":"src/**" before final review:\n{"summary":"Found null dereference","findings":[{"path":"src/a.ts","line":10,"severity":"warning","body":"Value may be null';
     const recovered = parseReviewOutput(leadingJsonProse);
     expect(recovered.review.summary).toBe("Found null dereference");
     expect(recovered.review.findings).toHaveLength(1);
+
+    const sameLineQuotedBrace =
+      'Note the "{" character on the same line {"summary":"Recovered","findings":[';
+    expect(parseReviewOutput(sameLineQuotedBrace).review.summary).toBe(
+      "Recovered",
+    );
   });
 });
