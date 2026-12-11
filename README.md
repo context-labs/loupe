@@ -152,9 +152,10 @@ its env-var name is in the config.
 }
 ```
 
-With that, the whole workflow is just: checkout → install the harness binary →
-`context-labs/loupe@v0` with `config: .loupe.json` and the secret in `env`. See
-Variant D in `examples/review.example.yml`.
+With that, the whole workflow is just: checkout -> (install `claude` or `codex`
+if used; `whip` is downloaded and SHA-256-verified automatically in CI, and `pi`
+runs in-process) -> `context-labs/loupe@v0` with `config: .loupe.json` and the
+secret in `env`. See Variant D in `examples/review.example.yml`.
 
 ```bash
 loupe review owner/repo#123 --config .loupe.json
