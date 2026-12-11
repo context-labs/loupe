@@ -90,6 +90,72 @@ const noLogger: WhipLogger = {
 const PATH_PROBE_TIMEOUT_MS = 5_000;
 const DOWNLOAD_TIMEOUT_MS = 135_000;
 
+/**
+ * Minimal non-secret env vars passed to `whip --version`. Prevents a
+ * PATH-shadowed `whip` binary from reading provider API keys or GitHub tokens
+ * during the version probe.
+ */
+const PROBE_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+] as const;
+
+/**
+ * Minimal non-secret env vars passed to `curl` when fetching the pinned binary.
+ * Keeps proxy and CA settings for corporate/CI runners while stripping secrets.
+ */
+const CURL_ENV_ALLOWLIST = [
+  ...PROBE_ENV_ALLOWLIST,
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "CURL_CA_BUNDLE",
+] as const;
+
+function pickEnv(
+  keys: readonly string[],
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of keys) {
+    const value = source[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+/**
+ * True when loupe must skip unverified PATH lookups and require the
+ * SHA-256-verified pinned whip binary: in CI (`CI=true` or
+ * `GITHUB_ACTIONS=true`) or when `LOUPE_PINNED_WHIP_ONLY` is `"1"` / `"true"`.
+ */
+export function shouldRequirePinnedWhip(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env["CI"] === "true" || env["GITHUB_ACTIONS"] === "true") {
+    return true;
+  }
+  const pinnedOnly = env["LOUPE_PINNED_WHIP_ONLY"]?.trim().toLowerCase();
+  return pinnedOnly === "1" || pinnedOnly === "true";
+}
+
 export function isGenuineWhipOnPath(
   timeoutMs = PATH_PROBE_TIMEOUT_MS,
 ): Promise<boolean> {
@@ -103,6 +169,7 @@ export function isGenuineWhipOnPath(
     };
     const p = spawn("whip", ["--version"], {
       stdio: ["ignore", "pipe", "ignore"],
+      env: pickEnv(PROBE_ENV_ALLOWLIST),
     });
     let stdout = "";
     const timer = setTimeout(() => {
@@ -266,7 +333,7 @@ function downloadPinnedWhip(log: WhipLogger): Promise<string | null> {
         staging,
         url,
       ],
-      { stdio: "ignore" },
+      { stdio: "ignore", env: pickEnv(CURL_ENV_ALLOWLIST) },
     );
     const timer = setTimeout(() => {
       try {
@@ -322,18 +389,23 @@ function downloadPinnedWhip(log: WhipLogger): Promise<string | null> {
 
 /**
  * The one entry point the whip harness uses: resolve which binary to spawn.
- * Prefers a genuine `whip` on PATH (identity-checked), else installs/returns
- * the pinned release from the private cache. Returns null only when neither
- * is possible (no genuine PATH binary and the download failed).
+ * In CI (or when `LOUPE_PINNED_WHIP_ONLY` is enabled), skips unverified PATH
+ * probing and always uses the SHA-256-verified pinned release. Otherwise
+ * prefers a genuine `whip` on PATH (identity-checked with a stripped env),
+ * falling back to the pinned release from the private cache. Returns null only
+ * when no valid binary can be resolved.
  */
 export async function resolveWhipBinary(
   logger: WhipLogger | null,
 ): Promise<string | null> {
-  if (await isGenuineWhipOnPath()) return "whip";
+  const requirePinned = shouldRequirePinnedWhip();
+  if (!requirePinned && (await isGenuineWhipOnPath())) return "whip";
   const installed = await installPinnedWhip(logger);
   if (installed && installed !== "whip") {
     logger?.info(
-      `no genuine whip on PATH; using pinned release ${PINNED_WHIP_TAG} from ${installed}`,
+      requirePinned
+        ? `using SHA-256-verified pinned whip release ${PINNED_WHIP_TAG} from ${installed}`
+        : `no genuine whip on PATH; using pinned release ${PINNED_WHIP_TAG} from ${installed}`,
     );
   }
   return installed;

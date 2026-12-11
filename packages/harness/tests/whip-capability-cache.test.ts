@@ -93,6 +93,9 @@ function setup(mode: string) {
   workdir = dir;
   writeFileSync(join(dir, "whip"), fakeWhip, { mode: 0o755 });
   vi.stubEnv("PATH", dir);
+  vi.stubEnv("CI", "");
+  vi.stubEnv("GITHUB_ACTIONS", "");
+  vi.stubEnv("LOUPE_PINNED_WHIP_ONLY", "");
   const debug = vi.fn();
   const warn = vi.fn();
   const logger: Logger = {
