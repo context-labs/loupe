@@ -1,7 +1,13 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import {
   anchorLabel,
@@ -60,6 +66,7 @@ import {
   asDirs,
   loadReviewers,
   loadSettings,
+  parseAllowedProviderHosts,
   resolveAutoConfigPath,
   type LoupeSettings,
   type Reviewer,
@@ -497,6 +504,79 @@ export function resolveEvalConfigPath(
   const fromCwd = resolve(configPath);
   if (existsSync(fromCwd)) return fromCwd;
   return resolve(repoDir, configPath);
+}
+
+function isPathInsideDir(dir: string, targetPath: string): boolean {
+  const resolvedDir = resolve(dir);
+  const resolvedTarget = resolve(targetPath);
+  const contains = (parent: string, child: string): boolean => {
+    const rel = relative(parent, child);
+    return (
+      rel === "" ||
+      (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+    );
+  };
+  if (contains(resolvedDir, resolvedTarget)) return true;
+  if (existsSync(resolvedDir) && existsSync(resolvedTarget)) {
+    try {
+      return contains(realpathSync(resolvedDir), realpathSync(resolvedTarget));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export type LoadCliSettingsOptions = {
+  readonly explicitConfig?: string;
+  readonly workdir: string;
+  /**
+   * When true, `workdir` is a checked-out PR head (e.g. `loupe fix <pr>`), so
+   * any config resolving inside `workdir` (whether auto-discovered or passed
+   * via `--config`) is guarded fail-closed with `WhipGuard`. When false,
+   * auto-discovered repo configs are still guarded while an explicit `--config`
+   * is treated as operator-chosen.
+   */
+  readonly prCheckout?: boolean;
+  readonly allowedProviderHosts?: readonly string[];
+  readonly logger: Logger;
+};
+
+/**
+ * Load `.loupe.json` / `.loupe/config.json` settings for CLI commands that
+ * operate on a repository checkout (`loupe fix`, `loupe local`). Auto-discovered
+ * repo configs and any config inside a verified PR checkout always pass a
+ * fail-closed `WhipGuard` built from `LOUPE_ALLOWED_PROVIDER_HOSTS`.
+ */
+export function loadCliSettings(opts: LoadCliSettingsOptions): {
+  readonly configPath: string | undefined;
+  readonly settings: LoupeSettings;
+} {
+  const isAutoDiscovered = opts.explicitConfig === undefined;
+  const configPath = isAutoDiscovered
+    ? resolveAutoConfigPath(opts.workdir)
+    : opts.explicitConfig || undefined;
+  if (!configPath) {
+    return { configPath: undefined, settings: {} };
+  }
+
+  const requireWhipGuard =
+    isAutoDiscovered ||
+    (opts.prCheckout === true && isPathInsideDir(opts.workdir, configPath));
+  if (!requireWhipGuard) {
+    return { configPath, settings: loadSettings(configPath) };
+  }
+
+  const allowedProviderHosts =
+    opts.allowedProviderHosts ??
+    parseAllowedProviderHosts(process.env.LOUPE_ALLOWED_PROVIDER_HOSTS);
+  return {
+    configPath,
+    settings: loadSettings(configPath, {
+      allowedProviderHosts,
+      logger: opts.logger,
+    }),
+  };
 }
 
 export type LocalSpec = {
@@ -1243,8 +1323,12 @@ program
           ? createStderrLogger()
           : createRootLogger("loupe-local");
       try {
-        const configPath = opts.config ?? resolveAutoConfigPath(opts.workdir);
-        const settings = configPath ? loadSettings(configPath) : {};
+        const { configPath, settings } = loadCliSettings({
+          explicitConfig: opts.config,
+          workdir: opts.workdir,
+          prCheckout: false,
+          logger,
+        });
 
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
@@ -2029,8 +2113,12 @@ program
           );
         }
 
-        const configPath = opts.config ?? resolveAutoConfigPath(opts.workdir);
-        const settings = configPath ? loadSettings(configPath) : {};
+        const { settings } = loadCliSettings({
+          explicitConfig: opts.config,
+          workdir: opts.workdir,
+          prCheckout: Boolean(prArg),
+          logger,
+        });
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
           opts.model ??

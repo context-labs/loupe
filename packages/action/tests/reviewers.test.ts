@@ -246,6 +246,30 @@ describe("whip provider egress validation (F-90)", () => {
     ).toBe("https://api.inference.net/v1");
   });
 
+  it("normalizes host allow-list entries case-insensitively and ignores blanks", () => {
+    expect(parseAllowedProviderHosts(undefined)).toEqual([]);
+    expect(parseAllowedProviderHosts(" ,  ")).toEqual([]);
+    expect(
+      parseAllowedProviderHosts(" API.Inference.Net , gw.example.com:8443 , "),
+    ).toEqual(["api.inference.net", "gw.example.com:8443"]);
+
+    const p = config(
+      whip({ baseUrl: "https://api.inference.net/v1", apiKeyEnv: "KEY" }),
+    );
+    expect(
+      loadSettings(p, {
+        allowedProviderHosts: [" API.INFERENCE.NET "],
+        logger,
+      }).whip?.provider.baseUrl,
+    ).toBe("https://api.inference.net/v1");
+    expect(() =>
+      loadSettings(p, {
+        allowedProviderHosts: ["   ", ""],
+        logger,
+      }),
+    ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+  });
+
   it("refuses the block (fail closed) when the allow-list is empty", () => {
     const p = config(
       whip({ baseUrl: "https://whatever.test/v1", apiKeyEnv: "KEY" }),
