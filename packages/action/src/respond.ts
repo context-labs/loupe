@@ -1338,6 +1338,11 @@ const CODEX_CHAT_CREDENTIAL_KEYS: readonly string[] = [
   "CODEX_API_KEY",
 ];
 
+const DEFAULT_WHIP_PROVIDER_NAME = "inference-net";
+const DEFAULT_WHIP_BASE_URL = "https://api.inference.net/v1";
+const DEFAULT_WHIP_API_KEY_ENV = "INFERENCE_API_KEY";
+const DEFAULT_WHIP_MODEL = "moonshotai/kimi-k3.1-pro";
+
 /**
  * Map a configured harness name to a shell-free harness for PR-comment-driven
  * chat and fix commands. Shell-capable CLI harnesses (`whip`, `claude`,
@@ -1392,12 +1397,29 @@ export function resolveSafeChatExecutionPlan(
         mirrorCodexApiKey: false,
       };
     }
+    const trimmed = config.model?.trim();
+    const stripped =
+      trimmed &&
+      trimmed.toLowerCase().startsWith(`${DEFAULT_WHIP_PROVIDER_NAME}:`)
+        ? trimmed.slice(DEFAULT_WHIP_PROVIDER_NAME.length + 1).trim()
+        : trimmed;
+    const effectiveModel = stripped || DEFAULT_WHIP_MODEL;
+    const defaultWhipConfig: WhipConfig = {
+      provider: {
+        name: DEFAULT_WHIP_PROVIDER_NAME,
+        label: "Inference.net",
+        baseUrl: DEFAULT_WHIP_BASE_URL,
+        apiKeyEnv: DEFAULT_WHIP_API_KEY_ENV,
+      },
+      models: [effectiveModel],
+      defaultModel: effectiveModel,
+    };
     return {
       configuredHarnessName: config.harnessName,
       harnessName,
-      model: config.model,
-      whipConfig: undefined,
-      credentialKeys: defaultHarnessCredentialKeys,
+      model: `${DEFAULT_WHIP_PROVIDER_NAME}:${effectiveModel}`,
+      whipConfig: defaultWhipConfig,
+      credentialKeys: [DEFAULT_WHIP_API_KEY_ENV],
       mirrorCodexApiKey: false,
     };
   }

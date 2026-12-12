@@ -72,9 +72,10 @@ own auth error (visible at `LOG_LEVEL=debug`).
 > commands always run through the shell-free in-process `pi` harness even when
 > `whip`, `claude`, or `codex` is configured. Local CLI logins (`~/.whip`,
 > `~/.claude`) are not used on those paths: configure API keys via the
-> credential chain (`whip.provider.apiKeyEnv`, `ANTHROPIC_API_KEY`, or
-> `OPENAI_API_KEY` / `CODEX_API_KEY`, which Loupe mirrors to `OPENAI_API_KEY`
-> for `codex`).
+> credential chain (`INFERENCE_API_KEY` for default config-less `whip`,
+> `whip.provider.apiKeyEnv` when a `whip` block is configured,
+> `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY` / `CODEX_API_KEY`, which Loupe
+> mirrors to `OPENAI_API_KEY` for `codex`).
 
 ## In CI
 

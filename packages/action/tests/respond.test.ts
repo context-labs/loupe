@@ -1424,6 +1424,39 @@ describe("resolveSafeChatExecutionPlan + real resolvePiModel parity", () => {
     expect(resolved.apiKey).toBe("vendor-secret");
   });
 
+  it("preserves built-in inference.net provider and INFERENCE_API_KEY when rerouting config-less whip", () => {
+    for (const model of [
+      "moonshotai/kimi-k3.1-pro",
+      "",
+      "inference-net:moonshotai/kimi-k3.1-pro",
+    ]) {
+      const plan = resolveSafeChatExecutionPlan(
+        {
+          harnessName: "whip",
+          model,
+          whipConfig: undefined,
+        },
+        ["MOONSHOT_API_KEY", "INFERENCE_API_KEY", "OPENAI_API_KEY"],
+      );
+      expect(plan.harnessName).toBe("pi");
+      expect(plan.model).toBe("inference-net:moonshotai/kimi-k3.1-pro");
+      expect(plan.credentialKeys).toEqual(["INFERENCE_API_KEY"]);
+      expect(plan.whipConfig?.provider).toMatchObject({
+        name: "inference-net",
+        baseUrl: "https://api.inference.net/v1",
+        apiKeyEnv: "INFERENCE_API_KEY",
+      });
+
+      const resolved = resolvePiModel(plan.model, {
+        whipConfig: plan.whipConfig,
+        env: { INFERENCE_API_KEY: "inf-secret" },
+      });
+      expect(resolved.model.baseUrl).toBe("https://api.inference.net/v1");
+      expect(resolved.model.id).toBe("moonshotai/kimi-k3.1-pro");
+      expect(resolved.apiKey).toBe("inf-secret");
+    }
+  });
+
   it("mirrors CODEX_API_KEY to OPENAI_API_KEY and resolves codex models on OpenAI", () => {
     const plan = resolveSafeChatExecutionPlan(
       {
