@@ -21,6 +21,7 @@ import {
   VERIFY_ENV_SAFELIST as CORE_VERIFY_ENV_SAFELIST,
   type ReviewResult,
 } from "@loupe/core";
+import { resolvePiModel, type WhipConfig } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
 
@@ -33,6 +34,9 @@ import {
   gitFetch,
   isSameRepoPull,
   isSensitiveFixPath,
+  normalizeSafeChatEnv,
+  resolveSafeChatExecutionPlan,
+  resolveSafeChatHarnessName,
   redactGitAuth,
   renderReviewCompletion,
   resolveInlineThreadContext,
@@ -407,6 +411,16 @@ describe("isSameRepoPull", () => {
   });
 });
 
+describe("resolveSafeChatHarnessName", () => {
+  it("routes shell-capable CLI harnesses to shell-free pi while preserving pi and custom harnesses", () => {
+    expect(resolveSafeChatHarnessName("whip")).toBe("pi");
+    expect(resolveSafeChatHarnessName("WHIP")).toBe("pi");
+    expect(resolveSafeChatHarnessName("claude")).toBe("pi");
+    expect(resolveSafeChatHarnessName("codex")).toBe("pi");
+    expect(resolveSafeChatHarnessName("pi")).toBe("pi");
+  });
+});
+
 function findRepoRoot(start: string): string {
   let dir = start;
   for (let i = 0; i < 8; i++) {
@@ -420,7 +434,7 @@ function findRepoRoot(start: string): string {
   throw new Error(`Could not locate repo root from ${start}`);
 }
 
-describe("public repo chat workflow OIDC isolation (INF-8987)", () => {
+describe("public repo chat workflow OIDC isolation", () => {
   const repoRoot = findRepoRoot(dirname(fileURLToPath(import.meta.url)));
 
   it("keeps id-token: write and secrets out of the public issue_comment workflow", () => {
@@ -1321,6 +1335,182 @@ describe("sensitive-path guard for @loupe fix", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveSafeChatExecutionPlan + real resolvePiModel parity", () => {
+  const multiProviderWhip: WhipConfig = {
+    provider: {
+      name: "primary-gw",
+      baseUrl: "https://primary.example.com/v1",
+      apiKeyEnv: "PRIMARY_GW_KEY",
+    },
+    providers: [
+      {
+        name: "vendor",
+        baseUrl: "https://vendor.example.com/v1",
+        apiKeyEnv: "VENDOR_GW_KEY",
+        models: ["vendor-only-model"],
+      },
+    ],
+    models: ["vendor/example"],
+    defaultModel: "vendor/example",
+  };
+
+  it("preserves whip primary provider routing when a primary model prefix matches a secondary provider name", () => {
+    const plan = resolveSafeChatExecutionPlan(
+      {
+        harnessName: "whip",
+        model: "vendor/example",
+        whipConfig: multiProviderWhip,
+      },
+      ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+    );
+    expect(plan.harnessName).toBe("pi");
+    expect(plan.model).toBe("primary-gw:vendor/example");
+    expect(plan.credentialKeys).toEqual(["PRIMARY_GW_KEY", "VENDOR_GW_KEY"]);
+
+    const resolved = resolvePiModel(plan.model, {
+      whipConfig: plan.whipConfig,
+      env: {
+        PRIMARY_GW_KEY: "primary-secret",
+        VENDOR_GW_KEY: "vendor-secret",
+      },
+    });
+    expect(resolved.model.baseUrl).toBe("https://primary.example.com/v1");
+    expect(resolved.model.id).toBe("vendor/example");
+    expect(resolved.apiKey).toBe("primary-secret");
+  });
+
+  it("keeps unlisted plain whip models on the configured whip provider and scopes keys", () => {
+    const plan = resolveSafeChatExecutionPlan(
+      {
+        harnessName: "whip",
+        model: "claude-sonnet-4-6",
+        whipConfig: multiProviderWhip,
+      },
+      ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+    );
+    expect(plan.model).toBe("primary-gw:claude-sonnet-4-6");
+    expect(plan.credentialKeys).toEqual(["PRIMARY_GW_KEY", "VENDOR_GW_KEY"]);
+
+    const resolved = resolvePiModel(plan.model, {
+      whipConfig: plan.whipConfig,
+      env: { PRIMARY_GW_KEY: "primary-secret" },
+    });
+    expect(resolved.model.baseUrl).toBe("https://primary.example.com/v1");
+    expect(resolved.model.id).toBe("claude-sonnet-4-6");
+    expect(resolved.apiKey).toBe("primary-secret");
+  });
+
+  it("routes secondary whip provider models to the declared secondary provider", () => {
+    const plan = resolveSafeChatExecutionPlan(
+      {
+        harnessName: "whip",
+        model: "vendor-only-model",
+        whipConfig: multiProviderWhip,
+      },
+      ["OPENAI_API_KEY"],
+    );
+    expect(plan.model).toBe("vendor:vendor-only-model");
+
+    const resolved = resolvePiModel(plan.model, {
+      whipConfig: plan.whipConfig,
+      env: { VENDOR_GW_KEY: "vendor-secret" },
+    });
+    expect(resolved.model.baseUrl).toBe("https://vendor.example.com/v1");
+    expect(resolved.model.id).toBe("vendor-only-model");
+    expect(resolved.apiKey).toBe("vendor-secret");
+  });
+
+  it("preserves built-in inference.net provider and INFERENCE_API_KEY when rerouting config-less whip", () => {
+    for (const model of [
+      "moonshotai/kimi-k3.1-pro",
+      "",
+      "inference-net:moonshotai/kimi-k3.1-pro",
+    ]) {
+      const plan = resolveSafeChatExecutionPlan(
+        {
+          harnessName: "whip",
+          model,
+          whipConfig: undefined,
+        },
+        ["MOONSHOT_API_KEY", "INFERENCE_API_KEY", "OPENAI_API_KEY"],
+      );
+      expect(plan.harnessName).toBe("pi");
+      expect(plan.model).toBe("inference-net:moonshotai/kimi-k3.1-pro");
+      expect(plan.credentialKeys).toEqual(["INFERENCE_API_KEY"]);
+      expect(plan.whipConfig?.provider).toMatchObject({
+        name: "inference-net",
+        baseUrl: "https://api.inference.net/v1",
+        apiKeyEnv: "INFERENCE_API_KEY",
+      });
+
+      const resolved = resolvePiModel(plan.model, {
+        whipConfig: plan.whipConfig,
+        env: { INFERENCE_API_KEY: "inf-secret" },
+      });
+      expect(resolved.model.baseUrl).toBe("https://api.inference.net/v1");
+      expect(resolved.model.id).toBe("moonshotai/kimi-k3.1-pro");
+      expect(resolved.apiKey).toBe("inf-secret");
+    }
+  });
+
+  it("mirrors CODEX_API_KEY to OPENAI_API_KEY and resolves codex models on OpenAI", () => {
+    const plan = resolveSafeChatExecutionPlan(
+      {
+        harnessName: "codex",
+        model: "gpt-5.4",
+        whipConfig: multiProviderWhip,
+      },
+      ["ANTHROPIC_API_KEY"],
+    );
+    expect(plan.harnessName).toBe("pi");
+    expect(plan.whipConfig).toBeUndefined();
+    expect(plan.credentialKeys).toEqual(["OPENAI_API_KEY", "CODEX_API_KEY"]);
+    const env = normalizeSafeChatEnv({ CODEX_API_KEY: "codex-only-key" }, plan);
+    expect(env.OPENAI_API_KEY).toBe("codex-only-key");
+
+    const resolved = resolvePiModel(plan.model, {
+      whipConfig: plan.whipConfig,
+      env,
+    });
+    expect(resolved.model.provider).toBe("openai");
+    expect(resolved.model.id).toBe("gpt-5.4");
+    expect(resolved.apiKey).toBe("codex-only-key");
+  });
+
+  it("maps Claude CLI aliases (sonnet/opus/opusplan/haiku) and scopes keys to Anthropic", () => {
+    for (const [alias, expectedId] of [
+      ["sonnet", "claude-sonnet-4-6"],
+      ["opus", "claude-opus-4-6"],
+      ["opusplan", "claude-opus-4-6"],
+      ["haiku", "claude-haiku-4-5"],
+    ] as const) {
+      const plan = resolveSafeChatExecutionPlan(
+        {
+          harnessName: "claude",
+          model: alias,
+          whipConfig: multiProviderWhip,
+        },
+        ["OPENAI_API_KEY"],
+      );
+      expect(plan.harnessName).toBe("pi");
+      expect(plan.whipConfig).toBeUndefined();
+      expect(plan.credentialKeys).toEqual([
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_OAUTH_TOKEN",
+      ]);
+
+      const resolved = resolvePiModel(plan.model, {
+        whipConfig: plan.whipConfig,
+        env: { ANTHROPIC_API_KEY: "anthropic-secret" },
+      });
+      expect(resolved.model.provider).toBe("anthropic");
+      expect(resolved.model.id).toBe(expectedId);
+      expect(resolved.apiKey).toBe("anthropic-secret");
     }
   });
 });

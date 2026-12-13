@@ -531,6 +531,7 @@ describe("createLoupeMcpServer tools/call", () => {
     ];
     const listLoupeThreads = vi.fn().mockResolvedValue(threads);
     const client = await connectClient({
+      allowedRepos: ["acme/app"],
       resolveToken: () => "ghp_test",
       makeOctokit: () => fakeOctokit,
       listLoupeThreads,
@@ -627,6 +628,7 @@ describe("createLoupeMcpServer tools/call", () => {
     ];
     const listLoupeThreads = vi.fn().mockResolvedValue(threads);
     const client = await connectClient({
+      allowedRepos: ["acme/app"],
       resolveToken: () => "ghp_test",
       makeOctokit: () => fakeOctokit,
       listLoupeThreads,
@@ -738,6 +740,7 @@ describe("createLoupeMcpServer tools/call", () => {
     ];
     const listLoupeThreads = vi.fn().mockResolvedValue(threads);
     const client = await connectClient({
+      allowedRepos: ["acme/app"],
       resolveToken: () => "ghp_test",
       makeOctokit: () => fakeOctokit,
       listLoupeThreads,
@@ -830,6 +833,7 @@ describe("createLoupeMcpServer tools/call", () => {
     const harvestPullRequestOutcomes = vi.fn().mockResolvedValue(prs);
 
     const client = await connectClient({
+      allowedRepos: ["acme/app"],
       resolveToken: () => "ghp_test",
       makeOctokit: () => fakeOctokit,
       harvestPullRequestOutcomes,
@@ -906,6 +910,7 @@ describe("createLoupeMcpServer tools/call", () => {
     stderr.on("data", (c) => stderrChunks.push(c.toString("utf8")));
 
     const client = await connectClient({
+      allowedRepos: ["acme/app"],
       logger: createMcpStderrLogger(stderr),
       resolveToken: () => {
         throw new Error("Missing GITHUB_TOKEN");
@@ -1028,6 +1033,7 @@ describe("runLoupeMcpStdio", () => {
       input,
       output,
       stderr,
+      allowedRepos: ["acme/app"],
       resolveToken: () => "tok_test",
       makeOctokit: () => ({}) as unknown as Octokit,
       listLoupeThreads: delayedThreads,
@@ -1188,6 +1194,7 @@ describe("runLoupeMcpStdio", () => {
       input,
       output,
       stderr,
+      allowedRepos: ["acme/app"],
       resolveToken: () => "ghp_test",
       makeOctokit: () => ({}) as Octokit,
       listLoupeThreads: delayedThreads,

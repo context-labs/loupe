@@ -57,8 +57,10 @@ import { resolveCredentials } from "@loupe/credentials";
 import {
   getHarness,
   HarnessError,
+  resolveWhipTargetForCli,
   whipApiKeyEnvs,
   type HarnessTraceEvent,
+  type WhipConfig,
 } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
@@ -1306,6 +1308,190 @@ const FORK_CHAT_REFUSAL =
   "I can't run `@loupe` commands on a fork PR from this workflow. Push the branch to this repository or run Loupe locally instead.";
 
 /**
+ * External CLI harnesses that expose unrestricted shell/bash tools with the
+ * provider API key present in the child process environment. Untrusted PR
+ * comment prompts (`@loupe <question>` and `@loupe fix`) must never execute
+ * on these harnesses; route them to the shell-free in-process `pi` harness
+ * instead.
+ */
+export const SHELL_CAPABLE_CHAT_HARNESSES: ReadonlySet<string> = new Set([
+  "whip",
+  "claude",
+  "codex",
+]);
+
+const CLAUDE_CHAT_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  sonnet: "anthropic/claude-sonnet-4-6",
+  opus: "anthropic/claude-opus-4-6",
+  opusplan: "anthropic/claude-opus-4-6",
+  haiku: "anthropic/claude-haiku-4-5",
+};
+
+const CLAUDE_CHAT_CREDENTIAL_KEYS: readonly string[] = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN",
+];
+
+const CODEX_CHAT_CREDENTIAL_KEYS: readonly string[] = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+];
+
+const DEFAULT_WHIP_PROVIDER_NAME = "inference-net";
+const DEFAULT_WHIP_BASE_URL = "https://api.inference.net/v1";
+const DEFAULT_WHIP_API_KEY_ENV = "INFERENCE_API_KEY";
+const DEFAULT_WHIP_MODEL = "moonshotai/kimi-k3.1-pro";
+
+/**
+ * Map a configured harness name to a shell-free harness for PR-comment-driven
+ * chat and fix commands. Shell-capable CLI harnesses (`whip`, `claude`,
+ * `codex`) are transparently downgraded to the in-process `pi` harness, which
+ * keeps provider credentials out of all tools and subprocesses.
+ */
+export function resolveSafeChatHarnessName(harnessName: string): string {
+  return SHELL_CAPABLE_CHAT_HARNESSES.has(harnessName.trim().toLowerCase())
+    ? "pi"
+    : harnessName;
+}
+
+export type SafeChatExecutionPlan = {
+  readonly configuredHarnessName: string;
+  readonly harnessName: string;
+  readonly model: string | undefined;
+  readonly whipConfig: WhipConfig | undefined;
+  readonly credentialKeys: readonly string[];
+  readonly mirrorCodexApiKey: boolean;
+};
+
+/**
+ * Build the shell-free execution plan (effective harness, normalized model ID,
+ * scoped credential keys, and `whipConfig`) for PR-comment-driven chat and fix
+ * commands. Preserves provider routing and credential scoping when rerouting
+ * `whip`, `claude`, or `codex` onto `pi`.
+ */
+export function resolveSafeChatExecutionPlan(
+  config: Pick<Config, "harnessName" | "model" | "whipConfig">,
+  defaultHarnessCredentialKeys: readonly string[],
+): SafeChatExecutionPlan {
+  const configured = config.harnessName.trim().toLowerCase();
+  const harnessName = resolveSafeChatHarnessName(config.harnessName);
+
+  if (configured === "whip") {
+    if (config.whipConfig) {
+      const requestedModel =
+        config.model?.trim() ||
+        config.whipConfig.defaultModel?.trim() ||
+        config.whipConfig.models[0]?.trim();
+      const target = resolveWhipTargetForCli(requestedModel, config.whipConfig);
+      const providerName = target.provider ?? config.whipConfig.provider.name;
+      const qualifiedModel = target.model
+        ? `${providerName}:${target.model}`
+        : config.model;
+      return {
+        configuredHarnessName: config.harnessName,
+        harnessName,
+        model: qualifiedModel,
+        whipConfig: config.whipConfig,
+        credentialKeys: whipApiKeyEnvs(config.whipConfig),
+        mirrorCodexApiKey: false,
+      };
+    }
+    const trimmed = config.model?.trim();
+    const stripped =
+      trimmed &&
+      trimmed.toLowerCase().startsWith(`${DEFAULT_WHIP_PROVIDER_NAME}:`)
+        ? trimmed.slice(DEFAULT_WHIP_PROVIDER_NAME.length + 1).trim()
+        : trimmed;
+    const effectiveModel = stripped || DEFAULT_WHIP_MODEL;
+    const defaultWhipConfig: WhipConfig = {
+      provider: {
+        name: DEFAULT_WHIP_PROVIDER_NAME,
+        label: "Inference.net",
+        baseUrl: DEFAULT_WHIP_BASE_URL,
+        apiKeyEnv: DEFAULT_WHIP_API_KEY_ENV,
+      },
+      models: [effectiveModel],
+      defaultModel: effectiveModel,
+    };
+    return {
+      configuredHarnessName: config.harnessName,
+      harnessName,
+      model: `${DEFAULT_WHIP_PROVIDER_NAME}:${effectiveModel}`,
+      whipConfig: defaultWhipConfig,
+      credentialKeys: [DEFAULT_WHIP_API_KEY_ENV],
+      mirrorCodexApiKey: false,
+    };
+  }
+
+  if (configured === "claude") {
+    const trimmed = config.model?.trim();
+    const mapped = trimmed
+      ? (CLAUDE_CHAT_MODEL_ALIASES[trimmed.toLowerCase()] ?? trimmed)
+      : undefined;
+    return {
+      configuredHarnessName: config.harnessName,
+      harnessName,
+      model: mapped,
+      whipConfig: undefined,
+      credentialKeys: CLAUDE_CHAT_CREDENTIAL_KEYS,
+      mirrorCodexApiKey: false,
+    };
+  }
+
+  if (configured === "codex") {
+    const trimmed = config.model?.trim();
+    const mapped = !trimmed
+      ? "openai/gpt-5.4"
+      : trimmed.includes(":") || trimmed.includes("/")
+        ? trimmed
+        : `openai/${trimmed}`;
+    return {
+      configuredHarnessName: config.harnessName,
+      harnessName,
+      model: mapped,
+      whipConfig: undefined,
+      credentialKeys: CODEX_CHAT_CREDENTIAL_KEYS,
+      mirrorCodexApiKey: true,
+    };
+  }
+
+  const customApiKeyEnvs =
+    harnessName === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
+  const credentialKeys =
+    customApiKeyEnvs.length > 0
+      ? [...new Set([...defaultHarnessCredentialKeys, ...customApiKeyEnvs])]
+      : defaultHarnessCredentialKeys;
+  return {
+    configuredHarnessName: config.harnessName,
+    harnessName,
+    model: config.model,
+    whipConfig: config.whipConfig,
+    credentialKeys,
+    mirrorCodexApiKey: false,
+  };
+}
+
+/**
+ * Normalize resolved credentials for a {@link SafeChatExecutionPlan} (for
+ * example mirroring `CODEX_API_KEY` into `OPENAI_API_KEY` when `codex` is
+ * rerouted to `pi` and only `CODEX_API_KEY` is configured).
+ */
+export function normalizeSafeChatEnv(
+  env: Record<string, string>,
+  plan: Pick<SafeChatExecutionPlan, "mirrorCodexApiKey">,
+): Record<string, string> {
+  if (
+    plan.mirrorCodexApiKey &&
+    !env["OPENAI_API_KEY"]?.trim() &&
+    env["CODEX_API_KEY"]?.trim()
+  ) {
+    return { ...env, OPENAI_API_KEY: env["CODEX_API_KEY"] };
+  }
+  return env;
+}
+
+/**
  * `@loupe fix`: check out the PR branch, let the agentic harness make the
  * requested change, then commit and push it back to the PR. Refuses on forks
  * (no push access) and reports when nothing changed.
@@ -1508,16 +1694,25 @@ async function runFix(
   };
 
   try {
-    const harness = getHarness(config.harnessName);
-    const customApiKeyEnvs =
-      harness.name === "pi" || harness.name === "whip"
-        ? whipApiKeyEnvs(config.whipConfig)
-        : [];
-    const credentialKeys =
-      customApiKeyEnvs.length > 0
-        ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
-        : harness.credentialKeys;
-    const env = await resolveCredentials(credentialKeys, config.providers);
+    const safeHarnessName = resolveSafeChatHarnessName(config.harnessName);
+    if (safeHarnessName !== config.harnessName) {
+      logger.info(
+        "Routing @loupe fix through shell-free in-process pi harness instead of shell-capable harness",
+        {
+          configuredHarness: config.harnessName,
+          effectiveHarness: safeHarnessName,
+        },
+      );
+    }
+    const harness = getHarness(safeHarnessName);
+    const execution = resolveSafeChatExecutionPlan(
+      config,
+      harness.credentialKeys,
+    );
+    const env = normalizeSafeChatEnv(
+      await resolveCredentials(execution.credentialKeys, config.providers),
+      execution,
+    );
     const pull = await fetchPullContext(octokit, ref);
     diffPath = writeDiffFile(pull.files, logger);
 
@@ -1605,13 +1800,13 @@ async function runFix(
               ? { threadContext: opts.threadContext }
               : {}),
           }),
-      model: config.model,
+      model: execution.model,
       agentic: true,
       readOnly: false,
       allowedReadPaths: [diffPath],
       workdir: fixCwd,
       env,
-      whipConfig: config.whipConfig,
+      whipConfig: execution.whipConfig,
       maxTurns: config.maxTurns,
       reasoning: config.reasoning,
       cacheKey:
@@ -1685,13 +1880,13 @@ async function runFix(
               : {}),
             ...(findings && findings.length > 0 ? { findings } : {}),
           }),
-          model: config.model,
+          model: execution.model,
           agentic: true,
           readOnly: false,
           allowedReadPaths: [diffPath],
           workdir: fixCwd,
           env,
-          whipConfig: config.whipConfig,
+          whipConfig: execution.whipConfig,
           maxTurns: Math.min(config.maxTurns ?? 10, 8),
           reasoning: config.reasoning,
           cacheKey:
@@ -2531,7 +2726,7 @@ export async function handleComment(
   // PR-head checkout: chat commands run with base-repo credentials and
   // potentially tool-capable agents, so fork PRs (including deleted forks with
   // head.repo === null) must be refused regardless of whether the calling
-  // workflow gated forks (INF-9039).
+  // workflow gated forks.
   let initialPr: Awaited<ReturnType<Octokit["pulls"]["get"]>>["data"];
   try {
     ({ data: initialPr } = await octokit.pulls.get(ref));
@@ -2917,16 +3112,25 @@ export async function handleComment(
   let chatDiffPath: string | undefined;
   let headlessWorkdir: string | undefined;
   try {
-    const harness = getHarness(config.harnessName);
-    const customApiKeyEnvs =
-      harness.name === "pi" || harness.name === "whip"
-        ? whipApiKeyEnvs(config.whipConfig)
-        : [];
-    const credentialKeys =
-      customApiKeyEnvs.length > 0
-        ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
-        : harness.credentialKeys;
-    const env = await resolveCredentials(credentialKeys, config.providers);
+    const safeHarnessName = resolveSafeChatHarnessName(config.harnessName);
+    if (safeHarnessName !== config.harnessName) {
+      logger.info(
+        "Routing @loupe chat question through shell-free in-process pi harness instead of shell-capable harness",
+        {
+          configuredHarness: config.harnessName,
+          effectiveHarness: safeHarnessName,
+        },
+      );
+    }
+    const harness = getHarness(safeHarnessName);
+    const execution = resolveSafeChatExecutionPlan(
+      config,
+      harness.credentialKeys,
+    );
+    const env = normalizeSafeChatEnv(
+      await resolveCredentials(execution.credentialKeys, config.providers),
+      execution,
+    );
     const pull = await fetchPullContext(octokit, ref);
     const agenticChat = checkoutPrHeadForRead(
       config.workdir,
@@ -2949,12 +3153,13 @@ export async function handleComment(
           ? { threadContext: threadCtx.promptContext }
           : {}),
       }),
-      model: config.model,
+      model: execution.model,
       agentic: agenticChat,
+      readOnly: true,
       allowedReadPaths: chatDiffPath ? [chatDiffPath] : undefined,
       workdir: chatWorkdir,
       env,
-      whipConfig: config.whipConfig,
+      whipConfig: execution.whipConfig,
       maxTurns: config.maxTurns ? Math.min(config.maxTurns, 10) : 10,
       reasoning: config.reasoning,
       cacheKey:
