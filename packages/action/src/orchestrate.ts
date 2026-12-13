@@ -178,6 +178,59 @@ async function checkPublishableFailOpen(
 }
 
 /**
+ * Head SHAs a combined-summary write speaks for: the run's prefetched head
+ * plus every completed reviewer's reviewed head.
+ */
+function summaryAnchorShas(
+  outcomes: readonly (ReviewerOutcome | undefined)[],
+  prefetchedHeadSha: string | undefined,
+): Set<string> {
+  const shas = new Set<string>();
+  if (prefetchedHeadSha) shas.add(prefetchedHeadSha);
+  for (const o of outcomes) {
+    if (o?.ok && o.result.reviewedHeadSha) shas.add(o.result.reviewedHeadSha);
+  }
+  return shas;
+}
+
+/**
+ * Freshness gate for progressive and final combined-summary writes. The
+ * summary carries per-reviewer blocker and scope-cleared state for one head,
+ * so it must never overwrite the summary after a push moved the head (the
+ * push triggers its own run): compare the live head to the run's anchor head
+ * as well as the open state. Reviewers that saw different heads mean a push
+ * landed mid-run, so the write is skipped. Lookup errors fail open, matching
+ * the existing open-state gate; with no anchor head only open state is
+ * checked.
+ */
+async function checkSummaryFreshness(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+  context: string,
+  anchorShas: ReadonlySet<string>,
+): Promise<
+  { readonly fresh: true } | { readonly fresh: false; readonly reason: string }
+> {
+  if (anchorShas.size > 1) return { fresh: false, reason: "head-moved" };
+  const [anchor] = anchorShas;
+  if (anchor) {
+    const verdict = await checkPublishableFailOpen(
+      octokit,
+      ref,
+      anchor,
+      logger,
+      context,
+    );
+    return verdict.publishable
+      ? { fresh: true }
+      : { fresh: false, reason: verdict.reason };
+  }
+  const open = await checkPrOpenFailOpen(octokit, ref, logger, context);
+  return open.open ? { fresh: true } : { fresh: false, reason: open.reason };
+}
+
+/**
  * Freshness gate for an empty produced review. A scope-cleared outcome clears
  * the reviewer's prior blockers, so it must never publish against a moved
  * head or a closed/merged PR: convert it to `skipped` (which preserves the
@@ -927,7 +980,7 @@ export async function runReviews(
   };
 
   // Build the RunInput for each reviewer (or a single default review) without
-  // posting — the orchestrator deduplicates the union before publishing.
+  // posting - the orchestrator deduplicates the union before publishing.
   type InputEntry = {
     label: string;
     input: RunInput;
@@ -2093,13 +2146,19 @@ export async function runReviews(
                 Boolean(o.result.summaryBody))),
         );
         if (hasPending && hasCompletedRealOutcome) {
-          const open = await checkPrOpenFailOpen(
+          const fresh = await checkSummaryFreshness(
             sharedOctokit,
             ref,
             logger,
             `progressive summary (${label})`,
+            summaryAnchorShas(outcomeSlots, prefetchedPull?.headSha),
           );
-          if (open.open) {
+          if (!fresh.fresh) {
+            logger.warn("Skipping progressive combined summary - stale run", {
+              reviewer: label,
+              reason: fresh.reason,
+            });
+          } else {
             try {
               await upsertCombinedSummary(
                 sharedOctokit,
@@ -3028,21 +3087,24 @@ export async function runReviews(
     );
   if (allNonEmptySkipped) {
     logger.warn(
-      "Skipping combined summary — all active reviewers were skipped",
+      "Skipping combined summary - all active reviewers were skipped",
     );
     return outcomes;
   }
 
-  // Gate the combined summary on the PR being still open (issue #39).
-  const open = await checkPrOpenFailOpen(
+  // Gate the combined summary on the PR being still open (issue #39) AND
+  // still at the head this run reviewed: a push mid-run must not let this
+  // run's blocker or scope-cleared state overwrite the newer run's summary.
+  const fresh = await checkSummaryFreshness(
     sharedOctokit,
     ref,
     logger,
     "final combined summary",
+    summaryAnchorShas(outcomes, prefetchedPull?.headSha),
   );
-  if (!open.open) {
-    logger.warn("Skipping combined summary - PR is no longer open", {
-      reason: open.reason,
+  if (!fresh.fresh) {
+    logger.warn("Skipping combined summary - PR is no longer open or fresh", {
+      reason: fresh.reason,
     });
     return outcomes;
   }

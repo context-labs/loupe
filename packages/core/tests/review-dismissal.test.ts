@@ -38,20 +38,28 @@ function makeLogger() {
   return logger;
 }
 
+/**
+ * Build a combined summary in Loupe's real structure: heading first, then the
+ * sections, then the protected footer (optional state line directly above the
+ * trailing `loupe:summary:combined` marker).
+ */
 function makeCombinedSummary(
   sections: ReadonlyArray<{
     readonly reviewer: string;
     readonly row: CombinedSummaryRow;
     readonly extraBody?: string;
   }>,
+  stateLine?: string,
 ): string {
-  const parts = ["<!-- loupe:summary:combined -->"];
+  const parts = ["## 🔍 Loupe review · ✅ No issues"];
   for (const s of sections) {
     parts.push(`<!-- loupe:section:${s.reviewer}:start -->`);
     parts.push(encodeSummaryRow(s.row));
     if (s.extraBody) parts.push(s.extraBody);
     parts.push(`<!-- loupe:section:${s.reviewer}:end -->`);
   }
+  if (stateLine) parts.push(stateLine);
+  parts.push("<!-- loupe:summary:combined -->");
   return parts.join("\n");
 }
 
@@ -585,15 +593,15 @@ describe("dismissStaleLoupeRequestChanges", () => {
         {
           id: 901,
           user: { login: "shared-maintainer" },
-          body: [
-            makeCombinedSummary([
+          body: makeCombinedSummary(
+            [
               {
                 reviewer: "backend",
                 row: { verdict: "✅ LGTM", scope: "full", blockers: 0 },
               },
-            ]),
+            ],
             '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[36]} -->',
-          ].join("\n\n"),
+          ),
         },
       ],
       reviewCommentsByReviewId: {
@@ -2321,15 +2329,15 @@ describe("dismissStaleLoupeRequestChanges", () => {
     const listReviews = vi.fn();
     const listComments = vi.fn();
     const dismissReview = vi.fn(async () => ({}));
-    const patCombinedWithRecordedId = [
-      makeCombinedSummary([
+    const patCombinedWithRecordedId = makeCombinedSummary(
+      [
         {
           reviewer: "backend",
           row: { verdict: "✅ No issues", scope: "full", blockers: 0 },
         },
-      ]),
+      ],
       '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[204]} -->',
-    ].join("\n");
+    );
     const patOctokit = {
       users: {
         getAuthenticated: vi.fn(async () => {
@@ -2564,6 +2572,132 @@ describe("dismissStaleLoupeRequestChanges", () => {
     expect(dismissReview).toHaveBeenCalledWith(
       expect.objectContaining({ review_id: 206 }),
     );
+  });
+});
+
+describe("round-2 quoted summary marker spoofing under a shared PAT", () => {
+  const SELF = "shared-pat-human";
+  const humanReview = (id: number) => ({
+    id,
+    state: "CHANGES_REQUESTED",
+    user: { login: SELF },
+    body: "Human review: please fix naming.",
+  });
+  const realCombined = {
+    id: 800,
+    user: { login: SELF },
+    body: makeCombinedSummary([
+      {
+        reviewer: "backend",
+        row: { verdict: "✅ No issues", scope: "full", blockers: 0 },
+      },
+    ]),
+  };
+
+  it("never imports reviewIds from a prose-wrapped or quoted combined marker", async () => {
+    const spoof = {
+      id: 801,
+      user: { login: SELF },
+      body: [
+        "Quoting Loupe's footer for the team:",
+        '<!-- loupe:state:{"v":1,"reviewers":{},"reviewIds":[999]} -->',
+        "<!-- loupe:summary:combined -->",
+      ].join("\n"),
+    };
+    const quoted = {
+      id: 802,
+      user: { login: SELF },
+      body: [
+        "> ## 🔍 Loupe review · ✅ No issues",
+        '<!-- loupe:state:{"v":1,"reviewers":{},"reviewIds":[998]} -->',
+        "<!-- loupe:summary:combined -->",
+      ].join("\n"),
+    };
+    for (const fake of [spoof, quoted]) {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        selfLogin: SELF,
+        reviews: [humanReview(999), humanReview(998)],
+        issueComments: [realCombined, fake],
+      });
+      const res = await dismissStaleLoupeRequestChanges(
+        octokit,
+        REF,
+        makeLogger(),
+        { runHeadSha: SHA_HEAD, requireSummary: true },
+      );
+      expect(res.dismissedReviewIds).toEqual([]);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // upsertCombinedSummary must not carry the spoofed IDs into the real footer.
+    const listComments = vi.fn();
+    const upsertApi = {
+      paginate: vi.fn(async (fn: unknown) =>
+        fn === listComments ? [realCombined, spoof] : [],
+      ),
+      users: {
+        getAuthenticated: vi.fn(async () => ({ data: { login: SELF } })),
+      },
+      issues: {
+        listComments,
+        createComment: vi.fn(async () => ({})),
+        updateComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+    const { body: merged } = await upsertCombinedSummary(
+      upsertApi,
+      REF,
+      realCombined.body,
+    );
+    expect(merged).not.toContain("999");
+  });
+
+  it("never imports reviewIds from a prose-wrapped standalone summary footer", async () => {
+    const spoof = {
+      id: 803,
+      user: { login: SELF },
+      body: [
+        "Hey, Loupe printed this earlier:",
+        '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[997]} -->',
+        `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+      ].join("\n"),
+    };
+    const { octokit, dismissReview } = makeDismissOctokit({
+      selfLogin: SELF,
+      reviews: [humanReview(997)],
+      issueComments: [realCombined, spoof],
+    });
+    const res = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      makeLogger(),
+      { runHeadSha: SHA_HEAD, requireSummary: true },
+    );
+    expect(res.dismissedReviewIds).toEqual([]);
+    expect(dismissReview).not.toHaveBeenCalled();
+
+    // A trusted standalone with the same IDs is honored (positive control).
+    const trusted = {
+      id: 804,
+      user: { login: SELF },
+      body: [
+        "## 🔍 Loupe · backend · ✅ No issues",
+        "",
+        '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[997]} -->',
+        `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+      ].join("\n"),
+    };
+    const ok = makeDismissOctokit({
+      selfLogin: SELF,
+      reviews: [humanReview(997)],
+      issueComments: [realCombined, trusted],
+    });
+    expect(
+      await dismissStaleLoupeRequestChanges(ok.octokit, REF, makeLogger(), {
+        runHeadSha: SHA_HEAD,
+        requireSummary: true,
+      }),
+    ).toEqual({ dismissedReviewIds: [997] });
   });
 });
 
@@ -2818,6 +2952,38 @@ describe("dismissStaleLoupeRequestChanges with viewerCanResolve=false open threa
       skippedReason: "unauthorized-blocker-resolution",
     });
     expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("does not let an idempotent retry ack mask an unauthorized dismissal confirmation", async () => {
+    const thread = {
+      ...openThread([
+        reply(
+          "github-actions",
+          `✅ Dismissed by @pr-author (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("pr-author", "accepted")}`,
+          3020,
+        ),
+        reply(
+          "github-actions",
+          "This Loupe review thread is already dismissed.",
+          3021,
+        ),
+      ]),
+      isResolved: true,
+      resolvedBy: { login: "github-actions" },
+    };
+    const unauthorized = await run(thread, {
+      collaboratorPermissions: { "pr-author": "read" },
+    });
+    expect(unauthorized.res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "unauthorized-blocker-resolution",
+    });
+    expect(unauthorized.dismissReview).not.toHaveBeenCalled();
+
+    const authorized = await run(thread, {
+      collaboratorPermissions: { "pr-author": "write" },
+    });
+    expect(authorized.res).toEqual({ dismissedReviewIds: [300] });
   });
 
   it("accepts a reasonless dismissal confirmation from an authorized actor", async () => {

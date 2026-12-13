@@ -31,6 +31,7 @@ import {
   formatModelDisplay,
   formatModelList,
   getSelfLogin,
+  isAuthorizedDismissalActor,
   isBotLogin,
   isSameActor,
   listLoupeThreads,
@@ -216,7 +217,7 @@ function isOutOfScopeOutcome(o: ReviewerOutcome): boolean {
 
 /**
  * When the PR merged or closed while an `@loupe review` re-review was running,
- * the ack is still resolved — but with a short closure message instead of the
+ * the ack is still resolved - but with a short closure message instead of the
  * verdict summary, so findings never land on a dead PR (issue #39). Returns the
  * closure message, or `undefined` when the PR is still open (post the verdict).
  * Pure so the gate is unit-testable without a network mock.
@@ -226,10 +227,10 @@ export function closureMessageIfPrNotOpen(pr: {
   state: string;
 }): string | undefined {
   if (pr.merged) {
-    return "⏸️ Re-review ran, but the PR merged before loupe could publish — nothing was posted.";
+    return "⏸️ Re-review ran, but the PR merged before loupe could publish - nothing was posted.";
   }
   if (pr.state === "closed") {
-    return "⏸️ Re-review ran, but the PR closed before loupe could publish — nothing was posted.";
+    return "⏸️ Re-review ran, but the PR closed before loupe could publish - nothing was posted.";
   }
   return undefined;
 }
@@ -2635,11 +2636,30 @@ export async function handleComment(
         selfLogin = undefined;
       }
     }
-    const alreadyHasDismissalMarker = priorReplies.some(
-      (r) =>
-        Boolean(parseTrustedDismissalReply(r.body)) &&
-        (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
-    );
+    const priorDismissal = priorReplies
+      .filter(
+        (r) =>
+          !r.hasLeadingWhitespace &&
+          (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
+      )
+      .map((r) => parseTrustedDismissalReply(r.body))
+      .findLast((parsed) => parsed !== undefined);
+    // The idempotent retry ack must not bypass authorization: a prior
+    // confirmation only short-circuits when its recorded actor is positively
+    // authorized now. Otherwise post a fresh confirmation for the current
+    // (gate-authorized) commenter so the thread carries a valid record.
+    let alreadyHasDismissalMarker = false;
+    if (priorDismissal && typeof isAuthorizedDismissalActor === "function") {
+      try {
+        alreadyHasDismissalMarker = await isAuthorizedDismissalActor(
+          octokit,
+          ref,
+          priorDismissal.actor,
+        );
+      } catch {
+        alreadyHasDismissalMarker = false;
+      }
+    }
     const loupeThread = threadCtx.loupeThread;
     const maybeDismissStaleRequestChanges = async (): Promise<void> => {
       if (

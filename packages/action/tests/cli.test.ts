@@ -7,8 +7,11 @@ import type { Harness } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ReviewResult } from "@loupe/core";
+
 import {
   buildLocalReviewerSpecs,
+  cliAggregateDismissalHeadSha,
   formatLocalReviewText,
   parseCliEnsemble,
   parsePr,
@@ -16,6 +19,7 @@ import {
   resolveCliReviewerOptions,
   resolveEvalConfigPath,
   resolveToken,
+  runCliAggregateStaleDismissal,
 } from "../src/cli";
 import type { LoupeSettings, Reviewer } from "../src/reviewers";
 
@@ -316,5 +320,124 @@ describe("CLI helpers", () => {
     expect(settled[1]?.ok).toBe(true);
     expect(produce).toHaveBeenCalledTimes(1);
     expect(produce.mock.calls[0]?.[0]?.reviewerName).toBe("healthy");
+  });
+});
+
+describe("multi-reviewer CLI aggregate stale-review dismissal", () => {
+  const HEAD = "d".repeat(40);
+  const cleanResult = (over: Partial<ReviewResult> = {}): ReviewResult =>
+    ({
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: "ok",
+      inline: [],
+      overflow: [],
+      dropped: [],
+      reviewedHeadSha: HEAD,
+      diagnostics: {
+        mode: "agentic",
+        verify: "skipped",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+        outOfScopeDropped: 0,
+        profileDropped: 0,
+        verifyDropped: 0,
+        dismissedDropped: 0,
+        offDiff: 0,
+        salvagedFindings: 0,
+        crossReviewerDropped: 0,
+        cappedDropped: 0,
+        degradedLegs: [],
+      },
+      ...over,
+    }) as unknown as ReviewResult;
+  const base = {
+    configuredReviewers: 2,
+    failed: 0,
+    filtered: false,
+    dryRun: false,
+  };
+  const logger = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: vi.fn(),
+  } as unknown as Logger;
+  const ref = { owner: "acme", repo: "app", pull_number: 7 };
+
+  it("runs one aggregate dismissal pass after all reviewers finish clean", async () => {
+    const dismiss = vi.fn(async () => ({ dismissedReviewIds: [1] }));
+    const ran = await runCliAggregateStaleDismissal(
+      {} as never,
+      ref,
+      logger,
+      { ...base, results: [cleanResult(), cleanResult()] },
+      dismiss as never,
+    );
+    expect(ran).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledWith({}, ref, logger, {
+      runHeadSha: HEAD,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+      requireSummary: true,
+    });
+  });
+
+  it("skips the aggregate pass for filtered, partial, failed, degraded, blocking, dry, or split-head runs", async () => {
+    const results = [cleanResult(), cleanResult()];
+    const cases = [
+      { ...base, results, filtered: true },
+      { ...base, results, dryRun: true },
+      { ...base, results, failed: 1 },
+      { ...base, results: [cleanResult()] },
+      {
+        ...base,
+        results: [
+          cleanResult(),
+          cleanResult({
+            diagnostics: {
+              ...cleanResult().diagnostics,
+              incremental: "unknown",
+            },
+          }),
+        ],
+      },
+      {
+        ...base,
+        results: [cleanResult(), cleanResult({ requestedChanges: true })],
+      },
+      {
+        ...base,
+        results: [
+          cleanResult(),
+          cleanResult({ skipped: { reason: "head-moved" } } as never),
+        ],
+      },
+      {
+        ...base,
+        results: [
+          cleanResult(),
+          cleanResult({ reviewedHeadSha: "e".repeat(40) }),
+        ],
+      },
+    ];
+    for (const input of cases) {
+      expect(cliAggregateDismissalHeadSha(input)).toBeUndefined();
+      const dismiss = vi.fn();
+      expect(
+        await runCliAggregateStaleDismissal(
+          {} as never,
+          ref,
+          logger,
+          input,
+          dismiss as never,
+        ),
+      ).toBe(false);
+      expect(dismiss).not.toHaveBeenCalled();
+    }
   });
 });

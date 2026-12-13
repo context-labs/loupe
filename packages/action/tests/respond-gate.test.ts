@@ -256,6 +256,7 @@ vi.mock("@loupe/core", async () => {
     formatModelList: actual.formatModelList,
     resolveEffectiveCacheRetention: actual.resolveEffectiveCacheRetention,
     parseTrustedDismissalReply: actual.parseTrustedDismissalReply,
+    isAuthorizedDismissalActor: actual.isAuthorizedDismissalActor,
     parseFindingMarker: actual.parseFindingMarker,
     parseLoupeThreadComment: actual.parseLoupeThreadComment,
     fenceUntrusted: actual.fenceUntrusted,
@@ -2437,6 +2438,91 @@ describe("respond hardening regressions", () => {
     );
   });
 
+  it("does not let the idempotent retry ack bypass authorization of a prior unauthorized dismissal", async () => {
+    state.merged = false;
+    state.closed = false;
+    resolveReviewThread.mockClear();
+    replyToReviewComment.mockClear();
+    const priorUnauthorized = {
+      id: 712,
+      author: "github-actions[bot]",
+      body: "✅ Dismissed by @pr-author (meh). Loupe will not re-raise this finding on this PR.\n\n<!-- loupe:dismissed-by:pr-author reason:meh -->",
+    };
+    getCollaboratorPermissionLevel.mockImplementation(async (params) => ({
+      data: {
+        permission:
+          (params as { username?: string } | undefined)?.username ===
+          "pr-author"
+            ? "read"
+            : "write",
+      },
+    }));
+    try {
+      listLoupeThreads.mockResolvedValueOnce([
+        {
+          ...sampleLoupeThread,
+          isResolved: true,
+          replies: [priorUnauthorized],
+        },
+      ]);
+      await handleComment(
+        eventConfig("@loupe dismiss accepted", "OWNER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 713,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      expect(replyToReviewComment).toHaveBeenCalledTimes(1);
+      const posted = String(replyToReviewComment.mock.calls[0]?.[3] ?? "");
+      expect(posted).not.toContain("already dismissed");
+      expect(posted).toContain("✅ Dismissed by @alice (accepted)");
+      expect(posted).toContain(
+        "<!-- loupe:dismissed-by:alice reason:accepted -->",
+      );
+
+      // A leading-whitespace confirmation is never treated as a prior dismissal.
+      replyToReviewComment.mockClear();
+      listLoupeThreads.mockResolvedValueOnce([
+        {
+          ...sampleLoupeThread,
+          isResolved: true,
+          replies: [
+            {
+              id: 714,
+              author: "github-actions[bot]",
+              body: "✅ Dismissed by @alice (ok). Loupe will not re-raise this finding on this PR.\n\n<!-- loupe:dismissed-by:alice reason:ok -->",
+              hasLeadingWhitespace: true,
+            },
+          ],
+        },
+      ]);
+      await handleComment(
+        eventConfig("@loupe dismiss ok", "OWNER", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 715,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
+      const posted2 = String(replyToReviewComment.mock.calls[0]?.[3] ?? "");
+      expect(posted2).not.toContain("already dismissed");
+      expect(posted2).toContain("✅ Dismissed by @alice (ok)");
+    } finally {
+      getCollaboratorPermissionLevel.mockImplementation(async () => ({
+        data: { permission: "write" },
+      }));
+    }
+  });
+
   it("gates push on verify-command failure in @loupe fix, rolls back cleanly preserving gitignored deps, fences repair verify output, posts collapsible diff patch, and sets process.exitCode = 1", async () => {
     state.merged = false;
     state.closed = false;
@@ -3684,7 +3770,7 @@ describe("respond hardening regressions", () => {
     replyToReviewComment.mockClear();
 
     const combinedSummary = [
-      "<!-- loupe:summary:combined -->",
+      "## 🔍 Loupe review · ✅ No issues",
       "<!-- loupe:section:backend:start -->",
       `<!-- loupe:row:${JSON.stringify({
         verdict: "🔴 1 blocker",
@@ -3702,6 +3788,7 @@ describe("respond hardening regressions", () => {
         ],
       })} -->`,
       "<!-- loupe:section:backend:end -->",
+      "<!-- loupe:summary:combined -->",
     ].join("\n");
 
     listLoupeThreads.mockResolvedValueOnce([sampleLoupeThread]);
@@ -3819,7 +3906,7 @@ describe("respond hardening regressions", () => {
               id: 400,
               user: { login: "github-actions[bot]" },
               body: [
-                "<!-- loupe:summary:combined -->",
+                "## 🔍 Loupe review · ✅ No issues",
                 "<!-- loupe:section:backend:start -->",
                 `<!-- loupe:row:${JSON.stringify({
                   verdict: "🔴 1 blocker",
@@ -3828,6 +3915,7 @@ describe("respond hardening regressions", () => {
                   unanchoredBlockers: 0,
                 })} -->`,
                 "<!-- loupe:section:backend:end -->",
+                "<!-- loupe:summary:combined -->",
               ].join("\n"),
             },
           ];
@@ -3897,7 +3985,7 @@ describe("respond hardening regressions", () => {
               id: 401,
               user: { login: "github-actions[bot]" },
               body: [
-                "<!-- loupe:summary:combined -->",
+                "## 🔍 Loupe review · ✅ No issues",
                 "<!-- loupe:section:security:start -->",
                 `<!-- loupe:row:${JSON.stringify({
                   verdict: "🔴 1 blocker",
@@ -3906,6 +3994,7 @@ describe("respond hardening regressions", () => {
                   unanchoredBlockers: 1,
                 })} -->`,
                 "<!-- loupe:section:security:end -->",
+                "<!-- loupe:summary:combined -->",
               ].join("\n"),
             },
           ];
@@ -3990,7 +4079,7 @@ describe("respond hardening regressions", () => {
               id: 402,
               user: { login: "github-actions[bot]" },
               body: [
-                "<!-- loupe:summary:combined -->",
+                "## 🔍 Loupe review · ✅ No issues",
                 "<!-- loupe:section:backend:start -->",
                 `<!-- loupe:row:${JSON.stringify({
                   verdict: "🔴 1 blocker",
@@ -3999,6 +4088,7 @@ describe("respond hardening regressions", () => {
                   unanchoredBlockers: 0,
                 })} -->`,
                 "<!-- loupe:section:backend:end -->",
+                "<!-- loupe:summary:combined -->",
               ].join("\n"),
             },
           ];

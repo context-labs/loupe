@@ -95,6 +95,8 @@ export type RunInput = {
   readonly deferSummary?: boolean;
   /** Never dismiss stale `CHANGES_REQUESTED` reviews (reviewer-filtered or partial runs). */
   readonly skipStaleReviewDismissal?: boolean;
+  /** Ad-hoc scope narrowing (CLI `--dir`): never scope-clear, carry prior blockers, never dismiss. */
+  readonly scopeFiltered?: boolean;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
   /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
@@ -299,6 +301,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     ...(input.skipStaleReviewDismissal
       ? { skipStaleReviewDismissal: true }
       : {}),
+    ...(input.scopeFiltered ? { scopeFiltered: true } : {}),
     trace: input.trace,
     logger,
   };
@@ -380,9 +383,9 @@ export function formatResult(result: ReviewResult): string {
     (result.droppedCount > 0
       ? `, ${result.droppedCount} off-diff note(s)`
       : "") +
-    (result.requestedChanges ? " — requested changes" : "") +
+    (result.requestedChanges ? " - requested changes" : "") +
     (isDegraded(d)
-      ? ` — degraded (mode=${d.mode}, verify=${d.verify}, scope=${d.incremental}, malformed=${d.malformedDropped.findings + d.malformedDropped.concerns}${
+      ? ` - degraded (mode=${d.mode}, verify=${d.verify}, scope=${d.incremental}, malformed=${d.malformedDropped.findings + d.malformedDropped.concerns}${
           d.degradedLegs.length > 0
             ? `, failedLegs=${d.degradedLegs.join("|")}`
             : ""

@@ -92,8 +92,8 @@ type FakeGitHub = {
   listCommentsError?: Error;
   /**
    * State the PR is in by publish time, simulated by the SECOND `pulls.get`
-   * (the pre-publish freshness check). The first call — fetching context at
-   * run start — still returns the open PR at SHA_B. `"open"` keeps it
+   * (the pre-publish freshness check). The first call - fetching context at
+   * run start - still returns the open PR at SHA_B. `"open"` keeps it
    * publishable; `"merged"` / `"closed"` skip publishing; `"moved"` reports a
    * head different from SHA_B so the review is anchored to a stale commit.
    */
@@ -130,6 +130,8 @@ type FakeGitHub = {
   statefulWrites?: boolean;
   /** Optional full prior standalone summary body (overrides `priorSummarySha`). */
   priorSummaryBody?: string;
+  /** Optional `changed_files` count on the PR (exceeding `files` marks truncation). */
+  changedFiles?: number;
 };
 
 function fakeOctokit(gh: FakeGitHub) {
@@ -242,6 +244,9 @@ function fakeOctokit(gh: FakeGitHub) {
             title: gh.title ?? "Change A and B",
             body: gh.description ?? "desc",
             head: { sha: effectiveHeadSha },
+            ...(gh.changedFiles !== undefined
+              ? { changed_files: gh.changedFiles }
+              : {}),
           },
         };
       }),
@@ -326,7 +331,7 @@ function fakeOctokit(gh: FakeGitHub) {
               {
                 id: 1,
                 user: { login: gh.selfLogin ?? "bot" },
-                body: `### summary\n\n<!-- loupe:summary:code sha=${gh.priorSummarySha} -->`,
+                body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${gh.priorSummarySha} -->`,
               },
             ]
           : [];
@@ -424,7 +429,7 @@ function fakeHarness(script: {
  * leg throw and another succeed. A model whose script is an Error throws on
  * EVERY call (agentic and the headless fallback alike) so produceOne's own
  * agentic→one-shot retry also fails and the throw propagates to the ensemble
- * loop — the shape of a real timeout/quota death. A string script answers that
+ * loop - the shape of a real timeout/quota death. A string script answers that
  * model's agentic review. The verify pass is detected by its system-prompt prefix
  * and answered from the optional `verify` script (defaulting to "" → invalid).
  */
@@ -574,7 +579,7 @@ describe("reviewResultFromProduced: cap × dedup verdict", () => {
 
   it("the cap never resurrects a blocker that dedup removed", () => {
     // Dedup leaves only a warning; capping that set cannot put the removed
-    // blocker back — inline or overflow — so the verdict stays off.
+    // blocker back - inline or overflow - so the verdict stays off.
     const produced = producedWith([blocker, warning], 1);
     const deduped = reviewResultFromProduced(produced, [warning]);
     expect(deduped.requestedChanges).toBe(false);
@@ -924,7 +929,7 @@ describe("runReview end to end", () => {
     );
     expect(agenticCtx.systemPrompt).toContain("Procedure — do these before");
 
-    // The verify pass ran agentic over the one in-scope finding — it has the
+    // The verify pass ran agentic over the one in-scope finding - it has the
     // same checkout the primary pass did, so it can read surrounding code.
     expect(contexts[1]!.agentic).toBe(true);
     expect(contexts[1]!.userPrompt).toContain("#0 [warning] svc/b.ts:11");
@@ -1317,7 +1322,7 @@ describe("runReview end to end", () => {
     // Two models both survive. Model A raises an off-diff finding (unusable line)
     // and a highlight; model B raises the same off-diff finding reworded, plus a
     // concern and a highlight A didn't have. Before #40's fix, only the first
-    // survivor's review body was kept — B's concern and the union of dropped
+    // survivor's review body was kept - B's concern and the union of dropped
     // notes were silently discarded.
     const api = fakeOctokit({});
     const fullReview = JSON.stringify({
@@ -1340,7 +1345,7 @@ describe("runReview end to end", () => {
       "model-b": JSON.stringify({
         summary: "reviewed",
         findings: [
-          // Same off-diff claim reworded by B — unions to one note.
+          // Same off-diff claim reworded by B - unions to one note.
           {
             path: "svc/a.ts",
             line: 999,
@@ -1432,7 +1437,7 @@ describe("runReview end to end", () => {
 
     // The blocker was reworded by model-b and merged in (same claim, its nit
     // copy is the longer detail): the posted representative must still be a
-    // blocker — never the reworded nit.
+    // blocker - never the reworded nit.
     const body = result.summaryBody ?? "";
     const lines = body
       .split("\n")
@@ -1445,7 +1450,7 @@ describe("runReview end to end", () => {
 
   it("a leg that dies on the headless fallback does not taint the survivors' mode", async () => {
     // Bugbot: a dead leg sets counts.mode = "fallback" before its headless
-    // retry, then the retry throws too — leaving "fallback" on shared counts.
+    // retry, then the retry throws too - leaving "fallback" on shared counts.
     // The surviving leg ran agentic and should report mode "agentic", not the
     // dead leg's "fallback". The error script throws on every call, so the
     // dead leg's own headless fallback also fails before the loop catches it.
@@ -1511,14 +1516,14 @@ describe("runReview end to end", () => {
         }),
       ),
     ).rejects.toThrow("all ensemble models failed");
-    // Nothing posted — the reviewer-level failure path handles visibility.
+    // Nothing posted - the reviewer-level failure path handles visibility.
     expect(api.calls).toEqual([]);
   });
 
   it("ensemble + verify coexist: the verify pass drops a majority-confirmed false positive", async () => {
     // sebi75 (#46): turning on an ensemble used to drop the verification pass
     // entirely. Majority agreement filters cross-model noise but not the
-    // outside-diff class — both models can agree on a claim the surrounding
+    // outside-diff class - both models can agree on a claim the surrounding
     // code refutes. The verify pass now runs on the merged inline findings too.
     const api = fakeOctokit({});
     const { harness, contexts } = fakePerModelHarness(
@@ -1592,7 +1597,7 @@ describe("runReview end to end", () => {
     const api = fakeOctokit({});
     const { harness, contexts } = fakeHarness({ agentic: reviewJson([]) });
     await runReview(request(api, harness, checkout(), { promptCache: false }));
-    // No call carries a cache key — whip never sends -cache-key, so a model
+    // No call carries a cache key - whip never sends -cache-key, so a model
     // that rejects prompt_cache_key runs instead of 400ing.
     expect(contexts.length).toBeGreaterThanOrEqual(1);
     for (const ctx of contexts) {
@@ -1751,7 +1756,7 @@ describe("runReview end to end", () => {
     const result = await runReview(request(api, harness, checkout()));
 
     // The publish check threw, so the run posts anyway rather than dropping a
-    // completed review. The skip flag is not set — this is a real publish.
+    // completed review. The skip flag is not set - this is a real publish.
     expect(result.inlineCount).toBe(1);
     expect(api.calls).toEqual(["createReview", "createComment"]);
     expect(result.skipped).toBeUndefined();
@@ -4897,7 +4902,7 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     },
   ];
   const blockingSummary = [
-    "### code",
+    "## 🔍 Loupe · code · 🔴 1",
     encodeSummaryRow({
       verdict: "🔴 1",
       scope: "1 file",
@@ -4980,6 +4985,78 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     );
     expect(res.scopeCleared).toBe(true);
     expect(api.calls).toEqual([]);
+  });
+
+  it("truncated PR file list with a matching file never runs a clean full review: degraded, prior unanchored blockers kept, no dismissal", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      compare: ["svc/a.ts"],
+      staleReviews,
+      changedFiles: 3500,
+    });
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(request(api, harness, checkout()));
+    expect(res.diagnostics.incremental).toBe("unknown");
+    expect(isDegraded(res.diagnostics)).toBe(true);
+    expect(res.scopeCleared).toBeUndefined();
+    expect(api.calls).not.toContain("resolve:thread:svc/a.ts");
+    expect(api.calls).not.toContain("dismissReview:777");
+    const written = String(
+      api.issues.updateComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(parseSummaryRow(written)?.unanchoredBlockers).toBe(1);
+  });
+
+  it("explicit --dir narrowing never scope-clears, sweeps, or dismisses (empty filtered scope)", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      staleReviews,
+    });
+    const { harness, contexts } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), {
+        dirs: ["docs"],
+        scopeFiltered: true,
+      }),
+    );
+    expect(contexts).toHaveLength(0);
+    expect(res.scopeCleared).toBeUndefined();
+    expect(api.calls).not.toContain("resolve:thread:svc/a.ts");
+    expect(api.calls).not.toContain("dismissReview:777");
+    const written = api.issues.updateComment.mock.calls.map((c) =>
+      String(c?.[0]?.body ?? ""),
+    );
+    expect(written.some((b) => b.includes("loupe:stub:scope-cleared"))).toBe(
+      false,
+    );
+  });
+
+  it("explicit --dir narrowing with in-scope files keeps prior unanchored blockers and never dismisses", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      staleReviews,
+      compare: ["svc/a.ts"],
+    });
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), {
+        dirs: ["svc"],
+        scopeFiltered: true,
+        full: true,
+      }),
+    );
+    expect(res.scopeCleared).toBeUndefined();
+    expect(api.calls).not.toContain("dismissReview:777");
+    const written = String(
+      api.issues.updateComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(parseSummaryRow(written)?.unanchoredBlockers).toBe(1);
   });
 
   it("no-delta keeps prior findings: no scope-cleared flag, no sweep of live threads, no dismissal", async () => {

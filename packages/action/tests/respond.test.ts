@@ -200,13 +200,13 @@ describe("renderReviewCompletion", () => {
 describe("closureMessageIfPrNotOpen", () => {
   it("returns a merged closure message when the PR merged", () => {
     expect(closureMessageIfPrNotOpen({ merged: true, state: "closed" })).toBe(
-      "⏸️ Re-review ran, but the PR merged before loupe could publish — nothing was posted.",
+      "⏸️ Re-review ran, but the PR merged before loupe could publish - nothing was posted.",
     );
   });
 
   it("returns a closed closure message when the PR was closed but not merged", () => {
     expect(closureMessageIfPrNotOpen({ merged: false, state: "closed" })).toBe(
-      "⏸️ Re-review ran, but the PR closed before loupe could publish — nothing was posted.",
+      "⏸️ Re-review ran, but the PR closed before loupe could publish - nothing was posted.",
     );
   });
 

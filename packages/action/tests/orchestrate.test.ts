@@ -253,7 +253,7 @@ const f = (
 ): Finding => ({ path, line, severity, body });
 
 // Findings each reviewer produces. backend-critical and tests raise the same
-// claim (same file, within 3 lines, different wording) — the issue's pattern.
+// claim (same file, within 3 lines, different wording) - the issue's pattern.
 let findingsScript: Record<string, Finding[]> = {};
 let uncertainScript: Record<string, Finding[]> = {};
 let droppedScript: Record<string, Note[]> = {};
@@ -746,6 +746,53 @@ describe("runReviews streamingPublication mode", () => {
     expect(summaryCalls).toHaveLength(2);
     expect(summaryCalls[1]).not.toContain("⏳ Running");
     expect(summaryCalls[1]).not.toContain("loupe:stub:pending");
+  });
+
+  it("skips progressive and final combined summary writes after an intervening push moves the head", async () => {
+    reset();
+    mockPullTitle = "feat: push mid-run";
+    findingsScript = {
+      "backend-critical": [f("svc/billing.ts", 42, "blocker", "real bug")],
+      tests: [],
+    };
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let checks = 0;
+    // Call 1: fast reviewer's publish gate at the reviewed head. A push then
+    // lands, so every later freshness check reports head-moved.
+    checkPublishableScript = async () => {
+      checks++;
+      return checks === 1
+        ? ({ publishable: true } as const)
+        : ({ publishable: false, reason: "head-moved" } as const);
+    };
+    produceHook = async (name) => {
+      if (name === "tests") await slowGate;
+    };
+    const path = writeConfig([{ name: "backend-critical" }, { name: "tests" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+    const runPromise = runReviews(cfg, logger as any);
+    await vi.waitFor(() => {
+      expect(checks).toBeGreaterThanOrEqual(2);
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    // Progressive summary must not be written for a stale head.
+    expect(summaryCalls).toHaveLength(0);
+    releaseSlow();
+    await runPromise;
+    expect(publishCalls.map((c) => c.reviewer)).toEqual(["backend-critical"]);
+    // Final combined summary must not be written either.
+    expect(summaryCalls).toHaveLength(0);
+    expect(mockCheckPublishable).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "b".repeat(40),
+    );
   });
 
   it("does not poison publishedEntries when a fast reviewer skips on head-moved", async () => {

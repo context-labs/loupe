@@ -69,7 +69,7 @@ import {
 // without limit, turning each run into a self-DoS (GitHub API + inference-token
 // cost scale with attacker input). 20 pages × 100 per page = 2000 items is well
 // past any real PR; beyond it we stop walking.
-// ponytail: hard cap, not adaptive — a 2000+ item PR is not a case worth tuning.
+// ponytail: hard cap, not adaptive - a 2000+ item PR is not a case worth tuning.
 const MAX_PAGES = 20;
 
 /** octokit.paginate map callback that stops after MAX_PAGES. One counter per call. */
@@ -269,7 +269,7 @@ export async function checkPublishable(
 /**
  * Re-read the pull request and report whether it is still open (not merged, not
  * closed). Used to gate writes that carry findings but are not anchored to a
- * specific head — the combined summary — where a head move is already handled
+ * specific head - the combined summary - where a head move is already handled
  * per reviewer (`checkPublishable`) and the only fatal state is the PR being
  * gone. Comparing heads here would need a run-start anchor that can race the
  * reviewers' own fetches and falsely skip a summary whose inline comments are
@@ -298,6 +298,8 @@ export type PullHistory = {
   readonly issueComments: readonly {
     readonly user?: { readonly login?: string } | null;
     readonly body?: string | null;
+    readonly created_at?: string;
+    readonly updated_at?: string;
   }[];
   /** Lazily loaded only when a reviewer has no marker in issue comments. */
   reviews?: Promise<
@@ -317,6 +319,50 @@ export async function fetchPullHistory(
     listIssueComments(octokit, ref),
   ]);
   return { self, issueComments };
+}
+
+/**
+ * Order `self`-authored issue comments for summary-marker lookup, most
+ * authoritative first:
+ * 1. Active (non-stale) summaries before stale-tagged legacy summaries: a
+ *    combined summary carries forward the newest marker of every reviewer, so
+ *    a stale standalone comment is only a last-resort fallback.
+ * 2. Within each group, most recently UPDATED first (`updated_at`, falling
+ *    back to `created_at`). The combined summary is edited in place, so its
+ *    creation position says nothing about how fresh its sections are: a newer
+ *    combined section (e.g. scope-cleared at the current head) must beat an
+ *    older standalone summary created after the combined comment.
+ * 3. Comments without timestamps keep newest-created-first order.
+ */
+function orderSummaryCommentsByRecency<
+  T extends {
+    readonly user?: { readonly login?: string | null } | null;
+    readonly body?: string | null;
+    readonly created_at?: string;
+    readonly updated_at?: string;
+  },
+>(comments: readonly T[], self: string): T[] {
+  const stamp = (c: T): number | undefined => {
+    const t = Date.parse(c.updated_at ?? c.created_at ?? "");
+    return Number.isFinite(t) ? t : undefined;
+  };
+  return comments
+    .map((comment, index) => ({ comment, index }))
+    .filter(({ comment }) => comment.user?.login === self)
+    .sort((a, b) => {
+      const staleA = a.comment.body?.includes("<!-- loupe:summary:stale -->")
+        ? 1
+        : 0;
+      const staleB = b.comment.body?.includes("<!-- loupe:summary:stale -->")
+        ? 1
+        : 0;
+      if (staleA !== staleB) return staleA - staleB;
+      const ta = stamp(a.comment);
+      const tb = stamp(b.comment);
+      if (ta !== undefined && tb !== undefined && ta !== tb) return tb - ta;
+      return b.index - a.index;
+    })
+    .map(({ comment }) => comment);
 }
 
 /**
@@ -343,8 +389,7 @@ export async function getLastReviewed(
     const comments = prefetchedHistory
       ? [...prefetchedHistory.issueComments]
       : await listIssueComments(octokit, ref);
-    for (const comment of comments.reverse()) {
-      if (comment.user?.login !== self) continue;
+    for (const comment of orderSummaryCommentsByRecency(comments, self)) {
       const sha = shaFromMarker(
         comment.body,
         summaryMarkerPrefix(reviewerName),
@@ -880,21 +925,70 @@ function shaFromMarker(
 ): string | undefined {
   if (!body) return undefined;
   // A comment body can carry attacker text that quotes our marker prefix (e.g.
-  // laundered into a finding), so take the LAST occurrence — loupe appends its
-  // authentic marker last — and require a full 40-char SHA. An abbreviation
+  // laundered into a finding), so take the LAST occurrence - loupe appends its
+  // authentic marker last - and require a full 40-char SHA. An abbreviation
   // would let a forged early marker win a positional parse and suppress reviews.
   const start = body.lastIndexOf(prefix);
   if (start < 0) return undefined;
   return /sha=([0-9a-f]{40})\s*-->/.exec(body.slice(start))?.[1];
 }
 
+/** First line of every combined summary Loupe has ever written. */
+const COMBINED_SUMMARY_HEADING_RE = /^#{1,2} 🔍 Loupe review(?:\s|$)/;
+/** First line of every standalone summary Loupe writes (`Loupe review` or `Loupe · <name>`). */
+const STANDALONE_SUMMARY_HEADING_RE = /^#{1,3} 🔍 Loupe(?: review(?:\s|$)| · )/;
+
+/** Split a summary body into lines (CRLF-normalized, trailing whitespace dropped). */
+function summaryLines(body: string): string[] {
+  return body.replace(/\r\n/g, "\n").trimEnd().split("\n");
+}
+
 /**
- * Parse the protected footer of one of Loupe's OWN standalone summaries. The
- * LAST line must be exactly `<!-- loupe:summary:<reviewer> sha=<40-hex> -->`,
- * and persisted state is read only from the line directly above it when that
- * line is exactly a `<!-- loupe:state:... -->` marker. Quoted, indented, or
+ * Persisted state from the nearest non-blank line above `index`, only when
+ * that whole line is a `<!-- loupe:state:... -->` marker.
+ */
+function protectedStateAbove(
+  lines: readonly string[],
+  index: number,
+): PersistedSummaryState | undefined {
+  let i = index - 1;
+  while (i >= 0 && (lines[i] ?? "").trim() === "") i--;
+  const prev = lines[i] ?? "";
+  if (!prev.startsWith("<!-- loupe:state:") || !prev.endsWith(" -->")) {
+    return undefined;
+  }
+  const parsed = parseSummaryState(prev);
+  return parsed.found && parsed.valid ? parsed.state : undefined;
+}
+
+/**
+ * Strictly parse one of Loupe's OWN combined summaries: the body must START
+ * with Loupe's combined heading (no quoting, indentation, or leading prose)
+ * and END with the exact `<!-- loupe:summary:combined -->` line. Persisted
+ * state is read only from the protected footer line above that marker. Any
+ * other comment that merely contains the marker (quoted under a shared PAT,
+ * or wrapped in prose) is never trusted as a summary or as a source of
+ * recorded `reviewIds`.
+ */
+export function parseTrustedCombinedSummary(
+  body: string | null | undefined,
+): { readonly state?: PersistedSummaryState } | undefined {
+  if (!body) return undefined;
+  const lines = summaryLines(body);
+  if (!COMBINED_SUMMARY_HEADING_RE.test(lines[0] ?? "")) return undefined;
+  if (lines[lines.length - 1] !== COMBINED_SUMMARY_MARKER) return undefined;
+  const state = protectedStateAbove(lines, lines.length - 1);
+  return state ? { state } : {};
+}
+
+/**
+ * Parse one of Loupe's OWN standalone summaries. The body must START with
+ * Loupe's standalone heading, and its LAST line must be exactly
+ * `<!-- loupe:summary:<reviewer> sha=<40-hex> -->`. Persisted state is read
+ * only from the nearest non-blank line above it when that whole line is a
+ * `<!-- loupe:state:... -->` marker. Quoted, indented, prose-wrapped, or
  * mid-body copies of either marker are never trusted, so a comment echoing a
- * summary prefix cannot import arbitrary `reviewIds` as dismissal provenance.
+ * summary cannot import arbitrary `reviewIds` as dismissal provenance.
  */
 function parseTrustedStandaloneFooter(
   body: string | null | undefined,
@@ -903,18 +997,35 @@ function parseTrustedStandaloneFooter(
   | { readonly sha: string; readonly state?: PersistedSummaryState }
   | undefined {
   if (!body) return undefined;
-  const lines = body.replace(/\r\n/g, "\n").trimEnd().split("\n");
+  const lines = summaryLines(body);
+  if (!STANDALONE_SUMMARY_HEADING_RE.test(lines[0] ?? "")) return undefined;
   const last = lines[lines.length - 1] ?? "";
   const prefix = summaryMarkerPrefix(reviewerName);
   if (!last.startsWith(prefix)) return undefined;
   const sha = /^sha=([0-9a-f]{40}) -->$/.exec(last.slice(prefix.length))?.[1];
   if (!sha) return undefined;
-  const prev = lines[lines.length - 2] ?? "";
-  if (!prev.startsWith("<!-- loupe:state:") || !prev.endsWith(" -->")) {
-    return { sha };
+  const state = protectedStateAbove(lines, lines.length - 1);
+  return state ? { sha, state } : { sha };
+}
+
+/** {@link parseTrustedStandaloneFooter} for any reviewer, read from the footer marker itself. */
+function parseAnyTrustedStandaloneSummary(
+  body: string | null | undefined,
+):
+  | { readonly sha: string; readonly state?: PersistedSummaryState }
+  | undefined {
+  if (!body) return undefined;
+  const lines = summaryLines(body);
+  const reviewer = /^<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->$/.exec(
+    lines[lines.length - 1] ?? "",
+  )?.[1];
+  if (!reviewer || reviewer === "combined" || reviewer === "stale") {
+    return undefined;
   }
-  const parsed = parseSummaryState(prev);
-  return parsed.found && parsed.valid ? { sha, state: parsed.state } : { sha };
+  return parseTrustedStandaloneFooter(
+    body,
+    reviewer === "default" ? undefined : reviewer,
+  );
 }
 
 async function listIssueComments(octokit: Octokit, ref: PullRef) {
@@ -954,7 +1065,10 @@ export type PriorThreadSnapshot = {
   readonly lastSelfReplyVerifiedFixed?: boolean;
   /** True when the LATEST Loupe-authored reply is an exact stranded-cleared reply. */
   readonly lastSelfReplyStrandedCleared?: boolean;
-  /** True when the LATEST Loupe-authored reply is any exact Loupe clearance reply. */
+  /**
+   * True when the LATEST Loupe-authored reply is any exact Loupe clearance
+   * reply or a trusted `@loupe dismiss` confirmation.
+   */
   readonly lastSelfReplyClearance?: boolean;
 };
 
@@ -1234,9 +1348,11 @@ const DISMISSAL_MARKER_RE =
   /<!--\s*loupe:dismissed-by:([A-Za-z0-9_.-]+)(?:\s+reason:([^\r\n]*?))?\s*-->/i;
 
 // GitHub logins: alphanumerics and single hyphens (no `.`), so a reasonless
-// `Dismissed by @alice.` confirmation captures `alice`, not `alice.`.
+// `Dismissed by @alice.` confirmation captures `alice`, not `alice.`. Anchored
+// at the very first character: leading whitespace (including NBSP) or quoting
+// means the body is not Loupe's own confirmation.
 const TRUSTED_DISMISSAL_PREFIX_RE =
-  /^\s*✅ Dismissed by @([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?=[\s.:(]|$)/;
+  /^✅ Dismissed by @([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?=[\s.:(]|$)/;
 
 const VERIFIED_FIXED_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`/gm;
 /** Exact body of Loupe's `Verified fixed` reply (no leading whitespace, no extra text). */
@@ -1456,6 +1572,20 @@ async function checkCollaboratorWriteAccess(
   return pending;
 }
 
+/**
+ * Positive authorization for the actor named in a Loupe dismissal
+ * confirmation: true only when the permission API confirms write, maintain,
+ * or admin access. Missing API or lookup errors return false (fail closed), so
+ * a confirmation recorded for an unauthorized actor is never trusted.
+ */
+export async function isAuthorizedDismissalActor(
+  octokit: Octokit,
+  ref: PullRef,
+  login: string,
+): Promise<boolean> {
+  return (await checkCollaboratorWriteAccess(octokit, ref, login)) === true;
+}
+
 function isTrustedAssociation(association: string | null | undefined): boolean {
   return (
     typeof association === "string" &&
@@ -1475,6 +1605,14 @@ async function isAuthorizedResolver(
   ref: PullRef,
   resolverLogin: string,
   threadComments: ReadonlyArray<ReviewThreadCommentNode | null>,
+  opts?: {
+    /**
+     * Require positive evidence (write permission or a trusted association).
+     * Set for `@loupe dismiss` confirmations, which must never be honored on
+     * the absence of a permission API alone.
+     */
+    readonly requirePositive?: boolean;
+  },
 ): Promise<boolean> {
   const permTrusted = await checkCollaboratorWriteAccess(
     octokit,
@@ -1494,7 +1632,7 @@ async function isAuthorizedResolver(
   if (associations.length > 0) {
     return associations.some((assoc) => isTrustedAssociation(assoc));
   }
-  return true;
+  return !opts?.requirePositive;
 }
 
 /** Shared walker over this PR's loupe-authored review threads, selecting either
@@ -1544,6 +1682,7 @@ async function listLoupeFindingsByResolution(
       const directResolver = thread.resolvedBy?.login;
       let effectiveResolvedBy: string | undefined;
       let commandDismissReason: string | undefined;
+      let viaDismissalConfirmation = false;
       if (resolved) {
         if (isHumanResolver(directResolver, self)) {
           effectiveResolvedBy = directResolver ?? undefined;
@@ -1559,6 +1698,7 @@ async function listLoupeFindingsByResolution(
             if (parsed && isHumanResolver(parsed.actor, self)) {
               effectiveResolvedBy = parsed.actor;
               commandDismissReason = parsed.reason;
+              viaDismissalConfirmation = true;
             }
           }
         }
@@ -1569,6 +1709,7 @@ async function listLoupeFindingsByResolution(
             ref,
             effectiveResolvedBy,
             allComments,
+            { requirePositive: viaDismissalConfirmation },
           ))
         ) {
           continue;
@@ -1661,7 +1802,7 @@ export function listOpenLoupeFindings(
   return listLoupeFindingsByResolution(octokit, ref, false, reviewers);
 }
 
-/** List findings whose thread a human has RESOLVED — i.e. dismissed as not-a-bug
+/** List findings whose thread a human has RESOLVED - i.e. dismissed as not-a-bug
  * or already fixed. These are the signal for not re-raising the same finding. */
 export function listResolvedLoupeFindings(
   octokit: Octokit,
@@ -1876,8 +2017,14 @@ async function snapshotPriorComments(
           isStrandedClearedReply(lastSelfReplyBody)
             ? { lastSelfReplyStrandedCleared: true }
             : {}),
+          // A dismissal confirmation clears a thread for stale-review
+          // dismissal just like a clearance reply, so a recurring blocker on
+          // a thread whose latest Loupe reply is one must be re-flagged too.
+          // Raw GraphQL bodies: the anchored prefix already rejects leading
+          // whitespace.
           ...(lastSelfReplyBody !== undefined &&
-          isLoupeClearanceReply(lastSelfReplyBody)
+          (isLoupeClearanceReply(lastSelfReplyBody) ||
+            parseTrustedDismissalReply(lastSelfReplyBody) !== undefined)
             ? { lastSelfReplyClearance: true }
             : {}),
         };
@@ -2910,8 +3057,10 @@ export type ReviewDiagnostics = {
   readonly mode: "agentic" | "headless" | "fallback";
   /** passed = complete valid verdicts applied; skipped = nothing to verify or verify off. */
   readonly verify: "passed" | "skipped" | "invalid" | "failed";
-  /** unknown = history lookup or compare failed, so a full review ran without cleanup. */
+  /** unknown = history lookup or compare failed (or the PR file list was truncated), so a full review ran without cleanup. */
   readonly incremental: "full" | "delta" | "unknown";
+  /** True when the PR changed-file list was truncated, so files beyond the cap were not reviewed. */
+  readonly filesTruncated?: boolean;
   readonly malformedDropped: {
     readonly findings: number;
     readonly concerns: number;
@@ -2926,7 +3075,7 @@ export type ReviewDiagnostics = {
    * to the review as ground truth. */
   readonly typeCheck?: "ran";
   /** Inline findings suppressed because a human already resolved the same
-   * finding on this PR — loupe does not re-raise what someone dismissed/fixed. */
+   * finding on this PR - loupe does not re-raise what someone dismissed/fixed. */
   readonly dismissedDropped: number;
   /** Inline findings suppressed as duplicates of a finding another reviewer owns. */
   readonly crossReviewerDropped: number;
@@ -3118,7 +3267,7 @@ function renderDiagnostics(
       d.mode === "fallback" ? "headless fallback (agentic run failed)" : d.mode
     }`,
     `- **Verification:** ${d.verify}${d.typeCheck === "ran" ? " (+ type-check ground truth)" : ""}`,
-    `- **Scope:** ${d.incremental}${d.incremental === "unknown" ? " (history lookup failed; prior comments kept)" : ""}`,
+    `- **Scope:** ${d.incremental}${d.incremental === "unknown" ? (d.filesTruncated ? " (PR file list truncated; prior comments kept)" : " (history lookup failed; prior comments kept)") : ""}`,
   );
   const filtered = filteredDiagnosticItems(d);
   if (filtered.length > 0) {
@@ -5269,7 +5418,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
 
 /**
  * The cleanup scope for prior-comment snapshotting: `undefined` = every marked
- * comment of this reviewer, otherwise only those paths — plus, always, any path
+ * comment of this reviewer, otherwise only those paths - plus, always, any path
  * that no longer exists at head. A thread anchored at a vanished path (renamed
  * or deleted since it was posted) can never be superseded by a scoped refresh,
  * so it is swept regardless of scope rather than stranded forever. Threads on
@@ -5288,7 +5437,7 @@ function scopeFor(
 
 /**
  * Resolve or delete this reviewer's prior loupe comments anchored at paths that
- * no longer exist at head — stranded by a rename or deletion, where no scoped
+ * no longer exist at head - stranded by a rename or deletion, where no scoped
  * refresh can ever reach them. Best-effort: failures leave threads in place.
  */
 export async function cleanupStrandedThreads(
@@ -5366,22 +5515,25 @@ export async function clearScopeClearedStandaloneSummary(
   const body = [
     `## 🔍 ${title}`,
     "➖ No changed files remain in this reviewer's scope; prior findings no longer apply.",
-    encodeSummaryRow({
-      verdict: "➖ Not run",
-      scope: "No changed files in scope.",
-      notRun: true,
-      blockers: 0,
-      unanchoredBlockers: 0,
-      warnings: 0,
-      nits: 0,
-    }),
-    SCOPE_CLEARED_STUB_MARKER,
-    encodeSummaryState({
-      v: 1,
-      reviewers: { [opts.reviewerName ?? "default"]: { b: 0, u: 0 } },
-      ...(reviewIds.length > 0 ? { reviewIds } : {}),
-    }),
-    makeSummaryMarker(opts.reviewerName, opts.headSha),
+    // Protected footer: adjacent marker lines, matching renderReviewBody.
+    [
+      encodeSummaryRow({
+        verdict: "➖ Not run",
+        scope: "No changed files in scope.",
+        notRun: true,
+        blockers: 0,
+        unanchoredBlockers: 0,
+        warnings: 0,
+        nits: 0,
+      }),
+      SCOPE_CLEARED_STUB_MARKER,
+      encodeSummaryState({
+        v: 1,
+        reviewers: { [opts.reviewerName ?? "default"]: { b: 0, u: 0 } },
+        ...(reviewIds.length > 0 ? { reviewIds } : {}),
+      }),
+      makeSummaryMarker(opts.reviewerName, opts.headSha),
+    ].join("\n"),
   ].join("\n\n");
   await octokit.issues.updateComment({
     owner: ref.owner,
@@ -5474,6 +5626,11 @@ export type PostReviewOptions = {
   readonly gitToken?: string;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
+  /**
+   * Partial (scope-filtered) run: carry this reviewer's prior unanchored
+   * blockers forward instead of letting this run's clean result clear them.
+   */
+  readonly preservePriorUnanchored?: boolean;
 };
 
 function priorReviewerSection(
@@ -5742,13 +5899,15 @@ export async function upsertCombinedSummary(
         per_page: 100,
       },
     );
-  const prior = [...comments]
-    .reverse()
-    .find(
-      (comment) =>
-        isExactActor(comment.user?.login, self) &&
-        comment.body?.includes(COMBINED_SUMMARY_MARKER),
-    );
+  // Only a comment with Loupe's own combined-summary structure (heading first,
+  // marker as the last line) is the prior summary. A shared-PAT comment that
+  // merely quotes the marker is neither overwritten nor trusted for state.
+  let priorTrusted: ReturnType<typeof parseTrustedCombinedSummary>;
+  const prior = [...comments].reverse().find((comment) => {
+    if (!isExactActor(comment.user?.login, self)) return false;
+    priorTrusted = parseTrustedCombinedSummary(comment.body);
+    return priorTrusted !== undefined;
+  });
   const mergedBody = refreshCombinedOverview(
     preserveSkippedSummarySections(body, prior?.body ?? undefined, ref),
     ref,
@@ -5803,14 +5962,8 @@ export async function upsertCombinedSummary(
   };
 
   // Build compact protected state footer surviving the 65,000-char body cap.
-  const priorStateParsed =
-    typeof prior?.body === "string"
-      ? parseSummaryState(prior.body)
-      : ({ found: false } as const);
-  const priorState =
-    priorStateParsed.found && priorStateParsed.valid
-      ? priorStateParsed.state
-      : undefined;
+  // Prior state comes only from the trusted summary's protected footer.
+  const priorState = prior ? priorTrusted?.state : undefined;
   const persistedReviewers: Record<string, PersistedReviewerState> = {};
   for (const match of mergedBody.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
@@ -5878,9 +6031,11 @@ export async function upsertCombinedSummary(
     ) {
       continue;
     }
-    const parsed = parseSummaryState(comment.body);
-    if (parsed.found && parsed.valid && parsed.state.reviewIds) {
-      priorReviewIds.push(...parsed.state.reviewIds);
+    // Strict standalone structure (Loupe heading first, protected footer
+    // last): quoted or prose-wrapped markers never import review IDs.
+    const trusted = parseAnyTrustedStandaloneSummary(comment.body);
+    if (trusted?.state?.reviewIds) {
+      priorReviewIds.push(...trusted.state.reviewIds);
     }
   }
   const mergedReviewIds = mergePersistedReviewIds(
@@ -6763,39 +6918,38 @@ export async function postReview(
   if (!opts.deferSummary) {
     const self = await getSelfLogin(octokit);
     const comments = await listIssueComments(octokit, ref);
+    // Only a comment with Loupe's own standalone structure (heading first,
+    // protected footer last) is this reviewer's prior summary: a shared-PAT
+    // comment quoting the marker is never overwritten or trusted for state.
     priorStandaloneSummary = [...comments]
       .reverse()
       .find(
         (comment) =>
           comment.user?.login === self &&
-          comment.body?.includes(summaryMarkerPrefix(opts.reviewerName)) &&
+          typeof comment.body === "string" &&
           !comment.body.includes(COMBINED_SUMMARY_MARKER) &&
-          !comment.body.includes("<!-- loupe:summary:stale -->"),
+          !comment.body.includes("<!-- loupe:summary:stale -->") &&
+          parseTrustedStandaloneFooter(comment.body, opts.reviewerName) !==
+            undefined,
       );
     const priorBody = priorStandaloneSummary?.body ?? undefined;
     const standaloneReviewerKey = opts.reviewerName ?? "default";
-    const priorStateParsed = priorBody
-      ? parseSummaryState(priorBody)
-      : ({ found: false } as const);
-    const priorState =
-      priorStateParsed.found && priorStateParsed.valid
-        ? priorStateParsed.state
-        : undefined;
+    // Import recorded review IDs (dismissal provenance) and prior state only
+    // from Loupe's own protected footer, never from a quoted state marker.
+    const trustedPriorFooter = parseTrustedStandaloneFooter(
+      priorBody,
+      opts.reviewerName,
+    );
+    const priorState = trustedPriorFooter?.state;
     const isDeltaRun =
       effectiveDiagnostics !== undefined &&
       effectiveDiagnostics.incremental !== "full";
-    if ((isDeltaRun || degraded) && priorBody) {
+    if ((isDeltaRun || degraded || opts.preservePriorUnanchored) && priorBody) {
       carriedUnanchoredBlockers = extractPriorUnanchoredBlockers(
         priorBody,
         priorState?.reviewers[standaloneReviewerKey],
       );
     }
-    // Import recorded review IDs (dismissal provenance) only from Loupe's own
-    // protected footer, never from a quoted or mid-body state marker.
-    const trustedPriorFooter = parseTrustedStandaloneFooter(
-      priorBody,
-      opts.reviewerName,
-    );
     const mergedReviewIds = mergePersistedReviewIds(
       trustedPriorFooter?.state?.reviewIds ?? [],
       createdRequestChangesReviewIds,
@@ -7503,11 +7657,26 @@ async function isResolvedBlockingThreadAuthorized(
     // Bot self-resolution (Verified fixed, outdated re-anchor, stranded sweep,
     // or @loupe dismiss after respond.ts authorization gate).
     if (isBotLogin(self) && isSameActor(thread.resolvedBy, self)) {
-      const lastSelfReply = [...thread.replies]
+      // Decide on the latest Loupe reply that carries clearance meaning
+      // (clearance, re-flag, or dismissal confirmation). A later plain
+      // acknowledgment (e.g. an idempotent `already dismissed` retry) must
+      // never mask an earlier dismissal confirmation's authorization check.
+      const lastMeaningfulReply = [...thread.replies]
         .reverse()
-        .find((r) => isSameActor(r.author, self));
-      if (lastSelfReply) {
-        const dismissal = parseTrustedDismissalReply(lastSelfReply.body);
+        .find(
+          (r) =>
+            isSameActor(r.author, self) &&
+            !r.hasLeadingWhitespace &&
+            (isLoupeClearanceReply(r.body) ||
+              r.body.startsWith(REFLAG_MARKER) ||
+              parseTrustedDismissalReply(r.body) !== undefined),
+        );
+      if (
+        lastMeaningfulReply &&
+        !isLoupeClearanceReply(lastMeaningfulReply.body) &&
+        !lastMeaningfulReply.body.startsWith(REFLAG_MARKER)
+      ) {
+        const dismissal = parseTrustedDismissalReply(lastMeaningfulReply.body);
         if (dismissal) {
           const actorPerm = await checkCollaboratorWriteAccess(
             octokit,
@@ -7702,12 +7871,13 @@ export async function dismissStaleLoupeRequestChanges(
   // verified summary state footers authored by `self`.
   const allowAnchored = Boolean(opts.allowAnchoredInlineBlockers);
   const recordedReviewIds = new Set<number>();
-  const collectRecordedIds = (body: string): void => {
-    const parsed = parseSummaryState(body);
-    if (parsed.found && parsed.valid && parsed.state.reviewIds) {
-      for (const id of parsed.state.reviewIds) {
-        recordedReviewIds.add(id);
-      }
+  // Recorded IDs are imported only from protected footers of summaries with
+  // Loupe's own strict structure (never from quoted or prose-wrapped markers).
+  const collectRecordedIds = (
+    state: PersistedSummaryState | undefined,
+  ): void => {
+    for (const id of state?.reviewIds ?? []) {
+      recordedReviewIds.add(id);
     }
   };
 
@@ -7734,7 +7904,9 @@ export async function dismissStaleLoupeRequestChanges(
       );
       return { dismissedReviewIds: [], skippedReason: summaryReason };
     }
-    collectRecordedIds(opts.combinedSummaryBody);
+    collectRecordedIds(
+      parseTrustedCombinedSummary(opts.combinedSummaryBody)?.state,
+    );
   } else {
     if (typeof octokit.issues?.listComments !== "function") {
       return {
@@ -7774,13 +7946,16 @@ export async function dismissStaleLoupeRequestChanges(
       return { dismissedReviewIds: [], skippedReason: "summary-check-failed" };
     }
 
+    // Only Loupe's own combined structure counts: a newer shared-PAT comment
+    // quoting the combined marker must neither stand in for the real summary
+    // (hiding its blocking state) nor contribute recorded review IDs.
     const combined = [...issueComments]
       .reverse()
       .find(
         (c) =>
           isExactActor(c.user?.login, self) &&
           typeof c.body === "string" &&
-          c.body.includes(COMBINED_SUMMARY_MARKER),
+          parseTrustedCombinedSummary(c.body) !== undefined,
       );
     let foundSummary = false;
     if (combined && typeof combined.body === "string") {
@@ -7797,7 +7972,7 @@ export async function dismissStaleLoupeRequestChanges(
         );
         return { dismissedReviewIds: [], skippedReason: summaryReason };
       }
-      collectRecordedIds(combined.body);
+      collectRecordedIds(parseTrustedCombinedSummary(combined.body)?.state);
     } else if (opts.requireCombinedSummary) {
       return {
         dismissedReviewIds: [],
@@ -7829,7 +8004,7 @@ export async function dismissStaleLoupeRequestChanges(
         );
         return { dismissedReviewIds: [], skippedReason: summaryReason };
       }
-      collectRecordedIds(summary.body);
+      collectRecordedIds(parseAnyTrustedStandaloneSummary(summary.body)?.state);
     }
 
     if (opts.requireSummary && !foundSummary) {
