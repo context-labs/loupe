@@ -8,6 +8,7 @@ import type { Logger } from "@loupe/logger";
 
 import { HarnessError, classifyHarnessError } from "./errors";
 import { piHarness } from "./pi";
+import type { PiScanCache } from "./pi-tools";
 import type { HarnessTraceEvent } from "./trace";
 import {
   MIN_SECRET_LENGTH,
@@ -47,8 +48,10 @@ export {
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
   clearGitNeutralizerCache,
+  createPiScanCache,
   createPiTools,
   isSensitivePath,
+  PiScanCache,
   resolveJailedPath,
   resolveReadablePath,
   type CreatePiToolsOptions,
@@ -283,6 +286,12 @@ export type HarnessContext = {
    * to `false` so local/MCP reviews on live worktrees stay fresh.
    */
   readonly immutableSnapshot?: boolean;
+  /**
+   * Optional run-scoped read-only scan cache shared across harness sessions
+   * over the same checkout (reviewers, ensemble legs, verify passes). Used by
+   * `pi` only when `immutableSnapshot` is true and the session is read-only.
+   */
+  readonly scanCache?: PiScanCache;
   /**
    * Optional explicit absolute file paths outside `workdir` that read-only
    * inspection tools may read (for example, the temporary `pr.diff` file

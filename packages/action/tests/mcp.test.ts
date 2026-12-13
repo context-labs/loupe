@@ -312,6 +312,51 @@ describe("createLoupeMcpServer tools/call", () => {
     });
   });
 
+  it("honors per-reviewer verifyCommand: false in loupe_review_local", async () => {
+    const workdir = makeTempDir("loupe-mcp-vc-optout-");
+    writeFileSync(
+      join(workdir, ".loupe.json"),
+      JSON.stringify({
+        reviewers: [
+          { name: "fast", prompt: "a", verifyCommand: false },
+          { name: "code", prompt: "b" },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "t",
+      description: "",
+      files: [{ path: "src/a.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/a.ts"]),
+    };
+    const runLocalReview = vi
+      .fn()
+      .mockResolvedValue(makeCleanReviewResult({ inlineCount: 0 }));
+    const client = await connectClient({
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi
+        .fn()
+        .mockResolvedValue({ harness: makeFakeHarness(), harnessEnv: {} }),
+      runLocalReview,
+    });
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir, base: "main", verifyCommand: "tsc --build" },
+    });
+    expect(res.isError).toBe(false);
+    const vc = new Map(
+      runLocalReview.mock.calls.map(([req]) => [
+        req.reviewerName,
+        req.verifyCommand,
+      ]),
+    );
+    expect(vc.get("fast")).toBeUndefined();
+    expect(vc.get("code")).toBe("tsc --build");
+  });
+
   it("does not override an explicit input.model with config ensemble in loupe_review_local", async () => {
     const workdir = makeTempDir("loupe-mcp-ens-");
     writeFileSync(

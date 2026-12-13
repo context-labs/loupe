@@ -20,6 +20,7 @@ import {
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
   createGitTrackedLookup,
+  createPiScanCache,
   createPiTools,
   isSensitivePath,
   type CreatePiToolsOptions,
@@ -1640,6 +1641,141 @@ describe("grep_files native directory-mode rg", () => {
     );
     expect(firstTargets).not.toEqual(["."]);
     expect(firstTargets).not.toContain("nested/gen-1.ts");
+  });
+
+  it("never shares cached symlink scans across instances with different maxCachedSymlinkFiles caps", async () => {
+    const workdir = makeTempDir("loupe-pi-shared-scan-cap-");
+    const binDir = makeTempDir("loupe-pi-shared-scan-cap-bin-");
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(join(workdir, "src", "a.ts"), "export const a = 'N';\n");
+    for (const name of ["l1.ts", "l2.ts", "l3.ts"]) {
+      symlinkSync(join(workdir, "src", "a.ts"), join(workdir, "src", name));
+    }
+    const mockRg = createMockDirectoryRg(
+      binDir,
+      "mock-rg-cap",
+      join(binDir, "args.jsonl"),
+    );
+    const scanCache = createPiScanCache();
+    const runWithCap = async (cap: number): Promise<PiToolMetrics> => {
+      const metrics: PiToolMetrics = {
+        readFileCalls: 0,
+        readFilesCalls: 0,
+        readFilesSlices: 0,
+        readDedupHits: 0,
+        repoPrefixFallbacks: 0,
+      };
+      const tools = toolsFor(workdir, {
+        rgBinary: mockRg,
+        readOnly: true,
+        immutableSnapshot: true,
+        scanCache,
+        maxCachedSymlinkFiles: cap,
+        metrics,
+      });
+      await getTool(tools, "grep_files").execute(`cap-${cap}`, {
+        pattern: "N",
+      });
+      return metrics;
+    };
+    expect((await runWithCap(100)).symlinkScanRuns).toBe(1);
+    // A smaller cap must not reuse the larger cap's complete result.
+    expect((await runWithCap(2)).symlinkScanRuns).toBe(1);
+    // Same cap as the first instance still hits the shared cache.
+    const again = await runWithCap(100);
+    expect(again.symlinkScanRuns ?? 0).toBe(0);
+    expect(again.symlinkScanCacheHits).toBeGreaterThanOrEqual(1);
+  });
+
+  it("shares a PiScanCache across tool instances only for immutable read-only snapshots", async () => {
+    const workdir = makeTempDir("loupe-pi-shared-scan-");
+    const binDir = makeTempDir("loupe-pi-shared-scan-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src", "alpha.ts"),
+      "export const alpha = 'NEEDLE_ONE';\n",
+    );
+    symlinkSync(
+      join(workdir, "src", "alpha.ts"),
+      join(workdir, "src", "alpha-link.ts"),
+    );
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-shared", argsLogPath);
+    const newMetrics = (): PiToolMetrics => ({
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    });
+
+    const scanCache = createPiScanCache();
+    const firstMetrics = newMetrics();
+    const first = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: true,
+      scanCache,
+      metrics: firstMetrics,
+    });
+    const r1 = await getTool(first, "grep_files").execute("a", {
+      pattern: "NEEDLE_ONE",
+    });
+    expect(r1.isError).toBeFalsy();
+    expect(firstMetrics.gitignoreScanRuns).toBe(1);
+    expect(firstMetrics.symlinkScanRuns).toBe(1);
+
+    // A second instance (another reviewer / verify pass) reuses the scans.
+    const secondMetrics = newMetrics();
+    const second = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: true,
+      scanCache,
+      metrics: secondMetrics,
+    });
+    const r2 = await getTool(second, "grep_files").execute("b", {
+      pattern: "NEEDLE_ONE",
+    });
+    const f2 = await getTool(second, "find_files").execute("c", {
+      pattern: "*.ts",
+    });
+    expect(r2.isError).toBeFalsy();
+    expect(textOf(f2)).toContain("src/alpha.ts");
+    expect(secondMetrics.gitignoreScanRuns ?? 0).toBe(0);
+    expect(secondMetrics.symlinkScanRuns ?? 0).toBe(0);
+    expect(secondMetrics.gitignoreScanCacheHits).toBeGreaterThanOrEqual(1);
+    expect(secondMetrics.symlinkScanCacheHits).toBeGreaterThanOrEqual(1);
+
+    // Mutable sessions ignore the shared cache entirely.
+    const mutableMetrics = newMetrics();
+    const mutable = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: false,
+      scanCache,
+      metrics: mutableMetrics,
+    });
+    await getTool(mutable, "grep_files").execute("d", {
+      pattern: "NEEDLE_ONE",
+    });
+    expect(mutableMetrics.gitignoreScanRuns).toBe(1);
+    expect(mutableMetrics.symlinkScanRuns).toBe(1);
+
+    // clear() drops retained results so the next instance rescans.
+    scanCache.clear();
+    const afterClearMetrics = newMetrics();
+    const afterClear = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: true,
+      scanCache,
+      metrics: afterClearMetrics,
+    });
+    await getTool(afterClear, "grep_files").execute("e", {
+      pattern: "NEEDLE_ONE",
+    });
+    expect(afterClearMetrics.gitignoreScanRuns).toBe(1);
   });
 
   it("memoizes gitignore and symlink scans when immutableSnapshot is true, re-scans mutable/local worktrees, and invalidates on write attempts", async () => {

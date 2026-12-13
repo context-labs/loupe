@@ -137,6 +137,12 @@ const reviewerSchema = z
     hotspots: z.boolean().optional(),
     /** Optional path to an incident-memory Markdown file, relative to the config file. */
     incidentMemoryFile: z.string().min(1).optional(),
+    /**
+     * `false` opts this reviewer out of the workflow's `verifyCommand`.
+     * Boolean only: the command string itself comes solely from the trusted
+     * workflow env/input (`LOUPE_VERIFY_COMMAND`), never from repo config.
+     */
+    verifyCommand: z.boolean().optional(),
   })
   .refine((r) => !(r.prompt && r.promptFile), {
     message: "reviewer has both prompt and promptFile; use one",
@@ -517,6 +523,8 @@ export type Reviewer = {
   readonly hotspots?: boolean;
   readonly incidentMemoryFile?: string;
   readonly incidentMemoryText?: string;
+  /** `false` opts out of the workflow `verifyCommand`; never a command string. */
+  readonly verifyCommand?: boolean;
 };
 
 /**
@@ -644,6 +652,7 @@ export function loadReviewers(
       hotspots: r.hotspots ?? config.hotspots,
       incidentMemoryFile: r.incidentMemoryFile ?? config.incidentMemoryFile,
       incidentMemoryText: mergePrecedentsTexts(incidentParts),
+      verifyCommand: r.verifyCommand,
     };
   });
 }
