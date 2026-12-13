@@ -1462,15 +1462,28 @@ describe("runReview end to end", () => {
     // dead leg's "fallback". The error script throws on every call, so the
     // dead leg's own headless fallback also fails before the loop catches it.
     const api = fakeOctokit({});
-    const { harness } = fakePerModelHarness({
-      "model-a": reviewJson([
-        { path: "svc/a.ts", line: 2, severity: "warning", body: "A is wrong" },
-      ]),
-      "model-b": reviewJson([
-        { path: "svc/a.ts", line: 2, severity: "warning", body: "A is wrong" },
-      ]),
-      "model-c": new Error("model-c died"),
-    });
+    const { harness } = fakePerModelHarness(
+      {
+        "model-a": reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "A is wrong",
+          },
+        ]),
+        "model-b": reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "A is wrong",
+          },
+        ]),
+        "model-c": new Error("model-c died"),
+      },
+      JSON.stringify({ verdicts: [{ index: 0, real: true }] }),
+    );
 
     const result = await runReview(
       request(api, harness, checkout(), {
@@ -1484,15 +1497,28 @@ describe("runReview end to end", () => {
 
   it("ensemble where the first leg fails still posts a surviving leg's review", async () => {
     const api = fakeOctokit({});
-    const { harness } = fakePerModelHarness({
-      "model-a": new Error("400 Bad Request: prompt_cache_key"),
-      "model-b": reviewJson([
-        { path: "svc/a.ts", line: 2, severity: "warning", body: "A is wrong" },
-      ]),
-      "model-c": reviewJson([
-        { path: "svc/a.ts", line: 2, severity: "warning", body: "A is wrong" },
-      ]),
-    });
+    const { harness } = fakePerModelHarness(
+      {
+        "model-a": new Error("400 Bad Request: prompt_cache_key"),
+        "model-b": reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "A is wrong",
+          },
+        ]),
+        "model-c": reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "A is wrong",
+          },
+        ]),
+      },
+      JSON.stringify({ verdicts: [{ index: 0, real: true }] }),
+    );
 
     const result = await runReview(
       request(api, harness, checkout(), {
@@ -4028,6 +4054,79 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         "verify:anthropic/claude-opus-4-6",
       ]),
     );
+  });
+
+  it("records failed single-model and majority verifiers in diagnostics.degradedLegs with verify: prefix", async () => {
+    const api = fakeOctokit({});
+    const harness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      async review(r) {
+        if (r.systemPrompt.startsWith("You are a strict reviewer verifying")) {
+          throw new Error("503 upstream verify outage");
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Missing input guard",
+            body: "Handler dereferences optional input without guarding.",
+          },
+        ]);
+      },
+    };
+
+    const single = await produceReview(
+      request(api, harness, checkout(), {
+        model: "openai/gpt-5.4",
+        verifyModel: "anthropic/claude-opus-4-6",
+      }),
+    );
+    expect(single.diagnostics.verify).toBe("failed");
+    expect(single.diagnostics.degradedLegs).toEqual([
+      "verify:anthropic/claude-opus-4-6",
+    ]);
+
+    const unnamed = await produceReview(
+      request(api, harness, checkout(), {
+        model: undefined,
+        verifyModel: undefined,
+      }),
+    );
+    expect(unnamed.diagnostics.verify).toBe("failed");
+    expect(unnamed.diagnostics.degradedLegs).toEqual(["verify:fake"]);
+
+    const invalidHarness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      async review(r) {
+        if (r.systemPrompt.startsWith("You are a strict reviewer verifying")) {
+          return "";
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Missing input guard",
+            body: "Handler dereferences optional input without guarding.",
+          },
+        ]);
+      },
+    };
+    const invalid = await produceReview(
+      request(api, invalidHarness, checkout(), {
+        model: "openai/gpt-5.4",
+        verifyModel: "anthropic/claude-opus-4-6",
+      }),
+    );
+    expect(invalid.diagnostics.verify).toBe("invalid");
+    expect(invalid.diagnostics.degradedLegs).toEqual([
+      "verify:anthropic/claude-opus-4-6",
+    ]);
   });
 
   it("does not wrap a harness with handlesTransientRetries: true in outer 429 retries", async () => {

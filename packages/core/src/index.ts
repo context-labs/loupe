@@ -4098,7 +4098,7 @@ async function produceReviewCore(input: {
                       : {}),
                   },
                 );
-                return { findingIndices, concernIndices, v };
+                return { target, findingIndices, concernIndices, v };
               },
             ),
           );
@@ -4311,13 +4311,19 @@ async function produceReviewCore(input: {
       minorityPromise,
     ]);
 
+    const verifyDegradedLegs: string[] = [];
     const confirmedInlineIndices = new Map<number, number>();
     if (majorityOutcomes) {
       const keptFindingsByIdx = new Map<number, Finding>();
       const keptConcernsByIdx = new Map<number, Concern>();
       let anyCalibratedConcerns = false;
 
-      for (const { findingIndices, concernIndices, v } of majorityOutcomes) {
+      for (const {
+        target,
+        findingIndices,
+        concernIndices,
+        v,
+      } of majorityOutcomes) {
         verify = mergeVerifyStatus(verify, v.status);
         recordVerifyAttribution(
           v.verifyModels.length > 0
@@ -4327,6 +4333,12 @@ async function produceReviewCore(input: {
               : [],
           v.verifyHarness,
         );
+        if (v.status === "failed" || v.status === "invalid") {
+          const label = `verify:${target.model ?? target.harness.name}`;
+          if (!verifyDegradedLegs.includes(label)) {
+            verifyDegradedLegs.push(label);
+          }
+        }
         anyCalibratedConcerns = anyCalibratedConcerns || v.calibratedConcerns;
         findingIndices.forEach((origIdx, localIdx) => {
           const kept = v.keptByIdx.get(localIdx);
@@ -4381,7 +4393,6 @@ async function produceReviewCore(input: {
     // blocker is never silently hidden behind a clean check.
     let totalMinorityDeduped = 0;
     let totalUnverifiedBlockersSurfaced = 0;
-    const verifyDegradedLegs: string[] = [];
     if (minorityOutcomes) {
       const promoted: Finding[] = [];
       const mergedInline = [...inline];
