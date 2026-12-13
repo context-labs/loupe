@@ -44,6 +44,7 @@ import {
   replyToReviewComment,
   resolveEffectiveCacheRetention,
   resolveReviewThread,
+  shouldRunVerifyCommand,
   updateIssueComment,
   updateReviewComment,
   writeDiffFile,
@@ -275,8 +276,10 @@ export function renderReviewCompletion(
 }
 
 const HELP = `**loupe commands** (mention \`@loupe\`):
-- \`@loupe review\` - re-review the whole PR now.
+- \`@loupe review\` - re-review the whole PR now (same as \`@loupe review full\`).
+- \`@loupe review delta\` - incremental re-review of only what changed since Loupe's last review.
 - \`@loupe fix\` - fix all open Loupe findings (or only this thread when invoked inside a review thread) and push one commit.
+- \`@loupe fix blockers\` - fix only open Loupe blocker findings and push one commit.
 - \`@loupe fix <what to change>\` - make a specific change and push a commit.
 - \`@loupe dismiss [reason]\` - dismiss and resolve a Loupe review thread so it is not re-raised on this PR.
 - \`@loupe <question>\` - ask about this PR or this review thread.
@@ -1666,8 +1669,18 @@ async function runFix(
 
     // If the repo workflow supplies a trusted verifyCommand, run it after the
     // edit; on failure give the agent one repair pass with the diagnostics.
-    // Gate commit and push on check.ok so broken code is never pushed.
-    if (config.verifyCommand) {
+    // Gate commit and push on check.ok so broken code is never pushed. Skip it
+    // when no edited file matches verifyCommandGlobs (e.g. docs-only fixes).
+    const runVerify =
+      Boolean(config.verifyCommand) &&
+      shouldRunVerifyCommand(changedAfterPass1, config.verifyCommandGlobs);
+    if (config.verifyCommand && !runVerify) {
+      logger.info(
+        "Skipping fix verifyCommand; no modified files match verifyCommandGlobs",
+        { cmd: config.verifyCommand, changedFiles: changedAfterPass1.length },
+      );
+    }
+    if (config.verifyCommand && runVerify) {
       const verifyCommand = config.verifyCommand;
       let check = await runTrackedVerify(verifyCommand);
       if (!check.ok) {
@@ -2500,6 +2513,8 @@ export async function handleComment(
     /^help\b/i.test(instruction) || instruction.length === 0;
   const isReviewCommand =
     !isHelpCommand && /^(full\s+)?review\b/i.test(instruction);
+  const isDeltaReview =
+    isReviewCommand && /^review\s+delta[\s.!]*$/i.test(instruction);
   const dismissMatch =
     isHelpCommand || isReviewCommand
       ? null
@@ -2671,8 +2686,12 @@ export async function handleComment(
   }
 
   if (isReviewCommand) {
-    logger.info("Chat command: review");
-    const ackId = await reply.post("🔍 On it: re-reviewing this PR.");
+    logger.info("Chat command: review", { delta: isDeltaReview });
+    const ackId = await reply.post(
+      isDeltaReview
+        ? "🔍 On it: re-reviewing changes since the last Loupe review."
+        : "🔍 On it: re-reviewing this PR.",
+    );
     let outcomes: readonly ReviewerOutcome[] | undefined;
     try {
       const initialClosure = closureMessageIfPrNotOpen({
@@ -2711,7 +2730,7 @@ export async function handleComment(
           fallbackWorkdir ? { ...config, workdir: fallbackWorkdir } : config,
           logger,
           {
-            full: true,
+            full: !isDeltaReview,
             agentic: hasPrHead ? undefined : false,
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
@@ -2784,6 +2803,9 @@ export async function handleComment(
         return;
       }
       const requested = fixMatch[1]?.trim() ?? "";
+      // Exact `@loupe fix blockers` (or `--blockers`) scopes to open blocker
+      // findings; any other text stays a freeform fix instruction.
+      const blockersOnly = /^(?:--)?blockers[\s.!]*$/i.test(requested);
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
       let extraInstruction: string | undefined;
@@ -2792,7 +2814,16 @@ export async function handleComment(
         // Thread-scoped fix: target ONLY this single review thread's finding.
         findingsHead = initialPr.head.sha;
         const explicitInstruction =
-          requested && !/^all$/i.test(requested) ? requested : "";
+          requested && !/^all$/i.test(requested) && !blockersOnly
+            ? requested
+            : "";
+        if (blockersOnly && threadCtx.loupeThread?.severity !== "blocker") {
+          await reply.update(
+            ackId,
+            "This review thread is not an open Loupe blocker. Use `@loupe fix` to fix it anyway.",
+          );
+          return;
+        }
         if (threadCtx.loupeThread) {
           const t = threadCtx.loupeThread;
           findings = [
@@ -2847,7 +2878,7 @@ export async function handleComment(
         return;
       }
 
-      if (!requested || /^all$/i.test(requested)) {
+      if (!requested || /^all$/i.test(requested) || blockersOnly) {
         findingsHead = initialPr.head.sha;
         const configured = config.configPath
           ? loadReviewers(config.configPath)
@@ -2864,6 +2895,13 @@ export async function handleComment(
           initialPr.head.sha,
           new Set(configured),
         );
+        if (blockersOnly) {
+          findings = findings.filter((f) => f.severity === "blocker");
+          if (findings.length === 0) {
+            await reply.update(ackId, "✅ No open Loupe blockers to fix.");
+            return;
+          }
+        }
         if (findings.length === 0) {
           await reply.update(
             ackId,
@@ -2875,14 +2913,18 @@ export async function handleComment(
       await reply.update(
         ackId,
         findings
-          ? `🔧 Fixing ${findings.length} open finding${findings.length === 1 ? "" : "s"} from ${new Set(findings.map((finding) => finding.reviewer)).size} reviewer${new Set(findings.map((finding) => finding.reviewer)).size === 1 ? "" : "s"}. I'll update this PR when the commit is pushed.`
+          ? `🔧 Fixing ${findings.length} open ${blockersOnly ? "blocker" : "finding"}${findings.length === 1 ? "" : "s"} from ${new Set(findings.map((finding) => finding.reviewer)).size} reviewer${new Set(findings.map((finding) => finding.reviewer)).size === 1 ? "" : "s"}. I'll update this PR when the commit is pushed.`
           : "🔧 Working on the requested change now. I'll update this PR when the commit is pushed.",
       );
       await runFix(
         config,
         octokit,
         ref,
-        findings ? "fix all open Loupe findings" : requested,
+        findings
+          ? blockersOnly
+            ? "fix all open Loupe blockers"
+            : "fix all open Loupe findings"
+          : requested,
         logger,
         findings,
         findingsHead,

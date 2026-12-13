@@ -5,11 +5,14 @@ import { sanitizeMermaidLabel } from "./diagram";
 import { formatModelDisplay, normalizeModelId } from "./ensemble";
 import { stripLoupeDrawers } from "./markdown-enrich";
 import {
+  DISMISSAL_SUPERSEDED_MARKER,
+  VERIFIED_FIXED_LINE_RE,
   getSelfLogin,
   isBotLogin,
   isSameActor,
   parseFindingModelMarker,
   parseSummaryRow,
+  parseTrustedDismissalReply,
 } from "./github";
 
 export type FindingOutcomeKind = "fixed" | "dismissed" | "ignored" | "open";
@@ -206,6 +209,9 @@ const NEGATED_FIX_RE =
 const PUSHBACK_RE =
   /\b(intentional|by design|exact parity|false positive|not needed|won'?t fix|expected behavior|verified against|not a bug|works as intended)\b/i;
 
+/** Human `@loupe dismiss [reason]` chat command; group 1 is the reason. */
+const LOUPE_DISMISS_COMMAND_RE = /^\s*@loupe\s+dismiss\b[:\s]*(.*)$/is;
+
 const REVERT_PR_RE = /^revert\b/i;
 const FIX_PR_RE = /^fix(?:\(|!?:)/i;
 const PROMOTE_PR_RE = /^promote\s+\S+\s+to\s+\S+/i;
@@ -376,24 +382,93 @@ function isHumanReply(reply: HarvestReply): boolean {
   return !isBotLogin(reply.author);
 }
 
+/** Reason text from a human `@loupe dismiss <reason>` command, or `null` when absent. */
+function parseDismissCommandReason(text: string): string | null | undefined {
+  const match = LOUPE_DISMISS_COMMAND_RE.exec(text);
+  if (!match) return undefined;
+  const reason = match[1]?.trim() ?? "";
+  return reason.length > 0 ? reason : null;
+}
+
+type ThreadLifecycleSignal =
+  | "fix"
+  | "pushback"
+  | "bot-fixed"
+  | "bot-dismissed"
+  | undefined;
+
 /**
- * Extract only human reply text that expresses pushback/dismissal rationale,
- * so unrelated thread chatter (e.g. follow-up questions) is never promoted into
- * learned precedents.
+ * Walk replies chronologically and return the latest lifecycle signal. Only
+ * bot-authored replies can carry Loupe's trusted `✅ Dismissed by @...` or
+ * `✅ Verified fixed in ...` confirmations; a later signal supersedes earlier
+ * ones, and a `loupe:dismissal-superseded` note clears a prior bot signal.
+ */
+function latestLifecycleSignal(
+  replies: readonly HarvestReply[],
+): ThreadLifecycleSignal {
+  let latest: ThreadLifecycleSignal;
+  for (const reply of replies) {
+    const text = reply.body.trim();
+    if (!text) continue;
+    if (!isHumanReply(reply)) {
+      if (text.includes(DISMISSAL_SUPERSEDED_MARKER)) {
+        latest = undefined;
+      } else if (VERIFIED_FIXED_LINE_RE.test(text)) {
+        latest = "bot-fixed";
+      } else if (parseTrustedDismissalReply(text)) {
+        latest = "bot-dismissed";
+      }
+      continue;
+    }
+    if (
+      parseDismissCommandReason(text) !== undefined ||
+      PUSHBACK_RE.test(text)
+    ) {
+      latest = "pushback";
+      continue;
+    }
+    if (FIX_CONFIRM_RE.test(text) && !NEGATED_FIX_RE.test(text)) {
+      latest = "fix";
+    }
+  }
+  return latest;
+}
+
+/**
+ * Extract only reply text that expresses pushback/dismissal rationale, so
+ * unrelated thread chatter (e.g. follow-up questions) is never promoted into
+ * learned precedents. Sources: human `@loupe dismiss <reason>` commands (with
+ * the command prefix stripped), human replies matching pushback phrasing, and,
+ * as a fallback, the reason recorded in Loupe's trusted bot dismissal reply.
  */
 function extractDismissalRationale(finding: HarvestedFinding): string | null {
-  const humanReplies = finding.replies.filter(isHumanReply);
-  if (humanReplies.length > 0) {
-    const pushbackTexts = humanReplies
-      .map((r) => r.body.trim())
-      .filter((text) => text.length > 0 && PUSHBACK_RE.test(text));
-    return pushbackTexts.length > 0 ? pushbackTexts.join(" | ") : null;
+  const texts: string[] = [];
+  let botReason: string | undefined;
+  for (const reply of finding.replies) {
+    const text = reply.body.trim();
+    if (!text) continue;
+    if (!isHumanReply(reply)) {
+      const reason = parseTrustedDismissalReply(text)?.reason?.trim();
+      if (reason) botReason = reason;
+      continue;
+    }
+    const commandReason = parseDismissCommandReason(text);
+    if (commandReason !== undefined) {
+      if (commandReason) texts.push(commandReason);
+      continue;
+    }
+    if (PUSHBACK_RE.test(text)) texts.push(text);
   }
-  const fallback = finding.humanReply?.trim();
-  if (fallback && PUSHBACK_RE.test(fallback)) {
-    return fallback;
+  if (texts.length === 0 && !finding.replies.some(isHumanReply)) {
+    const fallback = finding.humanReply?.trim();
+    if (fallback) {
+      const commandReason = parseDismissCommandReason(fallback);
+      if (commandReason !== undefined) return commandReason;
+      if (PUSHBACK_RE.test(fallback)) return fallback;
+    }
   }
-  return null;
+  if (texts.length > 0) return texts.join(" | ");
+  return botReason ?? null;
 }
 
 /**
@@ -402,20 +477,13 @@ function extractDismissalRationale(finding: HarvestedFinding): string | null {
 export function classifyFindingOutcome(
   input: ClassifyFindingOutcomeInput,
 ): FindingOutcomeKind {
-  const humanReplies = (input.replies ?? []).filter(isHumanReply);
+  const latestSignal = latestLifecycleSignal(input.replies ?? []);
 
-  let latestSignal: "fix" | "pushback" | undefined;
-  for (const reply of humanReplies) {
-    const text = reply.body.trim();
-    if (!text) continue;
-    if (PUSHBACK_RE.test(text)) {
-      latestSignal = "pushback";
-      continue;
-    }
-    if (FIX_CONFIRM_RE.test(text) && !NEGATED_FIX_RE.test(text)) {
-      latestSignal = "fix";
-    }
-  }
+  // Loupe's own trusted lifecycle confirmations are authoritative even when
+  // Loupe resolved the thread itself or could not resolve it at all
+  // (`viewerCanResolve=false`).
+  if (latestSignal === "bot-dismissed") return "dismissed";
+  if (latestSignal === "bot-fixed") return "fixed";
 
   // Explicit human pushback on a resolved thread overrides heuristic signals.
   if (input.isResolved && latestSignal === "pushback") {

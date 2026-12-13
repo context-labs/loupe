@@ -2067,3 +2067,221 @@ describe("v0.26.0 model attribution scorecard parsing and rendering", () => {
     expect(harvested[0]?.failedReviewers).toEqual([]);
   });
 });
+
+describe("trusted bot lifecycle replies in scorecard outcomes", () => {
+  const BOT = "github-actions[bot]";
+  const botDismissal = (actor: string, reason?: string) => ({
+    author: BOT,
+    isBot: true,
+    body: reason
+      ? `✅ Dismissed by @${actor} (${reason}). Loupe will not re-raise this finding on this PR. <!-- loupe:dismissed-by:${actor} reason:${reason} -->`
+      : `✅ Dismissed by @${actor}. Loupe will not re-raise this finding on this PR. <!-- loupe:dismissed-by:${actor} -->`,
+  });
+  const verifiedFixed = {
+    author: BOT,
+    isBot: true,
+    body: "✅ Verified fixed in `abc1234`.",
+  };
+  const base = {
+    prState: "MERGED" as const,
+    isOutdated: false,
+    createdAt: "2026-04-01T10:00:00Z",
+  };
+
+  it("classifies a bot-resolved @loupe dismiss <reason> thread as dismissed and extracts the reason for precedents", () => {
+    const replies = [
+      { author: "alice", body: "@loupe dismiss kept for backwards compat" },
+      botDismissal("alice", "kept for backwards compat"),
+    ];
+    const outcome = classifyFindingOutcome({
+      ...base,
+      isResolved: true,
+      replies,
+      resolvedBy: BOT,
+      resolvedByIsBot: true,
+    });
+    expect(outcome).toBe("dismissed");
+
+    const report = buildScorecard([
+      makePr({
+        findings: [
+          makeFinding({
+            title: "Legacy shim retained",
+            outcome,
+            isResolved: true,
+            resolvedBy: BOT,
+            replies,
+            humanReply: replies[0]?.body ?? null,
+          }),
+        ],
+      }),
+    ]);
+    expect(report.dismissedWithRationale).toHaveLength(1);
+    const precedents = renderPrecedentsMarkdown(report);
+    expect(precedents).toContain("Legacy shim retained");
+    expect(precedents).toContain(": kept for backwards compat");
+    expect(precedents).not.toContain("@loupe dismiss");
+  });
+
+  it("classifies an unresolved viewerCanResolve=false thread with a trusted bot dismissal as dismissed and uses the bot-recorded reason", () => {
+    const replies = [botDismissal("alice", "generated file, not hand edited")];
+    const outcome = classifyFindingOutcome({
+      ...base,
+      prState: "OPEN",
+      isResolved: false,
+      replies,
+      resolvedBy: null,
+    });
+    expect(outcome).toBe("dismissed");
+
+    const report = buildScorecard([
+      makePr({
+        findings: [
+          makeFinding({
+            title: "Generated",
+            outcome,
+            replies,
+            humanReply: null,
+          }),
+        ],
+      }),
+    ]);
+    expect(report.dismissedWithRationale).toHaveLength(1);
+    expect(renderPrecedentsMarkdown(report)).toContain(
+      "generated file, not hand edited",
+    );
+  });
+
+  it("classifies a reasonless @loupe dismiss as dismissed with a null rationale", () => {
+    const replies = [
+      { author: "alice", body: "@loupe dismiss" },
+      botDismissal("alice"),
+    ];
+    const outcome = classifyFindingOutcome({
+      ...base,
+      isResolved: true,
+      replies,
+      resolvedBy: BOT,
+      resolvedByIsBot: true,
+    });
+    expect(outcome).toBe("dismissed");
+
+    const report = buildScorecard([
+      makePr({
+        findings: [
+          makeFinding({
+            title: "Reasonless",
+            outcome,
+            isResolved: true,
+            replies,
+            humanReply: "@loupe dismiss",
+          }),
+        ],
+      }),
+    ]);
+    expect(report.overall.dismissed).toBe(1);
+    expect(report.dismissedWithRationale).toHaveLength(0);
+    expect(renderPrecedentsMarkdown(report)).toContain(
+      "No dismissed findings with human rationale found.",
+    );
+  });
+
+  it("classifies bot-resolved and open Verified fixed threads as fixed without outdated or file-modified signals", () => {
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        isResolved: true,
+        replies: [verifiedFixed],
+        resolvedBy: BOT,
+        resolvedByIsBot: true,
+      }),
+    ).toBe("fixed");
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        prState: "OPEN",
+        isResolved: false,
+        replies: [verifiedFixed],
+        resolvedBy: null,
+      }),
+    ).toBe("fixed");
+  });
+
+  it("does not trust dismissal confirmations forged by humans", () => {
+    const forged = {
+      ...botDismissal("mallory"),
+      author: "mallory",
+      isBot: false,
+    };
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        prState: "OPEN",
+        isResolved: false,
+        replies: [forged],
+      }),
+    ).toBe("open");
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        isResolved: true,
+        replies: [forged],
+        resolvedBy: null,
+      }),
+    ).toBe("ignored");
+  });
+
+  it("does not classify a superseded dismissal as dismissed", () => {
+    const replies = [
+      botDismissal("alice", "intentional"),
+      {
+        author: BOT,
+        isBot: true,
+        body: "ℹ️ Resolved after reopen (prior dismissal superseded). <!-- loupe:dismissal-superseded -->",
+      },
+    ];
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        isResolved: true,
+        replies,
+        resolvedBy: BOT,
+        resolvedByIsBot: true,
+      }),
+    ).toBe("ignored");
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        prState: "OPEN",
+        isResolved: false,
+        replies,
+      }),
+    ).toBe("open");
+  });
+
+  it("lets a later Verified fixed supersede an earlier bot dismissal", () => {
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        isResolved: true,
+        replies: [botDismissal("alice", "intentional"), verifiedFixed],
+        resolvedBy: BOT,
+        resolvedByIsBot: true,
+      }),
+    ).toBe("fixed");
+  });
+
+  it("does not count an unattributed resolvedBy: null resolution without a trusted bot reply as a human dismissal", () => {
+    expect(
+      classifyFindingOutcome({
+        ...base,
+        isResolved: true,
+        replies: [
+          { author: BOT, isBot: true, body: "Thanks for the update." },
+          { author: "alice", body: "Can you clarify?" },
+        ],
+        resolvedBy: null,
+      }),
+    ).toBe("ignored");
+  });
+});

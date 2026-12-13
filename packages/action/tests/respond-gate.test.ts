@@ -124,6 +124,7 @@ const {
         reviewer: string;
         path: string;
         line?: number;
+        severity?: "blocker" | "warning" | "nit";
         body: string;
       }>
     > => [],
@@ -255,6 +256,7 @@ vi.mock("@loupe/core", async () => {
     formatModelDisplay: actual.formatModelDisplay,
     formatModelList: actual.formatModelList,
     resolveEffectiveCacheRetention: actual.resolveEffectiveCacheRetention,
+    shouldRunVerifyCommand: actual.shouldRunVerifyCommand,
     parseTrustedDismissalReply: actual.parseTrustedDismissalReply,
     parseFindingMarker: actual.parseFindingMarker,
     parseLoupeThreadComment: actual.parseLoupeThreadComment,
@@ -4152,6 +4154,240 @@ describe("respond hardening regressions", () => {
       pullsGet.mockImplementation(async () => defaultPr());
       process.exitCode = prevExitCode;
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta", () => {
+  function setupRepo(): {
+    root: string;
+    bareDir: string;
+    workDir: string;
+    headSha: string;
+  } {
+    const root = mkdtempSync(join(tmpdir(), "loupe-fix-wave2e-"));
+    const bareDir = join(root, "remote.git");
+    const workDir = join(root, "work");
+    spawnSync("git", ["init", "--bare", bareDir], { encoding: "utf8" });
+    spawnSync("git", ["clone", bareDir, workDir], { encoding: "utf8" });
+    spawnSync("git", ["config", "user.name", "Tester"], { cwd: workDir });
+    spawnSync("git", ["config", "user.email", "tester@example.com"], {
+      cwd: workDir,
+    });
+    spawnSync("git", ["checkout", "-b", "feat/test"], { cwd: workDir });
+    mkdirSync(join(workDir, "src"), { recursive: true });
+    writeFileSync(join(workDir, "src", "app.ts"), "export const v = 1;\n");
+    writeFileSync(join(workDir, "README.md"), "# App\n");
+    spawnSync("git", ["add", "."], { cwd: workDir });
+    spawnSync("git", ["commit", "-m", "initial"], { cwd: workDir });
+    spawnSync("git", ["push", "-u", "origin", "feat/test"], { cwd: workDir });
+    spawnSync(
+      "git",
+      ["config", `url.${bareDir}.insteadOf`, "https://github.com/acme/app.git"],
+      { cwd: workDir },
+    );
+    const headSha = spawnSync("git", ["rev-parse", "HEAD"], {
+      cwd: workDir,
+      encoding: "utf8",
+    }).stdout.trim();
+    pullsGet.mockImplementation(async () => ({
+      data: {
+        merged: false,
+        state: "open",
+        head: {
+          sha: headSha,
+          ref: "feat/test",
+          repo: { full_name: "acme/app" },
+        },
+        base: { repo: { full_name: "acme/app" } },
+      },
+    }));
+    checkPrOpen.mockResolvedValue({ open: true });
+    return { root, bareDir, workDir, headSha };
+  }
+
+  async function runFixEditing(relPath: string): Promise<{
+    verifyRan: boolean;
+    pushed: boolean;
+  }> {
+    state.merged = false;
+    state.closed = false;
+    const { root, bareDir, workDir, headSha } = setupRepo();
+    const marker = join(root, "verify-ran.log");
+    const prevExitCode = process.exitCode;
+    process.exitCode = 0;
+    loggerInfo.mockClear();
+    try {
+      harnessReview.mockImplementationOnce(async (ctx) => {
+        writeFileSync(join(ctx.workdir, relPath), "edited\n");
+        return "Edited.";
+      });
+      await handleComment(
+        {
+          ...eventConfig("@loupe fix update the file", "OWNER", "alice"),
+          workdir: workDir,
+          verifyCommand: `echo ran >> ${JSON.stringify(marker)}`,
+        },
+        logger,
+      );
+      expect(process.exitCode).toBe(0);
+      const remoteHead = spawnSync(
+        "git",
+        ["rev-parse", "refs/heads/feat/test"],
+        { cwd: bareDir, encoding: "utf8" },
+      ).stdout.trim();
+      return { verifyRan: existsSync(marker), pushed: remoteHead !== headSha };
+    } finally {
+      process.exitCode = prevExitCode;
+      pullsGet.mockImplementation(async () => defaultPr());
+      harnessReview.mockReset();
+      harnessReview.mockResolvedValue("Looks safe.");
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("skips verifyCommand when @loupe fix only edits files outside verifyCommandGlobs", async () => {
+    const result = await runFixEditing("README.md");
+    expect(result).toEqual({ verifyRan: false, pushed: true });
+    expect(loggerInfo).toHaveBeenCalledWith(
+      "Skipping fix verifyCommand; no modified files match verifyCommandGlobs",
+      expect.objectContaining({ changedFiles: 1 }),
+    );
+  });
+
+  it("still runs verifyCommand when @loupe fix edits a file matching verifyCommandGlobs", async () => {
+    const result = await runFixEditing("src/app.ts");
+    expect(result).toEqual({ verifyRan: true, pushed: true });
+    expect(loggerInfo).not.toHaveBeenCalledWith(
+      "Skipping fix verifyCommand; no modified files match verifyCommandGlobs",
+      expect.anything(),
+    );
+  });
+
+  it("scopes @loupe fix blockers to blocker findings and never forwards 'blockers' as an instruction", async () => {
+    state.merged = false;
+    state.closed = false;
+    const { root, workDir } = setupRepo();
+    postIssueComment.mockClear();
+    updateIssueComment.mockClear();
+    buildFixFindingsUserPrompt.mockClear();
+    buildFixUserPrompt.mockClear();
+    listOpenLoupeFindings.mockResolvedValueOnce([
+      {
+        reviewer: "trusted-code",
+        path: "src/a.ts",
+        body: "b1",
+        severity: "blocker",
+      },
+      {
+        reviewer: "trusted-code",
+        path: "src/b.ts",
+        body: "w1",
+        severity: "warning",
+      },
+      {
+        reviewer: "trusted-code",
+        path: "src/c.ts",
+        body: "n1",
+        severity: "nit",
+      },
+      { reviewer: "trusted-code", path: "src/d.ts", body: "u1" },
+    ]);
+    harnessReview.mockResolvedValueOnce("No edits needed.");
+    try {
+      await handleComment(
+        {
+          ...eventConfig("@loupe fix blockers", "OWNER", "alice"),
+          workdir: workDir,
+        },
+        logger,
+      );
+      expect(buildFixUserPrompt).not.toHaveBeenCalled();
+      expect(buildFixFindingsUserPrompt).toHaveBeenCalledTimes(1);
+      const passed = buildFixFindingsUserPrompt.mock.calls[0]?.[0] as Array<{
+        path: string;
+      }>;
+      expect(passed.map((f) => f.path)).toEqual(["src/a.ts"]);
+      const ackUpdates = updateIssueComment.mock.calls.map((c) => String(c[3]));
+      expect(ackUpdates.some((b) => b.includes("Fixing 1 open blocker"))).toBe(
+        true,
+      );
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      harnessReview.mockReset();
+      harnessReview.mockResolvedValue("Looks safe.");
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("replies cleanly when @loupe fix blockers finds only warnings and nits", async () => {
+    state.merged = false;
+    state.closed = false;
+    updateIssueComment.mockClear();
+    harnessReview.mockClear();
+    listOpenLoupeFindings.mockResolvedValueOnce([
+      {
+        reviewer: "trusted-code",
+        path: "src/b.ts",
+        body: "w1",
+        severity: "warning",
+      },
+      {
+        reviewer: "trusted-code",
+        path: "src/c.ts",
+        body: "n1",
+        severity: "nit",
+      },
+    ]);
+    await handleComment(eventConfig("@loupe fix --blockers"), logger);
+    expect(harnessReview).not.toHaveBeenCalled();
+    expect(String(updateIssueComment.mock.calls.at(-1)?.[3])).toBe(
+      "✅ No open Loupe blockers to fix.",
+    );
+  });
+
+  it("keeps @loupe fix blockers <more text> as a freeform instruction", async () => {
+    state.merged = false;
+    state.closed = false;
+    const { root, workDir } = setupRepo();
+    listOpenLoupeFindings.mockClear();
+    buildFixUserPrompt.mockClear();
+    harnessReview.mockResolvedValueOnce("No edits needed.");
+    try {
+      await handleComment(
+        {
+          ...eventConfig("@loupe fix blockers in the parser please"),
+          workdir: workDir,
+        },
+        logger,
+      );
+      expect(listOpenLoupeFindings).not.toHaveBeenCalled();
+      expect(buildFixUserPrompt.mock.calls[0]?.[0]).toBe(
+        "blockers in the parser please",
+      );
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      harnessReview.mockReset();
+      harnessReview.mockResolvedValue("Looks safe.");
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs @loupe review delta incrementally while @loupe review and @loupe review full stay full", async () => {
+    state.merged = false;
+    state.closed = false;
+    for (const [command, full] of [
+      ["@loupe review delta", false],
+      ["@loupe Review Delta.", false],
+      ["@loupe review", true],
+      ["@loupe review full", true],
+    ] as const) {
+      runReviews.mockClear();
+      await handleComment(eventConfig(command), logger);
+      expect(runReviews).toHaveBeenCalledTimes(1);
+      expect(runReviews.mock.calls[0]?.[2]).toEqual(
+        expect.objectContaining({ full }),
+      );
     }
   });
 });
