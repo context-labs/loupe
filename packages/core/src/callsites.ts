@@ -2465,26 +2465,53 @@ function existingModuleFile(
   base: string,
   checkout: string,
 ): string | undefined {
-  const candidates = extname(base)
-    ? [base]
-    : [
-        `${base}.ts`,
-        `${base}.tsx`,
-        `${base}.mts`,
-        `${base}.cts`,
-        `${base}.js`,
-        `${base}.jsx`,
-        `${base}.mjs`,
-        `${base}.cjs`,
-        join(base, "index.ts"),
-        join(base, "index.tsx"),
-        join(base, "index.mts"),
-        join(base, "index.js"),
-        join(base, "index.mjs"),
-      ];
+  let candidates: string[];
+  if (/\.js$/i.test(base)) {
+    const stem = base.slice(0, -3);
+    candidates = [
+      base,
+      `${stem}.ts`,
+      `${stem}.tsx`,
+      `${stem}.mts`,
+      `${stem}.cts`,
+    ];
+  } else if (/\.mjs$/i.test(base)) {
+    const stem = base.slice(0, -4);
+    candidates = [base, `${stem}.mts`, `${stem}.ts`, `${stem}.tsx`];
+  } else if (/\.cjs$/i.test(base)) {
+    const stem = base.slice(0, -4);
+    candidates = [base, `${stem}.cts`, `${stem}.ts`];
+  } else if (/\.jsx$/i.test(base)) {
+    const stem = base.slice(0, -4);
+    candidates = [base, `${stem}.tsx`, `${stem}.ts`];
+  } else if (/\.[cm]?tsx?$/i.test(base)) {
+    candidates = [base];
+  } else {
+    candidates = [
+      base,
+      `${base}.ts`,
+      `${base}.tsx`,
+      `${base}.mts`,
+      `${base}.cts`,
+      `${base}.js`,
+      `${base}.jsx`,
+      `${base}.mjs`,
+      `${base}.cjs`,
+      join(base, "index.ts"),
+      join(base, "index.tsx"),
+      join(base, "index.mts"),
+      join(base, "index.js"),
+      join(base, "index.mjs"),
+    ];
+  }
   for (const candidate of candidates) {
-    if (insideCheckout(checkout, candidate) && existsSync(candidate)) {
-      return candidate;
+    if (!insideCheckout(checkout, candidate) || !existsSync(candidate)) {
+      continue;
+    }
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      continue;
     }
   }
   return undefined;
@@ -2494,11 +2521,14 @@ function addResolvedModuleFile(
   modules: DefaultImportModules,
   checkout: string,
   filePath: string,
+  recordAsDefault = true,
 ): { root: string; walkFiles: string[] } | undefined {
   if (!isAbsolute(filePath) || !insideCheckout(checkout, filePath)) {
     return undefined;
   }
-  modules.files.add(moduleStem(filePath));
+  if (recordAsDefault) {
+    modules.files.add(moduleStem(filePath));
+  }
   const walkFiles = [filePath];
   const root = packageRoot(checkout, relative(checkout, filePath));
   const dir = resolve(checkout, root);
@@ -2507,8 +2537,10 @@ function addResolvedModuleFile(
     const stem = moduleStem(output.slice(output.indexOf("/") + 1));
     const rootSrc = join(dir, stem);
     const nestedSrc = join(dir, "src", stem);
-    modules.files.add(rootSrc);
-    modules.files.add(nestedSrc);
+    if (recordAsDefault) {
+      modules.files.add(rootSrc);
+      modules.files.add(nestedSrc);
+    }
     for (const candidateBase of [nestedSrc, rootSrc]) {
       const existing = existingModuleFile(candidateBase, checkout);
       if (existing && !walkFiles.includes(existing)) {
@@ -2538,6 +2570,42 @@ function resolveLocalModulePath(
 
 const MAX_REEXPORT_VISITED = 16;
 
+function declarationExportsName(
+  decl: NonNullable<ExportNamedDeclaration["declaration"]>,
+  name: string,
+): boolean {
+  if (
+    (decl.type === "FunctionDeclaration" || decl.type === "ClassDeclaration") &&
+    decl.id?.name === name
+  ) {
+    return true;
+  }
+  if (decl.type === "VariableDeclaration") {
+    for (const d of decl.declarations) {
+      if (d.id.type === "Identifier" && d.id.name === name) return true;
+    }
+  }
+  return false;
+}
+
+function sourceMayExportName(
+  filePath: string,
+  checkout: string,
+  exportName: string,
+): boolean {
+  if (!isTsJsFile(filePath)) return false;
+  try {
+    const { source } = readCheckoutSource(filePath, checkout);
+    return (
+      source.includes(exportName) ||
+      source.includes("export *") ||
+      source.includes("export*")
+    );
+  } catch {
+    return false;
+  }
+}
+
 function collectDefaultReexportTargets(
   checkout: string,
   startFiles: readonly string[],
@@ -2563,36 +2631,42 @@ function collectDefaultReexportTargets(
     const parsed = parseTsJsSource(current.file, source);
     if (!parsed) continue;
 
-    // Map local identifiers to their imported (specifier, importedExportName) so
-    // `import { Foo as Local } from "./a"; export default Local;` and renamed
-    // multi-hop barrels trace the exact re-exported symbol.
+    // Pass 1: collect all hoisted import bindings before evaluating exports.
     const importedFrom = new Map<
       string,
       { specifier: string; importedName: string }
     >();
-    const nextTargets: Array<{ specifier: string; exportName: string }> = [];
     for (const stmt of parsed.program.body) {
-      if (stmt.type === "ImportDeclaration" && stmt.importKind !== "type") {
-        for (const spec of stmt.specifiers) {
-          if (spec.type === "ImportDefaultSpecifier") {
+      if (stmt.type !== "ImportDeclaration" || stmt.importKind === "type") {
+        continue;
+      }
+      for (const spec of stmt.specifiers) {
+        if (spec.type === "ImportDefaultSpecifier") {
+          importedFrom.set(spec.local.name, {
+            specifier: stmt.source.value,
+            importedName: "default",
+          });
+        } else if (
+          spec.type === "ImportSpecifier" &&
+          spec.importKind !== "type"
+        ) {
+          const importedName = moduleExportName(spec.imported);
+          if (importedName) {
             importedFrom.set(spec.local.name, {
               specifier: stmt.source.value,
-              importedName: "default",
+              importedName,
             });
-          } else if (
-            spec.type === "ImportSpecifier" &&
-            spec.importKind !== "type"
-          ) {
-            const importedName = moduleExportName(spec.imported);
-            if (importedName) {
-              importedFrom.set(spec.local.name, {
-                specifier: stmt.source.value,
-                importedName,
-              });
-            }
           }
         }
-      } else if (
+      }
+    }
+
+    // Pass 2: resolve direct re-exports, local declarations, and star re-exports.
+    const directTargets: Array<{ specifier: string; exportName: string }> = [];
+    const starSpecifiers: string[] = [];
+    let locallyDeclared = false;
+    for (const stmt of parsed.program.body) {
+      if (
         stmt.type === "ExportNamedDeclaration" &&
         stmt.exportKind !== "type" &&
         stmt.source
@@ -2604,7 +2678,7 @@ function collectDefaultReexportTargets(
           ) {
             const orig = moduleExportName(spec.local);
             if (orig) {
-              nextTargets.push({
+              directTargets.push({
                 specifier: stmt.source.value,
                 exportName: orig,
               });
@@ -2616,15 +2690,18 @@ function collectDefaultReexportTargets(
         stmt.exportKind !== "type" &&
         current.exportName !== "default"
       ) {
-        nextTargets.push({
-          specifier: stmt.source.value,
-          exportName: current.exportName,
-        });
+        starSpecifiers.push(stmt.source.value);
       } else if (
         stmt.type === "ExportNamedDeclaration" &&
         stmt.exportKind !== "type" &&
         !stmt.source
       ) {
+        if (
+          stmt.declaration &&
+          declarationExportsName(stmt.declaration, current.exportName)
+        ) {
+          locallyDeclared = true;
+        }
         for (const spec of stmt.specifiers) {
           if (
             spec.exportKind !== "type" &&
@@ -2633,30 +2710,38 @@ function collectDefaultReexportTargets(
             const localName = moduleExportName(spec.local);
             const imp = localName ? importedFrom.get(localName) : undefined;
             if (imp) {
-              nextTargets.push({
+              directTargets.push({
                 specifier: imp.specifier,
                 exportName: imp.importedName,
               });
+            } else {
+              locallyDeclared = true;
             }
           }
         }
       } else if (
         current.exportName === "default" &&
-        stmt.type === "ExportDefaultDeclaration" &&
-        stmt.declaration.type === "Identifier"
+        stmt.type === "ExportDefaultDeclaration"
       ) {
-        const imp = importedFrom.get(stmt.declaration.name);
-        if (imp) {
-          nextTargets.push({
-            specifier: imp.specifier,
-            exportName: imp.importedName,
-          });
+        if (stmt.declaration.type === "Identifier") {
+          const imp = importedFrom.get(stmt.declaration.name);
+          if (imp) {
+            directTargets.push({
+              specifier: imp.specifier,
+              exportName: imp.importedName,
+            });
+          } else {
+            locallyDeclared = true;
+          }
+        } else {
+          locallyDeclared = true;
         }
       }
     }
 
-    for (const target of nextTargets) {
-      if (/^\.\.?\//.test(target.specifier)) {
+    for (const target of directTargets) {
+      const recordAsDefault = target.exportName === "default";
+      if (recordAsDefault && /^\.\.?\//.test(target.specifier)) {
         const rawTarget = resolve(dirname(current.file), target.specifier);
         if (insideCheckout(checkout, rawTarget)) {
           modules.files.add(moduleStem(rawTarget));
@@ -2671,10 +2756,42 @@ function collectDefaultReexportTargets(
         checkout,
       );
       if (nextFile) {
-        const resolved = addResolvedModuleFile(modules, checkout, nextFile);
+        const resolved = addResolvedModuleFile(
+          modules,
+          checkout,
+          nextFile,
+          recordAsDefault,
+        );
         if (resolved) {
           for (const wf of resolved.walkFiles) {
             queue.push({ file: wf, exportName: target.exportName });
+          }
+        }
+      }
+    }
+
+    if (
+      directTargets.length === 0 &&
+      !locallyDeclared &&
+      current.exportName !== "default"
+    ) {
+      for (const specifier of starSpecifiers) {
+        const nextFile = resolveLocalModulePath(
+          current.file,
+          specifier,
+          checkout,
+        );
+        if (!nextFile) continue;
+        const resolved = addResolvedModuleFile(
+          modules,
+          checkout,
+          nextFile,
+          false,
+        );
+        if (!resolved) continue;
+        for (const wf of resolved.walkFiles) {
+          if (sourceMayExportName(wf, checkout, current.exportName)) {
+            queue.push({ file: wf, exportName: current.exportName });
           }
         }
       }

@@ -2418,4 +2418,138 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     expect(locations).toContain("src/chain-caller.ts:3");
     expect(locations).not.toContain("src/hash-caller.ts:3");
   });
+
+  it("handles hoisted imports, .js->.ts ESM specifiers, dotted dist stems, and avoids false matches on star or non-default re-exports", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-reexport-precision-"));
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    mkdirSync(join(cwd, "dist"), { recursive: true });
+    writeFileSync(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        name: "precision-pkg",
+        exports: {
+          "./feature": "./dist/feature.client.js",
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, "src/billing.ts"),
+      [
+        "export class Foo {",
+        "  run() {",
+        "    return 42;",
+        "  }",
+        "}",
+        "export { Foo as default, Foo as Bar };",
+        "export class Other {",
+        "  run() {",
+        "    return 0;",
+        "  }",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/unrelated.ts"),
+      "export default class Unrelated {\n  run() {\n    return 7;\n  }\n}\n",
+    );
+    writeFileSync(
+      join(cwd, "src/hoisted-barrel.ts"),
+      [
+        "export default LocalBilling;",
+        'import LocalBilling from "./billing.js";',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "dist/feature.client.js"),
+      "module.exports = {};\n",
+    );
+    writeFileSync(
+      join(cwd, "src/feature.client.ts"),
+      'export { default } from "./hoisted-barrel.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/star-mid.ts"),
+      'export { default as TargetInvoice } from "./billing.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/star-barrel.ts"),
+      [
+        'export * from "./unrelated.js";',
+        'export * from "./star-mid.js";',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/star-entry.ts"),
+      'export { TargetInvoice as default } from "./star-barrel.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/wrong-export-barrel.ts"),
+      'export { Other as default } from "./billing.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/caller-dotted.ts"),
+      [
+        'import Billing from "precision-pkg/feature";',
+        "export function callDotted() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/caller-star.ts"),
+      [
+        'import Billing from "./star-entry.js";',
+        "export function callStar() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/caller-wrong.ts"),
+      [
+        'import OtherThing from "./wrong-export-barrel.js";',
+        "export function callWrong() {",
+        "  return new OtherThing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/caller-unrelated.ts"),
+      [
+        'import UnrelatedThing from "./unrelated.js";',
+        "export function callUnrelated() {",
+        "  return new UnrelatedThing().run();",
+        "}",
+      ].join("\n"),
+    );
+
+    const exported = changedExports(
+      [
+        {
+          path: "src/billing.ts",
+          patch: [
+            "@@ -2,3 +2,3 @@",
+            "   run() {",
+            "-    return 1;",
+            "+    return 42;",
+            "   }",
+          ].join("\n"),
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(
+      cwd,
+      exported,
+      new Set(["src/billing.ts"]),
+    );
+    const locations = groups.flatMap((g) =>
+      g.sites.map((s) => `${s.path}:${s.line}`),
+    );
+    expect(locations).toContain("src/caller-dotted.ts:3");
+    expect(locations).toContain("src/caller-star.ts:3");
+    expect(locations).not.toContain("src/caller-wrong.ts:3");
+    expect(locations).not.toContain("src/caller-unrelated.ts:3");
+  });
 });
