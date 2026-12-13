@@ -1,7 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 import type {
   Harness,
@@ -464,6 +471,106 @@ describe("synthesizeMissingPatches", () => {
     expect(contexts[0]!.userPrompt).toContain("Changes since prior review");
     expect(contexts[0]!.userPrompt).toContain("-  return 'v2';");
     expect(contexts[0]!.userPrompt).toContain("+  return 'v3';");
+  });
+
+  it("passes ephemeral GIT_CONFIG_* auth to git diff in synthesizeMissingPatches and incremental delta diff", async () => {
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-diff-auth-bin-"));
+    const repoDir = mkdtempSync(join(tmpdir(), "loupe-diff-auth-repo-"));
+    const callLog = join(binDir, "calls.log");
+    const secretToken = "ghs_partial_clone_diff_token_999";
+    const baseSha = "1".repeat(40);
+    const priorSha = "2".repeat(40);
+    const headSha = "3".repeat(40);
+
+    const fakeGit = join(binDir, "git");
+    writeFileSync(
+      fakeGit,
+      [
+        "#!/bin/sh",
+        `printf 'ARGV=%s|CFG_CNT=%s|CFG_K0=%s|CFG_K1=%s|CFG_V1=%s|OIDC=%s|API=%s\\n' "$*" "\${GIT_CONFIG_COUNT:-}" "\${GIT_CONFIG_KEY_0:-}" "\${GIT_CONFIG_KEY_1:-}" "\${GIT_CONFIG_VALUE_1:-}" "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+LEAKED}" "\${OPENAI_API_KEY:+LEAKED}" >> "${callLog}"`,
+        'case "$*" in',
+        `  *"merge-base"*) echo "${baseSha}"; exit 0 ;;`,
+        '  *"rev-parse"*) echo ".git"; exit 0 ;;',
+        '  *"cat-file"*) exit 0 ;;',
+        '  *"diff"*) printf "diff --git a/src/a.ts b/src/a.ts\\n--- a/src/a.ts\\n+++ b/src/a.ts\\n@@ -1 +1 @@\\n-old\\n+new\\n"; exit 0 ;;',
+        "esac",
+        "exit 0",
+      ].join("\n"),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const saved = {
+      PATH: process.env["PATH"],
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN:
+        process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+      OPENAI_API_KEY: process.env["OPENAI_API_KEY"],
+    };
+    process.env["PATH"] = `${binDir}${delimiter}${saved.PATH ?? ""}`;
+    process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc-secret";
+    process.env["OPENAI_API_KEY"] = "sk-secret";
+    try {
+      const synthesized = synthesizeMissingPatches(
+        [{ path: "src/a.ts", patch: undefined }],
+        {
+          workdir: repoDir,
+          baseSha,
+          headSha,
+          token: secretToken,
+        },
+      );
+      expect(synthesized[0]?.patch).toContain("+new");
+
+      const api = makeOctokit({
+        headSha,
+        baseSha,
+        priorSummarySha: priorSha,
+        changedSincePrior: ["src/a.ts"],
+        files: [{ filename: "src/a.ts", patch: "@@ -1 +1 @@\n-old\n+new" }],
+      });
+      const contexts: HarnessContext[] = [];
+      const harness: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          contexts.push(ctx);
+          return reviewJson([]);
+        },
+      };
+      await produceReview(
+        makeReq(api, harness, repoDir, {
+          model: "openai/gpt-5.4",
+          gitToken: secretToken,
+        }),
+      );
+      expect(contexts[0]?.userPrompt).toContain("Changes since prior review");
+
+      const expectedB64 = Buffer.from(`x-access-token:${secretToken}`).toString(
+        "base64",
+      );
+      const lines = readFileSync(callLog, "utf8").trim().split("\n");
+      const diffLines = lines.filter((l) => l.includes("diff --no-ext-diff"));
+      expect(diffLines.length).toBeGreaterThanOrEqual(2);
+      for (const line of lines) {
+        const argvPart = line.split("|")[0] ?? "";
+        expect(argvPart).not.toContain(secretToken);
+        expect(argvPart).not.toContain(expectedB64);
+        expect(line).toContain("OIDC=|API=");
+      }
+      for (const line of diffLines) {
+        expect(line).toContain("CFG_CNT=2");
+        expect(line).toContain("CFG_K0=http.https://github.com/.extraheader");
+        expect(line).toContain("CFG_K1=http.https://github.com/.extraheader");
+        expect(line).toContain(`Authorization: Basic ${expectedB64}`);
+      }
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(binDir, { recursive: true, force: true });
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });
 

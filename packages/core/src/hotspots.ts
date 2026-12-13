@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 
+import { minimalGitEnv } from "./github";
 import { resolveWithin } from "./paths";
 import {
   DEFAULT_PRECEDENTS_MAX_CHARS,
@@ -108,7 +109,7 @@ async function inspectFileChurn(
       ],
       {
         cwd: workdir,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: minimalGitEnv(),
         encoding: "utf8",
         timeout: GIT_LOG_TIMEOUT_MS,
         maxBuffer: GIT_LOG_MAX_BUFFER,

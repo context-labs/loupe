@@ -17,6 +17,7 @@ import {
   assembleCombinedSummary,
   changedFilesBetween,
   changedFilesBetweenViaGit,
+  changedLinesBetweenViaApi,
   changedLinesBetweenViaGit,
   checkPrOpen,
   checkPublishable,
@@ -50,6 +51,7 @@ import {
   type PostReviewPublishMeta,
   parseDismissalMarker,
   parseChangedLinesFromDiff,
+  parseChangedLinesFromPatch,
   parseFindingModelMarker,
   parseSummaryRow,
   parseSummaryState,
@@ -5560,6 +5562,7 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     const baseSha = "1".repeat(40);
     const headSha = "2".repeat(40);
 
+    const fetchedMarker = join(binDir, "fetched");
     const fakeGit = join(binDir, "git");
     writeFileSync(
       fakeGit,
@@ -5568,8 +5571,8 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
         `printf 'ARGV=%s|CFG_CNT=%s|CFG_K0=%s|CFG_V0=%s|CFG_K1=%s|CFG_V1=%s|OIDC=%s|API=%s\\n' "$*" "\${GIT_CONFIG_COUNT:-}" "\${GIT_CONFIG_KEY_0:-}" "\${GIT_CONFIG_VALUE_0:-}" "\${GIT_CONFIG_KEY_1:-}" "\${GIT_CONFIG_VALUE_1:-}" "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+LEAKED}" "\${OPENAI_API_KEY:+LEAKED}" >> "${callLog}"`,
         'case "$1" in',
         '  rev-parse) echo ".git"; exit 0 ;;',
-        `  cat-file) if [ "$3" = "${baseSha}^{commit}" ]; then exit 1; fi; exit 0 ;;`,
-        "  fetch) exit 0 ;;",
+        `  cat-file) if [ "$3" = "${baseSha}^{commit}" ] && [ ! -f "${fetchedMarker}" ]; then exit 1; fi; exit 0 ;;`,
+        `  fetch) : > "${fetchedMarker}"; exit 0 ;;`,
         '  diff) printf "src/a.ts\\0"; exit 0 ;;',
         "esac",
         "exit 0",
@@ -5588,6 +5591,10 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     process.env["OPENAI_API_KEY"] = "sk-secret";
     try {
       changedFilesBetweenViaGit(repoDir, baseSha, headSha, 42, secretToken);
+      changedLinesBetweenViaGit(repoDir, baseSha, headSha, {
+        token: secretToken,
+        pullNumber: 42,
+      });
       changedLinesBetweenViaGit(repoDir, baseSha, headSha);
 
       const log = readFileSync(callLog, "utf8");
@@ -5616,7 +5623,18 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
         "CFG_K1=http.https://github.com/.extraheader",
       );
       expect(fetchLine).toContain(`Authorization: Basic ${expectedB64}`);
-      // Non-fetch git commands do not receive GIT_CONFIG_COUNT.
+      // Authenticated git diff calls carry ephemeral GIT_CONFIG_* env auth so
+      // partial clones (--filter=blob:none + persist-credentials: false) can
+      // lazily fetch promisor blobs.
+      const diffLines = lines.filter((l) => l.startsWith("ARGV=diff "));
+      expect(diffLines).toHaveLength(3);
+      expect(diffLines[0]).toContain("CFG_CNT=2");
+      expect(diffLines[0]).toContain(`Authorization: Basic ${expectedB64}`);
+      expect(diffLines[1]).toContain("CFG_CNT=2");
+      expect(diffLines[1]).toContain(`Authorization: Basic ${expectedB64}`);
+      // Unauthenticated diff call omits GIT_CONFIG_COUNT.
+      expect(diffLines[2]).toContain("CFG_CNT=|");
+      // Non-fetch/non-diff git commands do not receive GIT_CONFIG_COUNT.
       const revParseLine = lines.find((l) => l.startsWith("ARGV=rev-parse "));
       expect(revParseLine).toContain("CFG_CNT=|");
     } finally {
@@ -9236,5 +9254,240 @@ describe("degraded reviews do not advance incremental baseline", () => {
       unknown: false,
       sha: sha1,
     });
+  });
+
+  it("parses touched RIGHT-side lines from -U3 patches without marking context lines", () => {
+    const patch = [
+      "@@ -17,7 +17,7 @@ function demo() {",
+      " ctx17",
+      " ctx18",
+      " ctx19",
+      "-old20",
+      "+new20",
+      " ctx21",
+      " ctx22",
+      " ctx23",
+      "@@ -40,4 +40,3 @@ function tail() {",
+      " keep40",
+      "-deleted41",
+      " keep41",
+      "\\ No newline at end of file",
+    ].join("\r\n");
+
+    const lines = parseChangedLinesFromPatch(patch);
+    expect([...lines].sort((a, b) => a - b)).toEqual([20, 41]);
+    expect(lines.has(17)).toBe(false);
+    expect(lines.has(19)).toBe(false);
+    expect(lines.has(21)).toBe(false);
+    expect(lines.has(40)).toBe(false);
+  });
+
+  it("falls back to repos.compareCommits in postReview when local git diff is unavailable", async () => {
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const bodyFixed = formatInlineComment(
+      {
+        path: "src/docs-hygiene.test.ts",
+        line: 20,
+        severity: "blocker",
+        title: "Missing sparse-checkout check",
+        body: "Read fails when sparse checkout omits docs/.",
+      },
+      "code",
+      `<!-- loupe:code sha=${shaPrev} -->`,
+    );
+    const bodyUntouched = formatInlineComment(
+      {
+        path: "src/docs-hygiene.test.ts",
+        line: 100,
+        severity: "warning",
+        title: "Unrelated line",
+        body: "Far from the touched hunk.",
+      },
+      "code",
+      `<!-- loupe:code sha=${shaPrev} -->`,
+    );
+
+    const compareCommits = vi.fn(async () => ({
+      data: {
+        files: [
+          {
+            filename: "src/docs-hygiene.test.ts",
+            status: "modified",
+            patch: [
+              "@@ -17,7 +17,7 @@",
+              " ctx17",
+              " ctx18",
+              " ctx19",
+              "-old20",
+              "+new20",
+              " ctx21",
+              " ctx22",
+              " ctx23",
+            ].join("\n"),
+          },
+          {
+            filename: "src/deleted.ts",
+            status: "removed",
+            patch: "@@ -1,2 +0,0 @@\n-a\n-b",
+          },
+        ],
+      },
+    }));
+
+    const localApi = {
+      ...octokit({
+        threadPages: [
+          [
+            {
+              id: "PRRT_FIXED_BLOCKER",
+              isOutdated: true,
+              viewerCanResolve: false,
+              path: "src/docs-hygiene.test.ts",
+              line: 20,
+              root: { id: 2001, body: bodyFixed, login: bot.login },
+            },
+            {
+              id: "PRRT_UNTOUCHED",
+              isOutdated: false,
+              viewerCanResolve: true,
+              path: "src/docs-hygiene.test.ts",
+              line: 100,
+              root: { id: 2002, body: bodyUntouched, login: bot.login },
+            },
+          ],
+        ],
+      }),
+      repos: { compareCommits },
+    };
+
+    let publishMeta: PostReviewPublishMeta | undefined;
+    await postReview(
+      localApi as never,
+      ref,
+      {
+        summary: "Looks good.",
+        concerns: [],
+        highlights: [],
+        findings: [],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNext,
+        priorSha: shaPrev,
+        fileCount: 1,
+        priorComments: "resolve",
+        refreshPaths: new Set(["src/docs-hygiene.test.ts"]),
+        headPaths: new Set(["src/docs-hygiene.test.ts"]),
+        onPublishMeta: (meta) => {
+          publishMeta = meta;
+        },
+      },
+    );
+
+    expect(compareCommits).toHaveBeenCalledTimes(1);
+    expect(localApi.pulls.createReplyForReviewComment).toHaveBeenCalledTimes(1);
+    expect(localApi.pulls.createReplyForReviewComment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        comment_id: 2001,
+        body: `✅ Verified fixed in \`${shaNext.slice(0, 7)}\`.`,
+      }),
+    );
+    expect(publishMeta?.clearedThreadIds).toContain("PRRT_FIXED_BLOCKER");
+
+    // API errors fail open and return undefined.
+    const failingApi = {
+      repos: {
+        compareCommits: vi.fn(async () => {
+          throw new Error("404 not found");
+        }),
+      },
+    };
+    await expect(
+      changedLinesBetweenViaApi(
+        failingApi as never,
+        ref,
+        shaPrev,
+        shaNext,
+        logger,
+      ),
+    ).resolves.toBeUndefined();
+
+    // Truncated compare responses (at GitHub's 300-file cap) fail closed.
+    const cappedApi = {
+      repos: {
+        compareCommits: vi.fn(async () => ({
+          data: {
+            files: Array.from({ length: 300 }, (_, i) => ({
+              filename: `src/f${i}.ts`,
+              status: "modified",
+              patch: "@@ -1 +1 @@\n-a\n+b",
+            })),
+          },
+        })),
+      },
+    };
+    await expect(
+      changedLinesBetweenViaApi(
+        cappedApi as never,
+        ref,
+        shaPrev,
+        shaNext,
+        logger,
+      ),
+    ).resolves.toBeUndefined();
+
+    // Omitted patch on a target file (or when targetPaths is omitted) fails closed,
+    // while an omitted patch on an unrelated binary/asset file outside targetPaths does not.
+    const omittedPatchApi = {
+      repos: {
+        compareCommits: vi.fn(async () => ({
+          data: {
+            files: [
+              {
+                filename: "src/docs-hygiene.test.ts",
+                status: "modified",
+                patch: "@@ -19,3 +19,3 @@\n ctx\n-old\n+new\n ctx",
+              },
+              {
+                filename: "assets/logo.png",
+                status: "modified",
+              },
+            ],
+          },
+        })),
+      },
+    };
+    await expect(
+      changedLinesBetweenViaApi(
+        omittedPatchApi as never,
+        ref,
+        shaPrev,
+        shaNext,
+        logger,
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      changedLinesBetweenViaApi(
+        omittedPatchApi as never,
+        ref,
+        shaPrev,
+        shaNext,
+        logger,
+        new Set(["assets/logo.png"]),
+      ),
+    ).resolves.toBeUndefined();
+    const filtered = await changedLinesBetweenViaApi(
+      omittedPatchApi as never,
+      ref,
+      shaPrev,
+      shaNext,
+      logger,
+      new Set(["src/docs-hygiene.test.ts"]),
+    );
+    expect(filtered?.get("src/docs-hygiene.test.ts")).toEqual(new Set([20]));
   });
 });
