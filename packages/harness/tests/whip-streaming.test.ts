@@ -361,6 +361,36 @@ it("combines cost-only standalone usage with token-bearing done.usage without do
   );
 });
 
+it("preserves done.usage durationMs when prior standalone usage omitted duration", async () => {
+  const { run, trace } = setup();
+  await expect(
+    run(`
+    send({ type: "usage", cost_usd: 0.01 });
+    send({ type: "done", text: "ok", usage: {
+      inputTokens: 12, outputTokens: 5, totalTokens: 17, costUsd: 0.01, durationMs: 75, turns: 1,
+    } });
+  `),
+  ).resolves.toBe("ok");
+
+  const usage = trace.mock.calls
+    .map(([event]) => event)
+    .filter((event) => event.type === "usage");
+  expect(usage).toHaveLength(2);
+  expect(usage[0]).toMatchObject({
+    totalTokens: 0,
+    costUsd: 0.01,
+    durationMs: undefined,
+  });
+  expect(usage[1]).toMatchObject({
+    inputTokens: 12,
+    outputTokens: 5,
+    totalTokens: 17,
+    costUsd: undefined,
+    durationMs: 75,
+    turns: 0,
+  });
+});
+
 it("ignores trailing reasoning after done instead of failing a completed review", async () => {
   const { run } = setup();
   await expect(

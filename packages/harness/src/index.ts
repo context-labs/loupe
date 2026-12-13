@@ -1000,6 +1000,7 @@ export function runWhipStreaming(
     };
     let sawUsage = false;
     let sawStandaloneUsage = false;
+    let sawStandaloneDuration = false;
     let sawStandaloneTokenUsage = false;
     let sawStandaloneCostUsage = false;
     let toolCalls = 0;
@@ -1063,7 +1064,10 @@ export function runWhipStreaming(
             // without duplicating duration or turn counts from earlier reports.
             if (sawStandaloneTokenUsage && sawStandaloneCostUsage) continue;
             const stripTiming = sawStandaloneUsage
-              ? { durationMs: undefined, turns: 0 }
+              ? {
+                  ...(sawStandaloneDuration ? { durationMs: undefined } : {}),
+                  turns: 0,
+                }
               : {};
             if (sawStandaloneTokenUsage) {
               if (!hasCost) continue;
@@ -1085,6 +1089,7 @@ export function runWhipStreaming(
             }
           } else if (type === "usage") {
             sawStandaloneUsage = true;
+            if (t.durationMs !== undefined) sawStandaloneDuration = true;
             if (hasTokens) sawStandaloneTokenUsage = true;
             if (hasCost) sawStandaloneCostUsage = true;
           }
