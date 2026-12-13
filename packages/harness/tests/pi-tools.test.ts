@@ -3387,4 +3387,94 @@ describe("sensitive-path and gitignore hardening", () => {
       "[redacted sensitive diff check diagnostic]",
     );
   });
+
+  it("enforces gitignore and SKIP_DIRS on dot-dot-prefixed in-jail paths like ..cache/secret.txt", async () => {
+    const repo = makeTempDir("loupe-pi-dotdot-gitignore-");
+    mkdirSync(join(repo, "..cache"), { recursive: true });
+    mkdirSync(join(repo, "..foo", "node_modules"), { recursive: true });
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+
+    writeFileSync(join(repo, ".gitignore"), "..cache/\n..secret.txt\n");
+    writeFileSync(join(repo, "..cache", "secret.txt"), "DOTDOT_IGNORED_111\n");
+    writeFileSync(join(repo, "..secret.txt"), "DOTDOT_IGNORED_222\n");
+    writeFileSync(join(repo, "..cache", "tracked.txt"), "DOTDOT_TRACKED_333\n");
+    writeFileSync(
+      join(repo, "..foo", "node_modules", "dep.ts"),
+      "DOTDOT_NODE_MODULES_444\n",
+    );
+    writeFileSync(join(repo, "ok.ts"), "DOTDOT_PUBLIC_555\n");
+    spawnSync(
+      "git",
+      ["add", "-f", ".gitignore", "..cache/tracked.txt", "ok.ts"],
+      { cwd: repo },
+    );
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    const writableTools = toolsFor(repo, { readOnly: false });
+    const readTool = getTool(writableTools, "read_file");
+    const writeTool = getTool(writableTools, "write_file");
+    const editTool = getTool(writableTools, "edit_file");
+
+    const readCacheSecret = await readTool.execute("dd-read-1", {
+      path: "..cache/secret.txt",
+    });
+    expect(readCacheSecret.isError).toBe(true);
+    expect(textOf(readCacheSecret)).not.toContain("DOTDOT_IGNORED_111");
+
+    const readDotSecret = await readTool.execute("dd-read-2", {
+      path: "..secret.txt",
+    });
+    expect(readDotSecret.isError).toBe(true);
+    expect(textOf(readDotSecret)).not.toContain("DOTDOT_IGNORED_222");
+
+    const readTracked = await readTool.execute("dd-read-tracked", {
+      path: "..cache/tracked.txt",
+    });
+    expect(readTracked.isError).toBeFalsy();
+    expect(textOf(readTracked)).toContain("DOTDOT_TRACKED_333");
+
+    const writeIgnored = await writeTool.execute("dd-write", {
+      path: "..cache/new.txt",
+      content: "nope\n",
+    });
+    expect(writeIgnored.isError).toBe(true);
+
+    const editIgnored = await editTool.execute("dd-edit", {
+      path: "..cache/secret.txt",
+      oldText: "DOTDOT_IGNORED_111",
+      newText: "changed",
+    });
+    expect(editIgnored.isError).toBe(true);
+
+    for (const forceJs of [false, true]) {
+      const tools = toolsFor(repo, {
+        readOnly: true,
+        ...(forceJs ? { _rgBinForTest: "/nonexistent-rg-bin" } : {}),
+      });
+      const grepTool = getTool(tools, "grep_files");
+      const findTool = getTool(tools, "find_files");
+
+      const grepRes = await grepTool.execute(`dd-grep-${forceJs}`, {
+        pattern: "DOTDOT_",
+      });
+      expect(grepRes.isError).toBeFalsy();
+      expect(textOf(grepRes)).toContain("ok.ts");
+      expect(textOf(grepRes)).not.toContain("DOTDOT_IGNORED_111");
+      expect(textOf(grepRes)).not.toContain("DOTDOT_IGNORED_222");
+      expect(textOf(grepRes)).not.toContain("DOTDOT_NODE_MODULES_444");
+
+      const findRes = await findTool.execute(`dd-find-${forceJs}`, {
+        pattern: "*",
+      });
+      expect(findRes.isError).toBeFalsy();
+      expect(textOf(findRes)).toContain("ok.ts");
+      expect(textOf(findRes)).not.toContain("..cache/secret.txt");
+      expect(textOf(findRes)).not.toContain("..secret.txt");
+    }
+  });
 });

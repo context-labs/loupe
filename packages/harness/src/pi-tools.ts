@@ -1290,13 +1290,19 @@ function isPathGitignoredSync(
   gitInfo: GitWorktreeInfo | undefined,
   opts?: GitignoreCheckOptions,
 ): boolean {
+  if (!containsPath(realBase, resolvedPath)) {
+    return false;
+  }
   const relFromBase = toDisplayRelPath(realBase, resolvedPath);
-  if (!relFromBase || relFromBase === "." || relFromBase.startsWith("..")) {
+  if (!relFromBase || relFromBase === ".") {
     return false;
   }
   const ruleRoot = gitInfo?.realGitRoot ?? realBase;
+  if (!containsPath(ruleRoot, resolvedPath)) {
+    return false;
+  }
   const relFromRoot = toDisplayRelPath(ruleRoot, resolvedPath);
-  if (!relFromRoot || relFromRoot === "." || relFromRoot.startsWith("..")) {
+  if (!relFromRoot || relFromRoot === ".") {
     return false;
   }
 
@@ -2188,12 +2194,11 @@ async function runRgGrep(opts: {
             }
           }
           matchedKey = absCandidate;
-          if (!opts.files) {
+          if (!opts.files && containsPath(realSearchRoot, absCandidate)) {
             const relFromRoot = toDisplayRelPath(realSearchRoot, absCandidate);
             if (
               relFromRoot &&
               relFromRoot !== "." &&
-              !relFromRoot.startsWith("..") &&
               relFromRoot.split("/").some((seg) => SKIP_DIRS.has(seg))
             ) {
               return;
