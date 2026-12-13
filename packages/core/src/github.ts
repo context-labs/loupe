@@ -1359,7 +1359,8 @@ const TRUSTED_DISMISSAL_PREFIX_RE =
 const VERIFIED_FIXED_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`/gm;
 /** Exact body of Loupe's `Verified fixed` reply (no leading whitespace, no extra text). */
 const VERIFIED_FIXED_REPLY_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`\.?$/;
-export const DISMISSAL_SUPERSEDED_MARKER = "<!-- loupe:dismissal-superseded -->";
+export const DISMISSAL_SUPERSEDED_MARKER =
+  "<!-- loupe:dismissal-superseded -->";
 const DISMISSAL_SUPERSEDED_REPLY = `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n${DISMISSAL_SUPERSEDED_MARKER}`;
 /** Marker on Loupe's reply clearing a stranded thread it cannot resolve (`viewerCanResolve: false`). */
 export const STRANDED_CLEARED_MARKER = "<!-- loupe:stranded-cleared -->";
