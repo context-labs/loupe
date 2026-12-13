@@ -207,6 +207,17 @@ describe("parseVerification", () => {
     expect(parseVerification("{}", 1).valid).toBe(false);
     expect(parseVerification('{"verdicts":[]}', 1).valid).toBe(false);
   });
+
+  it("preserves confirmed finding indices independently of candidate indices", () => {
+    const result = parseVerification(
+      '{"verdicts":[{"index":0,"real":true,"duplicateOf":4},{"index":1,"real":true,"duplicateOf":-1}]}',
+      2,
+    );
+    expect(result.valid).toBe(true);
+    if (!result.valid) return;
+    expect(result.verdicts.get(0)?.duplicateOf).toBe(4);
+    expect(result.verdicts.get(1)?.duplicateOf).toBeUndefined();
+  });
   it("is invalid on missing, duplicate, or out-of-range indices", () => {
     const missing = parseVerification(
       '{"verdicts":[{"index":0,"real":true}]}',

@@ -351,6 +351,7 @@ export const verdictSchema = z
   .object({
     index: z.coerce.number().int().nonnegative(),
     real: z.boolean(),
+    duplicateOf: z.number().int().nonnegative().optional().catch(undefined),
     reason: z
       .string()
       .nullish()
@@ -369,6 +370,7 @@ export const verdictSchema = z
     }): {
       index: number;
       real: boolean;
+      duplicateOf?: number;
       reason?: string;
       severity?: Severity;
       startLine?: number;

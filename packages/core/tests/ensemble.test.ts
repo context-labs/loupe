@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+  bodySimilarity,
   dedupeFindings,
+  findingsAgree,
   formatModelDisplay,
   formatModelList,
   majority,
@@ -15,6 +17,87 @@ import {
   type PublishedFindingRecord,
 } from "../src/ensemble";
 import type { Finding } from "../src/types";
+
+describe("function-scoped ensemble agreement", () => {
+  const finding: Finding = {
+    path: "src/load.ts",
+    line: 10,
+    severity: "warning",
+    body: "A rejected request leaves the pending cache entry behind.",
+  };
+
+  it("agrees on matching findings in one function up to 80 lines apart", () => {
+    const enclosingSymbol = (_path: string, line: number): string =>
+      line < 100 ? "load" : "reload";
+    const later = { ...finding, line: 35 };
+    expect(findingsAgree(finding, later)).toBe(false);
+    expect(findingsAgree(finding, later, undefined, enclosingSymbol)).toBe(
+      true,
+    );
+    expect(
+      findingsAgree(
+        finding,
+        { ...finding, line: 90 },
+        undefined,
+        enclosingSymbol,
+      ),
+    ).toBe(true);
+    expect(
+      findingsAgree(
+        finding,
+        { ...finding, line: 91 },
+        undefined,
+        enclosingSymbol,
+      ),
+    ).toBe(false);
+    expect(
+      findingsAgree(
+        { ...finding, line: 90 },
+        { ...finding, line: 115 },
+        undefined,
+        enclosingSymbol,
+      ),
+    ).toBe(false);
+    expect(findingsAgree(finding, later, undefined, () => undefined)).toBe(
+      false,
+    );
+    expect(
+      findingsAgree(
+        finding,
+        { ...later, body: "XML syntax corrupts typography." },
+        undefined,
+        enclosingSymbol,
+      ),
+    ).toBe(false);
+    const merged = mergeEnsemble([[finding], [later]], undefined, {
+      enclosingSymbol,
+    });
+    expect(merged.confirmed).toHaveLength(1);
+    expect(merged.uncertain).toEqual([]);
+    expect(
+      mergeEnsemble([[finding, later], []], undefined, { enclosingSymbol })
+        .uncertain,
+    ).toHaveLength(2);
+  });
+
+  it("evicts trigram entries in FIFO order at the 2,000-entry limit", () => {
+    const prefix = "trigram eviction fixture ";
+    const key = (index: number): string => prefix + index;
+    const spy = vi.spyOn(Map.prototype, "delete");
+    let evicted: string[];
+    try {
+      for (let i = 0; i < 2_002; i++) bodySimilarity(key(i), key(i));
+      bodySimilarity(key(2_001), key(2_001));
+      bodySimilarity(key(0), key(0));
+      evicted = spy.mock.calls.flatMap(([entry]) =>
+        typeof entry === "string" && entry.startsWith(prefix) ? [entry] : [],
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(evicted).toEqual([key(0), key(1), key(2)]);
+  });
+});
 
 describe("formatModelDisplay and formatModelList", () => {
   it("strips leading gateway prefixes, vendor prefixes, and @harness suffixes", () => {

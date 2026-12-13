@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -45,6 +46,107 @@ describe("changedExports", () => {
       { name: "signInWithDevice", file: "lib/auth.ts" },
       { name: "loadAndPersistPrimaryProject", file: "lib/auth.ts" },
     ]);
+  });
+
+  it("finds exported arrows and public methods from edited HEAD lines", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-ast-"));
+    const lines = [
+      "export const select = () => {",
+      "  const first = 1;",
+      "  const second = 2;",
+      "  const third = 3;",
+      "  return first + second + third;",
+      "};",
+      "export class Service {",
+      "  public lookup() {",
+      "    const first = 1;",
+      "    const second = 2;",
+      "    const third = 3;",
+      "    return first + second + third;",
+      "  }",
+      "  private hidden() {",
+      "    return 4;",
+      "  }",
+      "  untouched() {",
+      "    return 5;",
+      "  }",
+      "}",
+    ];
+    writeFileSync(join(workdir, "service.ts"), lines.join("\n"));
+    const files = [
+      {
+        path: "service.ts",
+        patch: [
+          "@@ -5 +5 @@",
+          "-  return first + second;",
+          "+" + lines[4],
+          "@@ -12 +12 @@ class Service",
+          "-    return first + second;",
+          "+" + lines[11],
+          "@@ -15,4 +15,4 @@ class Service",
+          "-    return 0;",
+          "+" + lines[14],
+          ...lines.slice(15, 18).map((line) => " " + line),
+          "@@ -21 +20,0 @@",
+          "-export function removed() {}",
+        ].join("\n"),
+      },
+    ];
+    const cache = createCallSitesCache();
+    expect(changedExports(files, cache)).toEqual([
+      { name: "removed", file: "service.ts" },
+    ]);
+    const exports = changedExports(files, cache, { workdir });
+    expect(exports.map((entry) => entry.name).sort()).toEqual([
+      "Service",
+      "lookup",
+      "removed",
+      "select",
+    ]);
+    expect(cache.parsedFiles.size).toBe(1);
+  });
+
+  it("does not read ASTs through symlinks outside the checkout", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-jail-"));
+    const outside = mkdtempSync(join(tmpdir(), "loupe-callsites-outside-"));
+    writeFileSync(
+      join(outside, "source.ts"),
+      "export const outside = () => {\n  return 1;\n};",
+    );
+    symlinkSync(outside, join(workdir, "external"));
+    const files = [
+      {
+        path: "external/source.ts",
+        patch: "@@ -2 +2 @@\n-  return 0;\n+  return 1;",
+      },
+    ];
+    expect(changedExports(files, undefined, { workdir })).toEqual([]);
+  });
+
+  it("finds aliased JavaScript exports and skips files above the checkout read limit", () => {
+    const workdir = mkdtempSync(
+      join(tmpdir(), "loupe-callsites-source-limit-"),
+    );
+    const source =
+      "const local = function () {\n  return 1;\n};\nexport { local as publicName };\n";
+    writeFileSync(join(workdir, "normal.js"), source);
+    writeFileSync(
+      join(workdir, "large.js"),
+      source + "// " + "x".repeat(2 * 1024 * 1024),
+    );
+    const patch = "@@ -2 +2 @@\n-  return 0;\n+  return 1;";
+    const cache = createCallSitesCache();
+    expect(
+      changedExports(
+        [
+          { path: "normal.js", patch },
+          { path: "large.js", patch },
+        ],
+        cache,
+        { workdir },
+      ),
+    ).toEqual([{ name: "publicName", file: "normal.js" }]);
+    expect(cache.parsedFiles.size).toBe(1);
   });
 });
 
@@ -165,6 +267,102 @@ describe("transitiveCallSites", () => {
       groups.flatMap((g) => g.sites).some((s) => /^import\b/.test(s.text)),
     ).toBe(false);
   });
+});
+
+describe("transitiveCallSites language scopes", () => {
+  it.each([
+    {
+      extension: "py",
+      wrappers: [
+        "class Service:",
+        "    async def wrapper(",
+        "        self,",
+        "    ):",
+        "        async def rival():",
+        "            return 0",
+        "        return changed()",
+        "    value = changed()",
+      ],
+      consumer: "value = Service().wrapper() + rival()",
+    },
+    {
+      extension: "go",
+      wrappers: [
+        "package service",
+        "func (s Service) wrapper() int {",
+        '    _ = "}"',
+        "    return changed()",
+        "}",
+        "func rival() int { return 0 }",
+        "var value = changed()",
+      ],
+      consumer: "var result = Service{}.wrapper() + rival()",
+    },
+    {
+      extension: "rs",
+      wrappers: [
+        "impl Service {",
+        "    pub(crate) async unsafe fn wrapper() -> usize {",
+        '        let _ = r#"}"#;',
+        "        changed()",
+        "    }",
+        "    fn rival() -> usize { 0 }",
+        "    const VALUE: usize = changed();",
+        "}",
+      ],
+      consumer:
+        "fn consume() { let value = Service::wrapper() + Service::rival(); }",
+    },
+    {
+      extension: "ex",
+      wrappers: [
+        "defmodule Service do",
+        "  def wrapper() do",
+        "    if true do",
+        "      changed()",
+        "    end",
+        "  end",
+        "  defp rival(), do: 0",
+        "  @value changed()",
+        "end",
+      ],
+      consumer: "value = Service.wrapper() + Service.rival()",
+    },
+    {
+      extension: "exs",
+      wrappers: [
+        "defmodule Service do",
+        "  def wrapper(), do: changed()",
+        "  defp rival(), do: 0",
+        "  @value changed()",
+        "end",
+      ],
+      consumer: "value = Service.wrapper() + Service.rival()",
+    },
+  ])(
+    "follows $extension callers without matching sibling definitions",
+    async ({ extension, wrappers, consumer }) => {
+      const cwd = mkdtempSync(join(tmpdir(), "loupe-language-scopes-"));
+      const changed = { name: "changed", file: `source.${extension}` };
+      const wrapperFile = `wrapper.${extension}`;
+      const consumerFile = `use.${extension}`;
+      writeFileSync(join(cwd, wrapperFile), wrappers.join("\n"));
+      writeFileSync(join(cwd, consumerFile), consumer);
+
+      const groups = await transitiveCallSites(
+        cwd,
+        [changed],
+        new Set([changed.file]),
+      );
+
+      expect(groups.map((group) => group.name)).toEqual(["changed", "wrapper"]);
+      expect(groups[0]?.sites).toHaveLength(2);
+      expect(groups[1]?.via).toEqual({ file: wrapperFile, uses: "changed" });
+      expect(groups[1]?.sites.map((site) => [site.path, site.line])).toEqual([
+        [consumerFile, 1],
+      ]);
+    },
+  );
 });
 
 describe("transitiveCallSites cross-package", () => {
@@ -1401,7 +1599,7 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
       "node",
       [
         "-e",
-        'for (let i = 0; i < 5000; i++) process.stdout.write("line-" + i + "-" + "x".repeat(80) + "\\n");',
+        'for (let i = 0; i < 5000; i++) require("node:fs").writeSync(1, "line-" + i + "-" + "x".repeat(80) + "\\n");',
       ],
       hopCwd,
       { maxBytes: 1024, timeoutMs: 5_000 },

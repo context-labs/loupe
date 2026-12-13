@@ -38,7 +38,12 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
 7. **Validate** — `validateFindings` splits findings into `inline` (their
    `path:line` is in the diff) and `dropped` (off-diff → summary notes). This is
    what prevents a hallucinated line from 422-ing the whole review.
-8. **Post** - dry-run logs and returns; otherwise a pre-publish freshness check
+8. **Merge and verify.** Ensemble findings cluster by semantic agreement and
+   anchor proximity. Checkout context widens the range inside the same function
+   or method. Majority and high-severity minority verifiers run concurrently.
+   Minority verifiers can cite same-file majority findings by index to suppress
+   duplicates whose references survive verification.
+9. **Post** - dry-run logs and returns; otherwise a pre-publish freshness check
    re-reads the PR and skips the per-reviewer publish if it has merged, closed,
    or had its head move since that reviewer fetched the PR (findings were computed
    but are not posted onto a diff nobody can act on; issue #39). `postReview` then
