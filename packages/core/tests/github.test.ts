@@ -8403,6 +8403,174 @@ describe("idempotent pulls.createReview on transient failures", () => {
     );
     expect(capturedMeta?.createdRequestChangesReviewIds).toEqual([506]);
   });
+
+  it("fails closed without retrying when reconciliation pagination is truncated", async () => {
+    // 1. postReview: listReviews hits the 2,000-item pagination cap.
+    const cappedReviews: Comment[] = Array.from({ length: 2000 }, (_, i) => ({
+      id: i + 1,
+      user: { login: "other-user" },
+      state: "COMMENTED",
+      commit_id: "0".repeat(40),
+      body: "",
+    }));
+    api = octokit({ reviews: cappedReviews });
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Truncated reviews.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        },
+        [findingA],
+        [],
+        logger as never,
+        { reviewerName: "code", headSha, fileCount: 1 },
+      ),
+    ).rejects.toThrow("Bad Gateway");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+
+    // 2. postReview: listReviewComments hits the 2,000-item pagination cap.
+    const cappedComments = Array.from({ length: 2000 }, (_, i) => ({
+      id: i + 1,
+      user: { login: "other-user" },
+      path: "src/other.ts",
+      body: "old comment",
+    }));
+    api = octokit({ reviews: [], reviewComments: cappedComments });
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Truncated comments.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        },
+        [findingA],
+        [],
+        logger as never,
+        { reviewerName: "code", headSha, fileCount: 1 },
+      ),
+    ).rejects.toThrow("Bad Gateway");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+
+    // 3. postReview: listCommentsForReview hits pagination cap via rel="next".
+    api = octokit({
+      reviews: [
+        {
+          id: 999,
+          user: bot,
+          state: "COMMENTED",
+          commit_id: headSha,
+          body: "",
+        },
+      ],
+      reviewComments: [],
+    });
+    api.pulls.listCommentsForReview = vi.fn();
+    (api.paginate as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      async (
+        method: unknown,
+        _params: unknown,
+        mapFn?: (
+          res: { data: unknown[]; headers?: { link?: string } },
+          done: () => void,
+        ) => unknown[],
+      ) => {
+        if (method === api.pulls.listReviews) {
+          return [
+            {
+              id: 999,
+              user: bot,
+              state: "COMMENTED",
+              commit_id: headSha,
+              body: "",
+            },
+          ];
+        }
+        if (method === api.pulls.listReviewComments) {
+          return [];
+        }
+        if (method === api.pulls.listCommentsForReview && mapFn) {
+          let stopped = false;
+          const out: unknown[] = [];
+          for (let page = 1; page <= 25 && !stopped; page += 1) {
+            out.push(
+              ...mapFn(
+                {
+                  data: [
+                    { id: page, user: bot, path: "src/other.ts", body: "x" },
+                  ],
+                  headers: {
+                    link: '<https://api.github.com/next>; rel="next"',
+                  },
+                },
+                () => {
+                  stopped = true;
+                },
+              ),
+            );
+          }
+          return out;
+        }
+        return [];
+      },
+    );
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Truncated review comments.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        },
+        [findingA],
+        [],
+        logger as never,
+        { reviewerName: "code", headSha, fileCount: 1 },
+      ),
+    ).rejects.toThrow("Bad Gateway");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+
+    // 4. submitRequestChangesReview: listReviews hits pagination cap.
+    api = octokit({ reviews: cappedReviews });
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+    await expect(
+      submitRequestChangesReview(
+        api as never,
+        ref,
+        headSha,
+        "Upgraded to blocker",
+        logger as never,
+      ),
+    ).rejects.toThrow("Bad Gateway");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("degraded reviews do not advance incremental baseline", () => {

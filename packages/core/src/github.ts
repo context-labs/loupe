@@ -2093,11 +2093,17 @@ export async function submitRequestChangesReview(
       throw new Error("Cannot reconcile createReview: listReviews unavailable");
     }
     const self = await getSelfLogin(octokit);
-    const reviews = (await octokit.paginate(
-      octokit.pulls.listReviews,
-      { ...ref, per_page: 100 },
-      capPages(),
-    )) as readonly ListedPullReview[];
+    const { items: reviews, truncated: reviewsTruncated } =
+      await paginateWithTruncation<ListedPullReview>(
+        octokit,
+        octokit.pulls.listReviews,
+        { ...ref, per_page: 100 },
+      );
+    if (reviewsTruncated) {
+      throw new Error(
+        "Cannot reconcile createReview: listReviews pagination truncated",
+      );
+    }
     const matching = reviews.filter(
       (r) =>
         isSameActor(r.user?.login, self) &&
@@ -7017,11 +7023,17 @@ export async function postReview(
         );
       }
       const self = await getSelfLogin(octokit);
-      const allReviews = (await octokit.paginate(
-        octokit.pulls.listReviews,
-        { ...ref, per_page: 100 },
-        capPages(),
-      )) as readonly ListedPullReview[];
+      const { items: allReviews, truncated: reviewsTruncated } =
+        await paginateWithTruncation<ListedPullReview>(
+          octokit,
+          octokit.pulls.listReviews,
+          { ...ref, per_page: 100 },
+        );
+      if (reviewsTruncated) {
+        throw new Error(
+          "Cannot reconcile createReview: listReviews pagination truncated",
+        );
+      }
       const reviewCommitById = new Map<number, string>();
       const botReviewsOnHead: ListedPullReview[] = [];
       const botReviewById = new Map<number, ListedPullReview>();
@@ -7114,11 +7126,17 @@ export async function postReview(
         };
 
         if (hasListReviewComments) {
-          const prComments = (await octokit.paginate(
-            octokit.pulls.listReviewComments,
-            { ...ref, per_page: 100 },
-            capPages(),
-          )) as readonly ExistingReviewComment[];
+          const { items: prComments, truncated: commentsTruncated } =
+            await paginateWithTruncation<ExistingReviewComment>(
+              octokit,
+              octokit.pulls.listReviewComments,
+              { ...ref, per_page: 100 },
+            );
+          if (commentsTruncated) {
+            throw new Error(
+              "Cannot reconcile createReview: listReviewComments pagination truncated",
+            );
+          }
           for (const c of prComments) addCandidate(c, false);
         }
         if (
@@ -7128,11 +7146,17 @@ export async function postReview(
         ) {
           for (const review of botReviewsOnHead) {
             if (typeof review.id !== "number") continue;
-            const revComments = (await octokit.paginate(
-              octokit.pulls.listCommentsForReview,
-              { ...ref, review_id: review.id, per_page: 100 },
-              capPages(),
-            )) as readonly ExistingReviewComment[];
+            const { items: revComments, truncated: reviewCommentsTruncated } =
+              await paginateWithTruncation<ExistingReviewComment>(
+                octokit,
+                octokit.pulls.listCommentsForReview,
+                { ...ref, review_id: review.id, per_page: 100 },
+              );
+            if (reviewCommentsTruncated) {
+              throw new Error(
+                "Cannot reconcile createReview: listCommentsForReview pagination truncated",
+              );
+            }
             for (const c of revComments) {
               addCandidate(
                 c.pull_request_review_id == null
