@@ -1541,6 +1541,20 @@ export function normalizeSafeChatEnv(
  * requested change, then commit and push it back to the PR. Refuses on forks
  * (no push access) and reports when nothing changed.
  */
+type FixRunResult =
+  | {
+      readonly pushed: true;
+      readonly headSha: string;
+      readonly shortSha: string;
+      readonly headRef: string;
+      readonly verifyNote: string;
+      readonly modelFooter: string;
+      readonly replyCommentId: number;
+    }
+  | {
+      readonly pushed: false;
+    };
+
 async function runFix(
   config: Config,
   octokit: Octokit,
@@ -1556,14 +1570,14 @@ async function runFix(
     /** Every target finding's reviewer sets `verifyCommand: false` in trusted config. */
     readonly verifyOptedOut?: boolean;
   },
-): Promise<void> {
+): Promise<FixRunResult> {
   const reply = opts?.reply ?? makeReplySink(octokit, ref);
   const { data: pr } = await octokit.pulls.get(ref);
   if (pr.merged || pr.state === "closed") {
     await reply.post(
       "⏸️ This PR is no longer open, so I did not apply or push a fix.",
     );
-    return;
+    return { pushed: false };
   }
   if (expectedHead && pr.head.sha !== expectedHead) {
     throw new Error(
@@ -1574,7 +1588,7 @@ async function runFix(
     await reply.post(
       "I can't push fixes to a fork's branch. Please pull the change in yourself.",
     );
-    return;
+    return { pushed: false };
   }
   const headRef = pr.head.ref;
   // headRef comes from PR metadata and is passed to git below. A ref name
@@ -1883,7 +1897,7 @@ async function runFix(
       await reply.post(
         "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
       );
-      return;
+      return { pushed: false };
     }
 
     const blockedAfterPass1 = findBlockedFixPaths(
@@ -1903,7 +1917,7 @@ async function runFix(
           formatModelFooter(),
         ),
       );
-      return;
+      return { pushed: false };
     }
 
     // If the repo workflow supplies a trusted verifyCommand, run it after the
@@ -1994,7 +2008,7 @@ async function runFix(
               formatModelFooter(),
             ),
           );
-          return;
+          return { pushed: false };
         }
         check = await runTrackedVerify(verifyCommand);
       }
@@ -2028,7 +2042,7 @@ async function runFix(
             modelFooter: formatModelFooter(),
           }),
         );
-        return;
+        return { pushed: false };
       }
       verifyNote = " (`verify-command` passed)";
     }
@@ -2043,7 +2057,7 @@ async function runFix(
       await reply.post(
         "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
       );
-      return;
+      return { pushed: false };
     }
 
     const blockedBeforeCommit = findBlockedFixPaths(
@@ -2063,7 +2077,7 @@ async function runFix(
           formatModelFooter(),
         ),
       );
-      return;
+      return { pushed: false };
     }
 
     let open: Awaited<ReturnType<typeof checkPrOpen>>;
@@ -2079,7 +2093,7 @@ async function runFix(
       await reply.post(
         `⏸️ The PR ${open.reason} while I was working, so I did not push the fix.`,
       );
-      return;
+      return { pushed: false };
     }
 
     const stagedPaths = stageFixChanges(excludedUntracked);
@@ -2087,7 +2101,7 @@ async function runFix(
       await reply.post(
         "I looked at it but didn't make any changes: nothing to fix, or I wasn't sure how.",
       );
-      return;
+      return { pushed: false };
     }
     const blockedStaged = findBlockedFixPaths(
       repoRoot,
@@ -2106,7 +2120,7 @@ async function runFix(
           formatModelFooter(),
         ),
       );
-      return;
+      return { pushed: false };
     }
 
     gitOrThrow(
@@ -2136,7 +2150,7 @@ async function runFix(
       await reply.post(
         `⚠️ Refused to push to \`${headRef}\` because git repository configuration was modified while running the fix or verification.${formatModelFooter()}`,
       );
-      return;
+      return { pushed: false };
     }
 
     const postFetch = gitFetch(
@@ -2155,7 +2169,7 @@ async function runFix(
       await reply.post(
         "I made the change, but the PR branch changed while I was working. I did not push over the newer commit; run `@loupe fix` again.",
       );
-      return;
+      return { pushed: false };
     }
 
     const tamperedBeforePush = findTamperedGitConfigPaths(gitConfigSnapshot);
@@ -2168,7 +2182,7 @@ async function runFix(
       await reply.post(
         `⚠️ Refused to push to \`${headRef}\` because git repository configuration was modified while running the fix or verification.${formatModelFooter()}`,
       );
-      return;
+      return { pushed: false };
     }
 
     const token = config.token;
@@ -2195,13 +2209,24 @@ async function runFix(
       await reply.post(
         "I made the change but couldn't push it (branch protection or permissions). The job needs `contents: write`.",
       );
-      return;
+      return { pushed: false };
     }
     pushed = true;
-    const sha = git(repoRoot, ["rev-parse", "--short", "HEAD"]);
-    await reply.post(
-      `✅ Pushed a fix to \`${headRef}\` (\`${sha}\`)${verifyNote}. Re-review with \`@loupe review\`.${formatModelFooter()}`,
+    const shortSha =
+      git(repoRoot, ["rev-parse", "--short", "HEAD"]) || newHead.slice(0, 7);
+    const modelFooter = formatModelFooter();
+    const replyCommentId = await reply.post(
+      `✅ Pushed a fix to \`${headRef}\` (\`${shortSha}\`)${verifyNote}. Re-review with \`@loupe review delta\`.${modelFooter}`,
     );
+    return {
+      pushed: true,
+      headSha: newHead,
+      shortSha,
+      headRef,
+      verifyNote,
+      modelFooter,
+      replyCommentId,
+    };
   } finally {
     const modelUsed = resolvedModel ?? config.model;
     const displayModel = modelUsed ? formatModelDisplay(modelUsed) : "";
@@ -3149,6 +3174,92 @@ export async function handleComment(
       // Reviewer definitions are only ever read here, from the trusted base
       // checkout, before runFix switches the working tree to the PR head.
       let trustedReviewers: readonly Reviewer[] | undefined;
+      let trustedReviewersFailed = false;
+      const preloadTrustedReviewers = (): void => {
+        if (!config.configPath || trustedReviewers || trustedReviewersFailed) {
+          return;
+        }
+        try {
+          trustedReviewers = loadReviewers(config.configPath);
+        } catch (err: unknown) {
+          trustedReviewersFailed = true;
+          logger.warn(
+            "Could not preload reviewers from trusted checkout before fix; skipping automatic post-fix re-review",
+            {
+              configPath: config.configPath,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
+      };
+      // Pushes made with GITHUB_TOKEN suppress GitHub's `synchronize` webhook,
+      // so run an incremental delta re-review in-process immediately after a
+      // successful push to verify fixed threads and dismiss stale reviews.
+      const runPostFixIncrementalReview = async (
+        fixResult: FixRunResult,
+      ): Promise<void> => {
+        if (!fixResult.pushed) return;
+        if (config.configPath && !trustedReviewers) {
+          logger.warn(
+            "Skipping automatic post-fix incremental re-review: trusted reviewer config unavailable",
+            { headSha: fixResult.headSha.slice(0, 9) },
+          );
+          return;
+        }
+        let summarySkippedReason: string | undefined;
+        try {
+          logger.info(
+            "Running automatic incremental re-review after fix push",
+            {
+              headSha: fixResult.headSha.slice(0, 9),
+            },
+          );
+          const outcomes = await runReviews(config, logger, {
+            full: false,
+            checkoutValid: true,
+            checkedOutSha: fixResult.headSha,
+            prefetchedReviewers: trustedReviewers,
+            onSummarySkipped: (reason) => {
+              summarySkippedReason = reason;
+            },
+          });
+          const reviewedHeadSha =
+            outcomes.find(
+              (o): o is Extract<ReviewerOutcome, { ok: true }> =>
+                o.ok && Boolean(o.result.reviewedHeadSha),
+            )?.result.reviewedHeadSha ?? fixResult.headSha;
+          const completion = renderReviewCompletion(
+            outcomes,
+            reviewedHeadSha,
+            config.dirs,
+            summarySkippedReason ? { summarySkippedReason } : undefined,
+          );
+          try {
+            await reply.update(
+              fixResult.replyCommentId,
+              `✅ Pushed a fix to \`${fixResult.headRef}\` (\`${fixResult.shortSha}\`)${fixResult.verifyNote}.\n\n${completion}${fixResult.modelFooter}`,
+            );
+          } catch (updateErr: unknown) {
+            logger.warn(
+              "Could not update fix reply with post-fix re-review completion",
+              {
+                error:
+                  updateErr instanceof Error
+                    ? updateErr.message
+                    : String(updateErr),
+              },
+            );
+          }
+        } catch (err: unknown) {
+          logger.warn(
+            "Automatic post-fix incremental re-review failed; keeping fix reply intact",
+            {
+              headSha: fixResult.headSha.slice(0, 9),
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
+      };
       // True when every target finding's reviewer sets `verifyCommand: false`.
       // Explicit instructions (no findings) always keep the workflow command.
       const isVerifyOptedOut = (): boolean => {
@@ -3236,7 +3347,9 @@ export async function handleComment(
             `🔧 Working on the fix for this review thread on \`${threadCtx.promptContext.path}\`. I'll reply here when the commit is pushed.`,
           );
         }
-        await runFix(
+        const verifyOptedOut = isVerifyOptedOut();
+        preloadTrustedReviewers();
+        const fixResult = await runFix(
           config,
           octokit,
           ref,
@@ -3251,9 +3364,10 @@ export async function handleComment(
             reply,
             threadContext: threadCtx.promptContext,
             ...(extraInstruction ? { extraInstruction } : {}),
-            verifyOptedOut: isVerifyOptedOut(),
+            verifyOptedOut,
           },
         );
+        await runPostFixIncrementalReview(fixResult);
         return;
       }
 
@@ -3298,7 +3412,9 @@ export async function handleComment(
           ? `🔧 Fixing ${findings.length} open ${blockersOnly ? "blocker" : "finding"}${findings.length === 1 ? "" : "s"} from ${new Set(findings.map((finding) => finding.reviewer)).size} reviewer${new Set(findings.map((finding) => finding.reviewer)).size === 1 ? "" : "s"}. I'll update this PR when the commit is pushed.`
           : "🔧 Working on the requested change now. I'll update this PR when the commit is pushed.",
       );
-      await runFix(
+      const verifyOptedOut = isVerifyOptedOut();
+      preloadTrustedReviewers();
+      const fixResult = await runFix(
         config,
         octokit,
         ref,
@@ -3310,8 +3426,9 @@ export async function handleComment(
         logger,
         findings,
         findingsHead,
-        { reply, verifyOptedOut: isVerifyOptedOut() },
+        { reply, verifyOptedOut },
       );
+      await runPostFixIncrementalReview(fixResult);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       logger.error("Chat command failed: fix", { error: reason });

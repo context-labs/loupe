@@ -58,8 +58,8 @@ vi.mock("@loupe/core", async (importOriginal) => {
       title: "PR",
       description: "",
       headSha: "h".repeat(40),
-      headPaths: new Set<string>(),
-      files: [],
+      headPaths: new Set<string>(["src/a.ts"]),
+      files: [{ path: "src/a.ts", patch: "@@ -1 +1 @@\n+x" }],
     })),
     fetchConventions: vi.fn(async () => ({ text: "", found: [] })),
     fetchPullHistory: vi.fn(async () => ({
