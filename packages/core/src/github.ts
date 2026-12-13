@@ -1189,8 +1189,10 @@ export type DismissalMarker = {
 const DISMISSAL_MARKER_RE =
   /<!--\s*loupe:dismissed-by:([A-Za-z0-9_.-]+)(?:\s+reason:([^\r\n]*?))?\s*-->/i;
 
+// Dots are only allowed inside the login so the sentence period in the
+// reasonless form (`✅ Dismissed by @alice. Loupe will ...`) is never captured.
 const TRUSTED_DISMISSAL_PREFIX_RE =
-  /^\s*✅ Dismissed by @([A-Za-z0-9_.-]+)(?:\s|\.)/;
+  /^\s*✅ Dismissed by @([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?:\s|\.)/;
 
 const VERIFIED_FIXED_RE = /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/gim;
 

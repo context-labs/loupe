@@ -23,10 +23,10 @@ flowchart TD
     PR -->|same-repo| D{starts with dismiss}
     D -->|yes| DIS[verify Loupe thread, resolve thread, then reply with loupe:dismissed-by marker]
     D -->|no| R{starts with review}
-    R -->|yes| ACK1[post 🔍 ack] --> RV[runReviews full = true]
-    RV --> EDIT[edit ack into completion line: head SHA, active verdicts + grouped out-of-scope line]
+    R -->|yes| ACK1[post 🔍 ack] --> RV[runReviews: full = false on review delta, else full = true]
+    RV --> EDIT[edit ack into completion line: head SHA, active verdicts, skip reasons + grouped out-of-scope line]
     R -->|no| F{starts with fix}
-    F -->|yes| ACK2[post 🔧 ack] --> FIX[runFix: single thread when inline, else all open findings]
+    F -->|yes| ACK2[post 🔧 ack] --> FIX[runFix: single unresolved thread when inline, blockers only on fix blockers, else all open findings]
     F -->|no| Q[free-form question with inline thread context when triggered in a review thread]
     DIS -->|throws| ERR
     RV -->|throws| ERR

@@ -72,7 +72,7 @@ import {
   skipReasonText,
   type ReviewerOutcome,
 } from "./orchestrate";
-import { loadReviewers } from "./reviewers";
+import { loadReviewers, type Reviewer } from "./reviewers";
 import { summarizeTrace } from "./trace";
 
 const MENTION = /@loupe\b/i;
@@ -181,6 +181,29 @@ function createUsageTracker(): {
   };
 }
 
+/**
+ * Why a reviewer produced no review this run (title rule or empty incremental
+ * delta), so the completion reply never reports it as a clean verdict. The
+ * summary strings mirror the orchestrator's not-run results.
+ */
+function notRunReason(r: ReviewResult): string | undefined {
+  if (r.skipped) return undefined;
+  if (
+    r.titleSkipped ||
+    r.summary === "Skipped by title rule." ||
+    r.summary.startsWith("Skipped: PR title matches skipTitlePatterns")
+  ) {
+    return "skipped by PR title rule";
+  }
+  if (
+    r.inlineCount === 0 &&
+    r.summary.startsWith("No in-scope changes since")
+  ) {
+    return "no new in-scope changes since the last review";
+  }
+  return undefined;
+}
+
 /** One reviewer's line in the re-review completion comment. */
 function outcomeLine(o: ReviewerOutcome): string {
   if (!o.ok) return `**${o.name}**: ⚠️ failed (see the failure comment)`;
@@ -189,6 +212,8 @@ function outcomeLine(o: ReviewerOutcome): string {
   if (r.skipped) {
     return `**${o.name}**${modelChip}: ⏸️ skipped (PR ${skipReasonText(r.skipped.reason)})`;
   }
+  const notRun = notRunReason(r);
+  if (notRun) return `**${o.name}**: ➖ not run (${notRun})`;
   if (
     r.inlineCount === 0 &&
     r.summary.startsWith("No changed files in scope")
@@ -251,8 +276,16 @@ export function renderReviewCompletion(
   const allSkipped =
     outcomes.length > 0 &&
     outcomes.every((o) => o.ok && o.result.skipped !== undefined);
+  // No in-scope reviewer actually reviewed (title rule or empty delta).
+  const noneRan =
+    active.length > 0 &&
+    active.every((o) => o.ok && notRunReason(o.result) !== undefined);
 
-  const parts: string[] = [`✅ Re-review of \`${headSha.slice(0, 7)}\` done.`];
+  const parts: string[] = [
+    noneRan
+      ? `⏭️ Re-review of \`${headSha.slice(0, 7)}\` skipped: no reviewer ran.`
+      : `✅ Re-review of \`${headSha.slice(0, 7)}\` done.`,
+  ];
   if (active.length > 0) {
     parts.push(active.map((o) => `- ${outcomeLine(o)}`).join("\n"));
   }
@@ -269,6 +302,8 @@ export function renderReviewCompletion(
     parts.push(
       "The PR changed before loupe could publish, so nothing was posted.",
     );
+  } else if (noneRan) {
+    parts.push("No reviewer ran, so there is no new verdict.");
   } else {
     parts.push("The combined Loupe summary above was updated in place.");
   }
@@ -1325,6 +1360,8 @@ async function runFix(
     readonly reply?: ReplySink;
     readonly threadContext?: ThreadPromptContext;
     readonly extraInstruction?: string;
+    /** Every target finding's reviewer sets `verifyCommand: false` in trusted config. */
+    readonly verifyOptedOut?: boolean;
   },
 ): Promise<void> {
   const reply = opts?.reply ?? makeReplySink(octokit, ref);
@@ -1670,17 +1707,22 @@ async function runFix(
     // If the repo workflow supplies a trusted verifyCommand, run it after the
     // edit; on failure give the agent one repair pass with the diagnostics.
     // Gate commit and push on check.ok so broken code is never pushed. Skip it
-    // when no edited file matches verifyCommandGlobs (e.g. docs-only fixes).
-    const runVerify =
-      Boolean(config.verifyCommand) &&
-      shouldRunVerifyCommand(changedAfterPass1, config.verifyCommandGlobs);
-    if (config.verifyCommand && !runVerify) {
-      logger.info(
-        "Skipping fix verifyCommand; no modified files match verifyCommandGlobs",
-        { cmd: config.verifyCommand, changedFiles: changedAfterPass1.length },
-      );
+    // when every target finding's reviewer opts out (`verifyCommand: false`) or
+    // no edited file matches verifyCommandGlobs (e.g. docs-only fixes).
+    const verifySkipReason = !config.verifyCommand
+      ? undefined
+      : opts?.verifyOptedOut
+        ? "every target finding's reviewer sets verifyCommand: false"
+        : shouldRunVerifyCommand(changedAfterPass1, config.verifyCommandGlobs)
+          ? undefined
+          : "no modified files match verifyCommandGlobs";
+    if (verifySkipReason) {
+      logger.info(`Skipping fix verifyCommand; ${verifySkipReason}`, {
+        cmd: config.verifyCommand,
+        changedFiles: changedAfterPass1.length,
+      });
     }
-    if (config.verifyCommand && runVerify) {
+    if (config.verifyCommand && !verifySkipReason) {
       const verifyCommand = config.verifyCommand;
       let check = await runTrackedVerify(verifyCommand);
       if (!check.ok) {
@@ -2806,17 +2848,62 @@ export async function handleComment(
       // Exact `@loupe fix blockers` (or `--blockers`) scopes to open blocker
       // findings; any other text stays a freeform fix instruction.
       const blockersOnly = /^(?:--)?blockers[\s.!]*$/i.test(requested);
+      // Bare, `all`, and `blockers` target existing findings; any other text is
+      // an explicit instruction.
+      const targetsFindings =
+        !requested || /^all$/i.test(requested) || blockersOnly;
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
       let extraInstruction: string | undefined;
+      // Reviewer definitions are only ever read here, from the trusted base
+      // checkout, before runFix switches the working tree to the PR head.
+      let trustedReviewers: readonly Reviewer[] | undefined;
+      // True when every target finding's reviewer sets `verifyCommand: false`.
+      // Explicit instructions (no findings) always keep the workflow command.
+      const isVerifyOptedOut = (): boolean => {
+        if (!config.verifyCommand || !config.configPath || !findings?.length) {
+          return false;
+        }
+        trustedReviewers ??= loadReviewers(config.configPath);
+        const optedOut = new Set(
+          trustedReviewers
+            .filter((reviewer) => reviewer.verifyCommand === false)
+            .map((reviewer) => reviewer.name),
+        );
+        return findings.every((finding) => optedOut.has(finding.reviewer));
+      };
+
+      if (isReviewThread && !threadCtx?.promptContext && targetsFindings) {
+        // Fail closed: never widen an inline command to PR-wide findings.
+        await reply.update(
+          ackId,
+          "I couldn't load this review thread's context, so I did not edit anything. Retry here, or comment `@loupe fix` at the PR level.",
+        );
+        return;
+      }
 
       if (isReviewThread && threadCtx?.promptContext) {
         // Thread-scoped fix: target ONLY this single review thread's finding.
         findingsHead = initialPr.head.sha;
-        const explicitInstruction =
-          requested && !/^all$/i.test(requested) && !blockersOnly
-            ? requested
-            : "";
+        const explicitInstruction = targetsFindings ? "" : requested;
+        if (!explicitInstruction && threadCtx.loupeThread?.isResolved) {
+          await reply.update(
+            ackId,
+            "This Loupe finding is already resolved, so I did not edit anything. Use `@loupe fix <what to change>` to request a specific edit.",
+          );
+          return;
+        }
+        if (
+          !explicitInstruction &&
+          !threadCtx.loupeThread &&
+          threadCtx.promptContext.reviewer
+        ) {
+          await reply.update(
+            ackId,
+            "I couldn't verify that this Loupe finding is still open, so I did not edit anything. Retry, or use `@loupe fix <what to change>` to request a specific edit.",
+          );
+          return;
+        }
         if (blockersOnly && threadCtx.loupeThread?.severity !== "blocker") {
           await reply.update(
             ackId,
@@ -2873,15 +2960,19 @@ export async function handleComment(
             reply,
             threadContext: threadCtx.promptContext,
             ...(extraInstruction ? { extraInstruction } : {}),
+            verifyOptedOut: isVerifyOptedOut(),
           },
         );
         return;
       }
 
-      if (!requested || /^all$/i.test(requested) || blockersOnly) {
+      if (targetsFindings) {
         findingsHead = initialPr.head.sha;
-        const configured = config.configPath
-          ? loadReviewers(config.configPath)
+        if (config.configPath) {
+          trustedReviewers = loadReviewers(config.configPath);
+        }
+        const configured = trustedReviewers
+          ? trustedReviewers
               .filter(
                 (reviewer) =>
                   !config.reviewerFilter ||
@@ -2928,7 +3019,7 @@ export async function handleComment(
         logger,
         findings,
         findingsHead,
-        { reply },
+        { reply, verifyOptedOut: isVerifyOptedOut() },
       );
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);

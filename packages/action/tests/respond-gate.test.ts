@@ -4206,7 +4206,10 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
     return { root, bareDir, workDir, headSha };
   }
 
-  async function runFixEditing(relPath: string): Promise<{
+  async function runFixEditing(
+    relPath: string,
+    command = "@loupe fix update the file",
+  ): Promise<{
     verifyRan: boolean;
     pushed: boolean;
   }> {
@@ -4224,8 +4227,9 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
       });
       await handleComment(
         {
-          ...eventConfig("@loupe fix update the file", "OWNER", "alice"),
+          ...eventConfig(command, "OWNER", "alice"),
           workdir: workDir,
+          configPath: "/nonexistent/.loupe/config.json",
           verifyCommand: `echo ran >> ${JSON.stringify(marker)}`,
         },
         logger,
@@ -4371,6 +4375,187 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
       harnessReview.mockResolvedValue("Looks safe.");
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("skips verifyCommand when every target finding's reviewer sets verifyCommand: false", async () => {
+    loadReviewers.mockReturnValueOnce([
+      { name: "docs", guidance: "docs rules", verifyCommand: false },
+      { name: "code", guidance: "code rules" },
+    ] as never);
+    listOpenLoupeFindings.mockResolvedValueOnce([
+      { reviewer: "docs", path: "src/app.ts", body: "d1" },
+    ]);
+    const result = await runFixEditing("src/app.ts", "@loupe fix");
+    expect(result).toEqual({ verifyRan: false, pushed: true });
+    expect(loggerInfo).toHaveBeenCalledWith(
+      "Skipping fix verifyCommand; every target finding's reviewer sets verifyCommand: false",
+      expect.anything(),
+    );
+  });
+
+  it("still runs verifyCommand when any target finding's reviewer does not opt out", async () => {
+    loadReviewers.mockReturnValueOnce([
+      { name: "docs", guidance: "docs rules", verifyCommand: false },
+      { name: "code", guidance: "code rules" },
+    ] as never);
+    listOpenLoupeFindings.mockResolvedValueOnce([
+      { reviewer: "docs", path: "src/app.ts", body: "d1" },
+      { reviewer: "code", path: "src/app.ts", body: "c1" },
+    ]);
+    const result = await runFixEditing("src/app.ts", "@loupe fix");
+    expect(result).toEqual({ verifyRan: true, pushed: true });
+  });
+
+  function inlineFixConfig(command: string, comment: Record<string, unknown>) {
+    return eventConfig(command, "OWNER", "alice", {
+      eventName: "pull_request_review_comment",
+      comment,
+    });
+  }
+  const loupeBlockerThread = {
+    threadId: "PRRT_WAVE2E_1",
+    rootCommentId: 500,
+    reviewer: "trusted-code",
+    severity: "blocker" as const,
+    title: "SQL injection",
+    body: "Use parameterized query.",
+    path: "src/db.ts",
+    line: 42,
+    isResolved: false,
+    isOutdated: false,
+    url: "https://github.com/acme/app/pull/7#discussion_r500",
+    sha: "h".repeat(40),
+    replies: [],
+  };
+  const inlineReplies = (): string[] =>
+    [...replyToReviewComment.mock.calls, ...updateReviewComment.mock.calls].map(
+      (c) => String(c[3]),
+    );
+  function resetInlineMocks(): void {
+    state.merged = false;
+    state.closed = false;
+    replyToReviewComment.mockClear();
+    updateReviewComment.mockClear();
+    postIssueComment.mockClear();
+    harnessReview.mockClear();
+    listOpenLoupeFindings.mockClear();
+  }
+
+  it("refuses inline @loupe fix and @loupe fix blockers on a resolved Loupe thread", async () => {
+    for (const command of [
+      "@loupe fix blockers",
+      "@loupe fix",
+      "@loupe fix all",
+    ]) {
+      resetInlineMocks();
+      listLoupeThreads.mockResolvedValueOnce([
+        { ...loupeBlockerThread, isResolved: true },
+      ]);
+      await handleComment(
+        inlineFixConfig(command, {
+          id: 503,
+          in_reply_to_id: 500,
+          path: "src/db.ts",
+          line: 42,
+        }),
+        logger,
+      );
+      expect(harnessReview).not.toHaveBeenCalled();
+      expect(listOpenLoupeFindings).not.toHaveBeenCalled();
+      expect(inlineReplies().at(-1)).toContain("already resolved");
+    }
+  });
+
+  it("fails closed on inline @loupe fix when the thread context cannot be loaded instead of collecting PR-wide findings", async () => {
+    for (const command of [
+      "@loupe fix blockers",
+      "@loupe fix",
+      "@loupe fix all",
+    ]) {
+      resetInlineMocks();
+      listLoupeThreads.mockResolvedValueOnce([]);
+      listOpenLoupeFindings.mockResolvedValueOnce([
+        {
+          reviewer: "trusted-code",
+          path: "src/a.ts",
+          body: "b1",
+          severity: "blocker",
+        },
+      ]);
+      // No `path` on the event and no matching Loupe thread: no thread context.
+      await handleComment(
+        inlineFixConfig(command, { id: 503, in_reply_to_id: 500 }),
+        logger,
+      );
+      expect(harnessReview).not.toHaveBeenCalled();
+      expect(listOpenLoupeFindings).not.toHaveBeenCalled();
+      expect(inlineReplies().at(-1)).toContain(
+        "couldn't load this review thread",
+      );
+      listOpenLoupeFindings.mockReset();
+      listOpenLoupeFindings.mockResolvedValue([]);
+    }
+  });
+
+  it("fails closed on bare inline @loupe fix when a Loupe root's open state cannot be verified", async () => {
+    resetInlineMocks();
+    // GraphQL thread listing misses the thread; REST still shows a Loupe root.
+    listLoupeThreads.mockResolvedValueOnce([]);
+    octokitPaginate.mockImplementationOnce(
+      async (
+        _fn: unknown,
+        _params: unknown,
+        mapFn?: (response: { data: unknown[] }, done: () => void) => unknown[],
+      ) => {
+        const pageData = [
+          {
+            id: 500,
+            path: "src/db.ts",
+            line: 42,
+            body: `🔴 **blocker** SQL injection\n\nUse binds.\n\n<!-- loupe:trusted-code sha=${"a".repeat(40)} -->`,
+            user: { login: "github-actions[bot]", type: "Bot" },
+            author_association: "NONE",
+          },
+        ];
+        return mapFn ? mapFn({ data: pageData }, () => {}) : pageData;
+      },
+    );
+    await handleComment(
+      inlineFixConfig("@loupe fix", {
+        id: 503,
+        in_reply_to_id: 500,
+        path: "src/db.ts",
+        line: 42,
+      }),
+      logger,
+    );
+    expect(harnessReview).not.toHaveBeenCalled();
+    expect(inlineReplies().at(-1)).toContain(
+      "couldn't verify that this Loupe finding is still open",
+    );
+  });
+
+  it("reports a skipped @loupe review delta run instead of a clean verdict", async () => {
+    state.merged = false;
+    state.closed = false;
+    updateIssueComment.mockClear();
+    runReviews.mockResolvedValueOnce([
+      {
+        name: "code",
+        ok: true,
+        result: {
+          ...cleanResult,
+          summary: "No in-scope changes since the last review.",
+        },
+      },
+    ]);
+    await handleComment(eventConfig("@loupe review delta"), logger);
+    const body = String(updateIssueComment.mock.calls.at(-1)?.[3]);
+    expect(body).toContain(
+      "- **code**: ➖ not run (no new in-scope changes since the last review)",
+    );
+    expect(body).not.toContain("No issues");
+    expect(body).not.toContain("updated in place");
   });
 
   it("runs @loupe review delta incrementally while @loupe review and @loupe review full stay full", async () => {

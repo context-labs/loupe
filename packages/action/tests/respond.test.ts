@@ -143,6 +143,74 @@ describe("renderReviewCompletion", () => {
     expect(body).not.toContain("updated in place");
   });
 
+  it("reports an empty-delta run as not run instead of a clean verdict", () => {
+    const noDelta = (name: string): ReviewerOutcome => ({
+      ...clean(name),
+      result: {
+        ...clean(name).result,
+        summary: "No in-scope changes since the last review.",
+      },
+    });
+    const body = renderReviewCompletion(
+      [noDelta("code"), noDelta("zdr"), outOfScope("migrations")],
+      "7".repeat(40),
+      undefined,
+    );
+    expect(body).toContain("⏭️ Re-review of `7777777` skipped");
+    expect(body).toContain(
+      "- **code**: ➖ not run (no new in-scope changes since the last review)",
+    );
+    expect(body).toContain("No reviewer ran");
+    expect(body).not.toContain("✅");
+    expect(body).not.toContain("No issues");
+    expect(body).not.toContain("updated in place");
+  });
+
+  it("reports title-rule skips as not run instead of a clean verdict", () => {
+    const globalSkip: ReviewerOutcome = {
+      ...clean("code"),
+      result: {
+        ...clean("code").result,
+        summary: "Skipped: PR title matches skipTitlePatterns",
+      },
+    };
+    const reviewerSkip: ReviewerOutcome = {
+      ...clean("docs"),
+      result: {
+        ...clean("docs").result,
+        summary: "Skipped by title rule.",
+        titleSkipped: true,
+      },
+    };
+    const allSkipped = renderReviewCompletion(
+      [globalSkip, reviewerSkip],
+      "7".repeat(40),
+      undefined,
+    );
+    expect(allSkipped).toContain("⏭️ Re-review of `7777777` skipped");
+    expect(allSkipped).toContain(
+      "- **code**: ➖ not run (skipped by PR title rule)",
+    );
+    expect(allSkipped).toContain(
+      "- **docs**: ➖ not run (skipped by PR title rule)",
+    );
+    expect(allSkipped).not.toContain("No issues");
+    expect(allSkipped).not.toContain("updated in place");
+
+    // A reviewer that did run keeps its verdict and the summary claim.
+    const mixed = renderReviewCompletion(
+      [clean("code"), reviewerSkip],
+      "7".repeat(40),
+      undefined,
+    );
+    expect(mixed).toContain("✅ Re-review of `7777777` done.");
+    expect(mixed).toContain("- **code**: ✅ No issues");
+    expect(mixed).toContain(
+      "- **docs**: ➖ not run (skipped by PR title rule)",
+    );
+    expect(mixed).toContain("updated in place");
+  });
+
   it("shows compact model chips for single-model and ensemble outcomes when diagnostics carry models", () => {
     const ensemble: ReviewerOutcome = {
       name: "code",
