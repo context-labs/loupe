@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   changedExports,
   createCallSitesCache,
+  createEnclosingSymbolResolver,
   extractTsJsExports,
   findCallSites,
   importsSymbol,
@@ -99,11 +100,33 @@ describe("changedExports", () => {
     const exports = changedExports(files, cache, { workdir });
     expect(exports.map((entry) => entry.name).sort()).toEqual([
       "Service",
-      "lookup",
+      "Service.lookup",
       "removed",
       "select",
     ]);
     expect(cache.parsedFiles.size).toBe(1);
+  });
+
+  it.each([
+    {
+      kind: "deletion-only",
+      source:
+        "export function selectValue() {\n  const value = 1;\n  return value;\n}",
+      patch:
+        "@@ -2,3 +2,2 @@\n   const value = 1;\n-  trace(value);\n   return value;",
+    },
+    {
+      kind: "blank context",
+      source: "\nconst selectValue = () => 1;\nexport { selectValue };",
+      patch:
+        "@@ -1,2 +1,2 @@\n\n-const selectValue = () => 0;\n+const selectValue = () => 1;",
+    },
+  ])("identifies the changed export in a $kind hunk", ({ source, patch }) => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-hunk-"));
+    writeFileSync(join(workdir, "source.ts"), source);
+    expect(
+      changedExports([{ path: "source.ts", patch }], undefined, { workdir }),
+    ).toEqual([{ name: "selectValue", file: "source.ts" }]);
   });
 
   it("does not read ASTs through symlinks outside the checkout", () => {
@@ -215,6 +238,147 @@ describe("findCallSites", () => {
 });
 
 describe("transitiveCallSites", () => {
+  it("skips generic changed methods while retaining the same-named standalone export", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-generic-member-"));
+    mkdirSync(join(cwd, "ui"));
+    mkdirSync(join(cwd, "api"));
+    writeFileSync(join(cwd, "ui/package.json"), "{}");
+    writeFileSync(join(cwd, "api/package.json"), "{}");
+    writeFileSync(
+      join(cwd, "ui/widget.ts"),
+      "export class Widget {\n  render() { return 1; }\n}",
+    );
+    writeFileSync(join(cwd, "ui/other.ts"), "other.render();\n".repeat(15));
+    writeFileSync(
+      join(cwd, "api/renderer.ts"),
+      "export function render() { return 1; }",
+    );
+    writeFileSync(
+      join(cwd, "api/use.ts"),
+      'import { render } from "./renderer";\nrender();',
+    );
+    const changed = changedExports(
+      [
+        {
+          path: "ui/widget.ts",
+          patch:
+            "@@ -2 +2 @@\n-  render() { return 0; }\n+  render() { return 1; }",
+        },
+        {
+          path: "api/renderer.ts",
+          patch:
+            "@@ -1 +1 @@\n-export function render() { return 0; }\n+export function render() { return 1; }",
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    expect(changed).toEqual([
+      { name: "Widget", file: "ui/widget.ts" },
+      { name: "render", file: "api/renderer.ts" },
+    ]);
+    const groups = await transitiveCallSites(
+      cwd,
+      changed,
+      new Set(changed.map((entry) => entry.file)),
+    );
+    expect(
+      groups.map((group) => [
+        group.name,
+        group.root?.file,
+        ...group.sites.map((site) => site.path),
+      ]),
+    ).toEqual([["render", "api/renderer.ts", "api/use.ts"]]);
+  });
+
+  it("finds qualified method calls across files and packages", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-specific-member-"));
+    for (const dir of ["billing", "orders"]) {
+      mkdirSync(join(cwd, dir));
+      writeFileSync(join(cwd, dir, "package.json"), "{}");
+    }
+    const path = "billing/invoice.ts";
+    writeFileSync(
+      join(cwd, path),
+      "export class Invoice {\n  computeInvoiceTotal() { return 1; }\n}",
+    );
+    writeFileSync(
+      join(cwd, "billing/local.ts"),
+      [
+        "function computeInvoiceTotal() { return 0; }",
+        "computeInvoiceTotal();",
+        "invoice.computeInvoiceTotal;",
+        '"invoice.computeInvoiceTotal()";',
+        "function runBilling() { return invoice.computeInvoiceTotal(); }",
+        "invoice?.computeInvoiceTotal?.();",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "orders/use.ts"),
+      [
+        'import { Invoice as BillingInvoice } from "../billing/invoice";',
+        "const invoice = new BillingInvoice();",
+        "invoice.computeInvoiceTotal();",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "orders/unrelated.ts"),
+      "other.computeInvoiceTotal();",
+    );
+    writeFileSync(
+      join(cwd, "billing/unparseable.ts"),
+      "const = ;\ncomputeInvoiceTotal();\ninvoice.computeInvoiceTotal();",
+    );
+    const changed = changedExports(
+      [
+        {
+          path,
+          patch:
+            "@@ -2 +2 @@\n-  computeInvoiceTotal() { return 0; }\n+  computeInvoiceTotal() { return 1; }",
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(cwd, changed, new Set([path]));
+    const method = groups.find(
+      (group) => group.name === "Invoice.computeInvoiceTotal",
+    );
+    expect(method?.root).toEqual({
+      name: "Invoice.computeInvoiceTotal",
+      file: path,
+    });
+    expect(method?.sites.map(({ path, line }) => [path, line])).toEqual([
+      ["billing/local.ts", 5],
+      ["billing/local.ts", 6],
+      ["billing/unparseable.ts", 3],
+      ["orders/use.ts", 3],
+    ]);
+  });
+
+  it("keeps raw callers in oversized Python files without loading function spans", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-large-python-"));
+    const large = join(cwd, "large.py");
+    writeFileSync(
+      large,
+      "def call_changed():\n    return changed()\n#" +
+        "x".repeat(2 * 1024 * 1024),
+    );
+    writeFileSync(join(cwd, "client.py"), "call_changed()\n");
+    const cache = createCallSitesCache();
+    const groups = await transitiveCallSites(
+      cwd,
+      [{ name: "changed", file: "source.py" }],
+      new Set(),
+      cache,
+    );
+    expect(groups.map((group) => group.name)).toEqual(["changed"]);
+    expect(groups[0]?.sites).toEqual([
+      { path: "large.py", line: 2, text: "return changed()" },
+    ]);
+    expect(cache.parsedFiles.get(large)?.nonTsJsFunctions).toBeUndefined();
+  });
+
   it("follows callers through enclosing functions, exported or not, with preceding context", async () => {
     const cwd = repo();
     // Add a private helper in harness.ts that a spinner wraps: the 3-hop chain
@@ -302,7 +466,7 @@ describe("transitiveCallSites language scopes", () => {
       extension: "rs",
       wrappers: [
         "impl Service {",
-        "    pub(crate) async unsafe fn wrapper() -> usize {",
+        "    #[inline] pub(crate) default async unsafe fn wrapper() -> usize {",
         '        let _ = r#"}"#;',
         "        changed()",
         "    }",
@@ -363,6 +527,48 @@ describe("transitiveCallSites language scopes", () => {
       ]);
     },
   );
+
+  it.each([
+    {
+      path: "source.ex",
+      lines: [
+        "defmodule Service do",
+        "  def first() do",
+        String.raw`    [~r/\(/, ?\(, ?", ?#, ?(, ~s|( |]`,
+        '    "multiline string with',
+        "def phantom() do [",
+        'end"',
+        "  end",
+        "  def ready?(), do: true",
+        "  def later(), do: changed()",
+        "end",
+      ],
+      line: 9,
+      symbol: "Service.later:9",
+    },
+    {
+      path: "source.py",
+      lines: [
+        "def broken():",
+        "    return [",
+        "async def later():",
+        "    return changed()",
+        "class Service:",
+        "    def method(self):",
+        "        return changed()",
+      ],
+      line: 7,
+      symbol: "Service.method:6",
+    },
+  ])("recovers enclosing scopes in $path", ({ path, lines, line, symbol }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-enclosing-scope-"));
+    writeFileSync(join(cwd, path), lines.join("\n"));
+    const resolveSymbol = createEnclosingSymbolResolver(cwd, [
+      { path, patch: undefined },
+    ]);
+    expect(resolveSymbol(path, line)).toBe(symbol);
+    if (path.endsWith(".py")) expect(resolveSymbol(path, 4)).toBe("later:3");
+  });
 });
 
 describe("transitiveCallSites cross-package", () => {

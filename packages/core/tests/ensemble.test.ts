@@ -80,6 +80,41 @@ describe("function-scoped ensemble agreement", () => {
     ).toHaveLength(2);
   });
 
+  it("requires more than weak body overlap across one function", () => {
+    const enclosingSymbol = (): string => "load:5";
+    const first: Finding = {
+      ...finding,
+      title: "Pending cache entry leaks",
+      body: "In `loadRequest`, request handling leaves the pending cache entry behind.",
+    };
+    const second: Finding = {
+      ...finding,
+      line: 65,
+      title: "Response encoding breaks Unicode",
+      body: "The `loadRequest` response truncates Unicode during encoding.",
+    };
+    const similarity = bodySimilarity(first.body, second.body);
+    expect(similarity).toBeGreaterThan(0.1);
+    expect(similarity).toBeLessThanOrEqual(0.2);
+    const separate = mergeEnsemble([[first], [second]], undefined, {
+      enclosingSymbol,
+    });
+    expect(separate.confirmed).toEqual([]);
+    expect(separate.uncertain).toHaveLength(2);
+    expect(
+      findingsAgree(
+        first,
+        {
+          ...second,
+          title: first.title,
+          body: "XML syntax corrupts typography.",
+        },
+        undefined,
+        enclosingSymbol,
+      ),
+    ).toBe(false);
+  });
+
   it("evicts trigram entries in FIFO order at the 2,000-entry limit", () => {
     const prefix = "trigram eviction fixture ";
     const key = (index: number): string => prefix + index;

@@ -3883,7 +3883,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         {
           path: "svc/a.ts",
           line: 2,
-          severity: "warning",
+          severity: "blocker",
           title: "Unchecked commit error",
           body: "The commit can fail without the caller observing the error.",
         },
@@ -3898,7 +3898,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       const minority = {
         path: "svc/a.ts",
         line: 26,
-        severity: "warning",
+        severity: "blocker",
         title: "Ignored transaction rejection",
         body: "The operation reports success when the transaction aborts.",
       };
@@ -3919,7 +3919,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
           ) {
             return JSON.stringify({
               verdicts: [
-                { index: 0, real: keepMajority },
+                { index: 0, real: keepMajority, severity: "warning" },
                 { index: 1, real: true },
               ],
             });
@@ -3946,6 +3946,20 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         ...(promoteMinority ? [minority.title] : []),
       ]);
       expect(produced.uncertain).toEqual([]);
+      if (keepMajority && !promoteMinority) {
+        expect(produced.inline[0]).toMatchObject({
+          line: 2,
+          severity: "blocker",
+          consensus: {
+            agreedModels: [
+              "openai/gpt-5.4",
+              "anthropic/claude-opus-4-6",
+              "google/gemini-2.5-pro",
+            ],
+            agreement: 1,
+          },
+        });
+      }
       expect(minorityPrompts).toHaveLength(1);
       expect(minorityPrompts[0]?.systemPrompt).toContain('"duplicateOf"');
       expect(minorityPrompts[0]?.userPrompt).toContain(

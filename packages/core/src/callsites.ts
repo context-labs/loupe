@@ -5,7 +5,6 @@ import {
   existsSync,
   fstatSync,
   openSync,
-  readFileSync,
   readSync,
   realpathSync,
   statSync,
@@ -34,7 +33,7 @@ import {
   type SourceFunctionSpan,
 } from "./source-functions";
 
-/** An exported value the diff touches, with the file that declares it. */
+/** An exported value the diff touches. Class members use `Class.method` names. */
 export type ChangedExport = { readonly name: string; readonly file: string };
 
 /**
@@ -53,6 +52,14 @@ const SKIP_EXPORTS = new Set([
   "setUpClass",
   "tearDownClass",
 ]);
+const GENERIC_METHODS = new Set(
+  (
+    "get set has add run map init open read next done stop call bind keys size push pop load save " +
+    "send trim sort find fill copy test exec emit join free drop hash into from clone close write " +
+    "reset clear start flush parse build apply fetch check match count slice split merge print " +
+    "debug error render toString valueOf toJSON equals dispose destroy constructor"
+  ).split(" "),
+);
 
 const TS_JS_EXT = /\.(?:[cm]?[jt]sx?)$/i;
 
@@ -513,7 +520,7 @@ type DiffHunk = {
   readonly headerText: string;
   readonly leftLines: string[];
   readonly rightLines: string[];
-  readonly rightStart: number;
+  readonly rightStart: number | undefined;
   readonly changedRightLines: number[];
 };
 
@@ -528,7 +535,7 @@ function splitPatchHunks(patch: string): DiffHunk[] {
         headerText: line.replace(/^@@[^@]*@@\s*/, ""),
         leftLines: [],
         rightLines: [],
-        rightStart: Number(header?.[1] ?? 0),
+        rightStart: header?.[1] === undefined ? undefined : Number(header[1]),
         changedRightLines: [],
       };
       hunks.push(current);
@@ -540,7 +547,7 @@ function splitPatchHunks(patch: string): DiffHunk[] {
           headerText: "",
           leftLines: [],
           rightLines: [],
-          rightStart: 0,
+          rightStart: undefined,
           changedRightLines: [],
         };
         hunks.push(current);
@@ -549,15 +556,20 @@ function splitPatchHunks(patch: string): DiffHunk[] {
       }
     }
     if (line.startsWith("+")) {
-      if (current.rightStart > 0) {
+      if (current.rightStart !== undefined) {
         current.changedRightLines.push(
           current.rightStart + current.rightLines.length,
         );
       }
       current.rightLines.push(line.slice(1));
     } else if (line.startsWith("-")) {
+      if (current.rightStart !== undefined) {
+        current.changedRightLines.push(
+          Math.max(1, current.rightStart + current.rightLines.length),
+        );
+      }
       current.leftLines.push(line.slice(1));
-    } else if (line.startsWith(" ")) {
+    } else if (line === "" || line.startsWith(" ")) {
       const content = line.slice(1);
       current.leftLines.push(content);
       current.rightLines.push(content);
@@ -646,7 +658,17 @@ function collectChangedTsJsExports(
             key.type === "Identifier" || key.type === "Literal"
               ? moduleExportName(key)
               : undefined;
-          if (name) push(name);
+          if (
+            name &&
+            name.length >= 4 &&
+            !GENERIC_METHODS.has(name) &&
+            !SKIP_EXPORTS.has(name) &&
+            /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*$/u.test(name)
+          ) {
+            for (const owner of names.length > 0 ? names : ["default"]) {
+              push(`${owner}.${name}`);
+            }
+          }
         }
       }
     } else if (decl.type === "VariableDeclaration") {
@@ -838,12 +860,12 @@ function symbolRe(name: string): RegExp {
   return new RegExp(`\\b${escaped}${tail}`);
 }
 
-/** True when the only occurrences of `name` on the line sit inside a string literal or a comment. */
-function inStringOrComment(text: string, name: string): boolean {
+function matchesCode(text: string, pattern: RegExp): boolean {
+  if (!pattern.test(text)) return false;
   const trimmed = text.trimStart();
-  if (/^(\/\/|\*|\/\*|#)/.test(trimmed)) return true;
+  if (/^(\/\/|\*|\/\*|#)/.test(trimmed)) return false;
   const stripped = text.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""');
-  return !symbolRe(name).test(stripped);
+  return pattern.test(stripped);
 }
 
 type EnclosingSpan = {
@@ -1410,6 +1432,7 @@ function extendScopeFromStatements(
 function findAstReferences(
   parsed: ParsedTsJsFile,
   targetNames: ReadonlySet<string>,
+  membersByName: ReadonlyMap<string, readonly string[]>,
 ): Map<string, number[]> {
   const byName = new Map<string, Set<number>>();
 
@@ -1462,6 +1485,22 @@ function findAstReferences(
     scope: AliasScope,
   ): void => {
     if (node.type === "JSXClosingElement") return;
+
+    if (membersByName.size > 0 && node.type === "CallExpression") {
+      const callee = node["callee"];
+      if (
+        isAstNode(callee) &&
+        callee.type === "MemberExpression" &&
+        !callee["computed"]
+      ) {
+        const property = callee["property"];
+        if (isAstNode(property) && typeof property["name"] === "string") {
+          for (const name of membersByName.get(property["name"]) ?? []) {
+            record(name, property.start);
+          }
+        }
+      }
+    }
 
     if (node.type === "Identifier" && typeof node["name"] === "string") {
       if (inBinding) return;
@@ -1819,7 +1858,25 @@ async function searchUncachedSymbols(
 ): Promise<Map<string, readonly CallSite[]>> {
   const out = new Map<string, CallSite[]>();
   if (names.length === 0) return out;
-  const pattern = names.map(escapeRe).join("|");
+  const membersByName = new Map<string, string[]>();
+  const searchNames = new Set<string>();
+  const wordRe = new Map<string, RegExp>();
+  for (const name of names) {
+    const member = name.slice(name.lastIndexOf(".") + 1);
+    searchNames.add(member);
+    if (member === name) {
+      wordRe.set(name, symbolRe(name));
+    } else {
+      const qualifiedNames = membersByName.get(member) ?? [];
+      qualifiedNames.push(name);
+      membersByName.set(member, qualifiedNames);
+      wordRe.set(
+        name,
+        new RegExp(`\\.\\s*${escapeRe(member)}\\s*(?:\\?\\.\\s*)?\\(`),
+      );
+    }
+  }
+  const pattern = [...searchNames].map(escapeRe).join("|");
   const useRg = await hasRg();
   const res = useRg
     ? await runSearchAsync(
@@ -1873,7 +1930,6 @@ async function searchUncachedSymbols(
   }
 
   const targetNameSet = new Set(names);
-  const wordRe = new Map(names.map((n) => [n, symbolRe(n)]));
 
   const pushSite = (name: string, site: CallSite): void => {
     const list = out.get(name) ?? [];
@@ -1883,11 +1939,18 @@ async function searchUncachedSymbols(
     out.set(name, list);
   };
 
-  for (const [absPath, rawHits] of candidatesByAbsPath) {
+  const sortedCandidates = [...candidatesByAbsPath.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  for (const [absPath, rawHits] of sortedCandidates) {
     if (isTsJsFile(absPath)) {
       const entry = fileEntryByAbsPath(parsedFiles, absPath);
       if (entry.parsed) {
-        const refs = findAstReferences(entry.parsed, targetNameSet);
+        const refs = findAstReferences(
+          entry.parsed,
+          targetNameSet,
+          membersByName,
+        );
         for (const name of names) {
           const hitLines = refs.get(name);
           if (!hitLines) continue;
@@ -1904,7 +1967,7 @@ async function searchUncachedSymbols(
 
     for (const hit of rawHits) {
       for (const [name, re] of wordRe) {
-        if (!re.test(hit.text) || inStringOrComment(hit.text, name)) continue;
+        if (!matchesCode(hit.text, re)) continue;
         pushSite(name, {
           path: absPath,
           line: hit.line,
@@ -2035,7 +2098,7 @@ function insideCheckout(root: string, path: string): boolean {
   );
 }
 
-function readCheckoutSource(root: string, absPath: string): string {
+function readCheckoutSource(absPath: string, root?: string): string {
   const fd = openSync(
     absPath,
     constants.O_RDONLY |
@@ -2044,17 +2107,19 @@ function readCheckoutSource(root: string, absPath: string): string {
   );
   try {
     const opened = fstatSync(fd);
-    const currentPath = realpathSync(absPath);
-    if (!insideCheckout(root, currentPath))
-      throw new Error("Source escaped the checkout");
-    const current = statSync(currentPath);
-    if (
-      opened.dev !== current.dev ||
-      opened.ino !== current.ino ||
-      !opened.isFile() ||
-      opened.size > MAX_CHECKOUT_SOURCE_BYTES
-    ) {
-      throw new Error("Source changed or exceeded the checkout read limit");
+    if (!opened.isFile() || opened.size > MAX_CHECKOUT_SOURCE_BYTES) {
+      throw new Error(
+        "Source exceeded the checkout read limit or was not a regular file",
+      );
+    }
+    if (root !== undefined) {
+      const currentPath = realpathSync(absPath);
+      if (!insideCheckout(root, currentPath))
+        throw new Error("Source escaped the checkout");
+      const current = statSync(currentPath);
+      if (opened.dev !== current.dev || opened.ino !== current.ino) {
+        throw new Error("Source changed during checkout read");
+      }
     }
     const buffer = Buffer.allocUnsafe(opened.size + 1);
     let length = 0;
@@ -2085,9 +2150,7 @@ function checkoutFile(
     const stat = statSync(canonicalPath);
     if (!stat.isFile() || stat.size > MAX_CHECKOUT_SOURCE_BYTES)
       return undefined;
-    return fileEntryByAbsPath(cache, canonicalPath, (path) =>
-      readCheckoutSource(root, path),
-    );
+    return fileEntryByAbsPath(cache, canonicalPath, root);
   } catch {
     return undefined;
   }
@@ -2096,12 +2159,12 @@ function checkoutFile(
 function fileEntryByAbsPath(
   cache: Map<string, CachedFile>,
   absPath: string,
-  readSource = (path: string): string => readFileSync(path, "utf8"),
+  checkoutRoot?: string,
 ): CachedFile {
   let entry = cache.get(absPath);
   if (!entry) {
     try {
-      const source = readSource(absPath);
+      const source = readCheckoutSource(absPath, checkoutRoot);
       const parsed = isTsJsFile(absPath)
         ? parseTsJsSource(absPath, source)
         : null;
@@ -2137,7 +2200,10 @@ export function createEnclosingSymbolResolver(
     const span = entry && innermostFunction(entry, line);
     // The declaration line distinguishes same-named methods, nested functions
     // and Elixir clauses in the same file.
-    return span && `${span.name}:${span.startLine}`;
+    return (
+      span &&
+      `${span.qualifier ? `${span.qualifier}.` : ""}${span.name}:${span.startLine}`
+    );
   };
 }
 
@@ -2251,7 +2317,7 @@ export function importsSymbol(lines: readonly string[], name: string): boolean {
   const re = symbolRe(name);
   for (const lineNo of importLineNumbersRegex(lines)) {
     const l = lines[lineNo - 1] ?? "";
-    if (re.test(l) && !inStringOrComment(l, name)) return true;
+    if (matchesCode(l, re)) return true;
   }
   return false;
 }
@@ -2261,7 +2327,7 @@ function entryImportsSymbol(entry: CachedFile, name: string): boolean {
   const re = symbolRe(name);
   for (const lineNo of importLineNumbersRegex(entry.lines)) {
     const l = entry.lines[lineNo - 1] ?? "";
-    if (re.test(l) && !inStringOrComment(l, name)) return true;
+    if (matchesCode(l, re)) return true;
   }
   return false;
 }
@@ -2407,8 +2473,12 @@ export async function transitiveCallSites(
         return false;
       }
       const entry = fileEntryOf(fileCache, cwd, s.path);
+      const memberSeparator = name.lastIndexOf(".");
+      const importedName =
+        memberSeparator < 0 ? name : name.slice(0, memberSeparator);
       return (
-        !importLinesOf(entry).has(s.line) && entryImportsSymbol(entry, name)
+        !importLinesOf(entry).has(s.line) &&
+        entryImportsSymbol(entry, importedName)
       );
     },
   );
@@ -2453,7 +2523,7 @@ function isDeclarationOrImport(site: CallSite, name: string): boolean {
   return (
     /^import\b/.test(site.text) ||
     (isTsJsFile(site.path)
-      ? FN_DECL.test(site.text)
+      ? !name.includes(".") && FN_DECL.test(site.text)
       : nonTsJsFunctionDeclaration(site.path, site.text) === name)
   );
 }

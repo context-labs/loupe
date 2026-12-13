@@ -3804,7 +3804,7 @@ async function produceReviewCore(input: {
       minorityPromise,
     ]);
 
-    const droppedConfirmedIds = new Set<number>();
+    const confirmedInlineIndices = new Map<number, number>();
     if (majorityOutcomes) {
       const keptFindingsByIdx = new Map<number, Finding>();
       const keptConcernsByIdx = new Map<number, Concern>();
@@ -3834,8 +3834,10 @@ async function produceReviewCore(input: {
       const keptInline: Finding[] = [];
       for (let i = 0; i < inline.length; i++) {
         const f = keptFindingsByIdx.get(i);
-        if (f) keptInline.push(f);
-        if (!f || !keep.has(f.severity)) droppedConfirmedIds.add(i);
+        if (f && keep.has(f.severity)) {
+          confirmedInlineIndices.set(i, keptInline.length);
+          keptInline.push(f);
+        }
       }
       const keptConcerns: Concern[] = [];
       for (let j = 0; j < review.concerns.length; j++) {
@@ -3845,13 +3847,12 @@ async function produceReviewCore(input: {
 
       verifyDropped =
         inline.length -
-        keptInline.length +
+        keptFindingsByIdx.size +
         (review.concerns.length - keptConcerns.length);
       // Re-apply the noise profile in case the verifier calibrated a finding
       // or concern down below this reviewer's minimum severity (e.g. warning -> nit under chill).
-      const afterProfile = keptInline.filter((f) => keep.has(f.severity));
-      counts.profileDropped += keptInline.length - afterProfile.length;
-      inline = afterProfile;
+      counts.profileDropped += keptFindingsByIdx.size - keptInline.length;
+      inline = keptInline;
       const afterProfileConcerns = keptConcerns.filter((c) =>
         keep.has(c.severity),
       );
@@ -3927,20 +3928,26 @@ async function produceReviewCore(input: {
         );
 
         indices.forEach((uncertainIdx, localIdx) => {
-          const duplicateOf = mv.duplicateOfByIdx.get(localIdx);
-          // Majority and minority verification run concurrently. Only suppress
-          // an explicit duplicate when the referenced finding is still inline.
-          if (
-            duplicateOf !== undefined &&
-            !droppedConfirmedIds.has(duplicateOf)
-          ) {
-            removedFromUncertain.add(uncertainIdx);
-            totalMinorityDeduped++;
-            return;
-          }
           if (mv.confirmedIds.has(localIdx)) {
             const calibrated = mv.keptByIdx.get(localIdx);
             if (!calibrated) return;
+            const duplicateOf = mv.duplicateOfByIdx.get(localIdx);
+            const confirmedIdx =
+              duplicateOf === undefined
+                ? undefined
+                : confirmedInlineIndices.get(duplicateOf);
+            if (confirmedIdx !== undefined) {
+              const existing = mergedInline[confirmedIdx];
+              if (existing) {
+                mergedInline[confirmedIdx] = mergePromotedIntoExisting(
+                  existing,
+                  calibrated,
+                );
+                removedFromUncertain.add(uncertainIdx);
+                totalMinorityDeduped++;
+                return;
+              }
+            }
             if (!keep.has(calibrated.severity)) {
               removedFromUncertain.add(uncertainIdx);
               counts.profileDropped++;

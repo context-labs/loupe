@@ -11,12 +11,14 @@ const PYTHON_FUNCTION = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\b/;
 const PYTHON_CLASS = /^\s*class\s+([A-Za-z_]\w*)\b/;
 const GO_FUNCTION = /^\s*func\s+(?:\(([^)]*)\)\s*)?([A-Za-z_]\w*)\s*(?=[([])/;
 const RUST_FUNCTION =
-  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+|extern(?:\s+"[^"]*")?\s+)*fn\s+([A-Za-z_]\w*)\b/;
+  /^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|default)\s+|extern(?:\s+"[^"]*")?\s+)*fn\s+([A-Za-z_]\w*)\b/;
 const ELIXIR_FUNCTION = /^\s*defp?\s+([a-z_][\w?!]*)/;
 const ELIXIR_MODULE = /^\s*defmodule\s+([A-Z][\w.]*)/;
 
 const HASH_NOISE =
   /"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|#[^\n]*/g;
+const ELIXIR_NOISE =
+  /~[a-zA-Z](?:\/(?:\\.|[^/\\])*\/|\((?:\\.|[^)\\])*\)|\[(?:\\.|[^\]\\])*\]|\{(?:\\.|[^}\\])*\}|<(?:\\.|[^>\\])*>|\|(?:\\.|[^|\\])*\|)[a-zA-Z]*|(?<!\w)\?(?:\\.|[^\n])|(?:~[a-zA-Z])?(?:"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')[a-zA-Z]*|#[^\n]*/g;
 const BRACED_NOISE =
   /\b[bc]?r(#{0,255})"[\s\S]*?"\1|`[^`]*`|\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\.|[^'\\\n])'/g;
 
@@ -58,7 +60,7 @@ export function collectNonTsJsFunctions(
       return bracedFunctions(codeLines(lines, BRACED_NOISE), extension);
     case ".ex":
     case ".exs":
-      return elixirFunctions(codeLines(lines, HASH_NOISE));
+      return elixirFunctions(codeLines(lines, ELIXIR_NOISE));
   }
   return undefined;
 }
@@ -85,6 +87,10 @@ function pythonFunctions(lines: readonly string[]): SourceFunctionSpan[] {
     const code = line.trimEnd();
     if (!code) continue;
     const lineNo = index + 1;
+    if (/^(?:(?:async\s+)?def|class)\s/.test(code)) {
+      nesting = 0;
+      continued = false;
+    }
     if (nesting === 0 && !continued) {
       const indent = indentWidth(code);
       while ((scopes.at(-1)?.indent ?? -1) >= indent) {
@@ -103,7 +109,7 @@ function pythonFunctions(lines: readonly string[]): SourceFunctionSpan[] {
       }
     }
     for (const [token] of code.matchAll(/[()[\]{}]/g)) {
-      nesting += "([{".includes(token) ? 1 : -1;
+      nesting = Math.max(0, nesting + ("([{".includes(token) ? 1 : -1));
     }
     continued = code.endsWith("\\");
   }
@@ -187,6 +193,7 @@ function elixirFunctions(lines: readonly string[]): SourceFunctionSpan[] {
     const lineNo = index + 1;
     const name = ELIXIR_FUNCTION.exec(line)?.[1];
     const module = ELIXIR_MODULE.exec(line)?.[1];
+    if ((name || module) && !/^\s/.test(line)) nesting = 0;
     if (name) {
       const qualifier = scopes.flatMap((scope) => scope.module ?? []).join(".");
       pending = { fn: { name, qualifier, startLine: lineNo } };
@@ -211,7 +218,7 @@ function elixirFunctions(lines: readonly string[]): SourceFunctionSpan[] {
           pending = undefined;
         }
       } else {
-        nesting += "([{".includes(token) ? 1 : -1;
+        nesting = Math.max(0, nesting + ("([{".includes(token) ? 1 : -1));
       }
     }
     if (nesting === 0 && line.trim() && !line.trimEnd().endsWith(",")) {

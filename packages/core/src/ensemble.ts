@@ -825,7 +825,8 @@ function sharedCodeIdentifierCount(a: Finding, b: Finding): number {
  * or at least 2 distinctive backticked code identifiers (>= 6 chars, keeping
  * dotted member expressions intact) backed by minimal body overlap
  * (`bodySimilarity >= 0.5 * SIMILARITY_THRESHOLD`).
- * A shared enclosing function allows any of those matches up to 80 lines apart.
+ * Beyond that window, findings up to 80 lines apart in the same function need
+ * stronger body similarity, or a title or identifier match with body overlap.
  * Degenerate (one-liner) bodies fall back to position-only agreement within 3 lines.
  */
 export function findingsAgree(
@@ -852,6 +853,14 @@ export function findingsAgree(
   const sameSymbol = !!symbol && symbol === enclosingSymbol?.(b.path, b.line);
   if (near > maxWindow && !sameSymbol) return false;
   const bodySim = bodySimilarity(a.body, b.body);
+  if (near > maxWindow) {
+    return (
+      bodySim >= SIMILARITY_THRESHOLD &&
+      (bodySim >= 3 * SIMILARITY_THRESHOLD ||
+        titlesMatch(a, b, bodySim) ||
+        sharedCodeIdentifierCount(a, b) >= 2)
+    );
+  }
   if ((near <= proximity || sameSymbol) && bodySim >= SIMILARITY_THRESHOLD) {
     return true;
   }
