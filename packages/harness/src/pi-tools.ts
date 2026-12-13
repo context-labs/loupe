@@ -608,14 +608,19 @@ export function resolveJailedPath(workdir: string, targetPath: string): string {
   return canonical;
 }
 
+function isGitDirPath(realBase: string, resolvedPath: string): boolean {
+  const rel = relative(realBase, resolvedPath).replace(/\\/g, "/");
+  return rel.split("/").some((segment) => segment.toLowerCase() === ".git");
+}
+
 function assertNotGitDir(
   realBase: string,
   resolvedPath: string,
   targetPath: string,
+  action: "modify" | "access" = "modify",
 ): void {
-  const rel = relative(realBase, resolvedPath).replace(/\\/g, "/");
-  if (rel.split("/").some((segment) => segment.toLowerCase() === ".git")) {
-    throw new Error(`Refusing to modify .git path "${targetPath}"`);
+  if (isGitDirPath(realBase, resolvedPath)) {
+    throw new Error(`Refusing to ${action} .git path "${targetPath}"`);
   }
 }
 
@@ -1558,7 +1563,11 @@ async function walkJailedFilesAsync(
     insideIgnoredDir: boolean,
   ): Promise<boolean> => {
     if (signal?.aborted) return false;
-    if (!containsPath(realBase, realDir) || visitedDirs.has(realDir)) {
+    if (
+      !containsPath(realBase, realDir) ||
+      isGitDirPath(realBase, realDir) ||
+      visitedDirs.has(realDir)
+    ) {
       return true;
     }
     visitedDirs.add(realDir);
@@ -1631,6 +1640,7 @@ async function walkJailedFilesAsync(
         try {
           realEntry = await realpathAsync(fullPath);
           if (!containsPath(realBase, realEntry)) continue;
+          if (isGitDirPath(realBase, realEntry)) continue;
           st = await statAsync(realEntry);
         } catch {
           continue;
@@ -1759,7 +1769,11 @@ async function collectInJailSymlinkFilesAsync(
     insideIgnoredDir: boolean,
   ): Promise<boolean> => {
     if (signal?.aborted || isExpired()) return false;
-    if (!containsPath(realBase, realDir) || visitedDirs.has(realDir)) {
+    if (
+      !containsPath(realBase, realDir) ||
+      isGitDirPath(realBase, realDir) ||
+      visitedDirs.has(realDir)
+    ) {
       return true;
     }
     visitedDirs.add(realDir);
@@ -1829,6 +1843,7 @@ async function collectInJailSymlinkFilesAsync(
           realEntry = await realpathAsync(fullPath);
           if (isExpired()) return false;
           if (!containsPath(realBase, realEntry)) continue;
+          if (isGitDirPath(realBase, realEntry)) continue;
           st = await statAsync(realEntry);
           if (isExpired()) return false;
         } catch {
@@ -4656,6 +4671,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           allowedReadSet,
         );
       if (!external) {
+        assertNotGitDir(realBase, resolved, path, "access");
         const relPath = toDisplayRelPath(realBase, resolved);
         if (isSensitivePath(relPath)) {
           return fail(`Refusing to read sensitive path: ${path}`);
@@ -4930,6 +4946,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           workdirRepoPrefix,
           allowedReadSet,
         );
+        if (!external) {
+          assertNotGitDir(realBase, searchRoot, params.path ?? ".", "access");
+        }
         if (repoPrefixStripped && metrics) {
           metrics.repoPrefixFallbacks += 1;
         }
@@ -5585,6 +5604,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             params.path ?? ".",
             workdirRepoPrefix,
           );
+        assertNotGitDir(realBase, searchRoot, params.path ?? ".", "access");
         if (repoPrefixStripped && metrics) {
           metrics.repoPrefixFallbacks += 1;
         }
