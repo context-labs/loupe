@@ -13,7 +13,7 @@ const GO_FUNCTION = /^\s*func\s+(?:\(([^)]*)\)\s*)?([A-Za-z_]\w*)\s*(?=[([])/;
 const GO_TOP_LEVEL_DECLARATION = /^\s*(?:func|type|var|const|import|package)\b/;
 const RUST_FUNCTION =
   /^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|default)\s+|extern(?:\s+"[^"]*")?\s+)*fn\s+([A-Za-z_]\w*)\b/;
-const ELIXIR_FUNCTION = /^\s*defp?\s+([a-z_][\w?!]*)/;
+const ELIXIR_FUNCTION = /^\s*def(?:macro)?p?\s+([a-z_][\w?!]*)/;
 const ELIXIR_MODULE = /^\s*defmodule\s+([A-Z][\w.]*)/;
 const ELIXIR_HEADER_CONTINUATION = /^(?:(?:when|and|or|in|do)\b(?![?!])|,)/;
 const ELIXIR_INCOMPLETE_HEADER =
@@ -131,14 +131,19 @@ function bracedFunctions(
   const scopes: { fn: FunctionStart; depth: number }[] = [];
   let depth = 0;
   let pending:
-    | { fn: FunctionStart; depth: number; nesting: number }
+    | {
+        fn: FunctionStart;
+        depth: number;
+        nesting: number;
+        angles: number;
+        parametersClosed: boolean;
+      }
     | undefined;
   for (const [index, line] of lines.entries()) {
     const lineNo = index + 1;
     const go = extension === ".go" ? GO_FUNCTION.exec(line) : null;
-    const name =
-      go?.[2] ??
-      (extension === ".rs" ? RUST_FUNCTION.exec(line)?.[1] : undefined);
+    const rust = extension === ".rs" ? RUST_FUNCTION.exec(line) : null;
+    const name = go?.[2] ?? rust?.[1];
     if (name) {
       const qualifier = go?.[1]?.match(
         /(?:^|\s)\*?([A-Za-z_]\w*)(?:\[.*\])?\s*$/,
@@ -147,6 +152,8 @@ function bracedFunctions(
         fn: { name, qualifier, startLine: lineNo },
         depth,
         nesting: 0,
+        angles: 0,
+        parametersClosed: extension === ".go",
       };
     } else if (
       extension === ".go" &&
@@ -157,13 +164,22 @@ function bracedFunctions(
       // Go permits assembly-backed declarations without a body.
       pending = undefined;
     }
-    for (const { 0: token, index: column } of line.matchAll(/[()[\]{};]/g)) {
+    const signature = rust ? line.slice(rust[0].length) : line;
+    for (const { 0: token, index: column } of signature.matchAll(
+      /[()[\]{};<>]/g,
+    )) {
       if (token === "{") {
         // Go struct and interface literals can occur in a function signature.
         const typeLiteral =
           extension === ".go" &&
           /\b(?:struct|interface)\s*$/.test(line.slice(0, column));
-        if (pending?.depth === depth && pending.nesting === 0 && !typeLiteral) {
+        if (
+          pending?.depth === depth &&
+          pending.parametersClosed &&
+          pending.nesting === 0 &&
+          pending.angles === 0 &&
+          !typeLiteral
+        ) {
           scopes.push({ fn: pending.fn, depth: depth + 1 });
           pending = undefined;
         }
@@ -178,8 +194,21 @@ function bracedFunctions(
         if (pending && pending.depth > depth) pending = undefined;
       } else if (pending?.depth === depth) {
         if ("([".includes(token)) pending.nesting++;
-        else if (")]".includes(token)) pending.nesting--;
-        else if (pending.nesting === 0) pending = undefined;
+        else if (")]".includes(token)) {
+          pending.nesting--;
+          if (token === ")" && pending.nesting === 0 && pending.angles === 0)
+            pending.parametersClosed = true;
+        } else if (pending.nesting === 0) {
+          // Inside arrays and const blocks, < and > can be operators.
+          if (token === ";" && pending.angles === 0) pending = undefined;
+          else if (extension === ".rs" && token === "<") pending.angles++;
+          else if (
+            token === ">" &&
+            signature[column - 1] !== "-" &&
+            pending.angles > 0
+          )
+            pending.angles--;
+        }
       }
     }
   }

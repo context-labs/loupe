@@ -76,6 +76,10 @@ const GENERIC_METHODS = new Set(
 
 const TS_JS_EXT = /\.(?:[cm]?[jt]sx?)$/i;
 
+function isGenericMethod(name: string): boolean {
+  return name.length < 4 || GENERIC_METHODS.has(name);
+}
+
 function isTsJsFile(filePath: string): boolean {
   return TS_JS_EXT.test(filePath);
 }
@@ -692,9 +696,13 @@ function collectChangedTsJsExports(
       decl?.type === "FunctionDeclaration" ||
       decl?.type === "ClassDeclaration"
     ) {
-      const names = decl.id ? [...exportedNames(decl.id.name)] : [];
-      if (names.length === 0 && !direct) continue;
+      const names = new Set(decl.id ? exportedNames(decl.id.name) : []);
+      if (names.size === 0 && !direct) continue;
       if (!overlaps(stmt)) continue;
+      if (direct && decl.type === "ClassDeclaration" && decl.id) {
+        for (const alias of exportedLocals.get(decl.id.name) ?? [])
+          names.add(alias);
+      }
       for (const name of names) push(name);
       if (decl.type === "ClassDeclaration") {
         for (const member of decl.body.body) {
@@ -714,15 +722,16 @@ function collectChangedTsJsExports(
               : undefined;
           if (
             name &&
-            name.length >= 4 &&
-            !GENERIC_METHODS.has(name) &&
+            (names.size > 1 || !isGenericMethod(name)) &&
             !SKIP_EXPORTS.has(name) &&
             /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*$/u.test(name)
           ) {
-            for (const owner of names.length > 0 ? names : ["default"]) {
+            for (const owner of names.size > 0 ? names : ["default"]) {
               const defaultClass =
-                stmt.type === "ExportDefaultDeclaration" ||
-                (owner === decl.id?.name && defaultLocals.has(owner));
+                !decl.id ||
+                (owner === decl.id.name &&
+                  (stmt.type === "ExportDefaultDeclaration" ||
+                    defaultLocals.has(owner)));
               push(`${owner}.${name}`, defaultClass ? true : undefined);
             }
           }
@@ -2157,6 +2166,7 @@ const FN_DECL =
 type CachedFile = {
   readonly lines: readonly string[];
   readonly parsed: ParsedTsJsFile | null;
+  readonly importHeader?: ParsedTsJsFile | null;
   readonly nonTsJsFunctions?: readonly SourceFunctionSpan[];
 };
 
@@ -2179,7 +2189,13 @@ function insideCheckout(root: string, path: string): boolean {
   );
 }
 
-function readCheckoutSource(absPath: string, root?: string): string {
+function readCheckoutSource(
+  absPath: string,
+  root?: string,
+): {
+  source: string;
+  truncated: boolean;
+} {
   const fd = openSync(
     absPath,
     constants.O_RDONLY |
@@ -2188,7 +2204,11 @@ function readCheckoutSource(absPath: string, root?: string): string {
   );
   try {
     const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.size > MAX_CHECKOUT_SOURCE_BYTES) {
+    const truncated = opened.size > MAX_CHECKOUT_SOURCE_BYTES;
+    if (
+      !opened.isFile() ||
+      (truncated && (root !== undefined || !isTsJsFile(absPath)))
+    ) {
       throw new Error(
         "Source exceeded the checkout read limit or was not a regular file",
       );
@@ -2202,7 +2222,9 @@ function readCheckoutSource(absPath: string, root?: string): string {
         throw new Error("Source changed during checkout read");
       }
     }
-    const buffer = Buffer.allocUnsafe(opened.size + 1);
+    const buffer = Buffer.allocUnsafe(
+      truncated ? MAX_CHECKOUT_SOURCE_BYTES : opened.size + 1,
+    );
     let length = 0;
     while (length < buffer.length) {
       const count = readSync(fd, buffer, length, buffer.length - length, null);
@@ -2211,7 +2233,7 @@ function readCheckoutSource(absPath: string, root?: string): string {
     }
     if (length > opened.size)
       throw new Error("Source grew during checkout read");
-    return buffer.toString("utf8", 0, length);
+    return { source: buffer.toString("utf8", 0, length), truncated };
   } finally {
     closeSync(fd);
   }
@@ -2245,16 +2267,30 @@ function fileEntryByAbsPath(
   let entry = cache.get(absPath);
   if (!entry) {
     try {
-      const source = readCheckoutSource(absPath, checkoutRoot);
-      const parsed = isTsJsFile(absPath)
-        ? parseTsJsSource(absPath, source)
-        : null;
-      const lines = parsed ? parsed.lines : source.split("\n");
-      entry = {
-        lines,
-        parsed,
-        nonTsJsFunctions: collectNonTsJsFunctions(absPath, lines),
-      };
+      const { source, truncated } = readCheckoutSource(absPath, checkoutRoot);
+      if (truncated) {
+        // A prefix can end mid-expression. Parse through the last import only
+        // and leave parsed null so raw hits beyond the prefix still count.
+        const lines = source.split("\n");
+        let lastImport = 0;
+        for (const line of importLineNumbersRegex(lines)) lastImport = line;
+        lines.length = lastImport;
+        entry = {
+          lines,
+          parsed: null,
+          importHeader: parseTsJsSource(absPath, lines.join("\n")),
+        };
+      } else {
+        const parsed = isTsJsFile(absPath)
+          ? parseTsJsSource(absPath, source)
+          : null;
+        const lines = parsed ? parsed.lines : source.split("\n");
+        entry = {
+          lines,
+          parsed,
+          nonTsJsFunctions: collectNonTsJsFunctions(absPath, lines),
+        };
+      }
     } catch {
       entry = { lines: [], parsed: null };
     }
@@ -2321,7 +2357,7 @@ function enclosingFunction(
   entry: CachedFile,
   line: number,
 ): string | undefined {
-  if (entry.parsed || entry.nonTsJsFunctions) {
+  if (entry.parsed || entry.nonTsJsFunctions || "importHeader" in entry) {
     return innermostFunction(entry, line)?.name;
   }
   const { lines } = entry;
@@ -2379,9 +2415,10 @@ function importLineNumbersRegex(lines: readonly string[]): Set<number> {
 }
 
 function importLinesOf(entry: CachedFile): ReadonlySet<number> {
-  return entry.parsed
-    ? entry.parsed.importLines
-    : importLineNumbersRegex(entry.lines);
+  return (
+    (entry.parsed ?? entry.importHeader)?.importLines ??
+    importLineNumbersRegex(entry.lines)
+  );
 }
 
 /**
@@ -2404,7 +2441,8 @@ export function importsSymbol(lines: readonly string[], name: string): boolean {
 }
 
 function entryImportsSymbol(entry: CachedFile, name: string): boolean {
-  if (entry.parsed) return entry.parsed.importedNames.has(name);
+  const parsed = entry.parsed ?? entry.importHeader;
+  if (parsed) return parsed.importedNames.has(name);
   const re = symbolRe(name);
   for (const lineNo of importLineNumbersRegex(entry.lines)) {
     const l = entry.lines[lineNo - 1] ?? "";
@@ -2413,11 +2451,25 @@ function entryImportsSymbol(entry: CachedFile, name: string): boolean {
   return false;
 }
 
-function defaultImportModules(entry: CachedFile, caller: string): Set<string> {
-  const modules = new Set<string>();
-  if (!entry.parsed) return modules;
+type DefaultImportModules = { files: Set<string>; packages: Set<string> };
+
+function moduleStem(path: string): string {
+  return path.replace(/(?:\.d)?\.[cm]?[jt]sx?$/i, "");
+}
+
+function defaultImportModules(
+  entry: CachedFile,
+  caller: string,
+  checkout: string,
+): DefaultImportModules {
+  const modules: DefaultImportModules = {
+    files: new Set(),
+    packages: new Set(),
+  };
+  const parsed = entry.parsed ?? entry.importHeader;
+  if (!parsed) return modules;
   const resolver = createRequire(caller);
-  for (const stmt of entry.parsed.program.body) {
+  for (const stmt of parsed.program.body) {
     if (
       stmt.type !== "ImportDeclaration" ||
       stmt.importKind === "type" ||
@@ -2432,29 +2484,41 @@ function defaultImportModules(entry: CachedFile, caller: string): Set<string> {
       continue;
 
     const source = stmt.source.value;
-    const candidates = [source];
-    if (/^\.\.?\//.test(source) && !extname(source)) {
-      // Node's resolver omits TypeScript extensions on extensionless imports.
-      candidates.push(
-        `${source}.ts`,
-        `${source}.tsx`,
-        `${source}/index.ts`,
-        `${source}/index.tsx`,
-      );
+    // Keep source candidates even when Node finds a compiled sibling first.
+    const local = /^\.\.?\//.test(source);
+    if (local) {
+      const path = resolve(dirname(caller), source);
+      modules.files.add(moduleStem(path));
+      if (!extname(source)) modules.files.add(join(path, "index"));
     }
-    for (const candidate of candidates) {
-      try {
-        modules.add(resolver.resolve(candidate));
-        break;
-      } catch {
-        // The review checkout may be missing dependencies or built output.
+    try {
+      const path = resolver.resolve(source);
+      if (!isAbsolute(path) || !insideCheckout(checkout, path)) continue;
+      modules.files.add(moduleStem(path));
+      const root = packageRoot(checkout, relative(checkout, path));
+      const dir = resolve(checkout, root);
+      // A package entry may be a barrel or a conditional build under dist/.
+      if (
+        /^(?:@[^/]+\/)?[\w-][^/]*$/.test(source) ||
+        (local && resolve(dirname(caller), source) === dir)
+      ) {
+        modules.packages.add(root);
       }
+      const output = relative(dir, path).replace(/\\/g, "/");
+      if (/^(dist|build)\//.test(output)) {
+        const stem = moduleStem(output.slice(output.indexOf("/") + 1));
+        modules.files.add(join(dir, stem));
+        modules.files.add(join(dir, "src", stem));
+      }
+    } catch {
+      // The review checkout may be missing dependencies or built output.
     }
   }
   return modules;
 }
 
 function withContext(lines: readonly string[], site: CallSite): CallSite {
+  if (site.line > lines.length) return site;
   const ctx: string[] = [];
   for (let i = site.line - 2; i >= 0 && ctx.length < 4; i--) {
     const t = (lines[i] ?? "").trim();
@@ -2527,6 +2591,15 @@ export async function transitiveCallSites(
           (s, name) => {
             if (isDeclarationOrImport(s, name)) return false;
             const entry = fileEntryOf(fileCache, cwd, s.path);
+            // Common methods on re-exported classes need import evidence
+            // even inside the defining package.
+            const dot = name.lastIndexOf(".");
+            if (
+              dot >= 0 &&
+              isGenericMethod(name.slice(dot + 1)) &&
+              !entryImportsSymbol(entry, name.slice(0, dot))
+            )
+              return false;
             return !importLinesOf(entry).has(s.line);
           },
         );
@@ -2587,7 +2660,7 @@ export async function transitiveCallSites(
     declarations.set(c.name, decl);
   }
   const checkout = canonicalCheckout(cwd) ?? resolve(cwd);
-  const defaultModulesByFile = new Map<string, Set<string>>();
+  const defaultModulesByFile = new Map<string, DefaultImportModules>();
   const importsExport = (site: CallSite, exported: ChangedExport): boolean => {
     const entry = fileEntryOf(fileCache, cwd, site.path);
     const memberSeparator = exported.name.lastIndexOf(".");
@@ -2603,10 +2676,17 @@ export async function transitiveCallSites(
     if (!exported.defaultClass) return false;
     let modules = defaultModulesByFile.get(site.path);
     if (!modules) {
-      modules = defaultImportModules(entry, resolve(checkout, site.path));
+      modules = defaultImportModules(
+        entry,
+        resolve(checkout, site.path),
+        checkout,
+      );
       defaultModulesByFile.set(site.path, modules);
     }
-    return modules.has(resolve(checkout, exported.file));
+    return (
+      modules.files.has(moduleStem(resolve(checkout, exported.file))) ||
+      modules.packages.has(packageRoot(checkout, exported.file))
+    );
   };
   const wide = await findCallSites(
     cwd,

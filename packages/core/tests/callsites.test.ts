@@ -753,7 +753,28 @@ describe("transitiveCallSites cross-package", () => {
     const method = "computeInvoiceTotal";
     writeFileSync(
       join(cwd, "billing/package.json"),
-      '{"name":"billing","main":"./invoice.ts"}',
+      '{"name":"billing","exports":{"import":"./dist/index.js","require":"./dist/index.cjs"}}',
+    );
+    mkdirSync(join(cwd, "billing/dist"));
+    writeFileSync(
+      join(cwd, "billing/dist/invoice.d.ts"),
+      "export default class Invoice {}",
+    );
+    writeFileSync(
+      join(cwd, "billing/dist/index.js"),
+      'export { default } from "../invoice.js";',
+    );
+    writeFileSync(
+      join(cwd, "billing/dist/index.cjs"),
+      'module.exports = require("../invoice.js");',
+    );
+    writeFileSync(
+      join(cwd, "billing/invoice.js"),
+      "export default class Invoice {}",
+    );
+    writeFileSync(
+      join(cwd, "billing/other.ts"),
+      "export default class Other {}",
     );
     mkdirSync(join(cwd, "node_modules"));
     symlinkSync(join(cwd, "billing"), join(cwd, "node_modules/billing"));
@@ -762,8 +783,14 @@ describe("transitiveCallSites cross-package", () => {
       `export default class Invoice {\n  ${method}() { return 1; }\n}`,
     );
     const imports = {
+      "orders/declaration.ts":
+        'import BillingInvoice from "../billing/dist/invoice.d.ts";',
       "orders/default.ts": 'import BillingInvoice from "../billing/invoice";',
+      "orders/explicit.ts":
+        'import BillingInvoice from "../billing/invoice.js";',
       "orders/package.ts": 'import BillingInvoice from "billing";',
+      "orders/other-module.ts":
+        'import BillingInvoice from "../billing/other";',
       "orders/specifier.ts":
         'import { default as BillingInvoice } from "../billing/invoice.ts";',
       "orders/unrelated.ts": 'import BillingInvoice from "./other";',
@@ -794,11 +821,100 @@ describe("transitiveCallSites cross-package", () => {
         .find((group) => group.name === `Invoice.${method}`)
         ?.sites.map((site) => `${site.path}:${site.line}`),
     ).toEqual([
+      "orders/declaration.ts:3",
       "orders/default.ts:3",
+      "orders/explicit.ts:3",
       "orders/package.ts:3",
       "orders/specifier.ts:3",
     ]);
   });
+
+  it.each(["computeTotal", "run"])(
+    "tracks %s under direct, aliased and default class exports",
+    async (method) => {
+      const cwd = mkdtempSync(join(tmpdir(), "loupe-class-alias-"));
+      for (const dir of ["billing", "orders"]) {
+        mkdirSync(join(cwd, dir));
+        writeFileSync(join(cwd, dir, "package.json"), "{}");
+      }
+      const path = "billing/invoice.ts";
+      writeFileSync(
+        join(cwd, path),
+        `export class Foo {\n  ${method}() { return 1; }\n}\nexport { Foo as Bar, Foo as default };`,
+      );
+      writeFileSync(join(cwd, "billing/unrelated.ts"), "task.run();");
+      writeFileSync(
+        join(cwd, "orders/alias.ts"),
+        `import { Bar } from "../billing/invoice";\nnew Bar().${method}();`,
+      );
+      writeFileSync(
+        join(cwd, "orders/default.ts"),
+        `import Invoice from "../billing/invoice";\nnew Invoice().${method}();`,
+      );
+      const changed = changedExports(
+        [
+          {
+            path,
+            patch: `@@ -2 +2 @@\n-  ${method}() { return 0; }\n+  ${method}() { return 1; }`,
+          },
+        ],
+        undefined,
+        { workdir: cwd },
+      );
+      const groups = await transitiveCallSites(cwd, changed, new Set([path]));
+      expect(
+        groups
+          .filter((g) => g.name.endsWith(`.${method}`))
+          .map((g) => [g.name, g.sites.map((s) => s.path)]),
+      ).toEqual([
+        [`Foo.${method}`, ["orders/default.ts"]],
+        [`Bar.${method}`, ["orders/alias.ts"]],
+      ]);
+    },
+  );
+
+  it.each(["//", "/*"])(
+    "keeps imports and late calls in oversized callers with %s padding",
+    async (comment) => {
+      const cwd = mkdtempSync(join(tmpdir(), "loupe-large-caller-"));
+      for (const dir of ["billing", "orders"]) {
+        mkdirSync(join(cwd, dir));
+        writeFileSync(join(cwd, dir, "package.json"), "{}");
+      }
+      const file = "billing/invoice.ts";
+      writeFileSync(
+        join(cwd, file),
+        "export default class Invoice { computeTotal() {} }\nexport function quote() {}",
+      );
+      const path = "orders/use.ts";
+      writeFileSync(
+        join(cwd, path),
+        [
+          "import Order, {",
+          "  quote,",
+          '} from "../billing/invoice";',
+          comment + "x".repeat(2 * 1024 * 1024) + "*/",
+          "quote();",
+          "new Order().computeTotal();",
+        ].join("\n"),
+      );
+      const groups = await transitiveCallSites(
+        cwd,
+        [
+          { name: "quote", file },
+          { name: "Invoice.computeTotal", file, defaultClass: true },
+        ],
+        new Set([file]),
+        createCallSitesCache(),
+      );
+      expect(
+        groups.map((g) => [g.name, g.sites.map((s) => [s.path, s.line])]),
+      ).toEqual([
+        ["quote", [[path, 5]]],
+        ["Invoice.computeTotal", [[path, 6]]],
+      ]);
+    },
+  );
 
   it("finds a sibling package that imports the changed export, but not an unrelated same-named function", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-"));
