@@ -945,6 +945,14 @@ export function makeSummaryMarker(
 ): string {
   return `${summaryMarkerPrefix(reviewerName)}sha=${sha} -->`;
 }
+/**
+ * Per-reviewer summary marker WITHOUT a `sha=` baseline: identifies a
+ * standalone summary as this reviewer's while its delta baseline is reset
+ * (always paired with {@link makeBaselineResetMarker}).
+ */
+function makeShalessSummaryMarker(reviewerName: string | undefined): string {
+  return `${summaryMarkerPrefix(reviewerName)}-->`;
+}
 function shaFromMarker(
   body: string | null | undefined,
   prefix: string,
@@ -1010,7 +1018,9 @@ export function parseTrustedCombinedSummary(
 /**
  * Parse one of Loupe's OWN standalone summaries. The body must START with
  * Loupe's standalone heading, and its LAST line must be exactly
- * `<!-- loupe:summary:<reviewer> sha=<40-hex> -->`. Persisted state is read
+ * `<!-- loupe:summary:<reviewer> sha=<40-hex> -->` (or the sha-less
+ * `<!-- loupe:summary:<reviewer> -->` when the body also carries that
+ * reviewer's `loupe:baseline-reset` marker line). Persisted state is read
  * only from the nearest non-blank line above it when that whole line is a
  * `<!-- loupe:state:... -->` marker. Quoted, indented, prose-wrapped, or
  * mid-body copies of either marker are never trusted, so a comment echoing a
@@ -1020,7 +1030,7 @@ function parseTrustedStandaloneFooter(
   body: string | null | undefined,
   reviewerName: string | undefined,
 ):
-  | { readonly sha: string; readonly state?: PersistedSummaryState }
+  | { readonly sha?: string; readonly state?: PersistedSummaryState }
   | undefined {
   if (!body) return undefined;
   const lines = summaryLines(body);
@@ -1028,23 +1038,33 @@ function parseTrustedStandaloneFooter(
   const last = lines[lines.length - 1] ?? "";
   const prefix = summaryMarkerPrefix(reviewerName);
   if (!last.startsWith(prefix)) return undefined;
-  const sha = /^sha=([0-9a-f]{40}) -->$/.exec(last.slice(prefix.length))?.[1];
-  if (!sha) return undefined;
+  const rest = last.slice(prefix.length);
+  const sha = /^sha=([0-9a-f]{40}) -->$/.exec(rest)?.[1];
+  if (!sha) {
+    const shalessReset =
+      rest === "-->" &&
+      lines.some((l) => l.trim() === makeBaselineResetMarker(reviewerName));
+    if (!shalessReset) return undefined;
+  }
   const state = protectedStateAbove(lines, lines.length - 1);
-  return state ? { sha, state } : { sha };
+  return {
+    ...(sha ? { sha } : {}),
+    ...(state ? { state } : {}),
+  };
 }
 
 /** {@link parseTrustedStandaloneFooter} for any reviewer, read from the footer marker itself. */
 function parseAnyTrustedStandaloneSummary(
   body: string | null | undefined,
 ):
-  | { readonly sha: string; readonly state?: PersistedSummaryState }
+  | { readonly sha?: string; readonly state?: PersistedSummaryState }
   | undefined {
   if (!body) return undefined;
   const lines = summaryLines(body);
-  const reviewer = /^<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->$/.exec(
-    lines[lines.length - 1] ?? "",
-  )?.[1];
+  const reviewer =
+    /^<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})? -->$/.exec(
+      lines[lines.length - 1] ?? "",
+    )?.[1];
   if (!reviewer || reviewer === "combined" || reviewer === "stale") {
     return undefined;
   }
@@ -1385,11 +1405,26 @@ const TRUSTED_DISMISSAL_PREFIX_RE =
 const VERIFIED_FIXED_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`/gm;
 /** Exact body of Loupe's `Verified fixed` reply (no leading whitespace, no extra text). */
 const VERIFIED_FIXED_REPLY_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`\.?$/;
+/** Legacy (pre-`sha=`) dismissal-superseded marker; still recognized for detection. */
 export const DISMISSAL_SUPERSEDED_MARKER =
   "<!-- loupe:dismissal-superseded -->";
-const DISMISSAL_SUPERSEDED_REPLY = `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n${DISMISSAL_SUPERSEDED_MARKER}`;
-/** Marker on Loupe's reply clearing a stranded thread it cannot resolve (`viewerCanResolve: false`). */
+/** Matches the dismissal-superseded marker with or without a `sha=<hex>` stamp. */
+export const DISMISSAL_SUPERSEDED_MARKER_RE =
+  /<!-- loupe:dismissal-superseded(?: sha=([0-9a-f]{7,40}))? -->/;
+const DISMISSAL_SUPERSEDED_TEXT =
+  "ℹ️ Resolved after reopen (prior dismissal superseded).";
+/** Build Loupe's dismissal-superseded reply, stamped with the head SHA it cleared at. */
+export function formatDismissalSupersededReply(headSha?: string): string {
+  const marker = headSha
+    ? `<!-- loupe:dismissal-superseded sha=${headSha.toLowerCase()} -->`
+    : DISMISSAL_SUPERSEDED_MARKER;
+  return `${DISMISSAL_SUPERSEDED_TEXT}\n\n${marker}`;
+}
+/** Legacy (pre-`sha=`) stranded-cleared marker; still recognized for detection. */
 export const STRANDED_CLEARED_MARKER = "<!-- loupe:stranded-cleared -->";
+/** Matches the stranded-cleared marker with or without a `sha=<hex>` stamp. */
+export const STRANDED_CLEARED_MARKER_RE =
+  /<!-- loupe:stranded-cleared(?: sha=([0-9a-f]{7,40}))? -->/;
 /** The only reasons Loupe emits in a stranded-cleared reply; anything else is not Loupe's format. */
 export const STRANDED_CLEARED_REASONS = [
   "file no longer changed in this PR",
@@ -1413,17 +1448,23 @@ function isVerifiedFixedReply(body: string): boolean {
   return VERIFIED_FIXED_REPLY_RE.test(clearanceBody(body));
 }
 
-/** True only for Loupe's exact stranded-cleared reply body with a known reason. */
+const STRANDED_CLEARED_REPLY_RE =
+  /^✅ Cleared \(([^)\n]+)\)\. <!-- loupe:stranded-cleared(?: sha=([0-9a-f]{7,40}))? -->$/;
+const DISMISSAL_SUPERSEDED_REPLY_RE =
+  /^ℹ️ Resolved after reopen \(prior dismissal superseded\)\.\n\n<!-- loupe:dismissal-superseded(?: sha=([0-9a-f]{7,40}))? -->$/;
+
+/** True only for Loupe's exact stranded-cleared reply body with a known reason (legacy or `sha=`-stamped). */
 function isStrandedClearedReply(body: string): boolean {
-  const b = clearanceBody(body);
-  return STRANDED_CLEARED_REASONS.some(
-    (reason) => b === formatStrandedClearedReply(reason),
+  const m = STRANDED_CLEARED_REPLY_RE.exec(clearanceBody(body));
+  return (
+    m !== null &&
+    (STRANDED_CLEARED_REASONS as readonly string[]).includes(m[1] ?? "")
   );
 }
 
-/** True only for Loupe's exact dismissal-superseded reply body. */
+/** True only for Loupe's exact dismissal-superseded reply body (legacy or `sha=`-stamped). */
 function isDismissalSupersededReply(body: string): boolean {
-  return clearanceBody(body) === DISMISSAL_SUPERSEDED_REPLY;
+  return DISMISSAL_SUPERSEDED_REPLY_RE.test(clearanceBody(body));
 }
 
 /**
@@ -1438,6 +1479,36 @@ export function isLoupeClearanceReply(body: string): boolean {
     isDismissalSupersededReply(body)
   );
 }
+
+/**
+ * SHA a Loupe clearance reply was issued at: the `Verified fixed` short SHA or
+ * the `sha=` stamp on stranded-cleared / dismissal-superseded markers.
+ * `undefined` for non-clearance bodies and legacy markers without `sha=`.
+ */
+export function clearanceReplySha(body: string): string | undefined {
+  const b = clearanceBody(body);
+  const verified = VERIFIED_FIXED_REPLY_RE.exec(b);
+  if (verified) return verified[1]?.toLowerCase();
+  if (!isStrandedClearedReply(b) && !isDismissalSupersededReply(b)) {
+    return undefined;
+  }
+  const m =
+    STRANDED_CLEARED_REPLY_RE.exec(b) ?? DISMISSAL_SUPERSEDED_REPLY_RE.exec(b);
+  const sha = m?.[m.length - 1];
+  return sha ? sha.toLowerCase() : undefined;
+}
+
+/** True when `a` and `b` name the same commit (exact, or >=7-char hex prefix). */
+export function shaMatches(
+  a: string | undefined,
+  b: string | undefined,
+): boolean {
+  if (!a || !b) return false;
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  if (!/^[0-9a-f]{7,40}$/.test(x) || !/^[0-9a-f]{7,40}$/.test(y)) return false;
+  return x.startsWith(y) || y.startsWith(x);
+}
 /**
  * Combined-summary stub for a reviewer whose scope no longer matches ANY
  * changed file on the PR. Unlike `loupe:stub:not-run` (no delta since the last
@@ -1451,8 +1522,12 @@ export type StrandedClearedReason = (typeof STRANDED_CLEARED_REASONS)[number];
 
 export function formatStrandedClearedReply(
   reason: StrandedClearedReason = "file no longer changed in this PR",
+  headSha?: string,
 ): string {
-  return `✅ Cleared (${reason}). ${STRANDED_CLEARED_MARKER}`;
+  const marker = headSha
+    ? `<!-- loupe:stranded-cleared sha=${headSha.toLowerCase()} -->`
+    : STRANDED_CLEARED_MARKER;
+  return `✅ Cleared (${reason}). ${marker}`;
 }
 
 /** Format a structured dismissal marker embedded in Loupe's `@loupe dismiss` confirmation reply. */
@@ -2477,7 +2552,8 @@ export function reconcilePriorThreads(input: {
   };
 }
 
-function isResolveForbiddenError(err: unknown): boolean {
+/** True when GitHub refused a thread resolve for lack of permission (403 / `FORBIDDEN`). */
+export function isResolveForbiddenError(err: unknown): boolean {
   const status = (err as { status?: unknown } | null)?.status;
   if (status === 403) return true;
   const errors = (err as { errors?: ReadonlyArray<{ type?: unknown }> } | null)
@@ -2496,8 +2572,9 @@ function isResolveForbiddenError(err: unknown): boolean {
 
 /**
  * Post Loupe's idempotent stranded-thread clearance reply on a thread it cannot
- * resolve. Skipped when the latest Loupe reply already clears the thread
- * (`Verified fixed` or a prior stranded-cleared note). Best-effort.
+ * resolve, stamped `sha=<headSha>`. Skipped when the latest Loupe reply already
+ * clears the thread (`Verified fixed` or a prior stranded-cleared note).
+ * Best-effort. Returns true only when a fresh reply was posted.
  */
 async function postStrandedClearedReply(
   octokit: Octokit,
@@ -2505,28 +2582,31 @@ async function postStrandedClearedReply(
   t: PriorThreadSnapshot,
   logger: Logger,
   reason?: StrandedClearedReason,
-): Promise<void> {
+  headSha?: string,
+): Promise<boolean> {
   if (
     t.lastSelfReplyVerifiedFixed ||
     t.lastSelfReplyStrandedCleared ||
     t.rootCommentId === undefined ||
     typeof octokit.pulls?.createReplyForReviewComment !== "function"
   ) {
-    return;
+    return false;
   }
   try {
     await replyToReviewComment(
       octokit,
       ref,
       t.rootCommentId,
-      formatStrandedClearedReply(reason),
+      formatStrandedClearedReply(reason, headSha),
     );
+    return true;
   } catch (err) {
     logger.warn("Could not post stranded-cleared note on unresolvable thread", {
       thread: t.threadId,
       comment: t.rootCommentId,
       error: err instanceof Error ? err.message : String(err),
     });
+    return false;
   }
 }
 
@@ -2542,8 +2622,14 @@ async function cleanupPriorComments(
   ref: PullRef,
   snapshot: PriorSnapshot,
   logger: Logger,
-  strandedCleared?: { readonly reason?: StrandedClearedReason },
-): Promise<void> {
+  strandedCleared?: {
+    readonly reason?: StrandedClearedReason;
+    /** Head SHA stamped on stranded-cleared replies. */
+    readonly headSha?: string;
+  },
+): Promise<readonly string[]> {
+  // Threads that received a fresh `sha=`-stamped clearance reply in this call.
+  const clearedThreadIds: string[] = [];
   for (const id of snapshot.commentIds) {
     try {
       await octokit.pulls.deleteReviewComment({
@@ -2579,13 +2665,18 @@ async function cleanupPriorComments(
   const unresolvable = snapshot.threads.filter((t) => !t.viewerCanResolve);
   if (strandedCleared) {
     for (const t of unresolvable) {
-      await postStrandedClearedReply(
-        octokit,
-        ref,
-        t,
-        logger,
-        strandedCleared.reason,
-      );
+      if (
+        await postStrandedClearedReply(
+          octokit,
+          ref,
+          t,
+          logger,
+          strandedCleared.reason,
+          strandedCleared.headSha,
+        )
+      ) {
+        clearedThreadIds.push(t.threadId);
+      }
     }
     if (unresolvable[0]) {
       logger.info(
@@ -2603,13 +2694,18 @@ async function cleanupPriorComments(
       const msg = err instanceof Error ? err.message : String(err);
       const snap = snapshotById.get(threadId);
       if (isResolveForbiddenError(err) && strandedCleared && snap) {
-        await postStrandedClearedReply(
-          octokit,
-          ref,
-          snap,
-          logger,
-          strandedCleared.reason,
-        );
+        if (
+          await postStrandedClearedReply(
+            octokit,
+            ref,
+            snap,
+            logger,
+            strandedCleared.reason,
+            strandedCleared.headSha,
+          )
+        ) {
+          clearedThreadIds.push(threadId);
+        }
         warnCannotResolveOnce(threadId, snap.path, msg);
       } else if (isResolveForbiddenError(err)) {
         warnCannotResolveOnce(threadId, undefined, msg);
@@ -2623,6 +2719,7 @@ async function cleanupPriorComments(
   }
   const n = snapshot.commentIds.length + snapshot.threadIds.length;
   if (n > 0) logger.debug("Cleaned up prior loupe comments", { count: n });
+  return clearedThreadIds;
 }
 
 const SEV_EMOJI: Record<Finding["severity"], string> = {
@@ -5483,10 +5580,12 @@ export async function cleanupStrandedThreads(
     priorComments?: PriorComments;
     /** Reason rendered in the `loupe:stranded-cleared` reply on unresolvable threads. */
     clearedReason?: StrandedClearedReason;
+    /** Head SHA stamped on stranded-cleared replies (`sha=<headSha>`). */
+    headSha?: string;
   },
-): Promise<void> {
+): Promise<readonly string[]> {
   const policy = options?.priorComments ?? "resolve";
-  if (policy === "keep") return;
+  if (policy === "keep") return [];
   const snapshot = await snapshotPriorComments(
     octokit,
     ref,
@@ -5495,8 +5594,9 @@ export async function cleanupStrandedThreads(
     logger,
     (path) => !headPaths.has(path),
   );
-  await cleanupPriorComments(octokit, ref, snapshot, logger, {
+  return cleanupPriorComments(octokit, ref, snapshot, logger, {
     ...(options?.clearedReason ? { reason: options.clearedReason } : {}),
+    ...(options?.headSha ? { headSha: options.headSha } : {}),
   });
 }
 
@@ -5571,7 +5671,11 @@ export async function clearScopeClearedStandaloneSummary(
         reviewers: { [opts.reviewerName ?? "default"]: { b: 0, u: 0 } },
         ...(reviewIds.length > 0 ? { reviewIds } : {}),
       }),
-      makeSummaryMarker(opts.reviewerName, opts.headSha),
+      // A baseline reset must not stamp `sha=`: a later lookup that misses the
+      // reset line would otherwise advance the baseline to this head.
+      opts.resetBaseline
+        ? makeShalessSummaryMarker(opts.reviewerName)
+        : makeSummaryMarker(opts.reviewerName, opts.headSha),
     ].join("\n"),
   ].join("\n\n");
   await octokit.issues.updateComment({
@@ -5605,6 +5709,13 @@ export type PostReviewPublishMeta = {
   readonly demotedBy422?: readonly Finding[];
   /** Numeric GitHub review IDs created with `event: "REQUEST_CHANGES"` in this publish. */
   readonly createdRequestChangesReviewIds?: readonly number[];
+  /**
+   * Thread IDs that received a fresh clearance reply stamped with this run's
+   * head SHA (`Verified fixed`, stranded-cleared, dismissal-superseded). Stale
+   * review dismissal trusts an unresolved bot-cleared thread only when it is in
+   * this in-run set.
+   */
+  readonly clearedThreadIds?: readonly string[];
 };
 
 /**
@@ -5872,11 +5983,15 @@ function preserveSkippedSummarySections(
       const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
       const persisted = rowToPersistedReviewerState(row, content);
       const priorFooterState = priorState?.reviewers[reviewer];
+      // A baseline-reset section must survive later partial updates: dropping
+      // it would let lookups fall back to an older `sha=` marker and run a
+      // delta that skips in-scope changes never reviewed.
       const shouldPreserve =
         isPersistedReviewerBlocking(persisted) ||
         (priorFooterState !== undefined &&
           isPersistedReviewerBlocking(priorFooterState)) ||
-        (!parsedRow && row.verdict === "Previous review");
+        (!parsedRow && row.verdict === "Previous review") ||
+        hasMarkerLine(content, makeBaselineResetMarker(reviewer));
       if (shouldPreserve) {
         presentReviewers.add(reviewer);
         absentPreserved.push(
@@ -5951,12 +6066,14 @@ export async function upsertCombinedSummary(
     preserveSkippedSummarySections(body, prior?.body ?? undefined, ref),
     ref,
   );
+  // A reviewer whose section resets its baseline counts as present: never
+  // retain an older `sha=` marker for it.
   const currentReviewers = new Set(
     [
       ...mergedBody.matchAll(
-        /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->/g,
+        /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->|<!-- loupe:baseline-reset:([^\s]+) -->/g,
       ),
-    ].map((match) => match[1]),
+    ].map((match) => match[1] ?? match[2]),
   );
   // Retain at most one marker per reviewer not present in this run, always
   // keeping the most recent marker (preferring non-stale comments over stale
@@ -5995,7 +6112,7 @@ export async function upsertCombinedSummary(
     ) {
       return false;
     }
-    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->\s*$/.test(
+    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})? -->\s*$/.test(
       commentBody.trim(),
     );
   };
@@ -7069,6 +7186,7 @@ export async function postReview(
     }
   }
 
+  const clearedThreadIds: string[] = [];
   if (reconciliation) {
     const shortSha = opts.headSha.slice(0, 7);
     const verifiedById = new Map(
@@ -7119,8 +7237,9 @@ export async function postReview(
           octokit,
           ref,
           t.rootCommentId,
-          DISMISSAL_SUPERSEDED_REPLY,
+          formatDismissalSupersededReply(opts.headSha),
         );
+        clearedThreadIds.push(t.threadId);
       } catch (err) {
         logger.warn(
           "Could not post dismissal-superseded note on reopened thread",
@@ -7148,6 +7267,7 @@ export async function postReview(
               verified.prior.rootCommentId,
               `✅ Verified fixed in \`${shortSha}\`.`,
             );
+            clearedThreadIds.push(verified.prior.threadId);
           } catch (err) {
             logger.warn(
               "Could not post verified-fixed reply on resolved thread",
@@ -7200,7 +7320,18 @@ export async function postReview(
         }
       } else if (strandedIds.has(priorThread.threadId)) {
         if (!priorThread.viewerCanResolve) {
-          await postStrandedClearedReply(octokit, ref, priorThread, logger);
+          if (
+            await postStrandedClearedReply(
+              octokit,
+              ref,
+              priorThread,
+              logger,
+              undefined,
+              opts.headSha,
+            )
+          ) {
+            clearedThreadIds.push(priorThread.threadId);
+          }
           warnCannotResolveOnce(priorThread.threadId);
           continue;
         }
@@ -7209,7 +7340,18 @@ export async function postReview(
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {
           if (isResolveForbiddenError(err)) {
-            await postStrandedClearedReply(octokit, ref, priorThread, logger);
+            if (
+              await postStrandedClearedReply(
+                octokit,
+                ref,
+                priorThread,
+                logger,
+                undefined,
+                opts.headSha,
+              )
+            ) {
+              clearedThreadIds.push(priorThread.threadId);
+            }
             warnCannotResolveOnce(priorThread.threadId, err);
           } else {
             logger.warn("Could not resolve a stranded loupe thread", {
@@ -7249,6 +7391,7 @@ export async function postReview(
       ...(createdRequestChangesReviewIds.length > 0
         ? { createdRequestChangesReviewIds }
         : {}),
+      ...(clearedThreadIds.length > 0 ? { clearedThreadIds } : {}),
     });
   }
 
@@ -7293,6 +7436,15 @@ export type DismissStaleRequestChangesOptions = {
    * PR-wide thread checks verify inline threads.
    */
   readonly allowAnchoredInlineBlockers?: boolean;
+  /**
+   * Review runs only: thread IDs this run itself cleared with a fresh reply
+   * stamped `runHeadSha` (`Verified fixed`, stranded-cleared,
+   * dismissal-superseded). When supplied, an unresolved bot-cleared thread
+   * must be in this set AND its clearance SHA must match `runHeadSha`; when
+   * omitted, only the SHA match is required. Ignored under
+   * `allowAnchoredInlineBlockers` (chat dismiss trusts no bot clearance).
+   */
+  readonly inRunClearedThreadIds?: ReadonlySet<string>;
   /** Optional dismissal message passed to `pulls.dismissReview`. */
   readonly message?: string;
 };
@@ -7766,24 +7918,42 @@ async function isResolvedBlockingThreadAuthorized(
   return false;
 }
 
+/** How an unresolved bot-cleared thread may count as cleared for dismissal. */
+type UnresolvedClearanceContext = {
+  /** Chat `@loupe dismiss`: no reviewer re-ran, so no bot clearance counts. */
+  readonly chatDismiss: boolean;
+  readonly runHeadSha: string;
+  readonly inRunClearedThreadIds?: ReadonlySet<string>;
+};
+
 /**
  * Decide whether an UNRESOLVED Loupe blocker/unknown-severity thread was
- * nonetheless cleared by Loupe itself. Only applies when Loupe runs as a bot
- * that GitHub refuses to let resolve threads (`viewerCanResolve === false`,
- * e.g. `github-actions[bot]` under `GITHUB_TOKEN`): Loupe posts its clearance
- * reply but cannot flip `isResolved`. Fails closed otherwise:
+ * nonetheless cleared. Only applies when Loupe runs as a bot that GitHub
+ * refuses to let resolve threads (`viewerCanResolve === false`, e.g.
+ * `github-actions[bot]` under `GITHUB_TOKEN`): Loupe posts its clearance reply
+ * but cannot flip `isResolved`, so a human resolve-then-reopen is invisible.
+ * Fails closed otherwise:
  * - `viewerCanResolve` `true`/`undefined`: Loupe could have resolved it, so an
  *   open thread means a human reopened it (or clearance never happened).
  * - Non-bot (shared PAT) actors: a human could author the clearance text.
  * - Truncated replies: the latest self reply is unknown.
- * - The LATEST self reply must be a clearance reply; any later Loupe reply
- *   (re-flag, discussion) invalidates an earlier clearance.
+ * - The LATEST self reply decides; any later Loupe reply (re-flag,
+ *   discussion) invalidates an earlier clearance.
+ * - A trusted `@loupe dismiss` confirmation counts only when its actor has
+ *   positively verified write access.
+ * - Chat dismiss: bot clearances (`Verified fixed`, stranded-cleared,
+ *   dismissal-superseded) never count; only authorized dismissals do.
+ * - Review runs: a bot clearance counts only when its SHA matches
+ *   `runHeadSha` and (when supplied) this run posted it
+ *   (`inRunClearedThreadIds`), so a clearance from an older head or an
+ *   earlier run at the same head cannot outlive a human reopen.
  */
 async function getUnresolvedBlockingThreadClearance(
   octokit: Octokit,
   ref: PullRef,
   thread: LoupeThread,
   self: string,
+  ctx: UnresolvedClearanceContext,
 ): Promise<"cleared" | "open" | "truncated"> {
   if (!isBotLogin(self) || thread.viewerCanResolve !== false) return "open";
   if (thread.commentsTruncated) return "truncated";
@@ -7791,7 +7961,6 @@ async function getUnresolvedBlockingThreadClearance(
     .reverse()
     .find((r) => isSameActor(r.author, self));
   if (!lastSelfReply || lastSelfReply.hasLeadingWhitespace) return "open";
-  if (isLoupeClearanceReply(lastSelfReply.body)) return "cleared";
   const dismissal = parseTrustedDismissalReply(lastSelfReply.body);
   if (dismissal) {
     // Require explicit positive authorization: a missing permission API or a
@@ -7803,7 +7972,19 @@ async function getUnresolvedBlockingThreadClearance(
     );
     return actorPerm === true ? "cleared" : "open";
   }
-  return "open";
+  if (ctx.chatDismiss || !isLoupeClearanceReply(lastSelfReply.body)) {
+    return "open";
+  }
+  if (!shaMatches(clearanceReplySha(lastSelfReply.body), ctx.runHeadSha)) {
+    return "open";
+  }
+  if (
+    ctx.inRunClearedThreadIds !== undefined &&
+    !ctx.inRunClearedThreadIds.has(thread.threadId)
+  ) {
+    return "open";
+  }
+  return "cleared";
 }
 
 /**
@@ -8027,7 +8208,7 @@ export async function dismissStaleLoupeRequestChanges(
         typeof c.body === "string" &&
         !c.body.includes(COMBINED_SUMMARY_MARKER) &&
         !c.body.includes("<!-- loupe:summary:stale -->") &&
-        /<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+ sha=[0-9a-f]{40} -->/.test(
+        /<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})? -->/.test(
           c.body,
         ),
     );
@@ -8120,6 +8301,13 @@ export async function dismissStaleLoupeRequestChanges(
           ref,
           thread,
           self,
+          {
+            chatDismiss: allowAnchored,
+            runHeadSha: opts.runHeadSha,
+            ...(opts.inRunClearedThreadIds
+              ? { inRunClearedThreadIds: opts.inRunClearedThreadIds }
+              : {}),
+          },
         );
         if (clearance === "truncated") {
           logger.warn(

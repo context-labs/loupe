@@ -77,6 +77,32 @@ import {
 } from "./run";
 
 /**
+ * Where a CLI `--config` run dismisses stale `REQUEST_CHANGES` reviews.
+ * A clean single-reviewer result cannot vouch for configured reviewers that
+ * were filtered out (`--reviewer`) or have not run yet, so per-reviewer
+ * dismissal is skipped then; multi-reviewer configs dismiss once, in the
+ * aggregate pass, after every reviewer finished. Selecting the ONLY
+ * configured reviewer with `--reviewer` covers the whole config, so it is not
+ * a filtered run and dismisses normally.
+ */
+export function cliStaleDismissalPlan(input: {
+  readonly configuredReviewers: number;
+  readonly selectedReviewers: number;
+  readonly scopeFiltered: boolean;
+}): {
+  readonly skipPerReviewer: boolean;
+  readonly aggregate: boolean;
+  readonly filtered: boolean;
+} {
+  const reviewerFiltered = input.selectedReviewers < input.configuredReviewers;
+  return {
+    skipPerReviewer: reviewerFiltered || input.configuredReviewers > 1,
+    aggregate: input.configuredReviewers > 1,
+    filtered: reviewerFiltered || input.scopeFiltered,
+  };
+}
+
+/**
  * Head SHA for the single PR-wide stale-review dismissal pass after a
  * multi-reviewer CLI run, mirroring the orchestrator's final aggregate pass.
  * Returns `undefined` (no dismissal) unless the run covered every configured
@@ -156,6 +182,9 @@ export async function runCliAggregateStaleDismissal(
     degraded: false,
     incomplete: false,
     requireSummary: true,
+    inRunClearedThreadIds: new Set(
+      input.results.flatMap((r) => r.clearedThreadIds ?? []),
+    ),
   });
   return true;
 }
@@ -1004,11 +1033,6 @@ program
         if (opts.config) {
           let reviewers = loadReviewers(opts.config);
           const configuredReviewers = reviewers.length;
-          // Each reviewer runs (and would dismiss) on its own, so a clean
-          // result cannot vouch for reviewers filtered out or not yet run.
-          // Multi-reviewer runs dismiss once, after every reviewer finished.
-          const skipStaleReviewDismissal =
-            Boolean(opts.reviewer) || reviewers.length > 1;
           const results: ReviewResult[] = [];
           if (opts.reviewer) {
             reviewers = reviewers.filter((r) => r.name === opts.reviewer);
@@ -1016,6 +1040,12 @@ program
               throw new Error(`No reviewer named "${opts.reviewer}" in config`);
             }
           }
+          const dismissalPlan = cliStaleDismissalPlan({
+            configuredReviewers,
+            selectedReviewers: reviewers.length,
+            scopeFiltered,
+          });
+          const skipStaleReviewDismissal = dismissalPlan.skipPerReviewer;
           const resolvedReviewers = reviewers.map((r) => ({
             reviewer: r,
             reviewerOpts: resolveCliReviewerOptions({
@@ -1093,7 +1123,7 @@ program
             },
           });
           if (failed > 0) process.exitCode = 1;
-          if (configuredReviewers > 1) {
+          if (dismissalPlan.aggregate) {
             await runCliAggregateStaleDismissal(
               octokit,
               { owner, repo, pull_number: pullNumber },
@@ -1102,7 +1132,7 @@ program
                 results,
                 configuredReviewers,
                 failed,
-                filtered: Boolean(opts.reviewer) || scopeFiltered,
+                filtered: dismissalPlan.filtered,
                 dryRun: opts.dryRun,
               },
             );

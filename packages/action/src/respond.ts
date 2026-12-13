@@ -33,6 +33,7 @@ import {
   getSelfLogin,
   isAuthorizedDismissalActor,
   isBotLogin,
+  isResolveForbiddenError,
   isSameActor,
   listLoupeThreads,
   listOpenLoupeFindings,
@@ -2947,8 +2948,27 @@ export async function handleComment(
       : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
     let dismissedThread = false;
     try {
+      // An unresolved thread always gets a FRESH confirmation (never a reused
+      // older clearance). When GitHub forbids resolving (`viewerCanResolve:
+      // false`), the confirmation alone is the authorized clearance record.
       if (!threadCtx.loupeThread.isResolved) {
-        await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+        try {
+          await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+        } catch (err) {
+          if (
+            typeof isResolveForbiddenError !== "function" ||
+            !isResolveForbiddenError(err)
+          ) {
+            throw err;
+          }
+          logger.warn(
+            "Cannot resolve Loupe thread; posting dismissal confirmation on the open thread",
+            {
+              thread: threadCtx.loupeThread.threadId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
       }
       await reply.post(confirmation);
       dismissedThread = true;

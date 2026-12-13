@@ -5,6 +5,7 @@ import {
   dismissStaleLoupeRequestChanges,
   encodeSummaryRow,
   formatDismissalMarker,
+  formatDismissalSupersededReply,
   formatStrandedClearedReply,
   getLastReviewed,
   getSelfLogin,
@@ -2738,6 +2739,10 @@ describe("dismissStaleLoupeRequestChanges with viewerCanResolve=false open threa
   const run = async (
     thread: Record<string, unknown>,
     opts: FakeDismissOctokitOpts = {},
+    dismissOpts: {
+      allowAnchoredInlineBlockers?: boolean;
+      inRunClearedThreadIds?: ReadonlySet<string>;
+    } = {},
   ) => {
     const logger = makeLogger();
     const fake = makeDismissOctokit({
@@ -2749,9 +2754,13 @@ describe("dismissStaleLoupeRequestChanges with viewerCanResolve=false open threa
       fake.octokit,
       REF,
       logger,
-      { runHeadSha: SHA_HEAD },
+      { runHeadSha: SHA_HEAD, ...dismissOpts },
     );
     return { res, logger, ...fake };
+  };
+  const blocked = {
+    dismissedReviewIds: [],
+    skippedReason: "open-blocker-threads",
   };
   const verified = reply(
     "github-actions",
@@ -2767,28 +2776,132 @@ describe("dismissStaleLoupeRequestChanges with viewerCanResolve=false open threa
     expect(dismissReview).toHaveBeenCalledTimes(1);
   });
 
-  it("dismisses when the latest bot reply is a stranded-cleared note", async () => {
+  it("dismisses when the latest bot reply is a stranded-cleared note at the run head", async () => {
     const { res } = await run(
       openThread(
-        [reply("github-actions", formatStrandedClearedReply(), 3003)],
+        [
+          reply(
+            "github-actions",
+            formatStrandedClearedReply(undefined, SHA_HEAD),
+            3003,
+          ),
+        ],
         { viewerCanResolve: false },
       ),
     );
     expect(res).toEqual({ dismissedReviewIds: [300] });
   });
 
-  it("dismisses when the latest bot reply is dismissal-superseded", async () => {
+  it("dismisses when the latest bot reply is dismissal-superseded at the run head", async () => {
     const { res } = await run(
       openThread(
         [
           reply(
             "github-actions",
-            "ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded -->",
+            formatDismissalSupersededReply(SHA_HEAD),
             3004,
           ),
         ],
         { viewerCanResolve: false },
       ),
+    );
+    expect(res).toEqual({ dismissedReviewIds: [300] });
+  });
+
+  it("fails closed on legacy sha-less stranded-cleared and superseded markers", async () => {
+    for (const body of [
+      formatStrandedClearedReply(),
+      "ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded -->",
+    ]) {
+      const { res, dismissReview } = await run(
+        openThread([reply("github-actions", body, 3003)], {
+          viewerCanResolve: false,
+        }),
+      );
+      expect(res).toEqual(blocked);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fails closed on Verified fixed from an older head at a new run head", async () => {
+    for (const body of [
+      "✅ Verified fixed in `aaaaaaa`.",
+      formatStrandedClearedReply(undefined, SHA_OLD),
+      formatDismissalSupersededReply(SHA_OLD),
+    ]) {
+      const { res, dismissReview } = await run(
+        openThread([reply("github-actions", body, 3002)], {
+          viewerCanResolve: false,
+        }),
+      );
+      expect(res).toEqual(blocked);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fails closed on resolve-then-reopen bot clearance during @loupe dismiss", async () => {
+    for (const body of [
+      "✅ Verified fixed in `bbbbbbb`.",
+      formatStrandedClearedReply(undefined, SHA_HEAD),
+      formatDismissalSupersededReply(SHA_HEAD),
+    ]) {
+      const { res, dismissReview } = await run(
+        openThread([reply("github-actions", body, 3002)], {
+          viewerCanResolve: false,
+        }),
+        {},
+        {
+          allowAnchoredInlineBlockers: true,
+          inRunClearedThreadIds: new Set(["PRRT_OPEN"]),
+        },
+      );
+      expect(res).toEqual(blocked);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("requires in-run membership and a head match when inRunClearedThreadIds is supplied", async () => {
+    const inRun = await run(
+      openThread([verified], { viewerCanResolve: false }),
+      {},
+      { inRunClearedThreadIds: new Set(["PRRT_OPEN"]) },
+    );
+    expect(inRun.res).toEqual({ dismissedReviewIds: [300] });
+
+    const notInRun = await run(
+      openThread([verified], { viewerCanResolve: false }),
+      {},
+      { inRunClearedThreadIds: new Set(["PRRT_OTHER"]) },
+    );
+    expect(notInRun.res).toEqual(blocked);
+    expect(notInRun.dismissReview).not.toHaveBeenCalled();
+
+    const staleInRun = await run(
+      openThread(
+        [reply("github-actions", "✅ Verified fixed in `aaaaaaa`.", 3002)],
+        { viewerCanResolve: false },
+      ),
+      {},
+      { inRunClearedThreadIds: new Set(["PRRT_OPEN"]) },
+    );
+    expect(staleInRun.res).toEqual(blocked);
+    expect(staleInRun.dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("dismisses on an authorized @loupe dismiss confirmation during chat dismiss", async () => {
+    const { res } = await run(
+      openThread(
+        [
+          reply(
+            "github-actions",
+            `✅ Dismissed by @maintainer (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("maintainer", "accepted")}`,
+            3005,
+          ),
+        ],
+        { viewerCanResolve: false },
+      ),
+      { collaboratorPermissions: { maintainer: "write" } },
+      { allowAnchoredInlineBlockers: true },
     );
     expect(res).toEqual({ dismissedReviewIds: [300] });
   });

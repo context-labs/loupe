@@ -4904,7 +4904,9 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
     expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledWith(
       expect.objectContaining({
         comment_id: 1401,
-        body: expect.stringContaining("<!-- loupe:dismissal-superseded -->"),
+        body: expect.stringContaining(
+          "<!-- loupe:dismissal-superseded sha=2222222",
+        ),
       }),
     );
 
@@ -5103,7 +5105,9 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
     expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledWith(
       expect.objectContaining({
         comment_id: 1601,
-        body: expect.stringContaining("<!-- loupe:dismissal-superseded -->"),
+        body: expect.stringContaining(
+          "<!-- loupe:dismissal-superseded sha=2222222",
+        ),
       }),
     );
   });
@@ -7179,6 +7183,7 @@ describe("viewerCanResolve=false clearance replies", () => {
     expect(replyBodies()).toEqual([]);
     expect(resolveCount()).toBe(0);
 
+    let verifiedMeta: readonly string[] | undefined;
     // Without a prior Verified fixed reply the first push still posts one.
     api = octokit({
       threadPages: [
@@ -7200,14 +7205,19 @@ describe("viewerCanResolve=false clearance replies", () => {
       fileCount: 1,
       headPaths: new Set(["src/a.ts"]),
       touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+      onPublishMeta: (meta) => {
+        verifiedMeta = meta.clearedThreadIds;
+      },
     });
     expect(replyBodies().map((r) => r.body)).toEqual([
       `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
     ]);
     expect(resolveCount()).toBe(0);
+    expect(verifiedMeta).toEqual(["t-open"]);
   });
 
   it("marks unresolvable stranded threads cleared once during postReview", async () => {
+    let strandedMeta: readonly string[] | undefined;
     api = octokit({
       threadPages: [
         [
@@ -7227,11 +7237,17 @@ describe("viewerCanResolve=false clearance replies", () => {
       fileCount: 1,
       refreshPaths: new Set(["src/a.ts"]),
       headPaths: new Set(["src/a.ts"]),
+      onPublishMeta: (meta) => {
+        strandedMeta = meta.clearedThreadIds;
+      },
     });
+    expect(strandedMeta).toEqual(["t-stranded"]);
     expect(replyBodies()).toEqual([
       expect.objectContaining({
         comment_id: 201,
-        body: expect.stringContaining(STRANDED_CLEARED_MARKER),
+        body: expect.stringContaining(
+          "<!-- loupe:stranded-cleared sha=2222222",
+        ),
       }),
     ]);
     expect(resolveCount()).toBe(0);
@@ -7620,5 +7636,116 @@ describe("round-2 dismissal and summary-marker hardening", () => {
         `<!-- loupe:summary:code sha=${headSha} -->`,
       );
     }
+  });
+
+  it("resetBaseline writes no sha= marker so getLastReviewed returns no baseline, and later updates still parse", async () => {
+    const comments: Comment[] = [
+      {
+        id: 56,
+        user: bot,
+        body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${shaPrev} -->`,
+      },
+    ];
+    api = octokit({ issueComments: comments });
+    api.issues.updateComment.mockImplementation((async (input: {
+      comment_id: number;
+      body: string;
+    }) => {
+      const c = comments.find((x) => x.id === input.comment_id);
+      if (c) c.body = input.body;
+      return {};
+    }) as never);
+    for (let i = 0; i < 2; i += 1) {
+      expect(
+        await clearScopeClearedStandaloneSummary(
+          api as never,
+          ref,
+          { reviewerName: "code", headSha: shaNext, resetBaseline: true },
+          logger as never,
+        ),
+      ).toBe(true);
+      expect(comments[0]?.body).not.toContain("sha=");
+      expect(comments[0]?.body).toContain(makeBaselineResetMarker("code"));
+      await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual(
+        { unknown: false },
+      );
+    }
+    // A later non-reset scope-cleared run advances the baseline again.
+    expect(
+      await clearScopeClearedStandaloneSummary(
+        api as never,
+        ref,
+        { reviewerName: "code", headSha: shaNext },
+        logger as never,
+      ),
+    ).toBe(true);
+    expect(comments[0]?.body).not.toContain(makeBaselineResetMarker("code"));
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: shaNext,
+    });
+  });
+
+  it("a combined upsert that omits a reset reviewer preserves its baseline-reset section", async () => {
+    const comments: Comment[] = [
+      {
+        id: 57,
+        user: bot,
+        body: [
+          "# 🔍 Loupe review",
+          "",
+          "---",
+          "",
+          "<!-- loupe:section:code:start -->",
+          "## code",
+          "",
+          "_Not run: no files in scope._",
+          makeBaselineResetMarker("code"),
+          "<!-- loupe:section:code:end -->",
+          "",
+          "---",
+          "",
+          "<!-- loupe:section:security:start -->",
+          "## security",
+          "",
+          "Old security result",
+          "",
+          `<!-- loupe:summary:security sha=${shaPrev} -->`,
+          "<!-- loupe:section:security:end -->",
+          "",
+          "<!-- loupe:summary:combined -->",
+        ].join("\n"),
+      },
+      {
+        id: 58,
+        user: bot,
+        created_at: "2026-01-01T00:00:00Z",
+        body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${"9".repeat(40)} -->`,
+      },
+    ];
+    api = octokit({ issueComments: comments });
+    api.issues.updateComment.mockImplementation((async (input: {
+      comment_id: number;
+      body: string;
+    }) => {
+      const c = comments.find((x) => x.id === input.comment_id);
+      if (c) c.body = input.body;
+      return {};
+    }) as never);
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `# Loupe\n\n---\n\n<!-- loupe:section:security:start -->\n## security\n\nNew security result\n\n<!-- loupe:summary:security sha=${shaNext} -->\n<!-- loupe:section:security:end -->`,
+    );
+    const combined = comments.find((c) => c.id === 57)?.body ?? "";
+    expect(combined).toContain("New security result");
+    expect(combined).toContain(makeBaselineResetMarker("code"));
+    expect(combined).not.toContain("<!-- loupe:summary:code sha=");
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+    });
+    await expect(
+      getLastReviewed(api as never, ref, "security"),
+    ).resolves.toEqual({ unknown: false, sha: shaNext });
   });
 });

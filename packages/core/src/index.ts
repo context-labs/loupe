@@ -1338,6 +1338,12 @@ export type ReviewResult = {
   /** Present only when this run actually reviewed and published the PR head. */
   readonly reviewedHeadSha?: string;
   /**
+   * Thread IDs this run cleared with a fresh reply stamped `reviewedHeadSha`
+   * (`Verified fixed`, stranded-cleared, dismissal-superseded). Passed to
+   * stale-review dismissal as `inRunClearedThreadIds`.
+   */
+  readonly clearedThreadIds?: readonly string[];
+  /**
    * Present when findings were computed but not published because the PR was no
    * longer safe to post onto (merged, closed, or the head moved since the review
    * started). The reviewer stays silent on GitHub rather than commenting on a
@@ -1439,6 +1445,8 @@ export type ProducedReview = {
     readonly scopeCleared?: boolean;
     /** Scope-cleared by an unmatched `whenChanged` trigger; see {@link ReviewResult.resetBaseline}. */
     readonly resetBaseline?: boolean;
+    /** Threads the scope-cleared sweep cleared with a fresh `sha=`-stamped reply. */
+    readonly clearedThreadIds?: readonly string[];
   };
 };
 
@@ -1503,6 +1511,9 @@ export function reviewResultFromProduced(
         : {}),
       ...(produced.empty.scopeCleared && produced.empty.resetBaseline
         ? { resetBaseline: true }
+        : {}),
+      ...(produced.empty.scopeCleared && produced.empty.clearedThreadIds
+        ? { clearedThreadIds: produced.empty.clearedThreadIds }
         : {}),
     };
   }
@@ -1763,6 +1774,7 @@ type PublishReviewDetailedResult = {
   readonly demotedBy422?: readonly Finding[];
   readonly diagnostics: ReviewDiagnostics;
   readonly requestedChanges: boolean;
+  readonly clearedThreadIds?: readonly string[];
 };
 
 async function publishReviewDetailed(
@@ -1929,6 +1941,9 @@ async function publishReviewDetailed(
       : {}),
     diagnostics: effectiveDiagnostics,
     requestedChanges,
+    ...(publishMeta?.clearedThreadIds
+      ? { clearedThreadIds: publishMeta.clearedThreadIds }
+      : {}),
   };
 }
 
@@ -2108,7 +2123,11 @@ function makeEmptyProduced(
   req: CommonReviewRequest,
   pull: PullContext,
   summary: string,
-  opts?: { readonly scopeCleared?: boolean; readonly resetBaseline?: boolean },
+  opts?: {
+    readonly scopeCleared?: boolean;
+    readonly resetBaseline?: boolean;
+    readonly clearedThreadIds?: readonly string[];
+  },
 ): ProducedReview {
   const emptyDiagnostics: ReviewDiagnostics = {
     ...CLEAN_DIAGNOSTICS,
@@ -2131,6 +2150,9 @@ function makeEmptyProduced(
       summary,
       ...(opts?.scopeCleared ? { scopeCleared: true } : {}),
       ...(opts?.resetBaseline ? { resetBaseline: true } : {}),
+      ...(opts?.clearedThreadIds && opts.clearedThreadIds.length > 0
+        ? { clearedThreadIds: opts.clearedThreadIds }
+        : {}),
     },
   };
 }
@@ -2146,8 +2168,8 @@ async function sweepScopeClearedThreads(
   req: ReviewRequest,
   pull: PullContext,
   clearedReason: StrandedClearedReason,
-): Promise<void> {
-  if (req.dryRun || (req.priorComments ?? "resolve") === "keep") return;
+): Promise<readonly string[]> {
+  if (req.dryRun || (req.priorComments ?? "resolve") === "keep") return [];
   const { logger } = req;
   try {
     const publishable = await checkPublishable(
@@ -2160,19 +2182,20 @@ async function sweepScopeClearedThreads(
         reviewer: req.reviewerName ?? "default",
         reason: publishable.reason,
       });
-      return;
+      return [];
     }
   } catch (err) {
     logger.warn("Could not verify PR freshness; skipping scope-cleared sweep", {
       reviewer: req.reviewerName ?? "default",
       error: err instanceof Error ? err.message : String(err),
     });
-    return;
+    return [];
   }
-  await cleanupStrandedThreads(req.octokit, req.ref, new Set(), logger, {
+  return cleanupStrandedThreads(req.octokit, req.ref, new Set(), logger, {
     reviewerName: req.reviewerName,
     priorComments: req.priorComments,
     clearedReason,
+    headSha: pull.headSha,
   });
 }
 
@@ -2296,13 +2319,14 @@ export async function produceReview(
   }
   if (scopedFiles.length === 0) {
     logger.info("No changed files in scope; nothing to review", { dirs });
-    await sweepScopeClearedThreads(
+    const clearedThreadIds = await sweepScopeClearedThreads(
       req,
       pull,
       "file no longer changed in this PR",
     );
     return makeEmptyProduced(req, pull, "No changed files in scope.", {
       scopeCleared: true,
+      clearedThreadIds,
     });
   }
 
@@ -2311,7 +2335,7 @@ export async function produceReview(
       reviewer: req.reviewerName ?? "default",
       whenChanged: req.whenChanged,
     });
-    await sweepScopeClearedThreads(
+    const clearedThreadIds = await sweepScopeClearedThreads(
       req,
       pull,
       "reviewer no longer triggered by this PR's changes",
@@ -2321,6 +2345,7 @@ export async function produceReview(
     return makeEmptyProduced(req, pull, "No changed files in scope.", {
       scopeCleared: true,
       resetBaseline: true,
+      clearedThreadIds,
     });
   }
 
@@ -2398,6 +2423,7 @@ export async function produceReview(
               {
                 reviewerName: req.reviewerName,
                 priorComments: req.priorComments,
+                headSha: pull.headSha,
               },
             );
           }
@@ -4405,6 +4431,7 @@ async function finalizeScopeClearedStandalone(
     hasActiveBlockers: false,
     degraded: false,
     incomplete,
+    inRunClearedThreadIds: new Set(produced.empty?.clearedThreadIds ?? []),
   });
 }
 
@@ -4510,6 +4537,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
       hasActiveBlockers: false,
       degraded: false,
       incomplete: false,
+      inRunClearedThreadIds: new Set(published.clearedThreadIds ?? []),
     });
   }
 
@@ -4528,6 +4556,9 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     diagnostics: published.diagnostics,
     summaryBody: published.summaryBody,
     reviewedHeadSha: produced.headSha,
+    ...(published.clearedThreadIds
+      ? { clearedThreadIds: published.clearedThreadIds }
+      : {}),
   };
 }
 

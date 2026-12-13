@@ -347,6 +347,9 @@ function reconcileResultWithPublishMeta(
     ...(publishMeta.demotedBy422 && publishMeta.demotedBy422.length > 0
       ? { demotedBy422: publishMeta.demotedBy422 }
       : {}),
+    ...(publishMeta.clearedThreadIds && publishMeta.clearedThreadIds.length > 0
+      ? { clearedThreadIds: publishMeta.clearedThreadIds }
+      : {}),
     diagnostics: {
       ...result.diagnostics,
       cappedDropped: postedOverflow.length,
@@ -3143,6 +3146,9 @@ export async function runReviews(
 
   if (typeof dismissStaleLoupeRequestChanges === "function") {
     const reviewedHeadShas = new Set<string>();
+    // Threads this run itself cleared at its head; stale bot clearances from
+    // earlier runs never count for unresolved threads.
+    const inRunClearedThreadIds = new Set<string>();
     let hasActiveBlockers = false;
     let degraded = false;
     let incomplete = isReviewerFilteredRun;
@@ -3163,6 +3169,9 @@ export async function runReviews(
       }
       if (o.result.reviewedHeadSha) {
         reviewedHeadShas.add(o.result.reviewedHeadSha);
+      }
+      for (const id of o.result.clearedThreadIds ?? []) {
+        inRunClearedThreadIds.add(id);
       }
       const row = o.result.summaryBody
         ? parseSummaryRow(o.result.summaryBody)
@@ -3200,6 +3209,7 @@ export async function runReviews(
             : {}),
           ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
           requireCombinedSummary: true,
+          inRunClearedThreadIds,
         });
       }
     }

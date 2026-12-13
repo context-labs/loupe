@@ -14,6 +14,7 @@ import type { ReviewResult } from "@loupe/core";
 import {
   buildLocalReviewerSpecs,
   cliAggregateDismissalHeadSha,
+  cliStaleDismissalPlan,
   executeCliReview,
   formatLocalReviewText,
   parseCliEnsemble,
@@ -507,7 +508,33 @@ describe("multi-reviewer CLI aggregate stale-review dismissal", () => {
       degraded: false,
       incomplete: false,
       requireSummary: true,
+      inRunClearedThreadIds: new Set(),
     });
+  });
+
+  it("passes the union of every reviewer's in-run cleared thread IDs", async () => {
+    const dismiss = vi.fn(async () => ({ dismissedReviewIds: [1] }));
+    await runCliAggregateStaleDismissal(
+      {} as never,
+      ref,
+      logger,
+      {
+        ...base,
+        results: [
+          cleanResult({ clearedThreadIds: ["t-1"] }),
+          cleanResult({ clearedThreadIds: ["t-2", "t-1"] }),
+        ],
+      },
+      dismiss as never,
+    );
+    expect(dismiss).toHaveBeenCalledWith(
+      {},
+      ref,
+      logger,
+      expect.objectContaining({
+        inRunClearedThreadIds: new Set(["t-1", "t-2"]),
+      }),
+    );
   });
 
   it("skips the aggregate pass for filtered, partial, failed, degraded, blocking, dry, or split-head runs", async () => {
@@ -562,5 +589,50 @@ describe("multi-reviewer CLI aggregate stale-review dismissal", () => {
       ).toBe(false);
       expect(dismiss).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe("cliStaleDismissalPlan", () => {
+  it("dismisses per reviewer when --reviewer selects the only configured reviewer", () => {
+    // Regression: `--reviewer` used to force skipStaleReviewDismissal, while
+    // the aggregate pass only runs for multi-reviewer configs, so a
+    // single-reviewer config never dismissed stale REQUEST_CHANGES.
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 1,
+        selectedReviewers: 1,
+        scopeFiltered: false,
+      }),
+    ).toEqual({ skipPerReviewer: false, aggregate: false, filtered: false });
+  });
+
+  it("skips per-reviewer dismissal and marks the aggregate filtered when --reviewer drops configured reviewers", () => {
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 3,
+        selectedReviewers: 1,
+        scopeFiltered: false,
+      }),
+    ).toEqual({ skipPerReviewer: true, aggregate: true, filtered: true });
+  });
+
+  it("defers multi-reviewer dismissal to one unfiltered aggregate pass", () => {
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 2,
+        selectedReviewers: 2,
+        scopeFiltered: false,
+      }),
+    ).toEqual({ skipPerReviewer: true, aggregate: true, filtered: false });
+  });
+
+  it("marks --dir scope-filtered runs filtered", () => {
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 1,
+        selectedReviewers: 1,
+        scopeFiltered: true,
+      }).filtered,
+    ).toBe(true);
   });
 });
