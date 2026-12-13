@@ -284,6 +284,8 @@ describe("whip provider egress validation (F-90)", () => {
       "TAILSCALE_AUTHKEY",
       "TS_AUTHKEY",
       "GITLAB_TOKEN",
+      "CI_JOB_TOKEN",
+      "CI_REGISTRY_PASSWORD",
       "SENTRY_DSN",
     ];
     for (const apiKeyEnv of blockedEnvs) {

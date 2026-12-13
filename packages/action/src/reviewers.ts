@@ -207,6 +207,8 @@ const BLOCKED_API_KEY_ENVS: readonly RegExp[] = [
   /^TAILSCALE_/,
   /^TS_AUTHKEY$/,
   /^GITLAB_/,
+  /^CI_JOB_TOKEN$/,
+  /^CI_REGISTRY_PASSWORD$/,
   /^SENTRY_/,
   /^WHIP_HOME$/,
   /^CODEX_HOME$/,

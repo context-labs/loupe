@@ -108,7 +108,7 @@ CLI, GitHub Action, and `loupe mcp`, across both `whip.provider` and
   `INFISICAL_*`, `LOUPE_*`, `SSH_*`, `NPM_*`, `NODE_AUTH_TOKEN`, `KUBE*`,
   `VAULT_*`, `CLOUDFLARE_*`, `SLACK_*`, `LINEAR_*`, `STRIPE_*`, `DATABASE_URL`,
   `PGPASSWORD`, `POSTGRES_*`, `TAILSCALE_*`, `TS_AUTHKEY`, `GITLAB_*`,
-  `SENTRY_*`, `WHIP_HOME`, `CODEX_HOME`, `HOME`, `PATH`, `LD_*`, `DYLD_*`,
+  `CI_JOB_TOKEN`, `CI_REGISTRY_PASSWORD`, `SENTRY_*`, `WHIP_HOME`, `CODEX_HOME`, `HOME`, `PATH`, `LD_*`, `DYLD_*`,
   `NODE_OPTIONS`, `BUN_OPTIONS`). Those variables may be present in the runner or workstation env
   but are never a model-provider key, and naming one would send it to `baseUrl`.
 
