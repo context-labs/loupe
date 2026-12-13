@@ -8266,6 +8266,118 @@ describe("idempotent pulls.createReview on transient failures", () => {
     expect(createdIds).toEqual([777]);
   });
 
+  it("does not reconcile submitRequestChangesReview against another reviewer's CHANGES_REQUESTED review on headSha", async () => {
+    const reviews: Comment[] = [
+      {
+        id: 700,
+        user: bot,
+        state: "CHANGES_REQUESTED",
+        commit_id: headSha,
+        body: `<!-- loupe:review:security sha=${headSha} -->`,
+      },
+      {
+        id: 701,
+        user: bot,
+        state: "CHANGES_REQUESTED",
+        commit_id: headSha,
+        body: `<!-- loupe:review:default sha=${headSha} -->`,
+      },
+    ];
+    api = octokit({ reviews });
+    let attempt = 0;
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: { commit_id: string; body: string }) => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        reviews.push({
+          id: 780,
+          user: bot,
+          state: "CHANGES_REQUESTED",
+          commit_id: params.commit_id,
+          body: params.body,
+        });
+        return { data: { id: 780 } };
+      },
+    );
+
+    // Blocker-upgrade review must retry instead of matching security/default reviews.
+    const upgradeIds: number[] = [];
+    const ok = await submitRequestChangesReview(
+      api as never,
+      ref,
+      headSha,
+      "<!-- loupe:blocker-upgrade -->",
+      logger as never,
+      (id) => upgradeIds.push(id),
+    );
+    expect(ok).toBe(true);
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(2);
+    expect(upgradeIds).toEqual([780]);
+
+    // Prose body must not falsely match an earlier marker-only default review on headSha.
+    let proseAttempt = 0;
+    (api.pulls.createReview as unknown as ReturnType<typeof vi.fn>).mockClear();
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: { commit_id: string; body: string }) => {
+        proseAttempt += 1;
+        if (proseAttempt === 1) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        reviews.push({
+          id: 781,
+          user: bot,
+          state: "CHANGES_REQUESTED",
+          commit_id: params.commit_id,
+          body: params.body,
+        });
+        return { data: { id: 781 } };
+      },
+    );
+    const proseIds: number[] = [];
+    const okProse = await submitRequestChangesReview(
+      api as never,
+      ref,
+      headSha,
+      "Upgraded to blocker",
+      logger as never,
+      (id) => proseIds.push(id),
+    );
+    expect(okProse).toBe(true);
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(2);
+    expect(proseIds).toEqual([781]);
+
+    // Explicit reviewer marker must not match a different reviewer's marker on headSha.
+    let codeAttempt = 0;
+    (api.pulls.createReview as unknown as ReturnType<typeof vi.fn>).mockClear();
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(async () => {
+      codeAttempt += 1;
+      if (codeAttempt === 1) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { data: { id: 782 } };
+    });
+    const codeIds: number[] = [];
+    const okCode = await submitRequestChangesReview(
+      api as never,
+      ref,
+      headSha,
+      `<!-- loupe:review:code sha=${headSha} -->`,
+      logger as never,
+      (id) => codeIds.push(id),
+    );
+    expect(okCode).toBe(true);
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(2);
+    expect(codeIds).toEqual([782]);
+  });
+
   it("reconciles network timeout/reset errors without status and fails closed if reconciliation lookup throws", async () => {
     const reviews: Comment[] = [];
     const reviewComments: Array<

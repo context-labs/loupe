@@ -2147,13 +2147,33 @@ export async function submitRequestChangesReview(
         r.commit_id === headSha &&
         r.state === "CHANGES_REQUESTED",
     );
-    const exact = matching.find(
-      (r) => typeof r.body === "string" && r.body.trim() === stampedBody.trim(),
+    const normalizedStamped = stampedBody.trim();
+    const isBlockerUpgrade = normalizedStamped.includes(
+      BLOCKER_UPGRADE_REVIEW_MARKER,
     );
-    const markedForHead = matching.find((r) => {
-      const parsed = parseLoupeReviewMarker(r.body);
-      return parsed?.sha === headSha;
-    });
+    const requestedMarker = parseLoupeReviewMarker(normalizedStamped);
+    const exact = matching.find(
+      (r) => typeof r.body === "string" && r.body.trim() === normalizedStamped,
+    );
+    const markedForHead =
+      requestedMarker !== undefined
+        ? matching.find((r) => {
+            if (
+              isBlockerUpgrade &&
+              !(
+                typeof r.body === "string" &&
+                r.body.includes(BLOCKER_UPGRADE_REVIEW_MARKER)
+              )
+            ) {
+              return false;
+            }
+            const parsed = parseLoupeReviewMarker(r.body);
+            return (
+              parsed?.sha === headSha &&
+              parsed.reviewer === requestedMarker.reviewer
+            );
+          })
+        : undefined;
     const existing = exact ?? markedForHead;
     if (!existing) return { found: false };
     return {
