@@ -48,6 +48,7 @@ export type RunInput = {
   readonly harnessName: string;
   readonly workdir: string;
   readonly checkoutValid?: boolean;
+  readonly verifiedHeadSha?: string;
   readonly conventionPaths: readonly string[];
   readonly providers: readonly CredentialProvider[];
   readonly dirs?: readonly string[];
@@ -252,6 +253,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     harness: resolved.harness,
     workdir: input.workdir,
     checkoutValid: input.checkoutValid,
+    verifiedHeadSha: input.verifiedHeadSha,
     gitToken: input.token,
     harnessEnv: resolved.harnessEnv,
     whipConfig: input.whipConfig,
