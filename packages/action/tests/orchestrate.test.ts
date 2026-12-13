@@ -4448,6 +4448,313 @@ describe("runReviews native check run", () => {
     expect(publishCalls).toHaveLength(1);
     expect(create).not.toHaveBeenCalled();
   });
+
+  it("creates an in_progress check run before reviewers start and updates it in place once at completion", async () => {
+    reset();
+    mockPullTitle = "feat: harden check run lifecycle";
+    const events: string[] = [];
+    const create = vi.fn(async (params: Record<string, unknown>) => {
+      events.push(`create:${String(params["status"])}`);
+      return { data: { id: 701 } };
+    });
+    const update = vi.fn(async (params: Record<string, unknown>) => {
+      events.push(
+        `update:${String(params["status"])}:${String(params["conclusion"])}`,
+      );
+      return { data: { id: 701 } };
+    });
+    const listForRef = vi.fn(async () => ({ data: { check_runs: [] } }));
+    mockChecks = { create, update, listForRef };
+    produceHook = async (name) => {
+      events.push(`produce:${name}`);
+    };
+    findingsScript = {
+      code: [f("svc/billing.ts", 42, "warning", "avoid silent retry")],
+    };
+    const path = writeConfig([{ name: "code" }]);
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(events).toEqual([
+      "create:in_progress",
+      "produce:code",
+      "update:completed:success",
+    ]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner: "acme",
+        repo: "app",
+        name: "Loupe Review",
+        head_sha: head,
+        status: "in_progress",
+        external_id: "loupe-review",
+      }),
+    );
+    expect(listForRef).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 701,
+        name: "Loupe Review",
+        status: "completed",
+        conclusion: "success",
+        external_id: "loupe-review",
+      }),
+    );
+  });
+
+  it("applies reviewerFilter suffix to both in_progress creation and in-place completion", async () => {
+    reset();
+    mockPullTitle = "feat: single reviewer check";
+    const create = vi.fn(async () => ({ data: { id: 702 } }));
+    const update = vi.fn(async () => ({ data: { id: 702 } }));
+    mockChecks = { create, update };
+    findingsScript = { code: [] };
+    const path = writeConfig([{ name: "code" }, { name: "docs" }]);
+    await runReviews(
+      { ...baseConfig(path, true), reviewerFilter: "code" } as Config,
+      logger as any,
+    );
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Loupe Review (code)",
+        status: "in_progress",
+      }),
+    );
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 702,
+        name: "Loupe Review (code)",
+        status: "completed",
+        conclusion: "success",
+      }),
+    );
+  });
+
+  it("proceeds without checkRunId when createInProgressCheckRun gets 403 missing checks: write", async () => {
+    reset();
+    mockPullTitle = "feat: fork PR without checks write";
+    const create = vi.fn(async () => {
+      throw Object.assign(new Error("Resource not accessible by integration"), {
+        status: 403,
+      });
+    });
+    const update = vi.fn(async () => ({ data: { id: 999 } }));
+    mockChecks = { create, update };
+    findingsScript = { code: [f("svc/billing.ts", 42, "warning", "w")] };
+    const path = writeConfig([{ name: "code" }]);
+    logger.info.mockClear();
+
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(producedCalls).toHaveLength(1);
+    expect(publishCalls).toHaveLength(1);
+    expect(summaryCalls).toHaveLength(1);
+    expect(update).not.toHaveBeenCalled();
+    expect(
+      logger.info.mock.calls.some((c) =>
+        String(c[0]).includes("checks: write"),
+      ),
+    ).toBe(true);
+  });
+
+  it("finalizes in_progress check run in finally on uncaught mid-review error and preserves the error", async () => {
+    reset();
+    mockPullTitle = "feat: unexpected crash mid-review";
+    const create = vi.fn(async () => ({ data: { id: 703 } }));
+    const update = vi.fn(async () => ({ data: { id: 703 } }));
+    mockChecks = { create, update };
+    findingsScript = { code: [] };
+    const boom = new Error("unexpected dismissal crash");
+    mockDismissStaleLoupeRequestChanges.mockRejectedValueOnce(boom);
+    const path = writeConfig([{ name: "code" }]);
+
+    const caught = await runReviews(
+      baseConfig(path, true),
+      logger as any,
+    ).catch((err: unknown) => err);
+
+    expect(caught).toBe(boom);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "in_progress", head_sha: head }),
+    );
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 703,
+        status: "completed",
+        conclusion: "failure",
+        external_id: "loupe-review",
+        output: expect.objectContaining({
+          title: "Review failed",
+          summary: expect.stringContaining("unexpected dismissal crash"),
+        }),
+      }),
+    );
+  });
+
+  it("finalizes in_progress check run to cancelled on AbortError and preserves the abort", async () => {
+    reset();
+    mockPullTitle = "feat: abort mid-review";
+    const create = vi.fn(async () => ({ data: { id: 704 } }));
+    const update = vi.fn(async () => ({ data: { id: 704 } }));
+    mockChecks = { create, update };
+    findingsScript = { code: [] };
+    const abortErr = Object.assign(new Error("aborted by signal"), {
+      name: "AbortError",
+    });
+    mockDismissStaleLoupeRequestChanges.mockRejectedValueOnce(abortErr);
+    const path = writeConfig([{ name: "code" }]);
+
+    const caught = await runReviews(
+      baseConfig(path, true),
+      logger as any,
+    ).catch((err: unknown) => err);
+
+    expect(caught).toBe(abortErr);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 704,
+        status: "completed",
+        conclusion: "cancelled",
+        output: expect.objectContaining({
+          title: "Review cancelled",
+        }),
+      }),
+    );
+  });
+
+  it("finalizes in_progress check run once on CombinedSummaryPublicationError without double-finalizing in finally", async () => {
+    reset();
+    mockPullTitle = "feat: summary failure check run";
+    const create = vi.fn(async () => ({ data: { id: 705 } }));
+    const update = vi.fn(async () => ({ data: { id: 705 } }));
+    mockChecks = { create, update };
+    findingsScript = { code: [] };
+    const summaryErr = new Error("summary write 500");
+    mockUpsertCombinedSummary.mockRejectedValueOnce(summaryErr);
+    const path = writeConfig([{ name: "code" }]);
+
+    const caught = await runReviews(
+      baseConfig(path, true),
+      logger as any,
+    ).catch((err: unknown) => err);
+
+    expect(caught).toBeInstanceOf(CombinedSummaryPublicationError);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 705,
+        status: "completed",
+        conclusion: "neutral",
+      }),
+    );
+  });
+
+  it("closes an in_progress check run to cancelled when the head moves mid-run", async () => {
+    reset();
+    mockPullTitle = "feat: head moved after in_progress started";
+    const create = vi.fn(async () => ({ data: { id: 706 } }));
+    const update = vi.fn(async () => ({ data: { id: 706 } }));
+    mockChecks = { create, update };
+    let moved = false;
+    publishHook = async () => {
+      moved = true;
+    };
+    checkPublishableScript = async () =>
+      moved
+        ? { publishable: false, reason: "head-moved" }
+        : { publishable: true };
+    findingsScript = { code: [f("svc/billing.ts", 42, "warning", "w")] };
+    const path = writeConfig([{ name: "code" }]);
+
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "in_progress" }),
+    );
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 706,
+        status: "completed",
+        conclusion: "cancelled",
+        output: expect.objectContaining({
+          title: "Review superseded",
+        }),
+      }),
+    );
+  });
+
+  it("does not create a dangling in_progress check run when all reviewers are statically skipped by empty scope or whenChanged", async () => {
+    reset();
+    mockPullTitle = "docs: update readme only";
+    mockPullFiles = ["README.md"];
+    const create = vi.fn(async () => ({ data: { id: 707 } }));
+    const update = vi.fn(async () => ({ data: { id: 707 } }));
+    mockChecks = { create, update };
+    const path = writeConfig([
+      { name: "backend", include: ["svc/**"] },
+      { name: "migrations", include: ["**"], whenChanged: ["migrations/**"] },
+    ]);
+
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes).toHaveLength(2);
+    expect(producedCalls).toHaveLength(0);
+    // Single completed check run created directly; never flashed in_progress.
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        head_sha: head,
+        status: "completed",
+      }),
+    );
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("finalizes in_progress check run cleanly to neutral when active reviewers return no-delta empty outcomes", async () => {
+    reset();
+    mockPullTitle = "feat: no delta since prior review";
+    mockPullFiles = ["svc/billing.ts"];
+    const create = vi.fn(async () => ({ data: { id: 708 } }));
+    const update = vi.fn(async () => ({ data: { id: 708 } }));
+    mockChecks = { create, update };
+    emptyScript = {
+      code: { summary: "No in-scope changes since aaaaaaa." },
+    };
+    const path = writeConfig([{ name: "code", include: ["svc/**"] }]);
+
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "in_progress", head_sha: head }),
+    );
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 708,
+        status: "completed",
+        conclusion: "neutral",
+        output: expect.objectContaining({
+          title: "Nothing to review",
+        }),
+      }),
+    );
+  });
 });
 
 describe("static scope pre-filtering and summary upsert coalescing", () => {

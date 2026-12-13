@@ -7,7 +7,7 @@ Four kinds of object, all owned by loupe's TypeScript, never by the agent.
 | Pull request review            | `pulls.createReview` (and `pulls.dismissReview` when stale `REQUEST_CHANGES` reviews clear)                                       | 0 or 1 normally (only if there are inline findings or a blocker); 422 anchor-bisection recovery may split one reviewer's inline batch across multiple reviews | `<!-- loupe:review:<reviewer> sha=<head> -->` in the body on `REQUEST_CHANGES` reviews and body-only reviews (except in-place blocker-upgrade reviews, where `submitRequestChangesReview` preserves the non-checkpoint `<!-- loupe:blocker-upgrade -->` marker; both are distinct from inline markers so cancelled runs never poison `getLastReviewed`; inline `COMMENT` reviews keep an empty body); created `REQUEST_CHANGES` review IDs are recorded in the protected `<!-- loupe:state:... -->` summary footer |
 | Inline review comment          | created inside the review above; prior ones resolved via GraphQL `resolveReviewThread` (or deleted, or kept, per `priorComments`) | n                                                      | `<!-- loupe:<reviewer> sha=<head> -->` appended to every comment body      |
 | Combined summary issue comment | `issues.createComment` first time, `issues.updateComment` after                                                                   | exactly 1, updated after all reviewers finish (or progressively in streaming mode) | `<!-- loupe:summary:combined -->`, protected `<!-- loupe:state:... -->` footer, plus each reviewer's SHA marker |
-| Check run (optional)           | `checks.create` (or `checks.update` on an annotation-free loupe-owned run for the same head)                                     | 0 or 1, after the run finishes; skipped without `checks: write` | `external_id: loupe-review`; name `Loupe Review` (`Loupe Review (<reviewer>)` with the `reviewer` input) |
+| Check run (optional)           | `checks.create` (`in_progress` at start when reviewers are scheduled, or `completed` directly when all skip) and `checks.update` in place on completion or crash | 0 or 1 per run; skipped without `checks: write` | `external_id: loupe-review`; name `Loupe Review` (`Loupe Review (<reviewer>)` with the `reviewer` input) |
 
 `<reviewer>` is the reviewer's `name` (or `default` with no config). Inline objects remain reviewer-specific; the single combined summary preserves each reviewer's `<!-- loupe:summary:<reviewer> sha=<head> -->` marker for incremental history.
 
@@ -83,21 +83,31 @@ delta run) and whatever a failed reviewer confirmed before its publish threw
 (accepted comments and a submitted `REQUEST_CHANGES`). An in-place severity
 upgrade of a peer's finding counts once.
 
-Upsert and in-progress lifecycle: `@loupe/core` also exports
-`createInProgressCheckRun` to create a `status: "in_progress"` check run before
-review execution and lets `publishReviewCheckRun` accept an optional
-`checkRunId` to finalize that check run in place via `checks.update` (skipping
-the `checks.listForRef` lookup so a second run is never created). The GitHub
-Action currently publishes only the completed check run at the end of
-`runReviews` and does not automatically start an `in_progress` check run yet.
-When `checkRunId` is not supplied, GitHub appends annotations on
-`checks.update`, so loupe only updates an existing loupe-owned run (matched by
-`external_id`) when it has no annotations; otherwise, or when the update is
-definitively refused (403/404/422), it creates a new run. Check run writes
-disable Octokit retries, and an ambiguous update failure (5xx or network)
-re-reads the run instead of creating, so a lost response never duplicates the
-run or its annotations. The newest run per name is what the PR checks list and
-branch protection use.
+Upsert and in-progress lifecycle: once PR metadata is resolved and at least one
+non-dry-run reviewer is scheduled to run (and `publishCheckRun` is enabled),
+`runReviews` calls `@loupe/core`'s `createInProgressCheckRun` (best-effort,
+fail-open on missing `checks: write` or API errors) to create a
+`status: "in_progress"` check run on the prefetched head SHA and captures its
+`checkRunId`. At completion (including when the combined summary fails to
+post), `publishReviewCheckRun` receives `checkRunId` and updates that run in
+place via `checks.update` (skipping `checks.listForRef` so a second run is
+never created). If every reviewer is statically skipped before execution (title
+rules, empty scope, or unmatched `whenChanged`), loupe skips creating an
+`in_progress` run and publishes the completed check run directly. If the PR
+closed, merged, or moved head mid-run so `publishReviewCheckRun` withholds
+findings, or if an uncaught exception or abort exits `runReviews` after
+`checkRunId` was created, a fail-open `finally` fallback updates `checkRunId`
+out of `in_progress` (`cancelled` on abort or PR close/merge/head move,
+`failure` on uncaught errors, preserving the original error) so a run never
+leaves a dangling `in_progress` check run on the PR. When `checkRunId` is not
+supplied (for example on an all-skipped run or when `createInProgressCheckRun`
+could not run), GitHub appends annotations on `checks.update`, so loupe only
+updates an existing loupe-owned run (matched by `external_id`) when it has no
+annotations; otherwise, or when the update is definitively refused
+(403/404/422), it creates a new run. Check run writes disable Octokit retries,
+and an ambiguous update failure (5xx or network) re-reads the run instead of
+creating, so a lost response never duplicates the run or its annotations. The
+newest run per name is what the PR checks list and branch protection use.
 
 ## Review verdict
 

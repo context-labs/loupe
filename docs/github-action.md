@@ -300,10 +300,18 @@ logs one line and continues. With the `reviewer` input the check is named
 
 When coverage is degraded without blockers, the check run concludes `neutral`
 with title `Review degraded` (plus any warning/nit counts) and a
-`**Coverage degraded:**` line in the summary. `@loupe/core` also provides
-`createInProgressCheckRun` and `checkRunId`-targeted in-place finalization on
-`publishReviewCheckRun` for library callers; the GitHub Action currently
-publishes only the completed check run at the end of `runReviews`.
+`**Coverage degraded:**` line in the summary. Once PR metadata is resolved and
+at least one reviewer is scheduled to run, the Action creates an `in_progress`
+**Loupe Review** check run via `createInProgressCheckRun` (fail-open if
+`checks: write` is absent) and passes its `checkRunId` to
+`publishReviewCheckRun` so the same check run finalizes in place on completion.
+All-skipped runs (title rules, empty scope, or unmatched `whenChanged`) publish
+the completed check run directly without starting an `in_progress` run. If an
+uncaught error, abort, or mid-run PR close/merge/head move prevents normal
+publication after an `in_progress` run was created, a fail-open `finally`
+fallback closes that check run out of `in_progress` (`cancelled` on abort or PR
+state change, `failure` on uncaught crash) so no PR is left with a dangling
+pending check.
 
 Counts include blockers the combined summary carries from earlier runs (for
 example an unanchored blocker preserved across a delta review) and anything a

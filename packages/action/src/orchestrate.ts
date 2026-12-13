@@ -12,11 +12,13 @@ import {
   aggregateReviewOutcomes,
   applyCarriedSummaryCounts,
   assembleCombinedSummary,
+  CHECK_RUN_EXTERNAL_ID,
   checkPrOpen,
   checkPublishable,
   cleanupStrandedThreads,
   computeFindingFingerprint,
   countSeverities,
+  createInProgressCheckRun,
   createReviewRunCache,
   DEFAULT_CHECK_RUN_NAME,
   dedupeFindings,
@@ -1036,12 +1038,53 @@ function findMatchingTitlePattern(
   return undefined;
 }
 
-/** Run facts the inner review loop records for the post-run check run. */
+/** Run facts the inner review loop records for the check run lifecycle. */
 type CheckRunContext = {
   octokit?: Octokit;
   prefetchedHeadSha?: string;
   prOpen?: boolean;
+  checkRunId?: number;
+  checkRunHeadSha?: string;
+  checkRunFinalized?: boolean;
 };
+
+type ChecksLifecycleApi = {
+  readonly create?: (
+    params: Record<string, unknown>,
+  ) => Promise<{ data: { id: number } }>;
+  readonly update?: (
+    params: Record<string, unknown>,
+  ) => Promise<{ data: { id: number } }>;
+};
+
+type DanglingCheckRunReason =
+  | {
+      readonly kind: "skipped";
+      readonly reason: "pr-not-open" | "stale" | "head-moved" | "no-head-sha";
+    }
+  | {
+      readonly kind: "error";
+      readonly error?: unknown;
+    };
+
+function getChecksApi(
+  octokit: Octokit | undefined,
+): ChecksLifecycleApi | undefined {
+  return (octokit as unknown as { checks?: ChecksLifecycleApi } | undefined)
+    ?.checks;
+}
+
+function checkRunNameForConfig(config: Config): string | undefined {
+  return config.reviewerFilter
+    ? `${DEFAULT_CHECK_RUN_NAME} (${config.reviewerFilter})`
+    : undefined;
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const { name, code } = err as { name?: unknown; code?: unknown };
+  return name === "AbortError" || code === "ABORT_ERR";
+}
 
 export async function runReviews(
   config: Config,
@@ -1053,10 +1096,15 @@ export async function runReviews(
       ? { full: overrideFullOrOpts }
       : (overrideFullOrOpts ?? {});
   const ctx: CheckRunContext = {};
-  let outcomes: ReviewerOutcome[];
+  let caughtErr: unknown;
+  let hasCaughtErr = false;
   try {
-    outcomes = await runReviewsInner(config, logger, opts, ctx);
+    const outcomes = await runReviewsInner(config, logger, opts, ctx);
+    await publishCheckRunFailOpen(config, logger, opts, ctx, outcomes, false);
+    return outcomes;
   } catch (err: unknown) {
+    caughtErr = err;
+    hasCaughtErr = true;
     // Reviewers finished and posted; only the combined summary failed. Still
     // publish the check run (neutral unless blockers) before rethrowing.
     if (err instanceof CombinedSummaryPublicationError) {
@@ -1070,9 +1118,152 @@ export async function runReviews(
       );
     }
     throw err;
+  } finally {
+    if (ctx.checkRunId !== undefined && !ctx.checkRunFinalized) {
+      await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
+        kind: "error",
+        ...(hasCaughtErr ? { error: caughtErr } : {}),
+      });
+    }
   }
-  await publishCheckRunFailOpen(config, logger, opts, ctx, outcomes, false);
-  return outcomes;
+}
+
+/**
+ * Create an `in_progress` "Loupe Review" check run once PR metadata is resolved
+ * and active reviewers are scheduled. Fail-open: never aborts a review when
+ * `checks: write` is absent or the API errors.
+ */
+async function startInProgressCheckRunFailOpen(
+  config: Config,
+  logger: Logger,
+  opts: RunReviewsOptions,
+  ctx: CheckRunContext,
+  activeReviewerNames: readonly string[],
+): Promise<void> {
+  if (
+    opts.publishCheckRun === false ||
+    !ctx.octokit ||
+    !ctx.prefetchedHeadSha ||
+    activeReviewerNames.length === 0
+  ) {
+    return;
+  }
+  if (typeof createInProgressCheckRun !== "function") return;
+  const checks = getChecksApi(ctx.octokit);
+  // Require both create and update so we never start an in_progress check run
+  // that cannot be updated in place on completion or failure.
+  if (
+    !checks ||
+    typeof checks.create !== "function" ||
+    typeof checks.update !== "function"
+  ) {
+    return;
+  }
+  const checkName = checkRunNameForConfig(config);
+  const summary =
+    activeReviewerNames.length === 1
+      ? `Loupe is reviewing this pull request (${activeReviewerNames[0]}).`
+      : `Loupe is reviewing this pull request (${activeReviewerNames.length} reviewers: ${activeReviewerNames.join(", ")}).`;
+  try {
+    const started = await createInProgressCheckRun(
+      ctx.octokit,
+      { owner: config.owner, repo: config.repo },
+      {
+        headSha: ctx.prefetchedHeadSha,
+        logger,
+        ...(checkName ? { name: checkName } : {}),
+        summary,
+      },
+    );
+    if (started.created) {
+      ctx.checkRunId = started.checkRunId;
+      ctx.checkRunHeadSha = started.headSha;
+      ctx.checkRunFinalized = false;
+    }
+  } catch (err: unknown) {
+    logger.warn("In-progress check run creation failed (fail-open)", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Best-effort fallback that moves an `in_progress` check run to `completed`
+ * when normal publication was skipped (PR closed/merged/head moved) or exited
+ * early via an uncaught error or abort, so no run leaves a dangling yellow check.
+ */
+async function finalizeDanglingCheckRunFailOpen(
+  config: Config,
+  logger: Logger,
+  ctx: CheckRunContext,
+  reason: DanglingCheckRunReason,
+): Promise<void> {
+  const checkRunId = ctx.checkRunId;
+  if (checkRunId === undefined || ctx.checkRunFinalized || !ctx.octokit) return;
+  ctx.checkRunFinalized = true;
+  const checks = getChecksApi(ctx.octokit);
+  if (!checks || typeof checks.update !== "function") return;
+  const checkName = checkRunNameForConfig(config) ?? DEFAULT_CHECK_RUN_NAME;
+
+  let conclusion: "cancelled" | "failure";
+  let title: string;
+  let summary: string;
+
+  if (reason.kind === "skipped") {
+    conclusion = "cancelled";
+    if (reason.reason === "pr-not-open") {
+      title = "Review cancelled";
+      summary = "Pull request was closed or merged before review completed.";
+    } else if (reason.reason === "head-moved" || reason.reason === "stale") {
+      title = "Review superseded";
+      summary =
+        "Pull request head moved or changed before review completed; findings were withheld.";
+    } else {
+      title = "Review skipped";
+      summary = "No valid pull request head SHA was available to finalize.";
+    }
+  } else if (isAbortError(reason.error)) {
+    conclusion = "cancelled";
+    title = "Review cancelled";
+    summary = "Loupe review was cancelled before completion.";
+  } else {
+    conclusion = "failure";
+    title = "Review failed";
+    const detail =
+      reason.error instanceof Error
+        ? reason.error.message.split("\n")[0]?.trim().slice(0, 300)
+        : typeof reason.error === "string"
+          ? reason.error.split("\n")[0]?.trim().slice(0, 300)
+          : undefined;
+    summary = detail
+      ? `Loupe review failed unexpectedly before completion: ${detail}\n\nSee the Actions run logs for details.`
+      : "Loupe review failed unexpectedly before completion. See the Actions run logs for details.";
+  }
+
+  try {
+    await checks.update({
+      owner: config.owner,
+      repo: config.repo,
+      check_run_id: checkRunId,
+      name: checkName,
+      status: "completed",
+      conclusion,
+      completed_at: new Date().toISOString(),
+      external_id: CHECK_RUN_EXTERNAL_ID,
+      output: { title, summary },
+      request: { retries: 0 },
+    });
+    logger.info("Finalized in-progress check run via fallback", {
+      name: checkName,
+      checkRunId,
+      conclusion,
+    });
+  } catch (err: unknown) {
+    logger.warn("Could not finalize in-progress check run (fail-open)", {
+      checkRunId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /**
@@ -1096,8 +1287,27 @@ async function publishCheckRunFailOpen(
     repo: config.repo,
     pull_number: config.pullNumber,
   };
+  const checkName = checkRunNameForConfig(config);
+  const reviewedHeadShas = new Set<string>();
+  for (const o of outcomes) {
+    if (
+      o.ok &&
+      o.result.reviewedHeadSha &&
+      !o.result.skipped &&
+      !o.result.titleSkipped
+    ) {
+      reviewedHeadShas.add(o.result.reviewedHeadSha);
+    }
+  }
+  const checkRunMatchesHead =
+    ctx.checkRunId !== undefined &&
+    (reviewedHeadShas.size === 0 ||
+      (reviewedHeadShas.size === 1 &&
+        ctx.checkRunHeadSha !== undefined &&
+        reviewedHeadShas.has(ctx.checkRunHeadSha)));
+  const checkRunIdForPublish = checkRunMatchesHead ? ctx.checkRunId : undefined;
   try {
-    await publishReviewCheckRun(
+    const res = await publishReviewCheckRun(
       octokit,
       { owner: config.owner, repo: config.repo },
       outcomes,
@@ -1113,16 +1323,43 @@ async function publishCheckRunFailOpen(
             logger,
             "check run",
           ),
+        ...(checkRunIdForPublish !== undefined
+          ? { checkRunId: checkRunIdForPublish }
+          : {}),
         ...(ctx.prefetchedHeadSha
           ? { fallbackHeadSha: ctx.prefetchedHeadSha }
           : {}),
         ...(ctx.prOpen === false ? { prOpen: false } : {}),
         ...(summaryFailed ? { summaryFailed: true } : {}),
-        ...(config.reviewerFilter
-          ? { name: `${DEFAULT_CHECK_RUN_NAME} (${config.reviewerFilter})` }
-          : {}),
+        ...(checkName ? { name: checkName } : {}),
       },
     );
+    if (checkRunIdForPublish !== undefined) {
+      if (res?.published) {
+        ctx.checkRunFinalized = true;
+      } else if (
+        res &&
+        !res.published &&
+        (res.skippedReason === "pr-not-open" ||
+          res.skippedReason === "stale" ||
+          res.skippedReason === "head-moved" ||
+          res.skippedReason === "no-head-sha")
+      ) {
+        await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
+          kind: "skipped",
+          reason: res.skippedReason,
+        });
+      } else {
+        // publishReviewCheckRun already attempted the Checks API (api-error)
+        // or lacked Checks API access (missing-permission / no-checks-api).
+        ctx.checkRunFinalized = true;
+      }
+    } else if (ctx.checkRunId !== undefined) {
+      await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
+        kind: "skipped",
+        reason: "head-moved",
+      });
+    }
   } catch (err: unknown) {
     logger.warn("Check run publication failed (fail-open)", {
       error: err instanceof Error ? err.message : String(err),
@@ -1779,6 +2016,7 @@ async function runReviewsInner(
     };
   }
 
+  let prefetchedPrStale = false;
   // Resolve all statically scope-cleared reviewers in one batched freshness
   // gate (and at most one shared open-thread lookup for stranded cleanup)
   // instead of N serial produce/publish cycles.
@@ -1803,6 +2041,10 @@ async function runReviewsInner(
     }
 
     if (!verdict.publishable) {
+      prefetchedPrStale = true;
+      if (verdict.reason === "merged" || verdict.reason === "closed") {
+        ctx.prOpen = false;
+      }
       logger.warn(
         "Skipping pre-filtered scope-cleared outcomes - PR no longer safe",
         {
@@ -1937,6 +2179,19 @@ async function runReviewsInner(
       collector: createTraceCollector(entry.label, entry.input.harnessName),
     }))
     .filter(({ index }) => !preSkippedOutcomes.has(index));
+
+  const nonDryRunActiveNames = activeCollectors
+    .filter(({ input }) => !input.dryRun)
+    .map(({ label }) => label);
+  if (!prefetchedPrStale && nonDryRunActiveNames.length > 0) {
+    await startInProgressCheckRunFailOpen(
+      config,
+      logger,
+      opts,
+      ctx,
+      nonDryRunActiveNames,
+    );
+  }
 
   let outcomes: ReviewerOutcome[];
 
