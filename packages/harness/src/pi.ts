@@ -1384,10 +1384,7 @@ export function computeRetryDelayMs(
         )
       : 0;
   return retryAfterMs !== undefined && retryAfterMs > 0
-    ? Math.min(
-        Math.max(maxDelayMs, RETRY_AFTER_CAP_MS),
-        Math.max(backoffMs, retryAfterMs),
-      )
+    ? Math.max(backoffMs, retryAfterMs)
     : backoffMs;
 }
 
@@ -1967,6 +1964,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             }
 
             const transient = isRetryableTurnError(attemptError);
+            const retryDelayCapMs = Math.max(
+              retryMaxDelayMs,
+              RETRY_AFTER_CAP_MS,
+            );
             const delayMs =
               transient &&
               turnRetriesForModel < maxTurnRetries &&
@@ -1980,6 +1981,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 : undefined;
             if (
               delayMs !== undefined &&
+              delayMs <= retryDelayCapMs &&
               wallDeadlineMs - Date.now() > delayMs + minRetryAttemptWindowMs
             ) {
               recordFailedAttemptUsage(attemptError);

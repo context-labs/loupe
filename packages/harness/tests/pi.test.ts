@@ -102,12 +102,12 @@ describe("pi Retry-After", () => {
     expect(parseRetryAfterMs(message, now)).toBeUndefined(),
   );
 
-  it("honors the provider delay and cap even when backoff is disabled", () => {
+  it("honors the provider delay without shortening it even when backoff is disabled", () => {
     expect(computeRetryDelayMs(0, 15_000, 1)).toBe(0);
     expect(computeRetryDelayMs(0, 0, 0, 12_500)).toBe(12_500);
     expect(computeRetryDelayMs(100, 15_000, 0, 1)).toBeGreaterThan(1);
-    expect(computeRetryDelayMs(100, 15_000, 0, 120_000)).toBe(60_000);
-    expect(computeRetryDelayMs(100, 80_000, 0, 120_000)).toBe(80_000);
+    expect(computeRetryDelayMs(100, 15_000, 0, 120_000)).toBe(120_000);
+    expect(computeRetryDelayMs(100, 80_000, 0, 120_000)).toBe(120_000);
   });
 });
 
@@ -4104,6 +4104,50 @@ process.exit(2);
         }
       },
     );
+
+    it("skips retrying early when Retry-After exceeds the per-retry cap instead of clamping", async () => {
+      const workdir = makeTempDir("loupe-pi-retry-cap-");
+      const primary = "anthropic/claude-opus-4-6";
+      const attempts: number[] = [];
+      vi.useFakeTimers();
+      try {
+        const start = Date.now();
+        const streamFn: StreamFn = (model) => {
+          attempts.push(Date.now() - start);
+          const stream = createAssistantMessageEventStream();
+          const error = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "429 Too Many Requests. Retry-After: 120",
+          );
+          stream.push({ type: "error", reason: "error", error });
+          return stream;
+        };
+        const review = piHarness({
+          streamFn,
+          maxTurnRetries: 2,
+          timeoutMs: 300_000,
+          retryBaseDelayMs: 0,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            model: primary,
+          }),
+        );
+        const outcome = review.then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error }),
+        );
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(await outcome).toMatchObject({
+          error: { kind: "rate-limit" },
+        });
+        expect(attempts).toEqual([0]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
 
     it("supports custom contextWindow and maxTokens overrides in whipConfig", () => {
       const customWhip: WhipConfig = {

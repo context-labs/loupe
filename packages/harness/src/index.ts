@@ -1001,6 +1001,7 @@ export function runWhipStreaming(
     let sawUsage = false;
     let sawStandaloneUsage = false;
     let sawStandaloneTokenUsage = false;
+    let sawStandaloneCostUsage = false;
     let toolCalls = 0;
     let sawDone = false;
     let stderr = "";
@@ -1047,30 +1048,49 @@ export function runWhipStreaming(
           : undefined;
       for (const t of whipEventToTrace(event, secrets, elapsedMs)) {
         if (t.type === "usage") {
-          // The done payload summarizes standalone token/cost reports when both exist.
-          if (type === "done" && sawStandaloneTokenUsage) continue;
-          if (type === "usage") {
-            sawStandaloneUsage = true;
-            if (
-              t.totalTokens > 0 ||
-              t.inputTokens > 0 ||
-              t.outputTokens > 0 ||
-              t.cacheReadTokens > 0 ||
-              t.cacheWriteTokens > 0 ||
-              (t.reasoningTokens ?? 0) > 0 ||
-              (t.costUsd ?? 0) > 0
-            ) {
-              sawStandaloneTokenUsage = true;
+          const hasTokens =
+            t.totalTokens > 0 ||
+            t.inputTokens > 0 ||
+            t.outputTokens > 0 ||
+            t.cacheReadTokens > 0 ||
+            t.cacheWriteTokens > 0 ||
+            (t.reasoningTokens ?? 0) > 0;
+          const hasCost = (t.costUsd ?? 0) > 0;
+          let effective = t;
+          if (type === "done") {
+            // The done payload summarizes standalone reports; keep only components not already reported.
+            if (sawStandaloneTokenUsage && sawStandaloneCostUsage) continue;
+            if (sawStandaloneTokenUsage) {
+              if (!hasCost) continue;
+              effective = {
+                ...t,
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                reasoningTokens: undefined,
+                totalTokens: 0,
+              };
+            } else if (sawStandaloneCostUsage) {
+              if (!hasTokens) continue;
+              effective = { ...t, costUsd: undefined };
             }
+          } else if (type === "usage") {
+            sawStandaloneUsage = true;
+            if (hasTokens) sawStandaloneTokenUsage = true;
+            if (hasCost) sawStandaloneCostUsage = true;
           }
           sawUsage = true;
-          usageTotals.inputTokens += t.inputTokens;
-          usageTotals.outputTokens += t.outputTokens;
-          usageTotals.cacheReadTokens += t.cacheReadTokens;
-          usageTotals.cacheWriteTokens += t.cacheWriteTokens;
-          usageTotals.reasoningTokens += t.reasoningTokens ?? 0;
-          usageTotals.totalTokens += t.totalTokens;
-          usageTotals.costUsd += t.costUsd ?? 0;
+          usageTotals.inputTokens += effective.inputTokens;
+          usageTotals.outputTokens += effective.outputTokens;
+          usageTotals.cacheReadTokens += effective.cacheReadTokens;
+          usageTotals.cacheWriteTokens += effective.cacheWriteTokens;
+          usageTotals.reasoningTokens += effective.reasoningTokens ?? 0;
+          usageTotals.totalTokens += effective.totalTokens;
+          usageTotals.costUsd += effective.costUsd ?? 0;
+          emit(effective);
+          if (settled) return;
+          continue;
         }
         emit(t);
         if (settled) return;
@@ -1079,13 +1099,15 @@ export function runWhipStreaming(
         case "reasoning":
           if (typeof event["delta"] === "string") {
             thinking += event["delta"].length;
-            turnThinkingChars += event["delta"].length;
-            if (turnThinkingChars > maxTurnThinkingChars) {
-              stop(
-                `whip turn thinking exceeded ${maxTurnThinkingChars} characters`,
-                "timeout",
-              );
-              break;
+            if (!sawDone) {
+              turnThinkingChars += event["delta"].length;
+              if (turnThinkingChars > maxTurnThinkingChars) {
+                stop(
+                  `whip turn thinking exceeded ${maxTurnThinkingChars} characters`,
+                  "timeout",
+                );
+                break;
+              }
             }
           }
           if (
