@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -130,6 +131,30 @@ describe("resolveWithin", () => {
     symlinkSync(join(alias, "new.json"), join(realRoot, "dang"));
 
     expect(resolveWithin(alias, "dang")).toBe(join(alias, "dang"));
+  });
+
+  it("accepts canonical absolute paths inside a symlinked root while rejecting escapes", () => {
+    const parent = makeTempDir("loupe-paths-canonical-");
+    const realRoot = join(parent, "realRoot");
+    const sub = join(realRoot, "pkg");
+    const outside = join(parent, "outside");
+    const alias = join(parent, "alias");
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(realRoot, alias);
+    symlinkSync(outside, join(realRoot, "escape-link"));
+
+    expect(resolveWithin(alias, realRoot)).toBe(realpathSync(realRoot));
+    expect(resolveWithin(alias, sub)).toBe(realpathSync(sub));
+    expect(() => resolveWithin(alias, outside)).toThrow(
+      /escapes the workspace root/,
+    );
+    expect(() =>
+      resolveWithin(alias, join(realRoot, "escape-link", "secret.txt")),
+    ).toThrow(/escapes the workspace root/);
+    expect(() => resolveWithin(alias, "../realRoot/pkg")).toThrow(
+      /escapes the workspace root/,
+    );
   });
 
   it.skipIf(sep !== "/")(

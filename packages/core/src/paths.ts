@@ -81,17 +81,34 @@ export function resolveWithin(root: string, relPath: string): string {
   }
   const base = resolve(root);
   const abs = resolve(base, relPath);
-  if (!isWithin(base, abs)) {
-    throw new Error(`Path "${relPath}" escapes the workspace root`);
-  }
   if (!existsSync(base)) {
+    if (!isWithin(base, abs)) {
+      throw new Error(`Path "${relPath}" escapes the workspace root`);
+    }
     return abs;
   }
   const realBase = realpathSync(base);
-  const relFromBase = relative(base, abs);
-  const canonicalTarget = resolveCanonicalPath(realBase, relFromBase, relPath);
-  if (!isWithin(realBase, canonicalTarget)) {
-    throw new Error(`Path "${relPath}" escapes the workspace root`);
+  if (isWithin(base, abs)) {
+    const relFromBase = relative(base, abs);
+    const canonicalTarget = resolveCanonicalPath(
+      realBase,
+      relFromBase,
+      relPath,
+    );
+    if (!isWithin(realBase, canonicalTarget)) {
+      throw new Error(`Path "${relPath}" escapes the workspace root`);
+    }
+    return abs;
   }
-  return abs;
+  if (isAbsolute(relPath)) {
+    const canonicalTarget = resolveCanonicalPath(
+      parse(relPath).root,
+      relPath,
+      relPath,
+    );
+    if (isWithin(realBase, canonicalTarget)) {
+      return canonicalTarget;
+    }
+  }
+  throw new Error(`Path "${relPath}" escapes the workspace root`);
 }

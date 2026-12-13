@@ -817,4 +817,55 @@ describe("MCP workdir, config, and WhipGuard boundary", () => {
     ).toEqual(["c.example.com"]);
     expect(resolveMcpAllowedProviderHosts(undefined, {})).toEqual([]);
   });
+
+  it("accepts canonical absolute workdir arguments when rootDir is accessed via symlink", async () => {
+    const parent = makeTempDir("loupe-sec-symlink-root-");
+    const realRoot = join(parent, "real-repo");
+    const pkgDir = join(realRoot, "packages", "app");
+    const aliasRoot = join(parent, "alias-repo");
+    mkdirSync(pkgDir, { recursive: true });
+    symlinkSync(realRoot, aliasRoot);
+    writeFileSync(
+      join(pkgDir, ".loupe.json"),
+      JSON.stringify({ reviewers: [{ name: "code", prompt: "review" }] }),
+      "utf8",
+    );
+
+    const collectLocalDiff = vi.fn().mockReturnValue(makeFakeDiff());
+    const resolveHarness = vi.fn().mockResolvedValue({
+      harness: makeFakeHarness(),
+      harnessEnv: {},
+    });
+    const runLocalReview = vi.fn().mockResolvedValue(makeCleanReviewResult());
+    const collectChurnHotspots = vi.fn().mockResolvedValue([]);
+
+    const client = await connectClient({
+      rootDir: aliasRoot,
+      collectLocalDiff,
+      resolveHarness,
+      runLocalReview,
+      collectChurnHotspots,
+    });
+
+    const reviewRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir: pkgDir, config: ".loupe.json" },
+    });
+    expect(reviewRes.isError).toBe(false);
+    expect(runLocalReview).toHaveBeenCalledTimes(1);
+
+    const autoConfigRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir: pkgDir },
+    });
+    expect(autoConfigRes.isError).toBe(false);
+    expect(runLocalReview).toHaveBeenCalledTimes(2);
+
+    const hotspotsRes = await client.callTool({
+      name: "loupe_hotspots",
+      arguments: { workdir: pkgDir, files: ["src/a.ts"] },
+    });
+    expect(hotspotsRes.isError).toBe(false);
+    expect(collectChurnHotspots).toHaveBeenCalledTimes(1);
+  });
 });
