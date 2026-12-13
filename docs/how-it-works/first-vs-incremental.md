@@ -11,10 +11,10 @@ flowchart TD
     F -->|"@loupe review or full: true"| FULL
     F -->|no| R[Find newest summary comment by me with loupe:summary:reviewer marker]
     R -->|lookup failed| UNK[Full run, clean up nothing, scope = unknown]
-    R -->|"newest has loupe:baseline-reset:reviewer"| FULL
+    R -->|"newest has loupe:baseline-reset:reviewer or sha-less degraded=1"| FULL
     R -->|none| R2[Fallback: newest review body by me with loupe:reviewer marker]
     R2 -->|none| FULL[Full run]
-    R -->|sha found| C{"sha equals head?"}
+    R -->|complete baseline sha found| C{"sha equals head?"}
     R2 -->|sha found| C
     C -->|yes| FULL
     C -->|no| CMP[repos.compareCommits sha..head]
@@ -26,6 +26,8 @@ flowchart TD
 The "sha equals head" case happens on `reopened` or `ready_for_review` with no new commits, and on a manual re-run. Treating it as a full run means the review is recomputed and replaced, not skipped.
 
 `getLastReviewed` walks this reviewer's summary comments newest first. If it reaches a `<!-- loupe:baseline-reset:<reviewer> -->` marker (written when the reviewer's `whenChanged` trigger stopped matching and its scope was cleared) before any `sha=` marker, it stops immediately with no baseline, without falling back to older summaries or review-body markers, so the next triggered run executes a full review of every in-scope file.
+
+Degraded runs (such as a failed ensemble leg, fallback leg, failed verifier, or history lookup failure) never advance the incremental baseline SHA. They stamp `<!-- loupe:summary:<reviewer> [sha=<priorCompleteSha> ]degraded=1 attemptedSha=<headSha> -->` (preserving the prior complete `sha=<priorCompleteSha>` when one exists, or omitting `sha=` on a degraded first run) while still rendering the attempted `<headSha>` commit link and degraded badge visibly in the summary UI. When `getLastReviewed` encounters a degraded summary marker, it stops history traversal and returns only the preserved `sha=<priorCompleteSha>` (or no baseline if none was recorded, without falling back to older summaries or review-body markers), so the next push reassesses uncovered files instead of skipping them.
 
 ## Example: first run, then a push
 
@@ -57,7 +59,7 @@ Instead of blindly resolving every prior thread and reposting duplicates on incr
 
 ## History lookup failed
 
-If reading the markers fails, or comparing commits fails / hits GitHub's 300-file cap and local `git diff --name-only` cannot resolve both commits (for example, no checkout or a GC'd force-pushed commit), loupe cannot tell what its prior comments covered. It reviews every in-scope file, posts normally with the new SHA, and cleans up nothing. The summary's run details say `scope: unknown` and the stat line shows `⚠️ degraded run`. When a local git checkout is present, loupe falls back to shallowly fetching any missing commit and running `git diff --name-only --no-renames -z <prior> <head>`, keeping incremental runs working even after merging a busy base branch pushes GitHub's compare endpoint past 300 files.
+If reading the markers fails, or comparing commits fails / hits GitHub's 300-file cap and local `git diff --name-only` cannot resolve both commits (for example, no checkout or a GC'd force-pushed commit), loupe cannot tell what its prior comments covered. It reviews every in-scope file, cleans up nothing, and marks the run degraded (`scope: unknown` in `Run details` and `⚠️ degraded run` in the stat line). Because the run is degraded, the summary marker records `degraded=1 attemptedSha=<headSha>` and preserves the prior complete baseline `sha=` when known (or omits `sha=` when none exists) rather than advancing `sha=` to `<headSha>`, while still rendering `<headSha>` visibly in the summary footer so the next push reassesses cleanly. When a local git checkout is present, loupe falls back to shallowly fetching any missing commit and running `git diff --name-only --no-renames -z <prior> <head>`, keeping incremental runs working even after merging a busy base branch pushes GitHub's compare endpoint past 300 files.
 
 ## Consequences worth knowing
 

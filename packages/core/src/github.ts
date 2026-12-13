@@ -390,15 +390,18 @@ export async function getLastReviewed(
       ? [...prefetchedHistory.issueComments]
       : await listIssueComments(octokit, ref);
     const reset = makeBaselineResetMarker(reviewerName);
+    const summaryPrefix = summaryMarkerPrefix(reviewerName);
     for (const comment of orderSummaryCommentsByRecency(comments, self)) {
       // A baseline reset (unmatched `whenChanged` trigger) means "no reviewed
       // baseline": stop here rather than fall back to an older marker.
       if (hasMarkerLine(comment.body, reset)) return { unknown: false };
-      const sha = shaFromMarker(
-        comment.body,
-        summaryMarkerPrefix(reviewerName),
-      );
-      if (sha) return { unknown: false, sha };
+      const parsed = parseLastMarker(comment.body, summaryPrefix);
+      if (parsed.found) {
+        if (parsed.sha) return { unknown: false, sha: parsed.sha };
+        // A sha-less degraded summary marker means no complete baseline exists:
+        // stop here rather than fall back to older summaries or review bodies.
+        if (parsed.degraded) return { unknown: false };
+      }
     }
 
     let reviews: readonly {
@@ -421,8 +424,11 @@ export async function getLastReviewed(
     }
     for (const review of [...reviews].reverse()) {
       if (review.user?.login !== self) continue;
-      const sha = shaFromMarker(review.body, markerPrefix(reviewerName));
-      if (sha) return { unknown: false, sha };
+      const parsed = parseLastMarker(review.body, markerPrefix(reviewerName));
+      if (parsed.found) {
+        if (parsed.sha) return { unknown: false, sha: parsed.sha };
+        if (parsed.degraded) return { unknown: false };
+      }
     }
   } catch (err) {
     return {
@@ -946,6 +952,23 @@ export function makeSummaryMarker(
   return `${summaryMarkerPrefix(reviewerName)}sha=${sha} -->`;
 }
 /**
+ * Build the per-reviewer summary marker for a degraded run. Keeps the prior
+ * complete baseline `sha=` when known, or omits `sha=` on a degraded first
+ * run, while recording `degraded=1 attemptedSha=<headSha>` so `getLastReviewed`
+ * never advances the incremental baseline past a degraded review.
+ */
+export function makeDegradedSummaryMarker(
+  reviewerName: string | undefined,
+  attemptedSha: string,
+  priorBaselineSha?: string,
+): string {
+  const baseline =
+    priorBaselineSha && GIT_FULL_SHA_RE.test(priorBaselineSha)
+      ? `sha=${priorBaselineSha} `
+      : "";
+  return `${summaryMarkerPrefix(reviewerName)}${baseline}degraded=1 attemptedSha=${attemptedSha} -->`;
+}
+/**
  * Per-reviewer summary marker WITHOUT a `sha=` baseline: identifies a
  * standalone summary as this reviewer's while its delta baseline is reset
  * (always paired with {@link makeBaselineResetMarker}).
@@ -953,18 +976,60 @@ export function makeSummaryMarker(
 function makeShalessSummaryMarker(reviewerName: string | undefined): string {
   return `${summaryMarkerPrefix(reviewerName)}-->`;
 }
-function shaFromMarker(
+type ParsedMarker =
+  | { readonly found: false }
+  | {
+      readonly found: true;
+      readonly sha?: string;
+      readonly degraded: boolean;
+    };
+
+function parseLastMarker(
   body: string | null | undefined,
   prefix: string,
-): string | undefined {
-  if (!body) return undefined;
+): ParsedMarker {
+  if (!body) return { found: false };
   // A comment body can carry attacker text that quotes our marker prefix (e.g.
   // laundered into a finding), so take the LAST occurrence and require a full
   // 40-char SHA. Loupe appends its authentic marker last. An abbreviation
   // would let a forged early marker win a positional parse and suppress reviews.
   const start = body.lastIndexOf(prefix);
-  if (start < 0) return undefined;
-  return /sha=([0-9a-f]{40})\s*-->/.exec(body.slice(start))?.[1];
+  if (start < 0) return { found: false };
+  const contentStart = start + prefix.length;
+  const end = body.indexOf("-->", contentStart);
+  if (end < 0) return { found: false };
+  const attrs = body.slice(contentStart, end).trim();
+  const isDegradedMarker = /(?:^|\s)degraded=1(?:\s|$)/.test(attrs);
+  const hasAttemptedSha = /(?:^|\s)attemptedSha=[0-9a-f]{7,40}(?:\s|$)/.test(
+    attrs,
+  );
+  // Require a standalone marker line before treating a sha-less degraded marker
+  // as authoritative, so an inline quote in prose cannot suppress fallback.
+  const lineStart = start === 0 ? 0 : body.lastIndexOf("\n", start - 1) + 1;
+  const nextNewline = body.indexOf("\n", end + 3);
+  const lineEnd = nextNewline < 0 ? body.length : nextNewline;
+  const isStandaloneLine =
+    body.slice(lineStart, start).trim() === "" &&
+    body.slice(end + 3, lineEnd).trim() === "";
+  // A degraded marker without an explicit attemptedSha does not distinguish a
+  // preserved complete baseline from the degraded head, so never trust its sha.
+  const sha =
+    isDegradedMarker && !hasAttemptedSha
+      ? undefined
+      : /(?:^|\s)sha=([0-9a-f]{40})(?:\s|$)/.exec(attrs)?.[1];
+  return {
+    found: true,
+    ...(sha ? { sha } : {}),
+    degraded: isDegradedMarker && isStandaloneLine,
+  };
+}
+
+function shaFromMarker(
+  body: string | null | undefined,
+  prefix: string,
+): string | undefined {
+  const parsed = parseLastMarker(body, prefix);
+  return parsed.found ? parsed.sha : undefined;
 }
 
 /** First line of every combined summary Loupe has ever written. */
@@ -1039,8 +1104,12 @@ function parseTrustedStandaloneFooter(
   const prefix = summaryMarkerPrefix(reviewerName);
   if (!last.startsWith(prefix)) return undefined;
   const rest = last.slice(prefix.length);
-  const sha = /^sha=([0-9a-f]{40}) -->$/.exec(rest)?.[1];
-  if (!sha) {
+  const markerMatch =
+    /^(?:sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->$/.exec(
+      rest,
+    );
+  const sha = markerMatch?.[1];
+  if (!markerMatch) {
     const shalessReset =
       rest === "-->" &&
       lines.some((l) => l.trim() === makeBaselineResetMarker(reviewerName));
@@ -1062,7 +1131,7 @@ function parseAnyTrustedStandaloneSummary(
   if (!body) return undefined;
   const lines = summaryLines(body);
   const reviewer =
-    /^<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})? -->$/.exec(
+    /^<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->$/.exec(
       lines[lines.length - 1] ?? "",
     )?.[1];
   if (!reviewer || reviewer === "combined" || reviewer === "stale") {
@@ -1967,6 +2036,64 @@ export async function resolveReviewThread(
   await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
 }
 
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_ABORTED",
+  "ABORT_ERR",
+]);
+
+/**
+ * True when a `pulls.createReview` error is a transient/ambiguous 5xx or
+ * network/timeout failure where GitHub may have persisted the review before
+ * returning an error. Never matches 4xx validation or permission errors.
+ */
+function isTransientCreateReviewError(err: unknown): boolean {
+  const obj = err as {
+    readonly status?: unknown;
+    readonly code?: unknown;
+    readonly name?: unknown;
+    readonly cause?: { readonly code?: unknown; readonly name?: unknown };
+  } | null;
+  if (typeof obj?.status === "number") {
+    return obj.status >= 500 && obj.status <= 599;
+  }
+  const code =
+    typeof obj?.code === "string"
+      ? obj.code
+      : typeof obj?.cause?.code === "string"
+        ? obj.cause.code
+        : undefined;
+  if (code && TRANSIENT_NETWORK_CODES.has(code)) return true;
+  const name =
+    typeof obj?.name === "string"
+      ? obj.name
+      : typeof obj?.cause?.name === "string"
+        ? obj.cause.name
+        : undefined;
+  if (name === "AbortError" || name === "TimeoutError") return true;
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : typeof (err as { readonly message?: unknown } | null)?.message ===
+            "string"
+          ? (err as { readonly message: string }).message
+          : "";
+  return /timeout|timed out|socket hang up|econnreset|epipe|etimedout|network|fetch failed|premature close|aborted/i.test(
+    message,
+  );
+}
+
 /**
  * Submit a body-only `REQUEST_CHANGES` review for `headSha` (used when an
  * in-place severity upgrade raises a finding to `blocker`, since editing a
@@ -1991,27 +2118,143 @@ export async function submitRequestChangesReview(
       ? body
       : `${trimmed}\n\n${makeReviewMarker(undefined, headSha)}`
     : makeReviewMarker(undefined, headSha);
-  try {
-    const created = await octokit.pulls.createReview({
-      ...ref,
-      commit_id: headSha,
-      body: stampedBody,
-      event: "REQUEST_CHANGES",
-      comments: [],
-    });
-    const reviewId = (created as { data?: { id?: unknown } } | undefined)?.data
-      ?.id;
-    if (typeof reviewId === "number") {
-      onReviewCreated?.(reviewId);
+
+  const findLandedRequestChanges = async (): Promise<
+    | { readonly found: true; readonly reviewId?: number }
+    | { readonly found: false }
+  > => {
+    if (
+      typeof octokit.paginate !== "function" ||
+      typeof octokit.pulls?.listReviews !== "function"
+    ) {
+      throw new Error("Cannot reconcile createReview: listReviews unavailable");
     }
-    return true;
-  } catch (err) {
-    if (!isOwnPullRequestRejection(err)) throw err;
-    logger.warn(
-      "cannot request changes on own pull request; blocker upgrade stays visible in the comment",
+    const self = await getSelfLogin(octokit);
+    if (!isBotLogin(self)) {
+      throw new Error(
+        "Cannot reconcile createReview for a non-bot actor without unforgeable provenance",
+      );
+    }
+    const { items: reviews, truncated: reviewsTruncated } =
+      await paginateWithTruncation<ListedPullReview>(
+        octokit,
+        octokit.pulls.listReviews,
+        { ...ref, per_page: 100 },
+      );
+    if (reviewsTruncated) {
+      throw new Error(
+        "Cannot reconcile createReview: listReviews pagination truncated",
+      );
+    }
+    const matching = reviews.filter(
+      (r) =>
+        isSameActor(r.user?.login, self) &&
+        r.commit_id === headSha &&
+        r.state === "CHANGES_REQUESTED",
     );
-    return false;
+    const normalizedStamped = stampedBody.trim();
+    const isBlockerUpgrade = normalizedStamped.includes(
+      BLOCKER_UPGRADE_REVIEW_MARKER,
+    );
+    const requestedMarker = parseLoupeReviewMarker(normalizedStamped);
+    const exact = matching.find(
+      (r) => typeof r.body === "string" && r.body.trim() === normalizedStamped,
+    );
+    const markedForHead =
+      requestedMarker !== undefined
+        ? matching.find((r) => {
+            if (
+              isBlockerUpgrade &&
+              !(
+                typeof r.body === "string" &&
+                r.body.includes(BLOCKER_UPGRADE_REVIEW_MARKER)
+              )
+            ) {
+              return false;
+            }
+            const parsed = parseLoupeReviewMarker(r.body);
+            return (
+              parsed?.sha === headSha &&
+              parsed.reviewer === requestedMarker.reviewer
+            );
+          })
+        : undefined;
+    const existing = exact ?? markedForHead;
+    if (!existing) return { found: false };
+    return {
+      found: true,
+      ...(typeof existing.id === "number" ? { reviewId: existing.id } : {}),
+    };
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const created = await octokit.pulls.createReview({
+        ...ref,
+        commit_id: headSha,
+        body: stampedBody,
+        event: "REQUEST_CHANGES",
+        comments: [],
+        // Review creation is not idempotent: disable Octokit automatic retries
+        // and reconcile against GitHub before deciding whether to retry.
+        request: { retries: 0 },
+      });
+      const reviewId = (created as { data?: { id?: unknown } } | undefined)
+        ?.data?.id;
+      if (typeof reviewId === "number") {
+        onReviewCreated?.(reviewId);
+      }
+      return true;
+    } catch (err) {
+      if (isOwnPullRequestRejection(err)) {
+        logger.warn(
+          "cannot request changes on own pull request; blocker upgrade stays visible in the comment",
+        );
+        return false;
+      }
+      if (!isTransientCreateReviewError(err)) throw err;
+      let reconciled: { readonly found: boolean; readonly reviewId?: number };
+      try {
+        reconciled = await findLandedRequestChanges();
+      } catch (reconcileErr) {
+        logger.warn(
+          "Could not reconcile ambiguous REQUEST_CHANGES createReview failure; not retrying to avoid duplicates",
+          {
+            error: err instanceof Error ? err.message : String(err),
+            reconcileError:
+              reconcileErr instanceof Error
+                ? reconcileErr.message
+                : String(reconcileErr),
+          },
+        );
+        throw err;
+      }
+      if (reconciled.found) {
+        logger.warn(
+          "REQUEST_CHANGES createReview failed ambiguously, but reconciliation confirmed it already landed",
+          {
+            headSha: headSha.slice(0, 7),
+            ...(reconciled.reviewId !== undefined
+              ? { reviewId: reconciled.reviewId }
+              : {}),
+          },
+        );
+        if (reconciled.reviewId !== undefined) {
+          onReviewCreated?.(reconciled.reviewId);
+        }
+        return true;
+      }
+      if (attempt === 1) throw err;
+      logger.warn(
+        "REQUEST_CHANGES createReview failed transiently before persistence; retrying once",
+        {
+          headSha: headSha.slice(0, 7),
+          error: err instanceof Error ? err.message : String(err),
+        },
+      );
+    }
   }
+  return false;
 }
 
 /**
@@ -5023,7 +5266,7 @@ function compactOversizedSections(body: string, maxChars: number): string {
   const minimalSections = sections.map((sec) => {
     const summaryMarkers = [
       ...sec.content.matchAll(
-        /<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->|<!-- loupe:baseline-reset:[^\s]+ -->/g,
+        /<!-- loupe:summary:[^\s]+ (?:sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->|<!-- loupe:baseline-reset:[^\s]+ -->/g,
       ),
     ].map((m) => m[0]);
     const compactRows = [
@@ -5044,7 +5287,7 @@ function compactOversizedSections(body: string, maxChars: number): string {
     ...new Set(
       [
         ...result.matchAll(
-          /<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->|<!-- loupe:baseline-reset:[^\s]+ -->/g,
+          /<!-- loupe:summary:[^\s]+ (?:sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->|<!-- loupe:baseline-reset:[^\s]+ -->/g,
         ),
       ].map((m) => m[0]),
     ),
@@ -5919,7 +6162,7 @@ function priorReviewerSection(
     candidates.length > 0 ? Math.min(...candidates) : priorBody.length;
   const section = priorBody.slice(start, end).trim();
   const marker = new RegExp(
-    `<!-- loupe:summary:${escaped} sha=[0-9a-f]{7,40} -->`,
+    `<!-- loupe:summary:${escaped} (?:sha=[0-9a-f]{7,40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->`,
   ).exec(section);
   return marker ? section : undefined;
 }
@@ -6164,11 +6407,13 @@ export async function upsertCombinedSummary(
     ref,
   );
   // A reviewer whose section resets its baseline counts as present: never
-  // retain an older `sha=` marker for it.
+  // retain an older `sha=` marker for it. A degraded section without a `sha=`
+  // baseline is intentionally omitted from `currentReviewers` so any prior
+  // complete `sha=` baseline is carried forward in the trailer.
   const currentReviewers = new Set(
     [
       ...mergedBody.matchAll(
-        /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->|<!-- loupe:baseline-reset:([^\s]+) -->/g,
+        /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|<!-- loupe:baseline-reset:([^\s]+) -->/g,
       ),
     ].map((match) => match[1] ?? match[2]),
   );
@@ -6186,19 +6431,27 @@ export async function upsertCombinedSummary(
     (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
   );
   for (const comment of [...staleSelfComments, ...activeSelfComments]) {
+    for (const resetMatch of comment.body?.matchAll(
+      /<!-- loupe:baseline-reset:([^\s]+) -->/g,
+    ) ?? []) {
+      const resetReviewer = resetMatch[1];
+      if (resetReviewer) latestRetainedByReviewer.delete(resetReviewer);
+    }
     for (const match of comment.body?.matchAll(
-      /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40} -->/g,
+      /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
     ) ?? []) {
       const reviewer = match[1];
+      const sha = match[2];
       if (
         !reviewer ||
+        !sha ||
         reviewer === "combined" ||
         reviewer === "stale" ||
         currentReviewers.has(reviewer)
       ) {
         continue;
       }
-      latestRetainedByReviewer.set(reviewer, match[0]);
+      latestRetainedByReviewer.set(reviewer, makeSummaryMarker(reviewer, sha));
     }
   }
 
@@ -6209,7 +6462,7 @@ export async function upsertCombinedSummary(
     ) {
       return false;
     }
-    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})? -->\s*$/.test(
+    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->\s*$/.test(
       commentBody.trim(),
     );
   };
@@ -6565,7 +6818,6 @@ export async function postReview(
     : "Loupe review";
   const tag = makeMarker(opts.reviewerName, opts.headSha);
   const reviewTag = makeReviewMarker(opts.reviewerName, opts.headSha);
-  const summaryTag = makeSummaryMarker(opts.reviewerName, opts.headSha);
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
   const scope = scopeLabel(opts.fileCount);
 
@@ -6811,9 +7063,252 @@ export async function postReview(
     let ownPrRejected = false;
     let partialFailureError: unknown;
 
+    const recordReviewId = (id: number, isRequestChanges: boolean): void => {
+      if (!createdReviewIds.includes(id)) {
+        createdReviewIds.push(id);
+      }
+      if (isRequestChanges && !createdRequestChangesReviewIds.includes(id)) {
+        createdRequestChangesReviewIds.push(id);
+      }
+    };
+
+    const reconcileTransientCreateReview = async (
+      batch: readonly (typeof submitted)[number][],
+      wantChanges: boolean,
+    ): Promise<readonly (typeof submitted)[number][]> => {
+      if (
+        typeof octokit.paginate !== "function" ||
+        typeof octokit.pulls?.listReviews !== "function"
+      ) {
+        throw new Error(
+          "Cannot reconcile createReview: listReviews pagination unavailable",
+        );
+      }
+      const self = await getSelfLogin(octokit);
+      if (!isBotLogin(self)) {
+        throw new Error(
+          "Cannot reconcile createReview for a non-bot actor without unforgeable provenance",
+        );
+      }
+      const { items: allReviews, truncated: reviewsTruncated } =
+        await paginateWithTruncation<ListedPullReview>(
+          octokit,
+          octokit.pulls.listReviews,
+          { ...ref, per_page: 100 },
+        );
+      if (reviewsTruncated) {
+        throw new Error(
+          "Cannot reconcile createReview: listReviews pagination truncated",
+        );
+      }
+      const reviewCommitById = new Map<number, string>();
+      const botReviewsOnHead: ListedPullReview[] = [];
+      const botReviewById = new Map<number, ListedPullReview>();
+      for (const review of allReviews) {
+        if (
+          typeof review.id === "number" &&
+          typeof review.commit_id === "string"
+        ) {
+          reviewCommitById.set(review.id, review.commit_id);
+        }
+        if (
+          isSameActor(review.user?.login, self) &&
+          review.commit_id === opts.headSha
+        ) {
+          botReviewsOnHead.push(review);
+          if (typeof review.id === "number") {
+            botReviewById.set(review.id, review);
+          }
+        }
+      }
+
+      if (batch.length > 0) {
+        type ExistingReviewComment = {
+          readonly id?: number;
+          readonly user?: { readonly login?: string | null } | null;
+          readonly path?: string;
+          readonly body?: string | null;
+          readonly html_url?: string;
+          readonly pull_request_review_id?: number | null;
+          readonly in_reply_to_id?: number | null;
+          readonly commit_id?: string | null;
+          readonly original_commit_id?: string | null;
+        };
+        const hasListReviewComments =
+          typeof octokit.pulls?.listReviewComments === "function";
+        const hasListCommentsForReview =
+          typeof octokit.pulls?.listCommentsForReview === "function";
+        if (!hasListReviewComments && !hasListCommentsForReview) {
+          throw new Error(
+            "Cannot reconcile createReview: review comment listing unavailable",
+          );
+        }
+
+        const candidateComments: ExistingReviewComment[] = [];
+        const seenCommentKeys = new Set<string>();
+        const addCandidate = (
+          c: ExistingReviewComment,
+          fromHeadReview: boolean,
+        ): void => {
+          if (c.in_reply_to_id !== undefined && c.in_reply_to_id !== null) {
+            return;
+          }
+          if (
+            c.user?.login !== undefined &&
+            !isSameActor(c.user?.login, self)
+          ) {
+            return;
+          }
+          if (!fromHeadReview && !isSameActor(c.user?.login, self)) {
+            return;
+          }
+          const reviewId =
+            typeof c.pull_request_review_id === "number"
+              ? c.pull_request_review_id
+              : undefined;
+          if (
+            !fromHeadReview &&
+            reviewId !== undefined &&
+            reviewCommitById.has(reviewId) &&
+            reviewCommitById.get(reviewId) !== opts.headSha
+          ) {
+            return;
+          }
+          const belongsToHead =
+            fromHeadReview ||
+            (reviewId !== undefined && botReviewById.has(reviewId)) ||
+            c.commit_id === opts.headSha ||
+            c.original_commit_id === opts.headSha ||
+            (typeof c.body === "string" && c.body.includes(tag));
+          if (!belongsToHead) return;
+          const key =
+            typeof c.id === "number"
+              ? `id:${c.id}`
+              : typeof c.html_url === "string" && c.html_url.length > 0
+                ? c.html_url
+                : `${c.path ?? ""}\0${c.body ?? ""}`;
+          if (seenCommentKeys.has(key)) return;
+          seenCommentKeys.add(key);
+          candidateComments.push(c);
+        };
+
+        if (hasListReviewComments) {
+          const { items: prComments, truncated: commentsTruncated } =
+            await paginateWithTruncation<ExistingReviewComment>(
+              octokit,
+              octokit.pulls.listReviewComments,
+              { ...ref, per_page: 100 },
+            );
+          if (commentsTruncated) {
+            throw new Error(
+              "Cannot reconcile createReview: listReviewComments pagination truncated",
+            );
+          }
+          for (const c of prComments) addCandidate(c, false);
+        }
+        if (
+          hasListCommentsForReview &&
+          botReviewsOnHead.length > 0 &&
+          candidateComments.length === 0
+        ) {
+          for (const review of botReviewsOnHead) {
+            if (typeof review.id !== "number") continue;
+            const { items: revComments, truncated: reviewCommentsTruncated } =
+              await paginateWithTruncation<ExistingReviewComment>(
+                octokit,
+                octokit.pulls.listCommentsForReview,
+                { ...ref, review_id: review.id, per_page: 100 },
+              );
+            if (reviewCommentsTruncated) {
+              throw new Error(
+                "Cannot reconcile createReview: listCommentsForReview pagination truncated",
+              );
+            }
+            for (const c of revComments) {
+              addCandidate(
+                c.pull_request_review_id == null
+                  ? { ...c, pull_request_review_id: review.id }
+                  : c,
+                true,
+              );
+            }
+          }
+        }
+
+        const remaining = [...candidateComments];
+        const claimMatch = (
+          idx: number,
+          item: (typeof submitted)[number],
+        ): void => {
+          if (idx < 0) return;
+          const [matched] = remaining.splice(idx, 1);
+          if (!matched) return;
+          postedFindings.add(item.finding);
+          if (matched.html_url) inlineUrls.set(item.finding, matched.html_url);
+          if (typeof matched.id === "number") {
+            inlineCommentIds.set(item.finding, matched.id);
+          }
+          if (typeof matched.pull_request_review_id === "number") {
+            const rev = botReviewById.get(matched.pull_request_review_id);
+            const isReqChanges = rev?.state === "CHANGES_REQUESTED";
+            recordReviewId(matched.pull_request_review_id, isReqChanges);
+            if (isReqChanges) requestedChanges = true;
+          }
+        };
+
+        // Pass 1: exact hidden finding-id marker match in the comment footer.
+        for (const item of batch) {
+          if (postedFindings.has(item.finding)) continue;
+          const idx = remaining.findIndex(
+            (c) =>
+              c.path === item.finding.path &&
+              typeof c.body === "string" &&
+              c.body.slice(-240).includes(item.fid),
+          );
+          claimMatch(idx, item);
+        }
+        // Pass 2: exact body match fallback.
+        for (const item of batch) {
+          if (postedFindings.has(item.finding)) continue;
+          const idx = remaining.findIndex(
+            (c) =>
+              c.path === item.finding.path &&
+              typeof c.body === "string" &&
+              c.body.trim() === item.body.trim(),
+          );
+          claimMatch(idx, item);
+        }
+      }
+
+      if (wantChanges && !requestedChanges) {
+        const expectedReviewer = opts.reviewerName ?? "default";
+        const landedRequestChanges = botReviewsOnHead.find((r) => {
+          if (r.state !== "CHANGES_REQUESTED") return false;
+          if (typeof r.body === "string" && r.body.includes(reviewTag)) {
+            return true;
+          }
+          const parsed = parseLoupeReviewMarker(r.body);
+          return (
+            parsed !== undefined &&
+            parsed.reviewer === expectedReviewer &&
+            parsed.sha === opts.headSha
+          );
+        });
+        if (landedRequestChanges) {
+          requestedChanges = true;
+          if (typeof landedRequestChanges.id === "number") {
+            recordReviewId(landedRequestChanges.id, true);
+          }
+        }
+      }
+
+      return batch.filter((item) => !postedFindings.has(item.finding));
+    };
+
     const submitBatch = async (
       batch: readonly (typeof submitted)[number][],
       allowRequestChanges: boolean,
+      transientRetriesLeft = 1,
     ): Promise<void> => {
       const wantChanges =
         allowRequestChanges &&
@@ -6836,12 +7331,12 @@ export async function postReview(
         const created = await octokit.pulls.createReview({
           ...payload,
           event: wantChanges ? "REQUEST_CHANGES" : "COMMENT",
+          // Review creation is not idempotent: disable Octokit automatic retries
+          // so ambiguous 5xx/timeout errors reconcile before retrying missing items.
+          request: { retries: 0 },
         });
         if (typeof created?.data?.id === "number") {
-          createdReviewIds.push(created.data.id);
-          if (wantChanges) {
-            createdRequestChangesReviewIds.push(created.data.id);
-          }
+          recordReviewId(created.data.id, wantChanges);
         }
         for (const item of batch) {
           postedFindings.add(item.finding);
@@ -6860,9 +7355,57 @@ export async function postReview(
             "cannot request changes on own pull request; posting blocker findings as a COMMENT review",
           );
           if (batch.length > 0) {
-            await submitBatch(batch, false);
+            await submitBatch(batch, false, transientRetriesLeft);
           }
           return;
+        }
+        if (isTransientCreateReviewError(err)) {
+          let missing: readonly (typeof submitted)[number][];
+          try {
+            missing = await reconcileTransientCreateReview(batch, wantChanges);
+          } catch (reconcileErr) {
+            logger.warn(
+              "Could not reconcile ambiguous createReview failure; not retrying to avoid duplicate reviews",
+              {
+                error: err instanceof Error ? err.message : String(err),
+                reconcileError:
+                  reconcileErr instanceof Error
+                    ? reconcileErr.message
+                    : String(reconcileErr),
+              },
+            );
+            throw err;
+          }
+          const needsRetry =
+            missing.length > 0 || (wantChanges && !requestedChanges);
+          if (!needsRetry) {
+            logger.warn(
+              "GitHub createReview failed ambiguously, but reconciliation confirmed all findings already landed",
+              {
+                headSha: opts.headSha.slice(0, 7),
+                batchSize: batch.length,
+              },
+            );
+            return;
+          }
+          if (transientRetriesLeft > 0) {
+            logger.warn(
+              "GitHub createReview failed transiently; retrying only missing items after reconciliation",
+              {
+                headSha: opts.headSha.slice(0, 7),
+                missing: missing.length,
+                batchSize: batch.length,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
+            await submitBatch(
+              missing,
+              allowRequestChanges,
+              transientRetriesLeft - 1,
+            );
+            return;
+          }
+          throw err;
         }
         if (batch.length === 0 || !isCommentAnchor422(err)) {
           throw err;
@@ -7166,6 +7709,7 @@ export async function postReview(
         readonly body?: string | null;
       }
     | undefined;
+  let priorStandaloneSha: string | undefined;
   let carriedUnanchoredBlockers = 0;
   let standaloneStateMarker: string | undefined;
 
@@ -7194,6 +7738,7 @@ export async function postReview(
       priorBody,
       opts.reviewerName,
     );
+    priorStandaloneSha = trustedPriorFooter?.sha;
     const priorState = trustedPriorFooter?.state;
     const isDeltaRun =
       effectiveDiagnostics !== undefined &&
@@ -7230,6 +7775,23 @@ export async function postReview(
       ...(mergedReviewIds.length > 0 ? { reviewIds: mergedReviewIds } : {}),
     });
   }
+
+  // Never advance the incremental baseline past a degraded review: keep the
+  // prior complete reviewed SHA when known (or omit `sha=` on a degraded first
+  // run) while still rendering `opts.headSha` visibly in the summary UI.
+  const priorCompleteSha =
+    opts.priorSha && GIT_FULL_SHA_RE.test(opts.priorSha)
+      ? opts.priorSha
+      : priorStandaloneSha && GIT_FULL_SHA_RE.test(priorStandaloneSha)
+        ? priorStandaloneSha
+        : undefined;
+  const summaryTag = degraded
+    ? makeDegradedSummaryMarker(
+        opts.reviewerName,
+        opts.headSha,
+        priorCompleteSha,
+      )
+    : makeSummaryMarker(opts.reviewerName, opts.headSha);
 
   const summaryBody = renderReviewBody({
     ref,
@@ -7838,6 +8400,7 @@ function checkStandaloneSummaryBlocking(
 type ListedPullReview = {
   readonly id?: number;
   readonly state?: string;
+  readonly commit_id?: string | null;
   readonly body?: string | null;
   readonly user?: { readonly login?: string | null } | null;
 };
@@ -8346,7 +8909,7 @@ export async function dismissStaleLoupeRequestChanges(
         typeof c.body === "string" &&
         !c.body.includes(COMBINED_SUMMARY_MARKER) &&
         !c.body.includes("<!-- loupe:summary:stale -->") &&
-        /<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})? -->/.test(
+        /<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/.test(
           c.body,
         ),
     );
