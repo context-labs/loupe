@@ -16,6 +16,7 @@ import {
   NOTE_SIMILARITY_THRESHOLD,
   planStreamingDedup,
   resolveEnsembleVoterIds,
+  selectEnsembleSummary,
   splitModelVoterSuffix,
   type PublishedFindingRecord,
 } from "../src/ensemble";
@@ -939,5 +940,191 @@ describe("planStreamingDedup consensus and provenance merging", () => {
     expect(sim).toBeGreaterThanOrEqual(NOTE_SIMILARITY_THRESHOLD);
     expect(sim).toBeLessThan(0.25);
     expect(dedupeNotes([[noteA], [noteB]])).toHaveLength(1);
+  });
+});
+
+describe("selectEnsembleSummary", () => {
+  const warningFromLegB: Finding = {
+    path: "src/metrics.ts",
+    line: 42,
+    severity: "warning",
+    title: "Unauthenticated metrics endpoint blocks event loop",
+    body: "Synchronously reads up to 40 MB of JSONL on every request.",
+    model: "google/gemini-4-neon",
+    consensus: {
+      agreedModels: ["google/gemini-4-neon"],
+      panelModels: ["moonshotai/kimi-k3.1-pro", "google/gemini-4-neon"],
+      agreement: 1,
+      verifiedMinority: true,
+    },
+  };
+
+  it("picks the contributing leg summary when the first leg was clean and minority findings were promoted", () => {
+    const selected = selectEnsembleSummary(
+      [
+        {
+          voterId: "moonshotai/kimi-k3.1-pro",
+          model: "moonshotai/kimi-k3.1-pro",
+          summary: "No production defects found.",
+          findingCount: 0,
+          concernCount: 0,
+        },
+        {
+          voterId: "google/gemini-4-neon",
+          model: "google/gemini-4-neon",
+          summary:
+            "Two warnings found in metrics I/O and revival gating logic.",
+          findingCount: 2,
+          concernCount: 0,
+        },
+      ],
+      [warningFromLegB],
+      [],
+    );
+    expect(selected).toBe(
+      "Two warnings found in metrics I/O and revival gating logic.",
+    );
+  });
+
+  it("keeps the first leg summary when the first leg contributed to surviving findings", () => {
+    const consensusFinding: Finding = {
+      ...warningFromLegB,
+      consensus: {
+        agreedModels: ["moonshotai/kimi-k3.1-pro", "google/gemini-4-neon"],
+        panelModels: ["moonshotai/kimi-k3.1-pro", "google/gemini-4-neon"],
+        agreement: 2,
+      },
+    };
+    const selected = selectEnsembleSummary(
+      [
+        {
+          voterId: "moonshotai/kimi-k3.1-pro",
+          model: "moonshotai/kimi-k3.1-pro",
+          summary: "Primary leg summary describing the metrics warning.",
+          findingCount: 1,
+          concernCount: 0,
+        },
+        {
+          voterId: "google/gemini-4-neon",
+          model: "google/gemini-4-neon",
+          summary: "Secondary leg summary.",
+          findingCount: 1,
+          concernCount: 0,
+        },
+      ],
+      [consensusFinding],
+      [],
+    );
+    expect(selected).toBe(
+      "Primary leg summary describing the metrics warning.",
+    );
+  });
+
+  it("prefers higher-severity then higher-count contributing legs when the first leg did not contribute", () => {
+    const blockerFromC: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      body: "Auth bypass on empty header.",
+      model: "anthropic/claude-opus-4-6",
+      consensus: {
+        agreedModels: ["anthropic/claude-opus-4-6"],
+        panelModels: [
+          "moonshotai/kimi-k3.1-pro",
+          "google/gemini-4-neon",
+          "anthropic/claude-opus-4-6",
+        ],
+        agreement: 1,
+        verifiedMinority: true,
+      },
+    };
+    const selected = selectEnsembleSummary(
+      [
+        {
+          voterId: "moonshotai/kimi-k3.1-pro",
+          model: "moonshotai/kimi-k3.1-pro",
+          summary: "No issues found.",
+          findingCount: 0,
+          concernCount: 0,
+        },
+        {
+          voterId: "google/gemini-4-neon",
+          model: "google/gemini-4-neon",
+          summary: "Found two warnings.",
+          findingCount: 2,
+          concernCount: 0,
+        },
+        {
+          voterId: "anthropic/claude-opus-4-6",
+          model: "anthropic/claude-opus-4-6",
+          summary: "Found a blocker in auth verification.",
+          findingCount: 1,
+          concernCount: 0,
+        },
+      ],
+      [warningFromLegB, warningFromLegB, blockerFromC],
+      [],
+    );
+    expect(selected).toBe("Found a blocker in auth verification.");
+  });
+
+  it("picks a clean secondary leg summary when the final verdict is clean and the first leg had dropped findings", () => {
+    const selected = selectEnsembleSummary(
+      [
+        {
+          voterId: "moonshotai/kimi-k3.1-pro",
+          model: "moonshotai/kimi-k3.1-pro",
+          summary: "Found one minor nit in helper naming.",
+          findingCount: 1,
+          concernCount: 0,
+        },
+        {
+          voterId: "google/gemini-4-neon",
+          model: "google/gemini-4-neon",
+          summary: "No production defects found.",
+          findingCount: 0,
+          concernCount: 0,
+        },
+      ],
+      [],
+      [],
+    );
+    expect(selected).toBe("No production defects found.");
+  });
+
+  it("attributes strictly to the matching voter id on mixed-harness panels with the same model", () => {
+    const findingFromPi: Finding = {
+      path: "src/api.ts",
+      line: 12,
+      severity: "warning",
+      body: "Missing retry backoff.",
+      consensus: {
+        agreedModels: ["openai/gpt-5.4@pi"],
+        panelModels: ["openai/gpt-5.4@whip", "openai/gpt-5.4@pi"],
+        agreement: 1,
+        verifiedMinority: true,
+      },
+    };
+    const selected = selectEnsembleSummary(
+      [
+        {
+          voterId: "openai/gpt-5.4@whip",
+          model: "openai/gpt-5.4",
+          summary: "No issues found.",
+          findingCount: 0,
+          concernCount: 0,
+        },
+        {
+          voterId: "openai/gpt-5.4@pi",
+          model: "openai/gpt-5.4",
+          summary: "Retry loop lacks backoff under throttling.",
+          findingCount: 1,
+          concernCount: 0,
+        },
+      ],
+      [findingFromPi],
+      [],
+    );
+    expect(selected).toBe("Retry loop lacks backoff under throttling.");
   });
 });

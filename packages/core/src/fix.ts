@@ -152,6 +152,13 @@ function runVerifyInWorktree(
     child.stdout.on("data", append);
     child.stderr.on("data", append);
 
+    const finish = (result: VerifyRunResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(result);
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
       killProcessTree(child, "SIGTERM", detached);
@@ -159,15 +166,17 @@ function runVerifyInWorktree(
         () => killProcessTree(child, "SIGKILL", detached),
         2_000,
       ).unref();
+      // Settle immediately rather than waiting for `close`: killProcessTree
+      // unrefs `child` and destroys stdio, which would otherwise drain the
+      // event loop and exit 0 when this command is the sole active handle.
+      finish({
+        passed: false,
+        exitCode: null,
+        timedOut: true,
+        output: output.trim(),
+      });
     }, timeoutMs);
     timer.unref();
-
-    const finish = (result: VerifyRunResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(result);
-    };
 
     child.on("error", (err) => {
       finish({

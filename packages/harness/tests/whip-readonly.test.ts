@@ -863,4 +863,72 @@ process.stdin.on("end", () => {
     expect(existsSync(join(repo, "rogue-untracked.txt"))).toBe(true);
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it("does not silently exit 0 in a standalone process when whip hits the turn thinking limit as the sole active handle", () => {
+    const repo = makeTempDir("loupe-whip-e2e-think-repo-");
+    const binDir = makeTempDir("loupe-whip-e2e-think-bin-");
+    initGitRepo(repo);
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { writeSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  setInterval(() => {
+    writeSync(1, JSON.stringify({ type: "reasoning", delta: "x".repeat(400) }) + "\n");
+  }, 15);
+});
+`,
+    );
+
+    const harnessEntry = join(import.meta.dirname, "..", "src", "index.ts");
+    const script = join(binDir, "repro.ts");
+    writeFileSync(
+      script,
+      [
+        `import { whipHarness } from ${JSON.stringify(harnessEntry)};`,
+        `const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, child: () => logger };`,
+        `async function main() {`,
+        `  try {`,
+        `    await whipHarness().review({`,
+        `      systemPrompt: "Review.",`,
+        `      userPrompt: "Diff.",`,
+        `      workdir: ${JSON.stringify(repo)},`,
+        `      immutableSnapshot: true,`,
+        `      env: {},`,
+        `      logger: logger as never,`,
+        `    });`,
+        `    console.log("UNEXPECTED_RESOLVE");`,
+        `  } catch (err) {`,
+        `    console.log("CAUGHT:" + (err instanceof Error ? err.message : String(err)));`,
+        `  }`,
+        `  console.log("CONTINUATION_RAN");`,
+        `}`,
+        `main();`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = spawnSync("bun", [script], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env["PATH"] ?? ""}`,
+        LOUPE_WHIP_MAX_TURN_THINKING_CHARS: "500",
+      },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain(
+      "CAUGHT:whip turn thinking exceeded 500 characters",
+    );
+    expect(res.stdout).toContain("CONTINUATION_RAN");
+  }, 20_000);
 });

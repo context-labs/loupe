@@ -1391,6 +1391,52 @@ describe("runReview end to end", () => {
     expect(result.summaryBody).toContain("nice test coverage on parse");
   });
 
+  it("uses the contributing leg summary when the first ensemble leg is clean and a minority warning is promoted", async () => {
+    const api = fakeOctokit({});
+    const { harness } = fakePerModelHarness(
+      {
+        "model-a": JSON.stringify({
+          summary: "No production defects found.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        }),
+        "model-b": JSON.stringify({
+          summary: "Found a warning: null dereference when payload is empty.",
+          findings: [
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Null dereference on empty payload",
+              body: "Accessing payload.id without checking payload throws at runtime.",
+            },
+          ],
+          concerns: [],
+          highlights: [],
+        }),
+      },
+      JSON.stringify({
+        verdicts: [
+          { index: 0, real: true, reason: "Confirmed null dereference." },
+        ],
+      }),
+    );
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        ensembleModels: ["model-a", "model-b"],
+        verify: true,
+        verifyModel: "model-verify",
+      }),
+    );
+
+    expect(produced.inline).toHaveLength(1);
+    expect(produced.review.summary).toBe(
+      "Found a warning: null dereference when payload is empty.",
+    );
+  });
+
   it("concern merge never downgrades severity, and loose title matches don't merge (Bugbot)", async () => {
     // Bugbot 1: a later leg's lower-severity concern with a longer writeup
     // used to replace the first raiser's blocker. Bugbot 2: titles sharing a

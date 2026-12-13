@@ -1,4 +1,10 @@
-import type { Finding, FindingConsensus, Note, Severity } from "./types";
+import type {
+  Concern,
+  Finding,
+  FindingConsensus,
+  Note,
+  Severity,
+} from "./types";
 
 const SEV_RANK: Record<Severity, number> = { blocker: 3, warning: 2, nit: 1 };
 
@@ -1587,4 +1593,130 @@ export function dedupeNotes(noteLists: readonly (readonly Note[])[]): Note[] {
     out.push(...(byPath.get(note.path) ?? []));
   }
   return out;
+}
+
+export type EnsembleSummaryCandidate = {
+  readonly voterId: string;
+  readonly model: string;
+  readonly summary: string;
+  readonly findingCount: number;
+  readonly concernCount: number;
+};
+
+/**
+ * Pick the ensemble narrative summary that matches the final post-merge,
+ * post-verification verdict. Prevents a clean first leg ("No defects found")
+ * from contradicting promoted minority or non-first-leg findings, and prevents
+ * a noisy first leg whose findings were dropped by ensemble merge from
+ * contradicting a clean final verdict.
+ */
+export function selectEnsembleSummary(
+  candidates: readonly EnsembleSummaryCandidate[],
+  finalFindings: readonly Finding[],
+  finalConcerns: readonly Concern[],
+): string {
+  const first = candidates[0];
+  if (!first) return "";
+
+  const hasActiveItems = finalFindings.length > 0 || finalConcerns.length > 0;
+  if (!hasActiveItems) {
+    if (first.findingCount === 0 && first.concernCount === 0) {
+      return first.summary;
+    }
+    const clean = candidates.find(
+      (c) =>
+        c.findingCount === 0 &&
+        c.concernCount === 0 &&
+        c.summary.trim().length > 0,
+    );
+    return clean ? clean.summary : first.summary;
+  }
+
+  const normalizedCandidates = candidates.map((c) => ({
+    candidate: c,
+    normVoterId: normalizeModelId(c.voterId),
+    normModel: normalizeModelId(c.model),
+  }));
+  const voterIdSet = new Set(normalizedCandidates.map((c) => c.normVoterId));
+
+  const contributedCount = new Array<number>(candidates.length).fill(0);
+  const bestSeverity = new Array<number>(candidates.length).fill(0);
+
+  const attribute = (
+    rawAuthors: readonly string[],
+    severity: Severity,
+  ): void => {
+    const rank = SEV_RANK[severity] ?? 0;
+    const matchedIndices = new Set<number>();
+    for (const raw of rawAuthors) {
+      const norm = normalizeModelId(raw);
+      if (!norm) continue;
+      let hit = false;
+      for (let i = 0; i < normalizedCandidates.length; i++) {
+        if (normalizedCandidates[i]?.normVoterId === norm) {
+          matchedIndices.add(i);
+          hit = true;
+        }
+      }
+      if (
+        !hit &&
+        !splitModelVoterSuffix(norm).suffix &&
+        !voterIdSet.has(norm)
+      ) {
+        for (let i = 0; i < normalizedCandidates.length; i++) {
+          if (normalizedCandidates[i]?.normModel === norm) {
+            matchedIndices.add(i);
+          }
+        }
+      }
+    }
+    for (const idx of matchedIndices) {
+      contributedCount[idx] = (contributedCount[idx] ?? 0) + 1;
+      bestSeverity[idx] = Math.max(bestSeverity[idx] ?? 0, rank);
+    }
+  };
+
+  for (const finding of finalFindings) {
+    const authors =
+      finding.consensus?.agreedModels &&
+      finding.consensus.agreedModels.length > 0
+        ? finding.consensus.agreedModels
+        : finding.model
+          ? [finding.model]
+          : [];
+    attribute(authors, finding.severity);
+  }
+  for (const concern of finalConcerns) {
+    if (concern.model) {
+      attribute([concern.model], concern.severity);
+    }
+  }
+
+  if ((contributedCount[0] ?? 0) > 0 && first.summary.trim().length > 0) {
+    return first.summary;
+  }
+
+  let bestIdx = -1;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (!c || (contributedCount[i] ?? 0) === 0 || c.summary.trim().length === 0)
+      continue;
+    if (bestIdx < 0) {
+      bestIdx = i;
+      continue;
+    }
+    const sevDiff = (bestSeverity[i] ?? 0) - (bestSeverity[bestIdx] ?? 0);
+    if (sevDiff > 0) {
+      bestIdx = i;
+    } else if (
+      sevDiff === 0 &&
+      (contributedCount[i] ?? 0) > (contributedCount[bestIdx] ?? 0)
+    ) {
+      bestIdx = i;
+    }
+  }
+
+  return bestIdx >= 0
+    ? (candidates[bestIdx]?.summary ?? first.summary)
+    : first.summary;
 }
