@@ -90,7 +90,8 @@
         "**/migrations/**/*.up.sql"
       ],
       "skipTitlePatterns": ["^Promote development to main"],
-      "reasoning": "high"
+      "reasoning": "high",
+      "verifyCommand": false
     },
     {
       "name": "rollout-separation",

@@ -1866,6 +1866,75 @@ type PosixGitignoreScanResult = {
 const MAX_SCAN_CACHE_ENTRIES = 64;
 const MAX_CACHED_SYMLINK_FILES = 5_000;
 
+type InJailSymlinkEntry = {
+  readonly relPath: string;
+  readonly absPath: string;
+};
+
+type InFlightScan<T> = {
+  readonly controller: AbortController;
+  waiters: number;
+  maxDeadlineMs: number | undefined;
+  readonly promise: Promise<T>;
+};
+
+type SymlinkScanResult = {
+  readonly entries: readonly InJailSymlinkEntry[];
+  readonly complete: boolean;
+  readonly truncated: boolean;
+};
+
+type ScanStores = {
+  readonly gitignore: Map<string, boolean>;
+  readonly gitignoreInFlight: Map<
+    string,
+    InFlightScan<PosixGitignoreScanResult>
+  >;
+  readonly symlinks: Map<string, readonly InJailSymlinkEntry[]>;
+  readonly symlinkInFlight: Map<string, InFlightScan<SymlinkScanResult>>;
+};
+
+function newScanStores(): ScanStores {
+  return {
+    gitignore: new Map(),
+    gitignoreInFlight: new Map(),
+    symlinks: new Map(),
+    symlinkInFlight: new Map(),
+  };
+}
+
+const piScanStores = new WeakMap<PiScanCache, ScanStores>();
+
+/**
+ * Read-only `.gitignore` and in-jail symlink scan cache shareable across
+ * multiple `createPiTools` instances (reviewers, ensemble legs, verify passes)
+ * over the same immutable checkout. Only consulted when a tool instance runs
+ * with `readOnly: true` and `immutableSnapshot: true`; entries are keyed by the
+ * canonical workdir and search root.
+ */
+export class PiScanCache {
+  constructor() {
+    piScanStores.set(this, newScanStores());
+  }
+
+  /**
+   * Drop retained scan results. In-flight scans are left to their waiters
+   * (they evict themselves on settle), so clearing never aborts a scan a
+   * still-running session depends on.
+   */
+  clear(): void {
+    const stores = piScanStores.get(this);
+    if (!stores) return;
+    stores.gitignore.clear();
+    stores.symlinks.clear();
+  }
+}
+
+/** Create a {@link PiScanCache} for sharing across tool instances in one run. */
+export function createPiScanCache(): PiScanCache {
+  return new PiScanCache();
+}
+
 function setBoundedCacheEntry<K, V>(
   cache: Map<K, V>,
   key: K,
@@ -2856,6 +2925,11 @@ export type CreatePiToolsOptions = {
   readonly readCacheEpoch?: () => number;
   /** Optional mutable counters incremented during tool execution for session telemetry. */
   readonly metrics?: PiToolMetrics;
+  /**
+   * Optional run-scoped scan cache shared across tool instances. Honored only
+   * when `readOnly` and `immutableSnapshot` are both true; ignored otherwise.
+   */
+  readonly scanCache?: PiScanCache;
 };
 
 type ReadRange = {
@@ -3138,16 +3212,13 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   // abort + clear on any disk write attempt.
   const retainCrossCallScanCache =
     opts.readOnly && opts.immutableSnapshot === true;
-  type InJailSymlinkEntry = {
-    readonly relPath: string;
-    readonly absPath: string;
-  };
-  type InFlightScan<T> = {
-    readonly controller: AbortController;
-    waiters: number;
-    maxDeadlineMs: number | undefined;
-    readonly promise: Promise<T>;
-  };
+  // A caller-supplied shared cache is used only for immutable read-only
+  // snapshots; mutable sessions always get private, write-invalidated stores.
+  const sharedStores =
+    retainCrossCallScanCache && opts.scanCache
+      ? piScanStores.get(opts.scanCache)
+      : undefined;
+  const scanStores = sharedStores ?? newScanStores();
 
   const maxScanCacheEntries = Math.max(
     1,
@@ -3158,24 +3229,21 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     opts.maxCachedSymlinkFiles ?? MAX_CACHED_SYMLINK_FILES,
   );
   let writeEpoch = 0;
-  const gitignoreCache = new Map<string, boolean>();
-  const gitignoreInFlight = new Map<
-    string,
-    InFlightScan<PosixGitignoreScanResult>
-  >();
-  const symlinkCache = new Map<string, readonly InJailSymlinkEntry[]>();
-  const symlinkInFlight = new Map<
-    string,
-    InFlightScan<{
-      readonly entries: readonly InJailSymlinkEntry[];
-      readonly complete: boolean;
-      readonly truncated: boolean;
-    }>
-  >();
+  const gitignoreCache = scanStores.gitignore;
+  const gitignoreInFlight = scanStores.gitignoreInFlight;
+  const symlinkCache = scanStores.symlinks;
+  const symlinkInFlight = scanStores.symlinkInFlight;
   const coldSymlinkControllers = new Set<AbortController>();
 
+  // Keyed by canonical workdir too: scan results (jail checks, relative
+  // paths, ancestor ignore files) depend on `realBase` when stores are shared.
   const scanCacheKey = (realSearchRoot: string): string =>
-    `${realSearchRoot}\0${writeEpoch}`;
+    `${realBase}\0${realSearchRoot}\0${writeEpoch}`;
+  // Symlink results depend on the per-instance cap (capped scans are never
+  // retained, but a complete scan under a larger cap can exceed a smaller
+  // one), so sessions with different caps never share symlink entries.
+  const symlinkScanCacheKey = (realSearchRoot: string): string =>
+    `${scanCacheKey(realSearchRoot)}\0${maxCachedSymlinks}`;
 
   const onDiskMutation = (resolved: string): void => {
     invalidateReadCache(resolved);
@@ -3371,7 +3439,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
       return { entries: [], timedOut: true, truncated: false };
     }
-    const cacheKey = scanCacheKey(realSearchRoot);
+    const cacheKey = symlinkScanCacheKey(realSearchRoot);
     if (retainCrossCallScanCache) {
       const cached = symlinkCache.get(cacheKey);
       if (cached !== undefined) {
@@ -3403,11 +3471,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       const deadlineState: { maxDeadlineMs: number | undefined } = {
         maxDeadlineMs: deadlineMs,
       };
-      const created: InFlightScan<{
-        readonly entries: readonly InJailSymlinkEntry[];
-        readonly complete: boolean;
-        readonly truncated: boolean;
-      }> = {
+      const created: InFlightScan<SymlinkScanResult> = {
         controller,
         waiters: 0,
         get maxDeadlineMs() {
@@ -4481,7 +4545,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                   if (!truncated) {
                     const seen = new Set(found);
                     const deadlineMs = startedAt + timeoutMs;
-                    const symCacheKey = scanCacheKey(realSearchRoot);
+                    const symCacheKey = symlinkScanCacheKey(realSearchRoot);
                     const cachedSymlinks = retainCrossCallScanCache
                       ? symlinkCache.get(symCacheKey)
                       : undefined;

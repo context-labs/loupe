@@ -811,7 +811,11 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   reviewerProfile?.verifyModel ?? settings.verifyModel,
                 verifyReasoning:
                   reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
-                verifyCommand: input.verifyCommand,
+                // Boolean opt-out only: the command string never comes from config.
+                verifyCommand:
+                  reviewerProfile?.verifyCommand === false
+                    ? undefined
+                    : input.verifyCommand,
                 pathInstructions: reviewerProfile?.pathInstructions,
                 precedentsText:
                   reviewerProfile?.precedentsText ?? settings.precedentsText,

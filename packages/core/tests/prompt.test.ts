@@ -167,12 +167,18 @@ describe("buildVerifyUserPrompt", () => {
     expect(p).toContain("remove the leading `svc/`");
   });
 
-  it("includes suggestion synthesis and agentic proof hints when relevant", () => {
+  it("gates suggestion synthesis and agentic proof hints only on run-level options", () => {
     const agenticNoSug = buildVerifyUserPrompt(findings, f, {
       diffPath: "/tmp/x/pr.diff",
     });
     expect(agenticNoSug).toContain('synthesized "suggestion"');
     expect(agenticNoSug).toContain('"proof": { "command", "output" }');
+    expect(
+      buildVerifyUserPrompt(findings, f, {
+        diffPath: "/tmp/x/pr.diff",
+        shell: false,
+      }),
+    ).not.toContain('"proof": { "command", "output" }');
 
     const withSugAndProof = buildVerifyUserPrompt(
       [
@@ -187,9 +193,55 @@ describe("buildVerifyUserPrompt", () => {
       ],
       f,
     );
-    expect(withSugAndProof).not.toContain('synthesized "suggestion"');
+    // Headless (no diffPath) never asks for proof; the synthesis hint is a
+    // static, self-conditional rule.
+    expect(withSugAndProof).toContain('synthesized "suggestion"');
     expect(withSugAndProof).not.toContain('"proof": { "command", "output" }');
     expect(withSugAndProof).toContain("Repro proof (`vitest run`):\nFAIL x");
+  });
+
+  it("keeps the prompt prefix byte-identical across verification shards", () => {
+    const files: DiffFile[] = [
+      { path: "src/a.ts", patch: "@@ -1,1 +1,2 @@\n line\n+added" },
+      { path: "src/b.ts", patch: "@@ -1,1 +1,2 @@\n line\n+more" },
+    ];
+    const opts = {
+      diffPath: "/tmp/x/pr.diff",
+      title: "Add things",
+      pathInstructions: ["(src/**) keep it small"],
+    };
+    // Shard A: only nits, all with suggestions. Shard B: blockers/warnings
+    // without suggestions.
+    const shardA = buildVerifyUserPrompt(
+      [
+        {
+          path: "src/a.ts",
+          line: 2,
+          severity: "nit",
+          body: "nit a",
+          suggestion: "added;",
+        },
+      ],
+      files,
+      { ...opts, findingIndices: [0] },
+    );
+    const shardB = buildVerifyUserPrompt(
+      [
+        { path: "src/b.ts", line: 2, severity: "blocker", body: "boom" },
+        { path: "src/b.ts", line: 2, severity: "warning", body: "hmm" },
+      ],
+      files,
+      { ...opts, findingIndices: [1, 2] },
+    );
+    const prefixOf = (p: string): string => p.slice(0, p.indexOf("\n\n#"));
+    expect(prefixOf(shardA)).toContain("Findings to verify:");
+    expect(prefixOf(shardA)).toContain('synthesized "suggestion"');
+    expect(prefixOf(shardA)).toContain('"proof": { "command", "output" }');
+    expect(prefixOf(shardA)).toBe(prefixOf(shardB));
+    expect(shardA.slice(prefixOf(shardA).length)).toMatch(/^\n\n#0 \[nit\]/);
+    expect(shardB.slice(prefixOf(shardB).length)).toMatch(
+      /^\n\n#1 \[blocker\]/,
+    );
   });
 });
 

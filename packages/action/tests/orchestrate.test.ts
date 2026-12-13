@@ -1335,6 +1335,37 @@ describe("runReviews streamingPublication mode", () => {
     expect(customVc.get("migrations")).toBe("bunx tsc --noEmit");
     expect(customGlobs.get("migrations")).toEqual(["**/*.sql"]);
   });
+
+  it("honors per-reviewer verifyCommand: false even when scoped files match verifyCommandGlobs", async () => {
+    reset();
+    mockPullTitle = "feat: ts changes";
+    mockPullFiles = ["src/app.ts", "src/view.tsx"];
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-vc-optout-"));
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        reviewers: [
+          { name: "fast", prompt: "a", verifyCommand: false },
+          { name: "inherit", prompt: "b", verifyCommand: true },
+          { name: "default", prompt: "c" },
+        ],
+      }),
+    );
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+      verifyCommand: "tsc --build",
+    };
+
+    await runReviews(cfg, logger as any);
+    const vc = new Map(
+      producedCalls.map((c) => [c.input.reviewerName, c.input.verifyCommand]),
+    );
+    expect(vc.get("fast")).toBeUndefined();
+    expect(vc.get("inherit")).toBe("tsc --build");
+    expect(vc.get("default")).toBe("tsc --build");
+  });
 });
 
 const diagnostics = {
