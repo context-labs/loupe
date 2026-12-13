@@ -105,6 +105,27 @@ describe("dir setting", () => {
   });
 });
 
+describe("per-reviewer verifyCommand opt-out", () => {
+  it("accepts a boolean and rejects command strings from repo config", () => {
+    const p = config({
+      reviewers: [
+        { name: "docs", prompt: "x", verifyCommand: false },
+        { name: "code", prompt: "y", verifyCommand: true },
+        { name: "engine", prompt: "z" },
+      ],
+    });
+    const [docs, code, engine] = loadReviewers(p);
+    expect(docs!.verifyCommand).toBe(false);
+    expect(code!.verifyCommand).toBe(true);
+    expect(engine!.verifyCommand).toBeUndefined();
+
+    const bad = config({
+      reviewers: [{ name: "code", prompt: "x", verifyCommand: "rm -rf /" }],
+    });
+    expect(() => loadReviewers(bad)).toThrow();
+  });
+});
+
 describe("maxComments", () => {
   it("loads as a top-level default and per reviewer, reviewer overriding the file", () => {
     const p = config({

@@ -7,14 +7,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import {
   HarnessError,
+  createPiScanCache,
   isNonRetryableHarnessError,
   killProcessTree,
   type Harness,
+  type PiScanCache,
   type HarnessTraceEvent,
   type PromptCacheRetention,
   type WhipConfig,
@@ -118,6 +121,7 @@ import {
   transitiveCallSites,
   renderCallSites,
   type CallSite,
+  type CallSiteGroup,
   type CallSitesCache,
   type ChangedExport,
 } from "./callsites";
@@ -512,26 +516,165 @@ export function writeDiffFile(
   files: readonly DiffFile[],
   logger: Logger,
 ): string {
+  return writeDiffContent(renderDiff(files), files.length, logger);
+}
+
+function writeDiffContent(
+  content: string,
+  fileCount: number,
+  logger: Logger,
+): string {
   const dir = mkdtempSync(join(tmpdir(), "loupe-diff-"));
   const path = join(dir, "pr.diff");
-  writeFileSync(path, renderDiff(files));
+  try {
+    writeFileSync(path, content);
+  } catch (err) {
+    // No lease exists yet, so nobody else will ever clean this directory.
+    removeDiffFile(path);
+    throw err;
+  }
   logger.debug("Wrote diff file for agentic exploration", {
     path,
-    files: files.length,
+    files: fileCount,
   });
   return path;
+}
+
+/**
+ * Stable partition putting files whose path is in `focus` (the delta being
+ * reassessed) ahead of the rest of the scoped files, so budgeted pre-flight
+ * context (changed exports, call sites) favors newly modified files.
+ */
+export function prioritizeDeltaFiles(
+  scopedFiles: readonly DiffFile[],
+  focus: ReadonlySet<string>,
+): DiffFile[] {
+  const head: DiffFile[] = [];
+  const tail: DiffFile[] = [];
+  for (const f of scopedFiles) (focus.has(f.path) ? head : tail).push(f);
+  return [...head, ...tail];
+}
+
+/**
+ * Stable partition putting call-site groups rooted at a delta file first.
+ * `transitiveCallSites` groups by package root and appends cross-package-only
+ * groups last, which can bury delta exports behind unchanged files before the
+ * rendered character cap applies. `focusPaths` must use the same
+ * (cwd-relative) path form as `group.root.file`.
+ */
+export function prioritizeDeltaCallSiteGroups(
+  groups: readonly CallSiteGroup[],
+  focusPaths: ReadonlySet<string>,
+): CallSiteGroup[] {
+  const head: CallSiteGroup[] = [];
+  const tail: CallSiteGroup[] = [];
+  for (const g of groups) {
+    (g.root && focusPaths.has(g.root.file) ? head : tail).push(g);
+  }
+  return [...head, ...tail];
+}
+
+/**
+ * Unambiguous call-site bundle cache key. A JSON tuple keeps the boundary
+ * between scoped and focus paths explicit, so no file name can make a full
+ * run collide with a delta run. `focusPaths` is `undefined` for full scope.
+ */
+export function callSiteCacheKey(
+  harnessCwd: string,
+  prefix: string,
+  scopedPaths: readonly string[],
+  focusPaths?: readonly string[],
+): string {
+  return JSON.stringify([
+    harnessCwd,
+    prefix,
+    scopedPaths,
+    focusPaths ? [...focusPaths].sort() : null,
+  ]);
+}
+
+/** Refcounted `pr.diff` shared via {@link ReviewRunCache.diffFiles}. */
+export type SharedDiffFile = {
+  readonly path: string;
+  refs: number;
+};
+
+/** A held reference to a `pr.diff` file; `release()` is idempotent. */
+export type DiffFileLease = {
+  readonly path: string;
+  readonly release: () => void;
+};
+
+/**
+ * Acquire a `pr.diff` for `files`. With a run cache, reviewers, ensemble legs,
+ * and verify passes rendering byte-identical diffs share one file, removed
+ * when the last holder releases it (or on {@link ReviewRunCache.dispose}).
+ * Without a run cache, each call owns a private temp file.
+ */
+export function acquireDiffFile(
+  files: readonly DiffFile[],
+  logger: Logger,
+  runCache?: ReviewRunCache,
+): DiffFileLease {
+  const shared = runCache?.diffFiles;
+  if (!shared) {
+    const path = writeDiffFile(files, logger);
+    let released = false;
+    return {
+      path,
+      release: () => {
+        if (released) return;
+        released = true;
+        removeDiffFile(path);
+      },
+    };
+  }
+  const content = renderDiff(files);
+  const key = createHash("sha256").update(content).digest("hex");
+  let entry = shared.get(key);
+  if (!entry || !existsSync(entry.path)) {
+    entry = { path: writeDiffContent(content, files.length, logger), refs: 0 };
+    shared.set(key, entry);
+  }
+  const held = entry;
+  held.refs += 1;
+  let released = false;
+  return {
+    path: held.path,
+    release: () => {
+      if (released) return;
+      released = true;
+      held.refs -= 1;
+      if (held.refs > 0) return;
+      if (shared.get(key) === held) shared.delete(key);
+      // A failed unlink is retried by ReviewRunCache.dispose().
+      if (!tryRemoveDiffDir(held.path)) {
+        runCache?.pendingDiffCleanup?.add(held.path);
+      }
+    },
+  };
+}
+
+/**
+ * Remove the `loupe-diff-*` temp directory holding `diffPath`. Returns true
+ * when the directory is gone (or was never ours), false on a failed unlink.
+ */
+function tryRemoveDiffDir(diffPath: string): boolean {
+  const dir = dirname(diffPath);
+  if (!basename(dir).startsWith("loupe-diff-")) return true;
+  try {
+    rmSync(dir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return !existsSync(dir);
+  }
 }
 
 /** Remove the throwaway temp directory created by {@link writeDiffFile}. */
 export function removeDiffFile(diffPath: string | undefined): void {
   if (!diffPath) return;
-  const dir = dirname(diffPath);
-  if (!basename(dir).startsWith("loupe-diff-")) return;
-  try {
-    rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // Best-effort cleanup of temp directory.
-  }
+  // Best-effort cleanup of temp directory.
+  tryRemoveDiffDir(diffPath);
 }
 
 /** Max synthesized patch size (chars) so giant generated files do not blow memory. */
@@ -788,9 +931,32 @@ export type ReviewRunCache = {
   readonly deltas: Map<string, Promise<Set<string>>>;
   readonly hotspots: Map<string, Promise<string>>;
   readonly hotspotsData?: Map<string, Promise<readonly FileHotspot[]>>;
+  /**
+   * Read-only `find_files` / `grep_files` scan cache shared by `pi` sessions
+   * over the same immutable PR checkout. Never used for mutable sessions.
+   */
+  readonly piScanCache?: PiScanCache;
+  /** Refcounted shared `pr.diff` files keyed by SHA-256 of the rendered diff. */
+  readonly diffFiles?: Map<string, SharedDiffFile>;
+  /** Released `pr.diff` paths whose unlink failed; retried by `dispose()`. */
+  readonly pendingDiffCleanup?: Set<string>;
+  /**
+   * Startup snapshot of resolved Loupe threads per PR
+   * (`owner/repo#number`), used ONLY as read-only prompt context. Post-review
+   * publish, reconciliation, and dismissal paths always query live state.
+   */
+  readonly resolvedThreads?: Map<string, Promise<OpenLoupeFinding[]>>;
+  /**
+   * Drop retained scan results and remove idle shared temp files. Never
+   * deletes a `pr.diff` still leased by a running reviewer or verifier.
+   */
+  readonly dispose?: () => void;
 };
 
 export function createReviewRunCache(): ReviewRunCache {
+  const piScanCache = createPiScanCache();
+  const diffFiles = new Map<string, SharedDiffFile>();
+  const pendingDiffCleanup = new Set<string>();
   return {
     callSites: new Map(),
     callSiteData: new Map(),
@@ -801,6 +967,25 @@ export function createReviewRunCache(): ReviewRunCache {
     deltas: new Map(),
     hotspots: new Map(),
     hotspotsData: new Map(),
+    piScanCache,
+    diffFiles,
+    pendingDiffCleanup,
+    resolvedThreads: new Map(),
+    // Removes only idle shared files: a sibling still holding a lease (for
+    // example after an early Promise.all rejection) keeps its `pr.diff`, and
+    // its own release() deletes the file once the last holder finishes.
+    dispose: () => {
+      for (const [key, entry] of diffFiles) {
+        if (entry.refs > 0) continue;
+        diffFiles.delete(key);
+        if (!tryRemoveDiffDir(entry.path)) pendingDiffCleanup.add(entry.path);
+      }
+      // Entries leave the set only once their directory is actually gone.
+      for (const path of pendingDiffCleanup) {
+        if (tryRemoveDiffDir(path)) pendingDiffCleanup.delete(path);
+      }
+      piScanCache.clear();
+    },
   };
 }
 
@@ -2084,7 +2269,12 @@ export async function produceReview(
     typeof octokit.graphql === "function"
   ) {
     try {
-      prefetchedResolved = await listResolvedLoupeFindings(octokit, req.ref);
+      const ref = req.ref;
+      prefetchedResolved = await getOrCachePromise(
+        req.runCache?.resolvedThreads,
+        `${ref.owner}/${ref.repo}#${ref.pull_number}`,
+        () => listResolvedLoupeFindings(octokit, ref),
+      );
     } catch (err) {
       logger.warn(
         "Could not preload resolved findings; continuing without prior-discussion context",
@@ -2344,10 +2534,32 @@ async function produceReviewCore(input: {
     everystateAvailable,
   };
   const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
-  let diffPath = treeMode ? writeDiffFile(scopedFiles, logger) : undefined;
+  const scanCache = immutableSnapshot ? req.runCache?.piScanCache : undefined;
+  let diffLease = treeMode
+    ? acquireDiffFile(scopedFiles, logger, req.runCache)
+    : undefined;
+  let diffPath = diffLease?.path;
   try {
     const scopedCwdPaths = scopedFiles.map((f) => f.path.slice(prefix.length));
     const scopeCacheKey = `${harnessCwd}\0${prefix}\0${scopedCwdPaths.join("\0")}`;
+    // Delta runs put the newly changed files first so call-site caps
+    // (frontier size, rendered chars) never crowd them out on large PRs. The
+    // cache key carries the focus set because ordering changes the bundle.
+    const deltaSubset = files.length < scopedFiles.length;
+    const callSiteFiles = deltaSubset
+      ? prioritizeDeltaFiles(scopedFiles, focus)
+      : scopedFiles;
+    const bundleCacheKey = callSiteCacheKey(
+      harnessCwd,
+      prefix,
+      scopedCwdPaths,
+      deltaSubset ? [...focus] : undefined,
+    );
+    const focusCwdPaths = new Set(
+      [...focus].map((p) =>
+        p.startsWith(prefix) ? p.slice(prefix.length) : p,
+      ),
+    );
     // Callers of the exports this diff changes, found mechanically in the
     // checkout so the agent does not spend its turn budget grepping for them.
     // Diff paths are repo-relative; the checkout cwd is the subdir, so strip the
@@ -2358,7 +2570,7 @@ async function produceReviewCore(input: {
       readonly sites: ReadonlyMap<string, readonly CallSite[]>;
     }> => {
       const rawExports = changedExports(
-        scopedFiles,
+        callSiteFiles,
         req.runCache?.callSitesCache,
         { workdir: req.workdir },
       );
@@ -2366,12 +2578,16 @@ async function produceReviewCore(input: {
         ...c,
         file: c.file.slice(prefix.length),
       }));
-      const groups = await transitiveCallSites(
+      const rawGroups = await transitiveCallSites(
         harnessCwd,
         changed,
         new Set(scopedCwdPaths),
         req.runCache?.callSitesCache,
       );
+      // Keep delta exports first through grouping so the rendered cap keeps them.
+      const groups = deltaSubset
+        ? prioritizeDeltaCallSiteGroups(rawGroups, focusCwdPaths)
+        : rawGroups;
       const text = renderCallSites(groups, prefix);
       const rootByName = new Map<string, ChangedExport>();
       const ambiguousNames = new Set<string>();
@@ -2432,11 +2648,11 @@ async function produceReviewCore(input: {
       | undefined
     >;
     if (treeMode) {
-      const existingText = req.runCache?.callSites.get(scopeCacheKey);
+      const existingText = req.runCache?.callSites.get(bundleCacheKey);
       if (existingText) {
         callSitesPromise = existingText;
         callSiteDataPromise =
-          req.runCache?.callSiteData?.get(scopeCacheKey) ??
+          req.runCache?.callSiteData?.get(bundleCacheKey) ??
           Promise.resolve(undefined);
       } else {
         const bundlePromise = computeCallSiteBundle();
@@ -2446,18 +2662,18 @@ async function produceReviewCore(input: {
           sites: b.sites,
         }));
         if (req.runCache) {
-          req.runCache.callSites.set(scopeCacheKey, textPromise);
+          req.runCache.callSites.set(bundleCacheKey, textPromise);
           textPromise.catch(() => {
-            if (req.runCache?.callSites.get(scopeCacheKey) === textPromise) {
-              req.runCache.callSites.delete(scopeCacheKey);
+            if (req.runCache?.callSites.get(bundleCacheKey) === textPromise) {
+              req.runCache.callSites.delete(bundleCacheKey);
             }
           });
-          req.runCache.callSiteData?.set(scopeCacheKey, dataPromise);
+          req.runCache.callSiteData?.set(bundleCacheKey, dataPromise);
           dataPromise.catch(() => {
             if (
-              req.runCache?.callSiteData?.get(scopeCacheKey) === dataPromise
+              req.runCache?.callSiteData?.get(bundleCacheKey) === dataPromise
             ) {
-              req.runCache.callSiteData.delete(scopeCacheKey);
+              req.runCache.callSiteData.delete(bundleCacheKey);
             }
           });
         }
@@ -2764,6 +2980,7 @@ async function produceReviewCore(input: {
                 model,
                 agentic: callOpts.agentic,
                 immutableSnapshot,
+                ...(scanCache ? { scanCache } : {}),
                 allowedReadPaths: callOpts.allowedReadPaths,
                 workdir: harnessCwd,
                 env: leg.harnessEnv,
@@ -3281,6 +3498,7 @@ async function produceReviewCore(input: {
       precedents: precedents || undefined,
       priorDiscussions: priorDiscussions || undefined,
       immutableSnapshot,
+      scanCache,
       trace: tapTrace,
     };
 
@@ -3461,7 +3679,8 @@ async function produceReviewCore(input: {
       hasCheckout &&
       !diffPath
     ) {
-      diffPath = writeDiffFile(scopedFiles, logger);
+      diffLease = acquireDiffFile(scopedFiles, logger, req.runCache);
+      diffPath = diffLease.path;
     }
 
     const effectiveVerifyOpts =
@@ -3920,7 +4139,7 @@ async function produceReviewCore(input: {
 
     return produced;
   } finally {
-    removeDiffFile(diffPath);
+    diffLease?.release();
   }
 }
 
@@ -4317,6 +4536,8 @@ async function verifyInline(
     readonly maxTurns?: number;
     readonly cacheRetention?: PromptCacheRetention;
     readonly immutableSnapshot?: boolean;
+    /** Optional shared read-only scan cache (immutable snapshots only). */
+    readonly scanCache?: PiScanCache;
     /** Optional cancellation signal forwarded to active harness runs. */
     readonly signal?: AbortSignal;
     readonly cacheSuffix?: string;
@@ -4472,6 +4693,9 @@ async function verifyInline(
             model: verifyModel,
             agentic: verifyAgentic,
             immutableSnapshot: opts.immutableSnapshot,
+            ...(opts.immutableSnapshot && opts.scanCache
+              ? { scanCache: opts.scanCache }
+              : {}),
             allowedReadPaths:
               verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
             workdir: harnessCwd,

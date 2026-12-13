@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
+  createPiScanCache,
   createPiTools,
   type CreatePiToolsOptions,
   type PiToolMetrics,
@@ -1640,6 +1641,141 @@ describe("grep_files native directory-mode rg", () => {
     expect(firstTargets).not.toContain("nested/gen-1.ts");
   });
 
+  it("never shares cached symlink scans across instances with different maxCachedSymlinkFiles caps", async () => {
+    const workdir = makeTempDir("loupe-pi-shared-scan-cap-");
+    const binDir = makeTempDir("loupe-pi-shared-scan-cap-bin-");
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(join(workdir, "src", "a.ts"), "export const a = 'N';\n");
+    for (const name of ["l1.ts", "l2.ts", "l3.ts"]) {
+      symlinkSync(join(workdir, "src", "a.ts"), join(workdir, "src", name));
+    }
+    const mockRg = createMockDirectoryRg(
+      binDir,
+      "mock-rg-cap",
+      join(binDir, "args.jsonl"),
+    );
+    const scanCache = createPiScanCache();
+    const runWithCap = async (cap: number): Promise<PiToolMetrics> => {
+      const metrics: PiToolMetrics = {
+        readFileCalls: 0,
+        readFilesCalls: 0,
+        readFilesSlices: 0,
+        readDedupHits: 0,
+        repoPrefixFallbacks: 0,
+      };
+      const tools = toolsFor(workdir, {
+        rgBinary: mockRg,
+        readOnly: true,
+        immutableSnapshot: true,
+        scanCache,
+        maxCachedSymlinkFiles: cap,
+        metrics,
+      });
+      await getTool(tools, "grep_files").execute(`cap-${cap}`, {
+        pattern: "N",
+      });
+      return metrics;
+    };
+    expect((await runWithCap(100)).symlinkScanRuns).toBe(1);
+    // A smaller cap must not reuse the larger cap's complete result.
+    expect((await runWithCap(2)).symlinkScanRuns).toBe(1);
+    // Same cap as the first instance still hits the shared cache.
+    const again = await runWithCap(100);
+    expect(again.symlinkScanRuns ?? 0).toBe(0);
+    expect(again.symlinkScanCacheHits).toBeGreaterThanOrEqual(1);
+  });
+
+  it("shares a PiScanCache across tool instances only for immutable read-only snapshots", async () => {
+    const workdir = makeTempDir("loupe-pi-shared-scan-");
+    const binDir = makeTempDir("loupe-pi-shared-scan-bin-");
+    const argsLogPath = join(binDir, "args.jsonl");
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    writeFileSync(
+      join(workdir, "src", "alpha.ts"),
+      "export const alpha = 'NEEDLE_ONE';\n",
+    );
+    symlinkSync(
+      join(workdir, "src", "alpha.ts"),
+      join(workdir, "src", "alpha-link.ts"),
+    );
+    const mockRg = createMockDirectoryRg(binDir, "mock-rg-shared", argsLogPath);
+    const newMetrics = (): PiToolMetrics => ({
+      readFileCalls: 0,
+      readFilesCalls: 0,
+      readFilesSlices: 0,
+      readDedupHits: 0,
+      repoPrefixFallbacks: 0,
+    });
+
+    const scanCache = createPiScanCache();
+    const firstMetrics = newMetrics();
+    const first = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: true,
+      scanCache,
+      metrics: firstMetrics,
+    });
+    const r1 = await getTool(first, "grep_files").execute("a", {
+      pattern: "NEEDLE_ONE",
+    });
+    expect(r1.isError).toBeFalsy();
+    expect(firstMetrics.gitignoreScanRuns).toBe(1);
+    expect(firstMetrics.symlinkScanRuns).toBe(1);
+
+    // A second instance (another reviewer / verify pass) reuses the scans.
+    const secondMetrics = newMetrics();
+    const second = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: true,
+      scanCache,
+      metrics: secondMetrics,
+    });
+    const r2 = await getTool(second, "grep_files").execute("b", {
+      pattern: "NEEDLE_ONE",
+    });
+    const f2 = await getTool(second, "find_files").execute("c", {
+      pattern: "*.ts",
+    });
+    expect(r2.isError).toBeFalsy();
+    expect(textOf(f2)).toContain("src/alpha.ts");
+    expect(secondMetrics.gitignoreScanRuns ?? 0).toBe(0);
+    expect(secondMetrics.symlinkScanRuns ?? 0).toBe(0);
+    expect(secondMetrics.gitignoreScanCacheHits).toBeGreaterThanOrEqual(1);
+    expect(secondMetrics.symlinkScanCacheHits).toBeGreaterThanOrEqual(1);
+
+    // Mutable sessions ignore the shared cache entirely.
+    const mutableMetrics = newMetrics();
+    const mutable = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: false,
+      scanCache,
+      metrics: mutableMetrics,
+    });
+    await getTool(mutable, "grep_files").execute("d", {
+      pattern: "NEEDLE_ONE",
+    });
+    expect(mutableMetrics.gitignoreScanRuns).toBe(1);
+    expect(mutableMetrics.symlinkScanRuns).toBe(1);
+
+    // clear() drops retained results so the next instance rescans.
+    scanCache.clear();
+    const afterClearMetrics = newMetrics();
+    const afterClear = toolsFor(workdir, {
+      rgBinary: mockRg,
+      readOnly: true,
+      immutableSnapshot: true,
+      scanCache,
+      metrics: afterClearMetrics,
+    });
+    await getTool(afterClear, "grep_files").execute("e", {
+      pattern: "NEEDLE_ONE",
+    });
+    expect(afterClearMetrics.gitignoreScanRuns).toBe(1);
+  });
+
   it("memoizes gitignore and symlink scans when immutableSnapshot is true, re-scans mutable/local worktrees, and invalidates on write attempts", async () => {
     const workdir = makeTempDir("loupe-pi-scan-cache-");
     const binDir = makeTempDir("loupe-pi-scan-cache-bin-");
@@ -2240,5 +2376,87 @@ describe("grep_files native directory-mode rg", () => {
     // the cold walk and marked the result truncated (never hanging or erroring).
     const out = textOf(findRes);
     expect(out).toMatch(/No files found/);
+  });
+
+  it("blocks reading, grepping, and listing .git metadata directly or through in-repo symlinks", async () => {
+    const workdir = makeTempDir("loupe-pi-git-read-guard-");
+    mkdirSync(join(workdir, ".git"), { recursive: true });
+    mkdirSync(join(workdir, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".git", "config"),
+      "[http]\n\textraheader = AUTHORIZATION: basic c2VjcmV0LXRva2Vu\n",
+    );
+    writeFileSync(join(workdir, ".gitignore"), "dist/\n");
+    writeFileSync(
+      join(workdir, ".github", "workflows", "ci.yml"),
+      "name: ci\n",
+    );
+    symlinkSync(".git/config", join(workdir, "git-config-link.txt"));
+    symlinkSync(".git", join(workdir, "git-dir-link"));
+
+    const tools = toolsFor(workdir, { readOnly: true, rgBinary: null });
+    const readFile = getTool(tools, "read_file");
+    const readFiles = getTool(tools, "read_files");
+    const grepFiles = getTool(tools, "grep_files");
+    const findFiles = getTool(tools, "find_files");
+
+    // Direct reads of .git/config and symlinked .git/config are rejected.
+    const directRead = await readFile.execute("g1", { path: ".git/config" });
+    expect(directRead.isError).toBe(true);
+    expect(textOf(directRead)).toMatch(/Refusing to access \.git path/i);
+    expect(textOf(directRead)).not.toContain("c2VjcmV0LXRva2Vu");
+
+    const symlinkRead = await readFile.execute("g2", {
+      path: "git-config-link.txt",
+    });
+    expect(symlinkRead.isError).toBe(true);
+    expect(textOf(symlinkRead)).toMatch(/Refusing to access \.git path/i);
+    expect(textOf(symlinkRead)).not.toContain("c2VjcmV0LXRva2Vu");
+
+    const batchRead = await readFiles.execute("g3", {
+      files: [{ path: ".git/config" }, { path: ".gitignore" }],
+    });
+    expect(textOf(batchRead)).toMatch(/Refusing to access \.git path/i);
+    expect(textOf(batchRead)).not.toContain("c2VjcmV0LXRva2Vu");
+    expect(textOf(batchRead)).toContain("dist/");
+
+    // Direct grep/find targeting .git or symlink into .git are rejected.
+    const directGrep = await grepFiles.execute("g4", {
+      path: ".git/config",
+      pattern: "extraheader",
+    });
+    expect(directGrep.isError).toBe(true);
+    expect(textOf(directGrep)).toMatch(/Refusing to access \.git path/i);
+
+    const symlinkGrep = await grepFiles.execute("g5", {
+      path: "git-config-link.txt",
+      pattern: "extraheader",
+    });
+    expect(symlinkGrep.isError).toBe(true);
+    expect(textOf(symlinkGrep)).toMatch(/Refusing to access \.git path/i);
+
+    const directFind = await findFiles.execute("g6", { path: ".git" });
+    expect(directFind.isError).toBe(true);
+    expect(textOf(directFind)).toMatch(/Refusing to access \.git path/i);
+
+    const symlinkDirFind = await findFiles.execute("g7", {
+      path: "git-dir-link",
+    });
+    expect(symlinkDirFind.isError).toBe(true);
+    expect(textOf(symlinkDirFind)).toMatch(/Refusing to access \.git path/i);
+
+    // Whole-repo walks must not follow symlinks into .git/config either.
+    const rootGrep = await grepFiles.execute("g8", {
+      path: ".",
+      pattern: "c2VjcmV0LXRva2Vu",
+    });
+    expect(rootGrep.isError).toBeFalsy();
+    expect(textOf(rootGrep)).toContain("No matches found.");
+
+    const rootFind = await findFiles.execute("g9", { path: "." });
+    expect(rootFind.isError).toBeFalsy();
+    expect(textOf(rootFind)).not.toContain(".git/config");
+    expect(textOf(rootFind)).toContain(".github/workflows/ci.yml");
+    expect(textOf(rootFind)).toContain(".gitignore");
   });
 });

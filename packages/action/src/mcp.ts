@@ -156,6 +156,20 @@ export type LoupeMcpDeps = {
     opts: CollectHotspotsOptions,
   ) => Promise<FileHotspot[]>;
   readonly detectChangedFiles?: (workdir: string) => string[];
+  /**
+   * Operator-controlled allow-list of GitHub repositories (`owner/repo`) that
+   * `loupe_list_threads` and `loupe_scorecard` may query. When omitted, falls
+   * back to `LOUPE_MCP_ALLOWED_REPOS`, and otherwise binds automatically to
+   * the startup workspace's GitHub `origin` remote (failing closed when none
+   * is detected).
+   */
+  readonly allowedRepos?: readonly string[];
+  /**
+   * Optional override for detecting the startup workspace repository
+   * (`owner/repo`) from a local directory. Defaults to inspecting the git
+   * `origin` remote.
+   */
+  readonly detectWorkspaceRepo?: (workdir: string) => string | undefined;
 };
 
 export type RunLoupeMcpStdioDeps = LoupeMcpDeps & {
@@ -208,17 +222,69 @@ function defaultResolveToken(): string {
   return token;
 }
 
+const GITHUB_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+
+function isValidGitHubSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment !== "." &&
+    segment !== ".." &&
+    GITHUB_SEGMENT_RE.test(segment)
+  );
+}
+
 function tryParsePrRef(input: string): {
   readonly owner: string;
   readonly repo: string;
   readonly pullNumber: number;
 } | null {
   const trimmed = input.trim();
-  const match =
-    /github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/.exec(trimmed) ??
-    /^([^/\s]+)\/([^#\s]+)#(\d+)$/.exec(trimmed);
+  if (/^https?:\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    if (
+      url.protocol !== "https:" ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.port !== "" ||
+      (host !== "github.com" && host !== "www.github.com")
+    ) {
+      return null;
+    }
+    const match =
+      /^\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:\/(?:files|commits|checks|changes)(?:\/.*)?)?\/?$/.exec(
+        url.pathname,
+      );
+    const [, owner, repo, num] = match ?? [];
+    if (
+      owner &&
+      repo &&
+      num &&
+      isValidGitHubSegment(owner) &&
+      isValidGitHubSegment(repo)
+    ) {
+      const pullNumber = Number(num);
+      if (Number.isInteger(pullNumber) && pullNumber > 0) {
+        return { owner, repo, pullNumber };
+      }
+    }
+    return null;
+  }
+
+  const match = /^([^/\s]+)\/([^#\s]+)#(\d+)$/.exec(trimmed);
   const [, owner, repo, num] = match ?? [];
-  if (owner && repo && num) {
+  if (
+    owner &&
+    repo &&
+    num &&
+    isValidGitHubSegment(owner) &&
+    isValidGitHubSegment(repo)
+  ) {
     const pullNumber = Number(num);
     if (Number.isInteger(pullNumber) && pullNumber > 0) {
       return { owner, repo, pullNumber };
@@ -245,15 +311,50 @@ function tryParseRepoRef(input: string): {
   readonly owner: string;
   readonly repo: string;
 } | null {
-  const cleaned = input
-    .trim()
-    .replace(/\/+$/, "")
-    .replace(/\.git$/, "");
-  const match =
-    /github\.com\/([^/\s]+)\/([^/\s]+)$/.exec(cleaned) ??
-    /^([^/\s]+)\/([^/\s]+)$/.exec(cleaned);
+  const trimmed = input.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    if (
+      url.protocol !== "https:" ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.port !== "" ||
+      url.search !== "" ||
+      url.hash !== "" ||
+      (host !== "github.com" && host !== "www.github.com")
+    ) {
+      return null;
+    }
+    const cleanedPath = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+    const match = /^\/([^/\s]+)\/([^/\s]+)$/.exec(cleanedPath);
+    const [, owner, repo] = match ?? [];
+    if (
+      owner &&
+      repo &&
+      isValidGitHubSegment(owner) &&
+      isValidGitHubSegment(repo)
+    ) {
+      return { owner, repo };
+    }
+    return null;
+  }
+
+  if (/[?#]/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/\/+$/, "").replace(/\.git$/i, "");
+  const match = /^([^/\s]+)\/([^/\s]+)$/.exec(cleaned);
   const [, owner, repo] = match ?? [];
-  if (owner && repo) {
+  if (
+    owner &&
+    repo &&
+    isValidGitHubSegment(owner) &&
+    isValidGitHubSegment(repo)
+  ) {
     return { owner, repo };
   }
   return null;
@@ -270,6 +371,137 @@ function parseRepoRef(input: string): {
     );
   }
   return parsed;
+}
+
+/**
+ * Extract normalized `owner/repo` from a GitHub git remote URL (HTTPS,
+ * `ssh://`, or SCP-style `git@github.com:owner/repo.git`). Returns `null`
+ * for non-GitHub or malformed remotes.
+ */
+export function parseGitHubRemoteUrl(
+  rawUrl: string,
+): { readonly owner: string; readonly repo: string } | null {
+  const trimmed = rawUrl.trim();
+  if (/^(?:https|ssh):\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (url.search !== "" || url.hash !== "") {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    const allowedHost =
+      url.protocol === "https:"
+        ? host === "github.com"
+        : url.protocol === "ssh:"
+          ? host === "github.com" || host === "ssh.github.com"
+          : false;
+    if (!allowedHost) {
+      return null;
+    }
+    const cleanedPath = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+    const match = /^\/([^/\s]+)\/([^/\s]+)$/.exec(cleanedPath);
+    const [, owner, repo] = match ?? [];
+    if (
+      owner &&
+      repo &&
+      isValidGitHubSegment(owner) &&
+      isValidGitHubSegment(repo)
+    ) {
+      return { owner: owner.toLowerCase(), repo: repo.toLowerCase() };
+    }
+    return null;
+  }
+
+  if (/[?#]/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/\/+$/, "").replace(/\.git$/i, "");
+  const match = /^git@github\.com:([^/\s]+)\/([^/\s]+)$/i.exec(cleaned);
+  const [, owner, repo] = match ?? [];
+  if (
+    owner &&
+    repo &&
+    isValidGitHubSegment(owner) &&
+    isValidGitHubSegment(repo)
+  ) {
+    return { owner: owner.toLowerCase(), repo: repo.toLowerCase() };
+  }
+  return null;
+}
+
+function defaultDetectWorkspaceRepo(workdir: string): string | undefined {
+  const res = spawnSync(
+    "git",
+    [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "-C",
+      workdir,
+      "remote",
+      "get-url",
+      "origin",
+    ],
+    {
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+      encoding: "utf8",
+      timeout: GIT_TIMEOUT_MS,
+    },
+  );
+  if (res.status !== 0 || res.error) return undefined;
+  const parsed = parseGitHubRemoteUrl(res.stdout);
+  return parsed ? `${parsed.owner}/${parsed.repo}` : undefined;
+}
+
+/**
+ * Parse a comma-separated list of GitHub repositories (`owner/repo` or GitHub
+ * repository URLs) into normalized lowercase `owner/repo` strings. Throws on
+ * malformed entries so operator allow-lists fail closed.
+ */
+export function parseAllowedRepos(raw?: string): readonly string[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [];
+  const entries = trimmed
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (entries.length === 0) {
+    throw new Error(
+      `Invalid repository "${raw}". Expected owner/repo or a GitHub repository URL.`,
+    );
+  }
+  const normalized = new Set<string>();
+  for (const entry of entries) {
+    const parsed = parseRepoRef(entry);
+    normalized.add(
+      `${parsed.owner.toLowerCase()}/${parsed.repo.toLowerCase()}`,
+    );
+  }
+  return [...normalized];
+}
+
+/**
+ * Resolve the operator-controlled repository allow-list for GitHub-backed MCP
+ * tools (`--allowed-repos` first, then `LOUPE_MCP_ALLOWED_REPOS`). Returns
+ * `undefined` when neither is set so the server binds to the startup workspace
+ * repository automatically.
+ */
+export function resolveMcpAllowedRepos(
+  cliFlag?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): readonly string[] | undefined {
+  const fromFlag = cliFlag?.trim();
+  if (fromFlag) return parseAllowedRepos(fromFlag);
+  const fromEnv = env["LOUPE_MCP_ALLOWED_REPOS"]?.trim();
+  if (fromEnv) return parseAllowedRepos(fromEnv);
+  return undefined;
 }
 
 function defaultDetectChangedFiles(workdir: string): string[] {
@@ -570,6 +802,51 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
   const collectHotspotsFn = deps.collectChurnHotspots ?? collectChurnHotspots;
   const detectChangedFilesFn =
     deps.detectChangedFiles ?? defaultDetectChangedFiles;
+  const detectWorkspaceRepoFn =
+    deps.detectWorkspaceRepo ?? defaultDetectWorkspaceRepo;
+  const startupWorkdir = resolve(
+    process.env["LOUPE_MCP_WORKDIR"]?.trim() || process.cwd(),
+  );
+
+  // Bind GitHub-backed tools (`loupe_list_threads`, `loupe_scorecard`) to an
+  // operator-controlled repository allow-list established at startup (explicit
+  // allow-list first, else startup workspace git `origin` remote; fail closed
+  // when neither is available) so prompt-injected tool arguments cannot read
+  // arbitrary repositories accessible to the operator's token.
+  const allowedRepoSet = new Set<string>();
+  const explicitAllowedRepos =
+    deps.allowedRepos !== undefined
+      ? deps.allowedRepos.map((entry) => {
+          const parsed = parseRepoRef(entry);
+          return `${parsed.owner.toLowerCase()}/${parsed.repo.toLowerCase()}`;
+        })
+      : resolveMcpAllowedRepos();
+  if (explicitAllowedRepos !== undefined) {
+    for (const repo of explicitAllowedRepos) {
+      allowedRepoSet.add(repo);
+    }
+  } else {
+    const detected = detectWorkspaceRepoFn(startupWorkdir);
+    if (detected) {
+      const parsed = parseRepoRef(detected);
+      allowedRepoSet.add(
+        `${parsed.owner.toLowerCase()}/${parsed.repo.toLowerCase()}`,
+      );
+    }
+  }
+
+  function assertAllowedRepo(owner: string, repo: string): void {
+    const normalized = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
+    if (allowedRepoSet.has(normalized)) return;
+    if (allowedRepoSet.size === 0) {
+      throw new Error(
+        `Repository "${owner}/${repo}" is not allowed: no trusted workspace repository was detected at MCP startup. Run "loupe mcp" inside a GitHub git checkout or configure --allowed-repos / LOUPE_MCP_ALLOWED_REPOS.`,
+      );
+    }
+    throw new Error(
+      `Repository "${owner}/${repo}" is not permitted by this MCP server (allowed: ${[...allowedRepoSet].join(", ")}). Cross-repository GitHub reads require explicit operator opt-in via --allowed-repos or LOUPE_MCP_ALLOWED_REPOS.`,
+    );
+  }
 
   const server = new McpServer(LOUPE_MCP_SERVER_INFO, {
     capabilities: { tools: {} },
@@ -811,7 +1088,11 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   reviewerProfile?.verifyModel ?? settings.verifyModel,
                 verifyReasoning:
                   reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
-                verifyCommand: input.verifyCommand,
+                // Boolean opt-out only: the command string never comes from config.
+                verifyCommand:
+                  reviewerProfile?.verifyCommand === false
+                    ? undefined
+                    : input.verifyCommand,
                 pathInstructions: reviewerProfile?.pathInstructions,
                 precedentsText:
                   reviewerProfile?.precedentsText ?? settings.precedentsText,
@@ -1086,6 +1367,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
     (input) =>
       runTool("loupe_list_threads", async () => {
         const { owner, repo, pullNumber } = parsePrRef(input.pr);
+        assertAllowedRepo(owner, repo);
         const token = resolveTokenFn();
         const octokit = makeOctokitFn(token, logger);
         const threads = await listLoupeThreadsFn(
@@ -1126,6 +1408,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
     (input) =>
       runTool("loupe_scorecard", async () => {
         const { owner, repo } = parseRepoRef(input.repo);
+        assertAllowedRepo(owner, repo);
         const token = resolveTokenFn();
         const octokit = makeOctokitFn(token, logger);
         const prs = await harvestOutcomesFn(octokit, {

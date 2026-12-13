@@ -68,6 +68,15 @@ therefore requires a forwarded `CODEX_API_KEY` or `OPENAI_API_KEY` (which loupe
 mirrors to `CODEX_API_KEY`). A genuinely missing key surfaces as the harness's
 own auth error (visible at `LOG_LEVEL=debug`).
 
+> **Note for `@loupe <question>` and `@loupe fix`:** PR-comment chat and fix
+> commands always run through the shell-free in-process `pi` harness even when
+> `whip`, `claude`, or `codex` is configured. Local CLI logins (`~/.whip`,
+> `~/.claude`) are not used on those paths: configure API keys via the
+> credential chain (`INFERENCE_API_KEY` for default config-less `whip`,
+> `whip.provider.apiKeyEnv` when a `whip` block is configured,
+> `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY` / `CODEX_API_KEY`, which Loupe
+> mirrors to `OPENAI_API_KEY` for `codex`).
+
 ## In CI
 
 The harness runs on the runner, so its key must reach the job env. With a whip

@@ -42,7 +42,7 @@ Head moves to C, `compareCommits B..C` returns only files outside this reviewer'
 
 ## Forced full run
 
-`@loupe review` calls the same pipeline with `full = true`. Every in-scope file is reviewed, prior threads for this reviewer on in-scope files are reconciled statefully (or deleted, or kept, per `priorComments`), and the summary is rewritten with a fresh stat line.
+`@loupe review` calls the same pipeline with `full = true`. Every in-scope file is reviewed, prior threads for this reviewer on in-scope files are reconciled statefully (or deleted, or kept, per `priorComments`), and the summary is rewritten with a fresh stat line. The exact chat command `@loupe review delta` runs the same pipeline with `full = false` instead, so it behaves like a push-triggered incremental run (including the title gate).
 
 ## Stateful thread reconciliation (`priorComments: "resolve"`)
 

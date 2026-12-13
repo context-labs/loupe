@@ -145,6 +145,12 @@ Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigrav
 bun run packages/action/src/cli.ts mcp
 ```
 
+Pass `--no-env-file` when launching against untrusted repositories so Bun does not auto-load `.env` files from the repository directory (which could otherwise supply `LOUPE_MCP_WORKDIR` or `LOUPE_MCP_ALLOWED_REPOS`).
+
+Repository scope for GitHub-backed MCP tools (`loupe_list_threads`, `loupe_scorecard`) is operator-controlled at server startup only:
+
+- `--allowed-repos <repos>` (or `LOUPE_MCP_ALLOWED_REPOS`): comma-separated GitHub `owner/repo` allow-list for `loupe_list_threads` and `loupe_scorecard`. When omitted, `loupe mcp` binds automatically to the startup workspace's GitHub `origin` git remote (`LOUPE_MCP_WORKDIR` or `cwd`) and rejects requests for any other repository before resolving a GitHub token or calling Octokit (failing closed when started outside a GitHub git checkout). Fork checkouts targeting an upstream repository, custom SSH host aliases (e.g. `git@github.com-work:`), and `git://` remotes must pass `--allowed-repos` explicitly.
+
 Exposed tools:
 
 - `loupe_review_local`: run a shift-left local review and return structured findings and verdict (`approve`, `comment`, `request_changes`, `incomplete` on partial multi-reviewer failure without blockers, or `skipped` with empty `filesReviewed` when zero configured reviewers match or when an explicitly named `reviewer` does not match any changed files). Auto-discovers `.loupe.json` then `.loupe/config.json` when `config` is omitted; when `reviewer` is omitted and a config file is loaded, matches reviewer scopes before lazily loading prompt files and runs matching reviewers concurrently with cross-reviewer deduplication and abort-signal propagation. In multi-reviewer mode, each merged finding/concern carries `reviewer` and the response includes a `reviewers` array with `{ name, ok, summary, inlineCount, overflowCount, droppedCount, requestedChanges, diagnostics }` on success or `{ name, ok: false, error }` on failure. Accepts optional `cacheRetention` (`none` | `short` | `long`, overriding config and per-leg settings).
