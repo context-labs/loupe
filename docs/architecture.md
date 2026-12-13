@@ -28,11 +28,20 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
    routed to `logger.debug` so expected 404s (probing optional docs) stay quiet.
 3. **Filter** - keep files under `subdir` and matching `include`/`exclude`
    (`picomatch`). No files in scope -> return early (reviewer skipped).
-4. **Prompt** — `agentic = req.agentic ?? true`. `buildSystemPrompt` layers
-   guidance + reasoning note + tool directive (headless vs agentic) + output
-   contract; `buildUserPrompt` is PR metadata + conventions + rendered diff.
-5. **Run** — pick `harnessCwd` (subdir if it exists on disk, else workdir, else
-   cwd; warn in agentic mode if absent). Call `harness.review(ctx)`.
+4. **Prompt** - validate checkout via `checkoutValid` (`false` when explicitly
+   disabled or when a caller-supplied `verifiedHeadSha` no longer matches
+   `pull.headSha`) and `hasCheckout = checkoutValid && existsSync(scoped)`
+   (resolving `subdir` within `req.workdir` via `resolveWithin` only when
+   `checkoutValid` is true). Effective mode is
+   `agentic = (req.agentic ?? true) && hasCheckout` (forcing headless mode when
+   no valid checkout exists). `buildSystemPrompt` layers guidance + reasoning
+   note + tool directive (headless vs agentic) + output contract;
+   `buildUserPrompt` is PR metadata + conventions + rendered diff.
+5. **Run** - pick `harnessCwd`: use `scoped` when `hasCheckout` is true;
+   otherwise create and isolate the harness inside a fresh temporary empty
+   directory (cleaned up in `finally`, never retaining `workdir` or
+   `process.cwd()`, with a warning when `req.agentic ?? true` was requested).
+   Call `harness.review(ctx)`.
 6. **Parse** — `parseReviewOutput` extracts the last JSON object and validates
    each finding independently (one malformed finding is dropped, not fatal).
 7. **Validate** — `validateFindings` splits findings into `inline` (their

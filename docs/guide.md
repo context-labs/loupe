@@ -25,15 +25,23 @@ Requires [Bun](https://bun.sh) 1.4.5. The built-in `pi` harness runs in-process 
 
 ## Run a review locally
 
+Agentic `review <pr>` verifies `--workdir` (default: current working directory) fail-closed before resolving or invoking a harness: it must be a git checkout of the target repository at the exact PR head SHA. To review purely from the GitHub diff without a matching local checkout, pass `--no-agentic` (or use a `--config` where every reviewer sets `agentic: false`).
+
 ```bash
+# prerequisite for agentic review: check out the PR head SHA first
+gh pr checkout 123 # or: git fetch origin <head-ref> && git checkout <head-sha>
+
 # defaults: whip harness, model precedence (flag/input -> config model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro), harness-default reasoning effort, agentic
 bun run packages/action/src/cli.ts review owner/repo#123
 
 # PR URL also works
 bun run packages/action/src/cli.ts review https://github.com/owner/repo/pull/123
+
+# diff-only review without a local checkout
+bun run packages/action/src/cli.ts review owner/repo#123 --no-agentic --dry-run
 ```
 
-Always start with `--dry-run` — it computes and prints the review without posting:
+Always start with `--dry-run` (computes and prints the review without posting):
 
 ```bash
 LOG_LEVEL=debug bun run packages/action/src/cli.ts review owner/repo#123 --dry-run
@@ -142,14 +150,17 @@ Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--
 Run Loupe as a stdio JSON-RPC 2.0 MCP server so Claude Code, Codex, and Antigravity can invoke Loupe natively mid-session:
 
 ```bash
-bun run packages/action/src/cli.ts mcp
+bun --no-env-file run packages/action/src/cli.ts mcp -w /path/to/repo
 ```
 
-Pass `--no-env-file` when launching against untrusted repositories so Bun does not auto-load `.env` files from the repository directory (which could otherwise supply `LOUPE_MCP_WORKDIR` or `LOUPE_MCP_ALLOWED_REPOS`).
+Pass `--no-env-file` (and explicit `-w, --workdir`) when launching against untrusted repositories so Bun does not auto-load `.env` files from the repository directory (which could otherwise supply `LOUPE_VERIFY_COMMAND`, `LOUPE_MCP_WORKDIR`, `LOUPE_MCP_ALLOWED_REPOS`, or `LOUPE_ALLOWED_PROVIDER_HOSTS`).
 
-Repository scope for GitHub-backed MCP tools (`loupe_list_threads`, `loupe_scorecard`) is operator-controlled at server startup only:
+Security boundaries for `mcp` are operator-controlled at server startup only:
 
-- `--allowed-repos <repos>` (or `LOUPE_MCP_ALLOWED_REPOS`): comma-separated GitHub `owner/repo` allow-list for `loupe_list_threads` and `loupe_scorecard`. When omitted, `loupe mcp` binds automatically to the startup workspace's GitHub `origin` git remote (`LOUPE_MCP_WORKDIR` or `cwd`) and rejects requests for any other repository before resolving a GitHub token or calling Octokit (failing closed when started outside a GitHub git checkout). Fork checkouts targeting an upstream repository, custom SSH host aliases (e.g. `git@github.com-work:`), and `git://` remotes must pass `--allowed-repos` explicitly.
+- `-w, --workdir <dir>` (or `LOUPE_MCP_WORKDIR`, defaults to `cwd`): binds `loupe_review_local` and `loupe_hotspots` to a trusted workspace root. Caller-supplied `workdir` and `config` paths escaping this root (including `..`, absolute `config` paths, and symlinks through `.loupe.json`, `.loupe/config.json`, or `.loupe/`) are rejected.
+- `--allowed-repos <repos>` (or `LOUPE_MCP_ALLOWED_REPOS`): comma-separated GitHub `owner/repo` allow-list for `loupe_list_threads` and `loupe_scorecard`. When omitted, `loupe mcp` binds automatically to the startup workspace's GitHub `origin` git remote (`-w`/`LOUPE_MCP_WORKDIR` or `cwd`) and rejects requests for any other repository before resolving a GitHub token or calling Octokit (failing closed when started outside a GitHub git checkout). Fork checkouts targeting an upstream repository, custom SSH host aliases (e.g. `git@github.com-work:`), and `git://` remotes must pass `--allowed-repos` explicitly.
+- `--allowed-provider-hosts <hosts>` (or `LOUPE_ALLOWED_PROVIDER_HOSTS`): comma-separated allow-list required before `loupe_review_local` accepts any `.loupe.json` or `.loupe/config.json` `whip` provider block (unset/empty fails closed; embedded URL credentials, private/local addresses, and infrastructure or workstation secret `apiKeyEnv` names are rejected across `whip.provider` and `whip.providers[]`).
+- `--verify-command <cmd>` (or `LOUPE_VERIFY_COMMAND`): attaches a fixed type-check or lint command as ground truth for `loupe_review_local`. The default TS/JS/tsconfig/package.json file gate still applies, so the command is skipped when no scoped file matches; set a reviewer's `verifyCommand` to `false` in `.loupe.json` to opt out (see the [`verifyCommand` field](./configuration.md#reviewer-fields)). Verification commands are never accepted as MCP tool arguments.
 
 Exposed tools:
 
@@ -188,7 +199,7 @@ enables the fail-open Loupe Review check run.
 | `--prompt-file <path>`                   | —                                               | Custom reviewer guidance (single-reviewer mode).                                                |
 | `-c, --conventions <paths>`              | `CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md` | Repo docs to enforce.                                                                           |
 | `-p, --providers <spec>`                 | `env,dotenv`                                    | Credential provider chain.                                                                      |
-| `-w, --workdir <dir>`                    | cwd                                             | Repo checkout the harness may explore.                                                          |
+| `-w, --workdir <dir>`                    | cwd                                             | Repo checkout the harness may explore. Agentic `review <pr>` fails closed unless this directory is a git checkout of the target repo at the exact PR head SHA (`--no-agentic`, or a config where all reviewers have `agentic: false`, skips the checkout requirement and runs diff-only). |
 | `--dry-run`                              | off                                             | Compute + print, do not post.                                                                   |
 | `-t, --token <token>`                    | —                                               | GitHub token override.                                                                          |
 | `--infisical-env`, `--infisical-project` | —                                               | Infisical provider options.                                                                     |
