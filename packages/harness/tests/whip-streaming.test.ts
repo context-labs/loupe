@@ -325,9 +325,9 @@ it("combines cost-only standalone usage with token-bearing done.usage without do
   const { logger, run, trace } = setup();
   await expect(
     run(`
-    send({ type: "usage", cost_usd: 0.01, turns: 1 });
+    send({ type: "usage", cost_usd: 0.01, durationMs: 40, turns: 1 });
     send({ type: "done", text: "ok", usage: {
-      inputTokens: 12, outputTokens: 5, totalTokens: 17, costUsd: 0.01,
+      inputTokens: 12, outputTokens: 5, totalTokens: 17, costUsd: 0.01, durationMs: 40, turns: 1,
     } });
   `),
   ).resolves.toBe("ok");
@@ -336,12 +336,19 @@ it("combines cost-only standalone usage with token-bearing done.usage without do
     .map(([event]) => event)
     .filter((event) => event.type === "usage");
   expect(usage).toHaveLength(2);
-  expect(usage[0]).toMatchObject({ totalTokens: 0, costUsd: 0.01 });
+  expect(usage[0]).toMatchObject({
+    totalTokens: 0,
+    costUsd: 0.01,
+    durationMs: 40,
+    turns: 1,
+  });
   expect(usage[1]).toMatchObject({
     inputTokens: 12,
     outputTokens: 5,
     totalTokens: 17,
     costUsd: undefined,
+    durationMs: undefined,
+    turns: 0,
   });
   expect(logger.info).toHaveBeenCalledWith(
     "whip session summary",

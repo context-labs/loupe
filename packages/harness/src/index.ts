@@ -1058,12 +1058,18 @@ export function runWhipStreaming(
           const hasCost = (t.costUsd ?? 0) > 0;
           let effective = t;
           if (type === "done") {
-            // The done payload summarizes standalone reports; keep only components not already reported.
+            // Standalone token and cost reports take precedence per component;
+            // done.usage fills whichever component was not already reported,
+            // without duplicating duration or turn counts from earlier reports.
             if (sawStandaloneTokenUsage && sawStandaloneCostUsage) continue;
+            const stripTiming = sawStandaloneUsage
+              ? { durationMs: undefined, turns: 0 }
+              : {};
             if (sawStandaloneTokenUsage) {
               if (!hasCost) continue;
               effective = {
                 ...t,
+                ...stripTiming,
                 inputTokens: 0,
                 outputTokens: 0,
                 cacheReadTokens: 0,
@@ -1073,7 +1079,9 @@ export function runWhipStreaming(
               };
             } else if (sawStandaloneCostUsage) {
               if (!hasTokens) continue;
-              effective = { ...t, costUsd: undefined };
+              effective = { ...t, ...stripTiming, costUsd: undefined };
+            } else if (sawStandaloneUsage) {
+              effective = { ...t, ...stripTiming };
             }
           } else if (type === "usage") {
             sawStandaloneUsage = true;
