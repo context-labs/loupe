@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
 import {
+  aggregateReviewOutcomes,
   applyCarriedSummaryCounts,
   assembleCombinedSummary,
   checkPrOpen,
@@ -135,14 +136,21 @@ function publishedBeforeFailure(meta: PostReviewPublishMeta | undefined): {
   if (!meta) return {};
   const inline =
     meta.effectiveInline ?? meta.postedComments.map((c) => c.finding);
+  const overflow = meta.overflow ?? [];
   const demotedBy422 = meta.demotedBy422 ?? [];
-  if (!meta.requestedChanges && inline.length === 0 && !demotedBy422.length) {
+  if (
+    !meta.requestedChanges &&
+    inline.length === 0 &&
+    overflow.length === 0 &&
+    demotedBy422.length === 0
+  ) {
     return {};
   }
   return {
     published: {
       requestedChanges: meta.requestedChanges,
       inline,
+      ...(overflow.length > 0 ? { overflow } : {}),
       ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     },
   };
@@ -320,11 +328,11 @@ function applyUpgradeToReviewerOutcome(
   upgradedFinding: Finding,
   existingUrl?: string,
 ): ReviewerOutcome {
-  if (!outcome.ok) return outcome;
   const prevSev = previousFinding.severity;
   const nextSev = upgradedFinding.severity;
   let replacedInline = false;
-  const nextInline = outcome.result.inline.map((item) => {
+  const inline = outcome.ok ? outcome.result.inline : outcome.published?.inline;
+  const nextInline = (inline ?? []).map((item) => {
     if (
       !replacedInline &&
       (item === previousFinding ||
@@ -337,6 +345,11 @@ function applyUpgradeToReviewerOutcome(
     }
     return item;
   });
+  if (!outcome.ok) {
+    return outcome.published && replacedInline
+      ? { ...outcome, published: { ...outcome.published, inline: nextInline } }
+      : outcome;
+  }
   let nextSummaryBody = outcome.result.summaryBody;
   if (nextSummaryBody) {
     const parsed = parseSummaryRow(nextSummaryBody);
@@ -441,19 +454,24 @@ function applyUpgradeToReviewerOutcome(
 }
 
 function markOutcomeRequestedChanges(
-  outcome: ReviewerOutcome | undefined,
+  outcome: ReviewerOutcome,
   backsUpgrade = false,
-): ReviewerOutcome | undefined {
-  if (!outcome || !outcome.ok || outcome.result.requestedChanges) {
-    return outcome;
+): ReviewerOutcome {
+  const verdict = {
+    requestedChanges: true,
+    ...(backsUpgrade ? { requestedChangesBacksUpgrade: true } : {}),
+  };
+  if (!outcome.ok) {
+    if (outcome.published?.requestedChanges) return outcome;
+    return {
+      ...outcome,
+      published: { inline: [], ...outcome.published, ...verdict },
+    };
   }
+  if (outcome.result.requestedChanges) return outcome;
   return {
     ...outcome,
-    result: {
-      ...outcome.result,
-      requestedChanges: true,
-      ...(backsUpgrade ? { requestedChangesBacksUpgrade: true } : {}),
-    },
+    result: { ...outcome.result, ...verdict },
   };
 }
 
@@ -621,7 +639,7 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
       : undefined;
   return {
     verdict: bits.join(" · "),
-    scope: "—",
+    scope: "\u2014",
     ...(takeaway ? { takeaway } : {}),
     ...(result.reviewedHeadSha ? { sha: result.reviewedHeadSha } : {}),
     blockers,
@@ -653,11 +671,21 @@ function outcomeToSection(
     const failedVerifyModel = outcome.verifyModel
       ? formatModelDisplay(outcome.verifyModel)
       : configuredModels.verifyModel;
+    const published = outcome.published;
+    const blockers = published
+      ? aggregateReviewOutcomes([outcome]).blockers
+      : 0;
+    const anchoredBlockers =
+      published?.inline.filter((finding) => finding.severity === "blocker")
+        .length ?? 0;
     row = {
       verdict: "⚠️ Failed",
-      scope: "—",
+      scope: "\u2014",
       takeaway: firstLine || "Reviewer failed",
       failed: true,
+      ...(blockers > 0
+        ? { blockers, unanchoredBlockers: blockers - anchoredBlockers }
+        : {}),
       ...(failedModel ? { model: failedModel } : {}),
       ...(failedPanelModels && failedPanelModels.length > 0
         ? { panelModels: failedPanelModels }
@@ -1003,7 +1031,7 @@ async function runReviewsInner(
   };
 
   // Build the RunInput for each reviewer (or a single default review) without
-  // posting — the orchestrator deduplicates the union before publishing.
+  // posting. The orchestrator deduplicates the union before publishing.
   type InputEntry = {
     label: string;
     input: RunInput;
@@ -2055,9 +2083,10 @@ async function runReviewsInner(
                   dedupState.requestedChangesSubmitted
                 ) {
                   for (const slotIdx of upgradedToBlockerOwnerSlots) {
-                    outcomeSlots[slotIdx] = markOutcomeRequestedChanges(
-                      outcomeSlots[slotIdx],
-                    );
+                    const owner = outcomeSlots[slotIdx];
+                    if (owner)
+                      outcomeSlots[slotIdx] =
+                        markOutcomeRequestedChanges(owner);
                   }
                 }
 
@@ -2128,9 +2157,10 @@ async function runReviewsInner(
                   dedupState.requestedChangesSubmitted
                 ) {
                   for (const slotIdx of upgradedToBlockerOwnerSlots) {
-                    outcomeSlots[slotIdx] = markOutcomeRequestedChanges(
-                      outcomeSlots[slotIdx],
-                    );
+                    const owner = outcomeSlots[slotIdx];
+                    if (owner)
+                      outcomeSlots[slotIdx] =
+                        markOutcomeRequestedChanges(owner);
                   }
                 }
                 const reason = err instanceof Error ? err.message : String(err);
@@ -2145,6 +2175,12 @@ async function runReviewsInner(
                   ...rowModelsFromInput(input),
                   ...publishedBeforeFailure(publishMeta),
                 };
+                if (requestChangesFromUpgrade) {
+                  finalOutcome = markOutcomeRequestedChanges(
+                    finalOutcome,
+                    true,
+                  );
+                }
               }
             }
           }
@@ -3019,16 +3055,18 @@ async function runReviewsInner(
             batchDedupState.requestedChangesSubmitted
           ) {
             for (const slotIdx of upgradedToBlockerOwnerSlots) {
-              const updatedSlot = markOutcomeRequestedChanges(
-                batchOutcomeSlots.get(slotIdx),
-              );
-              if (updatedSlot) batchOutcomeSlots.set(slotIdx, updatedSlot);
+              const owner = batchOutcomeSlots.get(slotIdx);
+              if (owner) {
+                batchOutcomeSlots.set(
+                  slotIdx,
+                  markOutcomeRequestedChanges(owner),
+                );
+              }
             }
           }
-          const finalBatchOutcome =
-            res.outcome.ok && requestChangesFromUpgrade
-              ? (markOutcomeRequestedChanges(res.outcome, true) ?? res.outcome)
-              : res.outcome;
+          const finalBatchOutcome = requestChangesFromUpgrade
+            ? markOutcomeRequestedChanges(res.outcome, true)
+            : res.outcome;
           batchOutcomeSlots.set(res.index, finalBatchOutcome);
         };
 
@@ -3098,9 +3136,7 @@ async function runReviewsInner(
         (o.result.skipped !== undefined || isNotRunSummary(o.result.summary)),
     );
   if (allNonEmptySkipped) {
-    logger.warn(
-      "Skipping combined summary — all active reviewers were skipped",
-    );
+    logger.warn("Skipping combined summary: all active reviewers were skipped");
     return outcomes;
   }
 
@@ -3126,9 +3162,12 @@ async function runReviewsInner(
       sharedOctokit,
       ref,
       renderCombinedSummary(outcomes, ref),
-      ...(createdRequestChangesReviewIds.length > 0
-        ? [{ createdReviewIds: createdRequestChangesReviewIds }]
-        : []),
+      {
+        createdReviewIds: createdRequestChangesReviewIds,
+        onPreparedBody: (body) => {
+          combinedSummaryBody = body;
+        },
+      },
     );
     if (typeof upserted === "string") {
       combinedSummaryBody = upserted;
@@ -3139,6 +3178,9 @@ async function runReviewsInner(
   } catch (err) {
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.
+    if (combinedSummaryBody !== undefined) {
+      outcomes = applyCarriedSummaryCounts(outcomes, combinedSummaryBody);
+    }
     throw new CombinedSummaryPublicationError(err, outcomes);
   }
   // The merged summary may restore prior blockers (delta runs, not-run

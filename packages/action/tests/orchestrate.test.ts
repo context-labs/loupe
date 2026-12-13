@@ -2,13 +2,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type * as LoupeCore from "@loupe/core";
 import type {
   Finding,
   Note,
   ProducedReview,
+  PullRef,
   ReviewDiagnostics,
   ReviewResult,
+  UpsertCombinedSummaryOptions,
 } from "@loupe/core";
+import type { Octokit } from "@octokit/rest";
 import { describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../src/config";
@@ -173,7 +177,7 @@ vi.mock("../src/run", () => ({
 
 // Mock @loupe/core: keep the real dedupeFindings (used for the union), stub the
 // GitHub-posting helpers so no network call escapes.
-const core = (await vi.importActual("@loupe/core")) as Record<string, unknown>;
+const core = await vi.importActual<typeof LoupeCore>("@loupe/core");
 let mockPullTitle: string | undefined;
 let mockPullFiles: string[] = ["svc/billing.ts"];
 const mockPostIssueComment = vi.fn(async () => {});
@@ -189,7 +193,12 @@ let mockResolvedFindings: Array<{
 }> = [];
 const mockListResolvedLoupeFindings = vi.fn(async () => mockResolvedFindings);
 const mockUpsertCombinedSummary = vi.fn(
-  async (_octokit: unknown, _ref: unknown, body: string) => {
+  async (
+    _octokit: Octokit,
+    _ref: PullRef,
+    body: string,
+    _opts?: UpsertCombinedSummaryOptions,
+  ) => {
     summaryCalls.push(body);
     return { body, truncated: false };
   },
@@ -238,8 +247,12 @@ vi.mock("@loupe/core", () => ({
 // Imported after the mocks so runReviews calls our stubs.
 const { encodeSummaryRow, parseSummaryRow } = await import("@loupe/core");
 const { statusForOutcomes, summarizeOutputs } = await import("../src/output");
-const { runReviews, renderCombinedSummary, renderProgressiveCombinedSummary } =
-  await import("../src/orchestrate");
+const {
+  CombinedSummaryPublicationError,
+  runReviews,
+  renderCombinedSummary,
+  renderProgressiveCombinedSummary,
+} = await import("../src/orchestrate");
 
 const f = (
   path: string,
@@ -249,7 +262,7 @@ const f = (
 ): Finding => ({ path, line, severity, body });
 
 // Findings each reviewer produces. backend-critical and tests raise the same
-// claim (same file, within 3 lines, different wording) — the issue's pattern.
+// claim on the same file within 3 lines, with different wording.
 let findingsScript: Record<string, Finding[]> = {};
 let uncertainScript: Record<string, Finding[]> = {};
 let droppedScript: Record<string, Note[]> = {};
@@ -1084,7 +1097,79 @@ describe("runReviews streamingPublication mode", () => {
     expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
     // Even though backend-critical's publish threw, REQUEST_CHANGES MUST still have fired.
     expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+    expect(outcomes[1]).toMatchObject({
+      published: { requestedChanges: true, requestedChangesBacksUpgrade: true },
+    });
+    expect(summarizeOutputs(outcomes)).toMatchObject({
+      verdict: "changes_requested",
+      blockers: 1,
+    });
   });
+
+  it.each([false, true])(
+    "counts an accepted upgrade once when both reviewers fail (streaming: %s)",
+    async (streamingPublication) => {
+      reset();
+      mockPullTitle = "feat: partial reviews";
+      const warning = f("svc/billing.ts", 60, "warning", "Unhandled timeout");
+      const blocker = f("svc/billing.ts", 10, "blocker", "Double charge");
+      findingsScript = {
+        alpha: [blocker, warning],
+        beta: [
+          { ...blocker, severity: "warning" },
+          { ...warning, severity: "blocker" },
+        ],
+      };
+      let releaseBeta!: () => void;
+      const alphaPublished = new Promise<void>((resolve) => {
+        releaseBeta = resolve;
+      });
+      produceHook = async (name) => {
+        if (streamingPublication && name === "beta") await alphaPublished;
+      };
+      mockPublish.mockImplementationOnce(async (input: RunInput) => {
+        expect(input.reviewerName).toBe("alpha");
+        input.onPublishMeta?.({
+          postedComments: [{ finding: warning, commentId: 1 }],
+          requestedChanges: false,
+        });
+        releaseBeta();
+        throw new Error("alpha review partially published");
+      });
+      publishHook = async (name) => {
+        if (name === "beta") throw new Error("beta review failed");
+      };
+      const path = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+      const outcomes = await runReviews(
+        { ...baseConfig(path, true), streamingPublication },
+        logger as any,
+      );
+
+      expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+      expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+      expect(outcomes).toMatchObject([
+        {
+          ok: false,
+          published: {
+            inline: [{ severity: "blocker" }],
+            requestedChanges: true,
+          },
+        },
+        {
+          ok: false,
+          published: {
+            requestedChanges: true,
+            requestedChangesBacksUpgrade: true,
+          },
+        },
+      ]);
+      expect(summarizeOutputs(outcomes)).toMatchObject({
+        verdict: "changes_requested",
+        blockers: 1,
+        warnings: 0,
+      });
+    },
+  );
 
   it("reports requestedChanges=false when submitRequestChangesReview returns false (own-PR rejection) and forwards suppressedFindings", async () => {
     reset();
@@ -2882,7 +2967,7 @@ describe("streaming upgrade model and consensus threading", () => {
     expect(body).toContain("| **architecture** | 🟡 1 |");
     expect(body).not.toContain("| **architecture** | ✅ No issues |");
     expect(body).toContain(
-      "| **side-effects** | ✅ No issues | — | No remaining issues (1 duplicate covered by another reviewer). |",
+      "| **side-effects** | ✅ No issues | \u2014 | No remaining issues (1 duplicate covered by another reviewer). |",
     );
   });
 
@@ -3852,6 +3937,97 @@ describe("runReviews native check run", () => {
     const out = summarizeOutputs(outcomes);
     expect(out.verdict).toBe("changes_requested");
     expect(out.blockers).toBeGreaterThanOrEqual(1);
+  });
+
+  it("reports a carried blocker when writing the merged summary fails", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 15 } }));
+    mockChecks = { create };
+    const prior = [
+      "<!-- loupe:section:code:start -->",
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "1 file",
+        blockers: 1,
+        unanchoredBlockers: 1,
+      }),
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:summary:combined -->",
+    ].join("\n");
+    const failure = new Error("GitHub summary update failed");
+    const updateComment = vi.fn().mockRejectedValue(failure);
+    const summaryApi = {
+      paginate: vi.fn(async () => [
+        { id: 1, user: { login: "github-actions[bot]" }, body: prior },
+      ]),
+      issues: { listComments: vi.fn(), updateComment },
+    } as unknown as Octokit;
+    mockUpsertCombinedSummary.mockImplementationOnce((_api, ref, body, opts) =>
+      core.upsertCombinedSummary(summaryApi, ref, body, opts),
+    );
+    diagnosticsScript = { code: { incremental: "delta" } };
+    publishBodyScript = {
+      code: `<!-- loupe:delta -->\n${encodeSummaryRow({ verdict: "✅ No issues", scope: "1 file", blockers: 0 })}`,
+    };
+    const path = writeConfig([{ name: "code" }]);
+    const error = await runReviews(baseConfig(path, true), logger as any).catch(
+      (err: unknown) => err,
+    );
+
+    expect(updateComment).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ conclusion: "action_required" }),
+    );
+    expect(error).toBeInstanceOf(CombinedSummaryPublicationError);
+    if (!(error instanceof CombinedSummaryPublicationError)) throw error;
+    expect(error.cause).toBe(failure);
+    expect(summarizeOutputs(error.outcomes, true)).toMatchObject({
+      verdict: "changes_requested",
+      blockers: 1,
+    });
+  });
+
+  it("keeps an overflow blocker when a partial publish falls back to COMMENT", async () => {
+    reset();
+    mockPullTitle = "feat: billing";
+    const create = vi.fn(async () => ({ data: { id: 16 } }));
+    mockChecks = { create };
+    const overflow = f("svc/billing.ts", 42, "blocker", "double charge");
+    const accepted = f("svc/billing.ts", 50, "warning", "accepted warning");
+    findingsScript = { code: [accepted, overflow] };
+    mockPublish.mockImplementationOnce(async (input: RunInput) => {
+      input.onPublishMeta?.({
+        postedComments: [{ finding: accepted }],
+        overflow: [overflow],
+        requestedChanges: false,
+      });
+      throw new Error("GitHub stopped accepting inline comment batches");
+    });
+    const path = writeConfig([{ name: "code" }]);
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes[0]).toMatchObject({
+      ok: false,
+      published: { overflow: [overflow], requestedChanges: false },
+    });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conclusion: "action_required",
+        output: expect.objectContaining({
+          annotations: expect.arrayContaining([
+            expect.objectContaining({
+              end_line: 42,
+              annotation_level: "failure",
+            }),
+          ]),
+        }),
+      }),
+    );
+    expect(summarizeOutputs(outcomes)).toMatchObject({
+      verdict: "changes_requested",
+      blockers: 1,
+      warnings: 1,
+    });
   });
 
   it("keeps blockers a failed reviewer published before a 422 bisection failure", async () => {

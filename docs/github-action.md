@@ -119,6 +119,7 @@ jobs:
     permissions:
       contents: write # required only if you use @loupe fix
       pull-requests: write
+      checks: write # optional: "Loupe Review" check run with line annotations
     steps:
       - uses: actions/checkout@v4
         with:
@@ -192,8 +193,8 @@ cross-model verification); when unset, verification uses the reviewer's
 
 Opt-in. Set `verify-command` to your project's type-check (e.g. `bunx tsc
 --noEmit`) and loupe runs it once in the checkout before an agentic review,
-attaching the diagnostics for the changed files as ground truth — the model is
-told not to raise a type error the compiler doesn't report, and to treat a
+attaching the diagnostics for the changed files as ground truth. The model is
+told not to raise a type error the compiler doesn't report and to treat a
 reported error it missed as a finding. Your workflow must install the repo's
 deps first (loupe does not), or the command skips silently. **Security:** this
 is read only from the base-controlled action input / `LOUPE_VERIFY_COMMAND`,
@@ -201,8 +202,8 @@ never from a PR's `.loupe.json` (which is attacker-controlled on forks and
 would otherwise be remote code execution in the runner). The command runs with
 an explicit non-secret environment safelist (`VERIFY_ENV_SAFELIST` in
 `packages/core/src/env.ts`: `PATH`, `HOME`, `GOMEMLIMIT`, `NODE_OPTIONS`,
-toolchain/XDG/proxy vars) — workflow secrets, `GITHUB_TOKEN`, `GITHUB_ENV`, and
-OIDC request tokens are stripped.
+toolchain/XDG/proxy vars). Loupe strips workflow secrets, `GITHUB_TOKEN`,
+`GITHUB_ENV`, and OIDC request tokens.
 
 The command is gated per reviewer: a reviewer only awaits `verify-command` when
 at least one of its scoped changed files matches TS/JS extensions (`.ts`, `.tsx`,
@@ -258,21 +259,22 @@ supply a verified comment payload (ignored on all other triggers, so
 ## Review traces in the step summary
 
 After every reviewer finishes, loupe appends a bounded Markdown **review trace**
-to the Actions step summary (`GITHUB_STEP_SUMMARY`) — a multi-reviewer overview
-table (`Reviewer | Status | Harness | Model | Inspections`) when more than one
-reviewer ran, followed by each reviewer's collapsed reasoning, tool
-calls/results, reply text, and final result/error. It is automatic (the action
+to the Actions step summary (`GITHUB_STEP_SUMMARY`). When more than one reviewer
+ran, the trace starts with an overview table
+(`Reviewer | Status | Harness | Model | Inspections`). The trace includes each
+reviewer's collapsed reasoning, tool calls/results, reply text, and final
+result/error. It is automatic (the action
 already sets `GITHUB_STEP_SUMMARY`), offline (no model calls), and writes
 nothing into the repo. For local verification, set
 `GITHUB_STEP_SUMMARY=/tmp/loupe-summary.md`. See [Review traces](review-traces.md).
 
 ## Recommended posture
 
-- **Event:** use `pull_request` (fork PRs get a read-only token and no secrets),
-  never `pull_request_target` — it exposes base-repo secrets to attacker PR-head
-  content, so loupe refuses to run under it.
-- **Advisory:** `continue-on-error: true`, not a required check — findings are PR
-  comments, never a merge gate.
+- **Event.** Use `pull_request`. Fork PRs get a read-only token and no secrets.
+  Loupe refuses `pull_request_target` because it exposes base-repo secrets to
+  attacker PR-head content.
+- **Advisory.** Set `continue-on-error: true` and keep the review check optional
+  so findings remain advisory.
 - **Cadence:** `ready_for_review` + skip drafts + `concurrency: cancel-in-progress`
   so drafts are ignored and rapid pushes collapse to the latest commit.
 - **Reconciliation:** by default (`priorComments: "resolve"`), loupe reconciles
@@ -321,7 +323,7 @@ read `steps.<id>.outputs.status`:
     github-token: ${{ secrets.GITHUB_TOKEN }}
 - if: steps.loupe-run.outputs.status == 'quota'
   run: |
-    echo "loupe hit a billing/quota limit — ping #billing"
+    echo "loupe hit a billing/quota limit. Ping #billing."
     # e.g. send a Slack alert or open a tracking issue
 - if: steps.loupe-run.outputs.status == 'rate-limit'
   run: echo "loupe was throttled; consider requeuing with backoff"

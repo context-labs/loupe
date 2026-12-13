@@ -14,7 +14,7 @@ import {
   type CheckRunReviewerOutcome,
   type CheckRunReviewerResult,
 } from "../src/check-run";
-import { encodeSummaryRow } from "../src/github";
+import { encodeSummaryRow, upsertCombinedSummary } from "../src/github";
 import type { Finding } from "../src/types";
 
 const HEAD = "a".repeat(40);
@@ -147,6 +147,25 @@ describe("collectCheckRunAnnotations", () => {
     expect(annotations).toHaveLength(2);
     expect(annotations[0]!.title).toBe("[one] Leak");
     expect(annotations[1]!.annotation_level).toBe("notice");
+  });
+
+  it("keeps same-title findings with different bodies or line ranges", () => {
+    const first = f("a.ts", 3, "warning", "First issue", { title: "Leak" });
+    const { annotations, total } = collectCheckRunAnnotations([
+      ok("one", { inline: [first, { ...first, body: "Second issue" }] }),
+      ok("two", {
+        inline: [
+          { ...first, body: " FIRST   ISSUE " },
+          { ...first, startLine: 2 },
+        ],
+      }),
+    ]);
+    expect(total).toBe(3);
+    expect(annotations.map((a) => [a.start_line, a.message])).toEqual([
+      [3, "First issue"],
+      [3, "Second issue"],
+      [2, "First issue"],
+    ]);
   });
 
   it("ranks by severity and caps at 50", () => {
@@ -612,6 +631,52 @@ describe("publishReviewCheckRun", () => {
 });
 
 describe("carried and partially published counts", () => {
+  it.each([
+    { mode: "full", currentUnanchored: 1, expected: 1 },
+    { mode: "delta", currentUnanchored: 0, expected: 2 },
+  ])(
+    "counts $expected blocker(s) after merging a $mode summary",
+    async ({ mode, currentUnanchored, expected }) => {
+      const summary = (unanchoredBlockers: number, delta = false) =>
+        [
+          "<!-- loupe:section:code:start -->",
+          ...(delta ? ["<!-- loupe:delta -->"] : []),
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "1 file",
+            blockers: 1,
+            unanchoredBlockers,
+          }),
+          "<!-- loupe:section:code:end -->",
+          "<!-- loupe:summary:combined -->",
+        ].join("\n");
+      const octokit = {
+        paginate: vi.fn(async () => [
+          { id: 1, user: { login: "github-actions[bot]" }, body: summary(1) },
+        ]),
+        issues: {
+          listComments: vi.fn(),
+          updateComment: vi.fn(async () => ({})),
+        },
+      } as unknown as Octokit;
+      const delta = mode === "delta";
+      const { body } = await upsertCombinedSummary(
+        octokit,
+        { ...ref, pull_number: 7 },
+        summary(currentUnanchored, delta),
+      );
+      const finding = f("a.ts", 3, "blocker", "current blocker");
+      const outcome = ok(
+        "code",
+        delta ? { inline: [finding] } : { overflow: [finding] },
+      );
+      expect(
+        aggregateReviewOutcomes(applyCarriedSummaryCounts([outcome], body))
+          .blockers,
+      ).toBe(expected);
+    },
+  );
+
   it("raises a clean delta run to action_required from a carried summary blocker", () => {
     const body = [
       "<!-- loupe:section:code:start -->",

@@ -1,7 +1,12 @@
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
 
-import { countSeverities, parseSummaryRow, type SkipReason } from "./github";
+import {
+  countSeverities,
+  parseSummaryRow,
+  type CombinedSummaryRow,
+  type SkipReason,
+} from "./github";
 import {
   severityRank,
   type Concern,
@@ -55,7 +60,9 @@ export type CarriedReviewCounts = {
 /** What a reviewer confirmed on GitHub before its publication threw (e.g. 422 bisection). */
 export type PublishedBeforeFailure = {
   readonly requestedChanges: boolean;
+  readonly requestedChangesBacksUpgrade?: boolean;
   readonly inline: readonly Finding[];
+  readonly overflow?: readonly Finding[];
   readonly demotedBy422?: readonly Finding[];
 };
 
@@ -98,6 +105,7 @@ function findingsOf(o: CheckRunReviewerOutcome): readonly Finding[] {
   if (!o.ok) {
     return [
       ...(o.published?.inline ?? []),
+      ...(o.published?.overflow ?? []),
       ...(o.published?.demotedBy422 ?? []),
     ];
   }
@@ -108,6 +116,13 @@ function findingsOf(o: CheckRunReviewerOutcome): readonly Finding[] {
     ...(r.overflow ?? []),
     ...(r.demotedBy422 ?? []),
   ];
+}
+
+function summaryRowBlockers(row: CombinedSummaryRow | undefined): number {
+  return Math.max(
+    (row?.blockers ?? 0) + (row?.carriedUnanchoredBlockers ?? 0),
+    row?.unanchoredBlockers ?? 0,
+  );
 }
 
 /**
@@ -143,12 +158,12 @@ export function aggregateReviewOutcomes(
       const c = countSeverities(
         p?.inline ?? [],
         { concerns: [] },
-        [],
+        p?.overflow ?? [],
         p?.demotedBy422 ?? [],
       );
       blockers += Math.max(
         c.blockers,
-        p?.requestedChanges ? 1 : 0,
+        p?.requestedChanges && !p.requestedChangesBacksUpgrade ? 1 : 0,
         carried?.blockers ?? 0,
       );
       warnings += Math.max(c.warnings, carried?.warnings ?? 0);
@@ -171,8 +186,7 @@ export function aggregateReviewOutcomes(
     const reviewerBlockers = Math.max(
       counts.blockers,
       r.requestedChanges && !r.requestedChangesBacksUpgrade ? 1 : 0,
-      row?.blockers ?? 0,
-      row?.unanchoredBlockers ?? 0,
+      summaryRowBlockers(row),
       carried?.blockers ?? 0,
     );
     const reviewerWarnings = Math.max(counts.warnings, carried?.warnings ?? 0);
@@ -220,7 +234,7 @@ export function carriedCountsFromCombinedSummary(
     const row = parseSummaryRow(content);
     if (!row || row.skipped || row.running) continue;
     out.set(reviewer, {
-      blockers: Math.max(row.blockers ?? 0, row.unanchoredBlockers ?? 0),
+      blockers: summaryRowBlockers(row),
       warnings: row.warnings ?? 0,
       nits: row.nits ?? 0,
     });
@@ -313,7 +327,7 @@ function firstLine(text: string): string {
  * Collect check-run annotations from every published reviewer's inline,
  * overflow (over the comment cap), and 422-demoted findings, so findings that
  * never became inline review comments still render on the Files Changed diff.
- * Deduplicated by (path, line, severity, normalized title/body), ranked
+ * Deduplicated by path, line range, severity, and normalized title and body, ranked
  * blocker > warning > nit then reviewer/path/line, and capped at 50.
  */
 export function collectCheckRunAnnotations(
@@ -340,9 +354,14 @@ export function collectCheckRunAnnotations(
           : f.line;
       const severity: Severity = LEVEL[f.severity] ? f.severity : "nit";
       const baseTitle = f.title?.trim() || firstLine(f.body) || "Loupe finding";
-      const key = [path, f.line, severity, normalize(f.title || f.body)].join(
-        "\0",
-      );
+      const key = JSON.stringify([
+        path,
+        startLine,
+        f.line,
+        severity,
+        normalize(baseTitle),
+        normalize(f.body),
+      ]);
       if (seen.has(key)) continue;
       seen.add(key);
       candidates.push({

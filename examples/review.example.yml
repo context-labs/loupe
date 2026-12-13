@@ -65,6 +65,7 @@ jobs:
       id-token: write # if you fetch the key from an OIDC secrets manager
       contents: read
       pull-requests: write
+      checks: write # optional: "Loupe Review" check run with line annotations
     steps:
       - uses: actions/checkout@v4
       # If using claude or codex, install that CLI here (whip is downloaded and
