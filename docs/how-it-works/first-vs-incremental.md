@@ -11,7 +11,7 @@ flowchart TD
     F -->|"@loupe review or full: true"| FULL
     F -->|no| R[Find newest summary comment by me with loupe:summary:reviewer marker]
     R -->|lookup failed| UNK[Full run, clean up nothing, scope = unknown]
-    R -->|"newest has loupe:baseline-reset:reviewer"| FULL
+    R -->|"newest has loupe:baseline-reset:reviewer or sha-less degraded=1"| FULL
     R -->|none| R2[Fallback: newest review body by me with loupe:reviewer marker]
     R2 -->|none| FULL[Full run]
     R -->|complete baseline sha found| C{"sha equals head?"}
@@ -27,7 +27,7 @@ The "sha equals head" case happens on `reopened` or `ready_for_review` with no n
 
 `getLastReviewed` walks this reviewer's summary comments newest first. If it reaches a `<!-- loupe:baseline-reset:<reviewer> -->` marker (written when the reviewer's `whenChanged` trigger stopped matching and its scope was cleared) before any `sha=` marker, it stops immediately with no baseline, without falling back to older summaries or review-body markers, so the next triggered run executes a full review of every in-scope file.
 
-Degraded runs (such as a failed ensemble leg, fallback leg, failed verifier, or history lookup failure) never advance the incremental baseline SHA. They stamp `<!-- loupe:summary:<reviewer> [sha=<priorCompleteSha> ]degraded=1 attemptedSha=<headSha> -->` (preserving the prior complete `sha=<priorCompleteSha>` when one exists, or omitting `sha=` on a degraded first run) while still rendering the attempted `<headSha>` commit link and degraded badge visibly in the summary UI. When `getLastReviewed` encounters a degraded summary marker, it returns only the preserved `sha=<priorCompleteSha>` (or no baseline if none was recorded, without falling back to older review-body markers), so the next push reassesses uncovered files instead of skipping them.
+Degraded runs (such as a failed ensemble leg, fallback leg, failed verifier, or history lookup failure) never advance the incremental baseline SHA. They stamp `<!-- loupe:summary:<reviewer> [sha=<priorCompleteSha> ]degraded=1 attemptedSha=<headSha> -->` (preserving the prior complete `sha=<priorCompleteSha>` when one exists, or omitting `sha=` on a degraded first run) while still rendering the attempted `<headSha>` commit link and degraded badge visibly in the summary UI. When `getLastReviewed` encounters a degraded summary marker, it stops history traversal and returns only the preserved `sha=<priorCompleteSha>` (or no baseline if none was recorded, without falling back to older summaries or review-body markers), so the next push reassesses uncovered files instead of skipping them.
 
 ## Example: first run, then a push
 

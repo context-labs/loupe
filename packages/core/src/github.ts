@@ -390,15 +390,18 @@ export async function getLastReviewed(
       ? [...prefetchedHistory.issueComments]
       : await listIssueComments(octokit, ref);
     const reset = makeBaselineResetMarker(reviewerName);
+    const summaryPrefix = summaryMarkerPrefix(reviewerName);
     for (const comment of orderSummaryCommentsByRecency(comments, self)) {
       // A baseline reset (unmatched `whenChanged` trigger) means "no reviewed
       // baseline": stop here rather than fall back to an older marker.
       if (hasMarkerLine(comment.body, reset)) return { unknown: false };
-      const sha = shaFromMarker(
-        comment.body,
-        summaryMarkerPrefix(reviewerName),
-      );
-      if (sha) return { unknown: false, sha };
+      const parsed = parseLastMarker(comment.body, summaryPrefix);
+      if (parsed.found) {
+        if (parsed.sha) return { unknown: false, sha: parsed.sha };
+        // A sha-less degraded summary marker means no complete baseline exists:
+        // stop here rather than fall back to older summaries or review bodies.
+        if (parsed.degraded) return { unknown: false };
+      }
     }
 
     let reviews: readonly {
@@ -421,8 +424,11 @@ export async function getLastReviewed(
     }
     for (const review of [...reviews].reverse()) {
       if (review.user?.login !== self) continue;
-      const sha = shaFromMarker(review.body, markerPrefix(reviewerName));
-      if (sha) return { unknown: false, sha };
+      const parsed = parseLastMarker(review.body, markerPrefix(reviewerName));
+      if (parsed.found) {
+        if (parsed.sha) return { unknown: false, sha: parsed.sha };
+        if (parsed.degraded) return { unknown: false };
+      }
     }
   } catch (err) {
     return {
@@ -970,29 +976,60 @@ export function makeDegradedSummaryMarker(
 function makeShalessSummaryMarker(reviewerName: string | undefined): string {
   return `${summaryMarkerPrefix(reviewerName)}-->`;
 }
-function shaFromMarker(
+type ParsedMarker =
+  | { readonly found: false }
+  | {
+      readonly found: true;
+      readonly sha?: string;
+      readonly degraded: boolean;
+    };
+
+function parseLastMarker(
   body: string | null | undefined,
   prefix: string,
-): string | undefined {
-  if (!body) return undefined;
+): ParsedMarker {
+  if (!body) return { found: false };
   // A comment body can carry attacker text that quotes our marker prefix (e.g.
   // laundered into a finding), so take the LAST occurrence and require a full
   // 40-char SHA. Loupe appends its authentic marker last. An abbreviation
   // would let a forged early marker win a positional parse and suppress reviews.
   const start = body.lastIndexOf(prefix);
-  if (start < 0) return undefined;
+  if (start < 0) return { found: false };
   const contentStart = start + prefix.length;
   const end = body.indexOf("-->", contentStart);
-  if (end < 0) return undefined;
+  if (end < 0) return { found: false };
   const attrs = body.slice(contentStart, end).trim();
   const isDegradedMarker = /(?:^|\s)degraded=1(?:\s|$)/.test(attrs);
   const hasAttemptedSha = /(?:^|\s)attemptedSha=[0-9a-f]{7,40}(?:\s|$)/.test(
     attrs,
   );
+  // Require a standalone marker line before treating a sha-less degraded marker
+  // as authoritative, so an inline quote in prose cannot suppress fallback.
+  const lineStart = start === 0 ? 0 : body.lastIndexOf("\n", start - 1) + 1;
+  const nextNewline = body.indexOf("\n", end + 3);
+  const lineEnd = nextNewline < 0 ? body.length : nextNewline;
+  const isStandaloneLine =
+    body.slice(lineStart, start).trim() === "" &&
+    body.slice(end + 3, lineEnd).trim() === "";
   // A degraded marker without an explicit attemptedSha does not distinguish a
   // preserved complete baseline from the degraded head, so never trust its sha.
-  if (isDegradedMarker && !hasAttemptedSha) return undefined;
-  return /(?:^|\s)sha=([0-9a-f]{40})(?:\s|$)/.exec(attrs)?.[1];
+  const sha =
+    isDegradedMarker && !hasAttemptedSha
+      ? undefined
+      : /(?:^|\s)sha=([0-9a-f]{40})(?:\s|$)/.exec(attrs)?.[1];
+  return {
+    found: true,
+    ...(sha ? { sha } : {}),
+    degraded: isDegradedMarker && isStandaloneLine,
+  };
+}
+
+function shaFromMarker(
+  body: string | null | undefined,
+  prefix: string,
+): string | undefined {
+  const parsed = parseLastMarker(body, prefix);
+  return parsed.found ? parsed.sha : undefined;
 }
 
 /** First line of every combined summary Loupe has ever written. */

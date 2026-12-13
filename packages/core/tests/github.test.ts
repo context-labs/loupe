@@ -8888,4 +8888,101 @@ describe("degraded reviews do not advance incremental baseline", () => {
       unknown: false,
     });
   });
+
+  it("stops history traversal at a sha-less degraded summary marker without falling back to older summaries or review-body markers", async () => {
+    const olderSummarySha = "4".repeat(40);
+    const legacyReviewSha = "5".repeat(40);
+    api = octokit({
+      issueComments: [
+        {
+          id: 6,
+          body: `old standalone\n<!-- loupe:summary:stale -->\n<!-- loupe:summary:code sha=${olderSummarySha} -->`,
+          user: bot,
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: 7,
+          body: [
+            "## 🔍 Loupe review",
+            "<!-- loupe:section:code:start -->",
+            `<!-- loupe:summary:code degraded=1 attemptedSha=${sha2} -->`,
+            "<!-- loupe:section:code:end -->",
+            "<!-- loupe:section:other:start -->",
+            `<!-- loupe:summary:other sha=${sha3} -->`,
+            "<!-- loupe:section:other:end -->",
+            "<!-- loupe:summary:combined -->",
+          ].join("\n"),
+          user: bot,
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+      reviews: [
+        {
+          id: 9,
+          body: `legacy\n<!-- loupe:code sha=${legacyReviewSha} -->`,
+          user: bot,
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+    });
+    // Other reviewers in the same combined summary keep their own baseline.
+    await expect(getLastReviewed(api as never, ref, "other")).resolves.toEqual({
+      unknown: false,
+      sha: sha3,
+    });
+
+    // When the newest degraded marker preserves a prior complete baseline sha=,
+    // return that preserved sha immediately rather than falling back to older checkpoints.
+    api = octokit({
+      issueComments: [
+        {
+          id: 6,
+          body: `old standalone\n<!-- loupe:summary:code sha=${olderSummarySha} -->`,
+          user: bot,
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: 7,
+          body: `degraded\n<!-- loupe:summary:code sha=${sha1} degraded=1 attemptedSha=${sha2} -->`,
+          user: bot,
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+      reviews: [
+        {
+          id: 9,
+          body: `legacy\n<!-- loupe:code sha=${legacyReviewSha} -->`,
+          user: bot,
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha1,
+    });
+
+    // A human comment quoting a sha-less degraded marker must be ignored.
+    api = octokit({
+      issueComments: [
+        {
+          id: 6,
+          body: `clean\n<!-- loupe:summary:code sha=${sha1} -->`,
+          user: bot,
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: 8,
+          body: `<!-- loupe:summary:code degraded=1 attemptedSha=${sha2} -->`,
+          user: { login: "alice" },
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha1,
+    });
+  });
 });
