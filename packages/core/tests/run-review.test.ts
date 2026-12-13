@@ -5589,4 +5589,60 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     expect(api.calls).not.toContain("updateComment");
     expect(api.calls).not.toContain("dismissReview:777");
   });
+
+  it("no-delta propagates clearedThreadIds when sweeping an unresolvable stranded thread", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      priorSummaryBody: blockingSummary,
+      compare: ["unrelated/file.ts"],
+      staleReviews,
+    });
+    Object.assign(api.pulls, {
+      createReplyForReviewComment: vi.fn(async () => ({ data: { id: 999 } })),
+    });
+    const baseGraphql = api.graphql.getMockImplementation();
+    api.graphql.mockImplementation(
+      async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("reviewThreads(")) {
+          return {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "t-stranded-unresolvable",
+                      path: "svc/deleted.ts",
+                      line: 10,
+                      originalLine: 10,
+                      isResolved: false,
+                      isOutdated: true,
+                      resolvedBy: null,
+                      viewerCanResolve: false,
+                      comments: {
+                        nodes: [
+                          {
+                            databaseId: 901,
+                            body: `🔴 **Blocker** · \`code\`\n\nOld.\n\n<!-- loupe:code sha=${"1".repeat(40)} -->`,
+                            url: "https://example.test/stranded",
+                            author: { login: self },
+                            replyTo: null,
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          };
+        }
+        return baseGraphql ? baseGraphql(query, vars) : {};
+      },
+    );
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(request(api, harness, checkout()));
+    expect(res.summary).toBe("No in-scope changes since the last review.");
+    expect(res.clearedThreadIds).toEqual(["t-stranded-unresolvable"]);
+  });
 });

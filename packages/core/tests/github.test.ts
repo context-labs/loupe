@@ -7353,6 +7353,120 @@ describe("viewerCanResolve=false clearance replies", () => {
       }),
     ]);
   });
+
+  it("refreshes a stale clearance on unresolvable blocking threads when an active REQUEST_CHANGES review exists, and records same-head cleared IDs without duplicate replies", async () => {
+    let refreshedMeta: readonly string[] | undefined;
+    api = octokit({
+      reviews: [
+        {
+          id: 901,
+          state: "CHANGES_REQUESTED",
+          user: { login: bot.login },
+          commit_id: shaOld,
+        },
+      ],
+      threadPages: [
+        [
+          {
+            id: "t-stale-verified",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 501, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+          {
+            id: "t-same-head",
+            path: "src/a.ts",
+            line: 20,
+            viewerCanResolve: false,
+            root: { id: 502, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+                login: bot.login,
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+      onPublishMeta: (meta) => {
+        refreshedMeta = meta.clearedThreadIds;
+      },
+    });
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 501,
+        body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+      }),
+    ]);
+    expect(refreshedMeta).toEqual(["t-stale-verified", "t-same-head"]);
+
+    api = octokit({
+      reviews: [
+        {
+          id: 902,
+          state: "CHANGES_REQUESTED",
+          user: { login: bot.login },
+          commit_id: shaOld,
+        },
+      ],
+      threadPages: [
+        [
+          {
+            id: "t-stranded-stale",
+            path: "gone.ts",
+            viewerCanResolve: false,
+            root: { id: 601, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+          {
+            id: "t-stranded-same-head",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 602, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `✅ Cleared (file no longer changed in this PR). <!-- loupe:stranded-cleared sha=${shaNew} -->`,
+                login: bot.login,
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const strandedCleared = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      logger,
+      { reviewerName: "code", headSha: shaNew },
+    );
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 601,
+        body: expect.stringContaining(
+          `<!-- loupe:stranded-cleared sha=${shaNew} -->`,
+        ),
+      }),
+    ]);
+    expect(strandedCleared).toEqual([
+      "t-stranded-stale",
+      "t-stranded-same-head",
+    ]);
+  });
 });
 
 describe("scope-cleared combined summary sections", () => {

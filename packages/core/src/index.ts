@@ -1512,7 +1512,8 @@ export function reviewResultFromProduced(
       ...(produced.empty.scopeCleared && produced.empty.resetBaseline
         ? { resetBaseline: true }
         : {}),
-      ...(produced.empty.scopeCleared && produced.empty.clearedThreadIds
+      ...(produced.empty.clearedThreadIds &&
+      produced.empty.clearedThreadIds.length > 0
         ? { clearedThreadIds: produced.empty.clearedThreadIds }
         : {}),
     };
@@ -2414,23 +2415,25 @@ export async function produceReview(
           // deletion since the last review would otherwise sit there forever,
           // since no scoped refresh will ever reach them. Skipped on dry runs,
           // which must not mutate the PR.
-          if (!req.dryRun && !pull.filesTruncated) {
-            await cleanupStrandedThreads(
-              octokit,
-              req.ref,
-              pull.headPaths,
-              logger,
-              {
-                reviewerName: req.reviewerName,
-                priorComments: req.priorComments,
-                headSha: pull.headSha,
-              },
-            );
-          }
+          const clearedThreadIds =
+            !req.dryRun && !pull.filesTruncated
+              ? await cleanupStrandedThreads(
+                  octokit,
+                  req.ref,
+                  pull.headPaths,
+                  logger,
+                  {
+                    reviewerName: req.reviewerName,
+                    priorComments: req.priorComments,
+                    headSha: pull.headSha,
+                  },
+                )
+              : [];
           return makeEmptyProduced(
             req,
             pull,
             "No in-scope changes since the last review.",
+            { clearedThreadIds },
           );
         }
       } catch (err) {

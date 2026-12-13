@@ -41,7 +41,7 @@ This is the **next push** loop from the [overview](./README.md#30-second-picture
 
 ## Push that changes nothing in scope
 
-Head moves to C, `compareCommits B..C` returns only files outside this reviewer's globs. The reviewer logs "keeping prior comments" and writes no review, summary marker, or clearance (it only sweeps threads stranded on renamed or deleted paths). The summary still says `sha=B`, so the next push compares from B, not C. This differs from a **scope-cleared** reviewer (no changed PR file left in its scope, or its `whenChanged` trigger stopped matching), which sweeps its stale threads, writes a clean `<!-- loupe:stub:scope-cleared -->` section, and advances its marker to C or writes `<!-- loupe:baseline-reset:<reviewer> -->`; see [A review run](./review-run.md#step-by-step).
+Head moves to C, `compareCommits B..C` returns only files outside this reviewer's globs. The reviewer logs "keeping prior comments" and writes no review or summary checkpoint (it may still sweep threads stranded on renamed or deleted paths, posting stranded-clearance replies when resolution fails and forwarding those cleared thread IDs to stale-review dismissal). The summary still says `sha=B`, so the next push compares from B, not C. This differs from a **scope-cleared** reviewer (no changed PR file left in its scope, or its `whenChanged` trigger stopped matching), which sweeps its stale threads, writes a clean `<!-- loupe:stub:scope-cleared -->` section, and advances its marker to C or writes `<!-- loupe:baseline-reset:<reviewer> -->`; see [A review run](./review-run.md#step-by-step).
 
 ## Forced full run
 

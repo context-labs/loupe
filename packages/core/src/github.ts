@@ -1111,6 +1111,8 @@ export type PriorThreadSnapshot = {
   readonly lastSelfReplyVerifiedFixed?: boolean;
   /** True when the LATEST Loupe-authored reply is an exact stranded-cleared reply. */
   readonly lastSelfReplyStrandedCleared?: boolean;
+  /** Commit SHA recorded on the LATEST Loupe `Verified fixed` or stranded-cleared reply, if any. */
+  readonly lastSelfReplyClearanceSha?: string;
   /**
    * True when the LATEST Loupe-authored reply is any exact Loupe clearance
    * reply or a trusted `@loupe dismiss` confirmation.
@@ -2122,6 +2124,17 @@ async function snapshotPriorComments(
           isStrandedClearedReply(lastSelfReplyBody)
             ? { lastSelfReplyStrandedCleared: true }
             : {}),
+          ...(() => {
+            if (
+              lastSelfReplyBody === undefined ||
+              (!isVerifiedFixedReply(lastSelfReplyBody) &&
+                !isStrandedClearedReply(lastSelfReplyBody))
+            ) {
+              return {};
+            }
+            const sha = clearanceReplySha(lastSelfReplyBody);
+            return sha ? { lastSelfReplyClearanceSha: sha } : {};
+          })(),
           // A dismissal confirmation clears a thread for stale-review
           // dismissal just like a clearance reply, so a recurring blocker on
           // a thread whose latest Loupe reply is one must be re-flagged too.
@@ -2570,11 +2583,56 @@ export function isResolveForbiddenError(err: unknown): boolean {
   );
 }
 
+function isBlockingPriorThread(t: PriorThreadSnapshot): boolean {
+  return t.severity !== "warning" && t.severity !== "nit";
+}
+
+async function hasActiveSelfRequestChanges(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+): Promise<boolean> {
+  if (
+    typeof octokit.paginate !== "function" ||
+    typeof octokit.pulls?.listReviews !== "function"
+  ) {
+    return false;
+  }
+  try {
+    const self = await getSelfLogin(octokit);
+    const reviews = (await octokit.paginate(
+      octokit.pulls.listReviews,
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        per_page: 100,
+      },
+      capPages(),
+    )) as ReadonlyArray<{
+      readonly user?: { readonly login?: string | null } | null;
+      readonly state?: string;
+    }>;
+    return reviews.some(
+      (r) =>
+        isSameActor(r.user?.login, self) && r.state === "CHANGES_REQUESTED",
+    );
+  } catch (err) {
+    logger.warn(
+      "Could not check active REQUEST_CHANGES reviews before clearance dedup; posting fresh clearance",
+      { error: err instanceof Error ? err.message : String(err) },
+    );
+    return true;
+  }
+}
+
 /**
  * Post Loupe's idempotent stranded-thread clearance reply on a thread it cannot
- * resolve, stamped `sha=<headSha>`. Skipped when the latest Loupe reply already
- * clears the thread (`Verified fixed` or a prior stranded-cleared note).
- * Best-effort. Returns true only when a fresh reply was posted.
+ * resolve, stamped `sha=<headSha>`. Skipped when the latest Loupe reply is
+ * already a `Verified fixed` or stranded-cleared reply (returning `true` without
+ * re-posting when that reply already matches `headSha`, or posting a fresh
+ * `headSha`-stamped reply when an active Loupe `CHANGES_REQUESTED` review still
+ * needs this blocking thread cleared at the new head). Best-effort.
  */
 async function postStrandedClearedReply(
   octokit: Octokit,
@@ -2583,10 +2641,22 @@ async function postStrandedClearedReply(
   logger: Logger,
   reason?: StrandedClearedReason,
   headSha?: string,
+  checkActiveRequestChanges?: () => Promise<boolean>,
 ): Promise<boolean> {
+  if (t.lastSelfReplyVerifiedFixed || t.lastSelfReplyStrandedCleared) {
+    if (headSha && shaMatches(t.lastSelfReplyClearanceSha, headSha)) {
+      return true;
+    }
+    const needsFreshClearance =
+      headSha !== undefined &&
+      isBlockingPriorThread(t) &&
+      checkActiveRequestChanges !== undefined &&
+      (await checkActiveRequestChanges());
+    if (!needsFreshClearance) {
+      return false;
+    }
+  }
   if (
-    t.lastSelfReplyVerifiedFixed ||
-    t.lastSelfReplyStrandedCleared ||
     t.rootCommentId === undefined ||
     typeof octokit.pulls?.createReplyForReviewComment !== "function"
   ) {
@@ -2662,6 +2732,13 @@ async function cleanupPriorComments(
     );
   };
   const snapshotById = new Map(snapshot.threads.map((t) => [t.threadId, t]));
+  let activeRequestChangesPromise: Promise<boolean> | undefined;
+  const checkActiveRequestChanges = (): Promise<boolean> =>
+    (activeRequestChangesPromise ??= hasActiveSelfRequestChanges(
+      octokit,
+      ref,
+      logger,
+    ));
   const unresolvable = snapshot.threads.filter((t) => !t.viewerCanResolve);
   if (strandedCleared) {
     for (const t of unresolvable) {
@@ -2673,6 +2750,7 @@ async function cleanupPriorComments(
           logger,
           strandedCleared.reason,
           strandedCleared.headSha,
+          checkActiveRequestChanges,
         )
       ) {
         clearedThreadIds.push(t.threadId);
@@ -2702,6 +2780,7 @@ async function cleanupPriorComments(
             logger,
             strandedCleared.reason,
             strandedCleared.headSha,
+            checkActiveRequestChanges,
           )
         ) {
           clearedThreadIds.push(threadId);
@@ -7252,9 +7331,18 @@ export async function postReview(
       }
     };
 
+    let activeRequestChangesPromise: Promise<boolean> | undefined;
+    const checkActiveRequestChanges = (): Promise<boolean> =>
+      (activeRequestChangesPromise ??= hasActiveSelfRequestChanges(
+        octokit,
+        ref,
+        logger,
+      ));
+
     for (const priorThread of prior.threads) {
       const verified = verifiedById.get(priorThread.threadId);
       if (verified) {
+        let repliedVerified = false;
         if (
           verified.shouldReplyVerifiedFixed &&
           verified.prior.rootCommentId !== undefined &&
@@ -7268,6 +7356,7 @@ export async function postReview(
               `✅ Verified fixed in \`${shortSha}\`.`,
             );
             clearedThreadIds.push(verified.prior.threadId);
+            repliedVerified = true;
           } catch (err) {
             logger.warn(
               "Could not post verified-fixed reply on resolved thread",
@@ -7280,6 +7369,42 @@ export async function postReview(
           }
         } else if (verified.needsReopenSupersede) {
           await postReopenSupersede(verified.prior);
+        }
+        if (
+          !repliedVerified &&
+          !verified.prior.viewerCanResolve &&
+          (verified.prior.lastSelfReplyVerifiedFixed ||
+            verified.prior.lastSelfReplyStrandedCleared)
+        ) {
+          if (
+            shaMatches(verified.prior.lastSelfReplyClearanceSha, opts.headSha)
+          ) {
+            clearedThreadIds.push(verified.prior.threadId);
+          } else if (
+            isBlockingPriorThread(verified.prior) &&
+            verified.prior.rootCommentId !== undefined &&
+            typeof octokit.pulls?.createReplyForReviewComment === "function" &&
+            (await checkActiveRequestChanges())
+          ) {
+            try {
+              await replyToReviewComment(
+                octokit,
+                ref,
+                verified.prior.rootCommentId,
+                `✅ Verified fixed in \`${shortSha}\`.`,
+              );
+              clearedThreadIds.push(verified.prior.threadId);
+            } catch (err) {
+              logger.warn(
+                "Could not refresh verified-fixed reply on unresolvable thread",
+                {
+                  thread: verified.prior.threadId,
+                  comment: verified.prior.rootCommentId,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+            }
+          }
         }
         if (!verified.prior.viewerCanResolve) {
           warnCannotResolveOnce(verified.prior.threadId);
@@ -7328,6 +7453,7 @@ export async function postReview(
               logger,
               undefined,
               opts.headSha,
+              checkActiveRequestChanges,
             )
           ) {
             clearedThreadIds.push(priorThread.threadId);
@@ -7348,6 +7474,7 @@ export async function postReview(
                 logger,
                 undefined,
                 opts.headSha,
+                checkActiveRequestChanges,
               )
             ) {
               clearedThreadIds.push(priorThread.threadId);
