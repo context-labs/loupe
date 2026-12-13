@@ -49,7 +49,13 @@ import { z } from "zod";
 
 import { resolveProviders } from "./config";
 import { assertLocalCheckoutMatchesPr } from "./fix-guard";
-import { resolveMcpAllowedRepos, runLoupeMcpStdio } from "./mcp";
+import {
+  resolveMcpAllowedProviderHosts,
+  resolveMcpAllowedRepos,
+  resolveMcpRootDir,
+  resolveMcpVerifyCommand,
+  runLoupeMcpStdio,
+} from "./mcp";
 import {
   asDirs,
   loadReviewers,
@@ -2110,14 +2116,38 @@ program
     "Start Loupe's native JSON-RPC 2.0 MCP server over stdio for coding agents",
   )
   .option(
+    "-w, --workdir <dir>",
+    "Trusted workspace root directory for local MCP tools (falls back to LOUPE_MCP_WORKDIR or cwd)",
+  )
+  .option(
     "--allowed-repos <repos>",
     "Comma-separated GitHub owner/repo allow-list for loupe_list_threads and loupe_scorecard (falls back to LOUPE_MCP_ALLOWED_REPOS, else binds to the startup workspace git origin remote)",
   )
-  .action(async (opts: { allowedRepos?: string }) => {
-    await runLoupeMcpStdio({
-      allowedRepos: resolveMcpAllowedRepos(opts.allowedRepos),
-    });
-  });
+  .option(
+    "--allowed-provider-hosts <hosts>",
+    "Comma-separated allow-list of whip provider hosts for .loupe.json / .loupe/config.json configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+  )
+  .option(
+    "--verify-command <cmd>",
+    "Operator-controlled type-check or lint command attached as ground truth for loupe_review_local (falls back to LOUPE_VERIFY_COMMAND)",
+  )
+  .action(
+    async (opts: {
+      workdir?: string;
+      allowedRepos?: string;
+      allowedProviderHosts?: string;
+      verifyCommand?: string;
+    }) => {
+      await runLoupeMcpStdio({
+        rootDir: resolveMcpRootDir(opts.workdir),
+        allowedRepos: resolveMcpAllowedRepos(opts.allowedRepos),
+        allowedProviderHosts: resolveMcpAllowedProviderHosts(
+          opts.allowedProviderHosts,
+        ),
+        verifyCommand: resolveMcpVerifyCommand(opts.verifyCommand),
+      });
+    },
+  );
 
 if (import.meta.main) {
   program.parseAsync().catch((err: unknown) => {

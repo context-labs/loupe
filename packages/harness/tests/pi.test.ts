@@ -46,9 +46,11 @@ import {
 import {
   DEFAULT_COMPACTION_MAX_TOKENS,
   clearPiPromptCacheKeyMemo,
+  computeRetryDelayMs,
   createPiAuthContext,
   isCompleteJsonObjectText,
   lengthRecoveryThinkingLevel,
+  parseRetryAfterMs,
   wrapUpThinkingLevel,
 } from "../src/pi";
 import {
@@ -56,6 +58,58 @@ import {
   getGitNeutralizerProbeCount,
   resolveJailedPath,
 } from "../src/pi-tools";
+
+describe("pi Retry-After", () => {
+  const now = Date.UTC(2026, 9, 21, 7, 27, 50);
+
+  it.each([
+    ["retry-after: 12", 12_000],
+    ["retry-after=12", 12_000],
+    ["Retry-After: 30.", 30_000],
+    ["retry-after-ms: 250", 250],
+    ["retry-after: 500 ms", 500],
+    ["retry-after: 2 minutes", 120_000],
+    ["retry-after: 1m30s", 90_000],
+    ["retry_after: 5", 5_000],
+    ['{"Retry-After":"12.5"}', 12_500],
+    ["retry after 5s", 5_000],
+    ["retry in 8.5s", 8_500],
+    ["try again in 15 seconds", 15_000],
+    ["retry in 500ms", 500],
+    ["try again in 6m0s", 360_000],
+    ["retry in 1m30s", 90_000],
+    ["retry after 2 minutes", 120_000],
+    ["retry in 2m", 120_000],
+    ["Retry-After: Wed, 21 Oct 2026 07:28:00 GMT", 10_000],
+    ["retry-after: 21 Oct 2026 07:28:00 GMT", 10_000],
+    ["Retry-After: Wed, 21 Oct 2026 07:27:40 GMT", 0],
+    ["retry-after: 99999999999", 86_400_000],
+  ])("parses %s", (message, expectedMs) => {
+    expect(parseRetryAfterMs(message, now)).toBe(expectedMs);
+  });
+
+  it.each([
+    "retry-after: -12",
+    "retry-after: NaN",
+    "retry-after: Infinity",
+    `retry-after: ${"9".repeat(310)}`,
+    "retry-after: 21 Oct 2026",
+    "retry in -5s",
+    "retry-after: 5.5.5",
+    "retry-after: 12xyz",
+    "retry later",
+  ])("ignores %s", (message) =>
+    expect(parseRetryAfterMs(message, now)).toBeUndefined(),
+  );
+
+  it("honors the provider delay without shortening it even when backoff is disabled", () => {
+    expect(computeRetryDelayMs(0, 15_000, 1)).toBe(0);
+    expect(computeRetryDelayMs(0, 0, 0, 12_500)).toBe(12_500);
+    expect(computeRetryDelayMs(100, 15_000, 0, 1)).toBeGreaterThan(1);
+    expect(computeRetryDelayMs(100, 15_000, 0, 120_000)).toBe(120_000);
+    expect(computeRetryDelayMs(100, 80_000, 0, 120_000)).toBe(120_000);
+  });
+});
 
 const tempDirs: string[] = [];
 
@@ -3900,6 +3954,199 @@ process.exit(2);
         "anthropic/claude-opus-4-6",
         "openai/gpt-5.4",
       ]);
+    });
+
+    it.each([false, true])(
+      "keeps turn history when rate-limit retries are exhausted (fallback: %s)",
+      async (useFallback) => {
+        const workdir = makeTempDir("loupe-pi-mid-session-rate-limit-");
+        writeFileSync(join(workdir, "sample.ts"), "export const sample = 1;");
+        const primary = "anthropic/claude-opus-4-6";
+        const fallback = "openai/gpt-5.4";
+        const attempts: { model: string; toolResults: number }[] = [];
+        const attemptTimes: number[] = [];
+        const streamFn: StreamFn = (model, context) => {
+          const toolResults = context.messages.filter(
+            (message) => message.role === "toolResult",
+          ).length;
+          attempts.push({
+            model: `${model.provider}/${model.id}`,
+            toolResults,
+          });
+          attemptTimes.push(Date.now());
+          const stream = createAssistantMessageEventStream();
+          if (toolResults < 2) {
+            const message = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `read-${toolResults}`,
+                  name: "read_file",
+                  arguments: { path: "sample.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "done", reason: "toolUse", message });
+          } else if (model.provider === "anthropic") {
+            const error = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "429 Too Many Requests; retry in 50ms",
+            );
+            stream.push({ type: "error", reason: "error", error });
+          } else {
+            const message = makeAssistantMessage(
+              model,
+              [{ type: "text", text: "complete" }],
+              "stop",
+            );
+            stream.push({ type: "done", reason: "stop", message });
+          }
+          return stream;
+        };
+        const review = piHarness({
+          streamFn,
+          maxTurnRetries: 1,
+          retryBaseDelayMs: 0,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            model: primary,
+            fallbackModels: useFallback ? [primary, fallback] : [primary],
+          }),
+        );
+
+        if (useFallback) {
+          await expect(review).resolves.toBe("complete");
+        } else {
+          await expect(review).rejects.toMatchObject({ kind: "rate-limit" });
+        }
+        expect(attempts).toEqual([
+          { model: primary, toolResults: 0 },
+          { model: primary, toolResults: 1 },
+          { model: primary, toolResults: 2 },
+          { model: primary, toolResults: 2 },
+          ...(useFallback ? [{ model: fallback, toolResults: 2 }] : []),
+        ]);
+        expect(attemptTimes[3]! - attemptTimes[2]!).toBeGreaterThanOrEqual(49);
+      },
+    );
+
+    it.each([
+      { retryAfter: 60, useFallback: false },
+      { retryAfter: 60, useFallback: true },
+      { retryAfter: 26, useFallback: true },
+    ])(
+      "skips a retry that leaves too little wall time (Retry-After: $retryAfter, fallback: $useFallback)",
+      async ({ retryAfter, useFallback }) => {
+        const workdir = makeTempDir("loupe-pi-retry-deadline-");
+        const primary = "anthropic/claude-opus-4-6";
+        const fallback = "openai/gpt-5.4";
+        const attempts: { model: string; elapsedMs: number }[] = [];
+        vi.useFakeTimers();
+        try {
+          const start = Date.now();
+          const streamFn: StreamFn = (model) => {
+            attempts.push({
+              model: `${model.provider}/${model.id}`,
+              elapsedMs: Date.now() - start,
+            });
+            const stream = createAssistantMessageEventStream();
+            if (model.provider === "openai") {
+              const message = makeAssistantMessage(
+                model,
+                [{ type: "text", text: "fallback complete" }],
+                "stop",
+              );
+              stream.push({ type: "done", reason: "stop", message });
+            } else if (attempts.length === 1) {
+              const error = makeAssistantMessage(
+                model,
+                [],
+                "error",
+                `429 Too Many Requests. Retry-After: ${retryAfter}`,
+              );
+              stream.push({ type: "error", reason: "error", error });
+            }
+            return stream;
+          };
+          const review = piHarness({
+            streamFn,
+            maxTurnRetries: 1,
+            timeoutMs: 30_000,
+            retryBaseDelayMs: 0,
+          }).review(
+            makeHarnessContext(workdir, {
+              agentic: false,
+              model: primary,
+              fallbackModels: useFallback ? [fallback] : [],
+            }),
+          );
+          const outcome = review.then(
+            (result) => ({ result, elapsedMs: Date.now() - start }),
+            (error: unknown) => ({ error, elapsedMs: Date.now() - start }),
+          );
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(await outcome).toMatchObject(
+            useFallback
+              ? { result: "fallback complete", elapsedMs: 0 }
+              : { error: { kind: "rate-limit" }, elapsedMs: 0 },
+          );
+          expect(attempts).toEqual([
+            { model: primary, elapsedMs: 0 },
+            ...(useFallback ? [{ model: fallback, elapsedMs: 0 }] : []),
+          ]);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it("skips retrying early when Retry-After exceeds the per-retry cap instead of clamping", async () => {
+      const workdir = makeTempDir("loupe-pi-retry-cap-");
+      const primary = "anthropic/claude-opus-4-6";
+      const attempts: number[] = [];
+      vi.useFakeTimers();
+      try {
+        const start = Date.now();
+        const streamFn: StreamFn = (model) => {
+          attempts.push(Date.now() - start);
+          const stream = createAssistantMessageEventStream();
+          const error = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "429 Too Many Requests. Retry-After: 120",
+          );
+          stream.push({ type: "error", reason: "error", error });
+          return stream;
+        };
+        const review = piHarness({
+          streamFn,
+          maxTurnRetries: 2,
+          timeoutMs: 300_000,
+          retryBaseDelayMs: 0,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            model: primary,
+          }),
+        );
+        const outcome = review.then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error }),
+        );
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(await outcome).toMatchObject({
+          error: { kind: "rate-limit" },
+        });
+        expect(attempts).toEqual([0]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("supports custom contextWindow and maxTokens overrides in whipConfig", () => {

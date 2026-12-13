@@ -137,9 +137,11 @@ jobs:
 > in-process `pi` harness so untrusted PR comments cannot shell-read provider
 > credentials.
 
-Commands: `@loupe review` (re-review the whole PR), `@loupe fix` (top-level fixes
-all open Loupe findings in one commit; inside a review thread fixes only that
-thread's finding), `@loupe fix <what>` (make a specific change and push it to
+Commands: `@loupe review` (re-review the whole PR), `@loupe review delta`
+(incremental re-review of changes since the last Loupe review), `@loupe fix`
+(top-level fixes all open Loupe findings in one commit; inside a review thread
+fixes only that thread's finding), `@loupe fix blockers` (fix only open Loupe
+blocker findings), `@loupe fix <what>` (make a specific change and push it to
 the PR branch), `@loupe dismiss [reason]` (inside a Loupe review thread, record
 a permanent dismissal and resolve it), `@loupe <question>` (answer grounded in
 the diff and thread context), `@loupe help`. loupe auto-detects the comment
@@ -209,8 +211,11 @@ The command is capped at 3 minutes by default. A large monorepo whose cold
 type-check runs longer needs `LOUPE_TYPE_CHECK_TIMEOUT_MS` raised (ms), or the
 command is killed and the review proceeds without type-check context.
 
-When `@loupe fix` runs in the chat workflow with `verify-command` set, the
-command also gates committing and pushing the fix: on failure, loupe runs one
+When `@loupe fix` runs in the chat workflow with `verify-command` set and at
+least one edited file matches `verify-command-globs`, the command also gates
+committing and pushing the fix (fixes that touch no matching file skip it, as
+do fixes whose target findings all come from reviewers with
+`verifyCommand: false`): on failure, loupe runs one
 automatic repair pass and re-checks `verify-command`; if verification still
 fails, loupe rolls the checkout back cleanly without committing or pushing,
 posts the verification output plus a collapsible diff patch, and exits nonzero.

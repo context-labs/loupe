@@ -935,6 +935,8 @@ export type OpenLoupeFinding = {
   readonly path: string;
   readonly line?: number;
   readonly title?: string;
+  /** Severity parsed from the root comment header, when recognizable. */
+  readonly severity?: Severity;
   readonly body: string;
   readonly sha: string;
   readonly url?: string;
@@ -1187,8 +1189,10 @@ export type DismissalMarker = {
 const DISMISSAL_MARKER_RE =
   /<!--\s*loupe:dismissed-by:([A-Za-z0-9_.-]+)(?:\s+reason:([^\r\n]*?))?\s*-->/i;
 
+// Dots are only allowed inside the login so the sentence period in the
+// reasonless form (`✅ Dismissed by @alice. Loupe will ...`) is never captured.
 const TRUSTED_DISMISSAL_PREFIX_RE =
-  /^\s*✅ Dismissed by @([A-Za-z0-9_.-]+)(?:\s|\.)/;
+  /^\s*✅ Dismissed by @([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?:\s|\.)/;
 
 const VERIFIED_FIXED_RE = /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/gim;
 
@@ -1512,6 +1516,7 @@ async function listLoupeFindingsByResolution(
         path: thread.path,
         ...(threadLine === null ? {} : { line: threadLine }),
         ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
+        ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
         body,
         sha: marker.sha,
         ...(root.url ? { url: root.url } : {}),
@@ -2745,12 +2750,13 @@ export type ReviewDiagnostics = {
   readonly verifyHarness?: string;
   /** All distinct verifier harness names used across majority and minority verification. */
   readonly verifyHarnesses?: readonly string[];
-  /** Optional token and cache usage metadata for Run details. */
+  /** Optional token, cache, and cost usage metadata. */
   readonly usage?: {
     readonly inputTokens?: number;
     readonly outputTokens?: number;
     readonly cacheReadTokens?: number;
     readonly cacheWriteTokens?: number;
+    readonly costUsd?: number;
   };
 };
 
@@ -7111,8 +7117,10 @@ async function isAuthorizedDismissalResolver(
   return false;
 }
 
-const VERIFIED_FIXED_LINE_RE = /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/im;
-const DISMISSAL_SUPERSEDED_MARKER = "<!-- loupe:dismissal-superseded -->";
+export const VERIFIED_FIXED_LINE_RE =
+  /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/im;
+export const DISMISSAL_SUPERSEDED_MARKER =
+  "<!-- loupe:dismissal-superseded -->";
 
 /**
  * Determine whether a resolved Loupe blocker/unknown-severity thread was
