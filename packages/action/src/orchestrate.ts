@@ -37,6 +37,7 @@ import {
   postIssueComment,
   resolveEnsembleVoterIds,
   resolveWithin,
+  makeBaselineResetMarker,
   makeSummaryMarker,
   SCOPE_CLEARED_STUB_MARKER,
   severityRank,
@@ -747,14 +748,18 @@ function outcomeToSection(
       nits: 0,
     };
     // Advance this reviewer's last-reviewed marker to the cleared head so a
-    // later revert to an older head's contents still yields a real delta.
+    // later revert to an older head's contents still yields a real delta. An
+    // unmatched `whenChanged` trigger instead resets the baseline: in-scope
+    // files may remain unreviewed, so the next trigger must review them all.
     const sha = outcome.result.reviewedHeadSha;
     content = [
       encodeSummaryRow(row),
       SCOPE_CLEARED_STUB_MARKER,
-      ...(sha && /^[0-9a-f]{40}$/.test(sha)
-        ? [makeSummaryMarker(outcome.name, sha)]
-        : []),
+      ...(outcome.result.resetBaseline
+        ? [makeBaselineResetMarker(outcome.name)]
+        : sha && /^[0-9a-f]{40}$/.test(sha)
+          ? [makeSummaryMarker(outcome.name, sha)]
+          : []),
     ].join("\n");
   } else if (!outcome.result.summaryBody) {
     const reason =

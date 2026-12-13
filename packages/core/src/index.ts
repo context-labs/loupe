@@ -1353,6 +1353,14 @@ export type ReviewResult = {
    * reviewer no longer apply, so its summary section is cleared.
    */
   readonly scopeCleared?: boolean;
+  /**
+   * True when a scope-cleared run came from an unmatched `whenChanged`
+   * trigger. In-scope files may still be changed on the PR without having
+   * been reviewed, so the persisted last-reviewed baseline is reset (not
+   * advanced to this head): the next triggered run reviews every in-scope
+   * file instead of a delta that would miss earlier changes.
+   */
+  readonly resetBaseline?: boolean;
 };
 
 /** Default cap on inline comments posted per review; extras go to the summary. */
@@ -1429,6 +1437,8 @@ export type ProducedReview = {
     readonly summary: string;
     /** No changed PR file remains in scope (vs. no delta since the last review). */
     readonly scopeCleared?: boolean;
+    /** Scope-cleared by an unmatched `whenChanged` trigger; see {@link ReviewResult.resetBaseline}. */
+    readonly resetBaseline?: boolean;
   };
 };
 
@@ -1490,6 +1500,9 @@ export function reviewResultFromProduced(
       // revalidated before every dismissal write).
       ...(produced.empty.scopeCleared
         ? { scopeCleared: true, reviewedHeadSha: produced.headSha }
+        : {}),
+      ...(produced.empty.scopeCleared && produced.empty.resetBaseline
+        ? { resetBaseline: true }
         : {}),
     };
   }
@@ -2095,7 +2108,7 @@ function makeEmptyProduced(
   req: CommonReviewRequest,
   pull: PullContext,
   summary: string,
-  opts?: { readonly scopeCleared?: boolean },
+  opts?: { readonly scopeCleared?: boolean; readonly resetBaseline?: boolean },
 ): ProducedReview {
   const emptyDiagnostics: ReviewDiagnostics = {
     ...CLEAN_DIAGNOSTICS,
@@ -2114,7 +2127,11 @@ function makeEmptyProduced(
     headPaths: pull.headPaths,
     ...(pull.filesTruncated ? { headPathsTruncated: true } : {}),
     fileCount: 0,
-    empty: { summary, ...(opts?.scopeCleared ? { scopeCleared: true } : {}) },
+    empty: {
+      summary,
+      ...(opts?.scopeCleared ? { scopeCleared: true } : {}),
+      ...(opts?.resetBaseline ? { resetBaseline: true } : {}),
+    },
   };
 }
 
@@ -2299,8 +2316,11 @@ export async function produceReview(
       pull,
       "reviewer no longer triggered by this PR's changes",
     );
+    // Unlike an empty scope, in-scope files may still be changed (and never
+    // reviewed) here, so reset rather than advance the delta baseline.
     return makeEmptyProduced(req, pull, "No changed files in scope.", {
       scopeCleared: true,
+      resetBaseline: true,
     });
   }
 
@@ -4359,7 +4379,11 @@ async function finalizeScopeClearedStandalone(
     await clearScopeClearedStandaloneSummary(
       req.octokit,
       req.ref,
-      { reviewerName: req.reviewerName, headSha: produced.headSha },
+      {
+        reviewerName: req.reviewerName,
+        headSha: produced.headSha,
+        ...(produced.empty?.resetBaseline ? { resetBaseline: true } : {}),
+      },
       logger,
     );
   } catch (err) {

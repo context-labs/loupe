@@ -241,7 +241,9 @@ vi.mock("@loupe/core", () => ({
 }));
 
 // Imported after the mocks so runReviews calls our stubs.
-const { encodeSummaryRow, parseSummaryRow } = await import("@loupe/core");
+const { encodeSummaryRow, getLastReviewed, parseSummaryRow } =
+  await import("@loupe/core");
+const PR_REF = { owner: "acme", repo: "app", pull_number: 7 };
 const { runReviews, renderCombinedSummary, renderProgressiveCombinedSummary } =
   await import("../src/orchestrate");
 
@@ -3799,6 +3801,50 @@ describe("scope-cleared vs no-delta reviewer sections", () => {
     });
     expect(section("nodelta")).toContain("<!-- loupe:stub:not-run -->");
     expect(section("nodelta")).not.toContain("scope-cleared");
+  });
+
+  it("an untriggered whenChanged section stamps a baseline reset instead of a last-reviewed SHA", async () => {
+    const head = "b".repeat(40);
+    const body = renderCombinedSummary([
+      cleanResult("trig", {
+        scopeCleared: true,
+        resetBaseline: true,
+        reviewedHeadSha: head,
+      }),
+      cleanResult("cleared", { scopeCleared: true, reviewedHeadSha: head }),
+    ]);
+    const section = (name: string) =>
+      body
+        .split(`<!-- loupe:section:${name}:start -->`)[1]
+        ?.split(`<!-- loupe:section:${name}:end -->`)[0] ?? "";
+    expect(section("trig")).toContain("<!-- loupe:stub:scope-cleared -->");
+    expect(section("trig")).not.toContain("<!-- loupe:summary:trig sha=");
+    expect(section("cleared")).toContain(
+      `<!-- loupe:summary:cleared sha=${head} -->`,
+    );
+    // Never triggered, or triggered at an older head: either way the next
+    // trigger must run a full review, never a delta from this head or older.
+    const history = {
+      self: "bot",
+      issueComments: [
+        {
+          user: { login: "bot" },
+          body: `old\n<!-- loupe:summary:stale -->\n<!-- loupe:summary:trig sha=${"a".repeat(40)} -->`,
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          user: { login: "bot" },
+          body,
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+    };
+    await expect(
+      getLastReviewed({} as never, PR_REF, "trig", history),
+    ).resolves.toEqual({ unknown: false });
+    await expect(
+      getLastReviewed({} as never, PR_REF, "cleared", history),
+    ).resolves.toEqual({ unknown: false, sha: head });
   });
 
   it("runs stale-review dismissal when one reviewer is scope-cleared and the rest are clean", async () => {

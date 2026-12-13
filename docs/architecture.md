@@ -71,8 +71,11 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
    dismiss API errors). Unresolved blocking threads count as cleared only when Loupe runs as a bot account that GitHub reports `viewerCanResolve: false` for and the thread's replies are not truncated, and its latest Loupe reply is `✅ Verified fixed`, a `<!-- loupe:stranded-cleared -->` note, a `loupe:dismissal-superseded` reply, or a `@loupe dismiss` confirmation from an actor who still has write access. A reviewer whose scope no longer
    matches the PR (`scopePaths` match nothing, or `whenChanged` no longer fires)
    is scope-cleared: Loupe sweeps its stale threads, writes a clean
-   `<!-- loupe:stub:scope-cleared -->` section, and still allows dismissal. A
-   reviewer with no new delta keeps the `not-run` stub and its prior findings.
+   `<!-- loupe:stub:scope-cleared -->` section, and still allows dismissal. An
+   empty scope advances the reviewer's last-reviewed marker to that head; an
+   unmatched `whenChanged` writes `<!-- loupe:baseline-reset:<reviewer> -->`
+   instead, since unreviewed in-scope files may remain, so the next trigger runs
+   a full review rather than a delta. A reviewer with no new delta keeps the `not-run` stub and its prior findings.
 
 ### core files
 

@@ -5388,6 +5388,87 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     expect(api.calls).toContain("resolve:thread:svc/a.ts");
   });
 
+  it("never-triggered whenChanged reviewer stamps no baseline, so its first trigger runs a full review", async () => {
+    const api = fakeOctokit({ selfLogin: self });
+    const { harness, contexts } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), { whenChanged: ["**/*.sql"] }),
+    );
+    expect(contexts).toHaveLength(0);
+    expect(res.resetBaseline).toBe(true);
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
+
+    const SHA_C = "c".repeat(40);
+    const api2 = fakeOctokit({
+      selfLogin: self,
+      headSha: SHA_C,
+      compare: ["svc/m.sql"],
+      files: [
+        ...prFiles,
+        { filename: "svc/m.sql", patch: "@@ -0,0 +1 @@\n+x" },
+      ],
+    });
+    const { harness: h2, contexts: c2 } = fakeHarness({
+      agentic: reviewJson([]),
+    });
+    const res2 = await runReview(
+      request(api2, h2, checkout(), { whenChanged: ["**/*.sql"] }),
+    );
+    expect(c2).toHaveLength(1);
+    expect(res2.diagnostics.incremental).toBe("full");
+  });
+
+  it("whenChanged trigger removed then re-added runs a full review instead of a delta from the cleared head", async () => {
+    // SHA_A: reviewer triggered and left a blocker. SHA_B: trigger removed.
+    const api = fakeOctokit({
+      selfLogin: self,
+      statefulWrites: true,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      staleReviews,
+    });
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), { whenChanged: ["**/*.sql"] }),
+    );
+    expect(res.scopeCleared).toBe(true);
+    expect(res.resetBaseline).toBe(true);
+    expect(res.reviewedHeadSha).toBe(SHA_B);
+    expect(api.calls).toContain("resolve:thread:svc/a.ts");
+    expect(api.calls).toContain("dismissReview:777");
+    const cleared = String(
+      api.issues.updateComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(parseSummaryRow(cleared)).toMatchObject({
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+    });
+
+    // SHA_C: trigger re-added; svc/a.ts and svc/b.ts were edited before it.
+    const SHA_C = "c".repeat(40);
+    const api2 = fakeOctokit({
+      selfLogin: self,
+      headSha: SHA_C,
+      priorSummaryBody: cleared,
+      compare: ["svc/m.sql"],
+      files: [
+        ...prFiles,
+        { filename: "svc/m.sql", patch: "@@ -0,0 +1 @@\n+x" },
+      ],
+    });
+    const { harness: h2, contexts: c2 } = fakeHarness({
+      agentic: reviewJson([]),
+    });
+    const res2 = await runReview(
+      request(api2, h2, checkout(), { whenChanged: ["**/*.sql"] }),
+    );
+    expect(c2).toHaveLength(1);
+    expect(res2.diagnostics.incremental).toBe("full");
+    expect(api2.repos.compareCommits).not.toHaveBeenCalled();
+  });
+
   it("scope-cleared never writes when the PR head moved", async () => {
     const api = fakeOctokit({
       selfLogin: self,

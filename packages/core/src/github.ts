@@ -389,7 +389,11 @@ export async function getLastReviewed(
     const comments = prefetchedHistory
       ? [...prefetchedHistory.issueComments]
       : await listIssueComments(octokit, ref);
+    const reset = makeBaselineResetMarker(reviewerName);
     for (const comment of orderSummaryCommentsByRecency(comments, self)) {
+      // A baseline reset (unmatched `whenChanged` trigger) means "no reviewed
+      // baseline": stop here rather than fall back to an older marker.
+      if (hasMarkerLine(comment.body, reset)) return { unknown: false };
       const sha = shaFromMarker(
         comment.body,
         summaryMarkerPrefix(reviewerName),
@@ -911,6 +915,28 @@ export function makeMarker(
   sha: string,
 ): string {
   return `${markerPrefix(reviewerName)}sha=${sha} -->`;
+}
+/**
+ * Per-reviewer marker telling `getLastReviewed` this reviewer has no reviewed
+ * baseline, so its next run reviews every in-scope file. Written when a
+ * `whenChanged` trigger stops matching: unreviewed in-scope files may remain
+ * on the PR, so advancing the baseline to that head would hide them.
+ */
+export function makeBaselineResetMarker(
+  reviewerName: string | undefined,
+): string {
+  return `<!-- loupe:baseline-reset:${reviewerName ?? "default"} -->`;
+}
+function hasMarkerLine(
+  body: string | null | undefined,
+  marker: string,
+): boolean {
+  return Boolean(
+    body
+      ?.replace(/\r\n/g, "\n")
+      .split("\n")
+      .some((l) => l.trim() === marker),
+  );
 }
 /** Build the per-reviewer summary marker read by `getLastReviewed`. */
 export function makeSummaryMarker(
@@ -4805,7 +4831,7 @@ function compactOversizedSections(body: string, maxChars: number): string {
   const minimalSections = sections.map((sec) => {
     const summaryMarkers = [
       ...sec.content.matchAll(
-        /<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->/g,
+        /<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->|<!-- loupe:baseline-reset:[^\s]+ -->/g,
       ),
     ].map((m) => m[0]);
     const compactRows = [
@@ -4825,7 +4851,9 @@ function compactOversizedSections(body: string, maxChars: number): string {
   const summaryMarkersOnly = [
     ...new Set(
       [
-        ...result.matchAll(/<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->/g),
+        ...result.matchAll(
+          /<!-- loupe:summary:[^\s]+ sha=[0-9a-f]{40} -->|<!-- loupe:baseline-reset:[^\s]+ -->/g,
+        ),
       ].map((m) => m[0]),
     ),
   ];
@@ -5482,7 +5510,12 @@ export async function cleanupStrandedThreads(
 export async function clearScopeClearedStandaloneSummary(
   octokit: Octokit,
   ref: PullRef,
-  opts: { readonly reviewerName?: string; readonly headSha: string },
+  opts: {
+    readonly reviewerName?: string;
+    readonly headSha: string;
+    /** Unmatched `whenChanged`: also reset the delta baseline. */
+    readonly resetBaseline?: boolean;
+  },
   logger: Logger,
 ): Promise<boolean> {
   const self = await getSelfLogin(octokit);
@@ -5520,6 +5553,7 @@ export async function clearScopeClearedStandaloneSummary(
   const body = [
     `## 🔍 ${title}`,
     "➖ No changed files remain in this reviewer's scope; prior findings no longer apply.",
+    ...(opts.resetBaseline ? [makeBaselineResetMarker(opts.reviewerName)] : []),
     // Protected footer: adjacent marker lines, matching renderReviewBody.
     [
       encodeSummaryRow({

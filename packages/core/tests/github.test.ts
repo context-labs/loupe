@@ -44,6 +44,7 @@ import {
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
+  makeBaselineResetMarker,
   normalizeFindingBody,
   type PostReviewPublishMeta,
   parseDismissalMarker,
@@ -559,6 +560,69 @@ describe("getLastReviewedSha", () => {
     await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
       unknown: false,
       sha: "1".repeat(40),
+    });
+  });
+
+  it("a baseline-reset marker yields no SHA and stops the fallback to older summaries and review markers", async () => {
+    api = octokit({
+      issueComments: [
+        {
+          id: 6,
+          body: `old\n<!-- loupe:summary:stale -->\n<!-- loupe:summary:code sha=${"a".repeat(40)} -->`,
+          user: bot,
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: 7,
+          body: [
+            "## 🔍 Loupe review",
+            "<!-- loupe:section:code:start -->",
+            makeBaselineResetMarker("code"),
+            "<!-- loupe:section:code:end -->",
+            "<!-- loupe:section:other:start -->",
+            `<!-- loupe:summary:other sha=${"b".repeat(40)} -->`,
+            "<!-- loupe:section:other:end -->",
+            "<!-- loupe:summary:combined -->",
+          ].join("\n"),
+          user: bot,
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+      reviews: [
+        {
+          id: 9,
+          body: `legacy\n<!-- loupe:code sha=${"f".repeat(40)} -->`,
+          user: bot,
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+    });
+    await expect(getLastReviewed(api as never, ref, "other")).resolves.toEqual({
+      unknown: false,
+      sha: "b".repeat(40),
+    });
+  });
+
+  it("ignores a baseline-reset marker quoted by a human", async () => {
+    api = octokit({
+      issueComments: [
+        {
+          id: 7,
+          body: `summary\n<!-- loupe:summary:code sha=${"e".repeat(40)} -->`,
+          user: bot,
+        },
+        {
+          id: 8,
+          body: makeBaselineResetMarker("code"),
+          user: { login: "alice" },
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: "e".repeat(40),
     });
   });
 });
