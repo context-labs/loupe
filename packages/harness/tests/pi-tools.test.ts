@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
+  createGitTrackedLookup,
   createPiTools,
   isSensitivePath,
   type CreatePiToolsOptions,
@@ -2874,5 +2875,57 @@ describe("sensitive-path and gitignore hardening", () => {
       expect(textOf(grepScoped), label).not.toContain("untracked.ts");
       expect(textOf(grepScoped), label).not.toContain("untracked-nested.ts");
     }
+  });
+
+  it("classifies tracked git submodule directories as tracked in bulk lookup", () => {
+    const repo = makeTempDir("loupe-pi-submodule-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "ignored-sub"), { recursive: true });
+    mkdirSync(join(repo, "ignored-untracked"), { recursive: true });
+
+    writeFileSync(
+      join(repo, ".gitignore"),
+      "ignored-sub/\nignored-untracked/\n",
+    );
+    writeFileSync(join(repo, "src", "app.ts"), "export const ok = true;\n");
+    writeFileSync(
+      join(repo, "ignored-sub", "mod.ts"),
+      "export const sub = 1;\n",
+    );
+    writeFileSync(
+      join(repo, "ignored-untracked", "secret.ts"),
+      "export const secret = 1;\n",
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", ".gitignore", "src/app.ts"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    const headSha = spawnSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).stdout.trim();
+    expect(
+      spawnSync(
+        "git",
+        [
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${headSha},ignored-sub`,
+        ],
+        { cwd: repo },
+      ).status,
+    ).toBe(0);
+
+    const lookup = createGitTrackedLookup(repo);
+    expect(lookup.isTracked("src", true)).toBe(true);
+    expect(lookup.isTracked("src/app.ts", false)).toBe(true);
+    expect(lookup.isTracked("ignored-sub", true)).toBe(true);
+    expect(lookup.isTracked("ignored-untracked", true)).toBe(false);
+    expect(lookup.isTracked("ignored-sub/mod.ts", false)).toBe(false);
   });
 });

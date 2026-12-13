@@ -1217,7 +1217,7 @@ function isTrackedInGitSync(
  * one candidate matches an ignore/exclude rule, falling back to memoized
  * single-path checks if the bulk output exceeds `MAX_TRACKED_INDEX_BYTES`.
  */
-function createGitTrackedLookup(realGitRoot: string): GitTrackedLookup {
+export function createGitTrackedLookup(realGitRoot: string): GitTrackedLookup {
   let loaded = false;
   let trackedFiles: Set<string> | undefined;
   let trackedDirs: Set<string> | undefined;
@@ -1275,7 +1275,7 @@ function createGitTrackedLookup(realGitRoot: string): GitTrackedLookup {
       if (!loaded) loadBulk();
       if (trackedFiles && trackedDirs) {
         return isDir
-          ? trackedDirs.has(normalized)
+          ? trackedDirs.has(normalized) || trackedFiles.has(normalized)
           : trackedFiles.has(normalized);
       }
       return isTrackedInGitSync(realGitRoot, normalized, fallbackCache);

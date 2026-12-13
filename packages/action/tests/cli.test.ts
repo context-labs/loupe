@@ -419,7 +419,7 @@ describe("CLI helpers", () => {
         repo: "target-repo",
         pull_number: 42,
       });
-      expect(runMatching).toHaveBeenCalledWith(true);
+      expect(runMatching).toHaveBeenCalledWith(true, matching.headSha);
 
       // 5) Non-agentic (--no-agentic) review from an unrelated dir passes checkoutValid: false.
       const runDiffOnly = vi.fn(async () => ({}) as never);
@@ -433,7 +433,7 @@ describe("CLI helpers", () => {
         entries: [{ agentic: false, run: runDiffOnly }],
       });
       expect(api5.get).not.toHaveBeenCalled();
-      expect(runDiffOnly).toHaveBeenCalledWith(false);
+      expect(runDiffOnly).toHaveBeenCalledWith(false, undefined);
     } finally {
       for (const dir of tempDirs) {
         rmSync(dir, { recursive: true, force: true });

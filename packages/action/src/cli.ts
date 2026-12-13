@@ -396,7 +396,10 @@ export type CliReviewCheckoutInput = {
  */
 export async function resolveCliReviewCheckout(
   input: CliReviewCheckoutInput,
-): Promise<{ readonly checkoutValid: boolean }> {
+): Promise<{
+  readonly checkoutValid: boolean;
+  readonly verifiedHeadSha?: string;
+}> {
   if (!input.anyAgentic) {
     return { checkoutValid: false };
   }
@@ -415,13 +418,16 @@ export async function resolveCliReviewCheckout(
     expectedHeadRef: prData.head.ref,
     action: "review",
   });
-  return { checkoutValid: true };
+  return { checkoutValid: true, verifiedHeadSha: prData.head.sha };
 }
 
 export type CliReviewRunEntry = {
   readonly label?: string;
   readonly agentic: boolean;
-  readonly run: (checkoutValid: boolean) => Promise<ReviewResult>;
+  readonly run: (
+    checkoutValid: boolean,
+    verifiedHeadSha?: string,
+  ) => Promise<ReviewResult>;
 };
 
 /**
@@ -439,9 +445,13 @@ export async function executeCliReview(input: {
   readonly checkCheckout?: typeof assertLocalCheckoutMatchesPr;
   readonly onResult?: (result: ReviewResult, label?: string) => void;
   readonly onError?: (err: unknown, label?: string) => void;
-}): Promise<{ readonly checkoutValid: boolean; readonly failed: number }> {
+}): Promise<{
+  readonly checkoutValid: boolean;
+  readonly verifiedHeadSha?: string;
+  readonly failed: number;
+}> {
   const anyAgentic = input.entries.some((entry) => entry.agentic);
-  const { checkoutValid } = await resolveCliReviewCheckout({
+  const { checkoutValid, verifiedHeadSha } = await resolveCliReviewCheckout({
     octokit: input.octokit,
     owner: input.owner,
     repo: input.repo,
@@ -454,23 +464,23 @@ export async function executeCliReview(input: {
   if (input.entries.length === 1 && !input.entries[0]?.label) {
     const entry = input.entries[0];
     if (entry) {
-      const result = await entry.run(checkoutValid);
+      const result = await entry.run(checkoutValid, verifiedHeadSha);
       input.onResult?.(result);
     }
-    return { checkoutValid, failed: 0 };
+    return { checkoutValid, verifiedHeadSha, failed: 0 };
   }
 
   let failed = 0;
   for (const entry of input.entries) {
     try {
-      const result = await entry.run(checkoutValid);
+      const result = await entry.run(checkoutValid, verifiedHeadSha);
       input.onResult?.(result, entry.label);
     } catch (err) {
       failed++;
       input.onError?.(err, entry.label);
     }
   }
-  return { checkoutValid, failed };
+  return { checkoutValid, verifiedHeadSha, failed };
 }
 
 export function resolveEvalConfigPath(
@@ -952,11 +962,12 @@ program
             entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
               label: r.name,
               agentic: reviewerOpts.agentic,
-              run: (checkoutValid) =>
+              run: (checkoutValid, verifiedHeadSha) =>
                 reviewPullRequest({
                   ...base,
                   ...reviewerOpts,
                   checkoutValid,
+                  verifiedHeadSha,
                   logger,
                 }),
             })),
@@ -983,10 +994,11 @@ program
           entries: [
             {
               agentic: opts.agentic,
-              run: (checkoutValid) =>
+              run: (checkoutValid, verifiedHeadSha) =>
                 reviewPullRequest({
                   ...base,
                   checkoutValid,
+                  verifiedHeadSha,
                   agentic: opts.agentic,
                   model,
                   reasoning,

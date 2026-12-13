@@ -926,6 +926,13 @@ export type CommonReviewRequest = {
    * base-branch files.
    */
   readonly checkoutValid?: boolean;
+  /**
+   * Optional commit SHA that the caller verified `workdir` against. When set
+   * and `pull.headSha` differs (for example, the PR advanced between CLI
+   * preflight and `fetchPullContext`), `checkoutValid` is treated as `false`
+   * so local tools never read a stale checkout.
+   */
+  readonly verifiedHeadSha?: string;
   /** Secrets to inject into the harness subprocess (e.g. ANTHROPIC_API_KEY). */
   readonly harnessEnv: Record<string, string>;
   /** whip provider/model catalog to materialize into a throwaway WHIP_HOME. */
@@ -2023,7 +2030,9 @@ export async function produceReview(
           deltaKey,
           () =>
             changedFilesBetween(octokit, req.ref, lastSha, pull.headSha, {
-              ...(req.checkoutValid !== false ? { workdir: req.workdir } : {}),
+              ...(isCheckoutValidForHead(req, pull.headSha)
+                ? { workdir: req.workdir }
+                : {}),
               token: req.gitToken,
               logger,
             }),
@@ -2205,6 +2214,17 @@ export async function runReplayEval(
   });
 }
 
+function isCheckoutValidForHead(
+  req: Pick<CommonReviewRequest, "checkoutValid" | "verifiedHeadSha">,
+  headSha: string,
+): boolean {
+  if (req.checkoutValid === false) return false;
+  if (req.verifiedHeadSha !== undefined && req.verifiedHeadSha !== headSha) {
+    return false;
+  }
+  return true;
+}
+
 async function produceReviewCore(input: {
   readonly req: CommonReviewRequest;
   readonly pull: PullContext;
@@ -2283,7 +2303,20 @@ async function produceReviewCore(input: {
     })
     .map((pi) => `(${pi.glob}) ${pi.instruction}`);
 
-  const checkoutValid = req.checkoutValid !== false;
+  const checkoutValid = isCheckoutValidForHead(req, pull.headSha);
+  if (
+    req.checkoutValid !== false &&
+    req.verifiedHeadSha !== undefined &&
+    req.verifiedHeadSha !== pull.headSha
+  ) {
+    logger.warn(
+      "PR head moved after checkout verification; isolating review without local checkout",
+      {
+        verifiedHeadSha: req.verifiedHeadSha.slice(0, 12),
+        headSha: pull.headSha.slice(0, 12),
+      },
+    );
+  }
   const skills = checkoutValid
     ? loadSkills(req.workdir, req.skills, logger)
     : [];
