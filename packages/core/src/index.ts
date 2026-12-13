@@ -2181,16 +2181,21 @@ function makeEmptyProduced(
 }
 
 /**
- * Scope-cleared sweep: no changed PR file remains in this reviewer's scope, so
- * every prior thread it owns is stale. Resolve them (or, when Loupe cannot
- * resolve threads, mark them `loupe:stranded-cleared`), gated on live PR
- * freshness like any other write. Best-effort; skipped on dry runs and under
+ * Freshness-gated stranded-thread sweep: resolve prior threads outside
+ * `headPaths` (or mark them `loupe:stranded-cleared` when Loupe cannot
+ * resolve), gated on live PR freshness (`checkPublishable` at `pull.headSha`)
+ * so a stale `prefetchedPull` snapshot never sweeps threads after a push,
+ * merge, or close. Best-effort; skipped on dry runs and under
  * `priorComments: "keep"`.
  */
-async function sweepScopeClearedThreads(
+async function sweepStrandedThreadsIfFresh(
   req: ReviewRequest,
   pull: PullContext,
-  clearedReason: StrandedClearedReason,
+  headPaths: ReadonlySet<string>,
+  opts: {
+    readonly clearedReason?: StrandedClearedReason;
+    readonly label: "scope-cleared" | "no-delta stranded";
+  },
 ): Promise<{
   readonly clearedThreadIds: readonly string[];
   readonly sweptCount: number;
@@ -2205,23 +2210,26 @@ async function sweepScopeClearedThreads(
       pull.headSha,
     );
     if (!publishable.publishable) {
-      logger.info("Skipping scope-cleared thread sweep; PR moved on", {
+      logger.info(`Skipping ${opts.label} thread sweep; PR moved on`, {
         reviewer: req.reviewerName ?? "default",
         reason: publishable.reason,
       });
       return empty;
     }
   } catch (err) {
-    logger.warn("Could not verify PR freshness; skipping scope-cleared sweep", {
-      reviewer: req.reviewerName ?? "default",
-      error: err instanceof Error ? err.message : String(err),
-    });
+    logger.warn(
+      `Could not verify PR freshness; skipping ${opts.label} thread sweep`,
+      {
+        reviewer: req.reviewerName ?? "default",
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
     return empty;
   }
-  return cleanupStrandedThreads(req.octokit, req.ref, new Set(), logger, {
+  return cleanupStrandedThreads(req.octokit, req.ref, headPaths, logger, {
     reviewerName: req.reviewerName,
     priorComments: req.priorComments,
-    clearedReason,
+    ...(opts.clearedReason ? { clearedReason: opts.clearedReason } : {}),
     headSha: pull.headSha,
   });
 }
@@ -2346,11 +2354,10 @@ export async function produceReview(
   }
   if (scopedFiles.length === 0) {
     logger.info("No changed files in scope; nothing to review", { dirs });
-    const swept = await sweepScopeClearedThreads(
-      req,
-      pull,
-      "file no longer changed in this PR",
-    );
+    const swept = await sweepStrandedThreadsIfFresh(req, pull, new Set(), {
+      clearedReason: "file no longer changed in this PR",
+      label: "scope-cleared",
+    });
     return makeEmptyProduced(req, pull, "No changed files in scope.", {
       scopeCleared: true,
       clearedThreadIds: swept.clearedThreadIds,
@@ -2363,11 +2370,10 @@ export async function produceReview(
       reviewer: req.reviewerName ?? "default",
       whenChanged: req.whenChanged,
     });
-    const swept = await sweepScopeClearedThreads(
-      req,
-      pull,
-      "reviewer no longer triggered by this PR's changes",
-    );
+    const swept = await sweepStrandedThreadsIfFresh(req, pull, new Set(), {
+      clearedReason: "reviewer no longer triggered by this PR's changes",
+      label: "scope-cleared",
+    });
     // Unlike an empty scope, in-scope files may still be changed (and never
     // reviewed) here, so reset rather than advance the delta baseline.
     return makeEmptyProduced(req, pull, "No changed files in scope.", {
@@ -2443,20 +2449,11 @@ export async function produceReview(
           // deletion since the last review would otherwise sit there forever,
           // since no scoped refresh will ever reach them. Skipped on dry runs,
           // which must not mutate the PR.
-          const swept =
-            !req.dryRun && !pull.filesTruncated
-              ? await cleanupStrandedThreads(
-                  octokit,
-                  req.ref,
-                  pull.headPaths,
-                  logger,
-                  {
-                    reviewerName: req.reviewerName,
-                    priorComments: req.priorComments,
-                    headSha: pull.headSha,
-                  },
-                )
-              : { clearedThreadIds: [] as readonly string[], sweptCount: 0 };
+          const swept = !pull.filesTruncated
+            ? await sweepStrandedThreadsIfFresh(req, pull, pull.headPaths, {
+                label: "no-delta stranded",
+              })
+            : { clearedThreadIds: [] as readonly string[], sweptCount: 0 };
           return makeEmptyProduced(
             req,
             pull,

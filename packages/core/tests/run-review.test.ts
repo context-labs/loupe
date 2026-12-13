@@ -5727,4 +5727,41 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     expect(resolved).toBe(true);
     expect(api.calls).toContain("dismissReview:777");
   });
+
+  it("no-delta skips stranded thread sweep when the PR head moved past a stale prefetchedPull", async () => {
+    const movedHead = "c".repeat(40);
+    const api = fakeOctokit({
+      selfLogin: self,
+      headSha: movedHead,
+      threads: ["svc/deleted.ts"],
+      priorSummaryBody: blockingSummary,
+      compare: ["unrelated/file.ts"],
+      staleReviews,
+    });
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), {
+        prefetchedPull: {
+          title: "feat: stale snapshot",
+          description: "",
+          baseSha: "0".repeat(40),
+          headSha: SHA_B,
+          files: prFiles.map((f) => ({
+            path: f.filename,
+            status: "modified" as const,
+            additions: 1,
+            deletions: 0,
+            patch: f.patch,
+          })),
+          headPaths: new Set(prFiles.map((f) => f.filename)),
+          filesTruncated: false,
+        },
+      }),
+    );
+    expect(res.summary).toBe("No in-scope changes since the last review.");
+    expect(res.sweptStranded).toBeUndefined();
+    expect(res.clearedThreadIds).toBeUndefined();
+    expect(api.calls).not.toContain("resolve:thread:svc/deleted.ts");
+    expect(api.calls).not.toContain("dismissReview:777");
+  });
 });
