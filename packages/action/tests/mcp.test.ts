@@ -340,6 +340,8 @@ describe("createLoupeMcpServer tools/call", () => {
       .fn()
       .mockResolvedValue(makeCleanReviewResult({ inlineCount: 0 }));
     const client = await connectClient({
+      rootDir: workdir,
+      verifyCommand: "tsc --build",
       collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
       resolveHarness: vi
         .fn()
@@ -348,7 +350,7 @@ describe("createLoupeMcpServer tools/call", () => {
     });
     const res = await client.callTool({
       name: "loupe_review_local",
-      arguments: { workdir, base: "main", verifyCommand: "tsc --build" },
+      arguments: { workdir, base: "main" },
     });
     expect(res.isError).toBe(false);
     const vc = new Map(
