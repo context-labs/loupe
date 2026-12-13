@@ -2750,12 +2750,13 @@ export type ReviewDiagnostics = {
   readonly verifyHarness?: string;
   /** All distinct verifier harness names used across majority and minority verification. */
   readonly verifyHarnesses?: readonly string[];
-  /** Optional token and cache usage metadata for Run details. */
+  /** Optional token, cache, and cost usage metadata. */
   readonly usage?: {
     readonly inputTokens?: number;
     readonly outputTokens?: number;
     readonly cacheReadTokens?: number;
     readonly cacheWriteTokens?: number;
+    readonly costUsd?: number;
   };
 };
 

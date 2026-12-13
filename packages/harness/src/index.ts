@@ -839,6 +839,20 @@ function whipSecretValues(ctx: HarnessContext): string[] {
   return out;
 }
 
+export const DEFAULT_WHIP_MAX_TURN_THINKING_CHARS = 120_000;
+export const DEFAULT_WHIP_MAX_TURN_THINKING_MS = 180_000;
+
+type WhipStreamingOptions = {
+  readonly maxTurnThinkingChars?: number;
+  readonly maxTurnThinkingMs?: number;
+};
+
+function positiveInteger(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0
+    ? value
+    : undefined;
+}
+
 /**
  * Stream whip's `--format json` NDJSON event stream, logging activity live
  * (tool calls at info, reply text as it arrives at debug) so a long run is
@@ -852,8 +866,21 @@ export function runWhipStreaming(
   idleTimeoutMs = HARNESS_IDLE_TIMEOUT_MS,
   onFirstActivity?: () => void,
   timeoutMs = HARNESS_TIMEOUT_MS,
+  options?: WhipStreamingOptions,
 ): Promise<string> {
   const log = harnessChildLogger(ctx, "whip");
+  const maxTurnThinkingChars =
+    positiveInteger(options?.maxTurnThinkingChars) ??
+    positiveInteger(
+      Number(process.env["LOUPE_WHIP_MAX_TURN_THINKING_CHARS"]),
+    ) ??
+    DEFAULT_WHIP_MAX_TURN_THINKING_CHARS;
+  const maxTurnThinkingMs = Math.min(
+    positiveInteger(options?.maxTurnThinkingMs) ??
+      positiveInteger(Number(process.env["LOUPE_WHIP_MAX_TURN_THINKING_MS"])) ??
+      DEFAULT_WHIP_MAX_TURN_THINKING_MS,
+    2 ** 31 - 1,
+  );
   // Known secrets (resolved credential values handed to the subprocess via env,
   // plus every provider apiKeyEnv configured in whipConfig even if its name
   // starts with WHIP_ or lacks a generic secret suffix) are scrubbed from every
@@ -890,6 +917,7 @@ export function runWhipStreaming(
     model: ctx.model,
   });
   return new Promise((resolve, reject) => {
+    const startMs = Date.now();
     const detached = process.platform !== "win32";
     const child = spawn(binary, args, {
       cwd: ctx.workdir,
@@ -906,9 +934,20 @@ export function runWhipStreaming(
     };
     let onAbort: (() => void) | undefined;
     let inFlightSubagents = 0;
+    let turnThinkingChars = 0;
+    let reasoningTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearReasoningTimer = (): void => {
+      clearTimeout(reasoningTimer);
+      reasoningTimer = undefined;
+    };
+    const resetTurnThinking = (): void => {
+      turnThinkingChars = 0;
+      clearReasoningTimer();
+    };
     const clearAllTimers = (): void => {
       clearTimer();
       idleTimer.clear();
+      clearReasoningTimer();
       if (onAbort) {
         ctx.signal?.removeEventListener("abort", onAbort);
       }
@@ -925,6 +964,18 @@ export function runWhipStreaming(
       clearAllTimers();
       reject(err);
     };
+    const stop = (message: string, kind: "timeout" | "unknown"): void => {
+      if (settled) return;
+      settleReject(new HarnessError(message, kind));
+      killProcessTree(child, "SIGTERM", detached);
+      // Keep escalation armed after the direct child exits so grandchildren
+      // that ignore SIGTERM are still terminated.
+      setTimeout(
+        () => killProcessTree(child, "SIGKILL", detached),
+        2_000,
+      ).unref?.();
+      emit({ type: "error", error: message });
+    };
     clearTimer = armTimeout(child, "whip", settleReject, detached, timeoutMs);
     idleTimer = armIdleTimeout(
       child,
@@ -933,29 +984,25 @@ export function runWhipStreaming(
       idleTimeoutMs,
       detached,
     );
-    if (ctx.signal) {
-      onAbort = () => {
-        killProcessTree(child, "SIGTERM", detached);
-        // Leave the unref'd SIGKILL escalation armed even after the direct child
-        // exits so grandchildren that trap or delay SIGTERM are still terminated.
-        setTimeout(() => {
-          killProcessTree(child, "SIGKILL", detached);
-        }, 2_000).unref?.();
-        const msg = "whip aborted";
-        emit({ type: "error", error: msg });
-        settleReject(new HarnessError(msg, "unknown"));
-      };
-      ctx.signal.addEventListener("abort", onAbort, { once: true });
-      if (ctx.signal.aborted) {
-        onAbort();
-        return;
-      }
-    }
     let buffer = ""; // partial NDJSON line
     let text = ""; // accumulated assistant reply
     let logged = 0; // chars already flushed to the log
     let thinking = 0; // reasoning chars seen
     let thinkingLogged = 0; // reasoning chars already flushed to the log
+    const usageTotals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+    };
+    let sawUsage = false;
+    let sawStandaloneUsage = false;
+    let sawStandaloneDuration = false;
+    let sawStandaloneTokenUsage = false;
+    let sawStandaloneCostUsage = false;
     let toolCalls = 0;
     let sawDone = false;
     let stderr = "";
@@ -994,12 +1041,100 @@ export function runWhipStreaming(
         const notify = firstActivity;
         firstActivity = undefined;
         notify();
+        if (settled) return;
       }
-      for (const t of whipEventToTrace(event, secrets)) emit(t);
+      const elapsedMs =
+        type === "done" && !sawStandaloneUsage
+          ? Date.now() - startMs
+          : undefined;
+      for (const t of whipEventToTrace(event, secrets, elapsedMs)) {
+        if (t.type === "usage") {
+          const hasTokens =
+            t.totalTokens > 0 ||
+            t.inputTokens > 0 ||
+            t.outputTokens > 0 ||
+            t.cacheReadTokens > 0 ||
+            t.cacheWriteTokens > 0 ||
+            (t.reasoningTokens ?? 0) > 0;
+          const hasCost = (t.costUsd ?? 0) > 0;
+          let effective = t;
+          if (type === "done") {
+            // Standalone token and cost reports take precedence per component;
+            // done.usage fills whichever component was not already reported,
+            // without duplicating duration or turn counts from earlier reports.
+            if (sawStandaloneTokenUsage && sawStandaloneCostUsage) continue;
+            const stripTiming = sawStandaloneUsage
+              ? {
+                  ...(sawStandaloneDuration ? { durationMs: undefined } : {}),
+                  turns: 0,
+                }
+              : {};
+            if (sawStandaloneTokenUsage) {
+              if (!hasCost) continue;
+              effective = {
+                ...t,
+                ...stripTiming,
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                reasoningTokens: undefined,
+                totalTokens: 0,
+              };
+            } else if (sawStandaloneCostUsage) {
+              if (!hasTokens) continue;
+              effective = { ...t, ...stripTiming, costUsd: undefined };
+            } else if (sawStandaloneUsage) {
+              effective = { ...t, ...stripTiming };
+            }
+          } else if (type === "usage") {
+            sawStandaloneUsage = true;
+            if (t.durationMs !== undefined) sawStandaloneDuration = true;
+            if (hasTokens) sawStandaloneTokenUsage = true;
+            if (hasCost) sawStandaloneCostUsage = true;
+          }
+          sawUsage = true;
+          usageTotals.inputTokens += effective.inputTokens;
+          usageTotals.outputTokens += effective.outputTokens;
+          usageTotals.cacheReadTokens += effective.cacheReadTokens;
+          usageTotals.cacheWriteTokens += effective.cacheWriteTokens;
+          usageTotals.reasoningTokens += effective.reasoningTokens ?? 0;
+          usageTotals.totalTokens += effective.totalTokens;
+          usageTotals.costUsd += effective.costUsd ?? 0;
+          emit(effective);
+          if (settled) return;
+          continue;
+        }
+        emit(t);
+        if (settled) return;
+      }
       switch (type) {
         case "reasoning":
           if (typeof event["delta"] === "string") {
             thinking += event["delta"].length;
+            if (!sawDone) {
+              turnThinkingChars += event["delta"].length;
+              if (turnThinkingChars > maxTurnThinkingChars) {
+                stop(
+                  `whip turn thinking exceeded ${maxTurnThinkingChars} characters`,
+                  "timeout",
+                );
+                break;
+              }
+            }
+          }
+          if (
+            !sawDone &&
+            reasoningTimer === undefined &&
+            inFlightSubagents === 0
+          ) {
+            reasoningTimer = setTimeout(() => {
+              stop(
+                `whip turn thinking timed out after ${maxTurnThinkingMs}ms`,
+                "timeout",
+              );
+            }, maxTurnThinkingMs);
+            reasoningTimer.unref?.();
           }
           if (thinking - thinkingLogged >= 200) {
             log.info("thinking", { chars: thinking });
@@ -1010,14 +1145,17 @@ export function runWhipStreaming(
           // Accumulate the SCRUBBED delta: the assembled `text` is what the
           // harness returns to every downstream publisher, so redaction has to
           // happen here, not only on the trace copy `emit` builds.
-          if (typeof event["delta"] === "string")
+          if (typeof event["delta"] === "string" && event["delta"].length > 0) {
+            resetTurnThinking();
             text += scrub(event["delta"]) ?? "";
+          }
           if (text.length - logged >= 120) {
             log.info("streaming reply", { chars: text.length });
             logged = text.length;
           }
           break;
         case "tool_start":
+          resetTurnThinking();
           toolCalls += 1;
           if (event["name"] === "subagent") {
             inFlightSubagents += 1;
@@ -1037,6 +1175,7 @@ export function runWhipStreaming(
           });
           break;
         case "tool_end":
+          resetTurnThinking();
           if (event["name"] === "subagent" && inFlightSubagents > 0) {
             inFlightSubagents -= 1;
             if (inFlightSubagents === 0) idleTimer.resume();
@@ -1050,6 +1189,7 @@ export function runWhipStreaming(
           });
           break;
         case "done":
+          clearReasoningTimer();
           sawDone = true;
           final =
             typeof event["text"] === "string"
@@ -1057,7 +1197,6 @@ export function runWhipStreaming(
               : (scrub(text) ?? "");
           break;
         case "error": {
-          clearAllTimers();
           killProcessTree(child, "SIGKILL", detached);
           // The error payload can echo provider responses or the agent's own
           // text, which may carry a known secret; this message reaches a PR
@@ -1068,6 +1207,8 @@ export function runWhipStreaming(
           );
           break;
         }
+        case "usage":
+          break;
         default:
           log.debug("event", { raw: scrub(trimmed) ?? "" });
       }
@@ -1077,11 +1218,11 @@ export function runWhipStreaming(
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       if (settled) return;
-      idleTimer.touch();
       buffer += chunk;
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) handle(line);
+      if (!settled) idleTimer.touch();
     });
     child.stderr.on("data", (chunk: string) => {
       if (settled) return;
@@ -1099,22 +1240,33 @@ export function runWhipStreaming(
       );
     });
     child.on("close", (code) => {
-      if (settled) {
-        flushDebugLogs();
-        return;
-      }
-      clearAllTimers();
       if (buffer.trim()) handle(buffer);
+      clearAllTimers();
       flushDebugLogs();
-      if (settled) return;
       const out = scrub(final ?? text) ?? "";
-      log.debug("Harness exited", {
-        code,
+      const promptTokens =
+        usageTotals.inputTokens +
+        usageTotals.cacheReadTokens +
+        usageTotals.cacheWriteTokens;
+      log.info("whip session summary", {
+        model: ctx.model,
+        phase: ctx.phase,
+        durationMs: Date.now() - startMs,
         replyChars: out.length,
         thinkingChars: thinking,
         toolCalls,
         sawDone,
+        ...(sawUsage
+          ? {
+              ...usageTotals,
+              cacheHitRate:
+                promptTokens > 0
+                  ? (usageTotals.cacheReadTokens / promptTokens) * 100
+                  : 0,
+            }
+          : {}),
       });
+      if (settled) return;
       if (code === 0) {
         if (out.trim().length === 0) {
           log.warn("whip exited 0 with empty reply", {
@@ -1131,9 +1283,125 @@ export function runWhipStreaming(
       }
     });
     child.stdin.on("error", () => {});
+    if (ctx.signal) {
+      onAbort = () => stop("whip aborted", "unknown");
+      ctx.signal.addEventListener("abort", onAbort, { once: true });
+      if (ctx.signal.aborted) {
+        onAbort();
+        return;
+      }
+    }
     child.stdin.write(ctx.userPrompt);
     child.stdin.end();
   });
+}
+
+function usageRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function usageNumber(...values: unknown[]): number | undefined {
+  return values.find(
+    (value): value is number =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0,
+  );
+}
+
+function extractWhipUsageEvent(
+  raw: Record<string, unknown>,
+  fallbackDurationMs?: number,
+): Extract<HarnessTraceEvent, { type: "usage" }> | undefined {
+  const nested = usageRecord(raw["usage"]);
+  const usage = raw["type"] === "usage" ? { ...raw, ...nested } : nested;
+  if (!usage) return undefined;
+
+  const promptDetails = usageRecord(usage["prompt_tokens_details"]);
+  const inputDetails = usageRecord(usage["input_tokens_details"]);
+  const completionDetails = usageRecord(usage["completion_tokens_details"]);
+  const separateCacheReadTokens = usageNumber(
+    usage["cache_read_input_tokens"],
+    usage["cacheReadTokens"],
+  );
+  const responseCachedTokens = usageNumber(inputDetails?.["cached_tokens"]);
+  const cacheReadTokens =
+    separateCacheReadTokens ??
+    responseCachedTokens ??
+    usageNumber(usage["cached_tokens"], promptDetails?.["cached_tokens"]) ??
+    0;
+  const cacheWriteTokens =
+    usageNumber(
+      usage["cache_creation_input_tokens"],
+      usage["cacheWriteTokens"],
+    ) ?? 0;
+  const promptTokens = usageNumber(usage["prompt_tokens"]) ?? 0;
+  const rawInputTokens = usageNumber(usage["input_tokens"]);
+  // OpenAI Responses input includes cached tokens. Anthropic reports them separately.
+  const responseInputTokens =
+    rawInputTokens !== undefined &&
+    responseCachedTokens !== undefined &&
+    separateCacheReadTokens === undefined &&
+    rawInputTokens >= responseCachedTokens
+      ? rawInputTokens - responseCachedTokens
+      : rawInputTokens;
+  const inputTokens =
+    responseInputTokens ??
+    usageNumber(usage["inputTokens"]) ??
+    Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens);
+  const outputTokens =
+    usageNumber(
+      usage["output_tokens"],
+      usage["outputTokens"],
+      usage["completion_tokens"],
+    ) ?? 0;
+  const reasoningTokens = usageNumber(
+    usage["reasoning_tokens"],
+    usage["reasoningTokens"],
+    completionDetails?.["reasoning_tokens"],
+  );
+  const totalTokens =
+    usageNumber(
+      usage["total_tokens"],
+      usage["totalTokens"],
+      inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+    ) ?? 0;
+  const costUsd = usageNumber(
+    usage["cost_usd"],
+    usage["costUsd"],
+    usage["cost"],
+    usageRecord(usage["cost"])?.["total"],
+  );
+  const durationMs = usageNumber(usage["duration_ms"], usage["durationMs"]);
+  const turns = usageNumber(usage["turns"]);
+  if (
+    ![
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      reasoningTokens,
+      totalTokens,
+      costUsd,
+      durationMs,
+      turns,
+    ].some((value) => value !== undefined && value > 0)
+  ) {
+    return undefined;
+  }
+  return {
+    type: "usage",
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
+    totalTokens,
+    costUsd,
+    durationMs: durationMs ?? usageNumber(fallbackDurationMs),
+    turns,
+  };
 }
 
 /**
@@ -1146,6 +1414,7 @@ export function runWhipStreaming(
 export function whipEventToTrace(
   raw: unknown,
   secrets?: readonly string[],
+  fallbackDurationMs?: number,
 ): HarnessTraceEvent[] {
   if (!raw || typeof raw !== "object") return [];
   const event = raw as Record<string, unknown>;
@@ -1187,14 +1456,21 @@ export function whipEventToTrace(
           result: serialize(event["result"]),
         },
       ];
-    case "done":
+    case "usage": {
+      const usage = extractWhipUsageEvent(event, fallbackDurationMs);
+      return usage ? [usage] : [];
+    }
+    case "done": {
+      const usage = extractWhipUsageEvent(event, fallbackDurationMs);
       return [
+        ...(usage ? [usage] : []),
         {
           type: "done",
           text:
             typeof event["text"] === "string" ? (event["text"] as string) : "",
         },
       ];
+    }
     case "error":
       return [
         { type: "error", error: JSON.stringify(event["error"] ?? event) },
@@ -1265,11 +1541,13 @@ export function materializeWhipHome(
     ),
   };
   writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2));
-  const env: Record<string, string> = { WHIP_HOME: dir };
+  const env: Record<string, string> = {};
   for (const apiKeyEnv of whipApiKeyEnvs(cfg)) {
+    if (apiKeyEnv === "WHIP_HOME") continue;
     const apiKey = process.env[apiKeyEnv];
     if (apiKey !== undefined && apiKey.length > 0) env[apiKeyEnv] = apiKey;
   }
+  env.WHIP_HOME = dir;
   return env;
 }
 

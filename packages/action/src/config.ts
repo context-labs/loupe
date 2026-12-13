@@ -20,7 +20,14 @@ import type { WhipConfig } from "@loupe/harness";
 import { createRootLogger, type Logger } from "@loupe/logger";
 import { z } from "zod";
 
-import { asDirs, loadSettings, type LoupeSettings } from "./reviewers";
+import {
+  asDirs,
+  loadSettings,
+  parseAllowedProviderHosts,
+  type LoupeSettings,
+} from "./reviewers";
+
+export { parseAllowedProviderHosts };
 
 /** An empty string from an unset Action input counts as "not provided". */
 const optionalInput = z
@@ -61,8 +68,8 @@ const envSchema = z.object({
     .default("CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md"),
   LOUPE_CREDENTIAL_PROVIDERS: z.string().default("env"),
   // Operator allow-list of permitted whip provider hosts (comma-separated).
-  // Non-empty = a PR's whip baseUrl host must be a member; empty = fail closed
-  // (refuse any PR-supplied whip provider block).
+  // Non-empty = a repo's whip baseUrl host must be a member; empty = fail
+  // closed (refuse any repo-supplied whip provider block).
   LOUPE_ALLOWED_PROVIDER_HOSTS: z.string().default(""),
   LOUPE_INFISICAL_ENV: z.string().optional(),
   LOUPE_INFISICAL_PROJECT_ID: z.string().optional(),
@@ -297,9 +304,9 @@ export function loadConfig(
   const configPath = env.LOUPE_CONFIG
     ? inWorkspace(env.LOUPE_CONFIG)
     : undefined;
-  const allowedProviderHosts = env.LOUPE_ALLOWED_PROVIDER_HOSTS.split(",")
-    .map((h) => h.trim().toLowerCase())
-    .filter(Boolean);
+  const allowedProviderHosts = parseAllowedProviderHosts(
+    env.LOUPE_ALLOWED_PROVIDER_HOSTS,
+  );
   // Top-level review defaults from .loupe.json. Precedence for the movable
   // settings: Action input (explicit) → file → loupe's built-in default. The
   // whip guard contains the PR-supplied provider host (see loadSettings).
