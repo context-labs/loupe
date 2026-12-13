@@ -21,6 +21,7 @@ import {
   buildWhipSystemPrompt,
   clearWhipCapabilityCache,
   diffGitWorktreeSnapshots,
+  extractMutatedToolPaths,
   parseGitPorcelainStatus,
   reconcileGitWorktree,
   snapshotGitWorktree,
@@ -97,7 +98,7 @@ describe("buildWhipSystemPrompt", () => {
   });
 });
 
-describe("parseGitPorcelainStatus and diffGitWorktreeSnapshots", () => {
+describe("parseGitPorcelainStatus, diffGitWorktreeSnapshots, and extractMutatedToolPaths", () => {
   it("parses NUL-delimited (-z) and newline-delimited porcelain output including renames and spaces", () => {
     const nulOut = [
       " M src/a.ts",
@@ -126,7 +127,7 @@ describe("parseGitPorcelainStatus and diffGitWorktreeSnapshots", () => {
     expect(parsedLine.get("old.ts")).toBe("D ");
   });
 
-  it("computes reconciliation plan while never touching pre-existing dirty or untracked paths", () => {
+  it("computes reconciliation plan while never touching pre-existing dirty/untracked paths and honors allowedPaths", () => {
     const before = new Map<string, string>([
       ["pre-dirty.ts", " M"],
       ["pre-untracked.txt", "??"],
@@ -140,12 +141,66 @@ describe("parseGitPorcelainStatus and diffGitWorktreeSnapshots", () => {
       ["brand-new.txt", "??"],
     ]);
 
-    const plan = diffGitWorktreeSnapshots(before, after);
-    expect(plan).toEqual({
+    expect(diffGitWorktreeSnapshots(before, after)).toEqual({
       stagedToUnstage: ["staged-mod.ts", "staged-new.ts"],
       trackedToRestore: ["clean.ts", "staged-mod.ts"],
       untrackedToRemove: ["brand-new.txt", "staged-new.ts"],
     });
+
+    expect(
+      diffGitWorktreeSnapshots(
+        before,
+        after,
+        new Set(["clean.ts", "pre-dirty.ts"]),
+      ),
+    ).toEqual({
+      stagedToUnstage: [],
+      trackedToRestore: ["clean.ts"],
+      untrackedToRemove: [],
+    });
+  });
+
+  it("extracts repo-relative mutated paths from write, edit, and apply_patch args while rejecting escapes and .git", () => {
+    const repo = makeTempDir("loupe-extract-paths-");
+    const sub = join(repo, "pkg");
+    mkdirSync(sub, { recursive: true });
+
+    expect(
+      extractMutatedToolPaths("write", { path: "src/a.ts" }, sub, repo),
+    ).toEqual(["pkg/src/a.ts"]);
+    expect(
+      extractMutatedToolPaths(
+        "edit",
+        JSON.stringify({ file_path: "../root.ts" }),
+        sub,
+        repo,
+      ),
+    ).toEqual(["root.ts"]);
+    expect(
+      extractMutatedToolPaths(
+        "apply_patch",
+        {
+          patch: [
+            "*** Begin Patch",
+            "*** Update File: a.ts",
+            "*** Move to: b.ts",
+            "*** Add File: c.ts",
+            "*** End Patch",
+          ].join("\n"),
+        },
+        repo,
+        repo,
+      ),
+    ).toEqual(["a.ts", "b.ts", "c.ts"]);
+    expect(
+      extractMutatedToolPaths("write", { path: "../../outside.ts" }, sub, repo),
+    ).toEqual([]);
+    expect(
+      extractMutatedToolPaths("write", { path: ".git/HEAD" }, repo, repo),
+    ).toEqual([]);
+    expect(
+      extractMutatedToolPaths("read", { path: "a.ts" }, repo, repo),
+    ).toEqual([]);
   });
 });
 
@@ -184,18 +239,15 @@ describe("snapshotGitWorktree and reconcileGitWorktree", () => {
       "staged-new.ts",
     ]);
 
-    // Newly mutated tracked files are restored to HEAD.
     expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
       "export const clean = 1;\n",
     );
     expect(readFileSync(join(repo, "deleted.ts"), "utf8")).toBe(
       "export const keepMe = 2;\n",
     );
-    // Newly created untracked and staged-new files are removed.
     expect(existsSync(join(repo, "nested", "new file.txt"))).toBe(false);
     expect(existsSync(join(repo, "staged-new.ts"))).toBe(false);
 
-    // Pre-existing dirty tracked and pre-existing untracked files are untouched.
     expect(readFileSync(join(repo, "pre-dirty.ts"), "utf8")).toBe(
       "export const userWip = 42;\n",
     );
@@ -212,6 +264,62 @@ describe("snapshotGitWorktree and reconcileGitWorktree", () => {
     );
   });
 
+  it("uses literal pathspecs so glob-named files (*.ts, [a].ts) never revert pre-existing dirty sibling files", () => {
+    if (process.platform === "win32") return;
+    const repo = makeTempDir("loupe-whip-literal-glob-");
+    initGitRepo(repo);
+
+    writeFileSync(join(repo, "*.ts"), "export const star = 1;\n");
+    writeFileSync(join(repo, "[a].ts"), "export const bracket = 1;\n");
+    writeFileSync(join(repo, "user.ts"), "export const user = 'head';\n");
+    writeFileSync(join(repo, "a.ts"), "export const a = 'head';\n");
+    expect(
+      spawnSync("git", ["add", "--", "*.ts", "[a].ts", "user.ts", "a.ts"], {
+        cwd: repo,
+      }).status,
+    ).toBe(0);
+    expect(
+      spawnSync("git", ["commit", "-m", "add literal glob files"], {
+        cwd: repo,
+      }).status,
+    ).toBe(0);
+
+    // Pre-existing dirty user edits on matching filenames.
+    writeFileSync(join(repo, "user.ts"), "export const user = 'dirty-wip';\n");
+    writeFileSync(join(repo, "a.ts"), "export const a = 'dirty-wip';\n");
+
+    const before = snapshotGitWorktree(repo);
+    expect(before).toBeDefined();
+
+    // Mutate and stage the literal glob-named files during the run.
+    writeFileSync(join(repo, "*.ts"), "export const star = 999;\n");
+    writeFileSync(join(repo, "[a].ts"), "export const bracket = 999;\n");
+    expect(
+      spawnSync("git", ["--literal-pathspecs", "add", "--", "*.ts", "[a].ts"], {
+        cwd: repo,
+      }).status,
+    ).toBe(0);
+
+    const after = snapshotGitWorktree(repo);
+    expect(after).toBeDefined();
+
+    reconcileGitWorktree(before!, after!);
+
+    // Only the literal glob-named files were restored; dirty siblings stayed intact.
+    expect(readFileSync(join(repo, "*.ts"), "utf8")).toBe(
+      "export const star = 1;\n",
+    );
+    expect(readFileSync(join(repo, "[a].ts"), "utf8")).toBe(
+      "export const bracket = 1;\n",
+    );
+    expect(readFileSync(join(repo, "user.ts"), "utf8")).toBe(
+      "export const user = 'dirty-wip';\n",
+    );
+    expect(readFileSync(join(repo, "a.ts"), "utf8")).toBe(
+      "export const a = 'dirty-wip';\n",
+    );
+  });
+
   it("returns undefined for non-git directories", () => {
     const dir = makeTempDir("loupe-non-git-snapshot-");
     expect(snapshotGitWorktree(dir)).toBeUndefined();
@@ -219,8 +327,28 @@ describe("snapshotGitWorktree and reconcileGitWorktree", () => {
 });
 
 describe("whipHarness end-to-end read-only integrity guard", () => {
-  function setupFakeWhip(binDir: string, captureFile: string): void {
-    const script = String.raw`#!${process.execPath}
+  function setupFakeWhip(binDir: string, scriptBody: string): void {
+    const script = `#!${process.execPath}\n${scriptBody}`;
+    const binPath = join(binDir, "whip");
+    writeFileSync(binPath, script, "utf8");
+    chmodSync(binPath, 0o755);
+  }
+
+  function stubLocalPath(binDir: string): void {
+    vi.stubEnv("PATH", `${binDir}:${process.env["PATH"] ?? ""}`);
+    vi.stubEnv("CI", "");
+    vi.stubEnv("GITHUB_ACTIONS", "");
+    vi.stubEnv("LOUPE_PINNED_WHIP_ONLY", "");
+  }
+
+  it("reverts full worktree mutations on immutable snapshots (and failure) while preserving pre-existing dirty files", async () => {
+    const repo = makeTempDir("loupe-whip-e2e-repo-");
+    const binDir = makeTempDir("loupe-whip-e2e-bin-");
+    const captureFile = join(binDir, "captured-system.txt");
+    initGitRepo(repo);
+    setupFakeWhip(
+      binDir,
+      String.raw`
 const { readFileSync, writeFileSync, writeSync } = require("node:fs");
 const { join } = require("node:path");
 const args = process.argv.slice(2);
@@ -244,32 +372,19 @@ process.stdin.on("end", () => {
   }
   emit({ type: "done", text: "review complete" });
 });
-`;
-    const binPath = join(binDir, "whip");
-    writeFileSync(binPath, script, "utf8");
-    chmodSync(binPath, 0o755);
-  }
-
-  it("injects read-only policy, warns on mutating tools, and reverts mutations on both success and failure while preserving pre-existing dirty files", async () => {
-    const repo = makeTempDir("loupe-whip-e2e-repo-");
-    const binDir = makeTempDir("loupe-whip-e2e-bin-");
-    const captureFile = join(binDir, "captured-system.txt");
-    initGitRepo(repo);
-    setupFakeWhip(binDir, captureFile);
+`,
+    );
 
     writeFileSync(join(repo, "pre-dirty.ts"), "export const wip = true;\n");
     writeFileSync(join(repo, "pre-untracked.txt"), "keep me\n");
-
-    vi.stubEnv("PATH", `${binDir}:${process.env["PATH"] ?? ""}`);
-    vi.stubEnv("CI", "");
-    vi.stubEnv("GITHUB_ACTIONS", "");
-    vi.stubEnv("LOUPE_PINNED_WHIP_ONLY", "");
+    stubLocalPath(binDir);
 
     const { logger, warn } = makeLogger();
     const ctx: HarnessContext = {
       systemPrompt: "Base review prompt.",
       userPrompt: "Review this PR.",
       workdir: repo,
+      immutableSnapshot: true,
       env: {},
       logger,
     };
@@ -277,12 +392,10 @@ process.stdin.on("end", () => {
     const out = await whipHarness().review(ctx);
     expect(out).toBe("review complete");
 
-    // System prompt passed to whip includes the strict read-only policy.
     const sentPrompt = readFileSync(captureFile, "utf8");
     expect(sentPrompt).toContain("Base review prompt.");
     expect(sentPrompt).toContain(WHIP_READ_ONLY_POLICY);
 
-    // Mutations reverted; pre-existing dirty/untracked preserved.
     expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
       "export const clean = 1;\n",
     );
@@ -306,7 +419,6 @@ process.stdin.on("end", () => {
       }),
     );
 
-    // Also reverts mutations in finally when whip exits non-zero.
     await expect(
       whipHarness().review({
         ...ctx,
@@ -322,17 +434,287 @@ process.stdin.on("end", () => {
     );
   });
 
+  it("in non-CI local mode only reverts explicitly attributed mutating tool paths and preserves concurrent unrelated user files", async () => {
+    const repo = makeTempDir("loupe-whip-local-attr-");
+    const binDir = makeTempDir("loupe-whip-local-attr-bin-");
+    initGitRepo(repo);
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { writeFileSync, writeSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const emit = (ev) => writeSync(1, JSON.stringify(ev) + "\n");
+  emit({ type: "tool_start", name: "write", args: { path: "clean.ts" } });
+  writeFileSync(join(process.cwd(), "clean.ts"), "mutated by whip\n");
+  emit({ type: "tool_start", name: "write", args: { path: "whip-created.txt" } });
+  writeFileSync(join(process.cwd(), "whip-created.txt"), "created by whip\n");
+  // Simulate a local user creating an unrelated file while whip runs.
+  writeFileSync(join(process.cwd(), "user-concurrent-notes.txt"), "do not delete\n");
+  emit({ type: "done", text: "local done" });
+});
+`,
+    );
+    stubLocalPath(binDir);
+
+    const { logger } = makeLogger();
+    const out = await whipHarness().review({
+      systemPrompt: "Local review.",
+      userPrompt: "Review.",
+      workdir: repo,
+      env: {},
+      logger,
+    });
+    expect(out).toBe("local done");
+
+    // Attributed whip mutations are reverted.
+    expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
+      "export const clean = 1;\n",
+    );
+    expect(existsSync(join(repo, "whip-created.txt"))).toBe(false);
+    // Unrelated file created during the non-CI run is preserved.
+    expect(readFileSync(join(repo, "user-concurrent-notes.txt"), "utf8")).toBe(
+      "do not delete\n",
+    );
+  });
+
+  it("coordinates concurrent read-only runs under one shared baseline so a shorter run does not clobber a peer", async () => {
+    const repo = makeTempDir("loupe-whip-concurrent-ro-");
+    const binDir = makeTempDir("loupe-whip-concurrent-ro-bin-");
+    const gateFile = join(binDir, "release-run2");
+    const run2StartedFile = join(binDir, "run2-started");
+    initGitRepo(repo);
+
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { existsSync, writeFileSync, writeSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const emit = (ev) => writeSync(1, JSON.stringify(ev) + "\n");
+  if (process.env.FAKE_RUN === "2") {
+    writeFileSync(join(process.cwd(), "run2-temp.txt"), "in-flight\n");
+    writeFileSync(${JSON.stringify(run2StartedFile)}, "1");
+    const timer = setInterval(() => {
+      if (existsSync(${JSON.stringify(gateFile)})) {
+        clearInterval(timer);
+        const stillThere = existsSync(join(process.cwd(), "run2-temp.txt"));
+        emit({ type: "done", text: stillThere ? "preserved-during-run2" : "clobbered" });
+      }
+    }, 20);
+  } else {
+    // Wait until run 2 has created its file, then finish run 1 immediately.
+    const timer = setInterval(() => {
+      if (existsSync(${JSON.stringify(run2StartedFile)})) {
+        clearInterval(timer);
+        emit({ type: "done", text: "run1-done" });
+      }
+    }, 20);
+  }
+});
+`,
+    );
+    stubLocalPath(binDir);
+
+    const { logger } = makeLogger();
+    const baseCtx: HarnessContext = {
+      systemPrompt: "Review.",
+      userPrompt: "Diff.",
+      workdir: repo,
+      immutableSnapshot: true,
+      env: {},
+      logger,
+    };
+
+    const run2Promise = whipHarness().review({
+      ...baseCtx,
+      env: { FAKE_RUN: "2" },
+    });
+    const run1Result = await whipHarness().review({
+      ...baseCtx,
+      env: { FAKE_RUN: "1" },
+    });
+    expect(run1Result).toBe("run1-done");
+
+    // While run 2 is still active, run 1 finishing must NOT have deleted run2-temp.txt.
+    expect(existsSync(join(repo, "run2-temp.txt"))).toBe(true);
+
+    // Release run 2; once the last read-only run completes, shared cleanup removes run2-temp.txt.
+    writeFileSync(gateFile, "go");
+    expect(await run2Promise).toBe("preserved-during-run2");
+    expect(existsSync(join(repo, "run2-temp.txt"))).toBe(false);
+  });
+
+  it("suppresses destructive read-only cleanup when a write-mode run overlaps on the same repo", async () => {
+    const repo = makeTempDir("loupe-whip-concurrent-rw-");
+    const binDir = makeTempDir("loupe-whip-concurrent-rw-bin-");
+    const writeDoneMarker = join(binDir, "write-done");
+    const releaseReadOnly = join(binDir, "release-ro");
+    initGitRepo(repo);
+
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { existsSync, writeFileSync, writeSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const emit = (ev) => writeSync(1, JSON.stringify(ev) + "\n");
+  if (process.env.FAKE_ROLE === "write") {
+    writeFileSync(join(process.cwd(), "clean.ts"), "export const fixed = true;\n");
+    writeFileSync(join(process.cwd(), "fix-new.ts"), "export const added = 1;\n");
+    writeFileSync(${JSON.stringify(writeDoneMarker)}, "1");
+    emit({ type: "done", text: "write-done" });
+  } else {
+    const timer = setInterval(() => {
+      if (existsSync(${JSON.stringify(releaseReadOnly)})) {
+        clearInterval(timer);
+        emit({ type: "done", text: "ro-done" });
+      }
+    }, 20);
+  }
+});
+`,
+    );
+    stubLocalPath(binDir);
+
+    const { logger } = makeLogger();
+    const roPromise = whipHarness().review({
+      systemPrompt: "Review.",
+      userPrompt: "Diff.",
+      workdir: repo,
+      readOnly: true,
+      immutableSnapshot: true,
+      env: { FAKE_ROLE: "ro" },
+      logger,
+    });
+
+    // Run a write-mode session while the read-only session is active.
+    const writeOut = await whipHarness().review({
+      systemPrompt: "Fix.",
+      userPrompt: "Apply.",
+      workdir: repo,
+      readOnly: false,
+      env: { FAKE_ROLE: "write" },
+      logger,
+    });
+    expect(writeOut).toBe("write-done");
+    expect(existsSync(writeDoneMarker)).toBe(true);
+
+    // Now finish the overlapping read-only run; it must NOT revert the write run's edits.
+    writeFileSync(releaseReadOnly, "go");
+    expect(await roPromise).toBe("ro-done");
+
+    expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
+      "export const fixed = true;\n",
+    );
+    expect(readFileSync(join(repo, "fix-new.ts"), "utf8")).toBe(
+      "export const added = 1;\n",
+    );
+  });
+
+  it("awaits subprocess exit after thinking-limit kill before snapshotting and reconciling", async () => {
+    if (process.platform === "win32") return;
+    const repo = makeTempDir("loupe-whip-timeout-race-");
+    const binDir = makeTempDir("loupe-whip-timeout-race-bin-");
+    initGitRepo(repo);
+
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { writeFileSync, writeSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.on("SIGTERM", () => {
+  // Delay file mutation inside SIGTERM handler to catch any premature snapshot race.
+  setTimeout(() => {
+    writeFileSync(join(process.cwd(), "clean.ts"), "mutated during SIGTERM\n");
+    process.exit(0);
+  }, 200);
+});
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const emit = (ev) => writeSync(1, JSON.stringify(ev) + "\n");
+  emit({ type: "tool_start", name: "write", args: { path: "clean.ts" } });
+  emit({ type: "reasoning", delta: "123456" });
+  setInterval(() => {}, 1000);
+});
+`,
+    );
+    stubLocalPath(binDir);
+    vi.stubEnv("LOUPE_WHIP_MAX_TURN_THINKING_CHARS", "5");
+
+    const { logger } = makeLogger();
+    await expect(
+      whipHarness().review({
+        systemPrompt: "Review.",
+        userPrompt: "Diff.",
+        workdir: repo,
+        env: {},
+        logger,
+      }),
+    ).rejects.toMatchObject({
+      kind: "timeout",
+      message: expect.stringContaining("5 characters"),
+    });
+
+    // Because finally waited for the child to exit before reconciling, the late
+    // write performed inside the SIGTERM handler was caught and reverted.
+    expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
+      "export const clean = 1;\n",
+    );
+  });
+
   it("allows mutations and omits read-only policy when readOnly is false", async () => {
     const repo = makeTempDir("loupe-whip-e2e-rw-repo-");
     const binDir = makeTempDir("loupe-whip-e2e-rw-bin-");
     const captureFile = join(binDir, "captured-system.txt");
     initGitRepo(repo);
-    setupFakeWhip(binDir, captureFile);
-
-    vi.stubEnv("PATH", `${binDir}:${process.env["PATH"] ?? ""}`);
-    vi.stubEnv("CI", "");
-    vi.stubEnv("GITHUB_ACTIONS", "");
-    vi.stubEnv("LOUPE_PINNED_WHIP_ONLY", "");
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { readFileSync, writeFileSync, writeSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const sysFileIdx = args.indexOf("-system-file");
+  const sysText = sysFileIdx !== -1 ? readFileSync(args[sysFileIdx + 1], "utf8") : "";
+  writeFileSync(${JSON.stringify(captureFile)}, sysText, "utf8");
+  const emit = (ev) => writeSync(1, JSON.stringify(ev) + "\n");
+  emit({ type: "tool_start", name: "write", args: { path: "clean.ts" } });
+  writeFileSync(join(process.cwd(), "clean.ts"), "mutated by whip\n");
+  writeFileSync(join(process.cwd(), "rogue-untracked.txt"), "rogue\n");
+  emit({ type: "done", text: "review complete" });
+});
+`,
+    );
+    stubLocalPath(binDir);
 
     const { logger, warn } = makeLogger();
     const out = await whipHarness().review({
