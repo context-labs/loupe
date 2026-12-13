@@ -739,6 +739,81 @@ describe("carried and partially published counts", () => {
     expect(aggregateReviewOutcomes([owner, upgrader]).blockers).toBe(1);
   });
 
+  it("preserves carried summary counts on skipped (head-moved) outcomes while still blocking check-run publication", async () => {
+    const body = [
+      "<!-- loupe:section:code:start -->",
+      encodeSummaryRow({ verdict: "🔴 1 blocker", scope: "x", blockers: 1 }),
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:section:docs:start -->",
+      encodeSummaryRow({ verdict: "✅ No issues", scope: "x", blockers: 0 }),
+      "<!-- loupe:section:docs:end -->",
+    ].join("\n");
+    const outcomes = applyCarriedSummaryCounts(
+      [ok("code", { skipped: { reason: "head-moved" } }), ok("docs")],
+      body,
+    );
+    const agg = aggregateReviewOutcomes(outcomes);
+    expect(agg.blockers).toBe(1);
+    expect(agg.stale).toBe(1);
+    expect(checkRunConclusion(agg)).toBe("action_required");
+
+    const create = vi.fn();
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      outcomes,
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(res).toEqual({ published: false, skippedReason: "stale" });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("does not double-count carried unanchored blockers when a current row omits unanchoredBlockers", async () => {
+    const priorSummary = [
+      "<!-- loupe:section:code:start -->",
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "1 file",
+        blockers: 1,
+        unanchoredBlockers: 1,
+      }),
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:summary:combined -->",
+    ].join("\n");
+    const currentDeltaWithoutUnanchoredField = [
+      "<!-- loupe:section:code:start -->",
+      "<!-- loupe:delta -->",
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "1 file",
+        blockers: 1,
+      }),
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:summary:combined -->",
+    ].join("\n");
+    const octokit = {
+      paginate: vi.fn(async () => [
+        { id: 1, user: { login: "github-actions[bot]" }, body: priorSummary },
+      ]),
+      issues: {
+        listComments: vi.fn(),
+        updateComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+    const { body } = await upsertCombinedSummary(
+      octokit,
+      { ...ref, pull_number: 8 },
+      currentDeltaWithoutUnanchoredField,
+    );
+    const outcome = ok("code", {
+      overflow: [f("a.ts", 3, "blocker", "overflow blocker")],
+    });
+    expect(
+      aggregateReviewOutcomes(applyCarriedSummaryCounts([outcome], body))
+        .blockers,
+    ).toBe(1);
+  });
+
   it("keeps annotation paths exactly and rejects control characters", () => {
     const { annotations } = collectCheckRunAnnotations([
       ok("a", {

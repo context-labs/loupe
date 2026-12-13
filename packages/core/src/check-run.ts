@@ -174,6 +174,11 @@ export function aggregateReviewOutcomes(
     const r = o.result;
     if (r.skipped !== undefined) {
       stale++;
+      if (carried) {
+        blockers += carried.blockers;
+        warnings += carried.warnings;
+        nits += carried.nits;
+      }
       continue;
     }
     const counts = countSeverities(
@@ -256,7 +261,7 @@ export function applyCarriedSummaryCounts<T extends CheckRunReviewerOutcome>(
   const rows = carriedCountsFromCombinedSummary(combinedSummaryBody);
   return outcomes.map((o) => {
     const carried = rows.get(o.name);
-    if (!carried || (o.ok && o.result.skipped !== undefined)) return o;
+    if (!carried) return o;
     const own = aggregateReviewOutcomes([o]);
     if (
       carried.blockers <= own.blockers &&

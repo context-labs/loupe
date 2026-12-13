@@ -3579,7 +3579,7 @@ function injectCarriedUnanchoredIntoSection(
   if (carriedUnanchored <= 0) return content;
   const row = parseSummaryRow(content);
   if (!row) return content;
-  const currentUnanchored = row.unanchoredBlockers ?? 0;
+  const currentUnanchored = extractPriorUnanchoredBlockers(content);
   if (currentUnanchored >= carriedUnanchored) return content;
   const updatedRow: CombinedSummaryRow = {
     ...row,
