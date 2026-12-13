@@ -5287,18 +5287,58 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
   }
 
   describe("wrapUpThinkingLevel", () => {
-    it("preserves reasoning level by default unless overridden", () => {
-      expect(wrapUpThinkingLevel("xhigh")).toBe("xhigh");
-      expect(wrapUpThinkingLevel("high")).toBe("high");
-      expect(wrapUpThinkingLevel("medium")).toBe("medium");
-      expect(wrapUpThinkingLevel("low")).toBe("low");
-      expect(wrapUpThinkingLevel("minimal")).toBe("minimal");
-      expect(wrapUpThinkingLevel("off")).toBe("off");
-      expect(wrapUpThinkingLevel("high", "medium")).toBe("medium");
-      expect(wrapUpThinkingLevel("low", "medium")).toBe("medium");
+    it("lowers reasoning to at most low by default and honors an explicit override", () => {
+      const m = {
+        id: "test-reasoning",
+        name: "test-reasoning",
+        api: "openai-completions",
+        provider: "proxy",
+        baseUrl: "https://proxy.example.com/v1",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128_000,
+        maxTokens: 32_768,
+      } satisfies Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(m, "max")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "xhigh")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "high")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "medium")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "low")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "minimal")).toBe("minimal");
+      expect(wrapUpThinkingLevel(m, "off")).toBe("off");
+      expect(wrapUpThinkingLevel(m, "high", "high")).toBe("high");
+      expect(wrapUpThinkingLevel(m, "high", "medium")).toBe("medium");
+      expect(wrapUpThinkingLevel(m, "low", "medium")).toBe("medium");
+
+      // Models lacking "low" walk down instead of clamping upward.
+      const noLow = {
+        ...m,
+        thinkingLevelMap: { low: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noLow, "high")).toBe("minimal");
+      const noLowOrMinimal = {
+        ...m,
+        thinkingLevelMap: { low: null, minimal: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noLowOrMinimal, "xhigh")).toBe("off");
+
+      // Reasoning unset ("off") on a model that cannot disable thinking must
+      // clamp to its lowest supported level, never return unsupported "off".
+      const noOff = {
+        ...m,
+        thinkingLevelMap: { off: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noOff, "off")).toBe("minimal");
+      expect(wrapUpThinkingLevel(noOff, "high")).toBe("low");
+      const noOffOrMinimal = {
+        ...m,
+        thinkingLevelMap: { off: null, minimal: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noOffOrMinimal, "off")).toBe("low");
     });
 
-    it("preserves thinking level across all APIs on wrap-up by default to keep KV prompt caches warm, while honoring explicit wrapUpReasoning", async () => {
+    it("lowers wrap-up thinking to low across APIs by default while honoring explicit wrapUpReasoning", async () => {
       const workdir = makeTempDir("loupe-pi-wrapup-reasoning-");
       writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
 
@@ -5350,35 +5390,35 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         return seen;
       };
 
-      // All providers preserve thinking level on wrap-up by default to avoid
-      // busting KV prompt caches, unless wrapUpReasoning is explicitly overridden.
+      // Wrap-up only formats the final answer from reads already done, so the
+      // default lowers "high" to "low"; an explicit wrapUpReasoning wins.
       expect(
         await run({
           model: "openai/gpt-5.4",
           env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
-        }),
-      ).toEqual(["high", "high", "high"]);
-      expect(
-        await run({
-          model: "openai/gpt-5.4",
-          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
-          wrapUpReasoning: "low",
         }),
       ).toEqual(["high", "high", "low"]);
+      expect(
+        await run({
+          model: "openai/gpt-5.4",
+          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
+          wrapUpReasoning: "high",
+        }),
+      ).toEqual(["high", "high", "high"]);
 
       expect(
         await run({
           model: "anthropic/claude-opus-4-6",
           env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
         }),
-      ).toEqual(["high", "high", "high"]);
+      ).toEqual(["high", "high", "low"]);
       expect(
         await run({
           model: "anthropic/claude-opus-4-6",
           env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
-          wrapUpReasoning: "low",
+          wrapUpReasoning: "medium",
         }),
-      ).toEqual(["high", "high", "low"]);
+      ).toEqual(["high", "high", "medium"]);
     });
   });
 
@@ -6208,7 +6248,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       });
       expect(turnLogs[2]?.[1]).toMatchObject({
         turn: 3,
-        thinkingLevel: "high",
+        thinkingLevel: "low",
         durationMs: 210,
         cacheHitPct: 90,
         toolCalls: 0,

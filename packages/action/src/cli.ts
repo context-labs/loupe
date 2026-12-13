@@ -472,7 +472,9 @@ export function buildLocalReviewerSpecs(params: {
           verifyHarnessEnv: resolved.verifyHarnessEnv,
           verifyModel: r.verifyModel ?? params.settings.verifyModel,
           verifyReasoning: r.verifyReasoning ?? params.settings.verifyReasoning,
-          verifyCommand: params.verifyCommand,
+          // Boolean opt-out only: the command string never comes from config.
+          verifyCommand:
+            r.verifyCommand === false ? undefined : params.verifyCommand,
           pathInstructions: r.pathInstructions,
           precedentsText: r.precedentsText ?? params.settings.precedentsText,
           hotspots: r.hotspots ?? params.settings.hotspots,
@@ -1276,6 +1278,7 @@ program
             }
           }),
         );
+        runCache.dispose?.();
 
         const active = settled.filter(
           (s): s is Extract<SettledLocal, { ok: true }> =>

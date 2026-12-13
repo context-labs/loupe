@@ -1002,6 +1002,8 @@ export async function runReviews(
           priorComments:
             exp?.priorComments ?? r.priorComments ?? config.priorComments,
           procedure: r.procedure ?? config.procedure,
+          // Boolean opt-out only: the command string stays env-only.
+          ...(r.verifyCommand === false ? { verifyCommand: undefined } : {}),
           promptCache: exp?.promptCache ?? r.promptCache ?? config.promptCache,
           cacheRetention:
             exp?.cacheRetention ??
@@ -2064,6 +2066,7 @@ export async function runReviews(
         ),
       );
     } finally {
+      runCache?.dispose?.();
       if (mismatchWorkdir) {
         rmSync(mismatchWorkdir, { recursive: true, force: true });
       }
@@ -2132,6 +2135,7 @@ export async function runReviews(
         ),
       );
     } finally {
+      runCache?.dispose?.();
       if (mismatchWorkdir) {
         rmSync(mismatchWorkdir, { recursive: true, force: true });
       }

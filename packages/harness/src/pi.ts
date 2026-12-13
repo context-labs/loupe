@@ -170,9 +170,10 @@ export type PiHarnessOptions = {
    */
   readonly compactionMaxTokens?: number;
   /**
-   * Optional reasoning effort override for wrap-up turns. Defaults to
-   * preserving the run's reasoning level so provider prompt caches stay warm
-   * across the final synthesis turn.
+   * Optional reasoning effort override for forced wrap-up turns. By default
+   * wrap-up lowers `medium`/`high`/`xhigh`/`max` to at most `"low"` (never
+   * raising it), since the turn only formats the final answer from reads
+   * already done. Set explicitly to keep a higher level.
    */
   readonly wrapUpReasoning?: ReasoningEffort;
 };
@@ -1210,15 +1211,24 @@ export function lengthRecoveryThinkingLevel(
 }
 
 /**
- * Thinking level for wrap-up turns. Preserves the run's thinking level by
- * default so provider KV prompt caches stay warm across the final synthesis
- * turn; honors an explicit `override` when supplied.
+ * Thinking level for forced wrap-up turns. All tool reads are already done and
+ * the turn only formats the final JSON answer, so by default `medium`/`high`/
+ * `xhigh`/`max` are lowered to at most `"low"` via
+ * {@link lengthRecoveryThinkingLevel} (walking downward on models lacking
+ * `"low"`; `off`/`minimal`/`low` stay untouched when supported). The result
+ * is always clamped to a level the model supports. An explicit `override` is
+ * honored via `clampThinkingLevel`.
  */
 export function wrapUpThinkingLevel(
+  model: Model<Api>,
   level: ThinkingLevel,
   override?: ReasoningEffort,
 ): ThinkingLevel {
-  return override ?? level;
+  if (override !== undefined) return clampThinkingLevel(model, override);
+  // `lengthRecoveryThinkingLevel` returns `off`/`minimal`/`low` untouched, so
+  // clamp the result: a model lacking `"off"` (reasoning unset) must get its
+  // lowest supported level instead of an unsupported one.
+  return clampThinkingLevel(model, lengthRecoveryThinkingLevel(model, level));
 }
 
 /**
@@ -1546,10 +1556,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           return lengthRecoveryThinkingLevel(model, baseLevel);
         }
         if (!inWrapUpTurn) return baseLevel;
-        return clampThinkingLevel(
-          model,
-          wrapUpThinkingLevel(baseLevel, options?.wrapUpReasoning),
-        );
+        return wrapUpThinkingLevel(model, baseLevel, options?.wrapUpReasoning);
       };
       const getActiveTraceModel = (): string => {
         const current = getActiveCandidate();
@@ -1634,6 +1641,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         agentic,
         readOnly,
         immutableSnapshot: ctx.immutableSnapshot === true,
+        ...(ctx.immutableSnapshot === true && ctx.scanCache
+          ? { scanCache: ctx.scanCache }
+          : {}),
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
         readCacheEpoch: () => readCacheEpoch,
