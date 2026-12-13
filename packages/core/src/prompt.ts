@@ -1324,13 +1324,13 @@ export function buildVerifyUserPrompt(
     (c, j) =>
       `#${opts?.concernIndices?.[j] ?? findings.length + j} [${c.severity}] [PR-level concern] ${c.title}\n${c.detail}`,
   );
-  const synthesisHint = findings.some((f) => f.suggestion === undefined)
-    ? 'For kept findings without a Suggested replacement, include a synthesized "suggestion" (and "startLine" for multi-line same-hunk replacements) if there is an exact, self-contained single-file fix within the diff hunk.'
-    : "";
+  // Both hints are self-conditional and gated only on run-level options, never
+  // on this shard's findings, so every verification shard of a run shares a
+  // byte-identical prefix up to its findings list (provider KV prefix reuse).
+  const synthesisHint =
+    'For kept findings without a Suggested replacement, include a synthesized "suggestion" (and "startLine" for multi-line same-hunk replacements) if there is an exact, self-contained single-file fix within the diff hunk.';
   const proofHint =
-    opts?.shell !== false &&
-    opts?.diffPath &&
-    findings.some((f) => f.severity === "blocker" || f.severity === "warning")
+    opts?.shell !== false && Boolean(opts?.diffPath)
       ? 'For kept blockers or warnings confirmed with a fast read-only/ephemeral command or targeted test (without mutating tracked files), attach "proof": { "command", "output" }.'
       : "";
   const list = [...findingLines, ...concernLines].join("\n\n");

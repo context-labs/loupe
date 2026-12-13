@@ -2,9 +2,10 @@
 (*
  * Formal model of the two-stage wrap-up and bounded length-recovery loop in `piHarness`:
  *   - Stage 1 (soft wrap-up): entered at `turnCount = MaxTurns - 1` when
- *     `MaxTurns >= 2`, or early on an empty-text `stop` turn. Preserves tools,
- *     thinking level, and omits `toolChoice: "none"` so provider KV prompt
- *     caches stay warm.
+ *     `MaxTurns >= 2`, or early on an empty-text `stop` turn. Preserves tools
+ *     and omits `toolChoice: "none"` so tool-schema KV prompt caches stay warm,
+ *     while capping default wrap-up reasoning to at most `"low"` (unless an
+ *     explicit `wrapUpReasoning` override is configured).
  *   - If Stage 1 produces final text (no tool calls) or a complete JSON object
  *     alongside a stray tool call, the session succeeds without executing tools.
  *   - If Stage 1 produces tool calls without a complete JSON object (and not
@@ -25,7 +26,10 @@
  *
  * Configuration toggles:
  *   PreserveCacheOnSoftWrapUp - FALSE models sending toolChoice="none" or
- *     changing thinkingLevel on Stage 1 (busting the KV prompt cache).
+ *     mutating tools on Stage 1 (busting the tool-schema KV prompt cache).
+ *   CapReasoningOnWrapUp - FALSE models leaving default Stage 1 / Stage 2
+ *     wrap-up reasoning uncapped at high/medium instead of lowering to at most
+ *     `"low"`.
  *   UseHardFallbackCap - FALSE models forgetting the `!inHardWrapUpTurn` guard,
  *     allowing unbounded hard wrap-up retries on stubborn tool-calling models.
  *   BlockToolsOnWrapUp - FALSE models failing to block tool execution during
@@ -41,6 +45,7 @@ EXTENDS Naturals
 CONSTANTS
   MaxTurns,
   PreserveCacheOnSoftWrapUp,
+  CapReasoningOnWrapUp,
   UseHardFallbackCap,
   BlockToolsOnWrapUp,
   UseEmptyTextRecoveryCap,
@@ -56,9 +61,10 @@ VARIABLES
   lastTurnTruncated,
   toolsExecutedDuringWrapUp,
   softWrapUpCacheBusted,
+  wrapUpReasoningUncapped,
   outcome
 
-vars == <<phase, turnCount, hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, lastTurnTruncated, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, outcome>>
+vars == <<phase, turnCount, hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, lastTurnTruncated, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped, outcome>>
 
 TypeOK ==
   /\ phase \in {"inspect", "soft_wrapup", "hard_wrapup", "length_recovery", "done", "failed"}
@@ -70,6 +76,7 @@ TypeOK ==
   /\ lastTurnTruncated \in BOOLEAN
   /\ toolsExecutedDuringWrapUp \in 0..2
   /\ softWrapUpCacheBusted \in BOOLEAN
+  /\ wrapUpReasoningUncapped \in BOOLEAN
   /\ outcome \in {
        "none",
        "ok_text",
@@ -91,6 +98,7 @@ Init ==
   /\ lastTurnTruncated = FALSE
   /\ toolsExecutedDuringWrapUp = 0
   /\ softWrapUpCacheBusted = FALSE
+  /\ wrapUpReasoningUncapped = FALSE
   /\ outcome = "none"
 
 \* Normal inspection turn ends cleanly with final text before reaching wrap-up.
@@ -101,7 +109,7 @@ InspectComplete ==
   /\ turnCount' = turnCount + 1
   /\ lastTurnTruncated' = FALSE
   /\ outcome' = "ok_text"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped>>
 
 \* Normal inspection turn executes tool calls and advances toward MaxTurns - 1.
 InspectToolTurn ==
@@ -110,7 +118,7 @@ InspectToolTurn ==
   /\ turnCount' = turnCount + 1
   /\ lastTurnTruncated' = FALSE
   /\ phase' = IF turnCount + 1 = MaxTurns - 1 THEN "soft_wrapup" ELSE "inspect"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, outcome>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped, outcome>>
 
 \* Normal inspection turn hits stopReason="length" with a truncated tool call:
 \* pi-agent-core fails the tool call without executing it and advances the loop
@@ -121,7 +129,7 @@ InspectTruncatedToolTurn ==
   /\ turnCount' = turnCount + 1
   /\ lastTurnTruncated' = TRUE
   /\ phase' = IF turnCount + 1 = MaxTurns - 1 THEN "soft_wrapup" ELSE "inspect"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, outcome>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped, outcome>>
 
 \* Normal inspection turn ends with stopReason="stop", 0 tool calls, and empty
 \* assistant text (e.g. a reasoning-only turn). With UseEmptyTextRecoveryCap=TRUE,
@@ -137,7 +145,7 @@ InspectEmptyTextRecover ==
   /\ phase' = IF UseEmptyTextRecoveryCap \/ turnCount + 1 = MaxTurns - 1
               THEN "soft_wrapup"
               ELSE "inspect"
-  /\ UNCHANGED <<hardWrapUpCount, lengthRecoveryCount, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, outcome>>
+  /\ UNCHANGED <<hardWrapUpCount, lengthRecoveryCount, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped, outcome>>
 
 \* Normal inspection turn hits stopReason="length" with 0 tool calls while
 \* turns remain (turnCount' < MaxTurns). Enters bounded length_recovery once
@@ -150,7 +158,7 @@ InspectLengthRecover ==
   /\ lengthRecoveryCount' = lengthRecoveryCount + 1
   /\ lastTurnTruncated' = TRUE
   /\ phase' = "length_recovery"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, outcome>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped, outcome>>
 
 \* Normal inspection turn hits provider error or abort.
 InspectAbortOrError ==
@@ -160,13 +168,14 @@ InspectAbortOrError ==
   /\ turnCount' = turnCount + 1
   /\ lastTurnTruncated' = FALSE
   /\ outcome' = "truncated_or_error"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped>>
 
 \* Stage 1 (soft wrap-up): model obeys WRAP_UP_PROMPT and returns non-truncated text with no tool calls.
 SoftWrapUpText ==
   /\ phase = "soft_wrapup"
   /\ turnCount' = turnCount + 1
   /\ softWrapUpCacheBusted' = (softWrapUpCacheBusted \/ ~PreserveCacheOnSoftWrapUp)
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "done"
   /\ outcome' = "ok_text"
@@ -177,6 +186,7 @@ SoftWrapUpJsonWithStrayTool ==
   /\ phase = "soft_wrapup"
   /\ turnCount' = turnCount + 1
   /\ softWrapUpCacheBusted' = (softWrapUpCacheBusted \/ ~PreserveCacheOnSoftWrapUp)
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ toolsExecutedDuringWrapUp' = IF BlockToolsOnWrapUp THEN toolsExecutedDuringWrapUp ELSE toolsExecutedDuringWrapUp + 1
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "done"
@@ -189,6 +199,7 @@ SoftWrapUpToolOnlyPromote ==
   /\ phase = "soft_wrapup"
   /\ turnCount' = turnCount + 1
   /\ softWrapUpCacheBusted' = (softWrapUpCacheBusted \/ ~PreserveCacheOnSoftWrapUp)
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ toolsExecutedDuringWrapUp' = IF BlockToolsOnWrapUp THEN toolsExecutedDuringWrapUp ELSE toolsExecutedDuringWrapUp + 1
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "hard_wrapup"
@@ -201,6 +212,7 @@ SoftWrapUpEmpty ==
   /\ phase = "soft_wrapup"
   /\ turnCount' = turnCount + 1
   /\ softWrapUpCacheBusted' = (softWrapUpCacheBusted \/ ~PreserveCacheOnSoftWrapUp)
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "failed"
   /\ outcome' = IF inEmptyTextRecovery /\ (turnCount + 1) < MaxTurns
@@ -216,6 +228,7 @@ SoftWrapUpLengthRecover ==
   /\ lengthRecoveryCount = 0
   /\ turnCount' = turnCount + 1
   /\ softWrapUpCacheBusted' = (softWrapUpCacheBusted \/ ~PreserveCacheOnSoftWrapUp)
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ lengthRecoveryCount' = lengthRecoveryCount + 1
   /\ lastTurnTruncated' = TRUE
   /\ phase' = "length_recovery"
@@ -228,6 +241,7 @@ SoftWrapUpTruncatedOrError ==
   /\ phase = "soft_wrapup"
   /\ turnCount' = turnCount + 1
   /\ softWrapUpCacheBusted' = (softWrapUpCacheBusted \/ ~PreserveCacheOnSoftWrapUp)
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ \E isTrunc \in BOOLEAN:
        lastTurnTruncated' = isTrunc
   /\ phase' = "failed"
@@ -241,6 +255,7 @@ HardWrapUpSuccess ==
   /\ hardWrapUpCount < 3
   /\ turnCount' = turnCount + 1
   /\ hardWrapUpCount' = hardWrapUpCount + 1
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "done"
   /\ outcome' = "ok_hard_fallback"
@@ -253,6 +268,7 @@ HardWrapUpJsonWithStrayTool ==
   /\ hardWrapUpCount < 3
   /\ turnCount' = turnCount + 1
   /\ hardWrapUpCount' = hardWrapUpCount + 1
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ toolsExecutedDuringWrapUp' = IF BlockToolsOnWrapUp THEN toolsExecutedDuringWrapUp ELSE toolsExecutedDuringWrapUp + 1
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "done"
@@ -267,6 +283,7 @@ HardWrapUpStubbornTool ==
   /\ hardWrapUpCount < 3
   /\ turnCount' = turnCount + 1
   /\ hardWrapUpCount' = hardWrapUpCount + 1
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ toolsExecutedDuringWrapUp' = IF BlockToolsOnWrapUp THEN toolsExecutedDuringWrapUp ELSE toolsExecutedDuringWrapUp + 1
   /\ lastTurnTruncated' = FALSE
   /\ IF UseHardFallbackCap
@@ -286,6 +303,7 @@ HardWrapUpEmptyOrError ==
   /\ hardWrapUpCount < 3
   /\ turnCount' = turnCount + 1
   /\ hardWrapUpCount' = hardWrapUpCount + 1
+  /\ wrapUpReasoningUncapped' = (wrapUpReasoningUncapped \/ ~CapReasoningOnWrapUp)
   /\ \E isTrunc \in BOOLEAN:
        lastTurnTruncated' = isTrunc
   /\ phase' = "failed"
@@ -307,7 +325,7 @@ LengthRecoverySuccess ==
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "done"
   /\ outcome' = "ok_length_recovery"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped>>
 
 \* Bounded length-recovery turn: model emits non-truncated complete JSON plus a stray tool call.
 LengthRecoveryJsonWithStrayTool ==
@@ -318,7 +336,7 @@ LengthRecoveryJsonWithStrayTool ==
   /\ lastTurnTruncated' = FALSE
   /\ phase' = "done"
   /\ outcome' = "ok_json_with_stray_tool"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, softWrapUpCacheBusted>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, softWrapUpCacheBusted, wrapUpReasoningUncapped>>
 
 \* Bounded length-recovery turn: model emits a tool call without complete JSON.
 \* Tools are blocked and the session fails loudly (never publishes truncated output).
@@ -330,7 +348,7 @@ LengthRecoveryStubbornTool ==
   /\ lastTurnTruncated' = TRUE
   /\ phase' = "failed"
   /\ outcome' = "truncated_or_error"
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, softWrapUpCacheBusted>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, lengthRecoveryCount, inEmptyTextRecovery, softWrapUpCacheBusted, wrapUpReasoningUncapped>>
 
 \* Bounded length-recovery turn: model hits stopReason="length", empty text, or
 \* provider error. With UseLengthRecoveryCap=TRUE, always fail loudly (never
@@ -348,7 +366,7 @@ LengthRecoveryTruncatedOrError ==
      ELSE /\ phase' = "length_recovery"
           /\ lengthRecoveryCount' = lengthRecoveryCount + 1
           /\ UNCHANGED outcome
-  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted>>
+  /\ UNCHANGED <<hardWrapUpCount, emptyTextRecoveryCount, inEmptyTextRecovery, toolsExecutedDuringWrapUp, softWrapUpCacheBusted, wrapUpReasoningUncapped>>
 
 Done ==
   /\ phase \in {"done", "failed"}
@@ -382,6 +400,9 @@ NoToolExecutionInWrapUp ==
 
 SoftWrapUpPreservesCache ==
   ~softWrapUpCacheBusted
+
+WrapUpCapsReasoning ==
+  ~wrapUpReasoningUncapped
 
 HardWrapUpAtMostOnce ==
   hardWrapUpCount <= 1
