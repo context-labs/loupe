@@ -2434,6 +2434,7 @@ async function produceReviewCore(input: {
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
   };
+  let usageCostUsd: number | undefined;
   const tapTrace = (event: HarnessTraceEvent): void => {
     if (event.type === "usage") {
       if (Number.isFinite(event.inputTokens) && event.inputTokens > 0) {
@@ -2450,6 +2451,13 @@ async function produceReviewCore(input: {
         event.cacheWriteTokens > 0
       ) {
         usageTotals.cacheWriteTokens += event.cacheWriteTokens;
+      }
+      if (
+        event.costUsd !== undefined &&
+        Number.isFinite(event.costUsd) &&
+        event.costUsd >= 0
+      ) {
+        usageCostUsd = (usageCostUsd ?? 0) + event.costUsd;
       }
     }
     req.trace?.(event);
@@ -4019,7 +4027,8 @@ async function produceReviewCore(input: {
       usageTotals.inputTokens > 0 ||
       usageTotals.outputTokens > 0 ||
       usageTotals.cacheReadTokens > 0 ||
-      usageTotals.cacheWriteTokens > 0;
+      usageTotals.cacheWriteTokens > 0 ||
+      usageCostUsd !== undefined;
     const resolvedSingleModel = !ensembleLegs
       ? (singleResolvedModel ?? req.model)
       : undefined;
@@ -4064,7 +4073,14 @@ async function produceReviewCore(input: {
       ...(verify !== "skipped" && actualVerifyHarnesses.length > 0
         ? { verifyHarnesses: actualVerifyHarnesses }
         : {}),
-      ...(hasUsage ? { usage: { ...usageTotals } } : {}),
+      ...(hasUsage
+        ? {
+            usage: {
+              ...usageTotals,
+              ...(usageCostUsd !== undefined ? { costUsd: usageCostUsd } : {}),
+            },
+          }
+        : {}),
     };
 
     const blastRadius = !review.diagram

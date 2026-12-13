@@ -100,6 +100,16 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
   and optional `-cache-key` (with a process-wide single-flight capability probe
   and memoized fallback per `(binary, providerUrl, model)` when rejected;
   modeled in `formal/capability-probe/`).
+- Whip's reasoning guard limits each uninterrupted thinking phase by character
+  count and elapsed time. On every subprocess close, Loupe logs `whip session summary`
+  with duration, reasoning characters, reply characters, and tool calls.
+  When the binary emits usage, Loupe forwards reported token, cache, and cost
+  metrics to `diagnostics.usage` and the session log. Standalone token and cost
+  reports take precedence per component, while `done.usage` fills whichever
+  component was not reported without double-counting. The reasoning timer is
+  modeled in `formal/whip-thinking/`.
+- Pi honors provider `Retry-After` hints when the session has time for another
+  attempt. Model fallback keeps the current turn and its tool history.
 - `registry()` maps name → harness; `getHarness(name)` throws with the known set.
 
 ## action files
