@@ -187,6 +187,7 @@ vi.mock("../src/run", () => ({
 const core = await vi.importActual<typeof LoupeCore>("@loupe/core");
 let mockPullTitle: string | undefined;
 let mockPullFiles: string[] = ["svc/billing.ts"];
+let mockPullFilesTruncated = false;
 const mockPostIssueComment = vi.fn(async () => {});
 const mockUpdateReviewComment = vi.fn(async () => {});
 const mockSubmitRequestChangesReview = vi.fn(async () => true);
@@ -199,6 +200,18 @@ let mockResolvedFindings: Array<{
   resolvedBy?: string;
 }> = [];
 const mockListResolvedLoupeFindings = vi.fn(async () => mockResolvedFindings);
+let mockOpenFindings: Array<{
+  path: string;
+  line?: number;
+  reviewer: string;
+  body: string;
+  sha?: string;
+}> = [];
+const mockListOpenLoupeFindings = vi.fn(async () => mockOpenFindings);
+const mockCleanupStrandedThreads = vi.fn(async () => ({
+  clearedThreadIds: [] as readonly string[],
+  sweptCount: 0,
+}));
 const mockUpsertCombinedSummary = vi.fn(
   async (
     _octokit: Octokit,
@@ -226,6 +239,7 @@ vi.mock("@loupe/core", () => ({
   ...core,
   makeOctokit: () => ({
     ...(mockChecks ? { checks: mockChecks } : {}),
+    graphql: vi.fn(async () => ({})),
     pulls: {
       updateReviewComment: vi.fn(async () => ({})),
       createReview: vi.fn(async () => ({})),
@@ -239,6 +253,7 @@ vi.mock("@loupe/core", () => ({
       headSha: "b".repeat(40),
       headPaths: new Set(mockPullFiles),
       files: mockPullFiles.map((path) => ({ path, patch: "@@ -1 +1 @@\n+x" })),
+      ...(mockPullFilesTruncated ? { filesTruncated: true } : {}),
     };
   }),
   checkPublishable: mockCheckPublishable,
@@ -247,6 +262,8 @@ vi.mock("@loupe/core", () => ({
   updateReviewComment: mockUpdateReviewComment,
   submitRequestChangesReview: mockSubmitRequestChangesReview,
   listResolvedLoupeFindings: mockListResolvedLoupeFindings,
+  listOpenLoupeFindings: mockListOpenLoupeFindings,
+  cleanupStrandedThreads: mockCleanupStrandedThreads,
   upsertCombinedSummary: mockUpsertCombinedSummary,
   dismissStaleLoupeRequestChanges: mockDismissStaleLoupeRequestChanges,
 }));
@@ -350,6 +367,7 @@ function reset() {
   checkPrOpenScript = undefined;
   mockPullTitle = undefined;
   mockPullFiles = ["svc/billing.ts"];
+  mockPullFilesTruncated = false;
   mockProduce.mockClear();
   mockPublish.mockClear();
   mockCheckPublishable.mockClear();
@@ -360,6 +378,13 @@ function reset() {
   mockSubmitRequestChangesReview.mockResolvedValue(true);
   mockResolvedFindings = [];
   mockListResolvedLoupeFindings.mockClear();
+  mockOpenFindings = [];
+  mockListOpenLoupeFindings.mockClear();
+  mockCleanupStrandedThreads.mockReset();
+  mockCleanupStrandedThreads.mockResolvedValue({
+    clearedThreadIds: [],
+    sweptCount: 0,
+  });
   mockUpsertCombinedSummary.mockClear();
   mockDismissStaleLoupeRequestChanges.mockClear();
   mockChecks = undefined;
@@ -3616,6 +3641,10 @@ describe("streaming upgrade model and consensus threading", () => {
   it("lets explicitInputs override per-reviewer settings while preserving verify precedence and suppressing reviewer ensemble on explicit model", async () => {
     reset();
     mockPullTitle = "feat: explicitInputs precedence";
+    mockPullFiles = [
+      "packages/explicit-dir/a.ts",
+      "packages/reviewer-dir/b.ts",
+    ];
     const cfgPath = writeConfig([
       {
         name: "code",
@@ -4418,5 +4447,315 @@ describe("runReviews native check run", () => {
     expect(outcomes.map((o) => o.ok)).toEqual([true]);
     expect(publishCalls).toHaveLength(1);
     expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe("static scope pre-filtering and summary upsert coalescing", () => {
+  const sectionOf = (body: string, name: string): string =>
+    body
+      .split(`<!-- loupe:section:${name}:start -->`)[1]
+      ?.split(`<!-- loupe:section:${name}:end -->`)[0] ?? "";
+
+  it("pre-filters 8 empty-scope and unmatched-whenChanged reviewers in a 10-reviewer streaming run and coalesces summary upserts to 2", async () => {
+    reset();
+    mockPullTitle = "feat: touch billing service";
+    mockPullFiles = ["svc/billing.ts"];
+
+    const cfgPath = writeConfig([
+      { name: "active-a", include: ["svc/**"] },
+      { name: "active-b", include: ["svc/**"], exclude: ["**/*.md"] },
+      { name: "skip-docs", include: ["docs/**"] },
+      { name: "skip-sql", include: ["migrations/**"] },
+      { name: "skip-ui", include: ["apps/web/**"] },
+      { name: "skip-infra", include: ["infra/**"] },
+      { name: "skip-excluded", include: ["svc/**"], exclude: ["svc/**"] },
+      {
+        name: "skip-trigger",
+        include: ["svc/**"],
+        whenChanged: ["svc/schema.ts"],
+      },
+      { name: "skip-dir", dir: "packages/other" },
+      { name: "skip-title", skipTitlePatterns: ["^feat:"] },
+    ]);
+
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    let aPublished!: () => void;
+    const aPublishedReady = new Promise<void>((resolve) => {
+      aPublished = resolve;
+    });
+    produceHook = async (name) => {
+      if (name === "active-b") await gateB;
+    };
+    publishHook = async (name) => {
+      if (name === "active-a") aPublished();
+    };
+    findingsScript = {
+      "active-a": [f("svc/billing.ts", 10, "warning", "warn a")],
+      "active-b": [],
+    };
+
+    const runPromise = runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+    await aPublishedReady;
+    await vi.waitFor(() => {
+      expect(summaryCalls).toHaveLength(1);
+    });
+
+    // Progressive summary already includes all pre-filtered stubs folded in with active-a.
+    expect(summaryCalls[0]).toContain("<!-- loupe:stub:scope-cleared -->");
+    expect(summaryCalls[0]).toContain("⏳ Running");
+
+    releaseB();
+    const outcomes = await runPromise;
+
+    // Only the 2 active reviewers entered produceReviewPullRequest.
+    expect(producedCalls.map((c) => c.label).sort()).toEqual([
+      "active-a",
+      "active-b",
+    ]);
+    // 1 progressive upsert (after active-a) + 1 final upsert = 2 total (not 10).
+    expect(summaryCalls).toHaveLength(2);
+    expect(outcomes).toHaveLength(10);
+
+    const finalSummary = summaryCalls[1] ?? "";
+    const head = "b".repeat(40);
+    // Empty-scope reviewers carry scope-cleared + per-reviewer head marker.
+    for (const name of [
+      "skip-docs",
+      "skip-sql",
+      "skip-ui",
+      "skip-infra",
+      "skip-excluded",
+      "skip-dir",
+    ]) {
+      const sec = sectionOf(finalSummary, name);
+      expect(sec).toContain("<!-- loupe:stub:scope-cleared -->");
+      expect(sec).toContain(`<!-- loupe:summary:${name} sha=${head} -->`);
+      expect(parseSummaryRow(sec)).toMatchObject({
+        notRun: true,
+        blockers: 0,
+        warnings: 0,
+        nits: 0,
+      });
+    }
+    // Unmatched whenChanged stamps baseline reset instead of a reviewed SHA.
+    const triggerSec = sectionOf(finalSummary, "skip-trigger");
+    expect(triggerSec).toContain("<!-- loupe:stub:scope-cleared -->");
+    expect(triggerSec).toContain("<!-- loupe:baseline-reset:skip-trigger -->");
+    expect(triggerSec).not.toContain("<!-- loupe:summary:skip-trigger sha=");
+    // Title-skipped reviewer keeps not-run stub.
+    const titleSec = sectionOf(finalSummary, "skip-title");
+    expect(titleSec).toContain("<!-- loupe:stub:not-run -->");
+    expect(titleSec).not.toContain("scope-cleared");
+  });
+
+  it("batches all 10 statically empty-scope reviewers into a single combined summary upsert with zero produce calls", async () => {
+    reset();
+    mockPullTitle = "chore: update README";
+    mockPullFiles = ["README.md"];
+
+    const cfgPath = writeConfig(
+      Array.from({ length: 10 }, (_, idx) => ({
+        name: `rev-${idx}`,
+        include: [`pkg-${idx}/**`],
+      })),
+    );
+
+    const outcomes = await runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+
+    expect(producedCalls).toHaveLength(0);
+    expect(summaryCalls).toHaveLength(1);
+    expect(outcomes).toHaveLength(10);
+    expect(outcomes.every((o) => o.ok && o.result.scopeCleared)).toBe(true);
+    // Shared freshness check: 1 for pre-filtered batch + 1 for final summary.
+    expect(mockCheckPublishable).toHaveBeenCalledTimes(2);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+    for (let idx = 0; idx < 10; idx++) {
+      expect(sectionOf(summaryCalls[0] ?? "", `rev-${idx}`)).toContain(
+        "<!-- loupe:stub:scope-cleared -->",
+      );
+    }
+  });
+
+  it("sweeps stranded threads only for pre-filtered scope-cleared reviewers that have open findings", async () => {
+    reset();
+    mockPullTitle = "fix: revert sql migration";
+    mockPullFiles = ["svc/billing.ts"];
+    mockOpenFindings = [
+      {
+        reviewer: "sql",
+        path: "migrations/001.sql",
+        line: 3,
+        body: "unsafe lock",
+        sha: "a".repeat(40),
+      },
+    ];
+    mockCleanupStrandedThreads.mockResolvedValueOnce({
+      clearedThreadIds: ["PRRT_sql_1"],
+      sweptCount: 1,
+    });
+
+    const cfgPath = writeConfig([
+      { name: "code", include: ["svc/**"] },
+      { name: "sql", include: ["migrations/**"] },
+      { name: "docs", include: ["docs/**"] },
+    ]);
+
+    const outcomes = await runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+
+    expect(producedCalls.map((c) => c.label)).toEqual(["code"]);
+    expect(mockListOpenLoupeFindings).toHaveBeenCalledTimes(1);
+    expect(mockCleanupStrandedThreads).toHaveBeenCalledTimes(1);
+    expect(mockCleanupStrandedThreads).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.any(Set),
+      expect.anything(),
+      expect.objectContaining({
+        reviewerName: "sql",
+        clearedReason: "file no longer changed in this PR",
+        headSha: "b".repeat(40),
+      }),
+    );
+    const sqlOutcome = outcomes.find((o) => o.name === "sql");
+    expect(sqlOutcome?.ok && sqlOutcome.result.clearedThreadIds).toEqual([
+      "PRRT_sql_1",
+    ]);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        inRunClearedThreadIds: new Set(["PRRT_sql_1"]),
+      }),
+    );
+  });
+
+  it("keeps truncated-PR empty-scope reviewers as not-run without scope-clearing", async () => {
+    reset();
+    mockPullTitle = "chore: huge PR";
+    mockPullFiles = ["svc/billing.ts"];
+    mockPullFilesTruncated = true;
+
+    const cfgPath = writeConfig([
+      { name: "code", include: ["svc/**"] },
+      { name: "docs", include: ["docs/**"] },
+    ]);
+
+    const outcomes = await runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+
+    expect(producedCalls.map((c) => c.label)).toEqual(["code"]);
+    const docs = outcomes.find((o) => o.name === "docs");
+    expect(docs?.ok).toBe(true);
+    if (!docs?.ok) throw new Error("unreachable");
+    expect(docs.result.scopeCleared).toBeUndefined();
+    expect(docs.result.summary).toContain("PR file list truncated");
+    const docsSec = sectionOf(summaryCalls[0] ?? "", "docs");
+    expect(docsSec).toContain("<!-- loupe:stub:not-run -->");
+    expect(docsSec).not.toContain("scope-cleared");
+  });
+
+  it("fails closed to skipped for pre-filtered scope-cleared reviewers when checkPublishable reports head-moved", async () => {
+    reset();
+    mockPullTitle = "fix: revert docs";
+    mockPullFiles = ["README.md"];
+    checkPublishableScript = async () => ({
+      publishable: false,
+      reason: "head-moved",
+    });
+
+    const cfgPath = writeConfig([
+      { name: "docs", include: ["docs/**"] },
+      { name: "sql", include: ["migrations/**"] },
+    ]);
+
+    const outcomes = await runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+
+    expect(producedCalls).toHaveLength(0);
+    expect(summaryCalls).toHaveLength(0);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+    for (const o of outcomes) {
+      expect(o.ok).toBe(true);
+      if (!o.ok) throw new Error("unreachable");
+      expect(o.result.scopeCleared).toBeUndefined();
+      expect(o.result.skipped).toEqual({ reason: "head-moved" });
+    }
+  });
+
+  it("does not emit redundant progressive summary upserts for dynamically empty reviewers in streaming mode", async () => {
+    reset();
+    mockPullTitle = "feat: incremental push";
+    mockPullFiles = ["svc/billing.ts"];
+
+    const cfgPath = writeConfig([
+      { name: "fast-active" },
+      { name: "empty-1" },
+      { name: "empty-2" },
+      { name: "empty-3" },
+      { name: "slow-active" },
+    ]);
+
+    emptyScript = {
+      "empty-1": { summary: "No in-scope changes since the last review." },
+      "empty-2": { summary: "No in-scope changes since the last review." },
+      "empty-3": { summary: "No in-scope changes since the last review." },
+    };
+
+    let releaseEmpty!: () => void;
+    const emptyGate = new Promise<void>((resolve) => {
+      releaseEmpty = resolve;
+    });
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let fastPublished!: () => void;
+    const fastReady = new Promise<void>((resolve) => {
+      fastPublished = resolve;
+    });
+
+    produceHook = async (name) => {
+      if (name.startsWith("empty-")) await emptyGate;
+      if (name === "slow-active") await slowGate;
+    };
+    publishHook = async (name) => {
+      if (name === "fast-active") fastPublished();
+    };
+
+    const runPromise = runReviews(
+      { ...baseConfig(cfgPath, true), streamingPublication: true },
+      logger as any,
+    );
+    await fastReady;
+    await vi.waitFor(() => {
+      expect(summaryCalls).toHaveLength(1);
+    });
+
+    // Release all 3 empty reviewers while slow-active is still running.
+    releaseEmpty();
+    await new Promise((r) => setTimeout(r, 20));
+    // Must stay at 1 (no redundant progressive upserts for empty-1/2/3).
+    expect(summaryCalls).toHaveLength(1);
+
+    releaseSlow();
+    await runPromise;
+    expect(summaryCalls).toHaveLength(2);
   });
 });
