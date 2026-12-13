@@ -4462,6 +4462,19 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     }
     if (produced.empty.scopeCleared && !req.deferSummary) {
       await finalizeScopeClearedStandalone(req, produced);
+    } else if (
+      !req.deferSummary &&
+      !req.skipStaleReviewDismissal &&
+      !req.scopeFiltered &&
+      (produced.empty.clearedThreadIds?.length ?? 0) > 0
+    ) {
+      await dismissStaleLoupeRequestChanges(req.octokit, req.ref, logger, {
+        runHeadSha: produced.headSha,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        inRunClearedThreadIds: new Set(produced.empty.clearedThreadIds),
+      });
     }
     return result;
   }

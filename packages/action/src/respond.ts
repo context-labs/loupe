@@ -273,6 +273,7 @@ export function renderReviewCompletion(
   outcomes: readonly ReviewerOutcome[],
   headSha: string,
   dirs: readonly string[] | undefined,
+  options?: { readonly summarySkippedReason?: string },
 ): string {
   const active = outcomes.filter((o) => !isOutOfScopeOutcome(o));
   const outOfScope = outcomes.filter((o) => isOutOfScopeOutcome(o));
@@ -305,6 +306,10 @@ export function renderReviewCompletion(
   } else if (allSkipped) {
     parts.push(
       "The PR changed before loupe could publish, so nothing was posted.",
+    );
+  } else if (options?.summarySkippedReason) {
+    parts.push(
+      "The PR changed before loupe could update the combined summary, so the summary above was left unchanged.",
     );
   } else if (noneRan) {
     parts.push("No reviewer ran, so there is no new verdict.");
@@ -3025,6 +3030,7 @@ export async function handleComment(
       const fallbackWorkdir = hasPrHead
         ? undefined
         : mkdtempSync(join(tmpdir(), "loupe-review-"));
+      let summarySkippedReason: string | undefined;
       try {
         // Reviewer failures are already reported per reviewer by runReviews;
         // only a setup error reaches the catch below. Outcomes are returned so
@@ -3038,6 +3044,9 @@ export async function handleComment(
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
             prefetchedReviewers,
+            onSummarySkipped: (reason) => {
+              summarySkippedReason = reason;
+            },
           },
         );
       } finally {
@@ -3075,7 +3084,12 @@ export async function handleComment(
             )?.result.reviewedHeadSha ?? initialPr.head.sha;
           await reply.update(
             ackId,
-            renderReviewCompletion(outcomes, reviewedHeadSha, config.dirs),
+            renderReviewCompletion(
+              outcomes,
+              reviewedHeadSha,
+              config.dirs,
+              summarySkippedReason ? { summarySkippedReason } : undefined,
+            ),
           );
         }
       } catch (ackErr: unknown) {

@@ -278,7 +278,11 @@ let droppedScript: Record<string, Note[]> = {};
 let diagnosticsScript: Record<string, Partial<ReviewDiagnostics>> = {};
 let emptyScript: Record<
   string,
-  { readonly summary: string; readonly scopeCleared?: boolean }
+  {
+    readonly summary: string;
+    readonly scopeCleared?: boolean;
+    readonly clearedThreadIds?: readonly string[];
+  }
 > = {};
 
 function baseConfig(
@@ -4037,6 +4041,50 @@ describe("scope-cleared vs no-delta reviewer sections", () => {
     };
     await runReviews(baseConfig(cfgPath, true), logger as any);
     expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    reset();
+    mockPullTitle = "chore: no delta with stranded clearance";
+    emptyScript = {
+      alpha: {
+        summary: "No in-scope changes since the last review.",
+        clearedThreadIds: ["T_stranded"],
+      },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        runHeadSha: "b".repeat(40),
+        inRunClearedThreadIds: new Set(["T_stranded"]),
+      }),
+    );
+  });
+
+  it("notifies onSummarySkipped when the final combined summary is withheld after a mid-run head move", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+    reset();
+    mockPullTitle = "feat: mid-run push";
+    let moved = false;
+    publishHook = async (reviewer) => {
+      if (reviewer === "alpha") moved = true;
+    };
+    checkPublishableScript = async () =>
+      moved
+        ? { publishable: false, reason: "head-moved" }
+        : { publishable: true };
+    findingsScript = {
+      alpha: [f("svc/billing.ts", 42, "warning", "w1")],
+      beta: [f("svc/billing.ts", 50, "warning", "w2")],
+    };
+    const skippedReasons: string[] = [];
+    await runReviews(baseConfig(cfgPath, true), logger as any, {
+      onSummarySkipped: (reason) => skippedReasons.push(reason),
+    });
+    expect(skippedReasons).toEqual(["head-moved"]);
+    expect(summaryCalls).toHaveLength(0);
   });
 });
 

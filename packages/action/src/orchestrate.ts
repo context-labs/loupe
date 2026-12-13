@@ -966,6 +966,12 @@ export type RunReviewsOptions = {
    * run (default true). Fail-open: skipped silently without `checks: write`.
    */
   readonly publishCheckRun?: boolean;
+  /**
+   * Invoked when the final combined-summary write is skipped by the freshness
+   * gate (PR merged, closed, or head moved), so callers such as `@loupe review`
+   * do not report the combined summary as updated in place.
+   */
+  readonly onSummarySkipped?: (reason: string) => void;
 };
 
 const TITLE_SKIP_REASON = "Skipped: PR title matches skipTitlePatterns";
@@ -3302,6 +3308,7 @@ async function runReviewsInner(
     if (fresh.reason === "merged" || fresh.reason === "closed") {
       ctx.prOpen = false;
     }
+    opts.onSummarySkipped?.(fresh.reason);
     logger.warn("Skipping combined summary - PR is no longer open or fresh", {
       reason: fresh.reason,
     });
@@ -3390,30 +3397,31 @@ async function runReviewsInner(
         hasActiveBlockers = true;
       }
     }
+    const runHeadSha =
+      reviewedHeadShas.size === 1
+        ? [...reviewedHeadShas][0]
+        : reviewedHeadShas.size === 0 && inRunClearedThreadIds.size > 0
+          ? prefetchedPull?.headSha
+          : undefined;
     if (
       !incomplete &&
       !degraded &&
       !hasActiveBlockers &&
-      reviewedHeadShas.size === 1
+      runHeadSha &&
+      (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
     ) {
-      const [runHeadSha] = reviewedHeadShas;
-      if (
-        runHeadSha &&
-        (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
-      ) {
-        await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
-          runHeadSha,
-          hasActiveBlockers,
-          degraded,
-          incomplete,
-          ...(typeof combinedSummaryBody === "string"
-            ? { combinedSummaryBody }
-            : {}),
-          ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
-          requireCombinedSummary: true,
-          inRunClearedThreadIds,
-        });
-      }
+      await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
+        runHeadSha,
+        hasActiveBlockers,
+        degraded,
+        incomplete,
+        ...(typeof combinedSummaryBody === "string"
+          ? { combinedSummaryBody }
+          : {}),
+        ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
+        requireCombinedSummary: true,
+        inRunClearedThreadIds,
+      });
     }
   }
   return outcomes;

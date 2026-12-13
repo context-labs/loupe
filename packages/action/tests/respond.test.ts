@@ -267,6 +267,17 @@ describe("renderReviewCompletion", () => {
       "- **security** (`kimi-k3.1-pro`): ⏸️ skipped (PR head moved)",
     );
   });
+
+  it("does not claim the combined summary was updated when summarySkippedReason is set", () => {
+    const body = renderReviewCompletion(
+      [clean("alpha"), skipped("beta", "head-moved")],
+      "7".repeat(40),
+      undefined,
+      { summarySkippedReason: "head-moved" },
+    );
+    expect(body).toContain("left unchanged");
+    expect(body).not.toContain("updated in place");
+  });
 });
 
 describe("closureMessageIfPrNotOpen", () => {
