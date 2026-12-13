@@ -795,6 +795,10 @@ program
 
         if (opts.config) {
           let reviewers = loadReviewers(opts.config);
+          // Each reviewer runs (and would dismiss) on its own, so a clean
+          // result cannot vouch for reviewers filtered out or not yet run.
+          const skipStaleReviewDismissal =
+            Boolean(opts.reviewer) || reviewers.length > 1;
           if (opts.reviewer) {
             reviewers = reviewers.filter((r) => r.name === opts.reviewer);
             if (reviewers.length === 0) {
@@ -847,6 +851,9 @@ program
               const result = await reviewPullRequest({
                 ...base,
                 ...reviewerOpts,
+                ...(skipStaleReviewDismissal
+                  ? { skipStaleReviewDismissal: true }
+                  : {}),
                 logger,
               });
               logger.info(`[${r.name}] ${formatResult(result)}`);

@@ -97,6 +97,7 @@ const mockProduce = vi.fn(async (input: RunInput): Promise<ProducedReview> => {
     refreshPaths: new Set(["svc/billing.ts"]),
     headPaths: new Set(["svc/billing.ts"]),
     fileCount: 1,
+    ...(emptyScript[name] ? { empty: emptyScript[name] } : {}),
   };
 });
 const mockPublish = vi.fn(
@@ -153,6 +154,12 @@ vi.mock("../src/run", () => ({
     inline: readonly Finding[] = p.inline,
     d: ReviewDiagnostics = p.diagnostics,
   ) => {
+    if (p.empty) {
+      // Empty (scope-cleared / no-delta) results use the real core mapping.
+      return (
+        core["reviewResultFromProduced"] as (...args: unknown[]) => ReviewResult
+      )(p, inline, d);
+    }
     const cap = p.commentCap ?? 10;
     const cappedInline = inline.slice(0, cap);
     const overflow = inline.slice(cap);
@@ -251,6 +258,10 @@ let findingsScript: Record<string, Finding[]> = {};
 let uncertainScript: Record<string, Finding[]> = {};
 let droppedScript: Record<string, Note[]> = {};
 let diagnosticsScript: Record<string, Partial<ReviewDiagnostics>> = {};
+let emptyScript: Record<
+  string,
+  { readonly summary: string; readonly scopeCleared?: boolean }
+> = {};
 
 function baseConfig(
   configPath: string | undefined,
@@ -301,6 +312,7 @@ logger.child.mockReturnValue(logger);
 
 function reset() {
   findingsScript = {};
+  emptyScript = {};
   uncertainScript = {};
   droppedScript = {};
   diagnosticsScript = {};
@@ -3653,5 +3665,151 @@ describe("streaming upgrade model and consensus threading", () => {
     );
     expect(rateLimitRow?.severity).toBe("warning");
     expect(jwtRow?.severity).toBe("blocker");
+  });
+});
+
+describe("scope-cleared vs no-delta reviewer sections", () => {
+  const cleanResult = (name: string, extra: Partial<ReviewResult> = {}) => ({
+    name,
+    ok: true as const,
+    result: {
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: "No changed files in scope.",
+      inline: [],
+      overflow: [],
+      dropped: [],
+      diagnostics: {
+        mode: "agentic",
+        verify: "skipped",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+        outOfScopeDropped: 0,
+        profileDropped: 0,
+        verifyDropped: 0,
+        dismissedDropped: 0,
+        crossReviewerDropped: 0,
+        cappedDropped: 0,
+        offDiff: 0,
+        salvagedFindings: 0,
+        degradedLegs: [],
+      } as ReviewDiagnostics,
+      ...extra,
+    },
+  });
+
+  it("renders a scope-cleared stub with an explicit clean row, and keeps the no-delta not-run stub", () => {
+    const body = renderCombinedSummary([
+      cleanResult("cleared", { scopeCleared: true }),
+      cleanResult("nodelta", {
+        summary: "No in-scope changes since the last review.",
+      }),
+    ]);
+    const section = (name: string) =>
+      body
+        .split(`<!-- loupe:section:${name}:start -->`)[1]
+        ?.split(`<!-- loupe:section:${name}:end -->`)[0] ?? "";
+    expect(section("cleared")).toContain("<!-- loupe:stub:scope-cleared -->");
+    expect(section("cleared")).not.toContain("<!-- loupe:stub:not-run -->");
+    expect(parseSummaryRow(section("cleared"))).toMatchObject({
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+    });
+    expect(section("nodelta")).toContain("<!-- loupe:stub:not-run -->");
+    expect(section("nodelta")).not.toContain("scope-cleared");
+  });
+
+  it("runs stale-review dismissal when one reviewer is scope-cleared and the rest are clean", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "fix: revert beta files";
+      emptyScript = {
+        beta: { summary: "No changed files in scope.", scopeCleared: true },
+      };
+      const outcomes = await runReviews(
+        { ...baseConfig(cfgPath, true), streamingPublication },
+        logger as any,
+      );
+      const beta = outcomes.find((o) => o.name === "beta");
+      expect(beta?.ok && beta.result.scopeCleared).toBe(true);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({
+          runHeadSha: "b".repeat(40),
+          incomplete: false,
+          combinedSummaryBody: expect.stringContaining(
+            "<!-- loupe:stub:scope-cleared -->",
+          ),
+        }),
+      );
+    }
+  });
+
+  it("stamps the scope-cleared section with a per-reviewer summary marker at the cleared head", () => {
+    const sha = "c".repeat(40);
+    const body = renderCombinedSummary([
+      cleanResult("cleared", { scopeCleared: true, reviewedHeadSha: sha }),
+    ]);
+    const section =
+      body
+        .split("<!-- loupe:section:cleared:start -->")[1]
+        ?.split("<!-- loupe:section:cleared:end -->")[0] ?? "";
+    expect(section).toContain(`<!-- loupe:summary:cleared sha=${sha} -->`);
+  });
+
+  it("converts a scope-cleared outcome to skipped when the head moved, in batch and streaming", async () => {
+    const cfgPath = writeConfig([{ name: "beta" }]);
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "fix: revert beta files";
+      checkPublishableScript = async () => ({
+        publishable: false,
+        reason: "head-moved",
+      });
+      emptyScript = {
+        beta: { summary: "No changed files in scope.", scopeCleared: true },
+      };
+      const outcomes = await runReviews(
+        { ...baseConfig(cfgPath, true), streamingPublication },
+        logger as any,
+      );
+      const beta = outcomes.find((o) => o.name === "beta");
+      expect(beta?.ok).toBe(true);
+      if (!beta?.ok) throw new Error("unreachable");
+      expect(beta.result.scopeCleared).toBeUndefined();
+      expect(beta.result.reviewedHeadSha).toBeUndefined();
+      expect(beta.result.skipped).toEqual({ reason: "head-moved" });
+      expect(renderCombinedSummary(outcomes)).toContain(
+        "<!-- loupe:stub:skipped -->",
+      );
+      expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+    }
+  });
+
+  it("dismisses when every reviewer is scope-cleared, but not when all are no-delta", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }]);
+    reset();
+    mockPullTitle = "fix: revert everything";
+    emptyScript = {
+      alpha: { summary: "No changed files in scope.", scopeCleared: true },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+
+    reset();
+    mockPullTitle = "chore: no delta";
+    emptyScript = {
+      alpha: { summary: "No in-scope changes since the last review." },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
   });
 });

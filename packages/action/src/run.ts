@@ -93,6 +93,8 @@ export type RunInput = {
   /** Explicit invocation-level cacheRetention override (wins over per-leg config). */
   readonly cacheRetentionOverride?: PromptCacheRetention;
   readonly deferSummary?: boolean;
+  /** Never dismiss stale `CHANGES_REQUESTED` reviews (reviewer-filtered or partial runs). */
+  readonly skipStaleReviewDismissal?: boolean;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
   /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
@@ -294,6 +296,9 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     promptCache: input.promptCache,
     cacheRetention: input.cacheRetention,
     deferSummary: input.deferSummary,
+    ...(input.skipStaleReviewDismissal
+      ? { skipStaleReviewDismissal: true }
+      : {}),
     trace: input.trace,
     logger,
   };

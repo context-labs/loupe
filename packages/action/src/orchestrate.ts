@@ -37,6 +37,8 @@ import {
   postIssueComment,
   resolveEnsembleVoterIds,
   resolveWithin,
+  makeSummaryMarker,
+  SCOPE_CLEARED_STUB_MARKER,
   severityRank,
   shouldRunVerifyCommand,
   submitRequestChangesReview,
@@ -51,6 +53,7 @@ import {
   type OpenLoupeFinding,
   type PostReviewPublishMeta,
   type ProducedReview,
+  type PublishCheck,
   type PublishedFindingRecord,
   type PullContext,
   type PullHistory,
@@ -172,6 +175,48 @@ async function checkPublishableFailOpen(
     );
     return { publishable: true };
   }
+}
+
+/**
+ * Freshness gate for an empty produced review. A scope-cleared outcome clears
+ * the reviewer's prior blockers, so it must never publish against a moved
+ * head or a closed/merged PR: convert it to `skipped` (which preserves the
+ * prior section and blocks dismissal). Fails closed on lookup errors. Other
+ * empty outcomes (no delta) carry no state change and pass through.
+ */
+async function resultForEmptyProduced(
+  octokit: Octokit,
+  ref: PullRef,
+  produced: ProducedReview,
+  logger: Logger,
+  label: string,
+): Promise<ReviewResult> {
+  const result = resultFromProduced(produced);
+  if (!produced.empty?.scopeCleared || !result.scopeCleared) return result;
+  let verdict: PublishCheck;
+  if (typeof checkPublishable !== "function") {
+    verdict = { publishable: true };
+  } else {
+    try {
+      verdict = await checkPublishable(octokit, ref, produced.headSha);
+    } catch (err: unknown) {
+      logger.warn(
+        `[${label}] could not verify freshness for scope-cleared outcome; skipping`,
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+      verdict = { publishable: false, reason: "head-moved" };
+    }
+  }
+  if (verdict.publishable) return result;
+  logger.warn(`[${label}] skipping scope-cleared outcome - PR no longer safe`, {
+    reason: verdict.reason,
+  });
+  const {
+    scopeCleared: _scopeCleared,
+    reviewedHeadSha: _reviewedHeadSha,
+    ...rest
+  } = result;
+  return { ...rest, skipped: { reason: verdict.reason } };
 }
 
 function computeCandidateFingerprints(
@@ -634,6 +679,30 @@ function outcomeToSection(
       `> ⏸️ **${outcome.name}** (skipped): the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
       `${encodeSummaryRow(row)}\n<!-- loupe:stub:skipped -->`,
     ].join("\n\n");
+  } else if (!outcome.result.summaryBody && outcome.result.scopeCleared) {
+    // No PR file remains in this reviewer's scope: replace (never preserve) the
+    // prior section with an explicit clean row so stale blockers clear.
+    const reason =
+      outcome.result.summary.trim() || "No changed files in scope.";
+    row = {
+      verdict: "➖ Not run",
+      scope: reason,
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+    };
+    // Advance this reviewer's last-reviewed marker to the cleared head so a
+    // later revert to an older head's contents still yields a real delta.
+    const sha = outcome.result.reviewedHeadSha;
+    content = [
+      encodeSummaryRow(row),
+      SCOPE_CLEARED_STUB_MARKER,
+      ...(sha && /^[0-9a-f]{40}$/.test(sha)
+        ? [makeSummaryMarker(outcome.name, sha)]
+        : []),
+    ].join("\n");
   } else if (!outcome.result.summaryBody) {
     const reason =
       outcome.result.summary.trim() || "No changed files in scope.";
@@ -1450,7 +1519,13 @@ export async function runReviews(
             finalOutcome = {
               name: producedOutcome.name,
               ok: true,
-              result: resultFromProduced(producedReview),
+              result: await resultForEmptyProduced(
+                sharedOctokit,
+                ref,
+                producedReview,
+                logger,
+                label,
+              ),
             };
           } else {
             const publishable = await checkPublishableFailOpen(
@@ -2241,7 +2316,13 @@ export async function runReviews(
           outcome: {
             name: p.outcome.name,
             ok: true,
-            result: resultFromProduced(producedReview),
+            result: await resultForEmptyProduced(
+              sharedOctokit,
+              ref,
+              producedReview,
+              logger,
+              p.label,
+            ),
           },
         });
         continue;

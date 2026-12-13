@@ -25,6 +25,7 @@ import {
   createReviewRunCache,
   dedupeFindings,
   encodeSummaryRow,
+  encodeSummaryState,
   isDegraded,
   isDismissedFinding,
   parseSummaryRow,
@@ -122,14 +123,24 @@ type FakeGitHub = {
   }>;
   /** Optional error thrown on pulls.createReview to simulate a 422 anchor failure. */
   createReviewError?: Error;
+  /**
+   * When true, resolved threads read back as resolved by the self login, and the latest
+   * `issues.updateComment` body replaces the served prior summary.
+   */
+  statefulWrites?: boolean;
+  /** Optional full prior standalone summary body (overrides `priorSummarySha`). */
+  priorSummaryBody?: string;
 };
 
 function fakeOctokit(gh: FakeGitHub) {
   const calls: string[] = [];
+  const resolvedIds = new Set<string>();
+  let updatedSummaryBody: string | undefined;
   const graphql = vi.fn(
     async (query: string, vars?: Record<string, unknown>) => {
       if (query.includes("resolveReviewThread")) {
         calls.push(`resolve:${String(vars?.["threadId"])}`);
+        if (gh.statefulWrites) resolvedIds.add(String(vars?.["threadId"]));
         return {};
       }
       return {
@@ -142,15 +153,17 @@ function fakeOctokit(gh: FakeGitHub) {
                   id: `thread:${path}`,
                   path,
                   line: 1,
-                  isResolved: false,
-                  resolvedBy: null,
+                  isResolved: resolvedIds.has(`thread:${path}`),
+                  resolvedBy: resolvedIds.has(`thread:${path}`)
+                    ? { login: gh.selfLogin ?? "bot" }
+                    : null,
                   viewerCanResolve: true,
                   comments: {
                     nodes: [
                       {
                         body: `old ${marker}`,
                         url: "https://example.test/open",
-                        author: { login: "bot" },
+                        author: { login: gh.selfLogin ?? "bot" },
                         replyTo: null,
                       },
                     ],
@@ -264,8 +277,9 @@ function fakeOctokit(gh: FakeGitHub) {
         calls.push("createComment");
         return {};
       }),
-      updateComment: vi.fn(async (_input: { body: string }) => {
+      updateComment: vi.fn(async (input: { body: string }) => {
         calls.push("updateComment");
+        if (gh.statefulWrites) updatedSummaryBody = input.body;
         return {};
       }),
     },
@@ -297,6 +311,15 @@ function fakeOctokit(gh: FakeGitHub) {
           const err = gh.listCommentsError;
           gh.listCommentsError = undefined;
           throw err;
+        }
+        if (updatedSummaryBody ?? gh.priorSummaryBody) {
+          return [
+            {
+              id: 1,
+              user: { login: gh.selfLogin ?? "bot" },
+              body: updatedSummaryBody ?? gh.priorSummaryBody,
+            },
+          ];
         }
         return gh.priorSummarySha
           ? [
@@ -4860,5 +4883,121 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(
       seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/low")),
     ).toBe(true);
+  });
+});
+
+describe("scope-cleared vs no-delta reviewer runs", () => {
+  const self = "github-actions[bot]";
+  const staleReviews = [
+    {
+      id: 777,
+      state: "CHANGES_REQUESTED",
+      user: { login: self },
+      body: `<!-- loupe:review:code sha=${SHA_A} -->`,
+    },
+  ];
+  const blockingSummary = [
+    "### code",
+    encodeSummaryRow({
+      verdict: "🔴 1",
+      scope: "1 file",
+      blockers: 1,
+      unanchoredBlockers: 1,
+      warnings: 0,
+      nits: 0,
+    }),
+    encodeSummaryState({
+      v: 1,
+      reviewers: { code: { b: 1, u: 1 } },
+      reviewIds: [777],
+    }),
+    `<!-- loupe:summary:code sha=${SHA_A} -->`,
+  ].join("\n\n");
+
+  it("scope-cleared sweeps this reviewer's threads, clears its standalone summary, and dismisses the stale review", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      statefulWrites: true,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      staleReviews,
+    });
+    const { harness, contexts } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), { dirs: ["other"] }),
+    );
+    expect(contexts).toHaveLength(0);
+    expect(res.scopeCleared).toBe(true);
+    expect(res.reviewedHeadSha).toBe(SHA_B);
+    expect(api.calls).toContain("resolve:thread:svc/a.ts");
+    const cleared = String(
+      api.issues.updateComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    );
+    expect(cleared).toContain("<!-- loupe:stub:scope-cleared -->");
+    expect(parseSummaryRow(cleared)).toMatchObject({
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+    });
+    expect(api.calls).toContain("dismissReview:777");
+  });
+
+  it("whenChanged mismatch is scope-cleared too", async () => {
+    const api = fakeOctokit({ selfLogin: self, threads: ["svc/a.ts"] });
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), { whenChanged: ["**/*.sql"] }),
+    );
+    expect(res.scopeCleared).toBe(true);
+    expect(api.calls).toContain("resolve:thread:svc/a.ts");
+  });
+
+  it("scope-cleared never writes when the PR head moved", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      staleReviews,
+      closedAs: "moved",
+    });
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    await runReview(request(api, harness, checkout(), { dirs: ["other"] }));
+    expect(api.calls).not.toContain("resolve:thread:svc/a.ts");
+    expect(api.calls).not.toContain("updateComment");
+    expect(api.calls).not.toContain("dismissReview:777");
+  });
+
+  it("scope-cleared dry runs never write", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      staleReviews,
+    });
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(
+      request(api, harness, checkout(), { dirs: ["other"], dryRun: true }),
+    );
+    expect(res.scopeCleared).toBe(true);
+    expect(api.calls).toEqual([]);
+  });
+
+  it("no-delta keeps prior findings: no scope-cleared flag, no sweep of live threads, no dismissal", async () => {
+    const api = fakeOctokit({
+      selfLogin: self,
+      threads: ["svc/a.ts"],
+      priorSummaryBody: blockingSummary,
+      compare: ["unrelated/file.ts"],
+      staleReviews,
+    });
+    const { harness, contexts } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(request(api, harness, checkout()));
+    expect(contexts).toHaveLength(0);
+    expect(res.summary).toBe("No in-scope changes since the last review.");
+    expect(res.scopeCleared).toBeUndefined();
+    expect(res.reviewedHeadSha).toBeUndefined();
+    expect(api.calls).not.toContain("resolve:thread:svc/a.ts");
+    expect(api.calls).not.toContain("updateComment");
+    expect(api.calls).not.toContain("dismissReview:777");
   });
 });

@@ -2422,11 +2422,35 @@ export async function resolveInlineThreadContext(
   };
 }
 
+// Reserved lifecycle phrases, compared after `normalizeReservedScan`. A chat
+// line containing any of them is dropped so model output cannot forge a
+// `Verified fixed`, stranded-cleared, superseded, or dismissal record.
+const RESERVED_CHAT_PHRASES = [
+  "✅verifiedfixed",
+  "verifiedfixedin",
+  "✅cleared",
+  "dismissedby@",
+  "loupe:strandedcleared",
+  "loupe:dismissalsuperseded",
+  "loupe:dismissedby",
+  "loupe:reopened",
+] as const;
+
+/** Fold a line for reserved-phrase scanning: NFKC, drop all whitespace, format chars, variation selectors, and Markdown/punctuation decoration. */
+function normalizeReservedScan(line: string): string {
+  return line
+    .normalize("NFKC")
+    .replace(/[\s\p{Cf}\uFE0E\uFE0F*_`~>#|\\[\]()-]/gu, "")
+    .toLowerCase();
+}
+
 /**
  * Strip hidden Loupe control markers (`<!-- loupe:... -->` / `<!-- loupe-review... -->`)
- * and reserved lifecycle confirmation prefixes (`✅ Dismissed by @...`,
- * `✅ Verified fixed in ...`) from model-generated chat output so prompt
- * injection in PR comments cannot forge dismissal or verification records.
+ * and any line carrying a reserved lifecycle phrase (`✅ Verified fixed`,
+ * `✅ Cleared`, `Dismissed by @`, stranded-cleared / superseded / dismissed-by
+ * markers) regardless of leading Unicode whitespace (NBSP, zero-width) or
+ * Markdown decoration, so prompt injection in PR comments cannot forge
+ * dismissal, verification, or clearance records.
  */
 export function sanitizeChatOutput(text: string): string {
   let out = text;
@@ -2436,10 +2460,12 @@ export function sanitizeChatOutput(text: string): string {
     out = out.replace(/<!--\s*loupe\b[\s\S]*?-->/gi, "");
   } while (out !== prev);
   return out
-    .replace(
-      /^[ \t>*-]*(?:[#*_`]+[ \t]*)*✅[ \t]*(?:Dismissed by @|Verified fixed in\b).*$/gim,
-      "",
-    )
+    .split(/\r?\n/)
+    .filter((line) => {
+      const folded = normalizeReservedScan(line);
+      return !RESERVED_CHAT_PHRASES.some((p) => folded.includes(p));
+    })
+    .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }

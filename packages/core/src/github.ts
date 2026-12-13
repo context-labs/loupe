@@ -132,6 +132,12 @@ export type PullContext = {
   readonly headSha: string;
   /** Every file path that exists at `head` (the full PR file list). */
   readonly headPaths: ReadonlySet<string>;
+  /**
+   * True when the changed-file list is incomplete (pagination cap hit, or
+   * fewer files listed than `changed_files`). `files`/`headPaths` then omit
+   * real PR files, so an empty scope or a missing path proves nothing.
+   */
+  readonly filesTruncated?: boolean;
 };
 
 const ResilientOctokit = Octokit.plugin(retry, throttling);
@@ -200,11 +206,14 @@ export async function fetchPullContext(
   ref: PullRef,
 ): Promise<PullContext> {
   const { data: pr } = await octokit.pulls.get(ref);
-  const files = await octokit.paginate(
-    octokit.pulls.listFiles,
-    { ...ref, per_page: 100 },
-    capPages(),
-  );
+  const { items: files, truncated: pageCapped } = await paginateWithTruncation<{
+    readonly filename: string;
+    readonly patch?: string;
+    readonly previous_filename?: string;
+  }>(octokit, octokit.pulls.listFiles, { ...ref, per_page: 100 });
+  const filesTruncated =
+    pageCapped ||
+    (typeof pr.changed_files === "number" && pr.changed_files > files.length);
   return {
     title: pr.title,
     description: pr.body ?? "",
@@ -216,6 +225,7 @@ export async function fetchPullContext(
     ...(pr.base?.sha ? { baseSha: pr.base.sha } : {}),
     headSha: pr.head.sha,
     headPaths: new Set(files.map((f) => f.filename)),
+    ...(filesTruncated ? { filesTruncated: true } : {}),
   };
 }
 
@@ -857,7 +867,8 @@ export function makeMarker(
 ): string {
   return `${markerPrefix(reviewerName)}sha=${sha} -->`;
 }
-function makeSummaryMarker(
+/** Build the per-reviewer summary marker read by `getLastReviewed`. */
+export function makeSummaryMarker(
   reviewerName: string | undefined,
   sha: string,
 ): string {
@@ -875,6 +886,35 @@ function shaFromMarker(
   const start = body.lastIndexOf(prefix);
   if (start < 0) return undefined;
   return /sha=([0-9a-f]{40})\s*-->/.exec(body.slice(start))?.[1];
+}
+
+/**
+ * Parse the protected footer of one of Loupe's OWN standalone summaries. The
+ * LAST line must be exactly `<!-- loupe:summary:<reviewer> sha=<40-hex> -->`,
+ * and persisted state is read only from the line directly above it when that
+ * line is exactly a `<!-- loupe:state:... -->` marker. Quoted, indented, or
+ * mid-body copies of either marker are never trusted, so a comment echoing a
+ * summary prefix cannot import arbitrary `reviewIds` as dismissal provenance.
+ */
+function parseTrustedStandaloneFooter(
+  body: string | null | undefined,
+  reviewerName: string | undefined,
+):
+  | { readonly sha: string; readonly state?: PersistedSummaryState }
+  | undefined {
+  if (!body) return undefined;
+  const lines = body.replace(/\r\n/g, "\n").trimEnd().split("\n");
+  const last = lines[lines.length - 1] ?? "";
+  const prefix = summaryMarkerPrefix(reviewerName);
+  if (!last.startsWith(prefix)) return undefined;
+  const sha = /^sha=([0-9a-f]{40}) -->$/.exec(last.slice(prefix.length))?.[1];
+  if (!sha) return undefined;
+  const prev = lines[lines.length - 2] ?? "";
+  if (!prev.startsWith("<!-- loupe:state:") || !prev.endsWith(" -->")) {
+    return { sha };
+  }
+  const parsed = parseSummaryState(prev);
+  return parsed.found && parsed.valid ? { sha, state: parsed.state } : { sha };
 }
 
 async function listIssueComments(octokit: Octokit, ref: PullRef) {
@@ -910,6 +950,12 @@ export type PriorThreadSnapshot = {
   /** True when this open thread still carries a prior `@loupe dismiss` reply (human reopened it). */
   readonly hasPriorDismissalMarker: boolean;
   readonly verifiedFixedShas: readonly string[];
+  /** True when the LATEST Loupe-authored reply is a `✅ Verified fixed in ...` reply. */
+  readonly lastSelfReplyVerifiedFixed?: boolean;
+  /** True when the LATEST Loupe-authored reply is an exact stranded-cleared reply. */
+  readonly lastSelfReplyStrandedCleared?: boolean;
+  /** True when the LATEST Loupe-authored reply is any exact Loupe clearance reply. */
+  readonly lastSelfReplyClearance?: boolean;
 };
 
 /** Prior loupe comments selected for cleanup or reconciliation, captured before the new review posts. */
@@ -1187,10 +1233,82 @@ export type DismissalMarker = {
 const DISMISSAL_MARKER_RE =
   /<!--\s*loupe:dismissed-by:([A-Za-z0-9_.-]+)(?:\s+reason:([^\r\n]*?))?\s*-->/i;
 
+// GitHub logins: alphanumerics and single hyphens (no `.`), so a reasonless
+// `Dismissed by @alice.` confirmation captures `alice`, not `alice.`.
 const TRUSTED_DISMISSAL_PREFIX_RE =
-  /^\s*✅ Dismissed by @([A-Za-z0-9_.-]+)(?:\s|\.)/;
+  /^\s*✅ Dismissed by @([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?=[\s.:(]|$)/;
 
-const VERIFIED_FIXED_RE = /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/gim;
+const VERIFIED_FIXED_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`/gm;
+/** Exact body of Loupe's `Verified fixed` reply (no leading whitespace, no extra text). */
+const VERIFIED_FIXED_REPLY_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`\.?$/;
+const DISMISSAL_SUPERSEDED_MARKER = "<!-- loupe:dismissal-superseded -->";
+const DISMISSAL_SUPERSEDED_REPLY = `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n${DISMISSAL_SUPERSEDED_MARKER}`;
+/** Marker on Loupe's reply clearing a stranded thread it cannot resolve (`viewerCanResolve: false`). */
+export const STRANDED_CLEARED_MARKER = "<!-- loupe:stranded-cleared -->";
+/** The only reasons Loupe emits in a stranded-cleared reply; anything else is not Loupe's format. */
+export const STRANDED_CLEARED_REASONS = [
+  "file no longer changed in this PR",
+  "reviewer no longer triggered by this PR's changes",
+] as const;
+/** Marker on Loupe's re-flag reply that invalidates an earlier clearance reply on a kept thread. */
+export const REFLAG_MARKER = "<!-- loupe:reopened -->";
+
+/** Build Loupe's re-flag reply for a still-active thread that carried a clearance reply. */
+export function formatReflagReply(shortSha: string): string {
+  return `${REFLAG_MARKER}\nStill present in \`${shortSha}\`.`;
+}
+
+/** Normalize a reply body for exact clearance matching: CRLF and trailing whitespace only. */
+function clearanceBody(body: string): string {
+  return body.replace(/\r\n/g, "\n").trimEnd();
+}
+
+/** True only for Loupe's exact `✅ Verified fixed in \`<sha>\`.` reply body. */
+function isVerifiedFixedReply(body: string): boolean {
+  return VERIFIED_FIXED_REPLY_RE.test(clearanceBody(body));
+}
+
+/** True only for Loupe's exact stranded-cleared reply body with a known reason. */
+function isStrandedClearedReply(body: string): boolean {
+  const b = clearanceBody(body);
+  return STRANDED_CLEARED_REASONS.some(
+    (reason) => b === formatStrandedClearedReply(reason),
+  );
+}
+
+/** True only for Loupe's exact dismissal-superseded reply body. */
+function isDismissalSupersededReply(body: string): boolean {
+  return clearanceBody(body) === DISMISSAL_SUPERSEDED_REPLY;
+}
+
+/**
+ * True when `body` is exactly one of Loupe's clearance replies (`Verified
+ * fixed`, stranded-cleared, dismissal-superseded). Exact-body matching rejects
+ * leading Unicode whitespace, quoting, and chat answers that embed the text.
+ */
+export function isLoupeClearanceReply(body: string): boolean {
+  return (
+    isVerifiedFixedReply(body) ||
+    isStrandedClearedReply(body) ||
+    isDismissalSupersededReply(body)
+  );
+}
+/**
+ * Combined-summary stub for a reviewer whose scope no longer matches ANY
+ * changed file on the PR. Unlike `loupe:stub:not-run` (no delta since the last
+ * review, prior findings still valid), a scope-cleared section replaces the
+ * prior section and never carries forward prior unanchored blockers.
+ */
+export const SCOPE_CLEARED_STUB_MARKER = "<!-- loupe:stub:scope-cleared -->";
+
+/** Build Loupe's idempotent clearance reply for a stranded thread it cannot resolve. */
+export type StrandedClearedReason = (typeof STRANDED_CLEARED_REASONS)[number];
+
+export function formatStrandedClearedReply(
+  reason: StrandedClearedReason = "file no longer changed in this PR",
+): string {
+  return `✅ Cleared (${reason}). ${STRANDED_CLEARED_MARKER}`;
+}
 
 /** Format a structured dismissal marker embedded in Loupe's `@loupe dismiss` confirmation reply. */
 export function formatDismissalMarker(actor: string, reason?: string): string {
@@ -1720,9 +1838,11 @@ async function snapshotPriorComments(
         const marker = parseFindingMarker(root.body);
         let hasPriorDismissalMarker = false;
         const verifiedFixedShas: string[] = [];
+        let lastSelfReplyBody: string | undefined;
         for (const reply of allComments.slice(1)) {
           if (!reply) continue;
           if (isSameActor(reply.author?.login, self)) {
+            lastSelfReplyBody = reply.body;
             for (const m of reply.body.matchAll(VERIFIED_FIXED_RE)) {
               if (m[1]) verifiedFixedShas.push(m[1].toLowerCase());
             }
@@ -1748,6 +1868,18 @@ async function snapshotPriorComments(
           viewerCanResolve: t.viewerCanResolve,
           hasPriorDismissalMarker,
           verifiedFixedShas,
+          ...(lastSelfReplyBody !== undefined &&
+          isVerifiedFixedReply(lastSelfReplyBody)
+            ? { lastSelfReplyVerifiedFixed: true }
+            : {}),
+          ...(lastSelfReplyBody !== undefined &&
+          isStrandedClearedReply(lastSelfReplyBody)
+            ? { lastSelfReplyStrandedCleared: true }
+            : {}),
+          ...(lastSelfReplyBody !== undefined &&
+          isLoupeClearanceReply(lastSelfReplyBody)
+            ? { lastSelfReplyClearance: true }
+            : {}),
         };
         threads.push(snap);
         if (t.viewerCanResolve) {
@@ -1793,6 +1925,12 @@ export type ReconciliationPlan = {
   readonly toVerifyFixedAndResolve: readonly VerifiedFixedThread[];
   /** Unmatched prior open threads whose files vanished from HEAD (resolve without verified-fixed reply). */
   readonly toResolveStranded: readonly PriorThreadSnapshot[];
+  /**
+   * Still-active prior threads (kept inline, retained, or concern-claimed) whose
+   * latest Loupe reply is a clearance reply. Loupe must post a re-flag reply so
+   * that stale clearance can no longer satisfy stale-review dismissal.
+   */
+  readonly toReflag?: readonly PriorThreadSnapshot[];
   /** True if any matched thread upgraded severity to blocker (requiring a REQUEST_CHANGES review). */
   readonly upgradedToBlocker: boolean;
 };
@@ -2105,9 +2243,16 @@ export function reconcilePriorThreads(input: {
       // Never resolve unmatched live prior threads or claim Verified fixed on
       // a degraded/partial run.
       if (degraded) continue;
-      const alreadyReplied = t.verifiedFixedShas.some(
-        (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
-      );
+      // Suppress duplicate `Verified fixed` replies: same SHA already noted, or
+      // (when Loupe cannot resolve the thread) the latest Loupe reply already
+      // verified it fixed on a prior push, so it stays open only because
+      // GitHub refuses the resolve. On resolvable threads an open thread after
+      // `Verified fixed` means a human reopened it, so a fresh reply is useful.
+      const alreadyReplied =
+        t.verifiedFixedShas.some(
+          (s) => s.startsWith(shortSha) || shortSha.startsWith(s),
+        ) ||
+        (!t.viewerCanResolve && t.lastSelfReplyVerifiedFixed === true);
       const sameHeadRerun =
         t.sha !== undefined &&
         (headSha.toLowerCase().startsWith(t.sha.toLowerCase()) ||
@@ -2134,12 +2279,23 @@ export function reconcilePriorThreads(input: {
     }
   }
 
+  // A recurring finding reuses its thread, so any earlier clearance reply on
+  // it must be invalidated (re-flagged) or dismissal would trust it.
+  const outdatedIds = new Set(toResolveOutdated.map((t) => t.threadId));
+  const toReflag = priorThreads.filter(
+    (t) =>
+      claimedThreadIds.has(t.threadId) &&
+      !outdatedIds.has(t.threadId) &&
+      t.lastSelfReplyClearance === true,
+  );
+
   return {
     toPost,
     kept,
     toResolveOutdated,
     toVerifyFixedAndResolve,
     toResolveStranded,
+    toReflag,
     upgradedToBlocker,
   };
 }
@@ -2162,15 +2318,54 @@ function isResolveForbiddenError(err: unknown): boolean {
 }
 
 /**
+ * Post Loupe's idempotent stranded-thread clearance reply on a thread it cannot
+ * resolve. Skipped when the latest Loupe reply already clears the thread
+ * (`Verified fixed` or a prior stranded-cleared note). Best-effort.
+ */
+async function postStrandedClearedReply(
+  octokit: Octokit,
+  ref: PullRef,
+  t: PriorThreadSnapshot,
+  logger: Logger,
+  reason?: StrandedClearedReason,
+): Promise<void> {
+  if (
+    t.lastSelfReplyVerifiedFixed ||
+    t.lastSelfReplyStrandedCleared ||
+    t.rootCommentId === undefined ||
+    typeof octokit.pulls?.createReplyForReviewComment !== "function"
+  ) {
+    return;
+  }
+  try {
+    await replyToReviewComment(
+      octokit,
+      ref,
+      t.rootCommentId,
+      formatStrandedClearedReply(reason),
+    );
+  } catch (err) {
+    logger.warn("Could not post stranded-cleared note on unresolvable thread", {
+      thread: t.threadId,
+      comment: t.rootCommentId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
  * Apply the cleanup policy to a snapshot taken before posting. Each deletion
  * or resolution fails independently; a failure never blocks the others and
- * never touches anything outside the snapshot.
+ * never touches anything outside the snapshot. With `strandedCleared`, threads
+ * Loupe cannot resolve (`viewerCanResolve: false` or a forbidden resolve) get a
+ * single idempotent `loupe:stranded-cleared` reply instead.
  */
 async function cleanupPriorComments(
   octokit: Octokit,
   ref: PullRef,
   snapshot: PriorSnapshot,
   logger: Logger,
+  strandedCleared?: { readonly reason?: StrandedClearedReason },
 ): Promise<void> {
   for (const id of snapshot.commentIds) {
     try {
@@ -2203,16 +2398,43 @@ async function cleanupPriorComments(
       },
     );
   };
-  const unresolvable = snapshot.threads.find((t) => !t.viewerCanResolve);
-  if (unresolvable) {
-    warnCannotResolveOnce(unresolvable.threadId, unresolvable.path);
+  const snapshotById = new Map(snapshot.threads.map((t) => [t.threadId, t]));
+  const unresolvable = snapshot.threads.filter((t) => !t.viewerCanResolve);
+  if (strandedCleared) {
+    for (const t of unresolvable) {
+      await postStrandedClearedReply(
+        octokit,
+        ref,
+        t,
+        logger,
+        strandedCleared.reason,
+      );
+    }
+    if (unresolvable[0]) {
+      logger.info(
+        "Cannot resolve stranded loupe review threads; marked them cleared instead",
+        { count: unresolvable.length, thread: unresolvable[0].threadId },
+      );
+    }
+  } else if (unresolvable[0]) {
+    warnCannotResolveOnce(unresolvable[0].threadId, unresolvable[0].path);
   }
   for (const threadId of snapshot.threadIds) {
     try {
       await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (isResolveForbiddenError(err)) {
+      const snap = snapshotById.get(threadId);
+      if (isResolveForbiddenError(err) && strandedCleared && snap) {
+        await postStrandedClearedReply(
+          octokit,
+          ref,
+          snap,
+          logger,
+          strandedCleared.reason,
+        );
+        warnCannotResolveOnce(threadId, snap.path, msg);
+      } else if (isResolveForbiddenError(err)) {
         warnCannotResolveOnce(threadId, undefined, msg);
       } else {
         logger.warn("Could not resolve a prior loupe thread", {
@@ -5074,7 +5296,12 @@ export async function cleanupStrandedThreads(
   ref: PullRef,
   headPaths: ReadonlySet<string>,
   logger: Logger,
-  options?: { reviewerName?: string; priorComments?: PriorComments },
+  options?: {
+    reviewerName?: string;
+    priorComments?: PriorComments;
+    /** Reason rendered in the `loupe:stranded-cleared` reply on unresolvable threads. */
+    clearedReason?: StrandedClearedReason;
+  },
 ): Promise<void> {
   const policy = options?.priorComments ?? "resolve";
   if (policy === "keep") return;
@@ -5086,7 +5313,86 @@ export async function cleanupStrandedThreads(
     logger,
     (path) => !headPaths.has(path),
   );
-  await cleanupPriorComments(octokit, ref, snapshot, logger);
+  await cleanupPriorComments(octokit, ref, snapshot, logger, {
+    ...(options?.clearedReason ? { reason: options.clearedReason } : {}),
+  });
+}
+
+/**
+ * Standalone (non-combined) scope-cleared publish: rewrite this reviewer's
+ * active standalone summary to an explicit clean `Not run` row and zeroed
+ * persisted state (keeping recorded review IDs for dismissal provenance), so a
+ * prior `b: 1` summary no longer blocks stale `CHANGES_REQUESTED` dismissal
+ * once the PR has no file left in scope. No-op without a prior summary.
+ */
+export async function clearScopeClearedStandaloneSummary(
+  octokit: Octokit,
+  ref: PullRef,
+  opts: { readonly reviewerName?: string; readonly headSha: string },
+  logger: Logger,
+): Promise<boolean> {
+  const self = await getSelfLogin(octokit);
+  const comments = await listIssueComments(octokit, ref);
+  // Provenance: exact self actor AND Loupe's own protected footer structure.
+  // Never rewrite (or import review IDs from) a comment that merely contains
+  // a quoted summary prefix or state marker.
+  let footer: ReturnType<typeof parseTrustedStandaloneFooter>;
+  const prior = [...comments].reverse().find((comment) => {
+    if (!isSameActor(comment.user?.login, self)) return false;
+    const body = comment.body;
+    if (
+      typeof body !== "string" ||
+      body.includes(COMBINED_SUMMARY_MARKER) ||
+      body.includes("<!-- loupe:summary:stale -->")
+    ) {
+      return false;
+    }
+    footer = parseTrustedStandaloneFooter(body, opts.reviewerName);
+    return footer !== undefined;
+  });
+  if (!prior || !footer) {
+    logger.info(
+      "No trusted standalone summary to clear for scope-cleared reviewer",
+      {
+        reviewer: opts.reviewerName ?? "default",
+      },
+    );
+    return false;
+  }
+  const reviewIds = mergePersistedReviewIds(footer.state?.reviewIds ?? [], []);
+  const title = opts.reviewerName
+    ? `Loupe · ${opts.reviewerName}`
+    : "Loupe review";
+  const body = [
+    `## 🔍 ${title}`,
+    "➖ No changed files remain in this reviewer's scope; prior findings no longer apply.",
+    encodeSummaryRow({
+      verdict: "➖ Not run",
+      scope: "No changed files in scope.",
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+    }),
+    SCOPE_CLEARED_STUB_MARKER,
+    encodeSummaryState({
+      v: 1,
+      reviewers: { [opts.reviewerName ?? "default"]: { b: 0, u: 0 } },
+      ...(reviewIds.length > 0 ? { reviewIds } : {}),
+    }),
+    makeSummaryMarker(opts.reviewerName, opts.headSha),
+  ].join("\n\n");
+  await octokit.issues.updateComment({
+    owner: ref.owner,
+    repo: ref.repo,
+    comment_id: prior.id,
+    body,
+  });
+  logger.info("Cleared scope-cleared reviewer summary", {
+    reviewer: opts.reviewerName ?? "default",
+  });
+  return true;
 }
 
 export type PostedInlineComment = {
@@ -5241,6 +5547,28 @@ function isNoUpdateStub(content: string): boolean {
   );
 }
 
+/**
+ * A scope-cleared section: explicit `loupe:stub:scope-cleared` marker on a
+ * clean `Not run` row (no failed/degraded/skipped/running flags, zero blockers).
+ */
+function isScopeClearedSection(
+  content: string,
+  row: CombinedSummaryRow,
+): boolean {
+  if (!content.includes(SCOPE_CLEARED_STUB_MARKER) || !row.notRun) {
+    return false;
+  }
+  const c = rowCounts(row);
+  return (
+    !c.failed &&
+    !c.degraded &&
+    !c.skipped &&
+    !c.running &&
+    c.blockers === 0 &&
+    (row.unanchoredBlockers ?? 0) === 0
+  );
+}
+
 function markUnchangedSection(priorSection: string): string {
   const trimmed = priorSection.trim();
   if (trimmed.includes("> ℹ️ Not updated in this run.")) return trimmed;
@@ -5301,13 +5629,17 @@ function preserveSkippedSummarySections(
       const parsedRow = parseSummaryRow(content);
       const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
       const counts = rowCounts(row);
+      // A scope-cleared section (no PR file left in this reviewer's scope) is
+      // an authoritative clean replacement: never carry prior unanchored
+      // blockers over it.
       const cannotClearPriorUnanchored =
-        content.includes(DELTA_RUN_MARKER) ||
-        counts.failed ||
-        counts.degraded ||
-        counts.skipped ||
-        counts.running ||
-        Boolean(row.notRun);
+        !isScopeClearedSection(content, row) &&
+        (content.includes(DELTA_RUN_MARKER) ||
+          counts.failed ||
+          counts.degraded ||
+          counts.skipped ||
+          counts.running ||
+          Boolean(row.notRun));
       if (cannotClearPriorUnanchored) {
         const carried = extractPriorUnanchoredBlockers(
           priorSection ?? "",
@@ -5489,17 +5821,19 @@ export async function upsertCombinedSummary(
     const parsedRow = parseSummaryRow(content);
     const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
     let persisted = rowToPersistedReviewerState(row, content);
-    // Only a clean, non-degraded full reassessment may clear prior unanchored
-    // blockers. Failed, degraded, skipped, running, not-run, and delta sections
-    // must carry forward any prior unanchored blocker count.
+    // Only a clean, non-degraded full reassessment (or a scope-cleared run,
+    // where no PR file remains in this reviewer's scope) may clear prior
+    // unanchored blockers. Failed, degraded, skipped, running, no-delta
+    // not-run, and delta sections carry forward any prior unanchored count.
     const cannotClearPriorUnanchored =
-      content.includes(DELTA_RUN_MARKER) ||
-      isNoUpdateStub(content) ||
-      Boolean(row.notRun) ||
-      persisted.f === 1 ||
-      persisted.d === 1 ||
-      persisted.s === 1 ||
-      persisted.r === 1;
+      !isScopeClearedSection(content, row) &&
+      (content.includes(DELTA_RUN_MARKER) ||
+        isNoUpdateStub(content) ||
+        Boolean(row.notRun) ||
+        persisted.f === 1 ||
+        persisted.d === 1 ||
+        persisted.s === 1 ||
+        persisted.r === 1);
     if (cannotClearPriorUnanchored && prior?.body) {
       const priorSection = priorReviewerSection(prior.body, reviewer);
       const carried = extractPriorUnanchoredBlockers(
@@ -5847,6 +6181,41 @@ export async function postReview(
     !(opts.diagnostics.panelModels && opts.diagnostics.panelModels.length >= 2)
       ? opts.diagnostics.model
       : undefined;
+
+  // Invalidate stale clearance replies on still-active threads BEFORE anything
+  // else publishes. Fail closed: if a re-flag cannot be written, abort the
+  // publish so the summary marker does not advance, the reviewer reports a
+  // failure (which blocks stale-review dismissal), and the next run retries.
+  if (reconciliation?.toReflag && reconciliation.toReflag.length > 0) {
+    const shortSha = opts.headSha.slice(0, 7).toLowerCase();
+    for (const t of reconciliation.toReflag) {
+      if (
+        t.rootCommentId === undefined ||
+        typeof octokit.pulls?.createReplyForReviewComment !== "function"
+      ) {
+        throw new Error(
+          `Cannot re-flag still-active Loupe thread ${t.threadId} carrying a stale clearance reply`,
+        );
+      }
+      try {
+        await replyToReviewComment(
+          octokit,
+          ref,
+          t.rootCommentId,
+          formatReflagReply(shortSha),
+        );
+      } catch (err) {
+        logger.warn(
+          "Could not re-flag still-active Loupe thread; failing publish closed",
+          {
+            thread: t.threadId,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        throw err;
+      }
+    }
+  }
 
   // Apply in-place updates for kept open threads on genuine upgrades (severity
   // escalation, new committable suggestion, or new verified repro proof).
@@ -6421,8 +6790,14 @@ export async function postReview(
         priorState?.reviewers[standaloneReviewerKey],
       );
     }
+    // Import recorded review IDs (dismissal provenance) only from Loupe's own
+    // protected footer, never from a quoted or mid-body state marker.
+    const trustedPriorFooter = parseTrustedStandaloneFooter(
+      priorBody,
+      opts.reviewerName,
+    );
     const mergedReviewIds = mergePersistedReviewIds(
-      priorState?.reviewIds ?? [],
+      trustedPriorFooter?.state?.reviewIds ?? [],
       createdRequestChangesReviewIds,
     );
     const currentBlockers = [
@@ -6551,7 +6926,7 @@ export async function postReview(
           octokit,
           ref,
           t.rootCommentId,
-          "ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded -->",
+          DISMISSAL_SUPERSEDED_REPLY,
         );
       } catch (err) {
         logger.warn(
@@ -6632,6 +7007,7 @@ export async function postReview(
         }
       } else if (strandedIds.has(priorThread.threadId)) {
         if (!priorThread.viewerCanResolve) {
+          await postStrandedClearedReply(octokit, ref, priorThread, logger);
           warnCannotResolveOnce(priorThread.threadId);
           continue;
         }
@@ -6640,6 +7016,7 @@ export async function postReview(
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {
           if (isResolveForbiddenError(err)) {
+            await postStrandedClearedReply(octokit, ref, priorThread, logger);
             warnCannotResolveOnce(priorThread.threadId, err);
           } else {
             logger.warn("Could not resolve a stranded loupe thread", {
@@ -7111,9 +7488,6 @@ async function isAuthorizedDismissalResolver(
   return false;
 }
 
-const VERIFIED_FIXED_LINE_RE = /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/im;
-const DISMISSAL_SUPERSEDED_MARKER = "<!-- loupe:dismissal-superseded -->";
-
 /**
  * Determine whether a resolved Loupe blocker/unknown-severity thread was
  * legitimately cleared (by Loupe itself or an authorized maintainer/collaborator),
@@ -7140,7 +7514,8 @@ async function isResolvedBlockingThreadAuthorized(
             ref,
             dismissal.actor,
           );
-          if (actorPerm === false) return false;
+          // Fail closed when the permission API is missing or errors.
+          if (actorPerm !== true) return false;
         }
       }
       return true;
@@ -7160,10 +7535,10 @@ async function isResolvedBlockingThreadAuthorized(
     const lastSelfReply = [...thread.replies]
       .reverse()
       .find((r) => isSameActor(r.author, self));
-    if (lastSelfReply) {
+    if (lastSelfReply && !lastSelfReply.hasLeadingWhitespace) {
       if (
-        VERIFIED_FIXED_LINE_RE.test(lastSelfReply.body) ||
-        lastSelfReply.body.includes(DISMISSAL_SUPERSEDED_MARKER)
+        isVerifiedFixedReply(lastSelfReply.body) ||
+        isDismissalSupersededReply(lastSelfReply.body)
       ) {
         return true;
       }
@@ -7174,11 +7549,51 @@ async function isResolvedBlockingThreadAuthorized(
           ref,
           dismissal.actor,
         );
-        return actorPerm !== false;
+        return actorPerm === true;
       }
     }
   }
   return false;
+}
+
+/**
+ * Decide whether an UNRESOLVED Loupe blocker/unknown-severity thread was
+ * nonetheless cleared by Loupe itself. Only applies when Loupe runs as a bot
+ * that GitHub refuses to let resolve threads (`viewerCanResolve === false`,
+ * e.g. `github-actions[bot]` under `GITHUB_TOKEN`): Loupe posts its clearance
+ * reply but cannot flip `isResolved`. Fails closed otherwise:
+ * - `viewerCanResolve` `true`/`undefined`: Loupe could have resolved it, so an
+ *   open thread means a human reopened it (or clearance never happened).
+ * - Non-bot (shared PAT) actors: a human could author the clearance text.
+ * - Truncated replies: the latest self reply is unknown.
+ * - The LATEST self reply must be a clearance reply; any later Loupe reply
+ *   (re-flag, discussion) invalidates an earlier clearance.
+ */
+async function getUnresolvedBlockingThreadClearance(
+  octokit: Octokit,
+  ref: PullRef,
+  thread: LoupeThread,
+  self: string,
+): Promise<"cleared" | "open" | "truncated"> {
+  if (!isBotLogin(self) || thread.viewerCanResolve !== false) return "open";
+  if (thread.commentsTruncated) return "truncated";
+  const lastSelfReply = [...thread.replies]
+    .reverse()
+    .find((r) => isSameActor(r.author, self));
+  if (!lastSelfReply || lastSelfReply.hasLeadingWhitespace) return "open";
+  if (isLoupeClearanceReply(lastSelfReply.body)) return "cleared";
+  const dismissal = parseTrustedDismissalReply(lastSelfReply.body);
+  if (dismissal) {
+    // Require explicit positive authorization: a missing permission API or a
+    // lookup error (`undefined`) must not clear an open blocker.
+    const actorPerm = await checkCollaboratorWriteAccess(
+      octokit,
+      ref,
+      dismissal.actor,
+    );
+    return actorPerm === true ? "cleared" : "open";
+  }
+  return "open";
 }
 
 /**
@@ -7210,6 +7625,9 @@ export async function dismissStaleLoupeRequestChanges(
   opts: DismissStaleRequestChangesOptions,
 ): Promise<DismissStaleRequestChangesResult> {
   if (opts.hasActiveBlockers) {
+    logger.info(
+      "Keeping Loupe REQUEST_CHANGES review: this run still reports active blockers",
+    );
     return { dismissedReviewIds: [], skippedReason: "active-blockers" };
   }
   if (opts.incomplete) {
@@ -7478,20 +7896,39 @@ export async function dismissStaleLoupeRequestChanges(
       const blockingThreads = allThreads.filter(
         (t) => t.severity !== "warning" && t.severity !== "nit",
       );
-      const unresolvedBlocking = blockingThreads.filter((t) => !t.isResolved);
+      const unresolvedBlocking: LoupeThread[] = [];
+      for (const thread of blockingThreads) {
+        if (thread.isResolved) continue;
+        const clearance = await getUnresolvedBlockingThreadClearance(
+          octokit,
+          ref,
+          thread,
+          self,
+        );
+        if (clearance === "truncated") {
+          logger.warn(
+            "Unresolvable Loupe blocker thread replies hit pagination cap; failing closed on stale-review dismissal",
+            { threadId: thread.threadId },
+          );
+          return "truncated-thread-scan";
+        }
+        if (clearance === "open") unresolvedBlocking.push(thread);
+      }
       if (unresolvedBlocking.length > 0) {
-        logger.debug(
+        logger.info(
           "Keeping Loupe REQUEST_CHANGES review: unresolved Loupe blocker threads remain",
           {
             count: unresolvedBlocking.length,
             unknownSeverity: unresolvedBlocking.filter(
               (t) => t.severity === undefined,
             ).length,
+            threadIds: unresolvedBlocking.slice(0, 10).map((t) => t.threadId),
           },
         );
         return "open-blocker-threads";
       }
       for (const thread of blockingThreads) {
+        if (!thread.isResolved) continue;
         if (thread.commentsTruncated) {
           logger.warn(
             "Loupe blocker thread replies hit pagination cap; failing closed on stale-review dismissal",
@@ -7506,7 +7943,7 @@ export async function dismissStaleLoupeRequestChanges(
           self,
         );
         if (!authorized) {
-          logger.debug(
+          logger.info(
             "Keeping Loupe REQUEST_CHANGES review: resolved blocker thread lacks authorized clearance",
             { threadId: thread.threadId, resolvedBy: thread.resolvedBy },
           );
@@ -7590,6 +8027,13 @@ export async function dismissStaleLoupeRequestChanges(
       dismissedReviewIds,
       ...(stoppedReason ? { skippedReason: stoppedReason } : {}),
     };
+  }
+  if (stoppedReason) {
+    logger.info("Kept stale Loupe REQUEST_CHANGES review(s)", {
+      reviewIds: verifiedReviewIds,
+      stoppedReason,
+      headSha: opts.runHeadSha,
+    });
   }
   return {
     dismissedReviewIds: [],

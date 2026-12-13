@@ -28,6 +28,7 @@ import {
   changedFilesBetween,
   checkPublishable,
   cleanupStrandedThreads,
+  clearScopeClearedStandaloneSummary,
   dismissalKey,
   dismissStaleLoupeRequestChanges,
   ensureGitCommit,
@@ -46,6 +47,7 @@ import {
   type PostReviewPublishMeta,
   type PriorComments,
   type PullContext,
+  type StrandedClearedReason,
   type PullHistory,
   type PullRef,
   type ReviewDiagnostics,
@@ -1097,6 +1099,13 @@ export type ReviewRequest = CommonReviewRequest & {
   readonly priorComments?: PriorComments;
   /** Post inline findings now, but let the caller aggregate the summary. */
   readonly deferSummary?: boolean;
+  /**
+   * Never dismiss stale `CHANGES_REQUESTED` reviews from this run. Set when
+   * this reviewer is only part of the configured set (a `--reviewer` filter,
+   * or one of several reviewers run sequentially), so a clean result here
+   * cannot speak for reviewers that did not run.
+   */
+  readonly skipStaleReviewDismissal?: boolean;
 };
 
 export type LocalReviewRequest = CommonReviewRequest & {
@@ -1137,6 +1146,13 @@ export type ReviewResult = {
   readonly skipped?: { readonly reason: SkipReason };
   /** True when the reviewer was skipped by a configured `skipTitlePatterns` rule. */
   readonly titleSkipped?: boolean;
+  /**
+   * True when no changed PR file remains in this reviewer's scope (or its
+   * `whenChanged` trigger), e.g. after a revert. Distinct from a no-delta run
+   * (in-scope files unchanged since the last review): prior findings for this
+   * reviewer no longer apply, so its summary section is cleared.
+   */
+  readonly scopeCleared?: boolean;
 };
 
 /** Default cap on inline comments posted per review; extras go to the summary. */
@@ -1183,6 +1199,8 @@ export type ProducedReview = {
   readonly refreshPaths: ReadonlySet<string>;
   /** Full PR file list at head (for stranded-thread sweeping). */
   readonly headPaths: ReadonlySet<string>;
+  /** True when `headPaths` is incomplete (file list truncated); never sweep stranded threads then. */
+  readonly headPathsTruncated?: boolean;
   /** Files in scope, for the stat line. */
   readonly fileCount: number;
   /** In-scope diff files for post-dedup blast-radius diagram generation. */
@@ -1202,7 +1220,11 @@ export type ProducedReview = {
   /** Findings suppressed by pre-verification dismissal filtering, retained for thread reconciliation. */
   readonly dismissedFindings?: readonly Finding[];
   /** Nothing to post (no files in scope / no delta since last review). */
-  readonly empty?: { readonly summary: string };
+  readonly empty?: {
+    readonly summary: string;
+    /** No changed PR file remains in scope (vs. no delta since the last review). */
+    readonly scopeCleared?: boolean;
+  };
 };
 
 /**
@@ -1258,6 +1280,12 @@ export function reviewResultFromProduced(
       concerns: [],
       dropped: [],
       diagnostics,
+      // A scope-cleared run is a complete assessment of this head: no file is
+      // in scope, so stale-review dismissal may consider it (freshness is
+      // revalidated before every dismissal write).
+      ...(produced.empty.scopeCleared
+        ? { scopeCleared: true, reviewedHeadSha: produced.headSha }
+        : {}),
     };
   }
   const capped = applyCommentCap(
@@ -1630,7 +1658,9 @@ async function publishReviewDetailed(
       resolvedCount: resolved?.length,
       blastRadius,
       refreshPaths: produced.refreshPaths,
-      headPaths: produced.headPaths,
+      // A truncated file list omits real PR files: never treat a missing path
+      // as stranded (that would resolve and clear live blockers).
+      ...(produced.headPathsTruncated ? {} : { headPaths: produced.headPaths }),
       fileCount: produced.fileCount,
       overflow,
       ...(uncertainFiltered.kept.length > 0
@@ -1857,6 +1887,7 @@ function makeEmptyProduced(
   req: CommonReviewRequest,
   pull: PullContext,
   summary: string,
+  opts?: { readonly scopeCleared?: boolean },
 ): ProducedReview {
   const emptyDiagnostics: ReviewDiagnostics = {
     ...CLEAN_DIAGNOSTICS,
@@ -1873,9 +1904,51 @@ function makeEmptyProduced(
     headSha: pull.headSha,
     refreshPaths: new Set(),
     headPaths: pull.headPaths,
+    ...(pull.filesTruncated ? { headPathsTruncated: true } : {}),
     fileCount: 0,
-    empty: { summary },
+    empty: { summary, ...(opts?.scopeCleared ? { scopeCleared: true } : {}) },
   };
+}
+
+/**
+ * Scope-cleared sweep: no changed PR file remains in this reviewer's scope, so
+ * every prior thread it owns is stale. Resolve them (or, when Loupe cannot
+ * resolve threads, mark them `loupe:stranded-cleared`), gated on live PR
+ * freshness like any other write. Best-effort; skipped on dry runs and under
+ * `priorComments: "keep"`.
+ */
+async function sweepScopeClearedThreads(
+  req: ReviewRequest,
+  pull: PullContext,
+  clearedReason: StrandedClearedReason,
+): Promise<void> {
+  if (req.dryRun || (req.priorComments ?? "resolve") === "keep") return;
+  const { logger } = req;
+  try {
+    const publishable = await checkPublishable(
+      req.octokit,
+      req.ref,
+      pull.headSha,
+    );
+    if (!publishable.publishable) {
+      logger.info("Skipping scope-cleared thread sweep; PR moved on", {
+        reviewer: req.reviewerName ?? "default",
+        reason: publishable.reason,
+      });
+      return;
+    }
+  } catch (err) {
+    logger.warn("Could not verify PR freshness; skipping scope-cleared sweep", {
+      reviewer: req.reviewerName ?? "default",
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return;
+  }
+  await cleanupStrandedThreads(req.octokit, req.ref, new Set(), logger, {
+    reviewerName: req.reviewerName,
+    priorComments: req.priorComments,
+    clearedReason,
+  });
 }
 
 function matchesWhenChanged(
@@ -1969,9 +2042,33 @@ export async function produceReview(
   }
 
   const scopedFiles = filterScopedFiles(req, scope, pull.files);
+  // A truncated PR file list cannot prove the reviewer's scope is empty (or
+  // that no trigger file changed): report `not-run` and leave threads and
+  // persisted blocker state untouched instead of scope-clearing.
+  if (
+    pull.filesTruncated &&
+    (scopedFiles.length === 0 || !matchesWhenChanged(req, scopedFiles))
+  ) {
+    logger.warn(
+      "PR file list truncated; not treating empty reviewer scope as scope-cleared",
+      { reviewer: req.reviewerName ?? "default", listed: pull.files.length },
+    );
+    return makeEmptyProduced(
+      req,
+      pull,
+      "No changed files in scope (PR file list truncated; prior findings kept).",
+    );
+  }
   if (scopedFiles.length === 0) {
     logger.info("No changed files in scope; nothing to review", { dirs });
-    return makeEmptyProduced(req, pull, "No changed files in scope.");
+    await sweepScopeClearedThreads(
+      req,
+      pull,
+      "file no longer changed in this PR",
+    );
+    return makeEmptyProduced(req, pull, "No changed files in scope.", {
+      scopeCleared: true,
+    });
   }
 
   if (!matchesWhenChanged(req, scopedFiles)) {
@@ -1979,7 +2076,14 @@ export async function produceReview(
       reviewer: req.reviewerName ?? "default",
       whenChanged: req.whenChanged,
     });
-    return makeEmptyProduced(req, pull, "No changed files in scope.");
+    await sweepScopeClearedThreads(
+      req,
+      pull,
+      "reviewer no longer triggered by this PR's changes",
+    );
+    return makeEmptyProduced(req, pull, "No changed files in scope.", {
+      scopeCleared: true,
+    });
   }
 
   // Incremental review: reassess only the in-scope files changed since this
@@ -2045,7 +2149,7 @@ export async function produceReview(
           // deletion since the last review would otherwise sit there forever,
           // since no scoped refresh will ever reach them. Skipped on dry runs,
           // which must not mutate the PR.
-          if (!req.dryRun) {
+          if (!req.dryRun && !pull.filesTruncated) {
             await cleanupStrandedThreads(
               octokit,
               req.ref,
@@ -3871,6 +3975,7 @@ async function produceReviewCore(input: {
       ...(priorSha ? { priorSha } : {}),
       refreshPaths,
       headPaths: pull.headPaths,
+      ...(pull.filesTruncated ? { headPathsTruncated: true } : {}),
       fileCount: files.length,
       files: scopedFiles,
       ...(repoChangedExports ? { changedExports: repoChangedExports } : {}),
@@ -3902,6 +4007,54 @@ async function produceReviewCore(input: {
 }
 
 /**
+ * Standalone scope-cleared run: the thread sweep already ran in
+ * {@link produceReview}; clear this reviewer's prior standalone summary and
+ * attempt stale `REQUEST_CHANGES` dismissal. Every write is gated on live PR
+ * freshness; dismissal re-runs its own fail-closed checks (threads, summaries,
+ * provenance, freshness) before each write. Best-effort.
+ */
+async function finalizeScopeClearedStandalone(
+  req: ReviewRequest,
+  produced: ProducedReview,
+): Promise<void> {
+  const { logger } = req;
+  const incomplete = Boolean(req.skipStaleReviewDismissal);
+  try {
+    const publishable = await checkPublishable(
+      req.octokit,
+      req.ref,
+      produced.headSha,
+    );
+    if (!publishable.publishable) return;
+    await clearScopeClearedStandaloneSummary(
+      req.octokit,
+      req.ref,
+      { reviewerName: req.reviewerName, headSha: produced.headSha },
+      logger,
+    );
+  } catch (err) {
+    logger.warn("Could not clear scope-cleared reviewer summary", {
+      reviewer: req.reviewerName ?? "default",
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return;
+  }
+  if (incomplete) {
+    logger.info(
+      "Skipping stale REQUEST_CHANGES dismissal: reviewer-filtered or partial run",
+      { reviewer: req.reviewerName ?? "default" },
+    );
+    return;
+  }
+  await dismissStaleLoupeRequestChanges(req.octokit, req.ref, logger, {
+    runHeadSha: produced.headSha,
+    hasActiveBlockers: false,
+    degraded: false,
+    incomplete,
+  });
+}
+
+/**
  * End-to-end: produce a review and post it immediately. A single-reviewer run
  * (or the CLI) uses this; the multi-reviewer orchestrator calls
  * {@link produceReview} for each reviewer, deduplicates the union, then posts
@@ -3913,7 +4066,13 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
 
   if (produced.empty) {
     const result = reviewResultFromProduced(produced);
-    if (req.dryRun) logger.info("Dry run — nothing to post");
+    if (req.dryRun) {
+      logger.info("Dry run: nothing to post");
+      return result;
+    }
+    if (produced.empty.scopeCleared && !req.deferSummary) {
+      await finalizeScopeClearedStandalone(req, produced);
+    }
     return result;
   }
 
@@ -3986,6 +4145,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
 
   if (
     !req.deferSummary &&
+    !req.skipStaleReviewDismissal &&
     !hasActiveBlockers &&
     !isDegraded(published.diagnostics)
   ) {

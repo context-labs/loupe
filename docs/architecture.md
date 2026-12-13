@@ -59,7 +59,11 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
    authorized-thread-resolution, pagination, and per-write freshness checks pass
    (modeled in `formal/review-dismissal/`), `dismissStaleLoupeRequestChanges`
    dismisses Loupe's own stale `CHANGES_REQUESTED` reviews (failing open on
-   dismiss API errors).
+   dismiss API errors). Unresolved blocking threads count as cleared only when Loupe runs as a bot account that GitHub reports `viewerCanResolve: false` for and the thread's replies are not truncated, and its latest Loupe reply is `✅ Verified fixed`, a `<!-- loupe:stranded-cleared -->` note, a `loupe:dismissal-superseded` reply, or a `@loupe dismiss` confirmation from an actor who still has write access. A reviewer whose scope no longer
+   matches the PR (`scopePaths` match nothing, or `whenChanged` no longer fires)
+   is scope-cleared: Loupe sweeps its stale threads, writes a clean
+   `<!-- loupe:stub:scope-cleared -->` section, and still allows dismissal. A
+   reviewer with no new delta keeps the `not-run` stub and its prior findings.
 
 ### core files
 

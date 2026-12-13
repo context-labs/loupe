@@ -49,10 +49,13 @@ import {
   parseChangedLinesFromDiff,
   parseFindingModelMarker,
   parseSummaryRow,
+  parseSummaryState,
   parseTrustedDismissalReply,
   postReview,
   reconcilePriorThreads,
   refreshCombinedOverview,
+  SCOPE_CLEARED_STUB_MARKER,
+  STRANDED_CLEARED_MARKER,
   renderOverviewTable,
   stripLoupeMarkers,
   summaryTakeaway,
@@ -7009,5 +7012,331 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
         "<details>\n\n<details>\n\nInner\n\n</details>\n\n</details>\n\nActual summary.",
       ),
     ).toBe("Actual summary.");
+  });
+});
+
+describe("viewerCanResolve=false clearance replies", () => {
+  const shaOld = "1".repeat(40);
+  const shaNew = "2".repeat(40);
+  const rootBody = `🔴 **Blocker** · \`code\`\n\nNull deref.\n\n<!-- loupe:code sha=${shaOld} -->`;
+  const replyBodies = () =>
+    (
+      api.pulls.createReplyForReviewComment.mock.calls as unknown as [
+        { body: string; comment_id: number },
+      ][]
+    ).map((c) => c[0]);
+  const resolveCount = () =>
+    (api.graphql.mock.calls as unknown as [string][]).filter(([q]) =>
+      q.includes("resolveReviewThread"),
+    ).length;
+
+  it("plans no duplicate Verified fixed when the latest self reply already verified it and Loupe cannot resolve", () => {
+    const prior = {
+      threadId: "t-1",
+      rootCommentId: 101,
+      path: "src/a.ts",
+      line: 10,
+      body: rootBody,
+      sha: shaOld,
+      isOutdated: false,
+      verifiedFixedShas: ["3333333"],
+      hasPriorDismissalMarker: false,
+      lastSelfReplyVerifiedFixed: true,
+    };
+    const plan = (viewerCanResolve: boolean) =>
+      reconcilePriorThreads({
+        inline: [],
+        fingerprints: new Map(),
+        priorThreads: [{ ...prior, viewerCanResolve }],
+        headSha: shaNew,
+        headPaths: new Set(["src/a.ts"]),
+        touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+      }).toVerifyFixedAndResolve[0];
+    expect(plan(false)?.shouldReplyVerifiedFixed).toBe(false);
+    // Resolvable thread reopened by a human: a fresh reply is still posted.
+    expect(plan(true)?.shouldReplyVerifiedFixed).toBe(true);
+  });
+
+  it("suppresses a duplicate Verified fixed reply on a consecutive push and never attempts resolve", async () => {
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-open",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 101, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+    });
+    expect(replyBodies()).toEqual([]);
+    expect(resolveCount()).toBe(0);
+
+    // Without a prior Verified fixed reply the first push still posts one.
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-open",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 101, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+    });
+    expect(replyBodies().map((r) => r.body)).toEqual([
+      `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+    ]);
+    expect(resolveCount()).toBe(0);
+  });
+
+  it("marks unresolvable stranded threads cleared once during postReview", async () => {
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-stranded",
+            path: "gone.ts",
+            line: 3,
+            viewerCanResolve: false,
+            root: { id: 201, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+      headPaths: new Set(["src/a.ts"]),
+    });
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 201,
+        body: expect.stringContaining(STRANDED_CLEARED_MARKER),
+      }),
+    ]);
+    expect(resolveCount()).toBe(0);
+  });
+
+  it("cleanupStrandedThreads posts one idempotent stranded-cleared reply on unresolvable threads", async () => {
+    const strandedLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-unresolvable",
+            path: "gone.ts",
+            viewerCanResolve: false,
+            root: { id: 301, body: rootBody, login: bot.login },
+          },
+          {
+            id: "t-already-cleared",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 302, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `✅ Cleared (file no longer changed in this PR). ${STRANDED_CLEARED_MARKER}`,
+                login: bot.login,
+              },
+            ],
+          },
+          {
+            id: "t-verified",
+            path: "gone3.ts",
+            viewerCanResolve: false,
+            root: { id: 303, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+          {
+            id: "t-resolvable",
+            path: "gone4.ts",
+            root: { id: 304, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      strandedLogger as never,
+      { reviewerName: "code" },
+    );
+    expect(replyBodies()).toEqual([
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        comment_id: 301,
+        body: `✅ Cleared (file no longer changed in this PR). ${STRANDED_CLEARED_MARKER}`,
+      },
+    ]);
+    expect(resolveCount()).toBe(1);
+    expect(
+      strandedLogger.warn.mock.calls.filter(([m]) =>
+        String(m).includes("Cannot resolve"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("cleanupStrandedThreads marks a thread cleared when the resolve mutation is forbidden", async () => {
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-forbidden",
+            path: "gone.ts",
+            root: { id: 401, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const baseGraphql = api.graphql.getMockImplementation();
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(new Error("Resource not accessible"), {
+          status: 403,
+        });
+      }
+      return baseGraphql!(query, vars);
+    });
+    await cleanupStrandedThreads(api as never, ref, new Set(), logger, {
+      reviewerName: "code",
+    });
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 401,
+        body: expect.stringContaining(STRANDED_CLEARED_MARKER),
+      }),
+    ]);
+  });
+});
+
+describe("scope-cleared combined summary sections", () => {
+  const sha = "5".repeat(40);
+  const blockingRow = {
+    verdict: "🔴 1",
+    scope: "1 file",
+    sha,
+    blockers: 1,
+    unanchoredBlockers: 1,
+    warnings: 0,
+    nits: 0,
+    clean: false,
+  };
+  const priorBody = () =>
+    [
+      assembleCombinedSummary(
+        [
+          {
+            reviewer: "code",
+            row: blockingRow,
+            content: `### code · 🔴 1\n\nUnanchored blocker in summary.\n\n${encodeSummaryRow(blockingRow)}`,
+          },
+        ],
+        ref,
+      ),
+      "<!-- loupe:summary:combined -->",
+    ].join("\n\n");
+  const upsertWith = async (content: string) => {
+    api = octokit({
+      issueComments: [{ id: 11, body: priorBody(), user: bot }],
+    });
+    // Seed the persisted state footer on the prior summary.
+    await upsertCombinedSummary(api as never, ref, priorBody());
+    const seeded = (
+      api.issues.updateComment.mock.calls.at(-1) as unknown as [
+        { body: string },
+      ]
+    )[0].body;
+    api = octokit({ issueComments: [{ id: 11, body: seeded, user: bot }] });
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      assembleCombinedSummary(
+        [
+          {
+            reviewer: "code",
+            row: parseSummaryRow(content)!,
+            content,
+          },
+        ],
+        ref,
+      ),
+    );
+    const updated = (
+      api.issues.updateComment.mock.calls.at(-1) as unknown as [
+        { body: string },
+      ]
+    )[0].body;
+    const state = parseSummaryState(updated);
+    return {
+      updated,
+      code: state.found && state.valid ? state.state.reviewers.code : undefined,
+    };
+  };
+
+  it("replaces the prior section and clears same-reviewer blockers on scope-cleared", async () => {
+    const row = {
+      verdict: "➖ Not run",
+      scope: "No changed files in scope.",
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+    };
+    const { updated, code } = await upsertWith(
+      `${encodeSummaryRow(row)}\n${SCOPE_CLEARED_STUB_MARKER}`,
+    );
+    expect(updated).not.toContain("Unanchored blocker in summary.");
+    expect(code).toEqual({ b: 0, u: 0 });
+  });
+
+  it("still preserves the prior section and unanchored blockers on a no-delta not-run stub", async () => {
+    const row = {
+      verdict: "➖ Not run",
+      scope: "No in-scope changes since the last review.",
+      notRun: true,
+    };
+    const { updated, code } = await upsertWith(
+      `${encodeSummaryRow(row)}\n<!-- loupe:stub:not-run -->`,
+    );
+    expect(updated).toContain("Unanchored blocker in summary.");
+    expect(code?.u).toBe(1);
+    expect(code?.b).toBe(1);
   });
 });
