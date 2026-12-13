@@ -3237,13 +3237,15 @@ function isDiffMetadataLine(body: string): boolean {
 
 const RAW_DIFF_TREE_LINE_RE =
   /^:\d{6} \d{6} [0-9a-f]+ [0-9a-f]+ [ACDMRTUXB]\d*\t(.+)$/i;
+const DIFF_CHECK_DIAG_RE = /^(.+?):(\d+): /;
 const COMMIT_HEADER_LINE_RE = /^commit [0-9a-f]{7,64}(?:\s|$)/;
 const GRAPH_PREFIX_RE = /^([|/\\* ]*[|/\\*][|/\\* ]* )(.*)$/;
 
 /**
- * Strip sensitive diff sections (`.env`, private keys, credentials, `.git`)
- * and `--raw` tree entries from `git log`, `git show`, and `git diff` output
- * so unrestricted history/patch inspection cannot leak secrets.
+ * Strip sensitive diff sections (`.env`, private keys, credentials, `.git`),
+ * `--raw` tree entries, and `diff --check` diagnostics from `git log`,
+ * `git show`, and `git diff` output so unrestricted history/patch inspection
+ * cannot leak secrets.
  */
 function redactSensitiveGitOutput(
   subcommand: AllowedGitSubcommand,
@@ -3257,6 +3259,7 @@ function redactSensitiveGitOutput(
     return stdout;
   }
   const hasGraph = flagArgs.includes("--graph");
+  const isCheckMode = subcommand === "diff" && flagArgs.includes("--check");
   const lines = stdout.split(/\r?\n/);
   const trailingNewline = stdout.endsWith("\n");
   if (trailingNewline && lines.length > 0 && lines[lines.length - 1] === "") {
@@ -3279,6 +3282,7 @@ function redactSensitiveGitOutput(
   let pendingPaths: string[] = [];
   let pendingPrefix = "";
   let redactingDiff = false;
+  let skipCheckContentLine = false;
 
   const flushPendingHeader = (): void => {
     if (!pendingHeader) return;
@@ -3302,6 +3306,7 @@ function redactSensitiveGitOutput(
       body.startsWith("diff --combined ");
 
     if (isDiffStart) {
+      skipCheckContentLine = false;
       flushPendingHeader();
       redactingDiff = false;
       pendingHeader = [line];
@@ -3323,6 +3328,21 @@ function redactSensitiveGitOutput(
       if (subcommand !== "diff" && COMMIT_HEADER_LINE_RE.test(body)) {
         redactingDiff = false;
       } else {
+        continue;
+      }
+    }
+
+    if (isCheckMode) {
+      const checkMatch = DIFF_CHECK_DIAG_RE.exec(body);
+      if (checkMatch?.[1]) {
+        skipCheckContentLine = false;
+        if (isSensitivePath(unquoteGitDiffPath(checkMatch[1]))) {
+          out.push(`${prefix}[redacted sensitive diff check diagnostic]`);
+          skipCheckContentLine = true;
+          continue;
+        }
+      } else if (skipCheckContentLine) {
+        skipCheckContentLine = false;
         continue;
       }
     }

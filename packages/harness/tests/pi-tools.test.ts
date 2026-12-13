@@ -3064,9 +3064,9 @@ describe("sensitive-path and gitignore hardening", () => {
     spawnSync("git", ["add", "src/ok.txt"], { cwd: repo });
     spawnSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
 
-    writeFileSync(join(repo, ".env"), `TOKEN=${envSecret}\n`);
+    writeFileSync(join(repo, ".env"), `TOKEN=${envSecret}   \n`);
     writeFileSync(join(repo, "certs", "server.key"), `${keySecret}\n`);
-    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-change\n");
+    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-change   \n");
     spawnSync("git", ["add", "-f", ".env", "certs/server.key", "src/ok.txt"], {
       cwd: repo,
     });
@@ -3120,5 +3120,17 @@ describe("sensitive-path and gitignore hardening", () => {
     expect(textOf(diffRes)).toContain("v2-safe-change");
     expect(textOf(diffRes)).not.toContain(envSecret);
     expect(textOf(diffRes)).not.toContain(keySecret);
+
+    const diffCheck = await gitTool.execute("gh-diff-check", {
+      subcommand: "diff",
+      args: ["--check", "HEAD~1..HEAD"],
+    });
+    expect(textOf(diffCheck)).toContain("src/ok.txt:1:");
+    expect(textOf(diffCheck)).toContain("v2-safe-change");
+    expect(textOf(diffCheck)).not.toContain(envSecret);
+    expect(textOf(diffCheck)).not.toContain(".env:1:");
+    expect(textOf(diffCheck)).toContain(
+      "[redacted sensitive diff check diagnostic]",
+    );
   });
 });
