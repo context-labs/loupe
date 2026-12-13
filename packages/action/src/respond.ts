@@ -3046,45 +3046,61 @@ export async function handleComment(
         }
       }
       if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
-      const { data: pr } = await octokit.pulls.get(ref);
-      // Apply the same freshness rule as the combined-summary gate (issue #39):
-      // the re-review was an explicit request, so the ack should still resolve,
-      // but if the PR merged or closed while the reviewers ran, do not post the
-      // verdict summary onto a dead PR.
-      const closure = closureMessageIfPrNotOpen({
-        merged: Boolean(pr.merged),
-        state: pr.state,
-      });
-      if (closure) {
-        logger.warn(
-          "Skipping re-review completion verdict: PR no longer open",
-          {
-            merged: Boolean(pr.merged),
-            state: pr.state,
-          },
-        );
-        await reply.update(ackId, closure);
-      } else {
-        const reviewedHeadSha =
-          outcomes.find(
-            (o): o is Extract<ReviewerOutcome, { ok: true }> =>
-              o.ok && Boolean(o.result.reviewedHeadSha),
-          )?.result.reviewedHeadSha ?? initialPr.head.sha;
-        await reply.update(
-          ackId,
-          renderReviewCompletion(outcomes, reviewedHeadSha, config.dirs),
-        );
+      // Housekeeping only: the review already completed, so a failed PR
+      // re-read or ack edit must never discard the outcomes main() reports.
+      try {
+        const { data: pr } = await octokit.pulls.get(ref);
+        // Apply the same freshness rule as the combined-summary gate (issue
+        // #39): the re-review was an explicit request, so the ack should still
+        // resolve, but if the PR merged or closed while the reviewers ran, do
+        // not post the verdict summary onto a dead PR.
+        const closure = closureMessageIfPrNotOpen({
+          merged: Boolean(pr.merged),
+          state: pr.state,
+        });
+        if (closure) {
+          logger.warn(
+            "Skipping re-review completion verdict: PR no longer open",
+            {
+              merged: Boolean(pr.merged),
+              state: pr.state,
+            },
+          );
+          await reply.update(ackId, closure);
+        } else {
+          const reviewedHeadSha =
+            outcomes.find(
+              (o): o is Extract<ReviewerOutcome, { ok: true }> =>
+                o.ok && Boolean(o.result.reviewedHeadSha),
+            )?.result.reviewedHeadSha ?? initialPr.head.sha;
+          await reply.update(
+            ackId,
+            renderReviewCompletion(outcomes, reviewedHeadSha, config.dirs),
+          );
+        }
+      } catch (ackErr: unknown) {
+        logger.warn("Could not update the re-review acknowledgement", {
+          error: ackErr instanceof Error ? ackErr.message : String(ackErr),
+        });
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       logger.error("Chat command failed: review", { error: reason });
       process.exitCode = 1;
-      await reply.update(
-        ackId,
-        err instanceof CombinedSummaryPublicationError
-          ? `⚠️ Re-review finished, but Loupe could not publish the combined summary: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`
-          : `⚠️ Loupe could not complete the re-review: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
-      );
+      try {
+        await reply.update(
+          ackId,
+          err instanceof CombinedSummaryPublicationError
+            ? `⚠️ Re-review finished, but Loupe could not publish the combined summary: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`
+            : `⚠️ Loupe could not complete the re-review: ${reason.slice(0, 500)}\n\nSee the Actions run logs for details.`,
+        );
+      } catch (ackErr: unknown) {
+        // Never mask the original error (main() recovers outcomes from a
+        // CombinedSummaryPublicationError).
+        logger.warn("Could not update the re-review acknowledgement", {
+          error: ackErr instanceof Error ? ackErr.message : String(ackErr),
+        });
+      }
       throw err;
     }
     return outcomes;

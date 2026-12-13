@@ -23,7 +23,11 @@ vi.mock("../src/respond", () => ({
 vi.mock("../src/orchestrate", () => ({
   runReviews: runReviewsMock,
   CombinedSummaryPublicationError: class extends Error {
-    readonly outcomes: readonly unknown[] = [];
+    readonly outcomes: readonly unknown[];
+    constructor(message: string, outcomes: readonly unknown[] = []) {
+      super(message);
+      this.outcomes = outcomes;
+    }
   },
 }));
 vi.mock("../src/output", async (importOriginal) => {
@@ -35,7 +39,29 @@ vi.mock("../src/output", async (importOriginal) => {
   };
 });
 
-import { runMain } from "../src/main";
+import { handleMainError, runMain } from "../src/main";
+import { CombinedSummaryPublicationError } from "../src/orchestrate";
+
+const outputsOf = (): Record<string, string> =>
+  Object.fromEntries(
+    setOutputMock.mock.calls.map((c) => [c[0] as string, c[1] as string]),
+  );
+
+const okOutcome = (inline: { severity: string }[] = []) => ({
+  name: "code",
+  ok: true,
+  result: {
+    requestedChanges: false,
+    inline: inline.map((x, i) => ({
+      path: "a.ts",
+      line: i + 1,
+      body: "b",
+      ...x,
+    })),
+    overflow: [],
+    reviewedHeadSha: "a".repeat(40),
+  },
+});
 
 describe("runMain comment event status output", () => {
   const originalExitCode = process.exitCode;
@@ -78,5 +104,108 @@ describe("runMain comment event status output", () => {
     expect(annotateFailureMock).not.toHaveBeenCalled();
     expect(setOutputMock).toHaveBeenCalledWith("status", "ok");
     expect(runReviewsMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("runMain structured outputs", () => {
+  const originalExitCode = process.exitCode;
+
+  afterEach(() => {
+    process.exitCode = originalExitCode;
+    loadConfigMock.mockReset();
+    handleCommentMock.mockReset();
+    runReviewsMock.mockReset();
+    annotateFailureMock.mockReset();
+    setOutputMock.mockReset();
+  });
+
+  it("writes status, verdict, and counts for a normal PR review", async () => {
+    loadConfigMock.mockReturnValue({ eventName: "pull_request" });
+    runReviewsMock.mockResolvedValue([
+      okOutcome([{ severity: "warning" }, { severity: "nit" }]),
+    ]);
+    process.exitCode = 0;
+    await runMain();
+    expect(outputsOf()).toEqual({
+      status: "ok",
+      verdict: "warnings",
+      blockers: "0",
+      warnings: "1",
+      nits: "1",
+    });
+  });
+
+  it("writes outputs for a chat-triggered review", async () => {
+    loadConfigMock.mockReturnValue({ eventName: "issue_comment" });
+    handleCommentMock.mockResolvedValue([
+      okOutcome([{ severity: "blocker" }]),
+      { name: "docs", ok: false, error: "429", kind: "rate-limit" },
+    ]);
+    process.exitCode = 0;
+    await runMain();
+    expect(outputsOf()).toEqual({
+      status: "rate-limit",
+      verdict: "changes_requested",
+      blockers: "1",
+      warnings: "0",
+      nits: "0",
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("writes skipped for a successful non-review chat command and failed otherwise", async () => {
+    loadConfigMock.mockReturnValue({ eventName: "issue_comment" });
+    handleCommentMock.mockResolvedValue(undefined);
+    process.exitCode = 0;
+    await runMain();
+    expect(outputsOf()).toEqual({
+      status: "ok",
+      verdict: "skipped",
+      blockers: "0",
+      warnings: "0",
+      nits: "0",
+    });
+
+    setOutputMock.mockReset();
+    handleCommentMock.mockImplementation(async () => {
+      process.exitCode = 1;
+      return undefined;
+    });
+    await runMain();
+    expect(outputsOf()).toMatchObject({ status: "failed", verdict: "failed" });
+  });
+
+  it("writes outputs from carried outcomes when the combined summary fails", () => {
+    process.exitCode = 0;
+    handleMainError(
+      new (CombinedSummaryPublicationError as unknown as new (
+        m: string,
+        o: unknown[],
+      ) => Error)("summary 500", [okOutcome([{ severity: "nit" }])]),
+    );
+    expect(outputsOf()).toEqual({
+      status: "failed",
+      verdict: "failed",
+      blockers: "0",
+      warnings: "0",
+      nits: "1",
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("writes failed outputs for setup errors", () => {
+    process.exitCode = 0;
+    handleMainError(new Error("bad config"));
+    expect(outputsOf()).toEqual({
+      status: "failed",
+      verdict: "failed",
+      blockers: "0",
+      warnings: "0",
+      nits: "0",
+    });
+    expect(annotateFailureMock).toHaveBeenCalledWith(
+      "loupe run failed: bad config",
+    );
+    expect(process.exitCode).toBe(1);
   });
 });

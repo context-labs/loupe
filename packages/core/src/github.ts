@@ -69,7 +69,7 @@ import {
 // without limit, turning each run into a self-DoS (GitHub API + inference-token
 // cost scale with attacker input). 20 pages × 100 per page = 2000 items is well
 // past any real PR; beyond it we stop walking.
-// ponytail: hard cap, not adaptive - a 2000+ item PR is not a case worth tuning.
+// The cap is fixed because tuning for a 2000+ item PR adds little value.
 const MAX_PAGES = 20;
 
 /** octokit.paginate map callback that stops after MAX_PAGES. One counter per call. */
@@ -269,7 +269,7 @@ export async function checkPublishable(
 /**
  * Re-read the pull request and report whether it is still open (not merged, not
  * closed). Used to gate writes that carry findings but are not anchored to a
- * specific head - the combined summary - where a head move is already handled
+ * specific head for the combined summary, where a head move is already handled
  * per reviewer (`checkPublishable`) and the only fatal state is the PR being
  * gone. Comparing heads here would need a run-start anchor that can race the
  * reviewers' own fetches and falsely skip a summary whose inline comments are
@@ -959,8 +959,8 @@ function shaFromMarker(
 ): string | undefined {
   if (!body) return undefined;
   // A comment body can carry attacker text that quotes our marker prefix (e.g.
-  // laundered into a finding), so take the LAST occurrence - loupe appends its
-  // authentic marker last - and require a full 40-char SHA. An abbreviation
+  // laundered into a finding), so take the LAST occurrence and require a full
+  // 40-char SHA. Loupe appends its authentic marker last. An abbreviation
   // would let a forged early marker win a positional parse and suppress reviews.
   const start = body.lastIndexOf(prefix);
   if (start < 0) return undefined;
@@ -1912,7 +1912,7 @@ export function listOpenLoupeFindings(
   return listLoupeFindingsByResolution(octokit, ref, false, reviewers);
 }
 
-/** List findings whose thread a human has RESOLVED - i.e. dismissed as not-a-bug
+/** List findings whose thread a human has RESOLVED, i.e. dismissed as not-a-bug
  * or already fixed. These are the signal for not re-raising the same finding. */
 export function listResolvedLoupeFindings(
   octokit: Octokit,
@@ -3274,7 +3274,7 @@ export type ReviewDiagnostics = {
    * to the review as ground truth. */
   readonly typeCheck?: "ran";
   /** Inline findings suppressed because a human already resolved the same
-   * finding on this PR - loupe does not re-raise what someone dismissed/fixed. */
+   * finding on this PR. Loupe does not re-raise what someone dismissed/fixed. */
   readonly dismissedDropped: number;
   /** Inline findings suppressed as duplicates of a finding another reviewer owns. */
   readonly crossReviewerDropped: number;
@@ -3922,6 +3922,8 @@ export type CombinedSummaryRow = {
   readonly batchableSuggestions?: number;
   readonly blockers?: number;
   readonly unanchoredBlockers?: number;
+  /** Prior unanchored blockers in excess of this run's unanchored count. */
+  readonly carriedUnanchoredBlockers?: number;
   readonly warnings?: number;
   readonly nits?: number;
   readonly failed?: boolean;
@@ -3971,6 +3973,7 @@ const summaryRowSchema = z.object({
   batchableSuggestions: z.number().int().nonnegative().optional(),
   blockers: z.number().int().nonnegative().optional(),
   unanchoredBlockers: z.number().int().nonnegative().optional(),
+  carriedUnanchoredBlockers: z.number().int().nonnegative().optional(),
   warnings: z.number().int().nonnegative().optional(),
   nits: z.number().int().nonnegative().optional(),
   failed: z.boolean().optional(),
@@ -4086,7 +4089,7 @@ function rowToPersistedReviewerState(
     }
   }
   return {
-    b: Math.max(counts.blockers, u),
+    b: Math.max(counts.blockers + (row.carriedUnanchoredBlockers ?? 0), u),
     u,
     ...(counts.failed ? { f: 1 as const } : {}),
     ...(counts.degraded ? { d: 1 as const } : {}),
@@ -4141,11 +4144,20 @@ function injectCarriedUnanchoredIntoSection(
   if (carriedUnanchored <= 0) return content;
   const row = parseSummaryRow(content);
   if (!row) return content;
-  const currentUnanchored = row.unanchoredBlockers ?? 0;
+  const currentUnanchored =
+    row.unanchoredBlockers !== undefined
+      ? row.unanchoredBlockers
+      : hasUnanchoredBlockerMarkup(content)
+        ? Math.max(rowCounts(row).blockers, 1)
+        : 0;
   if (currentUnanchored >= carriedUnanchored) return content;
   const updatedRow: CombinedSummaryRow = {
     ...row,
     unanchoredBlockers: carriedUnanchored,
+    carriedUnanchoredBlockers:
+      (row.carriedUnanchoredBlockers ?? 0) +
+      carriedUnanchored -
+      currentUnanchored,
   };
   const re = /<!-- loupe:row:\{[^\n]*?\} -->/g;
   let lastMatch: RegExpExecArray | null = null;
@@ -4601,11 +4613,11 @@ export function renderOverviewTable(
           ? `[\`${shortSha}\`](${commitUrl})`
           : shortSha
             ? `\`${shortSha}\``
-            : "—";
+            : "\u2014";
       cells.push(commit);
     }
     if (showSummary) {
-      cells.push(row.takeaway ? escapeTableCell(row.takeaway) : "—");
+      cells.push(row.takeaway ? escapeTableCell(row.takeaway) : "\u2014");
     }
     lines.push(`| ${cells.join(" | ")} |`);
   }
@@ -4654,7 +4666,7 @@ function formatNotRunFooter(entries: readonly CombinedSectionEntry[]): string {
     const reason = row.scope.trim();
     if (
       !reason ||
-      reason === "—" ||
+      reason === "\u2014" ||
       /^No changed files in scope\.?$/i.test(reason)
     ) {
       standard.push(`\`${reviewer}\``);
@@ -5054,7 +5066,7 @@ function inferLegacySummaryRow(
     .find((l) => /^(?:(?:🔴|🟡|🔵) \d+|✅ [Nn]o issues)(?: · .+)?$/.test(l));
   if (statMatch) {
     const parts = statMatch.split(" · ");
-    const scope = parts.find((p) => /^\d+ files?$/.test(p)) ?? "—";
+    const scope = parts.find((p) => /^\d+ files?$/.test(p)) ?? "\u2014";
     const verdict = parts
       .filter((p) => !/^\d+ files?$/.test(p))
       .map((p) => (p === "✅ no issues" ? "✅ No issues" : p))
@@ -5070,17 +5082,17 @@ function inferLegacySummaryRow(
     return { verdict: "⏳ Running", scope: "-", running: true };
   }
   if (content.includes("⚠️ Reviewer failed:")) {
-    return { verdict: "⚠️ Failed", scope: "—", failed: true };
+    return { verdict: "⚠️ Failed", scope: "\u2014", failed: true };
   }
   if (content.includes("⏸️ Skipped:")) {
-    return { verdict: "⏸️ Skipped", scope: "—", skipped: true };
+    return { verdict: "⏸️ Skipped", scope: "\u2014", skipped: true };
   }
   if (content.includes("_Not run:")) {
-    return { verdict: "➖ Not run", scope: "—", notRun: true };
+    return { verdict: "➖ Not run", scope: "\u2014", notRun: true };
   }
   return {
     verdict: "Previous review",
-    scope: "—",
+    scope: "\u2014",
     ...(sha ? { sha } : {}),
     ...(commitUrl ? { commitUrl } : {}),
   };
@@ -5620,7 +5632,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
 
 /**
  * The cleanup scope for prior-comment snapshotting: `undefined` = every marked
- * comment of this reviewer, otherwise only those paths - plus, always, any path
+ * comment of this reviewer, otherwise only those paths, plus any path
  * that no longer exists at head. A thread anchored at a vanished path (renamed
  * or deleted since it was posted) can never be superseded by a scoped refresh,
  * so it is swept regardless of scope rather than stranded forever. Threads on
@@ -5639,7 +5651,7 @@ function scopeFor(
 
 /**
  * Resolve or delete this reviewer's prior loupe comments anchored at paths that
- * no longer exist at head - stranded by a rename or deletion, where no scoped
+ * no longer exist at head after a rename or deletion, where no scoped
  * refresh can ever reach them. Best-effort: failures leave threads in place.
  */
 export async function cleanupStrandedThreads(
@@ -6090,6 +6102,8 @@ function preserveSkippedSummarySections(
 export type UpsertCombinedSummaryOptions = {
   /** Numeric GitHub review IDs created with `event: "REQUEST_CHANGES"` in this run. */
   readonly createdReviewIds?: readonly number[];
+  /** Receive the merged summary before attempting the GitHub write. */
+  readonly onPreparedBody?: (body: string) => void;
 };
 
 export type UpsertCombinedSummaryResult = {
@@ -6310,6 +6324,7 @@ export async function upsertCombinedSummary(
       .filter(Boolean)
       .join("\n\n");
   }
+  opts?.onPreparedBody?.(markedBody);
   if (prior) {
     await octokit.issues.updateComment({
       owner: ref.owner,

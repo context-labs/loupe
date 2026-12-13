@@ -4,9 +4,13 @@ import { createRootLogger, shutdownLogger } from "@loupe/logger";
 import { loadConfig } from "./config";
 import {
   annotateFailure,
+  FAILED_OUTPUTS,
   setOutput,
+  SKIPPED_OUTPUTS,
   statusForError,
   statusForOutcomes,
+  summarizeOutputs,
+  type ReviewOutputs,
 } from "./output";
 import {
   runReviews,
@@ -43,23 +47,26 @@ export async function runMain(): Promise<void> {
     if (outcomes) {
       if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
       annotateFailures(outcomes);
-      setOutput("status", statusForOutcomes(outcomes));
+      writeReviewOutputs(
+        statusForOutcomes(outcomes),
+        summarizeOutputs(outcomes),
+      );
     } else if (
       process.exitCode !== undefined &&
       process.exitCode !== null &&
       Number(process.exitCode) !== 0
     ) {
       annotateFailure("loupe chat command failed; see job logs for details");
-      setOutput("status", "failed");
+      writeReviewOutputs("failed", FAILED_OUTPUTS);
     } else {
-      setOutput("status", "ok");
+      writeReviewOutputs("ok", SKIPPED_OUTPUTS);
     }
     return;
   }
   const outcomes = await runReviews(config, logger);
   if (outcomes.some((o) => !o.ok)) process.exitCode = 1;
   annotateFailures(outcomes);
-  setOutput("status", statusForOutcomes(outcomes));
+  writeReviewOutputs(statusForOutcomes(outcomes), summarizeOutputs(outcomes));
 }
 
 /**
@@ -77,28 +84,42 @@ function annotateFailures(outcomes: readonly ReviewerOutcome[]): void {
   annotateFailure(`${failed.length} reviewer(s) failed: ${detail}`);
 }
 
+/** Write `status` plus the structured review outputs on every exit path. */
+function writeReviewOutputs(status: string, outputs: ReviewOutputs): void {
+  setOutput("status", status);
+  setOutput("verdict", outputs.verdict);
+  setOutput("blockers", String(outputs.blockers));
+  setOutput("warnings", String(outputs.warnings));
+  setOutput("nits", String(outputs.nits));
+}
+
+/** Top-level failure handler: annotate, emit outputs, and fail the step. */
+export function handleMainError(err: unknown): void {
+  logger.error("loupe failed", {
+    error: err instanceof Error ? err.message : String(err),
+  });
+  annotateFailure(
+    `loupe run failed: ${err instanceof Error ? err.message : String(err)}`,
+  );
+  // The reviewers may have finished before the summary post threw; if so,
+  // surface the run's real status from those outcomes rather than a blanket
+  // "failed", which would hide a quota/rate-limit failure this change targets.
+  // summaryFailed=true means all-ok reviewers still report "failed" (the
+  // summary never posted, so the run did not complete) unless a reviewer hit a
+  // more actionable kind (quota/rate-limit) that outranks it.
+  if (err instanceof CombinedSummaryPublicationError) {
+    writeReviewOutputs(
+      statusForOutcomes(err.outcomes, true),
+      summarizeOutputs(err.outcomes, true),
+    );
+  } else {
+    writeReviewOutputs(statusForError(err), FAILED_OUTPUTS);
+  }
+  process.exitCode = 1;
+}
+
 if (import.meta.main) {
   runMain()
-    .catch((err: unknown) => {
-      logger.error("loupe failed", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      annotateFailure(
-        `loupe run failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      // The reviewers may have finished before the summary post threw; if so,
-      // surface the run's real status from those outcomes rather than a blanket
-      // "failed", which would hide a quota/rate-limit failure this change targets.
-      // summaryFailed=true means all-ok reviewers still report "failed" (the
-      // summary never posted, so the run did not complete) unless a reviewer hit a
-      // more actionable kind (quota/rate-limit) that outranks it.
-      setOutput(
-        "status",
-        err instanceof CombinedSummaryPublicationError
-          ? statusForOutcomes(err.outcomes, true)
-          : statusForError(err),
-      );
-      process.exitCode = 1;
-    })
+    .catch(handleMainError)
     .finally(() => shutdownLogger());
 }

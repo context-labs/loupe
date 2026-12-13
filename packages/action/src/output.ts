@@ -1,5 +1,6 @@
 import { appendFileSync } from "node:fs";
 
+import { aggregateReviewOutcomes } from "@loupe/core";
 import { HarnessError, type HarnessErrorKind } from "@loupe/harness";
 
 import type { ReviewerOutcome } from "./orchestrate";
@@ -87,4 +88,62 @@ function outranks(
   b: HarnessErrorKind | undefined,
 ): boolean {
   return b == null || RANK[a] > RANK[b];
+}
+
+/** The `verdict` output a workflow can branch on. */
+export type ReviewVerdict =
+  | "clean"
+  | "nits"
+  | "warnings"
+  | "changes_requested"
+  | "skipped"
+  | "failed";
+
+export type ReviewOutputs = {
+  readonly verdict: ReviewVerdict;
+  readonly blockers: number;
+  readonly warnings: number;
+  readonly nits: number;
+};
+
+/** Outputs for runs that never produced reviewer outcomes. */
+export const SKIPPED_OUTPUTS: ReviewOutputs = {
+  verdict: "skipped",
+  blockers: 0,
+  warnings: 0,
+  nits: 0,
+};
+export const FAILED_OUTPUTS: ReviewOutputs = {
+  verdict: "failed",
+  blockers: 0,
+  warnings: 0,
+  nits: 0,
+};
+
+/**
+ * Aggregate reviewer outcomes into the `verdict`/`blockers`/`warnings`/`nits`
+ * outputs. Counts come from the shared core aggregate (inline, overflow,
+ * concerns, and 422-demoted findings are disjoint, so nothing double-counts; a
+ * blocker signalled only via REQUEST_CHANGES counts as one). Precedence:
+ * changes_requested > failed > skipped > warnings > nits > clean, so a
+ * workflow never mistakes an incomplete run for a clean one.
+ */
+export function summarizeOutputs(
+  outcomes: readonly ReviewerOutcome[],
+  summaryFailed = false,
+): ReviewOutputs {
+  const agg = aggregateReviewOutcomes(outcomes);
+  const counts = {
+    blockers: agg.blockers,
+    warnings: agg.warnings,
+    nits: agg.nits,
+  };
+  let verdict: ReviewVerdict;
+  if (agg.blockers > 0 || agg.requestedChanges) verdict = "changes_requested";
+  else if (summaryFailed || agg.failed > 0) verdict = "failed";
+  else if (agg.ran === 0) verdict = "skipped";
+  else if (agg.warnings > 0) verdict = "warnings";
+  else if (agg.nits > 0) verdict = "nits";
+  else verdict = "clean";
+  return { verdict, ...counts };
 }

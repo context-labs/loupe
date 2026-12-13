@@ -329,6 +329,7 @@ import {
   sanitizeChatOutput,
 } from "../src/respond";
 import type { Config } from "../src/config";
+import { CombinedSummaryPublicationError } from "../src/orchestrate";
 
 const loggerInfo = vi.fn();
 const logger = {
@@ -400,6 +401,46 @@ describe("handleComment re-review completion gate", () => {
     const body = updateIssueComment.mock.calls[0]![3] as string;
     expect(body).toContain("Re-review of");
     expect(body).not.toContain("merged before loupe could publish");
+  });
+
+  it("still returns completed outcomes when the post-review PR fetch or ack update fails", async () => {
+    state.merged = false;
+    state.closed = false;
+    const outcomes = [{ name: "code", ok: true as const, result: cleanResult }];
+    const openPr = {
+      data: {
+        merged: false,
+        state: "open",
+        head: { sha: "h".repeat(40), repo: { full_name: "acme/app" } },
+        base: { repo: { full_name: "acme/app" } },
+      },
+    };
+
+    pullsGet
+      .mockResolvedValueOnce(openPr)
+      .mockRejectedValueOnce(new Error("HTTP 502 on pulls.get"));
+    runReviews.mockResolvedValueOnce(outcomes);
+    await expect(
+      handleComment(eventConfig("@loupe review"), logger),
+    ).resolves.toBe(outcomes);
+
+    updateIssueComment.mockRejectedValueOnce(new Error("HTTP 502 on update"));
+    runReviews.mockResolvedValueOnce(outcomes);
+    await expect(
+      handleComment(eventConfig("@loupe review"), logger),
+    ).resolves.toBe(outcomes);
+  });
+
+  it("never masks CombinedSummaryPublicationError with a failed ack update", async () => {
+    state.merged = false;
+    state.closed = false;
+    const summaryErr = new CombinedSummaryPublicationError("summary 500", []);
+    runReviews.mockRejectedValueOnce(summaryErr);
+    updateIssueComment.mockRejectedValueOnce(new Error("ack update failed"));
+    await expect(
+      handleComment(eventConfig("@loupe review"), logger),
+    ).rejects.toBe(summaryErr);
+    process.exitCode = undefined;
   });
 
   it("posts the closure ack instead of the verdict when the PR merged mid-run", async () => {

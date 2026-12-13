@@ -638,9 +638,14 @@ export type LoupeSettings = {
 
 /**
  * Read only the top-level settings from a config file (not the reviewers).
- * `guard`, when supplied, validates the PR-supplied whip provider host; callers
- * on the untrusted-PR path (the Action) pass it, so it stays optional for the
- * local CLI whose config is the operator's own.
+ * `guard`, when supplied, validates every repo-supplied whip provider
+ * (rejecting embedded credentials and private/local addresses, and checking
+ * every host fail-closed against `LOUPE_ALLOWED_PROVIDER_HOSTS`). Callers that
+ * load config from a PR checkout, MCP workspace, or auto-discovered
+ * `.loupe.json` in a checked-out workdir (the GitHub Action, `loupe mcp`,
+ * `loupe fix`, and auto-discovered `loupe local`) must pass `guard`; it remains
+ * optional only for explicit operator-owned CLI `--config` files outside a PR
+ * checkout.
  */
 export function loadSettings(
   configPath: string,

@@ -197,7 +197,10 @@ the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
 `verify-command`, `verify-command-globs`, `max-comments`, `prompt-cache`,
 `cache-retention`, `prior-comments`,
 `cross-reviewer-dedup`, `streaming-publication`, `convention-paths`,
-`credential-providers`, `github-token`.
+`credential-providers`, `github-token`. Outputs: `status`, `verdict`,
+`blockers`, `warnings`, `nits`. Grant the optional `checks: write` to get a
+fail-open **Loupe Review** check run with line annotations; see
+[docs/github-action.md](docs/github-action.md#check-run).
 
 ## Scope to a subdirectory
 
