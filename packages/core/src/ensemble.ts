@@ -679,18 +679,18 @@ export type DedupeResult = {
  * them per body string with FIFO eviction across reviews.
  */
 export const SIMILARITY_THRESHOLD = 0.25;
+/** Trigram threshold dedicated to off-diff note deduplication (`dedupeNotes`). */
+export const NOTE_SIMILARITY_THRESHOLD = 0.1;
 /** Direct trigram threshold for merging without title/identifier corroboration. */
-const BODY_AGREE_TRIGRAM_THRESHOLD = 0.35;
+const BODY_AGREE_TRIGRAM_THRESHOLD = 0.28;
 /** Content-token Jaccard threshold for merging paraphrased descriptions. */
 const BODY_AGREE_TOKEN_THRESHOLD = 0.35;
 /** Minimum trigram overlap required alongside content-token agreement. */
 const BODY_TOKEN_TRIGRAM_FLOOR = 0.15;
-/** Minimum content-token Jaccard required even when trigram overlap >= 0.35. */
-const BODY_TRIGRAM_TOKEN_FLOOR = 0.2;
+/** Minimum content-token Jaccard required even when trigram overlap meets BODY_AGREE_TRIGRAM_THRESHOLD. */
+const BODY_TRIGRAM_TOKEN_FLOOR = 0.25;
 /** Minimum body trigram overlap required to corroborate a title match. */
 const TITLE_MATCH_BODY_FLOOR = 0.1;
-/** Minimum content-token Jaccard for title-token agreement on nearby lines. */
-const TITLE_TOKEN_SIMILARITY_THRESHOLD = 0.5;
 
 const MAX_TRIGRAM_CACHE_ENTRIES = 2_000;
 const trigramCache = new Map<string, Set<string>>();
@@ -899,6 +899,7 @@ const PROSE_STOPWORDS = new Set([
 ]);
 
 function stemContentToken(word: string): string {
+  if (word.length > 6 && word.endsWith("ation")) return word.slice(0, -3);
   if (word.length > 5 && word.endsWith("ing")) return word.slice(0, -3);
   if (word.length > 5 && word.endsWith("tion")) return word.slice(0, -4);
   if (word.length > 4 && word.endsWith("ed")) return word.slice(0, -2);
@@ -1017,7 +1018,7 @@ function sharedCodeIdentifierCount(a: Finding, b: Finding): number {
  * lines apart also agree when they share a strong title match ({@link titlesMatch})
  * or at least 2 distinctive backticked code identifiers (>= 6 chars, keeping
  * dotted member expressions intact) backed by minimal body overlap
- * (`bodySimilarity >= 0.5 * SIMILARITY_THRESHOLD`).
+ * (`bodySimilarity >= 0.05`).
  * Beyond that window, findings up to 80 lines apart in the same function need
  * stronger body similarity, or a title or identifier match with body overlap.
  * Degenerate (one-liner) bodies fall back to position-only agreement within 3 lines.
@@ -1119,11 +1120,7 @@ function titlesMatch(a: Finding, b: Finding, bodySim: number): boolean {
     : isDegenerateBody(ta) || isDegenerateBody(tb)
       ? 0
       : bodySimilarity(ta, tb);
-  const titleTok = tokenSimilarity(ta, tb);
-  const tokenTitleMatch =
-    titleTok.shared >= 2 &&
-    titleTok.jaccard >= TITLE_TOKEN_SIMILARITY_THRESHOLD;
-  if (titleSim < DEDUPE_TITLE_SIMILARITY_THRESHOLD && !tokenTitleMatch) {
+  if (titleSim < DEDUPE_TITLE_SIMILARITY_THRESHOLD) {
     return false;
   }
   // Require body evidence for short/generic titles (e.g. "Missing validation")
@@ -1160,23 +1157,7 @@ export function findingsDedupeMatch(
   }
   if (titlesMatch(a, b, bodySim)) return true;
   const tight = Math.min(DEDUPE_TIGHT_PROXIMITY, proximity);
-  if (near <= tight) {
-    if (findingsAgree(a, b, tight)) return true;
-    // Cross-reviewer dedupe on the same or immediately adjacent line can also
-    // collapse concise rewordings that share multiple distinctive content
-    // tokens with meaningful containment even when trigrams are sparse.
-    if (near <= 1 && bodySim >= 0.14) {
-      const tok = tokenSimilarity(a.body, b.body);
-      if (
-        tok.shared >= 2 &&
-        tok.jaccard >= 0.2 &&
-        tok.minSize > 0 &&
-        tok.shared / tok.minSize >= 0.35
-      ) {
-        return true;
-      }
-    }
-  }
+  if (near <= tight && findingsAgree(a, b, tight)) return true;
   return false;
 }
 
@@ -1591,7 +1572,7 @@ export function dedupeNotes(noteLists: readonly (readonly Note[])[]): Note[] {
   for (const note of flat) {
     const kept = byPath.get(note.path) ?? [];
     const dup = kept.some(
-      (k) => bodySimilarity(k.body, note.body) >= SIMILARITY_THRESHOLD,
+      (k) => bodySimilarity(k.body, note.body) >= NOTE_SIMILARITY_THRESHOLD,
     );
     if (!dup) {
       kept.push(note);

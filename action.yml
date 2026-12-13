@@ -121,10 +121,10 @@ inputs:
     default: ""
 outputs:
   status:
-    description: "Review outcome a workflow can branch on: ok | quota | rate-limit | failed."
+    description: "Review outcome a workflow can branch on: ok | degraded | quota | rate-limit | failed."
     value: ${{ steps.loupe-run.outputs.status }}
   verdict:
-    description: "Review verdict: clean | nits | warnings | changes_requested | skipped | failed. Precedence: changes_requested > failed > skipped > warnings > nits > clean."
+    description: "Review verdict: clean | nits | warnings | changes_requested | skipped | degraded | failed. Precedence: changes_requested > failed > degraded > skipped > warnings > nits > clean."
     value: ${{ steps.loupe-run.outputs.verdict }}
   blockers:
     description: "Number of active blocker findings across reviewers (non-negative integer string)."

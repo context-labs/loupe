@@ -152,6 +152,31 @@ describe("statusForOutcomes", () => {
     expect(statusForOutcomes([ok("a"), ok("b")])).toBe("ok");
   });
 
+  it("is 'degraded' when every reviewer succeeded but coverage was degraded", () => {
+    const degradedOutcome: ReviewerOutcome = {
+      name: "a",
+      ok: true,
+      result: {
+        inlineCount: 0,
+        droppedCount: 0,
+        requestedChanges: false,
+        summary: "s",
+        inline: [],
+        overflow: [],
+        dropped: [],
+        diagnostics: {
+          verify: "failed",
+        } as unknown as ReviewResult["diagnostics"],
+        reviewedHeadSha: "a".repeat(40),
+      },
+    };
+    expect(statusForOutcomes([degradedOutcome, ok("b")])).toBe("degraded");
+    expect(
+      statusForOutcomes([degradedOutcome, fail("b", "429", "rate-limit")]),
+    ).toBe("rate-limit");
+    expect(statusForOutcomes([degradedOutcome], true)).toBe("failed");
+  });
+
   it("is 'quota' when a reviewer failed with kind 'quota'", () => {
     expect(
       statusForOutcomes([ok("a"), fail("b", "402 Payment Required", "quota")]),
@@ -392,5 +417,51 @@ describe("summarizeOutputs", () => {
         }),
       ]).blockers,
     ).toBe(1);
+  });
+
+  it("reports degraded verdict instead of clean when verification fails with zero findings", () => {
+    const outcome = ran("a", {
+      diagnostics: {
+        verify: "failed",
+      } as unknown as ReviewResult["diagnostics"],
+    });
+    expect(statusForOutcomes([outcome])).toBe("degraded");
+    expect(summarizeOutputs([outcome])).toEqual({
+      verdict: "degraded",
+      blockers: 0,
+      warnings: 0,
+      nits: 0,
+    });
+  });
+
+  it("reports degraded verdict while preserving warning counts and keeping blocker precedence", () => {
+    const degradedWithWarning = ran("a", {
+      inline: [fd("warning")],
+      diagnostics: {
+        verify: "failed",
+        degradedLegs: ["verify:openai/gpt-5.4"],
+      } as unknown as ReviewResult["diagnostics"],
+    });
+    expect(statusForOutcomes([degradedWithWarning])).toBe("degraded");
+    expect(summarizeOutputs([degradedWithWarning])).toEqual({
+      verdict: "degraded",
+      blockers: 0,
+      warnings: 1,
+      nits: 0,
+    });
+
+    const degradedWithBlocker = ran("a", {
+      inline: [fd("blocker")],
+      diagnostics: {
+        fallbackLegs: ["openai/gpt-5.4"],
+      } as unknown as ReviewResult["diagnostics"],
+    });
+    expect(statusForOutcomes([degradedWithBlocker])).toBe("degraded");
+    expect(summarizeOutputs([degradedWithBlocker])).toEqual({
+      verdict: "changes_requested",
+      blockers: 1,
+      warnings: 0,
+      nits: 0,
+    });
   });
 });
