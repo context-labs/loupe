@@ -50,6 +50,7 @@ export {
   clearGitNeutralizerCache,
   createPiScanCache,
   createPiTools,
+  isSensitivePath,
   PiScanCache,
   resolveJailedPath,
   resolveReadablePath,

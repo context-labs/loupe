@@ -1,14 +1,17 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { createReviewRunCache, type ProducedReview } from "@loupe/core";
 import type { Harness } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
+import type { Octokit } from "@octokit/rest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildLocalReviewerSpecs,
+  executeCliReview,
   formatLocalReviewText,
   parseCliEnsemble,
   parsePr,
@@ -316,5 +319,125 @@ describe("CLI helpers", () => {
     expect(settled[1]?.ok).toBe(true);
     expect(produce).toHaveBeenCalledTimes(1);
     expect(produce.mock.calls[0]?.[0]?.reviewerName).toBe("healthy");
+  });
+
+  it("blocks agentic loupe review from unrelated directories/repos before invoking the reviewer and allows matching checkouts or --no-agentic", async () => {
+    const tempDirs: string[] = [];
+    const makeRepo = (remoteUrl: string): { dir: string; headSha: string } => {
+      const dir = mkdtempSync(join(tmpdir(), "loupe-cli-review-repo-"));
+      tempDirs.push(dir);
+      execFileSync("git", ["init", "-q"], { cwd: dir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], {
+        cwd: dir,
+      });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+      writeFileSync(join(dir, "README.md"), "hello\n");
+      execFileSync("git", ["add", "README.md"], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+      execFileSync("git", ["remote", "add", "origin", remoteUrl], { cwd: dir });
+      const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: dir,
+        encoding: "utf8",
+      }).trim();
+      return { dir, headSha };
+    };
+
+    try {
+      const matching = makeRepo("https://github.com/acme/target-repo.git");
+      const unrelatedRepo = makeRepo("https://github.com/acme/other-repo.git");
+      const nonGitDir = mkdtempSync(join(tmpdir(), "loupe-cli-review-home-"));
+      tempDirs.push(nonGitDir);
+
+      const makeOctokit = (headSha: string) => {
+        const get = vi.fn(async () => ({
+          data: { head: { sha: headSha, ref: "feat/pr" } },
+        }));
+        return {
+          octokit: { pulls: { get } } as unknown as Octokit,
+          get,
+        };
+      };
+
+      // 1) Non-git directory (e.g. $HOME) fails closed before invoking run().
+      const runNonGit = vi.fn(async () => ({}) as never);
+      const api1 = makeOctokit(matching.headSha);
+      await expect(
+        executeCliReview({
+          octokit: api1.octokit,
+          owner: "acme",
+          repo: "target-repo",
+          pullNumber: 42,
+          workdir: nonGitDir,
+          entries: [{ agentic: true, run: runNonGit }],
+        }),
+      ).rejects.toThrow(/not a valid git checkout/);
+      expect(runNonGit).not.toHaveBeenCalled();
+
+      // 2) Unrelated repository fails closed before invoking run().
+      const runWrongRepo = vi.fn(async () => ({}) as never);
+      const api2 = makeOctokit(unrelatedRepo.headSha);
+      await expect(
+        executeCliReview({
+          octokit: api2.octokit,
+          owner: "acme",
+          repo: "target-repo",
+          pullNumber: 42,
+          workdir: unrelatedRepo.dir,
+          entries: [{ agentic: true, run: runWrongRepo }],
+        }),
+      ).rejects.toThrow(/do not match acme\/target-repo/);
+      expect(runWrongRepo).not.toHaveBeenCalled();
+
+      // 3) Matching repository at wrong HEAD fails closed before invoking run().
+      const runWrongSha = vi.fn(async () => ({}) as never);
+      const api3 = makeOctokit("0".repeat(40));
+      await expect(
+        executeCliReview({
+          octokit: api3.octokit,
+          owner: "acme",
+          repo: "target-repo",
+          pullNumber: 42,
+          workdir: matching.dir,
+          entries: [{ agentic: true, run: runWrongSha }],
+        }),
+      ).rejects.toThrow(/does not match PR head/);
+      expect(runWrongSha).not.toHaveBeenCalled();
+
+      // 4) Matching repository and PR head SHA runs with checkoutValid: true.
+      const runMatching = vi.fn(async () => ({}) as never);
+      const api4 = makeOctokit(matching.headSha);
+      await executeCliReview({
+        octokit: api4.octokit,
+        owner: "acme",
+        repo: "target-repo",
+        pullNumber: 42,
+        workdir: matching.dir,
+        entries: [{ agentic: true, run: runMatching }],
+      });
+      expect(api4.get).toHaveBeenCalledWith({
+        owner: "acme",
+        repo: "target-repo",
+        pull_number: 42,
+      });
+      expect(runMatching).toHaveBeenCalledWith(true, matching.headSha);
+
+      // 5) Non-agentic (--no-agentic) review from an unrelated dir passes checkoutValid: false.
+      const runDiffOnly = vi.fn(async () => ({}) as never);
+      const api5 = makeOctokit(matching.headSha);
+      await executeCliReview({
+        octokit: api5.octokit,
+        owner: "acme",
+        repo: "target-repo",
+        pullNumber: 42,
+        workdir: nonGitDir,
+        entries: [{ agentic: false, run: runDiffOnly }],
+      });
+      expect(api5.get).not.toHaveBeenCalled();
+      expect(runDiffOnly).toHaveBeenCalledWith(false, undefined);
+    } finally {
+      for (const dir of tempDirs) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 });

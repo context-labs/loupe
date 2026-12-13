@@ -1111,6 +1111,13 @@ export type CommonReviewRequest = {
    * base-branch files.
    */
   readonly checkoutValid?: boolean;
+  /**
+   * Optional commit SHA that the caller verified `workdir` against. When set
+   * and `pull.headSha` differs (for example, the PR advanced between CLI
+   * preflight and `fetchPullContext`), `checkoutValid` is treated as `false`
+   * so local tools never read a stale checkout.
+   */
+  readonly verifiedHeadSha?: string;
   /** Secrets to inject into the harness subprocess (e.g. ANTHROPIC_API_KEY). */
   readonly harnessEnv: Record<string, string>;
   /** whip provider/model catalog to materialize into a throwaway WHIP_HOME. */
@@ -2208,7 +2215,9 @@ export async function produceReview(
           deltaKey,
           () =>
             changedFilesBetween(octokit, req.ref, lastSha, pull.headSha, {
-              workdir: req.workdir,
+              ...(isCheckoutValidForHead(req, pull.headSha)
+                ? { workdir: req.workdir }
+                : {}),
               token: req.gitToken,
               logger,
             }),
@@ -2395,6 +2404,17 @@ export async function runReplayEval(
   });
 }
 
+function isCheckoutValidForHead(
+  req: Pick<CommonReviewRequest, "checkoutValid" | "verifiedHeadSha">,
+  headSha: string,
+): boolean {
+  if (req.checkoutValid === false) return false;
+  if (req.verifiedHeadSha !== undefined && req.verifiedHeadSha !== headSha) {
+    return false;
+  }
+  return true;
+}
+
 async function produceReviewCore(input: {
   readonly req: CommonReviewRequest;
   readonly pull: PullContext;
@@ -2467,8 +2487,10 @@ async function produceReviewCore(input: {
   const focus = new Set(rawFiles.map((f) => f.path));
 
   // Agentic (explore the checkout with tools) is the default; a reviewer opts
-  // out with agentic: false to run one-shot from the diff alone.
-  const agentic = req.agentic ?? true;
+  // out with agentic: false to run one-shot from the diff alone. When there is
+  // no valid checkout on disk, force headless mode in an isolated empty temp
+  // directory so agentic tools can never read an unrelated local directory.
+  const requestedAgentic = req.agentic ?? true;
   const profile = req.profile ?? "chill";
 
   // Per-glob instructions that apply to at least one file being reassessed.
@@ -2479,7 +2501,20 @@ async function produceReviewCore(input: {
     })
     .map((pi) => `(${pi.glob}) ${pi.instruction}`);
 
-  const checkoutValid = req.checkoutValid !== false;
+  const checkoutValid = isCheckoutValidForHead(req, pull.headSha);
+  if (
+    req.checkoutValid !== false &&
+    req.verifiedHeadSha !== undefined &&
+    req.verifiedHeadSha !== pull.headSha
+  ) {
+    logger.warn(
+      "PR head moved after checkout verification; isolating review without local checkout",
+      {
+        verifiedHeadSha: req.verifiedHeadSha.slice(0, 12),
+        headSha: pull.headSha.slice(0, 12),
+      },
+    );
+  }
   const skills = checkoutValid
     ? loadSkills(req.workdir, req.skills, logger)
     : [];
@@ -2488,65 +2523,72 @@ async function produceReviewCore(input: {
   }
 
   // The harness runs where the repo is checked out. Scope to the subdir only if
-  // it actually exists on disk and matches the PR head; fall back to the workdir
-  // (or cwd) so a run without a local checkout (where the whole diff is in the
-  // prompt) still spawns.
-  const scoped = subdir ? resolveWithin(req.workdir, subdir) : req.workdir;
+  // it actually exists on disk and matches the PR head; otherwise isolate the
+  // harness inside a fresh empty temp directory so it never sees req.workdir or
+  // process.cwd().
+  const scoped =
+    checkoutValid && subdir ? resolveWithin(req.workdir, subdir) : req.workdir;
   const hasCheckout = checkoutValid && existsSync(scoped);
-  const harnessCwd = hasCheckout
-    ? scoped
-    : existsSync(req.workdir)
-      ? req.workdir
-      : process.cwd();
+  const agentic = requestedAgentic && hasCheckout;
+  const isolatedCwd = hasCheckout
+    ? undefined
+    : mkdtempSync(join(tmpdir(), "loupe-no-checkout-"));
+  const harnessCwd = isolatedCwd ?? scoped;
+  let diffLease: ReturnType<typeof acquireDiffFile> | undefined;
+  let diffPath: string | undefined;
 
-  const scopedFiles = hasCheckout
-    ? synthesizeMissingPatches(rawScopedFiles, {
-        workdir: req.workdir,
-        baseSha: pull.baseSha,
-        headSha: pull.headSha,
-        logger,
-      })
-    : rawScopedFiles;
-  const files =
-    scopedFiles === rawScopedFiles
-      ? rawFiles
-      : (() => {
-          const byPath = new Map(scopedFiles.map((f) => [f.path, f] as const));
-          return rawFiles.map((f) => byPath.get(f.path) ?? f);
-        })();
-
-  if (agentic && !hasCheckout) {
-    logger.warn(
-      "Agentic review has no matching checkout on disk; the agent can't inspect real files. Pass --workdir pointing at a checkout, or set agentic: false.",
-      { scoped, fallbackCwd: harnessCwd },
-    );
-  }
-
-  // Agentic reviews with a real checkout get a changed-file TREE of every
-  // in-scope PR file plus a diff file holding all their patches, and a focus
-  // list when only some are being reassessed. Headless reviews (and agentic
-  // with no checkout) inline only the files under review.
-  const treeMode = agentic && hasCheckout;
-  const hasShell = req.harness.capabilities?.shell !== false;
-  const hasSubagents = req.harness.capabilities?.subagents !== false;
-  const everystateAvailable = hasCheckout && hasShell && hasEverystate();
-  const promptOpts = {
-    guidance: req.guidance,
-    reasoning: req.reasoning,
-    profile,
-    skills,
-    procedure: req.procedure,
-    conventions: conventions.text,
-    subagents: hasSubagents,
-    everystateAvailable,
-  };
-  const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
-  const scanCache = immutableSnapshot ? req.runCache?.piScanCache : undefined;
-  let diffLease = treeMode
-    ? acquireDiffFile(scopedFiles, logger, req.runCache)
-    : undefined;
-  let diffPath = diffLease?.path;
   try {
+    const scopedFiles = hasCheckout
+      ? synthesizeMissingPatches(rawScopedFiles, {
+          workdir: req.workdir,
+          baseSha: pull.baseSha,
+          headSha: pull.headSha,
+          logger,
+        })
+      : rawScopedFiles;
+    const files =
+      scopedFiles === rawScopedFiles
+        ? rawFiles
+        : (() => {
+            const byPath = new Map(
+              scopedFiles.map((f) => [f.path, f] as const),
+            );
+            return rawFiles.map((f) => byPath.get(f.path) ?? f);
+          })();
+
+    if (requestedAgentic && !hasCheckout) {
+      logger.warn(
+        checkoutValid
+          ? "Agentic review has no matching checkout on disk; forcing headless review in an isolated directory. Pass --workdir pointing at a checkout, or set agentic: false."
+          : "Agentic review disabled because checkout is invalid; forcing headless review in an isolated directory.",
+        { scoped, fallbackCwd: harnessCwd },
+      );
+    }
+
+    // Agentic reviews with a real checkout get a changed-file TREE of every
+    // in-scope PR file plus a diff file holding all their patches, and a focus
+    // list when only some are being reassessed. Headless reviews (and runs
+    // without a valid checkout) inline only the files under review.
+    const treeMode = agentic && hasCheckout;
+    const hasShell = req.harness.capabilities?.shell !== false;
+    const hasSubagents = req.harness.capabilities?.subagents !== false;
+    const everystateAvailable = hasCheckout && hasShell && hasEverystate();
+    const promptOpts = {
+      guidance: req.guidance,
+      reasoning: req.reasoning,
+      profile,
+      skills,
+      procedure: req.procedure,
+      conventions: conventions.text,
+      subagents: hasSubagents,
+      everystateAvailable,
+    };
+    const systemPrompt = buildSystemPrompt({ ...promptOpts, agentic });
+    const scanCache = immutableSnapshot ? req.runCache?.piScanCache : undefined;
+    diffLease = treeMode
+      ? acquireDiffFile(scopedFiles, logger, req.runCache)
+      : undefined;
+    diffPath = diffLease?.path;
     const scopedCwdPaths = scopedFiles.map((f) => f.path.slice(prefix.length));
     const scopeCacheKey = `${harnessCwd}\0${prefix}\0${scopedCwdPaths.join("\0")}`;
     // Delta runs put the newly changed files first so call-site caps
@@ -4133,6 +4175,13 @@ async function produceReviewCore(input: {
     return produced;
   } finally {
     diffLease?.release();
+    if (isolatedCwd) {
+      try {
+        rmSync(isolatedCwd, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of isolated temp directory.
+      }
+    }
   }
 }
 
