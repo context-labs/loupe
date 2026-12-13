@@ -495,7 +495,7 @@ const GIT_ENV_SAFELIST = [
   "GIT_SSL_CAINFO",
 ] as const;
 
-function minimalGitEnv(token?: string): Record<string, string> {
+export function minimalGitEnv(token?: string): Record<string, string> {
   const base: Record<string, string> = {
     ...safelistEnv(GIT_ENV_SAFELIST),
     GIT_TERMINAL_PROMPT: "0",
@@ -601,7 +601,7 @@ export function changedFilesBetweenViaGit(
     ["diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", base, head],
     {
       cwd,
-      env: minimalGitEnv(),
+      env: minimalGitEnv(token),
       encoding: "utf8",
       timeout: GIT_COMPARE_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
@@ -653,10 +653,43 @@ export function parseChangedLinesFromDiff(
 }
 
 /**
+ * Parse a single file's unified diff patch (such as GitHub's `-U3` compare
+ * patch) into touched RIGHT-side line numbers. Walks `+`, `-`, and context
+ * lines inside each `@@` hunk so unchanged context lines are never marked
+ * touched, while pure deletions anchor at the current RIGHT-side line.
+ */
+export function parseChangedLinesFromPatch(patch: string): Set<number> {
+  const touched = new Set<number>();
+  let rightLine = 0;
+  let inHunk = false;
+  for (const raw of patch.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      rightLine = Number(hunk[1]);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("+")) {
+      if (rightLine > 0) touched.add(rightLine);
+      rightLine += 1;
+    } else if (line.startsWith("-")) {
+      if (rightLine > 0) touched.add(rightLine);
+    } else if (line.startsWith(" ")) {
+      rightLine += 1;
+    }
+  }
+  return touched;
+}
+
+/**
  * Compute per-file touched RIGHT-side line numbers between `base` and `head`
  * via local git (`git diff --no-ext-diff -U0 --no-renames`). Attempts a shallow
- * fetch for missing commits when full SHAs are given. Returns `undefined` when
- * `cwd` is not a git repo or either commit is unavailable.
+ * fetch for missing commits when full SHAs are given and passes ephemeral token
+ * auth to `git diff` so partial clones (`--filter=blob:none`) with
+ * `persist-credentials: false` can lazily fetch promisor blobs. Returns
+ * `undefined` when `cwd` is not a git repo or either commit is unavailable.
  */
 export function changedLinesBetweenViaGit(
   cwd: string,
@@ -683,7 +716,7 @@ export function changedLinesBetweenViaGit(
     ["diff", "--no-ext-diff", "-U0", "--no-renames", base, head],
     {
       cwd,
-      env: minimalGitEnv(),
+      env: minimalGitEnv(opts?.token),
       encoding: "utf8",
       timeout: GIT_COMPARE_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
@@ -691,6 +724,56 @@ export function changedLinesBetweenViaGit(
   );
   if (diff.status !== 0 || diff.error) return undefined;
   return parseChangedLinesFromDiff(diff.stdout);
+}
+
+/**
+ * Fallback for `changedLinesBetweenViaGit` when local git diff is unavailable
+ * (for example, headless reviews without a checkout or a local promisor fetch
+ * error): fetches per-file unified patches from GitHub's `repos.compareCommits`
+ * endpoint and extracts touched RIGHT-side line numbers. Fails open (`undefined`)
+ * on missing compare support or API errors so it never fails a review run.
+ */
+export async function changedLinesBetweenViaApi(
+  octokit: Octokit,
+  ref: PullRef,
+  base: string,
+  head: string,
+  logger?: Logger,
+): Promise<Map<string, Set<number>> | undefined> {
+  if (!GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) return undefined;
+  if (typeof octokit.repos?.compareCommits !== "function") return undefined;
+  try {
+    const { data } = await octokit.repos.compareCommits({
+      owner: ref.owner,
+      repo: ref.repo,
+      base,
+      head,
+    });
+    const result = new Map<string, Set<number>>();
+    const files = data.files ?? [];
+    for (const file of files) {
+      if (file.status === "removed" || !file.patch) continue;
+      const lines = parseChangedLinesFromPatch(file.patch);
+      if (lines.size > 0) result.set(file.filename, lines);
+    }
+    logger?.info("Computed incremental touched lines via GitHub compare API", {
+      base: base.slice(0, 7),
+      head: head.slice(0, 7),
+      files: result.size,
+      ...(files.length >= COMPARE_FILE_CAP ? { truncated: true } : {}),
+    });
+    return result;
+  } catch (err) {
+    logger?.warn(
+      "Failed to compute incremental touched lines via GitHub compare API",
+      {
+        base: base.slice(0, 7),
+        head: head.slice(0, 7),
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return undefined;
+  }
 }
 
 /** True when `line` is within `radius` lines of any line in `touchedLines`. */
@@ -6777,7 +6860,7 @@ export async function postReview(
     if (fp) fingerprints.set(f, fp);
   }
 
-  const touchedLinesByPath =
+  let touchedLinesByPath =
     opts.touchedLinesByPath ??
     (opts.workdir && opts.priorSha && opts.priorSha !== opts.headSha
       ? changedLinesBetweenViaGit(opts.workdir, opts.priorSha, opts.headSha, {
@@ -6785,6 +6868,21 @@ export async function postReview(
           pullNumber: ref.pull_number,
         })
       : undefined);
+  if (
+    touchedLinesByPath === undefined &&
+    policy === "resolve" &&
+    prior.threads.length > 0 &&
+    opts.priorSha &&
+    opts.priorSha !== opts.headSha
+  ) {
+    touchedLinesByPath = await changedLinesBetweenViaApi(
+      octokit,
+      ref,
+      opts.priorSha,
+      opts.headSha,
+      logger,
+    );
+  }
 
   const reconciliation =
     policy === "resolve"

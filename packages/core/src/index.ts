@@ -42,6 +42,7 @@ import {
   isDegraded,
   isSemanticallyMatchingFinding,
   listResolvedLoupeFindings,
+  minimalGitEnv,
   normalizeFindingBody,
   parseSummaryRow,
   postReview,
@@ -737,11 +738,12 @@ function runGitDiffSync(
   args: readonly string[],
   cwd: string,
   maxBuffer = GIT_DIFF_MAX_BUFFER,
+  token?: string,
 ): string | undefined {
   try {
     return execFileSync("git", args, {
       cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: minimalGitEnv(token),
       encoding: "utf8",
       maxBuffer,
       timeout: GIT_DIFF_TIMEOUT_MS,
@@ -824,6 +826,7 @@ export type SynthesizeMissingPatchesOptions = {
   readonly workdir: string;
   readonly baseSha?: string;
   readonly headSha: string;
+  readonly token?: string;
   readonly maxPatchChars?: number;
   readonly logger?: Logger;
   /** Optional injectable git runner for unit testing. */
@@ -849,7 +852,7 @@ export function synthesizeMissingPatches(
   }
   const runGit =
     opts.runGit ??
-    ((args, cwd) => runGitDiffSync(args, cwd, GIT_DIFF_MAX_BUFFER));
+    ((args, cwd) => runGitDiffSync(args, cwd, GIT_DIFF_MAX_BUFFER, opts.token));
   const baseRef = resolveLocalBaseSha(
     opts.workdir,
     opts.baseSha,
@@ -944,6 +947,7 @@ function computeIncrementalDeltaDiff(
     ],
     workdir,
     GIT_DIFF_MAX_BUFFER,
+    opts?.token,
   );
   if (!raw || raw.includes("\0") || !raw.trim()) return undefined;
   return raw;
@@ -2810,6 +2814,7 @@ async function produceReviewCore(input: {
           workdir: req.workdir,
           baseSha: pull.baseSha,
           headSha: pull.headSha,
+          ...(gitToken ? { token: gitToken } : {}),
           logger,
         })
       : rawScopedFiles;
