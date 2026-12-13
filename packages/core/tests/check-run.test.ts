@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   aggregateReviewOutcomes,
+  applyCarriedSummaryCounts,
   buildCheckRunOutput,
   CHECK_RUN_EXTERNAL_ID,
   checkRunConclusion,
@@ -13,6 +14,7 @@ import {
   type CheckRunReviewerOutcome,
   type CheckRunReviewerResult,
 } from "../src/check-run";
+import { encodeSummaryRow } from "../src/github";
 import type { Finding } from "../src/types";
 
 const HEAD = "a".repeat(40);
@@ -488,5 +490,200 @@ describe("publishReviewCheckRun", () => {
         conclusion: "neutral",
       }),
     );
+  });
+
+  it("disables Octokit retries on check run writes", async () => {
+    const create = vi.fn(async () => ({ data: { id: 3 } }));
+    await publishReviewCheckRun(asOctokit({ create }), ref, [ok("a")], {
+      logger: makeLogger() as unknown as Logger,
+    });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ request: { retries: 0 } }),
+    );
+  });
+
+  const ownRun = (extra: Record<string, unknown> = {}) => ({
+    id: 7,
+    external_id: CHECK_RUN_EXTERNAL_ID,
+    output: { annotations_count: 0 },
+    ...extra,
+  });
+
+  it("never creates a duplicate after an ambiguous 500/network update failure", async () => {
+    for (const err of [httpError(500), new Error("socket hang up")]) {
+      const logger = makeLogger();
+      const listForRef = vi.fn(async () => ({
+        data: { check_runs: [ownRun()] },
+      }));
+      const update = vi.fn(async () => {
+        throw err;
+      });
+      const create = vi.fn(async () => ({ data: { id: 8 } }));
+      const res = await publishReviewCheckRun(
+        asOctokit({ listForRef, update, create }),
+        ref,
+        [ok("a")],
+        { logger: logger as unknown as Logger },
+      );
+      expect(create).not.toHaveBeenCalled();
+      expect(listForRef).toHaveBeenCalledTimes(2);
+      expect(res).toMatchObject({
+        published: false,
+        skippedReason: "api-error",
+      });
+    }
+  });
+
+  it("confirms an ambiguous update that actually landed", async () => {
+    const listForRef = vi
+      .fn()
+      .mockResolvedValueOnce({ data: { check_runs: [ownRun()] } })
+      .mockResolvedValueOnce({
+        data: {
+          check_runs: [
+            ownRun({
+              status: "completed",
+              conclusion: "success",
+              output: { annotations_count: 0, title: "No issues" },
+            }),
+          ],
+        },
+      });
+    const update = vi.fn(async () => {
+      throw httpError(502);
+    });
+    const create = vi.fn(async () => ({ data: { id: 8 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ listForRef, update, create }),
+      ref,
+      [ok("a")],
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(create).not.toHaveBeenCalled();
+    expect(res).toMatchObject({
+      published: true,
+      mode: "updated",
+      checkRunId: 7,
+    });
+  });
+
+  it("falls back to create on definitive 404 (not owned) update rejections", async () => {
+    const listForRef = vi.fn(async () => ({
+      data: { check_runs: [ownRun()] },
+    }));
+    const update = vi.fn(async () => {
+      throw httpError(404);
+    });
+    const create = vi.fn(async () => ({ data: { id: 8 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ listForRef, update, create }),
+      ref,
+      [ok("a")],
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(res).toMatchObject({ published: true, mode: "created" });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips when the final head check finds the head moved or the PR closed", async () => {
+    const create = vi.fn(async () => ({ data: { id: 9 } }));
+    const moved = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [ok("a")],
+      {
+        logger: makeLogger() as unknown as Logger,
+        checkHead: async () => ({ publishable: false, reason: "head-moved" }),
+      },
+    );
+    const closed = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [ok("a")],
+      {
+        logger: makeLogger() as unknown as Logger,
+        checkHead: async () => ({ publishable: false, reason: "merged" }),
+      },
+    );
+    expect(moved).toEqual({ published: false, skippedReason: "head-moved" });
+    expect(closed).toEqual({ published: false, skippedReason: "pr-not-open" });
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe("carried and partially published counts", () => {
+  it("raises a clean delta run to action_required from a carried summary blocker", () => {
+    const body = [
+      "<!-- loupe:section:code:start -->",
+      `### code\n\n${encodeSummaryRow({ verdict: "✅ No issues", scope: "delta", blockers: 0, unanchoredBlockers: 1 })}`,
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:section:other:start -->",
+      `### other\n\n${encodeSummaryRow({ verdict: "🔴 3", scope: "x", blockers: 3 })}`,
+      "<!-- loupe:section:other:end -->",
+    ].join("\n");
+    const outcomes = applyCarriedSummaryCounts([ok("code")], body);
+    expect(outcomes[0]).toMatchObject({
+      carried: { blockers: 1, warnings: 0, nits: 0 },
+    });
+    const agg = aggregateReviewOutcomes(outcomes);
+    // `other` is outside this run's reviewers and is not counted.
+    expect(agg.blockers).toBe(1);
+    expect(checkRunConclusion(agg)).toBe("action_required");
+    // Without the merged summary the same run reads clean (the bug).
+    expect(checkRunConclusion(aggregateReviewOutcomes([ok("code")]))).toBe(
+      "success",
+    );
+  });
+
+  it("leaves outcomes untouched when the summary shows nothing extra", () => {
+    const o = ok("code", { inline: [f("a.ts", 1, "blocker", "b")] });
+    const body = `<!-- loupe:section:code:start -->\n${encodeSummaryRow({ verdict: "🔴 1", scope: "x", blockers: 1 })}\n<!-- loupe:section:code:end -->`;
+    expect(applyCarriedSummaryCounts([o], body)[0]).toBe(o);
+  });
+
+  it("keeps a failed reviewer's already-published REQUEST_CHANGES", () => {
+    const partial: CheckRunReviewerOutcome = {
+      name: "code",
+      ok: false,
+      error: "422 bisection failed",
+      published: {
+        requestedChanges: true,
+        inline: [f("a.ts", 3, "blocker", "accepted before failure")],
+      },
+    };
+    const agg = aggregateReviewOutcomes([partial]);
+    expect(agg).toMatchObject({
+      blockers: 1,
+      failed: 1,
+      requestedChanges: true,
+    });
+    expect(checkRunConclusion(agg)).toBe("action_required");
+    const { annotations } = collectCheckRunAnnotations([partial]);
+    expect(annotations.map((a) => a.path)).toEqual(["a.ts"]);
+  });
+
+  it("counts an in-place upgrade's REQUEST_CHANGES once, not twice", () => {
+    const owner = ok("owner", {
+      requestedChanges: true,
+      inline: [f("a.ts", 1, "blocker", "upgraded in place")],
+    });
+    const upgrader = ok("upgrader", {
+      requestedChanges: true,
+      requestedChangesBacksUpgrade: true,
+    });
+    expect(aggregateReviewOutcomes([owner, upgrader]).blockers).toBe(1);
+  });
+
+  it("keeps annotation paths exactly and rejects control characters", () => {
+    const { annotations } = collectCheckRunAnnotations([
+      ok("a", {
+        inline: [
+          f(" padded.ts ", 1, "nit", "legal file name with spaces"),
+          f("bad\npath.ts", 1, "nit", "control char"),
+          f("bad\u007fpath.ts", 1, "nit", "DEL"),
+        ],
+      }),
+    ]);
+    expect(annotations.map((a) => a.path)).toEqual([" padded.ts "]);
   });
 });

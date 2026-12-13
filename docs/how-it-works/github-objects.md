@@ -66,12 +66,23 @@ A 422 on the annotations retries once without them.
 
 Skipped entirely (never annotates a stale or closed head): the PR closed or
 merged before the summary, any reviewer withheld its findings
-(`merged` / `closed` / `head-moved`), or reviewers reviewed different heads.
-A run where no reviewer published a head uses the prefetched PR head.
+(`merged` / `closed` / `head-moved`), reviewers reviewed different heads,
+or a final `checkPublishable` re-read right before the write finds the PR
+closed or its head moved (this also covers title-skip runs). A run where no
+reviewer published a head uses the prefetched PR head.
+
+Counts also include blockers the merged combined summary still carries for this
+run's reviewers (for example a prior unanchored blocker preserved across a
+delta run) and whatever a failed reviewer confirmed before its publish threw
+(accepted comments and a submitted `REQUEST_CHANGES`). An in-place severity
+upgrade of a peer's finding counts once.
 
 Upsert: GitHub appends annotations on `checks.update`, so loupe only updates
 an existing loupe-owned run (matched by `external_id`) when it has no
-annotations; otherwise, or when the update is refused, it creates a new run.
+annotations; otherwise, or when the update is definitively refused
+(403/404/422), it creates a new run. Check run writes disable Octokit retries,
+and an ambiguous update failure (5xx or network) re-reads the run instead of
+creating, so a lost response never duplicates the run or its annotations.
 The newest run per name is what the PR checks list and branch protection use.
 
 ## Review verdict

@@ -38,6 +38,25 @@ export type CheckRunReviewerResult = {
   readonly reviewedHeadSha?: string;
   readonly skipped?: { readonly reason: SkipReason };
   readonly titleSkipped?: boolean;
+  /**
+   * True when `requestedChanges` was set only to back an in-place upgrade of
+   * another reviewer's already-counted finding, so it adds no blocker of its own.
+   */
+  readonly requestedChangesBacksUpgrade?: boolean;
+};
+
+/** Per-reviewer counts the merged combined summary still carries (e.g. prior unanchored blockers). */
+export type CarriedReviewCounts = {
+  readonly blockers: number;
+  readonly warnings: number;
+  readonly nits: number;
+};
+
+/** What a reviewer confirmed on GitHub before its publication threw (e.g. 422 bisection). */
+export type PublishedBeforeFailure = {
+  readonly requestedChanges: boolean;
+  readonly inline: readonly Finding[];
+  readonly demotedBy422?: readonly Finding[];
 };
 
 export type CheckRunReviewerOutcome =
@@ -45,8 +64,15 @@ export type CheckRunReviewerOutcome =
       readonly name: string;
       readonly ok: true;
       readonly result: CheckRunReviewerResult;
+      readonly carried?: CarriedReviewCounts;
     }
-  | { readonly name: string; readonly ok: false; readonly error?: string };
+  | {
+      readonly name: string;
+      readonly ok: false;
+      readonly error?: string;
+      readonly published?: PublishedBeforeFailure;
+      readonly carried?: CarriedReviewCounts;
+    };
 
 /** Run-wide aggregate of reviewer outcomes, shared by the check run and action outputs. */
 export type ReviewAggregate = {
@@ -67,11 +93,22 @@ export type ReviewAggregate = {
   readonly reviewedHeadShas: readonly string[];
 };
 
-const findingsOf = (r: CheckRunReviewerResult): readonly Finding[] => [
-  ...(r.inline ?? []),
-  ...(r.overflow ?? []),
-  ...(r.demotedBy422 ?? []),
-];
+/** Findings that reached the PR: published results, or what a failed reviewer confirmed. */
+function findingsOf(o: CheckRunReviewerOutcome): readonly Finding[] {
+  if (!o.ok) {
+    return [
+      ...(o.published?.inline ?? []),
+      ...(o.published?.demotedBy422 ?? []),
+    ];
+  }
+  const r = o.result;
+  if (r.skipped !== undefined) return [];
+  return [
+    ...(r.inline ?? []),
+    ...(r.overflow ?? []),
+    ...(r.demotedBy422 ?? []),
+  ];
+}
 
 /**
  * Aggregate per-reviewer outcomes into run-wide counts. `inline`, `overflow`,
@@ -79,8 +116,12 @@ const findingsOf = (r: CheckRunReviewerResult): readonly Finding[] => [
  * finding is removed from `inline`), so summing them never double-counts. A
  * blocker signalled only via `requestedChanges` or the reviewer's summary row
  * (e.g. carried unanchored blockers on a delta run) counts as at least one, the
- * same rule the combined summary uses. Withheld (stale) results are excluded:
- * nothing from them reached the PR.
+ * same rule the combined summary uses, unless it only backs an in-place upgrade
+ * of another reviewer's already-counted blocker. `carried` counts from the
+ * merged combined summary (prior blockers preserved across a delta run) raise
+ * each reviewer's counts to at least what the PR summary shows. A failed
+ * reviewer still contributes what it confirmed on GitHub before failing.
+ * Withheld (stale) results are excluded: nothing from them reached the PR.
  */
 export function aggregateReviewOutcomes(
   outcomes: readonly CheckRunReviewerOutcome[],
@@ -95,8 +136,24 @@ export function aggregateReviewOutcomes(
   let stale = 0;
   const shas = new Set<string>();
   for (const o of outcomes) {
+    const carried = o.carried;
     if (!o.ok) {
       failed++;
+      const p = o.published;
+      const c = countSeverities(
+        p?.inline ?? [],
+        { concerns: [] },
+        [],
+        p?.demotedBy422 ?? [],
+      );
+      blockers += Math.max(
+        c.blockers,
+        p?.requestedChanges ? 1 : 0,
+        carried?.blockers ?? 0,
+      );
+      warnings += Math.max(c.warnings, carried?.warnings ?? 0);
+      nits += Math.max(c.nits, carried?.nits ?? 0);
+      if (p?.requestedChanges) requestedChanges = true;
       continue;
     }
     const r = o.result;
@@ -113,15 +170,18 @@ export function aggregateReviewOutcomes(
     const row = r.summaryBody ? parseSummaryRow(r.summaryBody) : undefined;
     const reviewerBlockers = Math.max(
       counts.blockers,
-      r.requestedChanges ? 1 : 0,
+      r.requestedChanges && !r.requestedChangesBacksUpgrade ? 1 : 0,
       row?.blockers ?? 0,
       row?.unanchoredBlockers ?? 0,
+      carried?.blockers ?? 0,
     );
+    const reviewerWarnings = Math.max(counts.warnings, carried?.warnings ?? 0);
+    const reviewerNits = Math.max(counts.nits, carried?.nits ?? 0);
     blockers += reviewerBlockers;
-    warnings += counts.warnings;
-    nits += counts.nits;
+    warnings += reviewerWarnings;
+    nits += reviewerNits;
     if (r.requestedChanges) requestedChanges = true;
-    const hasFindings = reviewerBlockers + counts.warnings + counts.nits > 0;
+    const hasFindings = reviewerBlockers + reviewerWarnings + reviewerNits > 0;
     if (r.reviewedHeadSha && !r.titleSkipped) {
       ran++;
       shas.add(r.reviewedHeadSha);
@@ -142,6 +202,57 @@ export function aggregateReviewOutcomes(
     stale,
     reviewedHeadShas: [...shas].sort(),
   };
+}
+
+const SECTION_RE =
+  /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g;
+
+/**
+ * Per-reviewer counts recorded in a merged combined summary body (after prior
+ * sections and carried unanchored blockers were restored), keyed by reviewer.
+ */
+export function carriedCountsFromCombinedSummary(
+  body: string,
+): Map<string, CarriedReviewCounts> {
+  const out = new Map<string, CarriedReviewCounts>();
+  for (const [, reviewer, content] of body.matchAll(SECTION_RE)) {
+    if (!reviewer || content === undefined) continue;
+    const row = parseSummaryRow(content);
+    if (!row || row.skipped || row.running) continue;
+    out.set(reviewer, {
+      blockers: Math.max(row.blockers ?? 0, row.unanchoredBlockers ?? 0),
+      warnings: row.warnings ?? 0,
+      nits: row.nits ?? 0,
+    });
+  }
+  return out;
+}
+
+/**
+ * Attach `carried` counts from the merged combined summary to this run's
+ * outcomes, only where the summary shows more than the outcome itself (so a
+ * clean delta run with a preserved prior blocker still reports it). Reviewers
+ * absent from `outcomes` (e.g. outside a `--reviewer` filter) are ignored.
+ */
+export function applyCarriedSummaryCounts<T extends CheckRunReviewerOutcome>(
+  outcomes: readonly T[],
+  combinedSummaryBody: string | undefined,
+): T[] {
+  if (!combinedSummaryBody) return [...outcomes];
+  const rows = carriedCountsFromCombinedSummary(combinedSummaryBody);
+  return outcomes.map((o) => {
+    const carried = rows.get(o.name);
+    if (!carried || (o.ok && o.result.skipped !== undefined)) return o;
+    const own = aggregateReviewOutcomes([o]);
+    if (
+      carried.blockers <= own.blockers &&
+      carried.warnings <= own.warnings &&
+      carried.nits <= own.nits
+    ) {
+      return o;
+    }
+    return { ...o, carried };
+  });
 }
 
 export type CheckRunConclusion = "action_required" | "neutral" | "success";
@@ -184,6 +295,16 @@ function truncate(text: string, max: number): string {
 const normalize = (s: string): string =>
   s.toLowerCase().replace(/\s+/g, " ").trim();
 
+/** Keep the exact repository path; reject only blank or control-character paths. */
+function isValidAnnotationPath(path: unknown): path is string {
+  if (typeof path !== "string" || path.trim() === "") return false;
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
 function firstLine(text: string): string {
   return (text.split("\n").find((l) => l.trim() !== "") ?? "").trim();
 }
@@ -198,10 +319,7 @@ function firstLine(text: string): string {
 export function collectCheckRunAnnotations(
   outcomes: readonly CheckRunReviewerOutcome[],
 ): { readonly annotations: CheckRunAnnotation[]; readonly total: number } {
-  const published = outcomes.filter(
-    (o): o is Extract<CheckRunReviewerOutcome, { ok: true }> =>
-      o.ok && o.result.skipped === undefined,
-  );
+  const published = outcomes.filter((o) => findingsOf(o).length > 0);
   const prefixReviewer = published.length > 1;
   const seen = new Set<string>();
   const candidates: {
@@ -210,9 +328,9 @@ export function collectCheckRunAnnotations(
     readonly reviewer: number;
   }[] = [];
   published.forEach((o, reviewer) => {
-    for (const f of findingsOf(o.result)) {
-      const path = typeof f.path === "string" ? f.path.trim() : "";
-      if (!path || path.includes("\0")) continue;
+    for (const f of findingsOf(o)) {
+      const path: unknown = f.path;
+      if (!isValidAnnotationPath(path)) continue;
       if (!Number.isInteger(f.line) || f.line < 1) continue;
       const startLine =
         Number.isInteger(f.startLine) &&
@@ -277,7 +395,13 @@ function countsLabel(agg: ReviewAggregate): string {
 
 function reviewerLine(o: CheckRunReviewerOutcome): string {
   const name = o.name.replace(/[\r\n|]/g, " ");
-  if (!o.ok) return `| ${name} | ❌ failed |`;
+  if (!o.ok) {
+    const agg = aggregateReviewOutcomes([o]);
+    if (agg.blockers + agg.warnings + agg.nits === 0) {
+      return `| ${name} | ❌ failed |`;
+    }
+    return `| ${name} | ❌ failed (${countsLabel(agg)} already published) |`;
+  }
   const r = o.result;
   if (r.skipped) return `| ${name} | ⏸️ withheld (${r.skipped.reason}) |`;
   const agg = aggregateReviewOutcomes([o]);
@@ -383,6 +507,16 @@ export type PublishCheckRunOptions = {
   readonly summaryFailed?: boolean;
   readonly name?: string;
   readonly detailsUrl?: string;
+  /**
+   * Final freshness gate run on the resolved head right before writing. A
+   * merged/closed PR or a head that moved past `headSha` skips publication.
+   */
+  readonly checkHead?: (
+    headSha: string,
+  ) => Promise<
+    | { readonly publishable: true }
+    | { readonly publishable: false; readonly reason: SkipReason }
+  >;
 };
 
 /**
@@ -406,15 +540,17 @@ export function resolveCheckRunHeadSha(
   return { headSha };
 }
 
+type ListedCheckRun = {
+  id: number;
+  external_id?: string | null;
+  status?: string | null;
+  conclusion?: string | null;
+  output?: { annotations_count?: number; title?: string | null } | null;
+};
+
 type ChecksApi = {
   readonly listForRef?: (params: Record<string, unknown>) => Promise<{
-    data: {
-      check_runs?: readonly {
-        id: number;
-        external_id?: string | null;
-        output?: { annotations_count?: number } | null;
-      }[];
-    };
+    data: { check_runs?: readonly ListedCheckRun[] };
   }>;
   readonly create?: (
     params: Record<string, unknown>,
@@ -430,6 +566,17 @@ const statusOf = (err: unknown): number | undefined => {
 };
 const messageOf = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
+
+/**
+ * GitHub definitively refused the write (nothing was committed): the run is
+ * not ours or not visible (403/404), or the payload was invalid (422, which
+ * `send` already retried without annotations). Anything else (5xx, network,
+ * timeouts) is ambiguous: the write may have landed with its response lost.
+ */
+function isDefinitiveRejection(err: unknown): boolean {
+  const status = statusOf(err);
+  return status === 403 || status === 404 || status === 422;
+}
 
 function isPermissionError(err: unknown): boolean {
   const status = statusOf(err);
@@ -450,9 +597,11 @@ function isPermissionError(err: unknown): boolean {
  * Upsert: an existing loupe-owned run for the same head and name is updated
  * only when it carries no annotations (GitHub appends annotations on update,
  * so updating a run that already has some would mix stale and fresh ones);
- * otherwise, or when the update is refused (another app owns it: 403/404/422),
- * a new run is created. The newest run per name is what the PR checks list and
- * branch protection evaluate.
+ * otherwise, or when the update is definitively refused (another app owns it:
+ * 403/404/422), a new run is created. An ambiguous update failure (5xx or
+ * network) re-reads the run instead of creating, so a lost response never
+ * duplicates the run. Writes disable Octokit retries for the same reason. The
+ * newest run per name is what the PR checks list and branch protection evaluate.
  */
 export async function publishReviewCheckRun(
   octokit: Octokit,
@@ -483,6 +632,19 @@ export async function publishReviewCheckRun(
     const { conclusion, output } = buildCheckRunOutput(outcomes, {
       ...(opts.summaryFailed ? { summaryFailed: true } : {}),
     });
+    if (opts.checkHead) {
+      const fresh = await opts.checkHead(head.headSha);
+      if (!fresh.publishable) {
+        logger.info("Skipping check run: PR changed before publication", {
+          reason: fresh.reason,
+        });
+        return {
+          published: false,
+          skippedReason:
+            fresh.reason === "head-moved" ? "head-moved" : "pr-not-open",
+        };
+      }
+    }
     const base = {
       owner: ref.owner,
       repo: ref.repo,
@@ -492,6 +654,9 @@ export async function publishReviewCheckRun(
       completed_at: new Date().toISOString(),
       external_id: CHECK_RUN_EXTERNAL_ID,
       ...(opts.detailsUrl ? { details_url: opts.detailsUrl } : {}),
+      // Check run writes are not idempotent (create duplicates the run, update
+      // appends annotations), so never let the shared Octokit blindly retry.
+      request: { retries: 0 },
     };
 
     let existingId: number | undefined;
@@ -565,6 +730,21 @@ export async function publishReviewCheckRun(
           annotations: sent.annotations,
         };
       } catch (err: unknown) {
+        if (!isDefinitiveRejection(err)) {
+          // Ambiguous (5xx/network): the update may have landed. Re-read
+          // instead of creating, so a lost response never yields a duplicate
+          // run or duplicated annotations.
+          return await reconcileAmbiguousUpdate(
+            checks,
+            ref,
+            head.headSha,
+            name,
+            existingId,
+            { conclusion, title: output.title },
+            err,
+            logger,
+          );
+        }
         logger.debug("Could not update existing check run; creating", {
           status: statusOf(err),
           error: messageOf(err),
@@ -600,4 +780,66 @@ export async function publishReviewCheckRun(
     });
     return { published: false, skippedReason: "api-error" };
   }
+}
+
+/**
+ * After an ambiguous `checks.update` failure, re-read the run: if it already
+ * shows this run's conclusion and title the update landed; otherwise fail open
+ * without creating (a duplicate run is worse than a stale one, which the next
+ * run refreshes).
+ */
+async function reconcileAmbiguousUpdate(
+  checks: ChecksApi,
+  ref: { readonly owner: string; readonly repo: string },
+  headSha: string,
+  name: string,
+  checkRunId: number,
+  expected: { readonly conclusion: CheckRunConclusion; readonly title: string },
+  cause: unknown,
+  logger: Logger,
+): Promise<CheckRunPublishResult> {
+  let current: ListedCheckRun | undefined;
+  try {
+    if (typeof checks.listForRef !== "function") throw new Error("no list");
+    const { data } = await checks.listForRef({
+      owner: ref.owner,
+      repo: ref.repo,
+      ref: headSha,
+      check_name: name,
+      filter: "latest",
+      per_page: 100,
+    });
+    current = (data.check_runs ?? []).find((r) => r.id === checkRunId);
+  } catch (err: unknown) {
+    logger.debug("Could not re-read check run after ambiguous update", {
+      error: messageOf(err),
+    });
+  }
+  if (
+    current?.status === "completed" &&
+    current.conclusion === expected.conclusion &&
+    current.output?.title === expected.title
+  ) {
+    logger.info("Updated check run (confirmed after ambiguous response)", {
+      name,
+      conclusion: expected.conclusion,
+    });
+    return {
+      published: true,
+      checkRunId,
+      mode: "updated",
+      headSha,
+      conclusion: expected.conclusion,
+      annotations: current.output?.annotations_count ?? 0,
+    };
+  }
+  logger.warn(
+    "Check run update failed ambiguously; not creating a duplicate (fail-open)",
+    { status: statusOf(cause), error: messageOf(cause) },
+  );
+  return {
+    published: false,
+    skippedReason: "api-error",
+    conclusion: expected.conclusion,
+  };
 }

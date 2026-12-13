@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
 import {
+  applyCarriedSummaryCounts,
   assembleCombinedSummary,
   checkPrOpen,
   checkPublishable,
@@ -46,6 +47,7 @@ import {
   synthesizeFilteredCleanSummary,
   updateReviewComment,
   upsertCombinedSummary,
+  type CarriedReviewCounts,
   type CombinedSectionEntry,
   type CombinedSummaryRow,
   type EnsembleLegSpec,
@@ -53,6 +55,7 @@ import {
   type OpenLoupeFinding,
   type PostReviewPublishMeta,
   type ProducedReview,
+  type PublishedBeforeFailure,
   type PublishedFindingRecord,
   type PullContext,
   type PullHistory,
@@ -104,7 +107,13 @@ export class CombinedSummaryPublicationError extends Error {
 }
 
 export type ReviewerOutcome =
-  | { readonly name: string; readonly ok: true; readonly result: ReviewResult }
+  | {
+      readonly name: string;
+      readonly ok: true;
+      readonly result: ReviewResult;
+      /** Counts the merged combined summary still shows (e.g. carried prior blockers). */
+      readonly carried?: CarriedReviewCounts;
+    }
   | {
       readonly name: string;
       readonly ok: false;
@@ -114,7 +123,30 @@ export type ReviewerOutcome =
       readonly model?: string;
       readonly panelModels?: readonly string[];
       readonly verifyModel?: string;
+      /** What GitHub confirmed before publication threw (e.g. 422 bisection). */
+      readonly published?: PublishedBeforeFailure;
+      readonly carried?: CarriedReviewCounts;
     };
+
+/** Confirmed publication metadata to keep on a failed outcome, if any landed. */
+function publishedBeforeFailure(meta: PostReviewPublishMeta | undefined): {
+  readonly published?: PublishedBeforeFailure;
+} {
+  if (!meta) return {};
+  const inline =
+    meta.effectiveInline ?? meta.postedComments.map((c) => c.finding);
+  const demotedBy422 = meta.demotedBy422 ?? [];
+  if (!meta.requestedChanges && inline.length === 0 && !demotedBy422.length) {
+    return {};
+  }
+  return {
+    published: {
+      requestedChanges: meta.requestedChanges,
+      inline,
+      ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
+    },
+  };
+}
 
 /** One reviewer's produce phase: its produced review, or the failure reported on the PR. */
 type ProducedOutcome =
@@ -227,11 +259,18 @@ function reconcileResultWithPublishMeta(
   publishMeta: PostReviewPublishMeta | undefined,
   extraRequestedChanges = false,
 ): ReviewResult {
+  // `extraRequestedChanges` backs an in-place upgrade of a peer's already
+  // counted finding; flag it so aggregation never counts that blocker twice.
   if (!publishMeta) {
-    return extraRequestedChanges
-      ? { ...result, requestedChanges: true }
+    return extraRequestedChanges && !result.requestedChanges
+      ? {
+          ...result,
+          requestedChanges: true,
+          requestedChangesBacksUpgrade: true,
+        }
       : result;
   }
+  const backsUpgrade = extraRequestedChanges && !publishMeta.requestedChanges;
   const postedInline =
     publishMeta.effectiveInline ??
     publishMeta.postedComments.map((c) => c.finding);
@@ -256,6 +295,7 @@ function reconcileResultWithPublishMeta(
       offDiff: postedDropped.length,
     },
     requestedChanges: publishMeta.requestedChanges || extraRequestedChanges,
+    ...(backsUpgrade ? { requestedChangesBacksUpgrade: true } : {}),
   };
 }
 
@@ -402,6 +442,7 @@ function applyUpgradeToReviewerOutcome(
 
 function markOutcomeRequestedChanges(
   outcome: ReviewerOutcome | undefined,
+  backsUpgrade = false,
 ): ReviewerOutcome | undefined {
   if (!outcome || !outcome.ok || outcome.result.requestedChanges) {
     return outcome;
@@ -411,6 +452,7 @@ function markOutcomeRequestedChanges(
     result: {
       ...outcome.result,
       requestedChanges: true,
+      ...(backsUpgrade ? { requestedChangesBacksUpgrade: true } : {}),
     },
   };
 }
@@ -552,7 +594,11 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
     { concerns: result.concerns ?? [] },
     result.overflow ?? [],
   );
-  const blockers = counts.blockers || (result.requestedChanges ? 1 : 0);
+  // A REQUEST_CHANGES that only backs an in-place upgrade of a peer's
+  // finding is already counted on the owner's row; never count it twice.
+  const blockers =
+    counts.blockers ||
+    (result.requestedChanges && !result.requestedChangesBacksUpgrade ? 1 : 0);
   const warnings = counts.warnings;
   const nits = counts.nits;
   const degraded = Boolean(
@@ -877,13 +923,29 @@ async function publishCheckRunFailOpen(
 ): Promise<void> {
   if (opts.publishCheckRun === false || !ctx.octokit) return;
   if (typeof publishReviewCheckRun !== "function") return;
+  const octokit = ctx.octokit;
+  const pullRef: PullRef = {
+    owner: config.owner,
+    repo: config.repo,
+    pull_number: config.pullNumber,
+  };
   try {
     await publishReviewCheckRun(
-      ctx.octokit,
+      octokit,
       { owner: config.owner, repo: config.repo },
       outcomes,
       {
         logger,
+        // Final gate: never annotate a head the PR has moved past, or a PR that
+        // closed after the reviewers published (title-skip runs included).
+        checkHead: (headSha) =>
+          checkPublishableFailOpen(
+            octokit,
+            pullRef,
+            headSha,
+            logger,
+            "check run",
+          ),
         ...(ctx.prefetchedHeadSha
           ? { fallbackHeadSha: ctx.prefetchedHeadSha }
           : {}),
@@ -2081,6 +2143,7 @@ async function runReviewsInner(
                   error: reason,
                   kind: err instanceof HarnessError ? err.kind : undefined,
                   ...rowModelsFromInput(input),
+                  ...publishedBeforeFailure(publishMeta),
                 };
               }
             }
@@ -2449,6 +2512,7 @@ async function runReviewsInner(
             error: reason,
             kind: err instanceof HarnessError ? err.kind : undefined,
             ...rowModelsFromInput(p.input),
+            ...publishedBeforeFailure(publishMeta),
           },
           confirmedPosted: publishMeta
             ? publishMeta.postedComments.map((c) => c.finding)
@@ -2963,7 +3027,7 @@ async function runReviewsInner(
           }
           const finalBatchOutcome =
             res.outcome.ok && requestChangesFromUpgrade
-              ? (markOutcomeRequestedChanges(res.outcome) ?? res.outcome)
+              ? (markOutcomeRequestedChanges(res.outcome, true) ?? res.outcome)
               : res.outcome;
           batchOutcomeSlots.set(res.index, finalBatchOutcome);
         };
@@ -3076,6 +3140,15 @@ async function runReviewsInner(
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.
     throw new CombinedSummaryPublicationError(err, outcomes);
+  }
+  // The merged summary may restore prior blockers (delta runs, not-run
+  // reviewers) that this run's raw outcomes never saw; surface them in the
+  // check run and the action outputs too.
+  if (
+    typeof applyCarriedSummaryCounts === "function" &&
+    typeof combinedSummaryBody === "string"
+  ) {
+    outcomes = applyCarriedSummaryCounts(outcomes, combinedSummaryBody);
   }
 
   if (typeof dismissStaleLoupeRequestChanges === "function") {

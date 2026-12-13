@@ -295,8 +295,17 @@ logs one line and continues. With the `reviewer` input the check is named
 | nothing to review (all skipped, empty scope, no delta) | `neutral` |
 | otherwise | `success` |
 
-Making `Loupe Review` a required check therefore blocks merge only on
-blockers. See [GitHub objects](how-it-works/github-objects.md#check-run).
+Counts include blockers the combined summary carries from earlier runs (for
+example an unanchored blocker preserved across a delta review) and anything a
+failed reviewer already published, such as a submitted `REQUEST_CHANGES`.
+
+A reported `neutral` check passes branch protection and `action_required`
+blocks merge. Caveat for required checks: when no check run is reported at all
+(missing `checks: write`, a GitHub API error, the PR closed or its head moved
+before publication, or the job failed during setup before loupe ran), a
+required `Loupe Review` check stays pending and blocks merge. Only mark it
+required when every PR job has `checks: write`. See
+[GitHub objects](how-it-works/github-objects.md#check-run).
 
 ## Branching on failure
 
@@ -325,8 +334,11 @@ read `steps.<id>.outputs.status`:
 - `rate-limit`: the provider throttled the call (HTTP 429, rate limit exceeded, or transient per-minute/per-second RPM/TPM/QPM/QPS quota limits). Also not retried via the mode-switch fallback.
 - `failed`: any other failure (harness crash, wall-clock or idle timeout, transient error, etc.). The agentic-to-one-shot fallback still runs for unclassified errors.
 
-Four more outputs describe what the review found, on every exit path (PR
-review, `@loupe review`, other chat commands, and setup errors):
+Four more outputs describe what the review found, on every exit path once the
+loupe entrypoint starts (PR review, `@loupe review`, other chat commands, and
+loupe setup errors). A failure in an earlier composite step (`setup-bun` or the
+dependency install) happens before loupe runs, so `status` and these outputs
+are empty; treat an empty `status` as a failed run:
 
 | Output | Values |
 | --- | --- |
@@ -340,8 +352,11 @@ review, `@loupe review`, other chat commands, and setup errors):
 reviewed, or a non-review chat command) > `warnings` > `nits` > `clean`.
 Counts sum inline, overflow, PR-level concern, and 422-demoted findings across
 published reviewers exactly once; a blocker signalled only by
-`REQUEST_CHANGES` counts as one. Findings withheld because the PR merged,
-closed, or moved are not counted.
+`REQUEST_CHANGES` counts as one (an in-place severity upgrade of another
+reviewer's finding counts once, not twice). Blockers the combined summary
+carries from earlier runs and findings a failed reviewer already published are
+included. Findings withheld because the PR merged, closed, or moved are not
+counted.
 
 ```yaml
 - if: steps.loupe-run.outputs.verdict == 'changes_requested'

@@ -350,4 +350,47 @@ describe("summarizeOutputs", () => {
       ]),
     ).toEqual({ verdict: "skipped", blockers: 0, warnings: 0, nits: 0 });
   });
+
+  it("is changes_requested when a clean delta run carries a prior blocker", () => {
+    expect(
+      summarizeOutputs([
+        { ...ran("a"), carried: { blockers: 1, warnings: 2, nits: 0 } },
+      ]),
+    ).toEqual({
+      verdict: "changes_requested",
+      blockers: 1,
+      warnings: 2,
+      nits: 0,
+    });
+  });
+
+  it("keeps a failed reviewer's already-published REQUEST_CHANGES", () => {
+    expect(
+      summarizeOutputs([
+        {
+          name: "a",
+          ok: false,
+          error: "422",
+          published: { requestedChanges: true, inline: [fd("blocker")] },
+        },
+      ]),
+    ).toEqual({
+      verdict: "changes_requested",
+      blockers: 1,
+      warnings: 0,
+      nits: 0,
+    });
+  });
+
+  it("counts an in-place upgrade's REQUEST_CHANGES once", () => {
+    expect(
+      summarizeOutputs([
+        ran("owner", { requestedChanges: true, inline: [fd("blocker")] }),
+        ran("upgrader", {
+          requestedChanges: true,
+          requestedChangesBacksUpgrade: true,
+        }),
+      ]).blockers,
+    ).toBe(1);
+  });
 });

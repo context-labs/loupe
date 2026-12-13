@@ -69,6 +69,14 @@ CLI, env vars, or `.loupe.json` — those live in `action`.
    (modeled in `formal/review-dismissal/`), `dismissStaleLoupeRequestChanges`
    dismisses Loupe's own stale `CHANGES_REQUESTED` reviews (failing open on
    dismiss API errors).
+9. **Check run** - with `checks: write`, `publishReviewCheckRun` (`check-run.ts`)
+   publishes the native `Loupe Review` check run on the single reviewed head.
+   Counts aggregate this run's outcomes plus blockers the merged combined summary
+   still carries (delta runs, not-run reviewers) and whatever a failed reviewer
+   confirmed on GitHub before throwing. A final freshness check skips it if the
+   PR closed or its head moved. Writes disable Octokit retries; an ambiguous
+   update error re-reads the run instead of creating a duplicate. Always
+   fail-open: it never changes the run's status.
 
 ### core files
 

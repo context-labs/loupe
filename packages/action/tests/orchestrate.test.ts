@@ -237,6 +237,7 @@ vi.mock("@loupe/core", () => ({
 
 // Imported after the mocks so runReviews calls our stubs.
 const { encodeSummaryRow, parseSummaryRow } = await import("@loupe/core");
+const { statusForOutcomes, summarizeOutputs } = await import("../src/output");
 const { runReviews, renderCombinedSummary, renderProgressiveCombinedSummary } =
   await import("../src/orchestrate");
 
@@ -2334,6 +2335,8 @@ describe("streaming upgrade model and consensus threading", () => {
     // Case 2: submitRequestChangesReview returns true -> both owner and upgrader outcomes report requestedChanges: true.
     reset();
     mockSubmitRequestChangesReview.mockResolvedValueOnce(true);
+    const upgradeCheckCreate = vi.fn(async () => ({ data: { id: 41 } }));
+    mockChecks = { create: upgradeCheckCreate };
     findingsScript = {
       tests: [
         {
@@ -2379,6 +2382,17 @@ describe("streaming upgrade model and consensus threading", () => {
     expect(
       upgraderOnAccept?.ok && upgraderOnAccept.result.requestedChanges,
     ).toBe(true);
+    // One upgraded blocker, counted once in both the check run and outputs.
+    expect(summarizeOutputs(outcomes)).toMatchObject({
+      verdict: "changes_requested",
+      blockers: 1,
+    });
+    const upgradeCheck = (upgradeCheckCreate.mock.calls[0] as unknown[])[0] as {
+      conclusion: string;
+      output: { title: string };
+    };
+    expect(upgradeCheck.conclusion).toBe("action_required");
+    expect(upgradeCheck.output.title).toBe("1 blocker");
 
     // Case 3: failed streaming upgrade passes forcePostFindings so core will not collapse it into kept.
     reset();
@@ -3801,5 +3815,107 @@ describe("runReviews native check run", () => {
     expect(params.head_sha).toBe(head);
     expect(params.conclusion).toBe("neutral");
     expect(params.output.title).toBe("Nothing to review");
+  });
+
+  it("reports a carried prior blocker on a clean incremental (delta) run", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 12 } }));
+    mockChecks = { create };
+    findingsScript = { code: [] };
+    // The merged combined summary restores the prior unanchored blocker that
+    // this clean delta run never saw.
+    mockUpsertCombinedSummary.mockImplementationOnce(
+      async (_o: unknown, _r: unknown, body: string) => {
+        summaryCalls.push(body);
+        const merged = [
+          "<!-- loupe:section:code:start -->",
+          `### code\n\n<!-- loupe:delta -->\n\n${encodeSummaryRow({
+            verdict: "✅ No issues",
+            scope: "delta",
+            blockers: 0,
+            unanchoredBlockers: 1,
+          })}`,
+          "<!-- loupe:section:code:end -->",
+          "<!-- loupe:summary:combined -->",
+        ].join("\n");
+        return { body: merged, truncated: false };
+      },
+    );
+    const path = writeConfig([{ name: "code" }]);
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    const params = (create.mock.calls[0] as unknown[])[0] as {
+      conclusion: string;
+    };
+    expect(params.conclusion).toBe("action_required");
+    const out = summarizeOutputs(outcomes);
+    expect(out.verdict).toBe("changes_requested");
+    expect(out.blockers).toBeGreaterThanOrEqual(1);
+  });
+
+  it("keeps blockers a failed reviewer published before a 422 bisection failure", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 13 } }));
+    // No reviewer publishes a head, so the check run uses the prefetched head.
+    mockPullTitle = "feat: billing";
+    mockChecks = { create };
+    const accepted = f("svc/billing.ts", 42, "blocker", "double charge");
+    findingsScript = {
+      code: [accepted, f("svc/billing.ts", 50, "warning", "bad anchor")],
+    };
+    mockPublish.mockImplementationOnce(async (input: RunInput) => {
+      // GitHub accepted one comment and the REQUEST_CHANGES review, then the
+      // bisection threw on the rest.
+      input.onPublishMeta?.({
+        postedComments: [
+          {
+            finding: accepted,
+            commentId: 1,
+            url: "https://github.com/acme/app/pull/7#discussion_r1",
+          },
+        ],
+        requestedChanges: true,
+      });
+      throw new Error("HTTP 422: pull_request_review_thread.line is invalid");
+    });
+    const path = writeConfig([{ name: "code" }]);
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([false]);
+    const params = (create.mock.calls[0] as unknown[])[0] as {
+      conclusion: string;
+      output: { annotations: { path: string }[] };
+    };
+    expect(params.conclusion).toBe("action_required");
+    expect(params.output.annotations.map((a) => a.path)).toEqual([
+      "svc/billing.ts",
+    ]);
+    expect(summarizeOutputs(outcomes)).toMatchObject({
+      verdict: "changes_requested",
+      blockers: 1,
+    });
+    expect(statusForOutcomes(outcomes)).toBe("failed");
+  });
+
+  it("skips the check run when the head moves right before publication", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 14 } }));
+    mockChecks = { create };
+    let moved = false;
+    publishHook = async () => {
+      moved = true;
+    };
+    checkPublishableScript = async () =>
+      moved
+        ? { publishable: false, reason: "head-moved" }
+        : { publishable: true };
+    findingsScript = { code: [f("svc/billing.ts", 42, "warning", "w")] };
+    const path = writeConfig([{ name: "code" }]);
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(publishCalls).toHaveLength(1);
+    expect(create).not.toHaveBeenCalled();
   });
 });
