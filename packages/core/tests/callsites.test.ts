@@ -2324,4 +2324,98 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
       "packages/b/src/unrelated-subpath-caller.ts:3",
     );
   });
+
+  it("handles root-package default barrels, renamed re-export chains, and #imports without package-wide leakage", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-root-reexport-"));
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        name: "root-pkg",
+        imports: {
+          "#other": "./src/other.ts",
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, "src/billing.ts"),
+      [
+        "export class Foo {",
+        "  run() {",
+        "    return 99;",
+        "  }",
+        "}",
+        "export { Foo as default, Foo as Bar };",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/other.ts"),
+      "export default class Other {\n  run() {\n    return 0;\n  }\n}\n",
+    );
+    writeFileSync(
+      join(cwd, "src/hop1.ts"),
+      'export { default as Invoice } from "./billing";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop2.ts"),
+      'export { Invoice as Wrapped } from "./hop1";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop3.ts"),
+      'export { Wrapped as Renamed } from "./hop2";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop4.ts"),
+      'export { Renamed as FinalInvoice } from "./hop3";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop5.ts"),
+      'import { FinalInvoice } from "./hop4";\nexport default FinalInvoice;\n',
+    );
+    writeFileSync(
+      join(cwd, "src/chain-caller.ts"),
+      [
+        'import Billing from "./hop5";',
+        "export function triggerChain() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/hash-caller.ts"),
+      [
+        'import Other from "#other";',
+        "export function triggerHash() {",
+        "  return new Other().run();",
+        "}",
+      ].join("\n"),
+    );
+
+    const exported = changedExports(
+      [
+        {
+          path: "src/billing.ts",
+          patch: [
+            "@@ -2,3 +2,3 @@",
+            "   run() {",
+            "-    return 1;",
+            "+    return 99;",
+            "   }",
+          ].join("\n"),
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(
+      cwd,
+      exported,
+      new Set(["src/billing.ts"]),
+    );
+    const locations = groups.flatMap((g) =>
+      g.sites.map((s) => `${s.path}:${s.line}`),
+    );
+    expect(locations).toContain("src/chain-caller.ts:3");
+    expect(locations).not.toContain("src/hash-caller.ts:3");
+  });
 });
