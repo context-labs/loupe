@@ -2228,6 +2228,7 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
         name: "pkg-a",
         exports: {
           "./feature": "./src/feature.ts",
+          "./other": "./src/other.ts",
         },
       }),
     );
@@ -2251,6 +2252,10 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
       'export { default } from "./billing";\n',
     );
     writeFileSync(
+      join(cwd, "packages/a/src/other.ts"),
+      "export default class Other {\n  run() {\n    return 0;\n  }\n}\n",
+    );
+    writeFileSync(
       join(cwd, "packages/a/src/local-caller.ts"),
       [
         'import Invoice from "./billing";',
@@ -2268,7 +2273,16 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
         "}",
       ].join("\n"),
     );
-    // Link packages/a under node_modules/pkg-a so createRequire resolves "pkg-a/feature".
+    writeFileSync(
+      join(cwd, "packages/b/src/unrelated-subpath-caller.ts"),
+      [
+        'import Other from "pkg-a/other";',
+        "export function triggerOther() {",
+        "  return new Other().run();",
+        "}",
+      ].join("\n"),
+    );
+    // Link packages/a under node_modules/pkg-a so createRequire resolves "pkg-a/feature" and "pkg-a/other".
     const { symlinkSync } = await import("node:fs");
     symlinkSync(
       join(cwd, "packages/a"),
@@ -2306,5 +2320,8 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     );
     expect(locations).toContain("packages/a/src/local-caller.ts:3");
     expect(locations).toContain("packages/b/src/subpath-caller.ts:3");
+    expect(locations).not.toContain(
+      "packages/b/src/unrelated-subpath-caller.ts:3",
+    );
   });
 });

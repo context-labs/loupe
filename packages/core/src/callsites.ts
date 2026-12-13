@@ -2457,6 +2457,161 @@ function moduleStem(path: string): string {
   return path.replace(/(?:\.d)?\.[cm]?[jt]sx?$/i, "");
 }
 
+function isPackageEntrySpecifier(specifier: string): boolean {
+  return /^(@[^/]+\/[^/]+|[^@/][^/]*)$/.test(specifier);
+}
+
+function addResolvedModuleFile(
+  modules: DefaultImportModules,
+  checkout: string,
+  filePath: string,
+): string | undefined {
+  if (!isAbsolute(filePath) || !insideCheckout(checkout, filePath)) {
+    return undefined;
+  }
+  modules.files.add(moduleStem(filePath));
+  const root = packageRoot(checkout, relative(checkout, filePath));
+  const dir = resolve(checkout, root);
+  const output = relative(dir, filePath).replace(/\\/g, "/");
+  if (/^(dist|build)\//.test(output)) {
+    const stem = moduleStem(output.slice(output.indexOf("/") + 1));
+    modules.files.add(join(dir, stem));
+    modules.files.add(join(dir, "src", stem));
+  }
+  return root;
+}
+
+function resolveLocalModulePath(
+  fromFile: string,
+  specifier: string,
+  checkout: string,
+): string | undefined {
+  try {
+    const resolved = createRequire(fromFile).resolve(specifier);
+    if (isAbsolute(resolved) && insideCheckout(checkout, resolved)) {
+      return resolved;
+    }
+  } catch {
+    // Fall back to direct TS/JS source probing when exports or extensions omit the file suffix.
+  }
+  if (!/^\.\.?\//.test(specifier)) return undefined;
+  const base = resolve(dirname(fromFile), specifier);
+  const candidates = extname(specifier)
+    ? [base]
+    : [
+        `${base}.ts`,
+        `${base}.tsx`,
+        `${base}.mts`,
+        `${base}.cts`,
+        `${base}.js`,
+        `${base}.jsx`,
+        `${base}.mjs`,
+        `${base}.cjs`,
+        join(base, "index.ts"),
+        join(base, "index.tsx"),
+        join(base, "index.mts"),
+        join(base, "index.js"),
+        join(base, "index.mjs"),
+      ];
+  for (const candidate of candidates) {
+    if (insideCheckout(checkout, candidate) && existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function collectDefaultReexportTargets(
+  checkout: string,
+  startFile: string,
+  modules: DefaultImportModules,
+): void {
+  const visited = new Set<string>();
+  const queue: Array<{ file: string; depth: number }> = [
+    { file: startFile, depth: 0 },
+  ];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current) break;
+    if (visited.has(current.file) || current.depth >= 4) continue;
+    visited.add(current.file);
+    if (!isTsJsFile(current.file)) continue;
+    let source: string;
+    try {
+      source = readCheckoutSource(current.file, checkout).source;
+    } catch {
+      continue;
+    }
+    const parsed = parseTsJsSource(current.file, source);
+    if (!parsed) continue;
+
+    // Track local identifiers imported from another module so `import X from "./a"; export default X;` follows through.
+    const importedFrom = new Map<string, string>();
+    const nextSpecifiers = new Set<string>();
+    for (const stmt of parsed.program.body) {
+      if (stmt.type === "ImportDeclaration" && stmt.importKind !== "type") {
+        for (const spec of stmt.specifiers) {
+          if (spec.type === "ImportDefaultSpecifier") {
+            importedFrom.set(spec.local.name, stmt.source.value);
+          } else if (
+            spec.type === "ImportSpecifier" &&
+            spec.importKind !== "type"
+          ) {
+            importedFrom.set(spec.local.name, stmt.source.value);
+          }
+        }
+      } else if (
+        stmt.type === "ExportNamedDeclaration" &&
+        stmt.exportKind !== "type" &&
+        stmt.source
+      ) {
+        const reexportsDefault = stmt.specifiers.some(
+          (spec) =>
+            spec.exportKind !== "type" &&
+            moduleExportName(spec.exported) === "default",
+        );
+        if (reexportsDefault) nextSpecifiers.add(stmt.source.value);
+      } else if (
+        stmt.type === "ExportNamedDeclaration" &&
+        stmt.exportKind !== "type" &&
+        !stmt.source
+      ) {
+        for (const spec of stmt.specifiers) {
+          if (
+            spec.exportKind !== "type" &&
+            moduleExportName(spec.exported) === "default"
+          ) {
+            const localName = moduleExportName(spec.local);
+            const src = localName ? importedFrom.get(localName) : undefined;
+            if (src) nextSpecifiers.add(src);
+          }
+        }
+      } else if (
+        stmt.type === "ExportDefaultDeclaration" &&
+        stmt.declaration.type === "Identifier"
+      ) {
+        const src = importedFrom.get(stmt.declaration.name);
+        if (src) nextSpecifiers.add(src);
+      }
+    }
+
+    for (const spec of nextSpecifiers) {
+      if (/^\.\.?\//.test(spec)) {
+        const rawTarget = resolve(dirname(current.file), spec);
+        if (insideCheckout(checkout, rawTarget)) {
+          modules.files.add(moduleStem(rawTarget));
+          if (!extname(spec)) modules.files.add(join(rawTarget, "index"));
+        }
+      }
+      const nextFile = resolveLocalModulePath(current.file, spec, checkout);
+      if (nextFile) {
+        addResolvedModuleFile(modules, checkout, nextFile);
+        queue.push({ file: nextFile, depth: current.depth + 1 });
+      }
+    }
+  }
+}
+
 function defaultImportModules(
   entry: CachedFile,
   caller: string,
@@ -2493,22 +2648,28 @@ function defaultImportModules(
     }
     try {
       const path = resolver.resolve(source);
-      if (!isAbsolute(path) || !insideCheckout(checkout, path)) continue;
-      modules.files.add(moduleStem(path));
-      const root = packageRoot(checkout, relative(checkout, path));
+      const root = addResolvedModuleFile(modules, checkout, path);
+      if (!root) continue;
       const dir = resolve(checkout, root);
-      // A package entry or subpath export may be a barrel or a conditional build under dist/.
-      if (!local || resolve(dirname(caller), source) === dir) {
+      // Only a package-entry import (or a local import targeting the package root)
+      // grants package-wide matching; subpath imports follow their actual default
+      // re-export chain so unrelated subpaths in the same package never cross-match.
+      if (
+        (!local && isPackageEntrySpecifier(source)) ||
+        (local && resolve(dirname(caller), source) === dir)
+      ) {
         modules.packages.add(root);
-      }
-      const output = relative(dir, path).replace(/\\/g, "/");
-      if (/^(dist|build)\//.test(output)) {
-        const stem = moduleStem(output.slice(output.indexOf("/") + 1));
-        modules.files.add(join(dir, stem));
-        modules.files.add(join(dir, "src", stem));
+      } else {
+        collectDefaultReexportTargets(checkout, path, modules);
       }
     } catch {
-      // The review checkout may be missing dependencies or built output.
+      if (local) {
+        const localFile = resolveLocalModulePath(caller, source, checkout);
+        if (localFile) {
+          addResolvedModuleFile(modules, checkout, localFile);
+          collectDefaultReexportTargets(checkout, localFile, modules);
+        }
+      }
     }
   }
   return modules;
