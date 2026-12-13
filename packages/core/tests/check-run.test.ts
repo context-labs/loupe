@@ -639,6 +639,7 @@ describe("carried and partially published counts", () => {
     async ({ mode, currentUnanchored, expected }) => {
       const summary = (unanchoredBlockers: number, delta = false) =>
         [
+          "## 🔍 Loupe review",
           "<!-- loupe:section:code:start -->",
           ...(delta ? ["<!-- loupe:delta -->"] : []),
           encodeSummaryRow({
@@ -770,6 +771,7 @@ describe("carried and partially published counts", () => {
 
   it("does not double-count carried unanchored blockers on legacy unanchored rows without unanchoredBlockers", async () => {
     const priorSummary = [
+      "## 🔍 Loupe review",
       "<!-- loupe:section:code:start -->",
       encodeSummaryRow({
         verdict: "🔴 1 blocker",
@@ -818,6 +820,7 @@ describe("carried and partially published counts", () => {
 
   it("preserves prior carried unanchored blockers when a delta row omits unanchoredBlockers and has no unanchored markup", async () => {
     const priorSummary = [
+      "## 🔍 Loupe review",
       "<!-- loupe:section:code:start -->",
       encodeSummaryRow({
         verdict: "🔴 1 blocker",

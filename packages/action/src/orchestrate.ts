@@ -41,6 +41,9 @@ import {
   publishReviewCheckRun,
   resolveEnsembleVoterIds,
   resolveWithin,
+  makeBaselineResetMarker,
+  makeSummaryMarker,
+  SCOPE_CLEARED_STUB_MARKER,
   severityRank,
   shouldRunVerifyCommand,
   submitRequestChangesReview,
@@ -56,6 +59,7 @@ import {
   type OpenLoupeFinding,
   type PostReviewPublishMeta,
   type ProducedReview,
+  type PublishCheck,
   type PublishedBeforeFailure,
   type PublishedFindingRecord,
   type PullContext,
@@ -216,6 +220,101 @@ async function checkPublishableFailOpen(
   }
 }
 
+/**
+ * Head SHAs a combined-summary write speaks for: the run's prefetched head
+ * plus every completed reviewer's reviewed head.
+ */
+function summaryAnchorShas(
+  outcomes: readonly (ReviewerOutcome | undefined)[],
+  prefetchedHeadSha: string | undefined,
+): Set<string> {
+  const shas = new Set<string>();
+  if (prefetchedHeadSha) shas.add(prefetchedHeadSha);
+  for (const o of outcomes) {
+    if (o?.ok && o.result.reviewedHeadSha) shas.add(o.result.reviewedHeadSha);
+  }
+  return shas;
+}
+
+/**
+ * Freshness gate for progressive and final combined-summary writes. The
+ * summary carries per-reviewer blocker and scope-cleared state for one head,
+ * so it must never overwrite the summary after a push moved the head (the
+ * push triggers its own run): compare the live head to the run's anchor head
+ * as well as the open state. Reviewers that saw different heads mean a push
+ * landed mid-run, so the write is skipped. Lookup errors fail open, matching
+ * the existing open-state gate; with no anchor head only open state is
+ * checked.
+ */
+async function checkSummaryFreshness(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+  context: string,
+  anchorShas: ReadonlySet<string>,
+): Promise<
+  { readonly fresh: true } | { readonly fresh: false; readonly reason: string }
+> {
+  if (anchorShas.size > 1) return { fresh: false, reason: "head-moved" };
+  const [anchor] = anchorShas;
+  if (anchor) {
+    const verdict = await checkPublishableFailOpen(
+      octokit,
+      ref,
+      anchor,
+      logger,
+      context,
+    );
+    return verdict.publishable
+      ? { fresh: true }
+      : { fresh: false, reason: verdict.reason };
+  }
+  const open = await checkPrOpenFailOpen(octokit, ref, logger, context);
+  return open.open ? { fresh: true } : { fresh: false, reason: open.reason };
+}
+
+/**
+ * Freshness gate for an empty produced review. A scope-cleared outcome clears
+ * the reviewer's prior blockers, so it must never publish against a moved
+ * head or a closed/merged PR: convert it to `skipped` (which preserves the
+ * prior section and blocks dismissal). Fails closed on lookup errors. Other
+ * empty outcomes (no delta) carry no state change and pass through.
+ */
+async function resultForEmptyProduced(
+  octokit: Octokit,
+  ref: PullRef,
+  produced: ProducedReview,
+  logger: Logger,
+  label: string,
+): Promise<ReviewResult> {
+  const result = resultFromProduced(produced);
+  if (!produced.empty?.scopeCleared || !result.scopeCleared) return result;
+  let verdict: PublishCheck;
+  if (typeof checkPublishable !== "function") {
+    verdict = { publishable: true };
+  } else {
+    try {
+      verdict = await checkPublishable(octokit, ref, produced.headSha);
+    } catch (err: unknown) {
+      logger.warn(
+        `[${label}] could not verify freshness for scope-cleared outcome; skipping`,
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+      verdict = { publishable: false, reason: "head-moved" };
+    }
+  }
+  if (verdict.publishable) return result;
+  logger.warn(`[${label}] skipping scope-cleared outcome - PR no longer safe`, {
+    reason: verdict.reason,
+  });
+  const {
+    scopeCleared: _scopeCleared,
+    reviewedHeadSha: _reviewedHeadSha,
+    ...rest
+  } = result;
+  return { ...rest, skipped: { reason: verdict.reason } };
+}
+
 function computeCandidateFingerprints(
   producedReview: ProducedReview,
   candidates: readonly Finding[],
@@ -296,6 +395,9 @@ function reconcileResultWithPublishMeta(
     droppedCount: postedDropped.length,
     ...(publishMeta.demotedBy422 && publishMeta.demotedBy422.length > 0
       ? { demotedBy422: publishMeta.demotedBy422 }
+      : {}),
+    ...(publishMeta.clearedThreadIds && publishMeta.clearedThreadIds.length > 0
+      ? { clearedThreadIds: publishMeta.clearedThreadIds }
       : {}),
     diagnostics: {
       ...result.diagnostics,
@@ -710,6 +812,34 @@ function outcomeToSection(
       `> ⏸️ **${outcome.name}** (skipped): the PR ${reasonText} before loupe could publish. Findings were computed but not posted.`,
       `${encodeSummaryRow(row)}\n<!-- loupe:stub:skipped -->`,
     ].join("\n\n");
+  } else if (!outcome.result.summaryBody && outcome.result.scopeCleared) {
+    // No PR file remains in this reviewer's scope: replace (never preserve) the
+    // prior section with an explicit clean row so stale blockers clear.
+    const reason =
+      outcome.result.summary.trim() || "No changed files in scope.";
+    row = {
+      verdict: "➖ Not run",
+      scope: reason,
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+    };
+    // Advance this reviewer's last-reviewed marker to the cleared head so a
+    // later revert to an older head's contents still yields a real delta. An
+    // unmatched `whenChanged` trigger instead resets the baseline: in-scope
+    // files may remain unreviewed, so the next trigger must review them all.
+    const sha = outcome.result.reviewedHeadSha;
+    content = [
+      encodeSummaryRow(row),
+      SCOPE_CLEARED_STUB_MARKER,
+      ...(outcome.result.resetBaseline
+        ? [makeBaselineResetMarker(outcome.name)]
+        : sha && /^[0-9a-f]{40}$/.test(sha)
+          ? [makeSummaryMarker(outcome.name, sha)]
+          : []),
+    ].join("\n");
   } else if (!outcome.result.summaryBody) {
     const reason =
       outcome.result.summary.trim() || "No changed files in scope.";
@@ -836,6 +966,12 @@ export type RunReviewsOptions = {
    * run (default true). Fail-open: skipped silently without `checks: write`.
    */
   readonly publishCheckRun?: boolean;
+  /**
+   * Invoked when the final combined-summary write is skipped by the freshness
+   * gate (PR merged, closed, or head moved), so callers such as `@loupe review`
+   * do not report the combined summary as updated in place.
+   */
+  readonly onSummarySkipped?: (reason: string) => void;
 };
 
 const TITLE_SKIP_REASON = "Skipped: PR title matches skipTitlePatterns";
@@ -1626,7 +1762,13 @@ async function runReviewsInner(
             finalOutcome = {
               name: producedOutcome.name,
               ok: true,
-              result: resultFromProduced(producedReview),
+              result: await resultForEmptyProduced(
+                sharedOctokit,
+                ref,
+                producedReview,
+                logger,
+                label,
+              ),
             };
           } else {
             const publishable = await checkPublishableFailOpen(
@@ -2203,13 +2345,19 @@ async function runReviewsInner(
                 Boolean(o.result.summaryBody))),
         );
         if (hasPending && hasCompletedRealOutcome) {
-          const open = await checkPrOpenFailOpen(
+          const fresh = await checkSummaryFreshness(
             sharedOctokit,
             ref,
             logger,
             `progressive summary (${label})`,
+            summaryAnchorShas(outcomeSlots, prefetchedPull?.headSha),
           );
-          if (open.open) {
+          if (!fresh.fresh) {
+            logger.warn("Skipping progressive combined summary - stale run", {
+              reviewer: label,
+              reason: fresh.reason,
+            });
+          } else {
             try {
               await upsertCombinedSummary(
                 sharedOctokit,
@@ -2428,7 +2576,13 @@ async function runReviewsInner(
           outcome: {
             name: p.outcome.name,
             ok: true,
-            result: resultFromProduced(producedReview),
+            result: await resultForEmptyProduced(
+              sharedOctokit,
+              ref,
+              producedReview,
+              logger,
+              p.label,
+            ),
           },
         });
         continue;
@@ -3140,17 +3294,23 @@ async function runReviewsInner(
     return outcomes;
   }
 
-  // Gate the combined summary on the PR being still open (issue #39).
-  const open = await checkPrOpenFailOpen(
+  // Gate the combined summary on the PR being still open (issue #39) AND
+  // still at the head this run reviewed: a push mid-run must not let this
+  // run's blocker or scope-cleared state overwrite the newer run's summary.
+  const fresh = await checkSummaryFreshness(
     sharedOctokit,
     ref,
     logger,
     "final combined summary",
+    summaryAnchorShas(outcomes, prefetchedPull?.headSha),
   );
-  if (!open.open) {
-    ctx.prOpen = false;
-    logger.warn("Skipping combined summary - PR is no longer open", {
-      reason: open.reason,
+  if (!fresh.fresh) {
+    if (fresh.reason === "merged" || fresh.reason === "closed") {
+      ctx.prOpen = false;
+    }
+    opts.onSummarySkipped?.(fresh.reason);
+    logger.warn("Skipping combined summary - PR is no longer open or fresh", {
+      reason: fresh.reason,
     });
     return outcomes;
   }
@@ -3195,6 +3355,11 @@ async function runReviewsInner(
 
   if (typeof dismissStaleLoupeRequestChanges === "function") {
     const reviewedHeadShas = new Set<string>();
+    const sweptHeadShas = new Set<string>();
+    // Threads this run itself cleared at its head; stale bot clearances from
+    // earlier runs never count for unresolved threads.
+    const inRunClearedThreadIds = new Set<string>();
+    let anyStrandedSwept = false;
     let hasActiveBlockers = false;
     let degraded = false;
     let incomplete = isReviewerFilteredRun;
@@ -3216,6 +3381,15 @@ async function runReviewsInner(
       if (o.result.reviewedHeadSha) {
         reviewedHeadShas.add(o.result.reviewedHeadSha);
       }
+      if (o.result.sweptStranded) {
+        anyStrandedSwept = true;
+      }
+      if (o.result.sweptHeadSha) {
+        sweptHeadShas.add(o.result.sweptHeadSha);
+      }
+      for (const id of o.result.clearedThreadIds ?? []) {
+        inRunClearedThreadIds.add(id);
+      }
       const row = o.result.summaryBody
         ? parseSummaryRow(o.result.summaryBody)
         : undefined;
@@ -3231,29 +3405,36 @@ async function runReviewsInner(
         hasActiveBlockers = true;
       }
     }
+    const runHeadSha =
+      reviewedHeadShas.size === 1
+        ? [...reviewedHeadShas][0]
+        : reviewedHeadShas.size === 0 &&
+            (inRunClearedThreadIds.size > 0 || anyStrandedSwept)
+          ? sweptHeadShas.size === 1
+            ? [...sweptHeadShas][0]
+            : sweptHeadShas.size === 0
+              ? prefetchedPull?.headSha
+              : undefined
+          : undefined;
     if (
       !incomplete &&
       !degraded &&
       !hasActiveBlockers &&
-      reviewedHeadShas.size === 1
+      runHeadSha &&
+      (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
     ) {
-      const [runHeadSha] = reviewedHeadShas;
-      if (
-        runHeadSha &&
-        (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
-      ) {
-        await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
-          runHeadSha,
-          hasActiveBlockers,
-          degraded,
-          incomplete,
-          ...(typeof combinedSummaryBody === "string"
-            ? { combinedSummaryBody }
-            : {}),
-          ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
-          requireCombinedSummary: true,
-        });
-      }
+      await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
+        runHeadSha,
+        hasActiveBlockers,
+        degraded,
+        incomplete,
+        ...(typeof combinedSummaryBody === "string"
+          ? { combinedSummaryBody }
+          : {}),
+        ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
+        requireCombinedSummary: true,
+        inRunClearedThreadIds,
+      });
     }
   }
   return outcomes;

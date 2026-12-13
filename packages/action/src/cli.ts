@@ -19,9 +19,12 @@ import {
   compareEvalReports,
   createReviewRunCache,
   dedupeFindings,
+  dismissStaleLoupeRequestChanges,
+  fetchPullContext,
   findDuplicateEnsembleLeg,
   formatThreadsText,
   harvestPullRequestOutcomes,
+  isDegraded,
   listLoupeThreads,
   makeOctokit,
   parseReplayDatasetJsonl,
@@ -30,6 +33,7 @@ import {
   renderPrecedentsMarkdown,
   renderRuleGraduationMarkdown,
   renderScorecardMarkdown,
+  parseSummaryRow,
   reviewResultFromProduced,
   runReplayEval,
   runVerifiedFix,
@@ -43,6 +47,8 @@ import {
   type ProducedReview,
   type Profile,
   type PromptCacheRetention,
+  type PullContext,
+  type PullRef,
   type ReasoningEffort,
   type ReviewResult,
   type ReviewerFindings,
@@ -79,6 +85,131 @@ import {
   resolveHarness,
   reviewPullRequest,
 } from "./run";
+
+/**
+ * Where a CLI `--config` run dismisses stale `REQUEST_CHANGES` reviews.
+ * A clean single-reviewer result cannot vouch for configured reviewers that
+ * were filtered out (`--reviewer`) or have not run yet, so per-reviewer
+ * dismissal is skipped then; multi-reviewer configs dismiss once, in the
+ * aggregate pass, after every reviewer finished. Selecting the ONLY
+ * configured reviewer with `--reviewer` covers the whole config, so it is not
+ * a filtered run and dismisses normally.
+ */
+export function cliStaleDismissalPlan(input: {
+  readonly configuredReviewers: number;
+  readonly selectedReviewers: number;
+  readonly scopeFiltered: boolean;
+}): {
+  readonly skipPerReviewer: boolean;
+  readonly aggregate: boolean;
+  readonly filtered: boolean;
+} {
+  const reviewerFiltered = input.selectedReviewers < input.configuredReviewers;
+  return {
+    skipPerReviewer: reviewerFiltered || input.configuredReviewers > 1,
+    aggregate: input.configuredReviewers > 1,
+    filtered: reviewerFiltered || input.scopeFiltered,
+  };
+}
+
+/**
+ * Head SHA for the single PR-wide stale-review dismissal pass after a
+ * multi-reviewer CLI run, mirroring the orchestrator's final aggregate pass.
+ * Returns `undefined` (no dismissal) unless the run covered every configured
+ * reviewer (no `--reviewer`/`--dir` filter, not a dry run, no failures) and
+ * every reviewer finished complete (not skipped), non-degraded, with zero
+ * blockers, all at one reviewed head SHA.
+ */
+export function cliAggregateDismissalHeadSha(input: {
+  readonly results: readonly ReviewResult[];
+  readonly configuredReviewers: number;
+  readonly failed: number;
+  readonly filtered: boolean;
+  readonly dryRun: boolean;
+}): string | undefined {
+  const { results } = input;
+  if (
+    input.filtered ||
+    input.dryRun ||
+    input.failed > 0 ||
+    results.length === 0 ||
+    results.length !== input.configuredReviewers
+  ) {
+    return undefined;
+  }
+  const heads = new Set<string>();
+  const sweptHeads = new Set<string>();
+  let anyStrandedClearedOrSwept = false;
+  for (const r of results) {
+    if (
+      r.skipped !== undefined ||
+      r.titleSkipped ||
+      isDegraded(r.diagnostics)
+    ) {
+      return undefined;
+    }
+    const row = r.summaryBody ? parseSummaryRow(r.summaryBody) : undefined;
+    if (
+      r.requestedChanges ||
+      r.inline.some((f) => f.severity === "blocker") ||
+      r.overflow.some((f) => f.severity === "blocker") ||
+      (r.concerns ?? []).some((c) => c.severity === "blocker") ||
+      (r.demotedBy422 ?? []).some((f) => f.severity === "blocker") ||
+      (row?.blockers ?? 0) > 0 ||
+      (row?.unanchoredBlockers ?? 0) > 0
+    ) {
+      return undefined;
+    }
+    if (r.reviewedHeadSha) heads.add(r.reviewedHeadSha);
+    if ((r.clearedThreadIds?.length ?? 0) > 0 || r.sweptStranded) {
+      anyStrandedClearedOrSwept = true;
+      if (r.sweptHeadSha) sweptHeads.add(r.sweptHeadSha);
+    }
+  }
+  if (heads.size === 1) {
+    const [head] = heads;
+    return head;
+  }
+  if (heads.size === 0 && anyStrandedClearedOrSwept && sweptHeads.size === 1) {
+    const [head] = sweptHeads;
+    return head;
+  }
+  return undefined;
+}
+
+/**
+ * Run the single aggregate stale-review dismissal pass after a multi-reviewer
+ * CLI run (each reviewer ran with per-reviewer dismissal disabled). No-op
+ * unless {@link cliAggregateDismissalHeadSha} approves the run. Dismissal
+ * itself re-runs every fail-closed check (summaries, threads, provenance,
+ * freshness) before each write.
+ */
+export async function runCliAggregateStaleDismissal(
+  octokit: Parameters<typeof dismissStaleLoupeRequestChanges>[0],
+  ref: PullRef,
+  logger: Logger,
+  input: Parameters<typeof cliAggregateDismissalHeadSha>[0],
+  dismiss: typeof dismissStaleLoupeRequestChanges = dismissStaleLoupeRequestChanges,
+): Promise<boolean> {
+  const runHeadSha = cliAggregateDismissalHeadSha(input);
+  if (!runHeadSha) {
+    logger.info(
+      "Skipping aggregate stale REQUEST_CHANGES dismissal: filtered, partial, degraded, or blocking run",
+    );
+    return false;
+  }
+  await dismiss(octokit, ref, logger, {
+    runHeadSha,
+    hasActiveBlockers: false,
+    degraded: false,
+    incomplete: false,
+    requireSummary: true,
+    inRunClearedThreadIds: new Set(
+      input.results.flatMap((r) => r.clearedThreadIds ?? []),
+    ),
+  });
+  return true;
+}
 
 const REASONING: readonly ReasoningEffort[] = ["low", "medium", "high"];
 const PRIOR_COMMENTS: readonly PriorComments[] = ["resolve", "delete", "keep"];
@@ -441,6 +572,7 @@ export type CliReviewRunEntry = {
   readonly run: (
     checkoutValid: boolean,
     verifiedHeadSha?: string,
+    prefetchedPull?: PullContext,
   ) => Promise<ReviewResult>;
 };
 
@@ -457,6 +589,8 @@ export async function executeCliReview(input: {
   readonly workdir: string;
   readonly entries: readonly CliReviewRunEntry[];
   readonly checkCheckout?: typeof assertLocalCheckoutMatchesPr;
+  /** Optional shared PullContext fetcher invoked once after checkout checks. */
+  readonly fetchPull?: () => Promise<PullContext | undefined>;
   readonly onResult?: (result: ReviewResult, label?: string) => void;
   readonly onError?: (err: unknown, label?: string) => void;
 }): Promise<{
@@ -475,10 +609,17 @@ export async function executeCliReview(input: {
     checkCheckout: input.checkCheckout,
   });
 
+  const prefetchedPull = input.fetchPull ? await input.fetchPull() : undefined;
+
+  const invoke = (entry: CliReviewRunEntry): Promise<ReviewResult> =>
+    prefetchedPull !== undefined
+      ? entry.run(checkoutValid, verifiedHeadSha, prefetchedPull)
+      : entry.run(checkoutValid, verifiedHeadSha);
+
   if (input.entries.length === 1 && !input.entries[0]?.label) {
     const entry = input.entries[0];
     if (entry) {
-      const result = await entry.run(checkoutValid, verifiedHeadSha);
+      const result = await invoke(entry);
       input.onResult?.(result);
     }
     return { checkoutValid, verifiedHeadSha, failed: 0 };
@@ -487,7 +628,7 @@ export async function executeCliReview(input: {
   let failed = 0;
   for (const entry of input.entries) {
     try {
-      const result = await entry.run(checkoutValid, verifiedHeadSha);
+      const result = await invoke(entry);
       input.onResult?.(result, entry.label);
     } catch (err) {
       failed++;
@@ -930,7 +1071,7 @@ program
   )
   .option(
     "--config <path>",
-    "reviewer-profiles config (.loupe.json) — runs each matching reviewer",
+    "reviewer-profiles config (.loupe.json) - runs each matching reviewer",
   )
   .option("--reviewer <name>", "run only this named reviewer from --config")
   .option(
@@ -1055,6 +1196,9 @@ program
         );
         const timezone = opts.timezone ?? settings.timezone ?? "UTC";
         const dirs = asDirs(opts.dir) ?? settings.dirs;
+        // An explicit `--dir` is an ad-hoc narrowing, never authoritative
+        // PR-wide scope: it can neither scope-clear nor dismiss reviews.
+        const scopeFiltered = asDirs(opts.dir) !== undefined;
         const maxTurns = opts.maxTurns ?? settings.maxTurns;
         const maxComments = opts.maxComments ?? settings.maxComments;
         // --no-prompt-cache explicitly sets false (an override); otherwise defer
@@ -1115,12 +1259,20 @@ program
 
         if (opts.config) {
           let reviewers = loadReviewers(opts.config);
+          const configuredReviewers = reviewers.length;
+          const results: ReviewResult[] = [];
           if (opts.reviewer) {
             reviewers = reviewers.filter((r) => r.name === opts.reviewer);
             if (reviewers.length === 0) {
               throw new Error(`No reviewer named "${opts.reviewer}" in config`);
             }
           }
+          const dismissalPlan = cliStaleDismissalPlan({
+            configuredReviewers,
+            selectedReviewers: reviewers.length,
+            scopeFiltered,
+          });
+          const skipStaleReviewDismissal = dismissalPlan.skipPerReviewer;
           const resolvedReviewers = reviewers.map((r) => ({
             reviewer: r,
             reviewerOpts: resolveCliReviewerOptions({
@@ -1162,27 +1314,48 @@ program
           logger.info("Running reviewers", {
             reviewers: reviewers.map((r) => r.name),
           });
-          // Sequential: harnesses are heavy and may share rate limits. One
-          // failed reviewer does not stop the others; the exit code reports it.
+          // Fetch one shared PullContext so every sequential reviewer evaluates
+          // and sweeps against the same PR head SHA (preventing split-head
+          // suppression in aggregate stale-review dismissal).
           const { failed } = await executeCliReview({
             octokit,
             owner,
             repo,
             pullNumber,
             workdir: opts.workdir,
+            fetchPull: () =>
+              fetchPullContext(octokit, {
+                owner,
+                repo,
+                pull_number: pullNumber,
+              }).catch((err: unknown) => {
+                logger.warn(
+                  "Could not prefetch PR context for multi-reviewer CLI run; each reviewer will fetch independently",
+                  {
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                );
+                return undefined;
+              }),
             entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
               label: r.name,
               agentic: reviewerOpts.agentic,
-              run: (checkoutValid, verifiedHeadSha) =>
+              run: (checkoutValid, verifiedHeadSha, prefetchedPull) =>
                 reviewPullRequest({
                   ...base,
                   ...reviewerOpts,
                   checkoutValid,
                   verifiedHeadSha,
+                  ...(prefetchedPull ? { prefetchedPull } : {}),
+                  ...(skipStaleReviewDismissal
+                    ? { skipStaleReviewDismissal: true }
+                    : {}),
+                  ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
                 }),
             })),
             onResult: (result, label) => {
+              results.push(result);
               logger.info(`[${label}] ${formatResult(result)}`);
               if (opts.dryRun) console.log(renderReview(result));
             },
@@ -1193,6 +1366,20 @@ program
             },
           });
           if (failed > 0) process.exitCode = 1;
+          if (dismissalPlan.aggregate) {
+            await runCliAggregateStaleDismissal(
+              octokit,
+              { owner, repo, pull_number: pullNumber },
+              logger,
+              {
+                results,
+                configuredReviewers,
+                failed,
+                filtered: dismissalPlan.filtered,
+                dryRun: opts.dryRun,
+              },
+            );
+          }
           return;
         }
 
@@ -1220,6 +1407,7 @@ program
                   precedentsText: settings.precedentsText,
                   hotspots: settings.hotspots,
                   incidentMemoryText: settings.incidentMemoryText,
+                  ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
                 }),
             },

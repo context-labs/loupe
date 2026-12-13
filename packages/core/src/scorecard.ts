@@ -5,7 +5,7 @@ import { sanitizeMermaidLabel } from "./diagram";
 import { formatModelDisplay, normalizeModelId } from "./ensemble";
 import { stripLoupeDrawers } from "./markdown-enrich";
 import {
-  DISMISSAL_SUPERSEDED_MARKER,
+  DISMISSAL_SUPERSEDED_MARKER_RE,
   type DismissalMarker,
   VERIFIED_FIXED_LINE_RE,
   getSelfLogin,
@@ -441,7 +441,7 @@ function analyzeThreadLifecycle(
     const text = reply.body.trim();
     if (!text) continue;
     if (reply.isLoupe === true) {
-      const superseded = text.includes(DISMISSAL_SUPERSEDED_MARKER);
+      const superseded = DISMISSAL_SUPERSEDED_MARKER_RE.test(text);
       if (superseded || VERIFIED_FIXED_LINE_RE.test(text)) {
         signal = superseded ? undefined : "loupe-fixed";
         dismissal = undefined;

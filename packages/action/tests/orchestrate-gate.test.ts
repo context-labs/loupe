@@ -204,7 +204,7 @@ describe("runReviews combined-summary freshness gate", () => {
     upsertCombinedSummary.mockClear();
     const outcomes = await runReviews(baseConfig(), logger);
     expect(upsertCombinedSummary).not.toHaveBeenCalled();
-    // The reviewer outcome still surfaces (ok: true) — only the summary post was skipped.
+    // The reviewer outcome still surfaces (ok: true) - only the summary post was skipped.
     expect(outcomes).toHaveLength(1);
     expect(outcomes[0]!.ok).toBe(true);
   });
@@ -239,6 +239,23 @@ describe("runReviews combined-summary freshness gate", () => {
     if (outcomes[0]?.ok) {
       expect(outcomes[0].result.skipped?.reason).toBe("head-moved");
     }
+    expect(upsertCombinedSummary).not.toHaveBeenCalled();
+    state.headSha = "h".repeat(40);
+  });
+
+  it("skips the final combined summary when a push lands after the reviewer published", async () => {
+    state.open = true;
+    state.headSha = "h".repeat(40);
+    state.throws = false;
+    upsertCombinedSummary.mockClear();
+    publishReviewPullRequest.mockImplementationOnce(async () => {
+      // Intervening push after this reviewer's publish gate passed.
+      state.headSha = "n".repeat(40);
+      return "summary body";
+    });
+    const outcomes = await runReviews(baseConfig(), logger);
+    expect(publishReviewPullRequest).toHaveBeenCalled();
+    expect(outcomes[0]?.ok).toBe(true);
     expect(upsertCombinedSummary).not.toHaveBeenCalled();
     state.headSha = "h".repeat(40);
   });

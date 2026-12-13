@@ -31,7 +31,9 @@ import {
   formatModelDisplay,
   formatModelList,
   getSelfLogin,
+  isAuthorizedDismissalActor,
   isBotLogin,
+  isResolveForbiddenError,
   isSameActor,
   listLoupeThreads,
   listOpenLoupeFindings,
@@ -244,7 +246,7 @@ function isOutOfScopeOutcome(o: ReviewerOutcome): boolean {
 
 /**
  * When the PR merged or closed while an `@loupe review` re-review was running,
- * the ack is still resolved — but with a short closure message instead of the
+ * the ack is still resolved - but with a short closure message instead of the
  * verdict summary, so findings never land on a dead PR (issue #39). Returns the
  * closure message, or `undefined` when the PR is still open (post the verdict).
  * Pure so the gate is unit-testable without a network mock.
@@ -254,10 +256,10 @@ export function closureMessageIfPrNotOpen(pr: {
   state: string;
 }): string | undefined {
   if (pr.merged) {
-    return "⏸️ Re-review ran, but the PR merged before loupe could publish — nothing was posted.";
+    return "⏸️ Re-review ran, but the PR merged before loupe could publish - nothing was posted.";
   }
   if (pr.state === "closed") {
-    return "⏸️ Re-review ran, but the PR closed before loupe could publish — nothing was posted.";
+    return "⏸️ Re-review ran, but the PR closed before loupe could publish - nothing was posted.";
   }
   return undefined;
 }
@@ -271,6 +273,7 @@ export function renderReviewCompletion(
   outcomes: readonly ReviewerOutcome[],
   headSha: string,
   dirs: readonly string[] | undefined,
+  options?: { readonly summarySkippedReason?: string },
 ): string {
   const active = outcomes.filter((o) => !isOutOfScopeOutcome(o));
   const outOfScope = outcomes.filter((o) => isOutOfScopeOutcome(o));
@@ -303,6 +306,10 @@ export function renderReviewCompletion(
   } else if (allSkipped) {
     parts.push(
       "The PR changed before loupe could publish, so nothing was posted.",
+    );
+  } else if (options?.summarySkippedReason) {
+    parts.push(
+      "The PR changed before loupe could update the combined summary, so the summary above was left unchanged.",
     );
   } else if (noneRan) {
     parts.push("No reviewer ran, so there is no new verdict.");
@@ -2672,11 +2679,35 @@ export async function resolveInlineThreadContext(
   };
 }
 
+// Reserved lifecycle phrases, compared after `normalizeReservedScan`. A chat
+// line containing any of them is dropped so model output cannot forge a
+// `Verified fixed`, stranded-cleared, superseded, or dismissal record.
+const RESERVED_CHAT_PHRASES = [
+  "✅verifiedfixed",
+  "verifiedfixedin",
+  "✅cleared",
+  "dismissedby@",
+  "loupe:strandedcleared",
+  "loupe:dismissalsuperseded",
+  "loupe:dismissedby",
+  "loupe:reopened",
+] as const;
+
+/** Fold a line for reserved-phrase scanning: NFKC, drop all whitespace, format chars, variation selectors, and Markdown/punctuation decoration. */
+function normalizeReservedScan(line: string): string {
+  return line
+    .normalize("NFKC")
+    .replace(/[\s\p{Cf}\uFE0E\uFE0F*_`~>#|\\[\]()-]/gu, "")
+    .toLowerCase();
+}
+
 /**
  * Strip hidden Loupe control markers (`<!-- loupe:... -->` / `<!-- loupe-review... -->`)
- * and reserved lifecycle confirmation prefixes (`✅ Dismissed by @...`,
- * `✅ Verified fixed in ...`) from model-generated chat output so prompt
- * injection in PR comments cannot forge dismissal or verification records.
+ * and any line carrying a reserved lifecycle phrase (`✅ Verified fixed`,
+ * `✅ Cleared`, `Dismissed by @`, stranded-cleared / superseded / dismissed-by
+ * markers) regardless of leading Unicode whitespace (NBSP, zero-width) or
+ * Markdown decoration, so prompt injection in PR comments cannot forge
+ * dismissal, verification, or clearance records.
  */
 export function sanitizeChatOutput(text: string): string {
   let out = text;
@@ -2686,10 +2717,12 @@ export function sanitizeChatOutput(text: string): string {
     out = out.replace(/<!--\s*loupe\b[\s\S]*?-->/gi, "");
   } while (out !== prev);
   return out
-    .replace(
-      /^[ \t>*-]*(?:[#*_`]+[ \t]*)*✅[ \t]*(?:Dismissed by @|Verified fixed in\b).*$/gim,
-      "",
-    )
+    .split(/\r?\n/)
+    .filter((line) => {
+      const folded = normalizeReservedScan(line);
+      return !RESERVED_CHAT_PHRASES.some((p) => folded.includes(p));
+    })
+    .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -2861,11 +2894,30 @@ export async function handleComment(
         selfLogin = undefined;
       }
     }
-    const alreadyHasDismissalMarker = priorReplies.some(
-      (r) =>
-        Boolean(parseTrustedDismissalReply(r.body)) &&
-        (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
-    );
+    const priorDismissal = priorReplies
+      .filter(
+        (r) =>
+          !r.hasLeadingWhitespace &&
+          (selfLogin ? isSameActor(r.author, selfLogin) : isBotLogin(r.author)),
+      )
+      .map((r) => parseTrustedDismissalReply(r.body))
+      .findLast((parsed) => parsed !== undefined);
+    // The idempotent retry ack must not bypass authorization: a prior
+    // confirmation only short-circuits when its recorded actor is positively
+    // authorized now. Otherwise post a fresh confirmation for the current
+    // (gate-authorized) commenter so the thread carries a valid record.
+    let alreadyHasDismissalMarker = false;
+    if (priorDismissal && typeof isAuthorizedDismissalActor === "function") {
+      try {
+        alreadyHasDismissalMarker = await isAuthorizedDismissalActor(
+          octokit,
+          ref,
+          priorDismissal.actor,
+        );
+      } catch {
+        alreadyHasDismissalMarker = false;
+      }
+    }
     const loupeThread = threadCtx.loupeThread;
     const maybeDismissStaleRequestChanges = async (): Promise<void> => {
       if (
@@ -2901,8 +2953,27 @@ export async function handleComment(
       : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
     let dismissedThread = false;
     try {
+      // An unresolved thread always gets a FRESH confirmation (never a reused
+      // older clearance). When GitHub forbids resolving (`viewerCanResolve:
+      // false`), the confirmation alone is the authorized clearance record.
       if (!threadCtx.loupeThread.isResolved) {
-        await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+        try {
+          await resolveReviewThread(octokit, threadCtx.loupeThread.threadId);
+        } catch (err) {
+          if (
+            typeof isResolveForbiddenError !== "function" ||
+            !isResolveForbiddenError(err)
+          ) {
+            throw err;
+          }
+          logger.warn(
+            "Cannot resolve Loupe thread; posting dismissal confirmation on the open thread",
+            {
+              thread: threadCtx.loupeThread.threadId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
       }
       await reply.post(confirmation);
       dismissedThread = true;
@@ -2959,6 +3030,7 @@ export async function handleComment(
       const fallbackWorkdir = hasPrHead
         ? undefined
         : mkdtempSync(join(tmpdir(), "loupe-review-"));
+      let summarySkippedReason: string | undefined;
       try {
         // Reviewer failures are already reported per reviewer by runReviews;
         // only a setup error reaches the catch below. Outcomes are returned so
@@ -2972,6 +3044,9 @@ export async function handleComment(
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
             prefetchedReviewers,
+            onSummarySkipped: (reason) => {
+              summarySkippedReason = reason;
+            },
           },
         );
       } finally {
@@ -3009,7 +3084,12 @@ export async function handleComment(
             )?.result.reviewedHeadSha ?? initialPr.head.sha;
           await reply.update(
             ackId,
-            renderReviewCompletion(outcomes, reviewedHeadSha, config.dirs),
+            renderReviewCompletion(
+              outcomes,
+              reviewedHeadSha,
+              config.dirs,
+              summarySkippedReason ? { summarySkippedReason } : undefined,
+            ),
           );
         }
       } catch (ackErr: unknown) {

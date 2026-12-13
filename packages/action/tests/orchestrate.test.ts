@@ -101,6 +101,7 @@ const mockProduce = vi.fn(async (input: RunInput): Promise<ProducedReview> => {
     refreshPaths: new Set(["svc/billing.ts"]),
     headPaths: new Set(["svc/billing.ts"]),
     fileCount: 1,
+    ...(emptyScript[name] ? { empty: emptyScript[name] } : {}),
   };
 });
 const mockPublish = vi.fn(
@@ -157,6 +158,12 @@ vi.mock("../src/run", () => ({
     inline: readonly Finding[] = p.inline,
     d: ReviewDiagnostics = p.diagnostics,
   ) => {
+    if (p.empty) {
+      // Empty (scope-cleared / no-delta) results use the real core mapping.
+      return (
+        core["reviewResultFromProduced"] as (...args: unknown[]) => ReviewResult
+      )(p, inline, d);
+    }
     const cap = p.commentCap ?? 10;
     const cappedInline = inline.slice(0, cap);
     const overflow = inline.slice(cap);
@@ -245,7 +252,9 @@ vi.mock("@loupe/core", () => ({
 }));
 
 // Imported after the mocks so runReviews calls our stubs.
-const { encodeSummaryRow, parseSummaryRow } = await import("@loupe/core");
+const { encodeSummaryRow, getLastReviewed, parseSummaryRow } =
+  await import("@loupe/core");
+const PR_REF = { owner: "acme", repo: "app", pull_number: 7 };
 const { statusForOutcomes, summarizeOutputs } = await import("../src/output");
 const {
   CombinedSummaryPublicationError,
@@ -267,6 +276,15 @@ let findingsScript: Record<string, Finding[]> = {};
 let uncertainScript: Record<string, Finding[]> = {};
 let droppedScript: Record<string, Note[]> = {};
 let diagnosticsScript: Record<string, Partial<ReviewDiagnostics>> = {};
+let emptyScript: Record<
+  string,
+  {
+    readonly summary: string;
+    readonly scopeCleared?: boolean;
+    readonly clearedThreadIds?: readonly string[];
+    readonly sweptStranded?: boolean;
+  }
+> = {};
 
 function baseConfig(
   configPath: string | undefined,
@@ -317,6 +335,7 @@ logger.child.mockReturnValue(logger);
 
 function reset() {
   findingsScript = {};
+  emptyScript = {};
   uncertainScript = {};
   droppedScript = {};
   diagnosticsScript = {};
@@ -751,6 +770,53 @@ describe("runReviews streamingPublication mode", () => {
     expect(summaryCalls).toHaveLength(2);
     expect(summaryCalls[1]).not.toContain("⏳ Running");
     expect(summaryCalls[1]).not.toContain("loupe:stub:pending");
+  });
+
+  it("skips progressive and final combined summary writes after an intervening push moves the head", async () => {
+    reset();
+    mockPullTitle = "feat: push mid-run";
+    findingsScript = {
+      "backend-critical": [f("svc/billing.ts", 42, "blocker", "real bug")],
+      tests: [],
+    };
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let checks = 0;
+    // Call 1: fast reviewer's publish gate at the reviewed head. A push then
+    // lands, so every later freshness check reports head-moved.
+    checkPublishableScript = async () => {
+      checks++;
+      return checks === 1
+        ? ({ publishable: true } as const)
+        : ({ publishable: false, reason: "head-moved" } as const);
+    };
+    produceHook = async (name) => {
+      if (name === "tests") await slowGate;
+    };
+    const path = writeConfig([{ name: "backend-critical" }, { name: "tests" }]);
+    const cfg: Config = {
+      ...baseConfig(path, true),
+      streamingPublication: true,
+    };
+    const runPromise = runReviews(cfg, logger as any);
+    await vi.waitFor(() => {
+      expect(checks).toBeGreaterThanOrEqual(2);
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    // Progressive summary must not be written for a stale head.
+    expect(summaryCalls).toHaveLength(0);
+    releaseSlow();
+    await runPromise;
+    expect(publishCalls.map((c) => c.reviewer)).toEqual(["backend-critical"]);
+    // Final combined summary must not be written either.
+    expect(summaryCalls).toHaveLength(0);
+    expect(mockCheckPublishable).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "b".repeat(40),
+    );
   });
 
   it("does not poison publishedEntries when a fast reviewer skips on head-moved", async () => {
@@ -3789,6 +3855,260 @@ describe("streaming upgrade model and consensus threading", () => {
   });
 });
 
+describe("scope-cleared vs no-delta reviewer sections", () => {
+  const cleanResult = (name: string, extra: Partial<ReviewResult> = {}) => ({
+    name,
+    ok: true as const,
+    result: {
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: "No changed files in scope.",
+      inline: [],
+      overflow: [],
+      dropped: [],
+      diagnostics: {
+        mode: "agentic",
+        verify: "skipped",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+        outOfScopeDropped: 0,
+        profileDropped: 0,
+        verifyDropped: 0,
+        dismissedDropped: 0,
+        crossReviewerDropped: 0,
+        cappedDropped: 0,
+        offDiff: 0,
+        salvagedFindings: 0,
+        degradedLegs: [],
+      } as ReviewDiagnostics,
+      ...extra,
+    },
+  });
+
+  it("renders a scope-cleared stub with an explicit clean row, and keeps the no-delta not-run stub", () => {
+    const body = renderCombinedSummary([
+      cleanResult("cleared", { scopeCleared: true }),
+      cleanResult("nodelta", {
+        summary: "No in-scope changes since the last review.",
+      }),
+    ]);
+    const section = (name: string) =>
+      body
+        .split(`<!-- loupe:section:${name}:start -->`)[1]
+        ?.split(`<!-- loupe:section:${name}:end -->`)[0] ?? "";
+    expect(section("cleared")).toContain("<!-- loupe:stub:scope-cleared -->");
+    expect(section("cleared")).not.toContain("<!-- loupe:stub:not-run -->");
+    expect(parseSummaryRow(section("cleared"))).toMatchObject({
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+    });
+    expect(section("nodelta")).toContain("<!-- loupe:stub:not-run -->");
+    expect(section("nodelta")).not.toContain("scope-cleared");
+  });
+
+  it("an untriggered whenChanged section stamps a baseline reset instead of a last-reviewed SHA", async () => {
+    const head = "b".repeat(40);
+    const body = renderCombinedSummary([
+      cleanResult("trig", {
+        scopeCleared: true,
+        resetBaseline: true,
+        reviewedHeadSha: head,
+      }),
+      cleanResult("cleared", { scopeCleared: true, reviewedHeadSha: head }),
+    ]);
+    const section = (name: string) =>
+      body
+        .split(`<!-- loupe:section:${name}:start -->`)[1]
+        ?.split(`<!-- loupe:section:${name}:end -->`)[0] ?? "";
+    expect(section("trig")).toContain("<!-- loupe:stub:scope-cleared -->");
+    expect(section("trig")).not.toContain("<!-- loupe:summary:trig sha=");
+    expect(section("cleared")).toContain(
+      `<!-- loupe:summary:cleared sha=${head} -->`,
+    );
+    // Never triggered, or triggered at an older head: either way the next
+    // trigger must run a full review, never a delta from this head or older.
+    const history = {
+      self: "bot",
+      issueComments: [
+        {
+          user: { login: "bot" },
+          body: `old\n<!-- loupe:summary:stale -->\n<!-- loupe:summary:trig sha=${"a".repeat(40)} -->`,
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          user: { login: "bot" },
+          body,
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+    };
+    await expect(
+      getLastReviewed({} as never, PR_REF, "trig", history),
+    ).resolves.toEqual({ unknown: false });
+    await expect(
+      getLastReviewed({} as never, PR_REF, "cleared", history),
+    ).resolves.toEqual({ unknown: false, sha: head });
+  });
+
+  it("runs stale-review dismissal when one reviewer is scope-cleared and the rest are clean", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "fix: revert beta files";
+      emptyScript = {
+        beta: { summary: "No changed files in scope.", scopeCleared: true },
+      };
+      const outcomes = await runReviews(
+        { ...baseConfig(cfgPath, true), streamingPublication },
+        logger as any,
+      );
+      const beta = outcomes.find((o) => o.name === "beta");
+      expect(beta?.ok && beta.result.scopeCleared).toBe(true);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+      expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({
+          runHeadSha: "b".repeat(40),
+          incomplete: false,
+          combinedSummaryBody: expect.stringContaining(
+            "<!-- loupe:stub:scope-cleared -->",
+          ),
+        }),
+      );
+    }
+  });
+
+  it("stamps the scope-cleared section with a per-reviewer summary marker at the cleared head", () => {
+    const sha = "c".repeat(40);
+    const body = renderCombinedSummary([
+      cleanResult("cleared", { scopeCleared: true, reviewedHeadSha: sha }),
+    ]);
+    const section =
+      body
+        .split("<!-- loupe:section:cleared:start -->")[1]
+        ?.split("<!-- loupe:section:cleared:end -->")[0] ?? "";
+    expect(section).toContain(`<!-- loupe:summary:cleared sha=${sha} -->`);
+  });
+
+  it("converts a scope-cleared outcome to skipped when the head moved, in batch and streaming", async () => {
+    const cfgPath = writeConfig([{ name: "beta" }]);
+    for (const streamingPublication of [false, true]) {
+      reset();
+      mockPullTitle = "fix: revert beta files";
+      checkPublishableScript = async () => ({
+        publishable: false,
+        reason: "head-moved",
+      });
+      emptyScript = {
+        beta: { summary: "No changed files in scope.", scopeCleared: true },
+      };
+      const outcomes = await runReviews(
+        { ...baseConfig(cfgPath, true), streamingPublication },
+        logger as any,
+      );
+      const beta = outcomes.find((o) => o.name === "beta");
+      expect(beta?.ok).toBe(true);
+      if (!beta?.ok) throw new Error("unreachable");
+      expect(beta.result.scopeCleared).toBeUndefined();
+      expect(beta.result.reviewedHeadSha).toBeUndefined();
+      expect(beta.result.skipped).toEqual({ reason: "head-moved" });
+      expect(renderCombinedSummary(outcomes)).toContain(
+        "<!-- loupe:stub:skipped -->",
+      );
+      expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+    }
+  });
+
+  it("dismisses when every reviewer is scope-cleared, but not when all are no-delta", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }]);
+    reset();
+    mockPullTitle = "fix: revert everything";
+    emptyScript = {
+      alpha: { summary: "No changed files in scope.", scopeCleared: true },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+
+    reset();
+    mockPullTitle = "chore: no delta";
+    emptyScript = {
+      alpha: { summary: "No in-scope changes since the last review." },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+
+    reset();
+    mockPullTitle = "chore: no delta with stranded clearance";
+    emptyScript = {
+      alpha: {
+        summary: "No in-scope changes since the last review.",
+        clearedThreadIds: ["T_stranded"],
+      },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        runHeadSha: "b".repeat(40),
+        inRunClearedThreadIds: new Set(["T_stranded"]),
+      }),
+    );
+
+    reset();
+    mockPullTitle = "chore: no delta with directly resolved stranded thread";
+    emptyScript = {
+      alpha: {
+        summary: "No in-scope changes since the last review.",
+        sweptStranded: true,
+      },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        runHeadSha: "b".repeat(40),
+        inRunClearedThreadIds: new Set(),
+      }),
+    );
+  });
+
+  it("notifies onSummarySkipped when the final combined summary is withheld after a mid-run head move", async () => {
+    const cfgPath = writeConfig([{ name: "alpha" }, { name: "beta" }]);
+    reset();
+    mockPullTitle = "feat: mid-run push";
+    let moved = false;
+    publishHook = async (reviewer) => {
+      if (reviewer === "alpha") moved = true;
+    };
+    checkPublishableScript = async () =>
+      moved
+        ? { publishable: false, reason: "head-moved" }
+        : { publishable: true };
+    findingsScript = {
+      alpha: [f("svc/billing.ts", 42, "warning", "w1")],
+      beta: [f("svc/billing.ts", 50, "warning", "w2")],
+    };
+    const skippedReasons: string[] = [];
+    await runReviews(baseConfig(cfgPath, true), logger as any, {
+      onSummarySkipped: (reason) => skippedReasons.push(reason),
+    });
+    expect(skippedReasons).toEqual(["head-moved"]);
+    expect(summaryCalls).toHaveLength(0);
+  });
+});
+
 describe("runReviews native check run", () => {
   const head = "b".repeat(40);
 
@@ -3859,6 +4179,10 @@ describe("runReviews native check run", () => {
     expect(create).not.toHaveBeenCalled();
 
     checkPrOpenScript = async () => ({ open: false, reason: "merged" });
+    checkPublishableScript = async () => ({
+      publishable: false,
+      reason: "merged",
+    });
     await runReviews(baseConfig(path, true), logger as any);
     expect(create).not.toHaveBeenCalled();
   });
@@ -3944,6 +4268,7 @@ describe("runReviews native check run", () => {
     const create = vi.fn(async () => ({ data: { id: 15 } }));
     mockChecks = { create };
     const prior = [
+      "## 🔍 Loupe review",
       "<!-- loupe:section:code:start -->",
       encodeSummaryRow({
         verdict: "🔴 1 blocker",

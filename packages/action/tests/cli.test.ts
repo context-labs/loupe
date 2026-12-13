@@ -16,8 +16,12 @@ import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ReviewResult } from "@loupe/core";
+
 import {
   buildLocalReviewerSpecs,
+  cliAggregateDismissalHeadSha,
+  cliStaleDismissalPlan,
   executeCliReview,
   formatLocalReviewText,
   isPathInsideDir,
@@ -28,6 +32,7 @@ import {
   resolveCliReviewerOptions,
   resolveEvalConfigPath,
   resolveToken,
+  runCliAggregateStaleDismissal,
 } from "../src/cli";
 import type { LoupeSettings, Reviewer } from "../src/reviewers";
 
@@ -977,5 +982,276 @@ describe("loadCliSettings WhipGuard enforcement", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("multi-reviewer CLI aggregate stale-review dismissal", () => {
+  const HEAD = "d".repeat(40);
+  const cleanResult = (over: Partial<ReviewResult> = {}): ReviewResult =>
+    ({
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: "ok",
+      inline: [],
+      overflow: [],
+      dropped: [],
+      reviewedHeadSha: HEAD,
+      diagnostics: {
+        mode: "agentic",
+        verify: "skipped",
+        incremental: "full",
+        malformedDropped: { findings: 0, concerns: 0 },
+        outOfScopeDropped: 0,
+        profileDropped: 0,
+        verifyDropped: 0,
+        dismissedDropped: 0,
+        offDiff: 0,
+        salvagedFindings: 0,
+        crossReviewerDropped: 0,
+        cappedDropped: 0,
+        degradedLegs: [],
+      },
+      ...over,
+    }) as unknown as ReviewResult;
+  const base = {
+    configuredReviewers: 2,
+    failed: 0,
+    filtered: false,
+    dryRun: false,
+  };
+  const logger = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: vi.fn(),
+  } as unknown as Logger;
+  const ref = { owner: "acme", repo: "app", pull_number: 7 };
+
+  it("runs one aggregate dismissal pass after all reviewers finish clean", async () => {
+    const dismiss = vi.fn(async () => ({ dismissedReviewIds: [1] }));
+    const ran = await runCliAggregateStaleDismissal(
+      {} as never,
+      ref,
+      logger,
+      { ...base, results: [cleanResult(), cleanResult()] },
+      dismiss as never,
+    );
+    expect(ran).toBe(true);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledWith({}, ref, logger, {
+      runHeadSha: HEAD,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+      requireSummary: true,
+      inRunClearedThreadIds: new Set(),
+    });
+  });
+
+  it("passes the union of every reviewer's in-run cleared thread IDs", async () => {
+    const dismiss = vi.fn(async () => ({ dismissedReviewIds: [1] }));
+    await runCliAggregateStaleDismissal(
+      {} as never,
+      ref,
+      logger,
+      {
+        ...base,
+        results: [
+          cleanResult({ clearedThreadIds: ["t-1"] }),
+          cleanResult({ clearedThreadIds: ["t-2", "t-1"] }),
+        ],
+      },
+      dismiss as never,
+    );
+    expect(dismiss).toHaveBeenCalledWith(
+      {},
+      ref,
+      logger,
+      expect.objectContaining({
+        inRunClearedThreadIds: new Set(["t-1", "t-2"]),
+      }),
+    );
+  });
+
+  it("dismisses on pure no-delta runs when a reviewer directly resolved a stranded thread", async () => {
+    const dismiss = vi.fn(async () => ({ dismissedReviewIds: [1] }));
+    const head = "a".repeat(40);
+    await runCliAggregateStaleDismissal(
+      {} as never,
+      ref,
+      logger,
+      {
+        ...base,
+        results: [
+          cleanResult({ reviewedHeadSha: undefined }),
+          cleanResult({
+            reviewedHeadSha: undefined,
+            sweptStranded: true,
+            sweptHeadSha: head,
+          }),
+        ],
+      },
+      dismiss as never,
+    );
+    expect(dismiss).toHaveBeenCalledWith(
+      {},
+      ref,
+      logger,
+      expect.objectContaining({
+        runHeadSha: head,
+        inRunClearedThreadIds: new Set(),
+      }),
+    );
+  });
+
+  it("executeCliReview prefetches one PullContext after checkout validation and shares it across sequential reviewers", async () => {
+    const sharedPull = {
+      title: "feat: shared head",
+      description: "",
+      baseSha: "0".repeat(40),
+      headSha: "a".repeat(40),
+      files: [],
+      headPaths: new Set<string>(),
+      filesTruncated: false,
+    };
+    const fetchPull = vi.fn(async () => sharedPull);
+    const seenHeads: Array<string | undefined> = [];
+    const octokit = {
+      pulls: {
+        get: vi.fn(async () => ({
+          data: { head: { sha: sharedPull.headSha, ref: "feat/x" } },
+        })),
+      },
+    };
+    await executeCliReview({
+      octokit: octokit as never,
+      owner: "acme",
+      repo: "app",
+      pullNumber: 7,
+      workdir: "/tmp",
+      checkCheckout: vi.fn(),
+      fetchPull,
+      entries: [
+        {
+          label: "alpha",
+          agentic: true,
+          run: async (_v, _sha, pull) => {
+            seenHeads.push(pull?.headSha);
+            return cleanResult({ reviewedHeadSha: pull?.headSha });
+          },
+        },
+        {
+          label: "beta",
+          agentic: true,
+          run: async (_v, _sha, pull) => {
+            seenHeads.push(pull?.headSha);
+            return cleanResult({ reviewedHeadSha: pull?.headSha });
+          },
+        },
+      ],
+    });
+    expect(fetchPull).toHaveBeenCalledTimes(1);
+    expect(seenHeads).toEqual([sharedPull.headSha, sharedPull.headSha]);
+  });
+
+  it("skips the aggregate pass for filtered, partial, failed, degraded, blocking, dry, or split-head runs", async () => {
+    const results = [cleanResult(), cleanResult()];
+    const cases = [
+      { ...base, results, filtered: true },
+      { ...base, results, dryRun: true },
+      { ...base, results, failed: 1 },
+      { ...base, results: [cleanResult()] },
+      {
+        ...base,
+        results: [
+          cleanResult(),
+          cleanResult({
+            diagnostics: {
+              ...cleanResult().diagnostics,
+              incremental: "unknown",
+            },
+          }),
+        ],
+      },
+      {
+        ...base,
+        results: [cleanResult(), cleanResult({ requestedChanges: true })],
+      },
+      {
+        ...base,
+        results: [
+          cleanResult(),
+          cleanResult({ skipped: { reason: "head-moved" } } as never),
+        ],
+      },
+      {
+        ...base,
+        results: [
+          cleanResult(),
+          cleanResult({ reviewedHeadSha: "e".repeat(40) }),
+        ],
+      },
+    ];
+    for (const input of cases) {
+      expect(cliAggregateDismissalHeadSha(input)).toBeUndefined();
+      const dismiss = vi.fn();
+      expect(
+        await runCliAggregateStaleDismissal(
+          {} as never,
+          ref,
+          logger,
+          input,
+          dismiss as never,
+        ),
+      ).toBe(false);
+      expect(dismiss).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("cliStaleDismissalPlan", () => {
+  it("dismisses per reviewer when --reviewer selects the only configured reviewer", () => {
+    // Regression: `--reviewer` used to force skipStaleReviewDismissal, while
+    // the aggregate pass only runs for multi-reviewer configs, so a
+    // single-reviewer config never dismissed stale REQUEST_CHANGES.
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 1,
+        selectedReviewers: 1,
+        scopeFiltered: false,
+      }),
+    ).toEqual({ skipPerReviewer: false, aggregate: false, filtered: false });
+  });
+
+  it("skips per-reviewer dismissal and marks the aggregate filtered when --reviewer drops configured reviewers", () => {
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 3,
+        selectedReviewers: 1,
+        scopeFiltered: false,
+      }),
+    ).toEqual({ skipPerReviewer: true, aggregate: true, filtered: true });
+  });
+
+  it("defers multi-reviewer dismissal to one unfiltered aggregate pass", () => {
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 2,
+        selectedReviewers: 2,
+        scopeFiltered: false,
+      }),
+    ).toEqual({ skipPerReviewer: true, aggregate: true, filtered: false });
+  });
+
+  it("marks --dir scope-filtered runs filtered", () => {
+    expect(
+      cliStaleDismissalPlan({
+        configuredReviewers: 1,
+        selectedReviewers: 1,
+        scopeFiltered: true,
+      }).filtered,
+    ).toBe(true);
   });
 });

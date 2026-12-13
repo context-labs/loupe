@@ -4,11 +4,16 @@ import { describe, expect, it, vi } from "vitest";
 import {
   dismissStaleLoupeRequestChanges,
   encodeSummaryRow,
+  formatDismissalMarker,
+  formatDismissalSupersededReply,
+  formatStrandedClearedReply,
   getLastReviewed,
   getSelfLogin,
+  isLoupeClearanceReply,
   makeMarker,
   makeReviewMarker,
   parseLoupeReviewMarker,
+  parseTrustedDismissalReply,
   postReview,
   submitRequestChangesReview,
   upsertCombinedSummary,
@@ -34,20 +39,28 @@ function makeLogger() {
   return logger;
 }
 
+/**
+ * Build a combined summary in Loupe's real structure: heading first, then the
+ * sections, then the protected footer (optional state line directly above the
+ * trailing `loupe:summary:combined` marker).
+ */
 function makeCombinedSummary(
   sections: ReadonlyArray<{
     readonly reviewer: string;
     readonly row: CombinedSummaryRow;
     readonly extraBody?: string;
   }>,
+  stateLine?: string,
 ): string {
-  const parts = ["<!-- loupe:summary:combined -->"];
+  const parts = ["## 🔍 Loupe review · ✅ No issues"];
   for (const s of sections) {
     parts.push(`<!-- loupe:section:${s.reviewer}:start -->`);
     parts.push(encodeSummaryRow(s.row));
     if (s.extraBody) parts.push(s.extraBody);
     parts.push(`<!-- loupe:section:${s.reviewer}:end -->`);
   }
+  if (stateLine) parts.push(stateLine);
+  parts.push("<!-- loupe:summary:combined -->");
   return parts.join("\n");
 }
 
@@ -581,15 +594,15 @@ describe("dismissStaleLoupeRequestChanges", () => {
         {
           id: 901,
           user: { login: "shared-maintainer" },
-          body: [
-            makeCombinedSummary([
+          body: makeCombinedSummary(
+            [
               {
                 reviewer: "backend",
                 row: { verdict: "✅ LGTM", scope: "full", blockers: 0 },
               },
-            ]),
+            ],
             '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[36]} -->',
-          ].join("\n\n"),
+          ),
         },
       ],
       reviewCommentsByReviewId: {
@@ -2317,15 +2330,15 @@ describe("dismissStaleLoupeRequestChanges", () => {
     const listReviews = vi.fn();
     const listComments = vi.fn();
     const dismissReview = vi.fn(async () => ({}));
-    const patCombinedWithRecordedId = [
-      makeCombinedSummary([
+    const patCombinedWithRecordedId = makeCombinedSummary(
+      [
         {
           reviewer: "backend",
           row: { verdict: "✅ No issues", scope: "full", blockers: 0 },
         },
-      ]),
+      ],
       '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[204]} -->',
-    ].join("\n");
+    );
     const patOctokit = {
       users: {
         getAuthenticated: vi.fn(async () => {
@@ -2560,5 +2573,565 @@ describe("dismissStaleLoupeRequestChanges", () => {
     expect(dismissReview).toHaveBeenCalledWith(
       expect.objectContaining({ review_id: 206 }),
     );
+  });
+});
+
+describe("round-2 quoted summary marker spoofing under a shared PAT", () => {
+  const SELF = "shared-pat-human";
+  const humanReview = (id: number) => ({
+    id,
+    state: "CHANGES_REQUESTED",
+    user: { login: SELF },
+    body: "Human review: please fix naming.",
+  });
+  const realCombined = {
+    id: 800,
+    user: { login: SELF },
+    body: makeCombinedSummary([
+      {
+        reviewer: "backend",
+        row: { verdict: "✅ No issues", scope: "full", blockers: 0 },
+      },
+    ]),
+  };
+
+  it("never imports reviewIds from a prose-wrapped or quoted combined marker", async () => {
+    const spoof = {
+      id: 801,
+      user: { login: SELF },
+      body: [
+        "Quoting Loupe's footer for the team:",
+        '<!-- loupe:state:{"v":1,"reviewers":{},"reviewIds":[999]} -->',
+        "<!-- loupe:summary:combined -->",
+      ].join("\n"),
+    };
+    const quoted = {
+      id: 802,
+      user: { login: SELF },
+      body: [
+        "> ## 🔍 Loupe review · ✅ No issues",
+        '<!-- loupe:state:{"v":1,"reviewers":{},"reviewIds":[998]} -->',
+        "<!-- loupe:summary:combined -->",
+      ].join("\n"),
+    };
+    for (const fake of [spoof, quoted]) {
+      const { octokit, dismissReview } = makeDismissOctokit({
+        selfLogin: SELF,
+        reviews: [humanReview(999), humanReview(998)],
+        issueComments: [realCombined, fake],
+      });
+      const res = await dismissStaleLoupeRequestChanges(
+        octokit,
+        REF,
+        makeLogger(),
+        { runHeadSha: SHA_HEAD, requireSummary: true },
+      );
+      expect(res.dismissedReviewIds).toEqual([]);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+
+    // upsertCombinedSummary must not carry the spoofed IDs into the real footer.
+    const listComments = vi.fn();
+    const upsertApi = {
+      paginate: vi.fn(async (fn: unknown) =>
+        fn === listComments ? [realCombined, spoof] : [],
+      ),
+      users: {
+        getAuthenticated: vi.fn(async () => ({ data: { login: SELF } })),
+      },
+      issues: {
+        listComments,
+        createComment: vi.fn(async () => ({})),
+        updateComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+    const { body: merged } = await upsertCombinedSummary(
+      upsertApi,
+      REF,
+      realCombined.body,
+    );
+    expect(merged).not.toContain("999");
+  });
+
+  it("never imports reviewIds from a prose-wrapped standalone summary footer", async () => {
+    const spoof = {
+      id: 803,
+      user: { login: SELF },
+      body: [
+        "Hey, Loupe printed this earlier:",
+        '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[997]} -->',
+        `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+      ].join("\n"),
+    };
+    const { octokit, dismissReview } = makeDismissOctokit({
+      selfLogin: SELF,
+      reviews: [humanReview(997)],
+      issueComments: [realCombined, spoof],
+    });
+    const res = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      makeLogger(),
+      { runHeadSha: SHA_HEAD, requireSummary: true },
+    );
+    expect(res.dismissedReviewIds).toEqual([]);
+    expect(dismissReview).not.toHaveBeenCalled();
+
+    // A trusted standalone with the same IDs is honored (positive control).
+    const trusted = {
+      id: 804,
+      user: { login: SELF },
+      body: [
+        "## 🔍 Loupe · backend · ✅ No issues",
+        "",
+        '<!-- loupe:state:{"v":1,"reviewers":{"backend":{"b":0,"u":0}},"reviewIds":[997]} -->',
+        `<!-- loupe:summary:backend sha=${SHA_OLD} -->`,
+      ].join("\n"),
+    };
+    const ok = makeDismissOctokit({
+      selfLogin: SELF,
+      reviews: [humanReview(997)],
+      issueComments: [realCombined, trusted],
+    });
+    expect(
+      await dismissStaleLoupeRequestChanges(ok.octokit, REF, makeLogger(), {
+        runHeadSha: SHA_HEAD,
+        requireSummary: true,
+      }),
+    ).toEqual({ dismissedReviewIds: [997] });
+  });
+});
+
+describe("dismissStaleLoupeRequestChanges with viewerCanResolve=false open threads", () => {
+  const review = [
+    {
+      id: 300,
+      state: "CHANGES_REQUESTED",
+      user: { login: "github-actions[bot]" },
+      body: makeReviewMarker("backend", SHA_OLD),
+    },
+  ];
+  const root = {
+    databaseId: 3001,
+    url: "https://github.com/acme/app/pull/42#discussion_r3001",
+    author: { login: "github-actions" },
+    body: `🔴 **Blocker** · \`backend\`\n\nSQL injection.\n\n${makeMarker("backend", SHA_OLD)}`,
+  };
+  const reply = (author: string, body: string, id: number) => ({
+    databaseId: id,
+    url: `https://github.com/acme/app/pull/42#discussion_r${id}`,
+    author: { login: author },
+    replyTo: { id: "C_3001" },
+    body,
+  });
+  const openThread = (
+    replies: readonly Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ) => ({
+    id: "PRRT_OPEN",
+    isResolved: false,
+    isOutdated: false,
+    path: "src/db.ts",
+    line: 20,
+    comments: { nodes: [root, ...replies] },
+    ...extra,
+  });
+  const run = async (
+    thread: Record<string, unknown>,
+    opts: FakeDismissOctokitOpts = {},
+    dismissOpts: {
+      allowAnchoredInlineBlockers?: boolean;
+      inRunClearedThreadIds?: ReadonlySet<string>;
+    } = {},
+  ) => {
+    const logger = makeLogger();
+    const fake = makeDismissOctokit({
+      reviews: review,
+      graphqlThreads: [thread],
+      ...opts,
+    });
+    const res = await dismissStaleLoupeRequestChanges(
+      fake.octokit,
+      REF,
+      logger,
+      { runHeadSha: SHA_HEAD, ...dismissOpts },
+    );
+    return { res, logger, ...fake };
+  };
+  const blocked = {
+    dismissedReviewIds: [],
+    skippedReason: "open-blocker-threads",
+  };
+  const verified = reply(
+    "github-actions",
+    "✅ Verified fixed in `bbbbbbb`.",
+    3002,
+  );
+
+  it("dismisses when the latest bot reply is Verified fixed", async () => {
+    const { res, dismissReview } = await run(
+      openThread([verified], { viewerCanResolve: false }),
+    );
+    expect(res).toEqual({ dismissedReviewIds: [300] });
+    expect(dismissReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("dismisses when the latest bot reply is a stranded-cleared note at the run head", async () => {
+    const { res } = await run(
+      openThread(
+        [
+          reply(
+            "github-actions",
+            formatStrandedClearedReply(undefined, SHA_HEAD),
+            3003,
+          ),
+        ],
+        { viewerCanResolve: false },
+      ),
+    );
+    expect(res).toEqual({ dismissedReviewIds: [300] });
+  });
+
+  it("dismisses when the latest bot reply is dismissal-superseded at the run head", async () => {
+    const { res } = await run(
+      openThread(
+        [
+          reply(
+            "github-actions",
+            formatDismissalSupersededReply(SHA_HEAD),
+            3004,
+          ),
+        ],
+        { viewerCanResolve: false },
+      ),
+    );
+    expect(res).toEqual({ dismissedReviewIds: [300] });
+  });
+
+  it("fails closed on legacy sha-less stranded-cleared and superseded markers", async () => {
+    for (const body of [
+      formatStrandedClearedReply(),
+      "ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded -->",
+    ]) {
+      const { res, dismissReview } = await run(
+        openThread([reply("github-actions", body, 3003)], {
+          viewerCanResolve: false,
+        }),
+      );
+      expect(res).toEqual(blocked);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fails closed on Verified fixed from an older head at a new run head", async () => {
+    for (const body of [
+      "✅ Verified fixed in `aaaaaaa`.",
+      formatStrandedClearedReply(undefined, SHA_OLD),
+      formatDismissalSupersededReply(SHA_OLD),
+    ]) {
+      const { res, dismissReview } = await run(
+        openThread([reply("github-actions", body, 3002)], {
+          viewerCanResolve: false,
+        }),
+      );
+      expect(res).toEqual(blocked);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fails closed on resolve-then-reopen bot clearance during @loupe dismiss", async () => {
+    for (const body of [
+      "✅ Verified fixed in `bbbbbbb`.",
+      formatStrandedClearedReply(undefined, SHA_HEAD),
+      formatDismissalSupersededReply(SHA_HEAD),
+    ]) {
+      const { res, dismissReview } = await run(
+        openThread([reply("github-actions", body, 3002)], {
+          viewerCanResolve: false,
+        }),
+        {},
+        {
+          allowAnchoredInlineBlockers: true,
+          inRunClearedThreadIds: new Set(["PRRT_OPEN"]),
+        },
+      );
+      expect(res).toEqual(blocked);
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("requires in-run membership and a head match when inRunClearedThreadIds is supplied", async () => {
+    const inRun = await run(
+      openThread([verified], { viewerCanResolve: false }),
+      {},
+      { inRunClearedThreadIds: new Set(["PRRT_OPEN"]) },
+    );
+    expect(inRun.res).toEqual({ dismissedReviewIds: [300] });
+
+    const notInRun = await run(
+      openThread([verified], { viewerCanResolve: false }),
+      {},
+      { inRunClearedThreadIds: new Set(["PRRT_OTHER"]) },
+    );
+    expect(notInRun.res).toEqual(blocked);
+    expect(notInRun.dismissReview).not.toHaveBeenCalled();
+
+    const staleInRun = await run(
+      openThread(
+        [reply("github-actions", "✅ Verified fixed in `aaaaaaa`.", 3002)],
+        { viewerCanResolve: false },
+      ),
+      {},
+      { inRunClearedThreadIds: new Set(["PRRT_OPEN"]) },
+    );
+    expect(staleInRun.res).toEqual(blocked);
+    expect(staleInRun.dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("dismisses on an authorized @loupe dismiss confirmation during chat dismiss", async () => {
+    const { res } = await run(
+      openThread(
+        [
+          reply(
+            "github-actions",
+            `✅ Dismissed by @maintainer (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("maintainer", "accepted")}`,
+            3005,
+          ),
+        ],
+        { viewerCanResolve: false },
+      ),
+      { collaboratorPermissions: { maintainer: "write" } },
+      { allowAnchoredInlineBlockers: true },
+    );
+    expect(res).toEqual({ dismissedReviewIds: [300] });
+  });
+
+  it("dismisses on an authorized @loupe dismiss confirmation and blocks an unauthorized actor", async () => {
+    const confirmation = (actor: string) =>
+      reply(
+        "github-actions",
+        `✅ Dismissed by @${actor} (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker(actor, "accepted")}`,
+        3005,
+      );
+    const authorized = await run(
+      openThread([confirmation("maintainer")], { viewerCanResolve: false }),
+      { collaboratorPermissions: { maintainer: "write" } },
+    );
+    expect(authorized.res).toEqual({ dismissedReviewIds: [300] });
+
+    const unauthorized = await run(
+      openThread([confirmation("pr-author")], { viewerCanResolve: false }),
+      { collaboratorPermissions: { "pr-author": "read" } },
+    );
+    expect(unauthorized.res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "open-blocker-threads",
+    });
+    expect(unauthorized.dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("blocks when a later non-clearance bot reply follows Verified fixed", async () => {
+    const { res, dismissReview } = await run(
+      openThread(
+        [
+          verified,
+          reply("github-actions", "Still reproducible on the new head.", 3006),
+        ],
+        { viewerCanResolve: false },
+      ),
+    );
+    expect(res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "open-blocker-threads",
+    });
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("ignores human replies forging clearance text", async () => {
+    const { res } = await run(
+      openThread(
+        [reply("pr-author", "✅ Verified fixed in `bbbbbbb`.", 3007)],
+        { viewerCanResolve: false },
+      ),
+    );
+    expect(res.skippedReason).toBe("open-blocker-threads");
+  });
+
+  it("fails closed with truncated-thread-scan when replies are truncated", async () => {
+    const { res, dismissReview } = await run(
+      openThread([verified], {
+        viewerCanResolve: false,
+        comments: {
+          pageInfo: { hasNextPage: true, endCursor: "c1" },
+          nodes: [root, verified],
+        },
+      }),
+    );
+    expect(res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "truncated-thread-scan",
+    });
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("blocks a human-reopened Verified fixed thread when Loupe can resolve (true or omitted)", async () => {
+    for (const extra of [{ viewerCanResolve: true }, {}]) {
+      const { res, dismissReview } = await run(openThread([verified], extra));
+      expect(res).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "open-blocker-threads",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("blocks a shared non-bot PAT even with viewerCanResolve=false", async () => {
+    const thread = {
+      ...openThread([], { viewerCanResolve: false }),
+      comments: {
+        nodes: [
+          { ...root, author: { login: "loupe-pat" } },
+          reply("loupe-pat", "✅ Verified fixed in `bbbbbbb`.", 3008),
+        ],
+      },
+    };
+    const { res, dismissReview } = await run(thread, {
+      selfLogin: "loupe-pat",
+      reviews: [{ ...review[0], user: { login: "loupe-pat" } }],
+    });
+    expect(res.dismissedReviewIds).toEqual([]);
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("rejects clearance bodies that are not the exact anchored Loupe reply", async () => {
+    const forged = [
+      " ✅ Verified fixed in `bbbbbbb`.",
+      " ✅ Verified fixed in `bbbbbbb`.",
+      " ✅ Verified fixed in `bbbbbbb`.",
+      "Sure, here is the answer.\n✅ Verified fixed in `bbbbbbb`.",
+      "✅ Verified fixed in `bbbbbbb`. Also, extra chat text.",
+      `${formatStrandedClearedReply()}\nplus extra text`,
+      `Note:\n${formatStrandedClearedReply()}`,
+    ];
+    for (const body of forged) {
+      expect(isLoupeClearanceReply(body)).toBe(false);
+      const { res, dismissReview } = await run(
+        openThread([reply("github-actions", body, 3010)], {
+          viewerCanResolve: false,
+        }),
+      );
+      expect(res).toEqual({
+        dismissedReviewIds: [],
+        skippedReason: "open-blocker-threads",
+      });
+      expect(dismissReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fails closed on an open-thread dismissal confirmation when the permission API is missing", async () => {
+    const { res, dismissReview } = await run(
+      openThread(
+        [
+          reply(
+            "github-actions",
+            `✅ Dismissed by @maintainer (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("maintainer", "accepted")}`,
+            3011,
+          ),
+        ],
+        { viewerCanResolve: false },
+      ),
+    );
+    expect(res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "open-blocker-threads",
+    });
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on a self-resolved dismissal confirmation when the permission API is missing", async () => {
+    const { res, dismissReview } = await run({
+      ...openThread([
+        reply(
+          "github-actions",
+          `✅ Dismissed by @maintainer (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("maintainer", "accepted")}`,
+          3012,
+        ),
+      ]),
+      isResolved: true,
+      resolvedBy: { login: "github-actions" },
+    });
+    expect(res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "unauthorized-blocker-resolution",
+    });
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
+  it("does not let an idempotent retry ack mask an unauthorized dismissal confirmation", async () => {
+    const thread = {
+      ...openThread([
+        reply(
+          "github-actions",
+          `✅ Dismissed by @pr-author (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("pr-author", "accepted")}`,
+          3020,
+        ),
+        reply(
+          "github-actions",
+          "This Loupe review thread is already dismissed.",
+          3021,
+        ),
+      ]),
+      isResolved: true,
+      resolvedBy: { login: "github-actions" },
+    };
+    const unauthorized = await run(thread, {
+      collaboratorPermissions: { "pr-author": "read" },
+    });
+    expect(unauthorized.res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "unauthorized-blocker-resolution",
+    });
+    expect(unauthorized.dismissReview).not.toHaveBeenCalled();
+
+    const authorized = await run(thread, {
+      collaboratorPermissions: { "pr-author": "write" },
+    });
+    expect(authorized.res).toEqual({ dismissedReviewIds: [300] });
+  });
+
+  it("accepts a reasonless dismissal confirmation from an authorized actor", async () => {
+    const body = `✅ Dismissed by @maintainer. Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("maintainer")}`;
+    expect(parseTrustedDismissalReply(body)?.actor).toBe("maintainer");
+    const { res, dismissReview } = await run(
+      openThread([reply("github-actions", body, 3013)], {
+        viewerCanResolve: false,
+      }),
+      { collaboratorPermissions: { maintainer: "write" } },
+    );
+    expect(res).toEqual({ dismissedReviewIds: [300] });
+    expect(dismissReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs non-trivial keep reasons at info", async () => {
+    const { logger } = await run(openThread([verified], {}));
+    expect(logger.info).toHaveBeenCalledWith(
+      "Keeping Loupe REQUEST_CHANGES review: unresolved Loupe blocker threads remain",
+      expect.objectContaining({ count: 1 }),
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      "Kept stale Loupe REQUEST_CHANGES review(s)",
+      expect.objectContaining({ stoppedReason: "open-blocker-threads" }),
+    );
+
+    const activeLogger = makeLogger();
+    const { octokit } = makeDismissOctokit({ reviews: review });
+    const res = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      activeLogger,
+      { runHeadSha: SHA_HEAD, hasActiveBlockers: true },
+    );
+    expect(res.skippedReason).toBe("active-blockers");
+    expect(activeLogger.info).toHaveBeenCalled();
   });
 });

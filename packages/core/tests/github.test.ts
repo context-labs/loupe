@@ -20,6 +20,7 @@ import {
   changedLinesBetweenViaGit,
   checkPrOpen,
   checkPublishable,
+  clearScopeClearedStandaloneSummary,
   cleanupStrandedThreads,
   compactPathLabels,
   DEFAULT_MAX_CONVENTIONS_CHARS,
@@ -43,16 +44,20 @@ import {
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
+  makeBaselineResetMarker,
   normalizeFindingBody,
   type PostReviewPublishMeta,
   parseDismissalMarker,
   parseChangedLinesFromDiff,
   parseFindingModelMarker,
   parseSummaryRow,
+  parseSummaryState,
   parseTrustedDismissalReply,
   postReview,
   reconcilePriorThreads,
   refreshCombinedOverview,
+  SCOPE_CLEARED_STUB_MARKER,
+  STRANDED_CLEARED_MARKER,
   renderOverviewTable,
   stripLoupeMarkers,
   summaryTakeaway,
@@ -89,6 +94,8 @@ type Comment = {
   path?: string;
   state?: string;
   commit_id?: string;
+  created_at?: string;
+  updated_at?: string;
 };
 
 type Thread = {
@@ -327,12 +334,12 @@ describe("GitHub review publishing", () => {
       issueComments: [
         {
           id: 7,
-          body: `old\n\n<!-- loupe:summary:code sha=${"b".repeat(40)} -->`,
+          body: `## 🔍 Loupe · code · ✅ No issues\n\nold\n\n<!-- loupe:summary:code sha=${"b".repeat(40)} -->`,
           user: bot,
         },
         {
           id: 8,
-          body: `other\n\n<!-- loupe:summary:security sha=${"c".repeat(40)} -->`,
+          body: `## 🔍 Loupe · security · ✅ No issues\n\nother\n\n<!-- loupe:summary:security sha=${"c".repeat(40)} -->`,
           user: bot,
         },
       ],
@@ -553,6 +560,69 @@ describe("getLastReviewedSha", () => {
     await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
       unknown: false,
       sha: "1".repeat(40),
+    });
+  });
+
+  it("a baseline-reset marker yields no SHA and stops the fallback to older summaries and review markers", async () => {
+    api = octokit({
+      issueComments: [
+        {
+          id: 6,
+          body: `old\n<!-- loupe:summary:stale -->\n<!-- loupe:summary:code sha=${"a".repeat(40)} -->`,
+          user: bot,
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: 7,
+          body: [
+            "## 🔍 Loupe review",
+            "<!-- loupe:section:code:start -->",
+            makeBaselineResetMarker("code"),
+            "<!-- loupe:section:code:end -->",
+            "<!-- loupe:section:other:start -->",
+            `<!-- loupe:summary:other sha=${"b".repeat(40)} -->`,
+            "<!-- loupe:section:other:end -->",
+            "<!-- loupe:summary:combined -->",
+          ].join("\n"),
+          user: bot,
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+      reviews: [
+        {
+          id: 9,
+          body: `legacy\n<!-- loupe:code sha=${"f".repeat(40)} -->`,
+          user: bot,
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+    });
+    await expect(getLastReviewed(api as never, ref, "other")).resolves.toEqual({
+      unknown: false,
+      sha: "b".repeat(40),
+    });
+  });
+
+  it("ignores a baseline-reset marker quoted by a human", async () => {
+    api = octokit({
+      issueComments: [
+        {
+          id: 7,
+          body: `summary\n<!-- loupe:summary:code sha=${"e".repeat(40)} -->`,
+          user: bot,
+        },
+        {
+          id: 8,
+          body: makeBaselineResetMarker("code"),
+          user: { login: "alice" },
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: "e".repeat(40),
     });
   });
 });
@@ -1040,7 +1110,7 @@ describe("combined summary", () => {
       issueComments: [
         {
           id: 2,
-          body: `# Loupe\n\n---\n\n## code\n\nPrevious findings\n\n---\n\nStill part of code review\n\n<!-- loupe:summary:code sha=${sha} -->\n\n---\n\nUse fix\n\n<!-- loupe:summary:combined -->`,
+          body: `# 🔍 Loupe review\n\n---\n\n## code\n\nPrevious findings\n\n---\n\nStill part of code review\n\n<!-- loupe:summary:code sha=${sha} -->\n\n---\n\nUse fix\n\n<!-- loupe:summary:combined -->`,
           user: bot,
         },
       ],
@@ -1067,7 +1137,7 @@ describe("combined summary", () => {
       issueComments: [
         {
           id: 2,
-          body: `# Loupe
+          body: `# 🔍 Loupe review
 
 ---
 
@@ -1116,7 +1186,7 @@ Use fix
       issueComments: [
         {
           id: 2,
-          body: `# Loupe\n\n---\n\n<!-- loupe:section:code:start -->\n## code\n\nPrevious findings\n\n<!-- loupe:summary:code sha=${sha} -->\n<!-- loupe:section:code:end -->\n\n---\n\n<!-- loupe:section:security:start -->\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n<!-- loupe:section:security:end -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:combined -->`,
+          body: `# 🔍 Loupe review\n\n---\n\n<!-- loupe:section:code:start -->\n## code\n\nPrevious findings\n\n<!-- loupe:summary:code sha=${sha} -->\n<!-- loupe:section:code:end -->\n\n---\n\n<!-- loupe:section:security:start -->\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n<!-- loupe:section:security:end -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:combined -->`,
           user: bot,
         },
       ],
@@ -1144,7 +1214,7 @@ Use fix
       issueComments: [
         {
           id: 2,
-          body: `# Loupe\n\n---\n\n## code\n\nNo marker in this section\n\n---\n\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:code sha=${sha} -->\n\n<!-- loupe:summary:combined -->`,
+          body: `# 🔍 Loupe review\n\n---\n\n## code\n\nNo marker in this section\n\n---\n\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:code sha=${sha} -->\n\n<!-- loupe:summary:combined -->`,
           user: bot,
         },
       ],
@@ -1189,7 +1259,11 @@ Use fix
           body: "quoted <!-- loupe:summary:combined -->",
           user: { login: "human" },
         },
-        { id: 2, body: "old <!-- loupe:summary:combined -->", user: bot },
+        {
+          id: 2,
+          body: "## 🔍 Loupe review · ✅ No issues\n\nold\n\n<!-- loupe:summary:combined -->",
+          user: bot,
+        },
       ],
     });
     await upsertCombinedSummary(api as never, ref, "# New summary");
@@ -1278,7 +1352,7 @@ describe("stranded-thread cleanup", () => {
         ],
       ],
     });
-    await cleanupStrandedThreads(
+    const result = await cleanupStrandedThreads(
       api as never,
       ref,
       new Set(["kept.ts"]),
@@ -1288,6 +1362,7 @@ describe("stranded-thread cleanup", () => {
       },
     );
     expect(resolveCalls()).toEqual(["t-stranded"]);
+    expect(result).toEqual({ clearedThreadIds: [], sweptCount: 1 });
   });
 });
 
@@ -1472,7 +1547,7 @@ describe("combined summary", () => {
       issueComments: [
         {
           id: 2,
-          body: `# Loupe\n\n---\n\n## code\n\nPrevious findings\n\n---\n\nStill part of code review\n\n<!-- loupe:summary:code sha=${sha} -->\n\n---\n\nUse fix\n\n<!-- loupe:summary:combined -->`,
+          body: `# 🔍 Loupe review\n\n---\n\n## code\n\nPrevious findings\n\n---\n\nStill part of code review\n\n<!-- loupe:summary:code sha=${sha} -->\n\n---\n\nUse fix\n\n<!-- loupe:summary:combined -->`,
           user: bot,
         },
       ],
@@ -1499,7 +1574,7 @@ describe("combined summary", () => {
       issueComments: [
         {
           id: 2,
-          body: `# Loupe\n\n---\n\n<!-- loupe:section:code:start -->\n## code\n\nPrevious findings\n\n<!-- loupe:summary:code sha=${sha} -->\n<!-- loupe:section:code:end -->\n\n---\n\n<!-- loupe:section:security:start -->\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n<!-- loupe:section:security:end -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:combined -->`,
+          body: `# 🔍 Loupe review\n\n---\n\n<!-- loupe:section:code:start -->\n## code\n\nPrevious findings\n\n<!-- loupe:summary:code sha=${sha} -->\n<!-- loupe:section:code:end -->\n\n---\n\n<!-- loupe:section:security:start -->\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n<!-- loupe:section:security:end -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:combined -->`,
           user: bot,
         },
       ],
@@ -1527,7 +1602,7 @@ describe("combined summary", () => {
       issueComments: [
         {
           id: 2,
-          body: `# Loupe\n\n---\n\n## code\n\nNo marker in this section\n\n---\n\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:code sha=${sha} -->\n\n<!-- loupe:summary:combined -->`,
+          body: `# 🔍 Loupe review\n\n---\n\n## code\n\nNo marker in this section\n\n---\n\n## security\n\nSecurity details\n\n<!-- loupe:summary:security sha=${sha} -->\n\n---\n\nUse \`@loupe fix\`\n\n<!-- loupe:summary:code sha=${sha} -->\n\n<!-- loupe:summary:combined -->`,
           user: bot,
         },
       ],
@@ -1572,7 +1647,11 @@ describe("combined summary", () => {
           body: "quoted <!-- loupe:summary:combined -->",
           user: { login: "human" },
         },
-        { id: 2, body: "old <!-- loupe:summary:combined -->", user: bot },
+        {
+          id: 2,
+          body: "## 🔍 Loupe review · ✅ No issues\n\nold\n\n<!-- loupe:summary:combined -->",
+          user: bot,
+        },
       ],
     });
     await upsertCombinedSummary(api as never, ref, "# New summary");
@@ -2004,7 +2083,7 @@ describe("fetchPullHistory shared incremental lookup", () => {
     await expect(
       getLastReviewed(api as never, ref, "security", history),
     ).resolves.toEqual({ unknown: false, sha: shaSec });
-    // Both hit the prefetched summary comments — no extra paginate calls.
+    // Both hit the prefetched summary comments - no extra paginate calls.
     expect(api.paginate).toHaveBeenCalledTimes(1);
 
     // Miss triggers lazy reviews fetch once, and a second miss reuses it.
@@ -4110,6 +4189,8 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
     });
 
     api = octokit({
+      // `@loupe dismiss` confirmations require positive authorization.
+      collaboratorPermissions: { alice: "write", "maintainer-bob": "write" },
       threadPages: [
         [
           // Legitimately dismissed via @loupe dismiss (bot resolved + bot wrote marker).
@@ -4824,7 +4905,9 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
     expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledWith(
       expect.objectContaining({
         comment_id: 1401,
-        body: expect.stringContaining("<!-- loupe:dismissal-superseded -->"),
+        body: expect.stringContaining(
+          "<!-- loupe:dismissal-superseded sha=2222222",
+        ),
       }),
     );
 
@@ -4907,7 +4990,13 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
             ],
             extraReplyPages: [
               [
-                { id: 1503, body: "@loupe dismiss by design", login: "alice" },
+                {
+                  id: 1503,
+                  body: "@loupe dismiss by design",
+                  login: "alice",
+                  // Positive authorization evidence for the confirmation.
+                  authorAssociation: "MEMBER",
+                },
                 {
                   id: 1504,
                   body: `✅ Dismissed by @alice (by design). Loupe will not re-raise this finding on this PR.\n\n${marker}`,
@@ -5017,7 +5106,9 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
     expect(api.pulls.createReplyForReviewComment).toHaveBeenCalledWith(
       expect.objectContaining({
         comment_id: 1601,
-        body: expect.stringContaining("<!-- loupe:dismissal-superseded -->"),
+        body: expect.stringContaining(
+          "<!-- loupe:dismissal-superseded sha=2222222",
+        ),
       }),
     );
   });
@@ -5756,12 +5847,12 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
       {
         id: 2,
         user: bot,
-        body: `Combined v1\n<!-- loupe:summary:security sha=${shaMid} -->\n<!-- loupe:summary:combined -->`,
+        body: `## 🔍 Loupe review\nCombined v1\n<!-- loupe:summary:security sha=${shaMid} -->\n<!-- loupe:summary:combined -->`,
       },
       {
         id: 3,
         user: bot,
-        body: `Combined v2\n<!-- loupe:summary:security sha=${shaNew} -->\n<!-- loupe:summary:combined -->`,
+        body: `## 🔍 Loupe review\nCombined v2\n<!-- loupe:summary:security sha=${shaNew} -->\n<!-- loupe:summary:combined -->`,
       },
     ];
     const originalIds = issueComments.map((c) => c.id);
@@ -6977,7 +7068,7 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     // the unchanged section via upsertCombinedSummary must only match standalone
     // section boundary lines.
     const priorCommentBody = [
-      "## 🔍 Loupe · Summary",
+      "## 🔍 Loupe review · Summary",
       "",
       "<!-- loupe:section:code:start -->",
       "### code · 1 warning",
@@ -7020,5 +7111,803 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
         "<details>\n\n<details>\n\nInner\n\n</details>\n\n</details>\n\nActual summary.",
       ),
     ).toBe("Actual summary.");
+  });
+});
+
+describe("viewerCanResolve=false clearance replies", () => {
+  const shaOld = "1".repeat(40);
+  const shaNew = "2".repeat(40);
+  const rootBody = `🔴 **Blocker** · \`code\`\n\nNull deref.\n\n<!-- loupe:code sha=${shaOld} -->`;
+  const replyBodies = () =>
+    (
+      api.pulls.createReplyForReviewComment.mock.calls as unknown as [
+        { body: string; comment_id: number },
+      ][]
+    ).map((c) => c[0]);
+  const resolveCount = () =>
+    (api.graphql.mock.calls as unknown as [string][]).filter(([q]) =>
+      q.includes("resolveReviewThread"),
+    ).length;
+
+  it("plans no duplicate Verified fixed when the latest self reply already verified it and Loupe cannot resolve", () => {
+    const prior = {
+      threadId: "t-1",
+      rootCommentId: 101,
+      path: "src/a.ts",
+      line: 10,
+      body: rootBody,
+      sha: shaOld,
+      isOutdated: false,
+      verifiedFixedShas: ["3333333"],
+      hasPriorDismissalMarker: false,
+      lastSelfReplyVerifiedFixed: true,
+    };
+    const plan = (viewerCanResolve: boolean) =>
+      reconcilePriorThreads({
+        inline: [],
+        fingerprints: new Map(),
+        priorThreads: [{ ...prior, viewerCanResolve }],
+        headSha: shaNew,
+        headPaths: new Set(["src/a.ts"]),
+        touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+      }).toVerifyFixedAndResolve[0];
+    expect(plan(false)?.shouldReplyVerifiedFixed).toBe(false);
+    // Resolvable thread reopened by a human: a fresh reply is still posted.
+    expect(plan(true)?.shouldReplyVerifiedFixed).toBe(true);
+  });
+
+  it("suppresses a duplicate Verified fixed reply on a consecutive push and never attempts resolve", async () => {
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-open",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 101, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+    });
+    expect(replyBodies()).toEqual([]);
+    expect(resolveCount()).toBe(0);
+
+    let verifiedMeta: readonly string[] | undefined;
+    // Without a prior Verified fixed reply the first push still posts one.
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-open",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 101, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+      onPublishMeta: (meta) => {
+        verifiedMeta = meta.clearedThreadIds;
+      },
+    });
+    expect(replyBodies().map((r) => r.body)).toEqual([
+      `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+    ]);
+    expect(resolveCount()).toBe(0);
+    expect(verifiedMeta).toEqual(["t-open"]);
+  });
+
+  it("marks unresolvable stranded threads cleared once during postReview", async () => {
+    let strandedMeta: readonly string[] | undefined;
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-stranded",
+            path: "gone.ts",
+            line: 3,
+            viewerCanResolve: false,
+            root: { id: 201, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+      headPaths: new Set(["src/a.ts"]),
+      onPublishMeta: (meta) => {
+        strandedMeta = meta.clearedThreadIds;
+      },
+    });
+    expect(strandedMeta).toEqual(["t-stranded"]);
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 201,
+        body: expect.stringContaining(
+          "<!-- loupe:stranded-cleared sha=2222222",
+        ),
+      }),
+    ]);
+    expect(resolveCount()).toBe(0);
+  });
+
+  it("cleanupStrandedThreads posts one idempotent stranded-cleared reply on unresolvable threads", async () => {
+    const strandedLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-unresolvable",
+            path: "gone.ts",
+            viewerCanResolve: false,
+            root: { id: 301, body: rootBody, login: bot.login },
+          },
+          {
+            id: "t-already-cleared",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 302, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `✅ Cleared (file no longer changed in this PR). ${STRANDED_CLEARED_MARKER}`,
+                login: bot.login,
+              },
+            ],
+          },
+          {
+            id: "t-verified",
+            path: "gone3.ts",
+            viewerCanResolve: false,
+            root: { id: 303, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+          {
+            id: "t-resolvable",
+            path: "gone4.ts",
+            root: { id: 304, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      strandedLogger as never,
+      { reviewerName: "code" },
+    );
+    expect(replyBodies()).toEqual([
+      {
+        owner: ref.owner,
+        repo: ref.repo,
+        pull_number: ref.pull_number,
+        comment_id: 301,
+        body: `✅ Cleared (file no longer changed in this PR). ${STRANDED_CLEARED_MARKER}`,
+      },
+    ]);
+    expect(resolveCount()).toBe(1);
+    expect(
+      strandedLogger.warn.mock.calls.filter(([m]) =>
+        String(m).includes("Cannot resolve"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("cleanupStrandedThreads marks a thread cleared when the resolve mutation is forbidden", async () => {
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-forbidden",
+            path: "gone.ts",
+            root: { id: 401, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const baseGraphql = api.graphql.getMockImplementation();
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(new Error("Resource not accessible"), {
+          status: 403,
+        });
+      }
+      return baseGraphql!(query, vars);
+    });
+    await cleanupStrandedThreads(api as never, ref, new Set(), logger, {
+      reviewerName: "code",
+    });
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 401,
+        body: expect.stringContaining(STRANDED_CLEARED_MARKER),
+      }),
+    ]);
+  });
+
+  it("posts fresh clearances on unresolvable blocking threads (including superseded ones) only when an active REQUEST_CHANGES review exists", async () => {
+    let refreshedMeta: readonly string[] | undefined;
+    api = octokit({
+      reviews: [
+        {
+          id: 901,
+          state: "CHANGES_REQUESTED",
+          user: { login: bot.login },
+          commit_id: shaOld,
+        },
+      ],
+      threadPages: [
+        [
+          {
+            id: "t-stale-verified",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 501, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+          {
+            id: "t-superseded",
+            path: "src/a.ts",
+            line: 20,
+            viewerCanResolve: false,
+            root: { id: 502, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded sha=${shaOld} -->`,
+                login: bot.login,
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
+      onPublishMeta: (meta) => {
+        refreshedMeta = meta.clearedThreadIds;
+      },
+    });
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 501,
+        body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+      }),
+      expect.objectContaining({
+        comment_id: 502,
+        body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+      }),
+    ]);
+    expect(refreshedMeta).toEqual(["t-stale-verified", "t-superseded"]);
+
+    // When no active REQUEST_CHANGES review exists, even a same-head clearance
+    // is neither reposted nor added to clearedThreadIds.
+    let quietMeta: readonly string[] | undefined;
+    api = octokit({
+      reviews: [],
+      threadPages: [
+        [
+          {
+            id: "t-same-head-no-rc",
+            path: "src/a.ts",
+            line: 20,
+            viewerCanResolve: false,
+            root: { id: 503, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+                login: bot.login,
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([20])]]),
+      onPublishMeta: (meta) => {
+        quietMeta = meta.clearedThreadIds;
+      },
+    });
+    expect(replyBodies()).toEqual([]);
+    expect(quietMeta ?? []).toEqual([]);
+
+    api = octokit({
+      reviews: [
+        {
+          id: 902,
+          state: "CHANGES_REQUESTED",
+          user: { login: bot.login },
+          commit_id: shaOld,
+        },
+      ],
+      threadPages: [
+        [
+          {
+            id: "t-stranded-stale",
+            path: "gone.ts",
+            viewerCanResolve: false,
+            root: { id: 601, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+          {
+            id: "t-stranded-superseded",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 602, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded sha=${shaOld} -->`,
+                login: bot.login,
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const strandedCleared = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      logger,
+      { reviewerName: "code", headSha: shaNew },
+    );
+    expect(replyBodies()).toEqual([
+      expect.objectContaining({
+        comment_id: 601,
+        body: expect.stringContaining(
+          `<!-- loupe:stranded-cleared sha=${shaNew} -->`,
+        ),
+      }),
+      expect.objectContaining({
+        comment_id: 602,
+        body: expect.stringContaining(
+          `<!-- loupe:stranded-cleared sha=${shaNew} -->`,
+        ),
+      }),
+    ]);
+    expect(strandedCleared).toEqual({
+      clearedThreadIds: ["t-stranded-stale", "t-stranded-superseded"],
+      sweptCount: 0,
+    });
+  });
+});
+
+describe("scope-cleared combined summary sections", () => {
+  const sha = "5".repeat(40);
+  const blockingRow = {
+    verdict: "🔴 1",
+    scope: "1 file",
+    sha,
+    blockers: 1,
+    unanchoredBlockers: 1,
+    warnings: 0,
+    nits: 0,
+    clean: false,
+  };
+  const priorBody = () =>
+    [
+      assembleCombinedSummary(
+        [
+          {
+            reviewer: "code",
+            row: blockingRow,
+            content: `### code · 🔴 1\n\nUnanchored blocker in summary.\n\n${encodeSummaryRow(blockingRow)}`,
+          },
+        ],
+        ref,
+      ),
+      "<!-- loupe:summary:combined -->",
+    ].join("\n\n");
+  const upsertWith = async (content: string) => {
+    api = octokit({
+      issueComments: [{ id: 11, body: priorBody(), user: bot }],
+    });
+    // Seed the persisted state footer on the prior summary.
+    await upsertCombinedSummary(api as never, ref, priorBody());
+    const seeded = (
+      api.issues.updateComment.mock.calls.at(-1) as unknown as [
+        { body: string },
+      ]
+    )[0].body;
+    api = octokit({ issueComments: [{ id: 11, body: seeded, user: bot }] });
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      assembleCombinedSummary(
+        [
+          {
+            reviewer: "code",
+            row: parseSummaryRow(content)!,
+            content,
+          },
+        ],
+        ref,
+      ),
+    );
+    const updated = (
+      api.issues.updateComment.mock.calls.at(-1) as unknown as [
+        { body: string },
+      ]
+    )[0].body;
+    const state = parseSummaryState(updated);
+    return {
+      updated,
+      code: state.found && state.valid ? state.state.reviewers.code : undefined,
+    };
+  };
+
+  it("replaces the prior section and clears same-reviewer blockers on scope-cleared", async () => {
+    const row = {
+      verdict: "➖ Not run",
+      scope: "No changed files in scope.",
+      notRun: true,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+    };
+    const { updated, code } = await upsertWith(
+      `${encodeSummaryRow(row)}\n${SCOPE_CLEARED_STUB_MARKER}`,
+    );
+    expect(updated).not.toContain("Unanchored blocker in summary.");
+    expect(code).toEqual({ b: 0, u: 0 });
+  });
+
+  it("still preserves the prior section and unanchored blockers on a no-delta not-run stub", async () => {
+    const row = {
+      verdict: "➖ Not run",
+      scope: "No in-scope changes since the last review.",
+      notRun: true,
+    };
+    const { updated, code } = await upsertWith(
+      `${encodeSummaryRow(row)}\n<!-- loupe:stub:not-run -->`,
+    );
+    expect(updated).toContain("Unanchored blocker in summary.");
+    expect(code?.u).toBe(1);
+    expect(code?.b).toBe(1);
+  });
+});
+
+describe("round-2 dismissal and summary-marker hardening", () => {
+  const shaPrev = "1".repeat(40);
+  const shaNext = "2".repeat(40);
+
+  it("re-flags a kept recurring blocker whose latest Loupe reply is a dismissal confirmation", async () => {
+    const priorBody = formatInlineComment(
+      {
+        path: "src/auth.ts",
+        line: 12,
+        severity: "blocker",
+        title: "Missing tenant check",
+        body: "Tenant ID is not verified on lookup.",
+      },
+      "code",
+      `<!-- loupe:code sha=${shaPrev} -->`,
+      { fp: "aaaaaaaa1111" },
+    );
+    api = octokit({
+      collaboratorPermissions: { alice: "write" },
+      threadPages: [
+        [
+          {
+            id: "PRRT_DISMISSED_OPEN",
+            path: "src/auth.ts",
+            line: 12,
+            viewerCanResolve: false,
+            root: {
+              id: 701,
+              body: priorBody,
+              login: "loupe-bot",
+              url: "https://github.com/context-labs/loupe/pull/13#discussion_r701",
+            },
+            replies: [
+              {
+                id: 702,
+                body: `✅ Dismissed by @alice (accepted). Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker("alice", "accepted")}`,
+                login: "loupe-bot",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(
+      api as never,
+      ref,
+      output,
+      [
+        {
+          path: "src/auth.ts",
+          line: 12,
+          severity: "blocker",
+          title: "Missing tenant check",
+          body: "Tenant ID is not verified on lookup.",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNext,
+        fileCount: 1,
+        refreshPaths: new Set(["src/auth.ts"]),
+      },
+    );
+    const replies = api.pulls.createReplyForReviewComment.mock.calls.map(
+      (c) => (c as unknown as [{ comment_id: number; body: string }])[0],
+    );
+    expect(replies).toContainEqual(
+      expect.objectContaining({
+        comment_id: 701,
+        body: expect.stringContaining("<!-- loupe:reopened -->"),
+      }),
+    );
+  });
+
+  it("rejects dismissal confirmations with leading whitespace and requires positive authorization in listResolvedLoupeFindings", async () => {
+    const marker = formatDismissalMarker("alice", "accepted");
+    const body = `✅ Dismissed by @alice (accepted). Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+    expect(parseTrustedDismissalReply(body)).toEqual({
+      actor: "alice",
+      reason: "accepted",
+    });
+    expect(parseTrustedDismissalReply(` ${body}`)).toBeUndefined();
+    expect(parseTrustedDismissalReply(`\u00A0${body}`)).toBeUndefined();
+    expect(parseTrustedDismissalReply(`\n${body}`)).toBeUndefined();
+
+    const dismissedThread = {
+      id: "PRRT_LOUPE_DISMISS",
+      path: "src/a.ts",
+      line: 10,
+      isResolved: true,
+      resolvedBy: { login: "loupe-bot" },
+      root: {
+        id: 801,
+        body: `🟡 **warning** Missing null check\n\n<!-- loupe:fp:1111222233334444 -->\n<!-- loupe:code sha=${shaPrev} -->`,
+        login: "loupe-bot",
+      },
+      replies: [{ id: 802, body, login: "loupe-bot" }],
+    };
+    // Permission API missing: no positive authorization, so not dismissed.
+    api = octokit({ threadPages: [[dismissedThread]] });
+    expect(
+      await listResolvedLoupeFindings(api as never, ref, new Set(["code"])),
+    ).toEqual([]);
+    // Actor without write access: not dismissed.
+    api = octokit({
+      collaboratorPermissions: { alice: "read" },
+      threadPages: [[dismissedThread]],
+    });
+    expect(
+      await listResolvedLoupeFindings(api as never, ref, new Set(["code"])),
+    ).toEqual([]);
+    // Positively authorized actor: dismissed.
+    api = octokit({
+      collaboratorPermissions: { alice: "write" },
+      threadPages: [[dismissedThread]],
+    });
+    const ok = await listResolvedLoupeFindings(
+      api as never,
+      ref,
+      new Set(["code"]),
+    );
+    expect(ok.map((d) => d.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("lets a newer combined summary section beat an older standalone summary in getLastReviewed", async () => {
+    api = octokit({
+      issueComments: [
+        {
+          id: 10,
+          user: bot,
+          body: `## 🔍 Loupe review · ✅ No issues\n\n<!-- loupe:section:code:start -->\n<!-- loupe:summary:code sha=${shaNext} -->\n<!-- loupe:section:code:end -->\n\n<!-- loupe:summary:combined -->`,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-03T00:00:00Z",
+        },
+        {
+          id: 11,
+          user: bot,
+          body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${shaPrev} -->`,
+          created_at: "2026-01-02T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: shaNext,
+    });
+  });
+
+  it("preserves standalone reviewIds across repeated scope-cleared updates, including blank-line footers", async () => {
+    const state =
+      '<!-- loupe:state:{"v":1,"reviewers":{"code":{"b":1,"u":0}},"reviewIds":[77]} -->';
+    const comments: Comment[] = [
+      {
+        id: 55,
+        user: bot,
+        // Older footer layout with blank lines between marker lines.
+        body: `## 🔍 Loupe · code · 🔴 1\n\nSomething.\n\n${state}\n\n<!-- loupe:summary:code sha=${shaPrev} -->`,
+      },
+    ];
+    api = octokit({ issueComments: comments });
+    api.issues.updateComment.mockImplementation((async (input: {
+      comment_id: number;
+      body: string;
+    }) => {
+      const c = comments.find((x) => x.id === input.comment_id);
+      if (c) c.body = input.body;
+      return {};
+    }) as never);
+    for (const headSha of [shaNext, "3".repeat(40), "4".repeat(40)]) {
+      expect(
+        await clearScopeClearedStandaloneSummary(
+          api as never,
+          ref,
+          { reviewerName: "code", headSha },
+          logger as never,
+        ),
+      ).toBe(true);
+      expect(comments[0]?.body).toContain('"reviewIds":[77]');
+      expect(comments[0]?.body).toContain(
+        `<!-- loupe:summary:code sha=${headSha} -->`,
+      );
+    }
+  });
+
+  it("resetBaseline writes no sha= marker so getLastReviewed returns no baseline, and later updates still parse", async () => {
+    const comments: Comment[] = [
+      {
+        id: 56,
+        user: bot,
+        body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${shaPrev} -->`,
+      },
+    ];
+    api = octokit({ issueComments: comments });
+    api.issues.updateComment.mockImplementation((async (input: {
+      comment_id: number;
+      body: string;
+    }) => {
+      const c = comments.find((x) => x.id === input.comment_id);
+      if (c) c.body = input.body;
+      return {};
+    }) as never);
+    for (let i = 0; i < 2; i += 1) {
+      expect(
+        await clearScopeClearedStandaloneSummary(
+          api as never,
+          ref,
+          { reviewerName: "code", headSha: shaNext, resetBaseline: true },
+          logger as never,
+        ),
+      ).toBe(true);
+      expect(comments[0]?.body).not.toContain("sha=");
+      expect(comments[0]?.body).toContain(makeBaselineResetMarker("code"));
+      await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual(
+        { unknown: false },
+      );
+    }
+    // A later non-reset scope-cleared run advances the baseline again.
+    expect(
+      await clearScopeClearedStandaloneSummary(
+        api as never,
+        ref,
+        { reviewerName: "code", headSha: shaNext },
+        logger as never,
+      ),
+    ).toBe(true);
+    expect(comments[0]?.body).not.toContain(makeBaselineResetMarker("code"));
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: shaNext,
+    });
+  });
+
+  it("a combined upsert that omits a reset reviewer preserves its baseline-reset section", async () => {
+    const comments: Comment[] = [
+      {
+        id: 57,
+        user: bot,
+        body: [
+          "# 🔍 Loupe review",
+          "",
+          "---",
+          "",
+          "<!-- loupe:section:code:start -->",
+          "## code",
+          "",
+          "_Not run: no files in scope._",
+          makeBaselineResetMarker("code"),
+          "<!-- loupe:section:code:end -->",
+          "",
+          "---",
+          "",
+          "<!-- loupe:section:security:start -->",
+          "## security",
+          "",
+          "Old security result",
+          "",
+          `<!-- loupe:summary:security sha=${shaPrev} -->`,
+          "<!-- loupe:section:security:end -->",
+          "",
+          "<!-- loupe:summary:combined -->",
+        ].join("\n"),
+      },
+      {
+        id: 58,
+        user: bot,
+        created_at: "2026-01-01T00:00:00Z",
+        body: `## 🔍 Loupe · code · ✅ No issues\n\n<!-- loupe:summary:code sha=${"9".repeat(40)} -->`,
+      },
+    ];
+    api = octokit({ issueComments: comments });
+    api.issues.updateComment.mockImplementation((async (input: {
+      comment_id: number;
+      body: string;
+    }) => {
+      const c = comments.find((x) => x.id === input.comment_id);
+      if (c) c.body = input.body;
+      return {};
+    }) as never);
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `# Loupe\n\n---\n\n<!-- loupe:section:security:start -->\n## security\n\nNew security result\n\n<!-- loupe:summary:security sha=${shaNext} -->\n<!-- loupe:section:security:end -->`,
+    );
+    const combined = comments.find((c) => c.id === 57)?.body ?? "";
+    expect(combined).toContain("New security result");
+    expect(combined).toContain(makeBaselineResetMarker("code"));
+    expect(combined).not.toContain("<!-- loupe:summary:code sha=");
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+    });
+    await expect(
+      getLastReviewed(api as never, ref, "security"),
+    ).resolves.toEqual({ unknown: false, sha: shaNext });
   });
 });

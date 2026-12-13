@@ -60,6 +60,8 @@ export type LoupeThreadReply = {
   readonly isBot?: boolean;
   readonly authorMissing?: boolean;
   readonly body: string;
+  /** True when the raw comment body began with whitespace (stripped in `body`). */
+  readonly hasLeadingWhitespace?: boolean;
   readonly url?: string;
   readonly createdAt?: string;
 };
@@ -77,6 +79,12 @@ export type LoupeThread = {
   readonly isResolved: boolean;
   readonly resolvedBy?: string;
   readonly isOutdated: boolean;
+  /**
+   * GraphQL `viewerCanResolve` for the authenticated actor. `undefined` when
+   * omitted by the payload (older/mock responses); callers must treat only an
+   * explicit `false` as "cannot resolve".
+   */
+  readonly viewerCanResolve?: boolean;
   readonly commentsTruncated?: boolean;
   readonly url: string;
   readonly sha: string;
@@ -139,6 +147,7 @@ type ThreadsGraphqlPage = {
           isResolved: boolean;
           resolvedBy?: { readonly login?: string | null } | null;
           isOutdated?: boolean;
+          viewerCanResolve?: boolean | null;
           comments: {
             pageInfo?: {
               hasNextPage: boolean;
@@ -175,6 +184,7 @@ query LoupeListThreads($owner: String!, $repo: String!, $number: Int!, $after: S
           isResolved
           resolvedBy { login }
           isOutdated
+          viewerCanResolve
           comments(first: 50) {
             pageInfo { hasNextPage endCursor }
             nodes {
@@ -415,6 +425,7 @@ export async function listLoupeThreadsWithMeta(
         if (!comment) continue;
         const trimmed = comment.body.trim();
         if (!trimmed) continue;
+        const hasLeadingWhitespace = comment.body !== comment.body.trimStart();
         const rawLogin = comment.author?.login?.trim();
         const replyIsBot =
           comment.author?.__typename === "Bot" ||
@@ -449,6 +460,7 @@ export async function listLoupeThreadsWithMeta(
             ? { authorAssociation: comment.authorAssociation }
             : {}),
           body,
+          ...(hasLeadingWhitespace ? { hasLeadingWhitespace: true } : {}),
           ...(comment.url ? { url: comment.url } : {}),
           ...(comment.createdAt ? { createdAt: comment.createdAt } : {}),
         });
@@ -472,6 +484,9 @@ export async function listLoupeThreadsWithMeta(
         isResolved: thread.isResolved,
         ...(resolvedByLogin ? { resolvedBy: resolvedByLogin } : {}),
         isOutdated: Boolean(thread.isOutdated),
+        ...(typeof thread.viewerCanResolve === "boolean"
+          ? { viewerCanResolve: thread.viewerCanResolve }
+          : {}),
         ...(commentsTruncated ? { commentsTruncated: true } : {}),
         url: root.url,
         sha: marker.sha,
