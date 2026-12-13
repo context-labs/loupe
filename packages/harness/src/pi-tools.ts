@@ -348,7 +348,7 @@ export const ALLOWED_GIT_SUBCOMMANDS = [
 type AllowedGitSubcommand = (typeof ALLOWED_GIT_SUBCOMMANDS)[number];
 
 type GitOptionSpec = {
-  readonly kind: "bool" | "value" | "optional-value";
+  readonly kind: "bool" | "value" | "optional-value" | "equals-value";
   readonly valuePattern?: RegExp;
 };
 
@@ -436,7 +436,7 @@ const ALLOWED_GIT_OPTIONS: Record<
     "-S": { kind: "value" },
     "-G": { kind: "value" },
     "--diff-filter": { kind: "value", valuePattern: DIFF_FILTER_VALUE },
-    "--color": { kind: "optional-value", valuePattern: COLOR_VALUE },
+    "--color": { kind: "equals-value", valuePattern: COLOR_VALUE },
   },
   show: {
     ...boolOpts([
@@ -457,7 +457,7 @@ const ALLOWED_GIT_OPTIONS: Record<
     "--date": { kind: "value" },
     "--diff-filter": { kind: "value", valuePattern: DIFF_FILTER_VALUE },
     "--word-diff": { kind: "optional-value", valuePattern: WORD_DIFF_VALUE },
-    "--color": { kind: "optional-value", valuePattern: COLOR_VALUE },
+    "--color": { kind: "equals-value", valuePattern: COLOR_VALUE },
   },
   diff: {
     ...boolOpts([
@@ -476,7 +476,7 @@ const ALLOWED_GIT_OPTIONS: Record<
     "-G": { kind: "value" },
     "--word-diff": { kind: "optional-value", valuePattern: WORD_DIFF_VALUE },
     "--word-diff-regex": { kind: "value" },
-    "--color": { kind: "optional-value", valuePattern: COLOR_VALUE },
+    "--color": { kind: "equals-value", valuePattern: COLOR_VALUE },
   },
   blame: {
     ...boolOpts([
@@ -2779,6 +2779,11 @@ function validateGitFlagArgs(
     if (!spec) {
       throw new Error(`Disallowed git flag "${arg}" for "git ${subcommand}"`);
     }
+    if (spec.kind === "equals-value") {
+      throw new Error(
+        `Git ${subcommand} option "${arg}" requires an explicit "=value"`,
+      );
+    }
     if (spec.kind === "value") {
       const next = flagArgs[i + 1];
       if (next === undefined) {
@@ -2803,6 +2808,11 @@ const STATIC_GIT_CONFIG_OVERRIDES: readonly GitConfigOverride[] = [
   ["core.attributesFile", "/dev/null"],
   ["core.excludesFile", "/dev/null"],
   ["core.quotePath", "false"],
+  ["color.ui", "never"],
+  ["color.diff", "never"],
+  ["color.status", "never"],
+  ["color.branch", "never"],
+  ["color.interactive", "never"],
   ["diff.noprefix", "false"],
   ["diff.mnemonicPrefix", "false"],
   ["diff.srcPrefix", "a/"],
@@ -3309,6 +3319,14 @@ const RAW_DIFF_TREE_LINE_RE =
 const DIFF_CHECK_DIAG_RE = /^(.+?):(\d+): /;
 const COMMIT_HEADER_LINE_RE = /^commit [0-9a-f]{7,64}(?:\s|$)/;
 const GRAPH_PREFIX_RE = /^([|/\\* ]*[|/\\*][|/\\* ]* )(.*)$/;
+const ANSI_ESCAPE_RE = new RegExp(
+  `${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`,
+  "g",
+);
+
+function stripAnsiEscapes(line: string): string {
+  return line.includes("\x1b") ? line.replace(ANSI_ESCAPE_RE, "") : line;
+}
 
 /**
  * Strip sensitive diff sections (`.env`, private keys, credentials, `.git`),
@@ -3368,7 +3386,7 @@ function redactSensitiveGitOutput(
   };
 
   for (const line of lines) {
-    const { prefix, body } = stripGraphPrefix(line);
+    const { prefix, body } = stripGraphPrefix(stripAnsiEscapes(line));
     const isDiffStart =
       body.startsWith("diff --git ") ||
       body.startsWith("diff --cc ") ||
@@ -3402,6 +3420,10 @@ function redactSensitiveGitOutput(
     }
 
     if (isCheckMode) {
+      if (skipCheckContentLine && /^[ ]*[+-]/.test(body)) {
+        skipCheckContentLine = false;
+        continue;
+      }
       const checkMatch = DIFF_CHECK_DIAG_RE.exec(body);
       if (checkMatch?.[1]) {
         skipCheckContentLine = false;
@@ -3516,6 +3538,7 @@ function runGitInspect(
   const safetyFlags: string[] = [];
   if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
     safetyFlags.push(
+      "--no-color",
       "--no-ext-diff",
       "--no-textconv",
       "--ignore-submodules=all",

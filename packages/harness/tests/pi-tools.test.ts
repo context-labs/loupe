@@ -3269,4 +3269,122 @@ describe("sensitive-path and gitignore hardening", () => {
       "[redacted sensitive diff check diagnostic]",
     );
   });
+
+  it("rejects bare --color and keeps git_inspect redaction intact when repo config forces color", async () => {
+    const repo = makeTempDir("loupe-pi-git-color-redact-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const envSecret = "COLOR_ENV_SECRET_4242";
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["config", "color.ui", "always"], { cwd: repo });
+    spawnSync("git", ["config", "color.diff", "always"], { cwd: repo });
+
+    writeFileSync(join(repo, "src", "ok.txt"), "v1\n");
+    spawnSync("git", ["add", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+
+    writeFileSync(join(repo, ".env"), `TOKEN=${envSecret}   \n`);
+    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-color   \n");
+    spawnSync("git", ["add", "-f", ".env", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "add env and ok"], { cwd: repo });
+
+    const gitTool = getTool(toolsFor(repo), "git_inspect");
+
+    for (const subcommand of ["log", "show", "diff"] as const) {
+      const bareColor = await gitTool.execute(`bare-color-${subcommand}`, {
+        subcommand,
+        args: [
+          "--color",
+          ...(subcommand === "diff" ? ["HEAD~1..HEAD"] : ["HEAD"]),
+        ],
+      });
+      expect(bareColor.isError).toBe(true);
+      expect(textOf(bareColor)).not.toContain(envSecret);
+    }
+
+    const logPatch = await gitTool.execute("color-log-p", {
+      subcommand: "log",
+      args: ["--all", "-p", "--graph"],
+    });
+    expect(logPatch.isError).toBeFalsy();
+    expect(textOf(logPatch)).toContain("v2-safe-color");
+    expect(textOf(logPatch)).not.toContain(envSecret);
+    expect(textOf(logPatch)).toContain("[redacted sensitive diff section]");
+
+    const showHead = await gitTool.execute("color-show", {
+      subcommand: "show",
+      args: ["--color=auto", "HEAD"],
+    });
+    expect(showHead.isError).toBeFalsy();
+    expect(textOf(showHead)).toContain("v2-safe-color");
+    expect(textOf(showHead)).not.toContain(envSecret);
+    expect(textOf(showHead)).toContain("[redacted sensitive diff section]");
+
+    const showRaw = await gitTool.execute("color-show-raw", {
+      subcommand: "show",
+      args: ["--raw", "HEAD"],
+    });
+    expect(showRaw.isError).toBeFalsy();
+    expect(textOf(showRaw)).toContain("src/ok.txt");
+    expect(textOf(showRaw)).not.toContain("\t.env");
+    expect(textOf(showRaw)).toContain("[redacted sensitive raw entry]");
+
+    const diffRes = await gitTool.execute("color-diff", {
+      subcommand: "diff",
+      args: ["HEAD~1..HEAD"],
+    });
+    expect(diffRes.isError).toBeFalsy();
+    expect(textOf(diffRes)).toContain("v2-safe-color");
+    expect(textOf(diffRes)).not.toContain(envSecret);
+    expect(textOf(diffRes)).toContain("[redacted sensitive diff section]");
+
+    const diffCheck = await gitTool.execute("color-diff-check", {
+      subcommand: "diff",
+      args: ["--check", "HEAD~1..HEAD"],
+    });
+    expect(textOf(diffCheck)).toContain("src/ok.txt:1:");
+    expect(textOf(diffCheck)).not.toContain(envSecret);
+    expect(textOf(diffCheck)).toContain(
+      "[redacted sensitive diff check diagnostic]",
+    );
+  });
+
+  it("redacts diagnostic-shaped source lines in git_inspect diff --check", async () => {
+    const repo = makeTempDir("loupe-pi-git-check-diag-shaped-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const envSecret = "TOPSECRET_DIAG_LINE_777";
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+
+    writeFileSync(join(repo, "src", "ok.txt"), "v1\n");
+    spawnSync("git", ["add", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+
+    writeFileSync(join(repo, ".env"), `MESSAGE=foo:1: ${envSecret}   \n\n`);
+    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-check   \n");
+    spawnSync("git", ["add", "-f", ".env", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "diag shaped line"], { cwd: repo });
+
+    const gitTool = getTool(toolsFor(repo), "git_inspect");
+    const diffCheck = await gitTool.execute("gh-diff-check-diag-shaped", {
+      subcommand: "diff",
+      args: ["--check", "HEAD~1..HEAD"],
+    });
+    expect(textOf(diffCheck)).toContain("src/ok.txt:1:");
+    expect(textOf(diffCheck)).toContain("v2-safe-check");
+    expect(textOf(diffCheck)).not.toContain(envSecret);
+    expect(textOf(diffCheck)).not.toContain("MESSAGE=foo:1:");
+    expect(textOf(diffCheck)).not.toContain(".env:1:");
+    expect(textOf(diffCheck)).toContain(
+      "[redacted sensitive diff check diagnostic]",
+    );
+  });
 });
