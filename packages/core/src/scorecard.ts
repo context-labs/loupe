@@ -5,11 +5,15 @@ import { sanitizeMermaidLabel } from "./diagram";
 import { formatModelDisplay, normalizeModelId } from "./ensemble";
 import { stripLoupeDrawers } from "./markdown-enrich";
 import {
+  DISMISSAL_SUPERSEDED_MARKER,
+  type DismissalMarker,
+  VERIFIED_FIXED_LINE_RE,
   getSelfLogin,
   isBotLogin,
   isSameActor,
   parseFindingModelMarker,
   parseSummaryRow,
+  parseTrustedDismissalReply,
 } from "./github";
 
 export type FindingOutcomeKind = "fixed" | "dismissed" | "ignored" | "open";
@@ -21,6 +25,12 @@ export type HarvestReply = {
   readonly body: string;
   readonly createdAt?: string;
   readonly isBot?: boolean;
+  /**
+   * True only when harvesting verified the reply was posted by Loupe's own
+   * login. Lifecycle confirmations (`✅ Dismissed by @...`, `✅ Verified fixed`,
+   * `loupe:dismissal-superseded`) are trusted from these replies alone.
+   */
+  readonly isLoupe?: boolean;
 };
 
 export type ParsedLoupeThreadMeta = {
@@ -206,6 +216,13 @@ const NEGATED_FIX_RE =
 const PUSHBACK_RE =
   /\b(intentional|by design|exact parity|false positive|not needed|won'?t fix|expected behavior|verified against|not a bug|works as intended)\b/i;
 
+/** Human `@loupe dismiss [reason]` chat command; inert until Loupe confirms it. */
+const LOUPE_DISMISS_COMMAND_RE = /^\s*@loupe\s+dismiss\b/i;
+
+/** Lifecycle text reserved for Loupe's own replies; never a human signal. */
+const RESERVED_LIFECYCLE_RE =
+  /Dismissed by @|✅\s*Verified fixed\b|<!--\s*loupe[:-]/i;
+
 const REVERT_PR_RE = /^revert\b/i;
 const FIX_PR_RE = /^fix(?:\(|!?:)/i;
 const PROMOTE_PR_RE = /^promote\s+\S+\s+to\s+\S+/i;
@@ -372,28 +389,115 @@ export function parseLoupeThreadMeta(
 }
 
 function isHumanReply(reply: HarvestReply): boolean {
-  if (reply.isBot === true) return false;
+  if (reply.isLoupe === true || reply.isBot === true) return false;
   return !isBotLogin(reply.author);
 }
 
 /**
- * Extract only human reply text that expresses pushback/dismissal rationale,
- * so unrelated thread chatter (e.g. follow-up questions) is never promoted into
- * learned precedents.
+ * Human text usable as pushback rationale. Reserved Loupe lifecycle text and
+ * `@loupe dismiss` commands are excluded: only Loupe's own confirmation reply
+ * can assert a dismissal, so neither can be forged or poisoned by a commenter.
+ */
+function isHumanPushback(text: string): boolean {
+  return (
+    !RESERVED_LIFECYCLE_RE.test(text) &&
+    !LOUPE_DISMISS_COMMAND_RE.test(text) &&
+    PUSHBACK_RE.test(text)
+  );
+}
+
+type ThreadLifecycle = {
+  readonly signal:
+    | "fix"
+    | "pushback"
+    | "loupe-fixed"
+    | "loupe-dismissed"
+    | undefined;
+  /** Dismissal rationale valid for the final lifecycle state, if any. */
+  readonly rationale: string | null;
+};
+
+/**
+ * Single chronological pass over a thread's replies yielding both the latest
+ * lifecycle signal and the dismissal rationale that belongs to it.
+ *
+ * - Only replies with verified Loupe authorship (`isLoupe`) can assert
+ *   `✅ Dismissed by @...`, `✅ Verified fixed in ...`, or
+ *   `loupe:dismissal-superseded`. Other bots are ignored entirely.
+ * - A confirmed dismissal holds until Loupe supersedes it or verifies a fix;
+ *   human replies cannot override it.
+ * - A supersession or verified fix clears every earlier rationale.
+ * - A confirmed dismissal takes its rationale from the reason Loupe recorded,
+ *   else from pushback written by the confirmed actor, never from others.
+ */
+function analyzeThreadLifecycle(
+  replies: readonly HarvestReply[],
+): ThreadLifecycle {
+  let signal: ThreadLifecycle["signal"];
+  let dismissal: DismissalMarker | undefined;
+  let pushbacks: { readonly author: string; readonly text: string }[] = [];
+
+  for (const reply of replies) {
+    const text = reply.body.trim();
+    if (!text) continue;
+    if (reply.isLoupe === true) {
+      const superseded = text.includes(DISMISSAL_SUPERSEDED_MARKER);
+      if (superseded || VERIFIED_FIXED_LINE_RE.test(text)) {
+        signal = superseded ? undefined : "loupe-fixed";
+        dismissal = undefined;
+        pushbacks = [];
+        continue;
+      }
+      const confirmed = parseTrustedDismissalReply(text);
+      if (confirmed) {
+        signal = "loupe-dismissed";
+        dismissal = confirmed;
+      }
+      continue;
+    }
+    if (!isHumanReply(reply)) continue;
+    if (isHumanPushback(text)) {
+      if (signal !== "loupe-fixed") {
+        pushbacks.push({ author: reply.author, text });
+        if (signal !== "loupe-dismissed") signal = "pushback";
+      }
+      continue;
+    }
+    if (
+      signal !== "loupe-dismissed" &&
+      signal !== "loupe-fixed" &&
+      !RESERVED_LIFECYCLE_RE.test(text) &&
+      FIX_CONFIRM_RE.test(text) &&
+      !NEGATED_FIX_RE.test(text)
+    ) {
+      signal = "fix";
+    }
+  }
+
+  const actor = dismissal?.actor.toLowerCase();
+  const texts = (
+    actor === undefined
+      ? pushbacks
+      : pushbacks.filter((p) => p.author.toLowerCase() === actor)
+  ).map((p) => p.text);
+  const rationale =
+    dismissal?.reason?.trim() || (texts.length > 0 ? texts.join(" | ") : null);
+  return { signal, rationale };
+}
+
+/**
+ * Dismissal rationale for learned precedents, derived from the same lifecycle
+ * pass as the outcome so unrelated chatter, superseded dismissals, and replies
+ * from unverified authors are never promoted.
  */
 function extractDismissalRationale(finding: HarvestedFinding): string | null {
-  const humanReplies = finding.replies.filter(isHumanReply);
-  if (humanReplies.length > 0) {
-    const pushbackTexts = humanReplies
-      .map((r) => r.body.trim())
-      .filter((text) => text.length > 0 && PUSHBACK_RE.test(text));
-    return pushbackTexts.length > 0 ? pushbackTexts.join(" | ") : null;
+  const { rationale } = analyzeThreadLifecycle(finding.replies);
+  if (rationale !== null || finding.replies.some(isHumanReply)) {
+    return rationale;
   }
+  // Rows that only carry the flattened `humanReply` text.
   const fallback = finding.humanReply?.trim();
-  if (fallback && PUSHBACK_RE.test(fallback)) {
-    return fallback;
-  }
-  return null;
+  return fallback && isHumanPushback(fallback) ? fallback : null;
 }
 
 /**
@@ -402,20 +506,13 @@ function extractDismissalRationale(finding: HarvestedFinding): string | null {
 export function classifyFindingOutcome(
   input: ClassifyFindingOutcomeInput,
 ): FindingOutcomeKind {
-  const humanReplies = (input.replies ?? []).filter(isHumanReply);
+  const latestSignal = analyzeThreadLifecycle(input.replies ?? []).signal;
 
-  let latestSignal: "fix" | "pushback" | undefined;
-  for (const reply of humanReplies) {
-    const text = reply.body.trim();
-    if (!text) continue;
-    if (PUSHBACK_RE.test(text)) {
-      latestSignal = "pushback";
-      continue;
-    }
-    if (FIX_CONFIRM_RE.test(text) && !NEGATED_FIX_RE.test(text)) {
-      latestSignal = "fix";
-    }
-  }
+  // Loupe's own verified lifecycle confirmations are authoritative even when
+  // Loupe resolved the thread itself or could not resolve it at all
+  // (`viewerCanResolve=false`).
+  if (latestSignal === "loupe-dismissed") return "dismissed";
+  if (latestSignal === "loupe-fixed") return "fixed";
 
   // Explicit human pushback on a resolved thread overrides heuristic signals.
   if (input.isResolved && latestSignal === "pushback") {
@@ -1682,11 +1779,17 @@ export async function harvestPullRequestOutcomes(
         for (const comment of allThreadComments.slice(1)) {
           if (!comment) continue;
           const author = comment.author?.login ?? "unknown";
-          const isBot =
-            actorIsBot(comment.author) ||
-            (rootAuthorLogin !== undefined &&
-              actorIsBot(root.author) &&
-              author.toLowerCase() === rootAuthorLogin.toLowerCase());
+          const sameAsBotRoot =
+            rootAuthorLogin !== undefined &&
+            actorIsBot(root.author) &&
+            author.toLowerCase() === rootAuthorLogin.toLowerCase();
+          // Verified Loupe authorship: the authenticated login when known,
+          // else the bot login that authored this thread's Loupe root. Any
+          // other bot is never trusted for lifecycle confirmations.
+          const isLoupe = selfLogin
+            ? isSameActor(comment.author?.login, selfLogin)
+            : sameAsBotRoot;
+          const isBot = actorIsBot(comment.author) || sameAsBotRoot;
           const cleanText = collapseWhitespace(comment.body);
           if (!cleanText) continue;
           replies.push({
@@ -1694,6 +1797,7 @@ export async function harvestPullRequestOutcomes(
             body: cleanText,
             createdAt: comment.createdAt,
             isBot,
+            ...(isLoupe ? { isLoupe: true } : {}),
           });
         }
 

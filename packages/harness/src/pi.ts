@@ -114,6 +114,9 @@ const DEFAULT_MAX_TURN_RETRIES = 3;
 const DEFAULT_MAX_TOTAL_RETRIES = 6;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
+const RETRY_AFTER_CAP_MS = 60_000;
+const MAX_PARSED_RETRY_AFTER_MS = 24 * 60 * 60 * 1_000;
+const MIN_RETRY_ATTEMPT_WINDOW_MS = 5_000;
 
 const DEFAULT_CUSTOM_MAX_TOKENS = 32_768;
 
@@ -156,7 +159,7 @@ export type PiHarnessOptions = {
   readonly maxTurnRetries?: number;
   /** Total transient retry cap across the entire run. Defaults to 6. */
   readonly maxTotalRetries?: number;
-  /** Initial backoff delay in ms for transient retries. Defaults to 1000. */
+  /** Initial backoff in ms. Defaults to 1000. Zero waits only for provider Retry-After hints. */
   readonly retryBaseDelayMs?: number;
   /** Cap on per-attempt backoff delay in ms. Defaults to 15000. */
   readonly retryMaxDelayMs?: number;
@@ -170,9 +173,10 @@ export type PiHarnessOptions = {
    */
   readonly compactionMaxTokens?: number;
   /**
-   * Optional reasoning effort override for wrap-up turns. Defaults to
-   * preserving the run's reasoning level so provider prompt caches stay warm
-   * across the final synthesis turn.
+   * Optional reasoning effort override for forced wrap-up turns. By default
+   * wrap-up lowers `medium`/`high`/`xhigh`/`max` to at most `"low"` (never
+   * raising it), since the turn only formats the final answer from reads
+   * already done. Set explicitly to keep a higher level.
    */
   readonly wrapUpReasoning?: ReasoningEffort;
 };
@@ -1210,15 +1214,24 @@ export function lengthRecoveryThinkingLevel(
 }
 
 /**
- * Thinking level for wrap-up turns. Preserves the run's thinking level by
- * default so provider KV prompt caches stay warm across the final synthesis
- * turn; honors an explicit `override` when supplied.
+ * Thinking level for forced wrap-up turns. All tool reads are already done and
+ * the turn only formats the final JSON answer, so by default `medium`/`high`/
+ * `xhigh`/`max` are lowered to at most `"low"` via
+ * {@link lengthRecoveryThinkingLevel} (walking downward on models lacking
+ * `"low"`; `off`/`minimal`/`low` stay untouched when supported). The result
+ * is always clamped to a level the model supports. An explicit `override` is
+ * honored via `clampThinkingLevel`.
  */
 export function wrapUpThinkingLevel(
+  model: Model<Api>,
   level: ThinkingLevel,
   override?: ReasoningEffort,
 ): ThinkingLevel {
-  return override ?? level;
+  if (override !== undefined) return clampThinkingLevel(model, override);
+  // `lengthRecoveryThinkingLevel` returns `off`/`minimal`/`low` untouched, so
+  // clamp the result: a model lacking `"off"` (reasoning unset) must get its
+  // lowest supported level instead of an unsupported one.
+  return clampThinkingLevel(model, lengthRecoveryThinkingLevel(model, level));
 }
 
 /**
@@ -1307,19 +1320,72 @@ export function isRetryableTurnError(message: AssistantMessage): boolean {
   return TRANSIENT_TURN_ERROR_RE.test(errText);
 }
 
-function computeRetryDelayMs(
+function boundRetryAfterMs(delayMs: number): number | undefined {
+  return Number.isFinite(delayMs)
+    ? Math.min(MAX_PARSED_RETRY_AFTER_MS, Math.max(0, delayMs))
+    : undefined;
+}
+
+export function parseRetryAfterMs(
+  errorText: string,
+  nowMs = Date.now(),
+): number | undefined {
+  const date =
+    /\bretry[-_]after["']?\s*:\s*["']?((?:[a-z]{3},\s+)?\d{1,2}\s+[a-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)\b/i.exec(
+      errorText,
+    )?.[1];
+  if (date !== undefined) {
+    return boundRetryAfterMs(Date.parse(date) - nowMs);
+  }
+  const header =
+    /\bretry[-_]after(?<ms>[-_]ms)?["']?\s*[:=]\s*["']?(?:(?<minutes>\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?:\s*(?<seconds>\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?|(?<amount>\d+(?:\.\d+)?)(?:\s*(?<unit>ms|milliseconds?|s|sec(?:ond)?s?))?)(?![\w-]|\.[\w.]|[ \t]+[a-z]{3,9}[ \t]+\d{4}\b)/i.exec(
+      errorText,
+    )?.groups;
+  if (header) {
+    if (header["minutes"] !== undefined) {
+      return boundRetryAfterMs(
+        Number(header["minutes"]) * 60_000 +
+          Number(header["seconds"] ?? 0) * 1_000,
+      );
+    }
+    const unit = header["unit"]?.toLowerCase();
+    const scale = header["ms"] || unit?.startsWith("m") ? 1 : 1_000;
+    return boundRetryAfterMs(Number(header["amount"]) * scale);
+  }
+  const relative =
+    /\b(?:retry\s+(?:after|in)|try\s+again\s+in)\s+(?:(?<minutes>\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?:\s*(?<seconds>\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?|(?<amount>\d+(?:\.\d+)?)\s*(?<unit>ms|milliseconds?|s|seconds?))\b/i.exec(
+      errorText,
+    )?.groups;
+  if (!relative) return undefined;
+  if (relative["minutes"] !== undefined) {
+    return boundRetryAfterMs(
+      Number(relative["minutes"]) * 60_000 +
+        Number(relative["seconds"] ?? 0) * 1_000,
+    );
+  }
+  return boundRetryAfterMs(
+    Number(relative["amount"]) *
+      (relative["unit"]?.toLowerCase().startsWith("m") ? 1 : 1_000),
+  );
+}
+
+export function computeRetryDelayMs(
   baseDelayMs: number,
   maxDelayMs: number,
   attempt: number,
+  retryAfterMs?: number,
 ): number {
-  if (baseDelayMs <= 0 || maxDelayMs <= 0) return 0;
   const rawDelayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
-  if (rawDelayMs <= 0) return 0;
-  const jitterFactor = 0.8 + Math.random() * 0.4;
-  return Math.min(
-    maxDelayMs,
-    Math.max(1, Math.round(rawDelayMs * jitterFactor)),
-  );
+  const backoffMs =
+    rawDelayMs > 0
+      ? Math.min(
+          maxDelayMs,
+          Math.max(1, Math.round(rawDelayMs * (0.8 + Math.random() * 0.4))),
+        )
+      : 0;
+  return retryAfterMs !== undefined && retryAfterMs > 0
+    ? Math.max(backoffMs, retryAfterMs)
+    : backoffMs;
 }
 
 function isFallbackEligibleError(message: AssistantMessage): boolean {
@@ -1546,10 +1612,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           return lengthRecoveryThinkingLevel(model, baseLevel);
         }
         if (!inWrapUpTurn) return baseLevel;
-        return clampThinkingLevel(
-          model,
-          wrapUpThinkingLevel(baseLevel, options?.wrapUpReasoning),
-        );
+        return wrapUpThinkingLevel(model, baseLevel, options?.wrapUpReasoning);
       };
       const getActiveTraceModel = (): string => {
         const current = getActiveCandidate();
@@ -1590,6 +1653,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const wallTimeoutMs =
         options?.timeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_TIMEOUT_MS", DEFAULT_WALL_TIMEOUT_MS);
+      const minRetryAttemptWindowMs =
+        wallTimeoutMs >= 2 * MIN_RETRY_ATTEMPT_WINDOW_MS
+          ? MIN_RETRY_ATTEMPT_WINDOW_MS
+          : 0;
       const idleTimeoutMs =
         options?.idleTimeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS);
@@ -1634,6 +1701,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         agentic,
         readOnly,
         immutableSnapshot: ctx.immutableSnapshot === true,
+        ...(ctx.immutableSnapshot === true && ctx.scanCache
+          ? { scanCache: ctx.scanCache }
+          : {}),
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
         readCacheEpoch: () => readCacheEpoch,
@@ -1681,7 +1751,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let finalAssistant: AssistantMessage | undefined;
       let timeoutError: HarnessError | undefined;
       let errorEmitted = false;
-      let resetIdleTimer = (): void => {};
+      let resetIdleTimer: (retryDelayMs?: number) => void = () => {};
 
       const recordFailedAttemptUsage = (failed: AssistantMessage): void => {
         const usageEvent = buildUsageEvent(failed, 0);
@@ -1894,17 +1964,27 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             }
 
             const transient = isRetryableTurnError(attemptError);
-            if (
+            const retryDelayCapMs = Math.max(
+              retryMaxDelayMs,
+              RETRY_AFTER_CAP_MS,
+            );
+            const delayMs =
               transient &&
               turnRetriesForModel < maxTurnRetries &&
               totalRetriesUsed < maxTotalRetries
+                ? computeRetryDelayMs(
+                    retryBaseDelayMs,
+                    retryMaxDelayMs,
+                    turnRetriesForModel,
+                    parseRetryAfterMs(attemptErrorText),
+                  )
+                : undefined;
+            if (
+              delayMs !== undefined &&
+              delayMs <= retryDelayCapMs &&
+              wallDeadlineMs - Date.now() > delayMs + minRetryAttemptWindowMs
             ) {
               recordFailedAttemptUsage(attemptError);
-              const delayMs = computeRetryDelayMs(
-                retryBaseDelayMs,
-                retryMaxDelayMs,
-                turnRetriesForModel,
-              );
               turnRetriesForModel += 1;
               totalRetriesUsed += 1;
               log.warn("retrying transient pi turn error", {
@@ -1915,7 +1995,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 delayMs,
                 error: scrub(attemptError.errorMessage),
               });
-              resetIdleTimer();
+              resetIdleTimer(delayMs);
               const slept = await sleepAbortable(delayMs, combinedSignal);
               if (!slept) {
                 const aborted = makeSyntheticErrorMessage(
@@ -1931,6 +2011,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 outerStream.end(aborted);
                 return;
               }
+              resetIdleTimer();
               continue;
             }
 
@@ -2324,7 +2405,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         triggerTimeoutReject?.(err);
       };
 
-      resetIdleTimer = (): void => {
+      resetIdleTimer = (retryDelayMs = 0): void => {
         if (timeoutError) return;
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
@@ -2334,7 +2415,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               "timeout",
             ),
           );
-        }, idleTimeoutMs);
+        }, idleTimeoutMs + retryDelayMs);
         idleTimer.unref?.();
       };
 
@@ -2349,6 +2430,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       // Keep wallTimer referenced so a stalled provider stream without other
       // open handles cannot exit the process early with code 0; clearTimers()
       // releases it in finally.
+      const wallDeadlineMs = Date.now() + wallTimeoutMs;
       wallTimer = setTimeout(() => {
         abortWithTimeout(
           new HarnessError(`pi timed out after ${wallTimeoutMs}ms`, "timeout"),

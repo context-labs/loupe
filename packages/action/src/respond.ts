@@ -45,6 +45,7 @@ import {
   replyToReviewComment,
   resolveEffectiveCacheRetention,
   resolveReviewThread,
+  shouldRunVerifyCommand,
   updateIssueComment,
   updateReviewComment,
   writeDiffFile,
@@ -58,8 +59,10 @@ import { resolveCredentials } from "@loupe/credentials";
 import {
   getHarness,
   HarnessError,
+  resolveWhipTargetForCli,
   whipApiKeyEnvs,
   type HarnessTraceEvent,
+  type WhipConfig,
 } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
@@ -72,7 +75,7 @@ import {
   skipReasonText,
   type ReviewerOutcome,
 } from "./orchestrate";
-import { loadReviewers } from "./reviewers";
+import { loadReviewers, type Reviewer } from "./reviewers";
 import { summarizeTrace } from "./trace";
 
 const MENTION = /@loupe\b/i;
@@ -181,6 +184,29 @@ function createUsageTracker(): {
   };
 }
 
+/**
+ * Why a reviewer produced no review this run (title rule or empty incremental
+ * delta), so the completion reply never reports it as a clean verdict. The
+ * summary strings mirror the orchestrator's not-run results.
+ */
+function notRunReason(r: ReviewResult): string | undefined {
+  if (r.skipped) return undefined;
+  if (
+    r.titleSkipped ||
+    r.summary === "Skipped by title rule." ||
+    r.summary.startsWith("Skipped: PR title matches skipTitlePatterns")
+  ) {
+    return "skipped by PR title rule";
+  }
+  if (
+    r.inlineCount === 0 &&
+    r.summary.startsWith("No in-scope changes since")
+  ) {
+    return "no new in-scope changes since the last review";
+  }
+  return undefined;
+}
+
 /** One reviewer's line in the re-review completion comment. */
 function outcomeLine(o: ReviewerOutcome): string {
   if (!o.ok) return `**${o.name}**: ⚠️ failed (see the failure comment)`;
@@ -189,6 +215,8 @@ function outcomeLine(o: ReviewerOutcome): string {
   if (r.skipped) {
     return `**${o.name}**${modelChip}: ⏸️ skipped (PR ${skipReasonText(r.skipped.reason)})`;
   }
+  const notRun = notRunReason(r);
+  if (notRun) return `**${o.name}**: ➖ not run (${notRun})`;
   if (
     r.inlineCount === 0 &&
     r.summary.startsWith("No changed files in scope")
@@ -251,8 +279,16 @@ export function renderReviewCompletion(
   const allSkipped =
     outcomes.length > 0 &&
     outcomes.every((o) => o.ok && o.result.skipped !== undefined);
+  // No in-scope reviewer actually reviewed (title rule or empty delta).
+  const noneRan =
+    active.length > 0 &&
+    active.every((o) => o.ok && notRunReason(o.result) !== undefined);
 
-  const parts: string[] = [`✅ Re-review of \`${headSha.slice(0, 7)}\` done.`];
+  const parts: string[] = [
+    noneRan
+      ? `⏭️ Re-review of \`${headSha.slice(0, 7)}\` skipped: no reviewer ran.`
+      : `✅ Re-review of \`${headSha.slice(0, 7)}\` done.`,
+  ];
   if (active.length > 0) {
     parts.push(active.map((o) => `- ${outcomeLine(o)}`).join("\n"));
   }
@@ -269,6 +305,8 @@ export function renderReviewCompletion(
     parts.push(
       "The PR changed before loupe could publish, so nothing was posted.",
     );
+  } else if (noneRan) {
+    parts.push("No reviewer ran, so there is no new verdict.");
   } else {
     parts.push("The combined Loupe summary above was updated in place.");
   }
@@ -276,8 +314,10 @@ export function renderReviewCompletion(
 }
 
 const HELP = `**loupe commands** (mention \`@loupe\`):
-- \`@loupe review\` - re-review the whole PR now.
+- \`@loupe review\` - re-review the whole PR now (same as \`@loupe review full\`).
+- \`@loupe review delta\` - incremental re-review of only what changed since Loupe's last review.
 - \`@loupe fix\` - fix all open Loupe findings (or only this thread when invoked inside a review thread) and push one commit.
+- \`@loupe fix blockers\` - fix only open Loupe blocker findings and push one commit.
 - \`@loupe fix <what to change>\` - make a specific change and push a commit.
 - \`@loupe dismiss [reason]\` - dismiss and resolve a Loupe review thread so it is not re-raised on this PR.
 - \`@loupe <question>\` - ask about this PR or this review thread.
@@ -1307,6 +1347,190 @@ const FORK_CHAT_REFUSAL =
   "I can't run `@loupe` commands on a fork PR from this workflow. Push the branch to this repository or run Loupe locally instead.";
 
 /**
+ * External CLI harnesses that expose unrestricted shell/bash tools with the
+ * provider API key present in the child process environment. Untrusted PR
+ * comment prompts (`@loupe <question>` and `@loupe fix`) must never execute
+ * on these harnesses; route them to the shell-free in-process `pi` harness
+ * instead.
+ */
+export const SHELL_CAPABLE_CHAT_HARNESSES: ReadonlySet<string> = new Set([
+  "whip",
+  "claude",
+  "codex",
+]);
+
+const CLAUDE_CHAT_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  sonnet: "anthropic/claude-sonnet-4-6",
+  opus: "anthropic/claude-opus-4-6",
+  opusplan: "anthropic/claude-opus-4-6",
+  haiku: "anthropic/claude-haiku-4-5",
+};
+
+const CLAUDE_CHAT_CREDENTIAL_KEYS: readonly string[] = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN",
+];
+
+const CODEX_CHAT_CREDENTIAL_KEYS: readonly string[] = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+];
+
+const DEFAULT_WHIP_PROVIDER_NAME = "inference-net";
+const DEFAULT_WHIP_BASE_URL = "https://api.inference.net/v1";
+const DEFAULT_WHIP_API_KEY_ENV = "INFERENCE_API_KEY";
+const DEFAULT_WHIP_MODEL = "moonshotai/kimi-k3.1-pro";
+
+/**
+ * Map a configured harness name to a shell-free harness for PR-comment-driven
+ * chat and fix commands. Shell-capable CLI harnesses (`whip`, `claude`,
+ * `codex`) are transparently downgraded to the in-process `pi` harness, which
+ * keeps provider credentials out of all tools and subprocesses.
+ */
+export function resolveSafeChatHarnessName(harnessName: string): string {
+  return SHELL_CAPABLE_CHAT_HARNESSES.has(harnessName.trim().toLowerCase())
+    ? "pi"
+    : harnessName;
+}
+
+export type SafeChatExecutionPlan = {
+  readonly configuredHarnessName: string;
+  readonly harnessName: string;
+  readonly model: string | undefined;
+  readonly whipConfig: WhipConfig | undefined;
+  readonly credentialKeys: readonly string[];
+  readonly mirrorCodexApiKey: boolean;
+};
+
+/**
+ * Build the shell-free execution plan (effective harness, normalized model ID,
+ * scoped credential keys, and `whipConfig`) for PR-comment-driven chat and fix
+ * commands. Preserves provider routing and credential scoping when rerouting
+ * `whip`, `claude`, or `codex` onto `pi`.
+ */
+export function resolveSafeChatExecutionPlan(
+  config: Pick<Config, "harnessName" | "model" | "whipConfig">,
+  defaultHarnessCredentialKeys: readonly string[],
+): SafeChatExecutionPlan {
+  const configured = config.harnessName.trim().toLowerCase();
+  const harnessName = resolveSafeChatHarnessName(config.harnessName);
+
+  if (configured === "whip") {
+    if (config.whipConfig) {
+      const requestedModel =
+        config.model?.trim() ||
+        config.whipConfig.defaultModel?.trim() ||
+        config.whipConfig.models[0]?.trim();
+      const target = resolveWhipTargetForCli(requestedModel, config.whipConfig);
+      const providerName = target.provider ?? config.whipConfig.provider.name;
+      const qualifiedModel = target.model
+        ? `${providerName}:${target.model}`
+        : config.model;
+      return {
+        configuredHarnessName: config.harnessName,
+        harnessName,
+        model: qualifiedModel,
+        whipConfig: config.whipConfig,
+        credentialKeys: whipApiKeyEnvs(config.whipConfig),
+        mirrorCodexApiKey: false,
+      };
+    }
+    const trimmed = config.model?.trim();
+    const stripped =
+      trimmed &&
+      trimmed.toLowerCase().startsWith(`${DEFAULT_WHIP_PROVIDER_NAME}:`)
+        ? trimmed.slice(DEFAULT_WHIP_PROVIDER_NAME.length + 1).trim()
+        : trimmed;
+    const effectiveModel = stripped || DEFAULT_WHIP_MODEL;
+    const defaultWhipConfig: WhipConfig = {
+      provider: {
+        name: DEFAULT_WHIP_PROVIDER_NAME,
+        label: "Inference.net",
+        baseUrl: DEFAULT_WHIP_BASE_URL,
+        apiKeyEnv: DEFAULT_WHIP_API_KEY_ENV,
+      },
+      models: [effectiveModel],
+      defaultModel: effectiveModel,
+    };
+    return {
+      configuredHarnessName: config.harnessName,
+      harnessName,
+      model: `${DEFAULT_WHIP_PROVIDER_NAME}:${effectiveModel}`,
+      whipConfig: defaultWhipConfig,
+      credentialKeys: [DEFAULT_WHIP_API_KEY_ENV],
+      mirrorCodexApiKey: false,
+    };
+  }
+
+  if (configured === "claude") {
+    const trimmed = config.model?.trim();
+    const mapped = trimmed
+      ? (CLAUDE_CHAT_MODEL_ALIASES[trimmed.toLowerCase()] ?? trimmed)
+      : undefined;
+    return {
+      configuredHarnessName: config.harnessName,
+      harnessName,
+      model: mapped,
+      whipConfig: undefined,
+      credentialKeys: CLAUDE_CHAT_CREDENTIAL_KEYS,
+      mirrorCodexApiKey: false,
+    };
+  }
+
+  if (configured === "codex") {
+    const trimmed = config.model?.trim();
+    const mapped = !trimmed
+      ? "openai/gpt-5.4"
+      : trimmed.includes(":") || trimmed.includes("/")
+        ? trimmed
+        : `openai/${trimmed}`;
+    return {
+      configuredHarnessName: config.harnessName,
+      harnessName,
+      model: mapped,
+      whipConfig: undefined,
+      credentialKeys: CODEX_CHAT_CREDENTIAL_KEYS,
+      mirrorCodexApiKey: true,
+    };
+  }
+
+  const customApiKeyEnvs =
+    harnessName === "pi" ? whipApiKeyEnvs(config.whipConfig) : [];
+  const credentialKeys =
+    customApiKeyEnvs.length > 0
+      ? [...new Set([...defaultHarnessCredentialKeys, ...customApiKeyEnvs])]
+      : defaultHarnessCredentialKeys;
+  return {
+    configuredHarnessName: config.harnessName,
+    harnessName,
+    model: config.model,
+    whipConfig: config.whipConfig,
+    credentialKeys,
+    mirrorCodexApiKey: false,
+  };
+}
+
+/**
+ * Normalize resolved credentials for a {@link SafeChatExecutionPlan} (for
+ * example mirroring `CODEX_API_KEY` into `OPENAI_API_KEY` when `codex` is
+ * rerouted to `pi` and only `CODEX_API_KEY` is configured).
+ */
+export function normalizeSafeChatEnv(
+  env: Record<string, string>,
+  plan: Pick<SafeChatExecutionPlan, "mirrorCodexApiKey">,
+): Record<string, string> {
+  if (
+    plan.mirrorCodexApiKey &&
+    !env["OPENAI_API_KEY"]?.trim() &&
+    env["CODEX_API_KEY"]?.trim()
+  ) {
+    return { ...env, OPENAI_API_KEY: env["CODEX_API_KEY"] };
+  }
+  return env;
+}
+
+/**
  * `@loupe fix`: check out the PR branch, let the agentic harness make the
  * requested change, then commit and push it back to the PR. Refuses on forks
  * (no push access) and reports when nothing changed.
@@ -1323,6 +1547,8 @@ async function runFix(
     readonly reply?: ReplySink;
     readonly threadContext?: ThreadPromptContext;
     readonly extraInstruction?: string;
+    /** Every target finding's reviewer sets `verifyCommand: false` in trusted config. */
+    readonly verifyOptedOut?: boolean;
   },
 ): Promise<void> {
   const reply = opts?.reply ?? makeReplySink(octokit, ref);
@@ -1509,16 +1735,25 @@ async function runFix(
   };
 
   try {
-    const harness = getHarness(config.harnessName);
-    const customApiKeyEnvs =
-      harness.name === "pi" || harness.name === "whip"
-        ? whipApiKeyEnvs(config.whipConfig)
-        : [];
-    const credentialKeys =
-      customApiKeyEnvs.length > 0
-        ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
-        : harness.credentialKeys;
-    const env = await resolveCredentials(credentialKeys, config.providers);
+    const safeHarnessName = resolveSafeChatHarnessName(config.harnessName);
+    if (safeHarnessName !== config.harnessName) {
+      logger.info(
+        "Routing @loupe fix through shell-free in-process pi harness instead of shell-capable harness",
+        {
+          configuredHarness: config.harnessName,
+          effectiveHarness: safeHarnessName,
+        },
+      );
+    }
+    const harness = getHarness(safeHarnessName);
+    const execution = resolveSafeChatExecutionPlan(
+      config,
+      harness.credentialKeys,
+    );
+    const env = normalizeSafeChatEnv(
+      await resolveCredentials(execution.credentialKeys, config.providers),
+      execution,
+    );
     const pull = await fetchPullContext(octokit, ref);
     diffPath = writeDiffFile(pull.files, logger);
 
@@ -1606,13 +1841,13 @@ async function runFix(
               ? { threadContext: opts.threadContext }
               : {}),
           }),
-      model: config.model,
+      model: execution.model,
       agentic: true,
       readOnly: false,
       allowedReadPaths: [diffPath],
       workdir: fixCwd,
       env,
-      whipConfig: config.whipConfig,
+      whipConfig: execution.whipConfig,
       maxTurns: config.maxTurns,
       reasoning: config.reasoning,
       cacheKey:
@@ -1667,8 +1902,23 @@ async function runFix(
 
     // If the repo workflow supplies a trusted verifyCommand, run it after the
     // edit; on failure give the agent one repair pass with the diagnostics.
-    // Gate commit and push on check.ok so broken code is never pushed.
-    if (config.verifyCommand) {
+    // Gate commit and push on check.ok so broken code is never pushed. Skip it
+    // when every target finding's reviewer opts out (`verifyCommand: false`) or
+    // no edited file matches verifyCommandGlobs (e.g. docs-only fixes).
+    const verifySkipReason = !config.verifyCommand
+      ? undefined
+      : opts?.verifyOptedOut
+        ? "every target finding's reviewer sets verifyCommand: false"
+        : shouldRunVerifyCommand(changedAfterPass1, config.verifyCommandGlobs)
+          ? undefined
+          : "no modified files match verifyCommandGlobs";
+    if (verifySkipReason) {
+      logger.info(`Skipping fix verifyCommand; ${verifySkipReason}`, {
+        cmd: config.verifyCommand,
+        changedFiles: changedAfterPass1.length,
+      });
+    }
+    if (config.verifyCommand && !verifySkipReason) {
       const verifyCommand = config.verifyCommand;
       let check = await runTrackedVerify(verifyCommand);
       if (!check.ok) {
@@ -1686,13 +1936,13 @@ async function runFix(
               : {}),
             ...(findings && findings.length > 0 ? { findings } : {}),
           }),
-          model: config.model,
+          model: execution.model,
           agentic: true,
           readOnly: false,
           allowedReadPaths: [diffPath],
           workdir: fixCwd,
           env,
-          whipConfig: config.whipConfig,
+          whipConfig: execution.whipConfig,
           maxTurns: Math.min(config.maxTurns ?? 10, 8),
           reasoning: config.reasoning,
           cacheKey:
@@ -2527,6 +2777,8 @@ export async function handleComment(
     /^help\b/i.test(instruction) || instruction.length === 0;
   const isReviewCommand =
     !isHelpCommand && /^(full\s+)?review\b/i.test(instruction);
+  const isDeltaReview =
+    isReviewCommand && /^review\s+delta[\s.!]*$/i.test(instruction);
   const dismissMatch =
     isHelpCommand || isReviewCommand
       ? null
@@ -2558,7 +2810,7 @@ export async function handleComment(
   // PR-head checkout: chat commands run with base-repo credentials and
   // potentially tool-capable agents, so fork PRs (including deleted forks with
   // head.repo === null) must be refused regardless of whether the calling
-  // workflow gated forks (INF-9039).
+  // workflow gated forks.
   let initialPr: Awaited<ReturnType<Octokit["pulls"]["get"]>>["data"];
   try {
     ({ data: initialPr } = await octokit.pulls.get(ref));
@@ -2717,8 +2969,12 @@ export async function handleComment(
   }
 
   if (isReviewCommand) {
-    logger.info("Chat command: review");
-    const ackId = await reply.post("🔍 On it: re-reviewing this PR.");
+    logger.info("Chat command: review", { delta: isDeltaReview });
+    const ackId = await reply.post(
+      isDeltaReview
+        ? "🔍 On it: re-reviewing changes since the last Loupe review."
+        : "🔍 On it: re-reviewing this PR.",
+    );
     let outcomes: readonly ReviewerOutcome[] | undefined;
     try {
       const initialClosure = closureMessageIfPrNotOpen({
@@ -2757,7 +3013,7 @@ export async function handleComment(
           fallbackWorkdir ? { ...config, workdir: fallbackWorkdir } : config,
           logger,
           {
-            full: true,
+            full: !isDeltaReview,
             agentic: hasPrHead ? undefined : false,
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
@@ -2830,15 +3086,72 @@ export async function handleComment(
         return;
       }
       const requested = fixMatch[1]?.trim() ?? "";
+      // Exact `@loupe fix blockers` (or `--blockers`) scopes to open blocker
+      // findings; any other text stays a freeform fix instruction.
+      const blockersOnly = /^(?:--)?blockers[\s.!]*$/i.test(requested);
+      // Bare, `all`, and `blockers` target existing findings; any other text is
+      // an explicit instruction.
+      const targetsFindings =
+        !requested || /^all$/i.test(requested) || blockersOnly;
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
       let extraInstruction: string | undefined;
+      // Reviewer definitions are only ever read here, from the trusted base
+      // checkout, before runFix switches the working tree to the PR head.
+      let trustedReviewers: readonly Reviewer[] | undefined;
+      // True when every target finding's reviewer sets `verifyCommand: false`.
+      // Explicit instructions (no findings) always keep the workflow command.
+      const isVerifyOptedOut = (): boolean => {
+        if (!config.verifyCommand || !config.configPath || !findings?.length) {
+          return false;
+        }
+        trustedReviewers ??= loadReviewers(config.configPath);
+        const optedOut = new Set(
+          trustedReviewers
+            .filter((reviewer) => reviewer.verifyCommand === false)
+            .map((reviewer) => reviewer.name),
+        );
+        return findings.every((finding) => optedOut.has(finding.reviewer));
+      };
+
+      if (isReviewThread && !threadCtx?.promptContext && targetsFindings) {
+        // Fail closed: never widen an inline command to PR-wide findings.
+        await reply.update(
+          ackId,
+          "I couldn't load this review thread's context, so I did not edit anything. Retry here, or comment `@loupe fix` at the PR level.",
+        );
+        return;
+      }
 
       if (isReviewThread && threadCtx?.promptContext) {
         // Thread-scoped fix: target ONLY this single review thread's finding.
         findingsHead = initialPr.head.sha;
-        const explicitInstruction =
-          requested && !/^all$/i.test(requested) ? requested : "";
+        const explicitInstruction = targetsFindings ? "" : requested;
+        if (!explicitInstruction && threadCtx.loupeThread?.isResolved) {
+          await reply.update(
+            ackId,
+            "This Loupe finding is already resolved, so I did not edit anything. Use `@loupe fix <what to change>` to request a specific edit.",
+          );
+          return;
+        }
+        if (
+          !explicitInstruction &&
+          !threadCtx.loupeThread &&
+          threadCtx.promptContext.reviewer
+        ) {
+          await reply.update(
+            ackId,
+            "I couldn't verify that this Loupe finding is still open, so I did not edit anything. Retry, or use `@loupe fix <what to change>` to request a specific edit.",
+          );
+          return;
+        }
+        if (blockersOnly && threadCtx.loupeThread?.severity !== "blocker") {
+          await reply.update(
+            ackId,
+            "This review thread is not an open Loupe blocker. Use `@loupe fix` to fix it anyway.",
+          );
+          return;
+        }
         if (threadCtx.loupeThread) {
           const t = threadCtx.loupeThread;
           findings = [
@@ -2888,15 +3201,19 @@ export async function handleComment(
             reply,
             threadContext: threadCtx.promptContext,
             ...(extraInstruction ? { extraInstruction } : {}),
+            verifyOptedOut: isVerifyOptedOut(),
           },
         );
         return;
       }
 
-      if (!requested || /^all$/i.test(requested)) {
+      if (targetsFindings) {
         findingsHead = initialPr.head.sha;
-        const configured = config.configPath
-          ? loadReviewers(config.configPath)
+        if (config.configPath) {
+          trustedReviewers = loadReviewers(config.configPath);
+        }
+        const configured = trustedReviewers
+          ? trustedReviewers
               .filter(
                 (reviewer) =>
                   !config.reviewerFilter ||
@@ -2910,6 +3227,13 @@ export async function handleComment(
           initialPr.head.sha,
           new Set(configured),
         );
+        if (blockersOnly) {
+          findings = findings.filter((f) => f.severity === "blocker");
+          if (findings.length === 0) {
+            await reply.update(ackId, "✅ No open Loupe blockers to fix.");
+            return;
+          }
+        }
         if (findings.length === 0) {
           await reply.update(
             ackId,
@@ -2921,18 +3245,22 @@ export async function handleComment(
       await reply.update(
         ackId,
         findings
-          ? `🔧 Fixing ${findings.length} open finding${findings.length === 1 ? "" : "s"} from ${new Set(findings.map((finding) => finding.reviewer)).size} reviewer${new Set(findings.map((finding) => finding.reviewer)).size === 1 ? "" : "s"}. I'll update this PR when the commit is pushed.`
+          ? `🔧 Fixing ${findings.length} open ${blockersOnly ? "blocker" : "finding"}${findings.length === 1 ? "" : "s"} from ${new Set(findings.map((finding) => finding.reviewer)).size} reviewer${new Set(findings.map((finding) => finding.reviewer)).size === 1 ? "" : "s"}. I'll update this PR when the commit is pushed.`
           : "🔧 Working on the requested change now. I'll update this PR when the commit is pushed.",
       );
       await runFix(
         config,
         octokit,
         ref,
-        findings ? "fix all open Loupe findings" : requested,
+        findings
+          ? blockersOnly
+            ? "fix all open Loupe blockers"
+            : "fix all open Loupe findings"
+          : requested,
         logger,
         findings,
         findingsHead,
-        { reply },
+        { reply, verifyOptedOut: isVerifyOptedOut() },
       );
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -2963,16 +3291,25 @@ export async function handleComment(
   let chatDiffPath: string | undefined;
   let headlessWorkdir: string | undefined;
   try {
-    const harness = getHarness(config.harnessName);
-    const customApiKeyEnvs =
-      harness.name === "pi" || harness.name === "whip"
-        ? whipApiKeyEnvs(config.whipConfig)
-        : [];
-    const credentialKeys =
-      customApiKeyEnvs.length > 0
-        ? [...new Set([...harness.credentialKeys, ...customApiKeyEnvs])]
-        : harness.credentialKeys;
-    const env = await resolveCredentials(credentialKeys, config.providers);
+    const safeHarnessName = resolveSafeChatHarnessName(config.harnessName);
+    if (safeHarnessName !== config.harnessName) {
+      logger.info(
+        "Routing @loupe chat question through shell-free in-process pi harness instead of shell-capable harness",
+        {
+          configuredHarness: config.harnessName,
+          effectiveHarness: safeHarnessName,
+        },
+      );
+    }
+    const harness = getHarness(safeHarnessName);
+    const execution = resolveSafeChatExecutionPlan(
+      config,
+      harness.credentialKeys,
+    );
+    const env = normalizeSafeChatEnv(
+      await resolveCredentials(execution.credentialKeys, config.providers),
+      execution,
+    );
     const pull = await fetchPullContext(octokit, ref);
     const agenticChat = checkoutPrHeadForRead(
       config.workdir,
@@ -2995,12 +3332,13 @@ export async function handleComment(
           ? { threadContext: threadCtx.promptContext }
           : {}),
       }),
-      model: config.model,
+      model: execution.model,
       agentic: agenticChat,
+      readOnly: true,
       allowedReadPaths: chatDiffPath ? [chatDiffPath] : undefined,
       workdir: chatWorkdir,
       env,
-      whipConfig: config.whipConfig,
+      whipConfig: execution.whipConfig,
       maxTurns: config.maxTurns ? Math.min(config.maxTurns, 10) : 10,
       reasoning: config.reasoning,
       cacheKey:

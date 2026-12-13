@@ -46,9 +46,11 @@ import {
 import {
   DEFAULT_COMPACTION_MAX_TOKENS,
   clearPiPromptCacheKeyMemo,
+  computeRetryDelayMs,
   createPiAuthContext,
   isCompleteJsonObjectText,
   lengthRecoveryThinkingLevel,
+  parseRetryAfterMs,
   wrapUpThinkingLevel,
 } from "../src/pi";
 import {
@@ -56,6 +58,58 @@ import {
   getGitNeutralizerProbeCount,
   resolveJailedPath,
 } from "../src/pi-tools";
+
+describe("pi Retry-After", () => {
+  const now = Date.UTC(2026, 9, 21, 7, 27, 50);
+
+  it.each([
+    ["retry-after: 12", 12_000],
+    ["retry-after=12", 12_000],
+    ["Retry-After: 30.", 30_000],
+    ["retry-after-ms: 250", 250],
+    ["retry-after: 500 ms", 500],
+    ["retry-after: 2 minutes", 120_000],
+    ["retry-after: 1m30s", 90_000],
+    ["retry_after: 5", 5_000],
+    ['{"Retry-After":"12.5"}', 12_500],
+    ["retry after 5s", 5_000],
+    ["retry in 8.5s", 8_500],
+    ["try again in 15 seconds", 15_000],
+    ["retry in 500ms", 500],
+    ["try again in 6m0s", 360_000],
+    ["retry in 1m30s", 90_000],
+    ["retry after 2 minutes", 120_000],
+    ["retry in 2m", 120_000],
+    ["Retry-After: Wed, 21 Oct 2026 07:28:00 GMT", 10_000],
+    ["retry-after: 21 Oct 2026 07:28:00 GMT", 10_000],
+    ["Retry-After: Wed, 21 Oct 2026 07:27:40 GMT", 0],
+    ["retry-after: 99999999999", 86_400_000],
+  ])("parses %s", (message, expectedMs) => {
+    expect(parseRetryAfterMs(message, now)).toBe(expectedMs);
+  });
+
+  it.each([
+    "retry-after: -12",
+    "retry-after: NaN",
+    "retry-after: Infinity",
+    `retry-after: ${"9".repeat(310)}`,
+    "retry-after: 21 Oct 2026",
+    "retry in -5s",
+    "retry-after: 5.5.5",
+    "retry-after: 12xyz",
+    "retry later",
+  ])("ignores %s", (message) =>
+    expect(parseRetryAfterMs(message, now)).toBeUndefined(),
+  );
+
+  it("honors the provider delay without shortening it even when backoff is disabled", () => {
+    expect(computeRetryDelayMs(0, 15_000, 1)).toBe(0);
+    expect(computeRetryDelayMs(0, 0, 0, 12_500)).toBe(12_500);
+    expect(computeRetryDelayMs(100, 15_000, 0, 1)).toBeGreaterThan(1);
+    expect(computeRetryDelayMs(100, 15_000, 0, 120_000)).toBe(120_000);
+    expect(computeRetryDelayMs(100, 80_000, 0, 120_000)).toBe(120_000);
+  });
+});
 
 const tempDirs: string[] = [];
 
@@ -3902,6 +3956,199 @@ process.exit(2);
       ]);
     });
 
+    it.each([false, true])(
+      "keeps turn history when rate-limit retries are exhausted (fallback: %s)",
+      async (useFallback) => {
+        const workdir = makeTempDir("loupe-pi-mid-session-rate-limit-");
+        writeFileSync(join(workdir, "sample.ts"), "export const sample = 1;");
+        const primary = "anthropic/claude-opus-4-6";
+        const fallback = "openai/gpt-5.4";
+        const attempts: { model: string; toolResults: number }[] = [];
+        const attemptTimes: number[] = [];
+        const streamFn: StreamFn = (model, context) => {
+          const toolResults = context.messages.filter(
+            (message) => message.role === "toolResult",
+          ).length;
+          attempts.push({
+            model: `${model.provider}/${model.id}`,
+            toolResults,
+          });
+          attemptTimes.push(Date.now());
+          const stream = createAssistantMessageEventStream();
+          if (toolResults < 2) {
+            const message = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `read-${toolResults}`,
+                  name: "read_file",
+                  arguments: { path: "sample.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "done", reason: "toolUse", message });
+          } else if (model.provider === "anthropic") {
+            const error = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "429 Too Many Requests; retry in 50ms",
+            );
+            stream.push({ type: "error", reason: "error", error });
+          } else {
+            const message = makeAssistantMessage(
+              model,
+              [{ type: "text", text: "complete" }],
+              "stop",
+            );
+            stream.push({ type: "done", reason: "stop", message });
+          }
+          return stream;
+        };
+        const review = piHarness({
+          streamFn,
+          maxTurnRetries: 1,
+          retryBaseDelayMs: 0,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: true,
+            model: primary,
+            fallbackModels: useFallback ? [primary, fallback] : [primary],
+          }),
+        );
+
+        if (useFallback) {
+          await expect(review).resolves.toBe("complete");
+        } else {
+          await expect(review).rejects.toMatchObject({ kind: "rate-limit" });
+        }
+        expect(attempts).toEqual([
+          { model: primary, toolResults: 0 },
+          { model: primary, toolResults: 1 },
+          { model: primary, toolResults: 2 },
+          { model: primary, toolResults: 2 },
+          ...(useFallback ? [{ model: fallback, toolResults: 2 }] : []),
+        ]);
+        expect(attemptTimes[3]! - attemptTimes[2]!).toBeGreaterThanOrEqual(49);
+      },
+    );
+
+    it.each([
+      { retryAfter: 60, useFallback: false },
+      { retryAfter: 60, useFallback: true },
+      { retryAfter: 26, useFallback: true },
+    ])(
+      "skips a retry that leaves too little wall time (Retry-After: $retryAfter, fallback: $useFallback)",
+      async ({ retryAfter, useFallback }) => {
+        const workdir = makeTempDir("loupe-pi-retry-deadline-");
+        const primary = "anthropic/claude-opus-4-6";
+        const fallback = "openai/gpt-5.4";
+        const attempts: { model: string; elapsedMs: number }[] = [];
+        vi.useFakeTimers();
+        try {
+          const start = Date.now();
+          const streamFn: StreamFn = (model) => {
+            attempts.push({
+              model: `${model.provider}/${model.id}`,
+              elapsedMs: Date.now() - start,
+            });
+            const stream = createAssistantMessageEventStream();
+            if (model.provider === "openai") {
+              const message = makeAssistantMessage(
+                model,
+                [{ type: "text", text: "fallback complete" }],
+                "stop",
+              );
+              stream.push({ type: "done", reason: "stop", message });
+            } else if (attempts.length === 1) {
+              const error = makeAssistantMessage(
+                model,
+                [],
+                "error",
+                `429 Too Many Requests. Retry-After: ${retryAfter}`,
+              );
+              stream.push({ type: "error", reason: "error", error });
+            }
+            return stream;
+          };
+          const review = piHarness({
+            streamFn,
+            maxTurnRetries: 1,
+            timeoutMs: 30_000,
+            retryBaseDelayMs: 0,
+          }).review(
+            makeHarnessContext(workdir, {
+              agentic: false,
+              model: primary,
+              fallbackModels: useFallback ? [fallback] : [],
+            }),
+          );
+          const outcome = review.then(
+            (result) => ({ result, elapsedMs: Date.now() - start }),
+            (error: unknown) => ({ error, elapsedMs: Date.now() - start }),
+          );
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(await outcome).toMatchObject(
+            useFallback
+              ? { result: "fallback complete", elapsedMs: 0 }
+              : { error: { kind: "rate-limit" }, elapsedMs: 0 },
+          );
+          expect(attempts).toEqual([
+            { model: primary, elapsedMs: 0 },
+            ...(useFallback ? [{ model: fallback, elapsedMs: 0 }] : []),
+          ]);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it("skips retrying early when Retry-After exceeds the per-retry cap instead of clamping", async () => {
+      const workdir = makeTempDir("loupe-pi-retry-cap-");
+      const primary = "anthropic/claude-opus-4-6";
+      const attempts: number[] = [];
+      vi.useFakeTimers();
+      try {
+        const start = Date.now();
+        const streamFn: StreamFn = (model) => {
+          attempts.push(Date.now() - start);
+          const stream = createAssistantMessageEventStream();
+          const error = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "429 Too Many Requests. Retry-After: 120",
+          );
+          stream.push({ type: "error", reason: "error", error });
+          return stream;
+        };
+        const review = piHarness({
+          streamFn,
+          maxTurnRetries: 2,
+          timeoutMs: 300_000,
+          retryBaseDelayMs: 0,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            model: primary,
+          }),
+        );
+        const outcome = review.then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error }),
+        );
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(await outcome).toMatchObject({
+          error: { kind: "rate-limit" },
+        });
+        expect(attempts).toEqual([0]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("supports custom contextWindow and maxTokens overrides in whipConfig", () => {
       const customWhip: WhipConfig = {
         ...sampleWhipConfig,
@@ -5287,18 +5534,58 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
   }
 
   describe("wrapUpThinkingLevel", () => {
-    it("preserves reasoning level by default unless overridden", () => {
-      expect(wrapUpThinkingLevel("xhigh")).toBe("xhigh");
-      expect(wrapUpThinkingLevel("high")).toBe("high");
-      expect(wrapUpThinkingLevel("medium")).toBe("medium");
-      expect(wrapUpThinkingLevel("low")).toBe("low");
-      expect(wrapUpThinkingLevel("minimal")).toBe("minimal");
-      expect(wrapUpThinkingLevel("off")).toBe("off");
-      expect(wrapUpThinkingLevel("high", "medium")).toBe("medium");
-      expect(wrapUpThinkingLevel("low", "medium")).toBe("medium");
+    it("lowers reasoning to at most low by default and honors an explicit override", () => {
+      const m = {
+        id: "test-reasoning",
+        name: "test-reasoning",
+        api: "openai-completions",
+        provider: "proxy",
+        baseUrl: "https://proxy.example.com/v1",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128_000,
+        maxTokens: 32_768,
+      } satisfies Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(m, "max")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "xhigh")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "high")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "medium")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "low")).toBe("low");
+      expect(wrapUpThinkingLevel(m, "minimal")).toBe("minimal");
+      expect(wrapUpThinkingLevel(m, "off")).toBe("off");
+      expect(wrapUpThinkingLevel(m, "high", "high")).toBe("high");
+      expect(wrapUpThinkingLevel(m, "high", "medium")).toBe("medium");
+      expect(wrapUpThinkingLevel(m, "low", "medium")).toBe("medium");
+
+      // Models lacking "low" walk down instead of clamping upward.
+      const noLow = {
+        ...m,
+        thinkingLevelMap: { low: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noLow, "high")).toBe("minimal");
+      const noLowOrMinimal = {
+        ...m,
+        thinkingLevelMap: { low: null, minimal: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noLowOrMinimal, "xhigh")).toBe("off");
+
+      // Reasoning unset ("off") on a model that cannot disable thinking must
+      // clamp to its lowest supported level, never return unsupported "off".
+      const noOff = {
+        ...m,
+        thinkingLevelMap: { off: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noOff, "off")).toBe("minimal");
+      expect(wrapUpThinkingLevel(noOff, "high")).toBe("low");
+      const noOffOrMinimal = {
+        ...m,
+        thinkingLevelMap: { off: null, minimal: null },
+      } as unknown as Model<"openai-completions">;
+      expect(wrapUpThinkingLevel(noOffOrMinimal, "off")).toBe("low");
     });
 
-    it("preserves thinking level across all APIs on wrap-up by default to keep KV prompt caches warm, while honoring explicit wrapUpReasoning", async () => {
+    it("lowers wrap-up thinking to low across APIs by default while honoring explicit wrapUpReasoning", async () => {
       const workdir = makeTempDir("loupe-pi-wrapup-reasoning-");
       writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
 
@@ -5350,35 +5637,35 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         return seen;
       };
 
-      // All providers preserve thinking level on wrap-up by default to avoid
-      // busting KV prompt caches, unless wrapUpReasoning is explicitly overridden.
+      // Wrap-up only formats the final answer from reads already done, so the
+      // default lowers "high" to "low"; an explicit wrapUpReasoning wins.
       expect(
         await run({
           model: "openai/gpt-5.4",
           env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
-        }),
-      ).toEqual(["high", "high", "high"]);
-      expect(
-        await run({
-          model: "openai/gpt-5.4",
-          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
-          wrapUpReasoning: "low",
         }),
       ).toEqual(["high", "high", "low"]);
+      expect(
+        await run({
+          model: "openai/gpt-5.4",
+          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
+          wrapUpReasoning: "high",
+        }),
+      ).toEqual(["high", "high", "high"]);
 
       expect(
         await run({
           model: "anthropic/claude-opus-4-6",
           env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
         }),
-      ).toEqual(["high", "high", "high"]);
+      ).toEqual(["high", "high", "low"]);
       expect(
         await run({
           model: "anthropic/claude-opus-4-6",
           env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
-          wrapUpReasoning: "low",
+          wrapUpReasoning: "medium",
         }),
-      ).toEqual(["high", "high", "low"]);
+      ).toEqual(["high", "high", "medium"]);
     });
   });
 
@@ -6208,7 +6495,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       });
       expect(turnLogs[2]?.[1]).toMatchObject({
         turn: 3,
-        thinkingLevel: "high",
+        thinkingLevel: "low",
         durationMs: 210,
         cacheHitPct: 90,
         toolCalls: 0,

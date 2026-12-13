@@ -10,6 +10,108 @@ import {
 } from "../src/index";
 
 describe("whipEventToTrace (nondestructive normalization)", () => {
+  it("normalizes flat OpenAI usage with cached and reasoning token details", () => {
+    expect(
+      whipEventToTrace({
+        type: "usage",
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        total_tokens: 120,
+        prompt_tokens_details: { cached_tokens: 60 },
+        completion_tokens_details: { reasoning_tokens: 8 },
+      }),
+    ).toEqual([
+      {
+        type: "usage",
+        inputTokens: 40,
+        outputTokens: 20,
+        cacheReadTokens: 60,
+        cacheWriteTokens: 0,
+        reasoningTokens: 8,
+        totalTokens: 120,
+      },
+    ]);
+  });
+
+  it("normalizes nested usage aliases and emits done once", () => {
+    expect(
+      whipEventToTrace({
+        type: "done",
+        text: "ok",
+        usage: {
+          input_tokens: 10,
+          outputTokens: 3,
+          cache_read_input_tokens: 7,
+          cacheWriteTokens: 2,
+          reasoningTokens: 1,
+          cost: { total: 0.04 },
+          duration_ms: 60,
+          turns: 2,
+        },
+      }),
+    ).toEqual([
+      {
+        type: "usage",
+        inputTokens: 10,
+        outputTokens: 3,
+        cacheReadTokens: 7,
+        cacheWriteTokens: 2,
+        reasoningTokens: 1,
+        totalTokens: 22,
+        costUsd: 0.04,
+        durationMs: 60,
+        turns: 2,
+      },
+      { type: "done", text: "ok" },
+    ]);
+  });
+
+  it("ignores empty, zero, and invalid usage", () => {
+    expect(whipEventToTrace({ type: "usage" })).toEqual([]);
+    expect(
+      whipEventToTrace({
+        type: "usage",
+        usage: {
+          inputTokens: -1,
+          total_tokens: 0,
+          reasoningTokens: Infinity,
+          costUsd: NaN,
+          outputTokens: "5",
+        },
+      }),
+    ).toEqual([]);
+    expect(
+      whipEventToTrace({ type: "done", text: "ok", usage: {} }, undefined, 50),
+    ).toEqual([{ type: "done", text: "ok" }]);
+    expect(
+      whipEventToTrace({ type: "usage", durationMs: 50, turns: 1 }),
+    ).toMatchObject([{ type: "usage", durationMs: 50, turns: 1 }]);
+  });
+
+  it.each([
+    [{ input_tokens: 3, input_tokens_details: { cached_tokens: 5 } }, 3, 5],
+    [
+      {
+        input_tokens: 10,
+        input_tokens_details: { cached_tokens: 5 },
+        cache_read_input_tokens: 4,
+      },
+      10,
+      4,
+    ],
+  ])(
+    "keeps separately counted input in %j",
+    (usage, inputTokens, cacheReadTokens) => {
+      expect(whipEventToTrace({ type: "usage", usage })).toMatchObject([
+        {
+          inputTokens,
+          cacheReadTokens,
+          totalTokens: inputTokens + cacheReadTokens,
+        },
+      ]);
+    },
+  );
+
   it("translates reasoning and text deltas", () => {
     expect(whipEventToTrace({ type: "reasoning", delta: "think " })).toEqual([
       { type: "reasoning", delta: "think " },

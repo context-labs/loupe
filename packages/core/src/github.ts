@@ -1095,6 +1095,8 @@ export type OpenLoupeFinding = {
   readonly path: string;
   readonly line?: number;
   readonly title?: string;
+  /** Severity parsed from the root comment header, when recognizable. */
+  readonly severity?: Severity;
   readonly body: string;
   readonly sha: string;
   readonly url?: string;
@@ -1347,17 +1349,17 @@ export type DismissalMarker = {
 const DISMISSAL_MARKER_RE =
   /<!--\s*loupe:dismissed-by:([A-Za-z0-9_.-]+)(?:\s+reason:([^\r\n]*?))?\s*-->/i;
 
-// GitHub logins: alphanumerics and single hyphens (no `.`), so a reasonless
-// `Dismissed by @alice.` confirmation captures `alice`, not `alice.`. Anchored
-// at the very first character: leading whitespace (including NBSP) or quoting
-// means the body is not Loupe's own confirmation.
+// Anchored at the very first character (leading whitespace including NBSP or
+// quoting means the body is not Loupe's own confirmation); dots are only
+// allowed inside the login so a trailing sentence period in the reasonless form
+// (`✅ Dismissed by @alice. Loupe will ...`) is never captured.
 const TRUSTED_DISMISSAL_PREFIX_RE =
-  /^✅ Dismissed by @([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?=[\s.:(]|$)/;
+  /^✅ Dismissed by @([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?=[\s.:(]|$)/;
 
 const VERIFIED_FIXED_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`/gm;
 /** Exact body of Loupe's `Verified fixed` reply (no leading whitespace, no extra text). */
 const VERIFIED_FIXED_REPLY_RE = /^✅ Verified fixed in `([0-9a-f]{7,40})`\.?$/;
-const DISMISSAL_SUPERSEDED_MARKER = "<!-- loupe:dismissal-superseded -->";
+export const DISMISSAL_SUPERSEDED_MARKER = "<!-- loupe:dismissal-superseded -->";
 const DISMISSAL_SUPERSEDED_REPLY = `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n${DISMISSAL_SUPERSEDED_MARKER}`;
 /** Marker on Loupe's reply clearing a stranded thread it cannot resolve (`viewerCanResolve: false`). */
 export const STRANDED_CLEARED_MARKER = "<!-- loupe:stranded-cleared -->";
@@ -1771,6 +1773,7 @@ async function listLoupeFindingsByResolution(
         path: thread.path,
         ...(threadLine === null ? {} : { line: threadLine }),
         ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
+        ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
         body,
         sha: marker.sha,
         ...(root.url ? { url: root.url } : {}),
@@ -3116,12 +3119,13 @@ export type ReviewDiagnostics = {
   readonly verifyHarness?: string;
   /** All distinct verifier harness names used across majority and minority verification. */
   readonly verifyHarnesses?: readonly string[];
-  /** Optional token and cache usage metadata for Run details. */
+  /** Optional token, cache, and cost usage metadata. */
   readonly usage?: {
     readonly inputTokens?: number;
     readonly outputTokens?: number;
     readonly cacheReadTokens?: number;
     readonly cacheWriteTokens?: number;
+    readonly costUsd?: number;
   };
 };
 
@@ -7642,6 +7646,8 @@ async function isAuthorizedDismissalResolver(
   return false;
 }
 
+export const VERIFIED_FIXED_LINE_RE =
+  /^\s*✅ Verified fixed in `([0-9a-f]{7,40})`/im;
 /**
  * Determine whether a resolved Loupe blocker/unknown-severity thread was
  * legitimately cleared (by Loupe itself or an authorized maintainer/collaborator),

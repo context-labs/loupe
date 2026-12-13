@@ -1023,6 +1023,7 @@ describe("open Loupe findings", () => {
         reviewer: "code",
         path: "src/a.ts",
         line: 12,
+        severity: "warning",
         body: "🟡 **warning** fix this",
         sha,
         url: "https://example.test/thread",
@@ -1458,6 +1459,7 @@ describe("open Loupe findings", () => {
         reviewer: "code",
         path: "src/a.ts",
         line: 12,
+        severity: "warning",
         body: "🟡 **warning** fix this",
         sha,
         url: "https://example.test/thread",
@@ -4237,6 +4239,15 @@ describe("stateful incremental thread reconciliation and dismissal markers", () 
         `✅ Dismissed by @alice (reason).\n\n${marker}`,
       ),
     ).toEqual({ actor: "alice", reason: "accepted tradeoff" });
+    // Reasonless confirmation exactly as `@loupe dismiss` posts it: the
+    // sentence period after the login must not be captured as part of it.
+    for (const login of ["alice", "octo-cat", "alice_acme"]) {
+      expect(
+        parseTrustedDismissalReply(
+          `✅ Dismissed by @${login}. Loupe will not re-raise this finding on this PR.\n\n${formatDismissalMarker(login)}`,
+        ),
+      ).toEqual({ actor: login });
+    }
     expect(
       parseTrustedDismissalReply(`Dismissed by @alice.\n\n${marker}`),
     ).toBeUndefined();

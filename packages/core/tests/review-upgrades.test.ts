@@ -639,6 +639,7 @@ describe("core review upgrades (v0.26.0)", () => {
             cacheReadTokens: 200,
             cacheWriteTokens: 50,
             totalTokens: 730,
+            costUsd: 0.01,
             phase: ctx.phase,
           });
           return JSON.stringify({
@@ -656,6 +657,7 @@ describe("core review upgrades (v0.26.0)", () => {
           cacheReadTokens: 600,
           cacheWriteTokens: 100,
           totalTokens: 1950,
+          costUsd: 0.02,
           phase: ctx.phase,
         });
         return reviewJson(
@@ -711,6 +713,7 @@ describe("core review upgrades (v0.26.0)", () => {
       outputTokens: 330,
       cacheReadTokens: 800,
       cacheWriteTokens: 150,
+      costUsd: 0.03,
     });
     expect(seenEvents.filter((e) => e.type === "usage")).toHaveLength(2);
 
