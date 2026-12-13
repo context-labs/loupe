@@ -60,6 +60,7 @@ import {
   STRANDED_CLEARED_MARKER,
   renderOverviewTable,
   stripLoupeMarkers,
+  submitRequestChangesReview,
   summaryTakeaway,
   synthesizeFilteredCleanSummary,
   upsertCombinedSummary,
@@ -7909,5 +7910,814 @@ describe("round-2 dismissal and summary-marker hardening", () => {
     await expect(
       getLastReviewed(api as never, ref, "security"),
     ).resolves.toEqual({ unknown: false, sha: shaNext });
+  });
+});
+
+describe("idempotent pulls.createReview on transient failures", () => {
+  const headSha = "a".repeat(40);
+  const findingA: Finding = {
+    path: "src/auth.ts",
+    line: 12,
+    severity: "blocker",
+    title: "Missing signature check",
+    body: "Verify HMAC before trusting the token.",
+  };
+  const findingB: Finding = {
+    path: "src/cache.ts",
+    line: 24,
+    severity: "warning",
+    title: "Unbounded map",
+    body: "Evict expired entries so memory stays bounded.",
+  };
+
+  it("reconciles after HTTP 502 post-persistence and does not duplicate the review", async () => {
+    const reviews: Comment[] = [];
+    const reviewComments: Array<
+      Comment & {
+        pull_request_review_id?: number;
+        line?: number;
+        html_url?: string;
+        in_reply_to_id?: number | null;
+      }
+    > = [];
+    api = octokit({ reviews, reviewComments });
+    let nextCommentId = 700;
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: {
+        commit_id: string;
+        event: string;
+        body?: string;
+        comments?: Array<{ path: string; line: number; body: string }>;
+      }) => {
+        // Simulate GitHub persisting the review + comments before returning 502.
+        const reviewId = 501;
+        reviews.push({
+          id: reviewId,
+          user: bot,
+          state:
+            params.event === "REQUEST_CHANGES"
+              ? "CHANGES_REQUESTED"
+              : "COMMENTED",
+          commit_id: params.commit_id,
+          body: params.body ?? "",
+        });
+        for (const c of params.comments ?? []) {
+          const id = ++nextCommentId;
+          reviewComments.push({
+            id,
+            pull_request_review_id: reviewId,
+            user: bot,
+            path: c.path,
+            line: c.line,
+            body: c.body,
+            html_url: `https://github.com/context-labs/loupe/pull/13#discussion_r${id}`,
+            in_reply_to_id: null,
+          });
+        }
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      },
+    );
+
+    let capturedMeta: PostReviewPublishMeta | undefined;
+    const summary = await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found 2 issues.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [findingA, findingB],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha,
+        fileCount: 2,
+        onPublishMeta: (meta) => {
+          capturedMeta = meta;
+        },
+      },
+    );
+
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(api.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request: { retries: 0 },
+      }),
+    );
+    expect(reviews).toHaveLength(1);
+    expect(reviewComments).toHaveLength(2);
+    expect(capturedMeta?.requestedChanges).toBe(true);
+    expect(capturedMeta?.createdRequestChangesReviewIds).toEqual([501]);
+    expect(capturedMeta?.postedComments).toHaveLength(2);
+    expect(capturedMeta?.postedComments.map((c) => c.commentId)).toEqual([
+      701, 702,
+    ]);
+    expect(summary).toContain("Missing signature check");
+    expect(api.issues.createComment).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries once cleanly when HTTP 502 happens before server-side persistence", async () => {
+    const reviews: Comment[] = [];
+    const reviewComments: Array<
+      Comment & {
+        pull_request_review_id?: number;
+        line?: number;
+        html_url?: string;
+        in_reply_to_id?: number | null;
+      }
+    > = [];
+    api = octokit({ reviews, reviewComments });
+    let attempt = 0;
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: {
+        commit_id: string;
+        event: string;
+        body?: string;
+        comments?: Array<{ path: string; line: number; body: string }>;
+      }) => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        reviews.push({
+          id: 502,
+          user: bot,
+          state:
+            params.event === "REQUEST_CHANGES"
+              ? "CHANGES_REQUESTED"
+              : "COMMENTED",
+          commit_id: params.commit_id,
+          body: params.body ?? "",
+        });
+        return { data: { id: 502 } };
+      },
+    );
+
+    let capturedMeta: PostReviewPublishMeta | undefined;
+    await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Found 2 issues.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [findingA, findingB],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha,
+        fileCount: 2,
+        onPublishMeta: (meta) => {
+          capturedMeta = meta;
+        },
+      },
+    );
+
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(2);
+    expect(api.pulls.createReview).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        request: { retries: 0 },
+      }),
+    );
+    expect(api.pulls.createReview).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        request: { retries: 0 },
+        comments: [
+          expect.objectContaining({ path: "src/auth.ts", line: 12 }),
+          expect.objectContaining({ path: "src/cache.ts", line: 24 }),
+        ],
+      }),
+    );
+    expect(reviews).toHaveLength(1);
+    expect(capturedMeta?.requestedChanges).toBe(true);
+    expect(capturedMeta?.createdRequestChangesReviewIds).toEqual([502]);
+  });
+
+  it("retries only missing findings when HTTP 502 occurs after partial persistence", async () => {
+    const reviews: Comment[] = [];
+    const reviewComments: Array<
+      Comment & {
+        pull_request_review_id?: number;
+        line?: number;
+        html_url?: string;
+        in_reply_to_id?: number | null;
+      }
+    > = [];
+    api = octokit({ reviews, reviewComments });
+    let attempt = 0;
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: {
+        commit_id: string;
+        event: string;
+        body?: string;
+        comments?: Array<{ path: string; line: number; body: string }>;
+      }) => {
+        attempt += 1;
+        if (attempt === 1) {
+          // Only findingA landed under a COMMENT review before 502.
+          reviews.push({
+            id: 601,
+            user: bot,
+            state: "COMMENTED",
+            commit_id: params.commit_id,
+            body: "",
+          });
+          const first = params.comments?.[0];
+          if (first) {
+            reviewComments.push({
+              id: 801,
+              pull_request_review_id: 601,
+              user: bot,
+              path: first.path,
+              line: first.line,
+              body: first.body,
+              html_url:
+                "https://github.com/context-labs/loupe/pull/13#discussion_r801",
+              in_reply_to_id: null,
+            });
+          }
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        return { data: { id: 602 } };
+      },
+    );
+
+    await postReview(
+      api as never,
+      ref,
+      {
+        summary: "Partial landing.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      },
+      [findingA, findingB],
+      [],
+      logger as never,
+      { reviewerName: "code", headSha, fileCount: 2 },
+    );
+
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(2);
+    expect(api.pulls.createReview).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        event: "REQUEST_CHANGES",
+        request: { retries: 0 },
+        comments: [expect.objectContaining({ path: "src/cache.ts", line: 24 })],
+      }),
+    );
+  });
+
+  it("preserves 422 anchor bisection while disabling Octokit automatic retries", async () => {
+    api = octokit();
+    const postedPaths: string[] = [];
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: {
+        request?: { retries?: number };
+        comments?: Array<{ path: string; line: number }>;
+      }) => {
+        expect(params.request).toEqual({ retries: 0 });
+        const comments = params.comments ?? [];
+        if (comments.some((c) => c.path === "src/bad.ts")) {
+          throw Object.assign(
+            new Error(
+              "Validation Failed: Pull request review thread line must be part of the diff",
+            ),
+            { status: 422 },
+          );
+        }
+        postedPaths.push(...comments.map((c) => c.path));
+        return { data: { id: 910 + postedPaths.length } };
+      },
+    );
+
+    await postReview(
+      api as never,
+      ref,
+      { summary: "Bisect check.", findings: [], concerns: [], highlights: [] },
+      [
+        findingA,
+        {
+          path: "src/bad.ts",
+          line: 99,
+          severity: "warning",
+          title: "Bad line",
+          body: "Not in diff.",
+        },
+        findingB,
+      ],
+      [],
+      logger as never,
+      { reviewerName: "code", headSha, fileCount: 3 },
+    );
+
+    expect(postedPaths).toEqual(["src/auth.ts", "src/cache.ts"]);
+  });
+
+  it("reconciles submitRequestChangesReview on HTTP 502 without duplicating REQUEST_CHANGES", async () => {
+    const reviews: Comment[] = [];
+    api = octokit({ reviews });
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: { commit_id: string; body: string }) => {
+        reviews.push({
+          id: 777,
+          user: bot,
+          state: "CHANGES_REQUESTED",
+          commit_id: params.commit_id,
+          body: params.body,
+        });
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      },
+    );
+    const createdIds: number[] = [];
+    const ok = await submitRequestChangesReview(
+      api as never,
+      ref,
+      headSha,
+      "Upgraded to blocker",
+      logger as never,
+      (id) => createdIds.push(id),
+    );
+    expect(ok).toBe(true);
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(api.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({ request: { retries: 0 } }),
+    );
+    expect(createdIds).toEqual([777]);
+  });
+
+  it("reconciles network timeout/reset errors without status and fails closed if reconciliation lookup throws", async () => {
+    const reviews: Comment[] = [];
+    const reviewComments: Array<
+      Comment & {
+        pull_request_review_id?: number;
+        line?: number;
+        html_url?: string;
+        in_reply_to_id?: number | null;
+      }
+    > = [];
+    api = octokit({ reviews, reviewComments });
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(
+      async (params: {
+        commit_id: string;
+        event: string;
+        body?: string;
+        comments?: Array<{ path: string; line: number; body: string }>;
+      }) => {
+        reviews.push({
+          id: 505,
+          user: bot,
+          state: "CHANGES_REQUESTED",
+          commit_id: params.commit_id,
+          body: params.body ?? "",
+        });
+        for (const [idx, c] of (params.comments ?? []).entries()) {
+          reviewComments.push({
+            id: 900 + idx,
+            pull_request_review_id: 505,
+            user: bot,
+            path: c.path,
+            line: c.line,
+            body: c.body,
+            html_url: `https://github.com/context-labs/loupe/pull/13#discussion_r${900 + idx}`,
+            in_reply_to_id: null,
+          });
+        }
+        throw Object.assign(new Error("socket hang up"), {
+          code: "ECONNRESET",
+        });
+      },
+    );
+
+    await postReview(
+      api as never,
+      ref,
+      { summary: "Net err.", findings: [], concerns: [], highlights: [] },
+      [findingA],
+      [],
+      logger as never,
+      { reviewerName: "code", headSha, fileCount: 1 },
+    );
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+
+    // If reconciliation itself fails (cannot read existing reviews), fail closed
+    // without blindly retrying createReview and risking duplicates.
+    api = octokit();
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+    api.paginate.mockImplementation(async (method: unknown) => {
+      if (method === api.pulls.listReviews) {
+        throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+      }
+      return [];
+    });
+
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Unverifiable.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        },
+        [findingA],
+        [],
+        logger as never,
+        { reviewerName: "code", headSha, fileCount: 1 },
+      ),
+    ).rejects.toThrow("Bad Gateway");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mistake an unrelated shared-PAT CHANGES_REQUESTED review for Loupe's review", async () => {
+    const reviews: Comment[] = [
+      {
+        id: 404,
+        user: bot,
+        state: "CHANGES_REQUESTED",
+        commit_id: headSha,
+        body: "Human review via shared PAT: please fix tests.",
+      },
+    ];
+    api = octokit({ reviews });
+    let attempt = 0;
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { data: { id: 506 } };
+    });
+
+    let capturedMeta: PostReviewPublishMeta | undefined;
+    await postReview(
+      api as never,
+      ref,
+      { summary: "Blocker found.", findings: [], concerns: [], highlights: [] },
+      [findingA],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha,
+        fileCount: 1,
+        onPublishMeta: (meta) => {
+          capturedMeta = meta;
+        },
+      },
+    );
+
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(2);
+    expect(api.pulls.createReview).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ event: "REQUEST_CHANGES" }),
+    );
+    expect(capturedMeta?.createdRequestChangesReviewIds).toEqual([506]);
+  });
+});
+
+describe("degraded reviews do not advance incremental baseline", () => {
+  const sha1 = "1".repeat(40);
+  const sha2 = "2".repeat(40);
+  const sha3 = "3".repeat(40);
+
+  const cleanDiagnostics = {
+    mode: "agentic" as const,
+    verify: "passed" as const,
+    incremental: "full" as const,
+    malformedDropped: { findings: 0, concerns: 0 },
+    outOfScopeDropped: 0,
+    profileDropped: 0,
+    verifyDropped: 0,
+    dismissedDropped: 0,
+    crossReviewerDropped: 0,
+    cappedDropped: 0,
+    offDiff: 0,
+    salvagedFindings: 0,
+    degradedLegs: [] as string[],
+  };
+
+  function wireMutableComments(comments: Comment[]) {
+    let nextId = 100;
+    api = octokit({ issueComments: comments });
+    api.issues.createComment.mockImplementation((async (input: {
+      body: string;
+    }) => {
+      const id = ++nextId;
+      comments.push({ id, user: bot, body: input.body });
+      return { data: { id } };
+    }) as never);
+    api.issues.updateComment.mockImplementation((async (input: {
+      comment_id: number;
+      body: string;
+    }) => {
+      const existing = comments.find((c) => c.id === input.comment_id);
+      if (existing) existing.body = input.body;
+      return {};
+    }) as never);
+  }
+
+  it("preserves sha1 as the incremental baseline when a degraded run happens at sha2, while rendering sha2 visibly", async () => {
+    const comments: Comment[] = [];
+    wireMutableComments(comments);
+
+    // 1. Clean run at sha1 establishes sha1 as the incremental baseline.
+    await postReview(api as never, ref, output, [], [], logger as never, {
+      reviewerName: "code",
+      headSha: sha1,
+      fileCount: 2,
+      diagnostics: cleanDiagnostics,
+    });
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha1,
+    });
+
+    // 2. Degraded run at sha2 (dropped ensemble leg) must NOT advance sha to sha2.
+    const degradedBody = await postReview(
+      api as never,
+      ref,
+      output,
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha2,
+        priorSha: sha1,
+        fileCount: 2,
+        diagnostics: {
+          ...cleanDiagnostics,
+          incremental: "delta",
+          degradedLegs: ["model-b"],
+        },
+      },
+    );
+
+    expect(comments).toHaveLength(1);
+    expect(degradedBody).toContain(
+      `Reviewed [\`${sha2.slice(0, 7)}\`](https://github.com/context-labs/loupe/commit/${sha2})`,
+    );
+    expect(degradedBody).toContain("⚠️ degraded run");
+    expect(degradedBody).toContain(
+      `<!-- loupe:summary:code sha=${sha1} degraded=1 attemptedSha=${sha2} -->`,
+    );
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha1,
+    });
+
+    // 3. Subsequent clean run at sha3 updates in place and advances baseline to sha3.
+    const cleanBody = await postReview(
+      api as never,
+      ref,
+      output,
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha3,
+        priorSha: sha1,
+        fileCount: 2,
+        diagnostics: { ...cleanDiagnostics, incremental: "delta" },
+      },
+    );
+
+    expect(comments).toHaveLength(1);
+    expect(cleanBody).toContain(`<!-- loupe:summary:code sha=${sha3} -->`);
+    expect(cleanBody).not.toContain("degraded=1");
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha3,
+    });
+  });
+
+  it("preserves prior standalone baseline sha1 on a degraded run even when priorSha is omitted", async () => {
+    const comments: Comment[] = [];
+    wireMutableComments(comments);
+
+    await postReview(api as never, ref, output, [], [], logger as never, {
+      reviewerName: "code",
+      headSha: sha1,
+      fileCount: 2,
+      diagnostics: cleanDiagnostics,
+    });
+
+    await postReview(api as never, ref, output, [], [], logger as never, {
+      reviewerName: "code",
+      headSha: sha2,
+      fileCount: 2,
+      diagnostics: {
+        ...cleanDiagnostics,
+        incremental: "unknown",
+        verify: "failed",
+      },
+    });
+
+    expect(comments).toHaveLength(1);
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha1,
+    });
+  });
+
+  it("does not establish sha1 as a complete baseline on a degraded first run, then advances on a clean run at sha3", async () => {
+    const comments: Comment[] = [];
+    wireMutableComments(comments);
+
+    // 1. Degraded first run at sha1 (fallback leg) must NOT establish sha1 as baseline.
+    const degradedFirstBody = await postReview(
+      api as never,
+      ref,
+      output,
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha1,
+        fileCount: 2,
+        diagnostics: {
+          ...cleanDiagnostics,
+          fallbackLegs: ["model-a"],
+        },
+      },
+    );
+
+    expect(comments).toHaveLength(1);
+    expect(degradedFirstBody).toContain(
+      `Reviewed [\`${sha1.slice(0, 7)}\`](https://github.com/context-labs/loupe/commit/${sha1})`,
+    );
+    expect(degradedFirstBody).toContain("⚠️ degraded run");
+    expect(degradedFirstBody).toContain(
+      `<!-- loupe:summary:code degraded=1 attemptedSha=${sha1} -->`,
+    );
+    expect(degradedFirstBody).not.toContain(`<!-- loupe:summary:code sha=`);
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+    });
+
+    // 2. Subsequent clean run at sha3 updates the existing comment in place and sets baseline to sha3.
+    await postReview(api as never, ref, output, [], [], logger as never, {
+      reviewerName: "code",
+      headSha: sha3,
+      fileCount: 2,
+      diagnostics: cleanDiagnostics,
+    });
+
+    expect(comments).toHaveLength(1);
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha3,
+    });
+  });
+
+  it("preserves prior complete baseline across combined summary upserts when a reviewer degrades", async () => {
+    const comments: Comment[] = [];
+    wireMutableComments(comments);
+
+    // 1. Clean combined run at sha1.
+    const secClean1 = await postReview(
+      api as never,
+      ref,
+      output,
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha1,
+        fileCount: 2,
+        deferSummary: true,
+        diagnostics: cleanDiagnostics,
+      },
+    );
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n${secClean1}\n<!-- loupe:section:code:end -->`,
+    );
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha1,
+    });
+
+    // 2. Degraded combined run at sha2 with no priorSha (e.g. incremental === "unknown").
+    const secDegraded2 = await postReview(
+      api as never,
+      ref,
+      output,
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha2,
+        fileCount: 2,
+        deferSummary: true,
+        diagnostics: { ...cleanDiagnostics, incremental: "unknown" },
+      },
+    );
+    expect(secDegraded2).toContain(
+      `Commit: [\`${sha2.slice(0, 7)}\`](https://github.com/context-labs/loupe/commit/${sha2})`,
+    );
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n${secDegraded2}\n<!-- loupe:section:code:end -->`,
+    );
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha1,
+    });
+
+    // 3. Clean combined run at sha3 advances baseline to sha3.
+    const secClean3 = await postReview(
+      api as never,
+      ref,
+      output,
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha3,
+        priorSha: sha1,
+        fileCount: 2,
+        deferSummary: true,
+        diagnostics: { ...cleanDiagnostics, incremental: "delta" },
+      },
+    );
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n${secClean3}\n<!-- loupe:section:code:end -->`,
+    );
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+      sha: sha3,
+    });
+  });
+
+  it("does not establish a baseline on a degraded first run in combined summary mode", async () => {
+    const comments: Comment[] = [];
+    wireMutableComments(comments);
+
+    const secDegraded1 = await postReview(
+      api as never,
+      ref,
+      output,
+      [],
+      [],
+      logger as never,
+      {
+        reviewerName: "code",
+        headSha: sha1,
+        fileCount: 2,
+        deferSummary: true,
+        diagnostics: { ...cleanDiagnostics, degradedLegs: ["model-b"] },
+      },
+    );
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n${secDegraded1}\n<!-- loupe:section:code:end -->`,
+    );
+    expect(comments[0]?.body).toContain(
+      `Commit: [\`${sha1.slice(0, 7)}\`](https://github.com/context-labs/loupe/commit/${sha1})`,
+    );
+    await expect(getLastReviewed(api as never, ref, "code")).resolves.toEqual({
+      unknown: false,
+    });
   });
 });
