@@ -16,6 +16,7 @@ permissions:
   id-token: write # OIDC for Infisical
   contents: read
   pull-requests: write
+  checks: write
 
 concurrency:
   group: loupe-review-${{ github.event.pull_request.number }}
@@ -66,7 +67,7 @@ jobs:
           sudo -k
       - name: Review
         continue-on-error: true
-        uses: context-labs/loupe@a58b00b8705b9fe3980a7368bde10eeecbe8c3e1 # v0.35.0
+        uses: context-labs/loupe@8c2adeb54232118ef058bf3bc508bbbaea825b2f # v0.36.0
         with:
           config: .loupe/config.json
         env:

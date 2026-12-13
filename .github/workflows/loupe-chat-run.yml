@@ -193,6 +193,7 @@ jobs:
       contents: write # @loupe fix pushes a commit
       issues: read # read issue_comment payload by ID
       pull-requests: write
+      checks: write
     steps:
       - name: Materialize verified comment event payload
         id: event
@@ -319,7 +320,7 @@ jobs:
       - name: Respond
         continue-on-error: true
         # Inline review-comment payload fields above take effect once pinned to v0.24.0.
-        uses: context-labs/loupe@a58b00b8705b9fe3980a7368bde10eeecbe8c3e1 # v0.35.0
+        uses: context-labs/loupe@8c2adeb54232118ef058bf3bc508bbbaea825b2f # v0.36.0
         with:
           config: .loupe/config.json
         env:
