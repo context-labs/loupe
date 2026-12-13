@@ -576,7 +576,7 @@ describe("dedupeFindings", () => {
         "svc/billing.ts",
         42,
         "blocker",
-        "concurrent index build will fail on duplicates",
+        "concurrent unique index build will fail on duplicate rows",
       ),
     ];
     const b = [
@@ -584,7 +584,7 @@ describe("dedupeFindings", () => {
         "svc/billing.ts",
         43,
         "warning",
-        "the unique index on this table will error if rows already exist",
+        "the unique index on this table will fail if duplicate rows already exist",
       ),
     ];
     const res = dedupeFindings([

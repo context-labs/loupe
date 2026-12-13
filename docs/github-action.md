@@ -294,8 +294,16 @@ logs one line and continues. With the `reviewer` input the check is named
 | --- | --- |
 | any blocker or `REQUEST_CHANGES` | `action_required` |
 | a reviewer failed or the summary failed to post | `neutral` |
+| coverage degraded (failed/invalid verification, diff-only fallback, dropped/fallback legs, malformed/salvaged output, or unavailable incremental history) | `neutral` |
 | nothing to review (all skipped, empty scope, no delta) | `neutral` |
 | otherwise | `success` |
+
+When coverage is degraded without blockers, the check run concludes `neutral`
+with title `Review degraded` (plus any warning/nit counts) and a
+`**Coverage degraded:**` line in the summary. `@loupe/core` also provides
+`createInProgressCheckRun` and `checkRunId`-targeted in-place finalization on
+`publishReviewCheckRun` for library callers; the GitHub Action currently
+publishes only the completed check run at the end of `runReviews`.
 
 Counts include blockers the combined summary carries from earlier runs (for
 example an unanchored blocker preserved across a delta review) and anything a
@@ -329,9 +337,10 @@ read `steps.<id>.outputs.status`:
   run: echo "loupe was throttled; consider requeuing with backoff"
 ```
 
-`status` is one of `ok | quota | rate-limit | failed`:
+`status` is one of `ok | degraded | quota | rate-limit | failed`:
 
-- `ok`: review completed and was posted.
+- `ok`: review completed cleanly and was posted.
+- `degraded`: every reviewer completed and posted, but coverage was degraded (failed or invalid verification, diff-only fallback, dropped/fallback ensemble legs, malformed/salvaged output, or unavailable incremental history). The job still exits 0 while the Check Run concludes `neutral` (unless blockers trigger `action_required`).
 - `quota`: the provider rejected the call for a permanent billing or account quota reason (HTTP 402, payment required, insufficient balance, `insufficient_quota`, account billing limit). Per-minute/per-second transient quota messages (RPM/TPM/QPM/QPS) classify as `rate-limit`, not `quota`. The one-shot fallback is **not** retried for this kind, so it costs one call per reviewer, not two.
 - `rate-limit`: the provider throttled the call (HTTP 429, rate limit exceeded, or transient per-minute/per-second RPM/TPM/QPM/QPS quota limits). Also not retried via the mode-switch fallback.
 - `failed`: any other failure (harness crash, wall-clock or idle timeout, transient error, etc.). The agentic-to-one-shot fallback still runs for unclassified errors.
@@ -344,14 +353,15 @@ are empty; treat an empty `status` as a failed run:
 
 | Output | Values |
 | --- | --- |
-| `verdict` | `clean \| nits \| warnings \| changes_requested \| skipped \| failed` |
+| `verdict` | `clean \| nits \| warnings \| changes_requested \| skipped \| degraded \| failed` |
 | `blockers` | active blocker count, e.g. `"0"` |
 | `warnings` | active warning count |
 | `nits` | active nit count |
 
 `verdict` precedence: `changes_requested` (any blocker or `REQUEST_CHANGES`) >
-`failed` (a reviewer or the summary post failed) > `skipped` (nothing
-reviewed, or a non-review chat command) > `warnings` > `nits` > `clean`.
+`failed` (a reviewer or the summary post failed) > `degraded` (coverage was
+degraded without blockers) > `skipped` (nothing reviewed, or a non-review chat
+command) > `warnings` > `nits` > `clean`.
 Counts sum inline, overflow, PR-level concern, and 422-demoted findings across
 published reviewers exactly once; a blocker signalled only by
 `REQUEST_CHANGES` counts as one (an in-place severity upgrade of another

@@ -33,9 +33,9 @@ picks up the new code.
   advisory (`continue-on-error`) in every consuming workflow.
 
 The advisory posture still hides the exit code, but the action exposes a `status`
-output (`ok | quota | rate-limit | failed`) a workflow can branch on — see
-"Branching on failure" in `github-action.md`. This makes a billing/quota failure
-machine-readable instead of a silently green job.
+output (`ok | degraded | quota | rate-limit | failed`) a workflow can branch on
+(see "Branching on failure" in `github-action.md`). This makes a billing/quota
+failure or degraded review coverage machine-readable instead of a silently green job.
 
 If you need runs to be perfectly reproducible, pin an exact version (`@v0.10.1`)
 or a SHA instead of `@v0`.

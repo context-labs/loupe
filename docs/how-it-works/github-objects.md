@@ -47,12 +47,18 @@ Conclusion mapping (first match wins):
 | --- | --- |
 | any blocker (inline, overflow, concern, 422-demoted, or carried in the summary row) or a `REQUEST_CHANGES` verdict | `action_required` |
 | any reviewer failed, or the combined summary failed to post | `neutral` |
+| any participating reviewer had degraded coverage (failed/invalid verification, diff-only fallback, dropped/fallback legs, malformed/salvaged output, or unavailable incremental history) | `neutral` |
 | no reviewer reviewed anything (title-skipped, empty scope, no delta) | `neutral` |
-| otherwise (at least one reviewer ran, zero blockers) | `success` |
+| otherwise (at least one reviewer ran cleanly, zero blockers) | `success` |
 
 `action_required` blocks merge if you make the check required; `neutral`
 passes branch protection but stays visually distinct from `success`, so an
-incomplete run never reads as a clean pass.
+incomplete or degraded run never reads as a clean pass. When a run concludes
+`neutral` due to degraded coverage, the check run title reports
+`Review degraded` (with any active warning/nit counts, e.g.
+`Review degraded (1 warning)`) and the summary renders a
+`**Coverage degraded:** <reason>` line naming the degraded reviewer(s) and
+cause.
 
 Annotations: up to 50 (GitHub's per-request cap) from every published
 reviewer's inline findings, **overflow** findings ranked out by `maxComments`,
@@ -77,13 +83,21 @@ delta run) and whatever a failed reviewer confirmed before its publish threw
 (accepted comments and a submitted `REQUEST_CHANGES`). An in-place severity
 upgrade of a peer's finding counts once.
 
-Upsert: GitHub appends annotations on `checks.update`, so loupe only updates
-an existing loupe-owned run (matched by `external_id`) when it has no
-annotations; otherwise, or when the update is definitively refused
-(403/404/422), it creates a new run. Check run writes disable Octokit retries,
-and an ambiguous update failure (5xx or network) re-reads the run instead of
-creating, so a lost response never duplicates the run or its annotations.
-The newest run per name is what the PR checks list and branch protection use.
+Upsert and in-progress lifecycle: `@loupe/core` also exports
+`createInProgressCheckRun` to create a `status: "in_progress"` check run before
+review execution and lets `publishReviewCheckRun` accept an optional
+`checkRunId` to finalize that check run in place via `checks.update` (skipping
+the `checks.listForRef` lookup so a second run is never created). The GitHub
+Action currently publishes only the completed check run at the end of
+`runReviews` and does not automatically start an `in_progress` check run yet.
+When `checkRunId` is not supplied, GitHub appends annotations on
+`checks.update`, so loupe only updates an existing loupe-owned run (matched by
+`external_id`) when it has no annotations; otherwise, or when the update is
+definitively refused (403/404/422), it creates a new run. Check run writes
+disable Octokit retries, and an ambiguous update failure (5xx or network)
+re-reads the run instead of creating, so a lost response never duplicates the
+run or its annotations. The newest run per name is what the PR checks list and
+branch protection use.
 
 ## Review verdict
 
@@ -242,7 +256,7 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 
 <details><summary>Other notes (n)</summary> off-diff findings with clickable blob links </details>
 
-<details><summary>Run details · k checks</summary> checked callers/absence notes + model / mode / verification / scope / non-zero filtered counts / conditional Ensemble degradation row (naming dropped `degradedLegs` and diff-only `fallbackLegs` with `@harness`/`@reasoning` voter qualifiers preserved) / optional runtime metrics </details>
+<details><summary>Run details · k checks</summary> checked callers/absence notes + model / mode / verification / scope / non-zero filtered counts / conditional Ensemble degradation row (naming dropped `degradedLegs` including failed verifiers prefixed with `verify:`, plus diff-only `fallbackLegs` with `@harness`/`@reasoning` voter qualifiers preserved) / optional runtime metrics </details>
 
 <sub>Commit: [`abc1234`](link)</sub>
 

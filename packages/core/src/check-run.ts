@@ -5,6 +5,7 @@ import {
   countSeverities,
   parseSummaryRow,
   type CombinedSummaryRow,
+  type ReviewDiagnostics,
   type SkipReason,
 } from "./github";
 import {
@@ -48,6 +49,12 @@ export type CheckRunReviewerResult = {
    * another reviewer's already-counted finding, so it adds no blocker of its own.
    */
   readonly requestedChangesBacksUpgrade?: boolean;
+  /** Optional structured diagnostics from `runReview`; used to detect degraded coverage. */
+  readonly diagnostics?: ReviewDiagnostics;
+  /** Explicitly marks this reviewer outcome as degraded coverage. */
+  readonly degraded?: boolean;
+  /** Optional human-readable explanation when `degraded` is set explicitly. */
+  readonly degradedReason?: string;
 };
 
 /** Per-reviewer counts the merged combined summary still carries (e.g. prior unanchored blockers). */
@@ -98,7 +105,68 @@ export type ReviewAggregate = {
   readonly stale: number;
   /** Distinct heads the publishing reviewers reviewed. */
   readonly reviewedHeadShas: readonly string[];
+  /** True when any participating reviewer ran with degraded coverage (e.g. failed verification, fallback mode, or dropped legs). */
+  readonly degraded?: boolean;
+  /** Human-readable coverage degradation details aggregated across reviewers. */
+  readonly degradedReason?: string;
 };
+
+/** Alias for `ReviewAggregate` used by check-run callers. */
+export type CheckRunAggregate = ReviewAggregate;
+
+function describeDiagnosticsDegradation(
+  d: ReviewDiagnostics,
+): string | undefined {
+  const parts: string[] = [];
+  if (d.mode === "fallback") {
+    parts.push("fell back to diff-only headless review");
+  }
+  if (d.verify === "failed") {
+    parts.push("verification failed");
+  } else if (d.verify === "invalid") {
+    parts.push("verification output invalid");
+  }
+  if (d.incremental === "unknown") {
+    parts.push("incremental history unavailable");
+  }
+  if (Array.isArray(d.degradedLegs) && d.degradedLegs.length > 0) {
+    parts.push(`degraded legs (${d.degradedLegs.join(", ")})`);
+  }
+  if (Array.isArray(d.fallbackLegs) && d.fallbackLegs.length > 0) {
+    parts.push(`fallback legs (${d.fallbackLegs.join(", ")})`);
+  }
+  const malformed =
+    (d.malformedDropped?.findings ?? 0) + (d.malformedDropped?.concerns ?? 0);
+  if (malformed > 0) {
+    parts.push(`dropped ${malformed} malformed item(s)`);
+  }
+  if ((d.salvagedFindings ?? 0) > 0) {
+    parts.push(`salvaged ${d.salvagedFindings} truncated finding(s)`);
+  }
+  return parts.length > 0 ? parts.join("; ") : undefined;
+}
+
+function reviewerDegradation(r: CheckRunReviewerResult): {
+  readonly degraded: boolean;
+  readonly reason?: string;
+} {
+  if (r.skipped !== undefined || r.titleSkipped) {
+    return { degraded: false };
+  }
+  const diagReason = r.diagnostics
+    ? describeDiagnosticsDegradation(r.diagnostics)
+    : undefined;
+  const explicitReason = r.degradedReason?.trim() || undefined;
+  const degraded = Boolean(r.degraded) || diagReason !== undefined;
+  if (!degraded) return { degraded: false };
+  const parts = [explicitReason, diagReason].filter((p): p is string =>
+    Boolean(p),
+  );
+  return {
+    degraded: true,
+    ...(parts.length > 0 ? { reason: parts.join("; ") } : {}),
+  };
+}
 
 /** Findings that reached the PR: published results, or what a failed reviewer confirmed. */
 function findingsOf(o: CheckRunReviewerOutcome): readonly Finding[] {
@@ -149,6 +217,8 @@ export function aggregateReviewOutcomes(
   let failed = 0;
   let notRun = 0;
   let stale = 0;
+  let degraded = false;
+  const degradedReasons: string[] = [];
   const shas = new Set<string>();
   for (const o of outcomes) {
     const carried = o.carried;
@@ -201,6 +271,19 @@ export function aggregateReviewOutcomes(
     nits += reviewerNits;
     if (r.requestedChanges) requestedChanges = true;
     const hasFindings = reviewerBlockers + reviewerWarnings + reviewerNits > 0;
+    const revDegraded = reviewerDegradation(r);
+    if (revDegraded.degraded) {
+      degraded = true;
+      if (revDegraded.reason) {
+        const entry =
+          outcomes.length > 1
+            ? `${o.name}: ${revDegraded.reason}`
+            : revDegraded.reason;
+        if (!degradedReasons.includes(entry)) {
+          degradedReasons.push(entry);
+        }
+      }
+    }
     if (r.reviewedHeadSha && !r.titleSkipped) {
       ran++;
       shas.add(r.reviewedHeadSha);
@@ -220,6 +303,10 @@ export function aggregateReviewOutcomes(
     notRun,
     stale,
     reviewedHeadShas: [...shas].sort(),
+    ...(degraded ? { degraded: true } : {}),
+    ...(degradedReasons.length > 0
+      ? { degradedReason: degradedReasons.join("; ") }
+      : {}),
   };
 }
 
@@ -279,15 +366,18 @@ export type CheckRunConclusion = "action_required" | "neutral" | "success";
 /**
  * Deterministic conclusion mapping. `action_required` blocks merge when the
  * check is required; `neutral` passes branch protection but is visually
- * distinct from `success`, so an incomplete or no-op review never reads as a
- * clean pass.
+ * distinct from `success`, so an incomplete, degraded, or no-op review never
+ * reads as a clean pass.
  */
 export function checkRunConclusion(
   agg: ReviewAggregate,
   summaryFailed = false,
+  degraded = false,
 ): CheckRunConclusion {
   if (agg.blockers > 0 || agg.requestedChanges) return "action_required";
-  if (agg.failed > 0 || summaryFailed) return "neutral";
+  if (agg.failed > 0 || summaryFailed || agg.degraded || degraded) {
+    return "neutral";
+  }
   if (agg.ran === 0) return "neutral";
   return "success";
 }
@@ -430,13 +520,18 @@ function reviewerLine(o: CheckRunReviewerOutcome): string {
   if (r.skipped) return `| ${name} | ⏸️ withheld (${r.skipped.reason}) |`;
   const agg = aggregateReviewOutcomes([o]);
   if (agg.ran === 0) return `| ${name} | ➖ nothing to review |`;
-  return `| ${name} | ${countsLabel(agg)} |`;
+  const suffix = agg.degraded ? " (degraded)" : "";
+  return `| ${name} | ${countsLabel(agg)}${suffix} |`;
 }
 
 /** Build the check run's `output` (title, summary, annotations). */
 export function buildCheckRunOutput(
   outcomes: readonly CheckRunReviewerOutcome[],
-  opts: { readonly summaryFailed?: boolean } = {},
+  opts: {
+    readonly summaryFailed?: boolean;
+    readonly degraded?: boolean;
+    readonly degradedReason?: string;
+  } = {},
 ): {
   readonly conclusion: CheckRunConclusion;
   readonly output: {
@@ -446,8 +541,19 @@ export function buildCheckRunOutput(
   };
 } {
   const agg = aggregateReviewOutcomes(outcomes);
-  const conclusion = checkRunConclusion(agg, opts.summaryFailed);
+  const isRunDegraded = Boolean(opts.degraded || agg.degraded);
+  const conclusion = checkRunConclusion(agg, opts.summaryFailed, isRunDegraded);
   const { annotations, total } = collectCheckRunAnnotations(outcomes);
+  const degradedReasons: string[] = [];
+  const pushReason = (reason: string | undefined): void => {
+    const trimmed = reason?.trim();
+    if (trimmed && !degradedReasons.includes(trimmed)) {
+      degradedReasons.push(trimmed);
+    }
+  };
+  pushReason(opts.degradedReason);
+  pushReason(agg.degradedReason);
+
   let title: string;
   if (conclusion === "action_required") {
     title = countsLabel(agg);
@@ -458,6 +564,10 @@ export function buildCheckRunOutput(
         ? `${plural(agg.failed, "reviewer")} failed`
         : "summary failed to post"
     }`;
+  } else if (isRunDegraded) {
+    const countSuffix =
+      agg.warnings + agg.nits > 0 ? ` (${countsLabel(agg)})` : "";
+    title = `Review degraded${countSuffix}`;
   } else if (agg.ran === 0) {
     title = "Nothing to review";
   } else {
@@ -470,6 +580,20 @@ export function buildCheckRunOutput(
     "| --- | --- |",
     ...outcomes.map(reviewerLine),
   ];
+  if (isRunDegraded) {
+    const coverageDetail =
+      degradedReasons.length > 0
+        ? degradedReasons.join("; ")
+        : "One or more review or verification passes ran with reduced coverage.";
+    const conclusionNote =
+      conclusion === "neutral"
+        ? " Concluded `neutral` instead of `success` because full coverage was not achieved."
+        : "";
+    lines.push(
+      "",
+      `**Coverage degraded:** ${coverageDetail}.${conclusionNote}`,
+    );
+  }
   if (opts.summaryFailed) {
     lines.push(
       "",
@@ -522,6 +646,30 @@ export type CheckRunPublishResult =
       readonly conclusion?: CheckRunConclusion;
     };
 
+export type CreateInProgressCheckRunOptions = {
+  readonly headSha: string;
+  readonly logger: Logger;
+  readonly name?: string;
+  readonly detailsUrl?: string;
+  readonly title?: string;
+  readonly summary?: string;
+};
+
+export type CreateInProgressCheckRunResult =
+  | {
+      readonly created: true;
+      readonly checkRunId: number;
+      readonly headSha: string;
+    }
+  | {
+      readonly created: false;
+      readonly skippedReason:
+        | "no-checks-api"
+        | "no-head-sha"
+        | "missing-permission"
+        | "api-error";
+    };
+
 export type PublishCheckRunOptions = {
   readonly logger: Logger;
   /** Head to annotate when no reviewer published one (e.g. all empty scope). */
@@ -529,6 +677,12 @@ export type PublishCheckRunOptions = {
   /** False when the PR was found closed/merged at the end of the run. */
   readonly prOpen?: boolean;
   readonly summaryFailed?: boolean;
+  /** Existing check run ID (e.g. from `createInProgressCheckRun`) to update in place instead of creating a second run. */
+  readonly checkRunId?: number;
+  /** Explicitly mark this run degraded so it concludes `neutral` rather than `success` when there are no blockers. */
+  readonly degraded?: boolean;
+  /** Optional explicit coverage diagnostics shown in the check summary when degraded. */
+  readonly degradedReason?: string;
   readonly name?: string;
   readonly detailsUrl?: string;
   /**
@@ -612,6 +766,74 @@ function isPermissionError(err: unknown): boolean {
 }
 
 /**
+ * Create an `in_progress` "Loupe Review" check run at the start of a review so
+ * PR checks visibly reflect an active run. Pass the returned `checkRunId` to
+ * `publishReviewCheckRun` to finalize it in place without creating a duplicate.
+ * Fail-open by design: missing permissions or API errors return `{ created: false }`.
+ */
+export async function createInProgressCheckRun(
+  octokit: Octokit,
+  ref: { readonly owner: string; readonly repo: string },
+  opts: CreateInProgressCheckRunOptions,
+): Promise<CreateInProgressCheckRunResult> {
+  const { logger } = opts;
+  const name = opts.name?.trim() || DEFAULT_CHECK_RUN_NAME;
+  try {
+    const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
+      ?.checks;
+    if (!checks || typeof checks.create !== "function") {
+      return { created: false, skippedReason: "no-checks-api" };
+    }
+    if (!opts.headSha || !/^[0-9a-f]{7,64}$/i.test(opts.headSha)) {
+      return { created: false, skippedReason: "no-head-sha" };
+    }
+    const { data } = await checks.create({
+      owner: ref.owner,
+      repo: ref.repo,
+      name,
+      head_sha: opts.headSha,
+      status: "in_progress",
+      started_at: new Date().toISOString(),
+      external_id: CHECK_RUN_EXTERNAL_ID,
+      ...(opts.detailsUrl ? { details_url: opts.detailsUrl } : {}),
+      output: {
+        title: truncate(
+          opts.title?.trim() || "Review in progress",
+          MAX_ANNOTATION_TITLE,
+        ),
+        summary: truncate(
+          opts.summary?.trim() || "Loupe is reviewing this pull request.",
+          MAX_OUTPUT_CHARS,
+        ),
+      },
+      request: { retries: 0 },
+    });
+    logger.info("Created in-progress check run", {
+      name,
+      checkRunId: data.id,
+    });
+    return {
+      created: true,
+      checkRunId: data.id,
+      headSha: opts.headSha,
+    };
+  } catch (err: unknown) {
+    if (isPermissionError(err)) {
+      logger.info(
+        "In-progress check run not created: token lacks checks: write",
+        { status: statusOf(err) },
+      );
+      return { created: false, skippedReason: "missing-permission" };
+    }
+    logger.warn("In-progress check run not created (fail-open)", {
+      status: statusOf(err),
+      error: messageOf(err),
+    });
+    return { created: false, skippedReason: "api-error" };
+  }
+}
+
+/**
  * Publish (or refresh) the native "Loupe Review" check run on the reviewed
  * head. Fail-open by design: a missing `checks: write` permission, a fork's
  * read-only token, an Octokit without `checks`, or any API error is logged and
@@ -655,6 +877,8 @@ export async function publishReviewCheckRun(
     }
     const { conclusion, output } = buildCheckRunOutput(outcomes, {
       ...(opts.summaryFailed ? { summaryFailed: true } : {}),
+      ...(opts.degraded ? { degraded: true } : {}),
+      ...(opts.degradedReason ? { degradedReason: opts.degradedReason } : {}),
     });
     if (opts.checkHead) {
       const fresh = await opts.checkHead(head.headSha);
@@ -683,8 +907,13 @@ export async function publishReviewCheckRun(
       request: { retries: 0 },
     };
 
-    let existingId: number | undefined;
-    if (typeof checks.listForRef === "function") {
+    let existingId: number | undefined =
+      typeof opts.checkRunId === "number" &&
+      Number.isInteger(opts.checkRunId) &&
+      opts.checkRunId > 0
+        ? opts.checkRunId
+        : undefined;
+    if (existingId === undefined && typeof checks.listForRef === "function") {
       try {
         const { data } = await checks.listForRef({
           owner: ref.owner,

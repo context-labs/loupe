@@ -49,19 +49,24 @@ export function statusForError(err: unknown): string {
 
 /**
  * Derive the overall `status` from the per-reviewer outcomes. If every reviewer
- * succeeded and the summary posted, the run is `ok`. Otherwise the status
- * reflects the most actionable failure kind across the reviewers
- * (quota > rate-limit > failed), so a workflow branches on the worst thing that
- * happened rather than needing to inspect each. `summaryFailed` covers a
- * combined-summary publication failure: even when every reviewer succeeded, a
- * failed post means the run did not complete, so it is `failed` unless a
- * reviewer hit a more actionable kind (quota/rate-limit) that outranks it.
+ * succeeded and the summary posted, the run is `degraded` when coverage was
+ * degraded (failed verification, diff-only fallback, dropped/fallback legs,
+ * malformed/salvaged output, or unavailable incremental history), and `ok`
+ * otherwise. Otherwise the status reflects the most actionable failure kind
+ * across the reviewers (quota > rate-limit > failed), so a workflow branches on
+ * the worst thing that happened rather than needing to inspect each.
+ * `summaryFailed` covers a combined-summary publication failure: even when
+ * every reviewer succeeded, a failed post means the run did not complete, so it
+ * is `failed` unless a reviewer hit a more actionable kind (quota/rate-limit)
+ * that outranks it.
  */
 export function statusForOutcomes(
   outcomes: readonly ReviewerOutcome[],
   summaryFailed = false,
 ): string {
-  if (outcomes.every((o) => o.ok) && !summaryFailed) return "ok";
+  if (outcomes.every((o) => o.ok) && !summaryFailed) {
+    return aggregateReviewOutcomes(outcomes).degraded ? "degraded" : "ok";
+  }
   let worst: HarnessErrorKind | undefined;
   for (const o of outcomes) {
     if (o.ok) continue;
@@ -97,6 +102,7 @@ export type ReviewVerdict =
   | "warnings"
   | "changes_requested"
   | "skipped"
+  | "degraded"
   | "failed";
 
 export type ReviewOutputs = {
@@ -125,8 +131,8 @@ export const FAILED_OUTPUTS: ReviewOutputs = {
  * outputs. Counts come from the shared core aggregate (inline, overflow,
  * concerns, and 422-demoted findings are disjoint, so nothing double-counts; a
  * blocker signalled only via REQUEST_CHANGES counts as one). Precedence:
- * changes_requested > failed > skipped > warnings > nits > clean, so a
- * workflow never mistakes an incomplete run for a clean one.
+ * changes_requested > failed > degraded > skipped > warnings > nits > clean, so
+ * a workflow never mistakes an incomplete or degraded run for a clean one.
  */
 export function summarizeOutputs(
   outcomes: readonly ReviewerOutcome[],
@@ -141,6 +147,7 @@ export function summarizeOutputs(
   let verdict: ReviewVerdict;
   if (agg.blockers > 0 || agg.requestedChanges) verdict = "changes_requested";
   else if (summaryFailed || agg.failed > 0) verdict = "failed";
+  else if (agg.degraded) verdict = "degraded";
   else if (agg.ran === 0) verdict = "skipped";
   else if (agg.warnings > 0) verdict = "warnings";
   else if (agg.nits > 0) verdict = "nits";

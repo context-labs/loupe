@@ -79,7 +79,6 @@ import {
   modelFamily,
   normalizeModelId,
   resolveEnsembleVoterIds,
-  SIMILARITY_THRESHOLD,
   splitModelVoterSuffix,
 } from "./ensemble";
 import {
@@ -472,20 +471,55 @@ function retryAfterMs(message: string): number | undefined {
   return m ? Number(m[1]) * 1000 : undefined;
 }
 
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new Error(
+        typeof signal.reason === "string" && signal.reason.length > 0
+          ? signal.reason
+          : "Operation aborted",
+      );
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal ? abortError(signal) : new Error("Operation aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function harnessHandlesTransientRetries(harness: Harness): boolean {
+  return Boolean(
+    (harness as { readonly handlesTransientRetries?: boolean })
+      .handlesTransientRetries,
+  );
+}
+
 /**
  * Run `fn`, retrying only on a `rate-limit` HarnessError with exponential
  * backoff (honoring a parseable Retry-After). A 429 is transient - the provider
  * is telling us to wait, not that the request is doomed - so a single one should
  * not lose a reviewer. Quota (402) and every other kind are NOT retried: they
  * are not helped by waiting. `sleep` is injectable so the backoff is testable
- * without real time.
+ * without real time, and backoff waits abort immediately when `signal` aborts.
  */
 export async function withRateLimitRetry<T>(
   fn: () => Promise<T>,
   opts: {
     retries?: number;
     baseMs?: number;
-    sleep?: (ms: number) => Promise<void>;
+    signal?: AbortSignal;
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
     onRetry?: (attempt: number, waitMs: number, err: HarnessError) => void;
   } = {},
 ): Promise<T> {
@@ -493,18 +527,20 @@ export async function withRateLimitRetry<T>(
   const envBase = Number(process.env["LOUPE_RATE_LIMIT_BASE_MS"]);
   const baseMs =
     opts.baseMs ?? (Number.isFinite(envBase) ? envBase : RATE_LIMIT_BASE_MS);
-  const sleep =
-    opts.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const sleep = opts.sleep ?? abortableSleep;
   for (let attempt = 0; ; attempt++) {
+    if (opts.signal?.aborted) {
+      throw abortError(opts.signal);
+    }
     try {
       return await fn();
     } catch (err) {
       const rateLimited =
         err instanceof HarnessError && err.kind === "rate-limit";
-      if (!rateLimited || attempt >= retries) throw err;
+      if (!rateLimited || attempt >= retries || opts.signal?.aborted) throw err;
       const waitMs = retryAfterMs(err.message) ?? baseMs * 2 ** attempt;
       opts.onRetry?.(attempt + 1, waitMs, err);
-      await sleep(waitMs);
+      await sleep(waitMs, opts.signal);
     }
   }
 }
@@ -1998,7 +2034,7 @@ export async function publishReview(
 
 /**
  * Title similarity needs a stricter gate than finding bodies:
- * {@link SIMILARITY_THRESHOLD} was calibrated on multi-sentence bodies, but
+ * finding body similarity was calibrated on multi-sentence bodies, but
  * titles are short prefixes that share vocabulary by convention ("Retry budget
  * is shared across request paths" vs "Retry loop has no backoff" share
  * headword trigrams without being the same concern). Calibration on title
@@ -2010,10 +2046,11 @@ export async function publishReview(
  */
 const CONCERN_TITLE_THRESHOLD = 0.4;
 /** Detail similarity needed to corroborate a title match. A title-only match
- * merges "Missing error handling…" with "Missing null check…" (0.409), so the
+ * merges "Missing error handling..." with "Missing null check..." (0.409), so the
  * detail must independently agree: true reworded pairs score ~0.24, distinct
  * issues sharing a prefix ~0.1. */
 const CONCERN_DETAIL_THRESHOLD = 0.15;
+const CONCERN_MIN_SIMILARITY = 0.1;
 
 /** Two concerns are the same claim when their titles are closely similar AND
  * the details corroborate, or when titles overlap moderately with the same
@@ -2026,12 +2063,12 @@ function concernSimilar(a: Concern, b: Concern): boolean {
   const detailSim = bodySimilarity(a.detail, b.detail);
   if (
     titleSim >= CONCERN_TITLE_THRESHOLD &&
-    detailSim >= SIMILARITY_THRESHOLD
+    detailSim >= CONCERN_MIN_SIMILARITY
   ) {
     return true;
   }
   return (
-    titleSim >= SIMILARITY_THRESHOLD &&
+    titleSim >= CONCERN_MIN_SIMILARITY &&
     firstWord(a.title) === firstWord(b.title) &&
     detailSim >= CONCERN_DETAIL_THRESHOLD
   );
@@ -3231,7 +3268,8 @@ async function produceReviewCore(input: {
         filesInScope: files.length,
         cwd: harnessCwd,
       });
-      let retriesRemaining = RATE_LIMIT_RETRIES;
+      const ownsTransientRetries = harnessHandlesTransientRetries(leg.harness);
+      let retriesRemaining = ownsTransientRetries ? 0 : RATE_LIMIT_RETRIES;
       const invokeRaw = async (callOpts: {
         readonly systemPrompt: string;
         readonly userPrompt: string;
@@ -3273,7 +3311,8 @@ async function produceReviewCore(input: {
                 logger,
               }),
             {
-              retries: retriesRemaining,
+              retries: ownsTransientRetries ? 0 : retriesRemaining,
+              signal: req.signal,
               onRetry: (attempt, waitMs) => {
                 retriesUsed = attempt;
                 logger.warn("Rate-limited; backing off before retry", {
@@ -3846,13 +3885,35 @@ async function produceReviewCore(input: {
     const pickNonAuthorVerifier = (
       authorVotersInput: readonly string[],
       allowAnchorFallback: boolean,
+      pickOpts?: {
+        readonly bypassExplicitVerifier?: boolean;
+        readonly excludeTarget?: EnsembleVerifierTarget;
+      },
     ): EnsembleVerifierTarget | undefined => {
-      if (hasExplicitVerifier) {
+      if (hasExplicitVerifier && !pickOpts?.bypassExplicitVerifier) {
         return defaultVerifier;
       }
       if (!ensembleLegs || survivingLegs.length === 0) {
         return allowAnchorFallback ? defaultVerifier : undefined;
       }
+      const excluded = pickOpts?.excludeTarget;
+      const excludedModel =
+        excluded?.model !== undefined
+          ? normalizeModelId(excluded.model)
+          : undefined;
+      const candidateLegs = excluded
+        ? survivingLegs.filter((leg) => {
+            if (toLegVerifierTarget(leg).key === excluded.key) return false;
+            if (
+              excludedModel !== undefined &&
+              leg.harness.name === excluded.harness.name &&
+              normalizeModelId(leg.effectiveModel) === excludedModel
+            ) {
+              return false;
+            }
+            return true;
+          })
+        : survivingLegs;
       const authorVoters = new Set(authorVotersInput);
       const authorModels = new Set(
         [...authorVoters].map((m) =>
@@ -3860,17 +3921,17 @@ async function produceReviewCore(input: {
         ),
       );
       const authorFamilies = new Set([...authorModels].map(modelFamily));
-      const diffFamilyLeg = survivingLegs.find(
+      const diffFamilyLeg = candidateLegs.find(
         (leg) => !authorFamilies.has(modelFamily(leg.effectiveModel)),
       );
       const diffModelLeg =
         diffFamilyLeg ??
-        survivingLegs.find(
+        candidateLegs.find(
           (leg) => !authorModels.has(normalizeModelId(leg.effectiveModel)),
         );
       const diffVoterLeg =
         diffModelLeg ??
-        survivingLegs.find((leg) => {
+        candidateLegs.find((leg) => {
           const voterId = legVoterIdMap.get(leg);
           return voterId !== undefined && !authorVoters.has(voterId);
         });
@@ -3880,9 +3941,9 @@ async function produceReviewCore(input: {
       if (!allowAnchorFallback) {
         return undefined;
       }
-      const anchorModel = req.model ?? survivingLegs[0]?.effectiveModel;
+      const anchorModel = req.model ?? candidateLegs[0]?.effectiveModel;
       const diffAnchorFamilyLeg = anchorModel
-        ? survivingLegs.find(
+        ? candidateLegs.find(
             (leg) =>
               modelFamily(leg.effectiveModel) !== modelFamily(anchorModel),
           )
@@ -3890,7 +3951,7 @@ async function produceReviewCore(input: {
       const diffAnchorModelLeg =
         diffAnchorFamilyLeg ??
         (anchorModel
-          ? survivingLegs.find(
+          ? candidateLegs.find(
               (leg) =>
                 normalizeModelId(leg.effectiveModel) !==
                 normalizeModelId(anchorModel),
@@ -3899,10 +3960,13 @@ async function produceReviewCore(input: {
       if (diffAnchorModelLeg) {
         return toLegVerifierTarget(diffAnchorModelLeg);
       }
-      if (defaultVerifier.model !== undefined) {
+      if (
+        defaultVerifier.model !== undefined &&
+        !pickOpts?.bypassExplicitVerifier
+      ) {
         return defaultVerifier;
       }
-      const fallbackLeg = survivingLegs[0];
+      const fallbackLeg = candidateLegs[0];
       return fallbackLeg ? toLegVerifierTarget(fallbackLeg) : defaultVerifier;
     };
 
@@ -4034,7 +4098,7 @@ async function produceReviewCore(input: {
                       : {}),
                   },
                 );
-                return { findingIndices, concernIndices, v };
+                return { target, findingIndices, concernIndices, v };
               },
             ),
           );
@@ -4067,7 +4131,177 @@ async function produceReviewCore(input: {
                 confirmedFindings: inline,
               },
             );
-            return { indices, mv };
+            const failedVerifiers: string[] = [];
+            const recordFailedVerifier = (t: EnsembleVerifierTarget): void => {
+              const label = `verify:${t.model ?? t.harness.name}`;
+              if (!failedVerifiers.includes(label)) {
+                failedVerifiers.push(label);
+              }
+            };
+
+            if (mv.status !== "failed" && mv.status !== "invalid") {
+              return { indices, mv, failedVerifiers };
+            }
+            if (req.signal?.aborted) {
+              recordFailedVerifier(target);
+              return { indices, mv, failedVerifiers };
+            }
+
+            // Collect findings that did not receive a verdict on the failed/invalid
+            // pass and attempt fallback to a non-author panel verifier (bypassing
+            // any explicit verifier short-circuit).
+            const fallbackGroups = new Map<
+              string,
+              { target: EnsembleVerifierTarget; localIndices: number[] }
+            >();
+            let unrecoveredWithoutFallback = 0;
+            indices.forEach((uncertainIdx, localIdx) => {
+              if (
+                mv.confirmedIds.has(localIdx) ||
+                mv.rejectedIds.has(localIdx)
+              ) {
+                return;
+              }
+              const f = uncertain[uncertainIdx];
+              if (!f) return;
+              const fbTarget = pickNonAuthorVerifier(
+                findingAuthorVoters(f),
+                false,
+                {
+                  bypassExplicitVerifier: true,
+                  excludeTarget: target,
+                },
+              );
+              if (!fbTarget) {
+                unrecoveredWithoutFallback += 1;
+                return;
+              }
+              const group = fallbackGroups.get(fbTarget.key);
+              if (group) group.localIndices.push(localIdx);
+              else {
+                fallbackGroups.set(fbTarget.key, {
+                  target: fbTarget,
+                  localIndices: [localIdx],
+                });
+              }
+            });
+
+            if (fallbackGroups.size === 0) {
+              recordFailedVerifier(target);
+              return { indices, mv, failedVerifiers };
+            }
+
+            logger.warn(
+              "Minority verification failed; falling back to non-author panel verifier",
+              {
+                failedVerifier: target.model ?? target.harness.name,
+                status: mv.status,
+                fallbackTargets: [...fallbackGroups.values()].map(
+                  (g) => g.target.model ?? g.target.harness.name,
+                ),
+              },
+            );
+
+            const mergedKeptByIdx = new Map(mv.keptByIdx);
+            const mergedConfirmedIds = new Set(mv.confirmedIds);
+            const mergedRejectedIds = new Set(mv.rejectedIds);
+            const mergedDuplicateOfByIdx = new Map(mv.duplicateOfByIdx);
+            const mergedVerifyModels = [...mv.verifyModels];
+            let effectiveStatus: ReviewDiagnostics["verify"] =
+              unrecoveredWithoutFallback > 0 ? mv.status : "passed";
+            let effectiveVerifyModel = mv.verifyModel;
+            let effectiveVerifyHarness = mv.verifyHarness;
+
+            const fbResults = await Promise.all(
+              [...fallbackGroups.values()].map(
+                async ({ target: fbTarget, localIndices }) => {
+                  const fbFindings = localIndices
+                    .map((localIdx) => {
+                      const uIdx = indices[localIdx];
+                      return uIdx !== undefined ? uncertain[uIdx] : undefined;
+                    })
+                    .filter((f): f is Finding => f !== undefined);
+                  const fbMv = await verifyInline(
+                    req,
+                    cacheKeyPrefix,
+                    files,
+                    fbFindings,
+                    [],
+                    harnessCwd,
+                    hasCheckout,
+                    {
+                      ...effectiveVerifyOpts,
+                      harness: fbTarget.harness,
+                      harnessEnv: fbTarget.harnessEnv,
+                      model: fbTarget.model,
+                      reasoning: fbTarget.reasoning,
+                      maxTurns: fbTarget.maxTurns,
+                      cacheRetention: fbTarget.cacheRetention,
+                      cacheSuffix: `minority-fallback/${fbTarget.harness.name}`,
+                      confirmedFindings: inline,
+                    },
+                  );
+                  return { fbTarget, localIndices, fbMv };
+                },
+              ),
+            );
+
+            for (const { fbTarget, localIndices, fbMv } of fbResults) {
+              for (const m of fbMv.verifyModels) {
+                if (!mergedVerifyModels.includes(m)) mergedVerifyModels.push(m);
+              }
+              if (fbMv.status === "passed") {
+                effectiveVerifyModel = fbMv.verifyModel ?? effectiveVerifyModel;
+                effectiveVerifyHarness = fbMv.verifyHarness;
+              } else {
+                effectiveStatus = mergeVerifyStatus(
+                  effectiveStatus === "passed" ? mv.status : effectiveStatus,
+                  fbMv.status,
+                );
+                recordFailedVerifier(target);
+                recordFailedVerifier(fbTarget);
+              }
+              localIndices.forEach((origLocalIdx, fbLocalIdx) => {
+                if (fbMv.confirmedIds.has(fbLocalIdx)) {
+                  mergedConfirmedIds.add(origLocalIdx);
+                  const kept = fbMv.keptByIdx.get(fbLocalIdx);
+                  if (kept) mergedKeptByIdx.set(origLocalIdx, kept);
+                  const dup = fbMv.duplicateOfByIdx.get(fbLocalIdx);
+                  if (dup !== undefined) {
+                    mergedDuplicateOfByIdx.set(origLocalIdx, dup);
+                  }
+                } else if (fbMv.rejectedIds.has(fbLocalIdx)) {
+                  mergedRejectedIds.add(origLocalIdx);
+                }
+              });
+            }
+
+            if (effectiveStatus !== "passed") {
+              recordFailedVerifier(target);
+            }
+
+            const mergedKept: Finding[] = [];
+            for (let i = 0; i < indices.length; i++) {
+              const f = mergedKeptByIdx.get(i);
+              if (f) mergedKept.push(f);
+            }
+
+            return {
+              indices,
+              mv: {
+                ...mv,
+                kept: mergedKept,
+                keptByIdx: mergedKeptByIdx,
+                confirmedIds: mergedConfirmedIds,
+                rejectedIds: mergedRejectedIds,
+                duplicateOfByIdx: mergedDuplicateOfByIdx,
+                status: effectiveStatus,
+                verifyModel: effectiveVerifyModel,
+                verifyModels: mergedVerifyModels,
+                verifyHarness: effectiveVerifyHarness,
+              },
+              failedVerifiers,
+            };
           }),
         )
       : Promise.resolve(undefined);
@@ -4077,13 +4311,19 @@ async function produceReviewCore(input: {
       minorityPromise,
     ]);
 
+    const verifyDegradedLegs: string[] = [];
     const confirmedInlineIndices = new Map<number, number>();
     if (majorityOutcomes) {
       const keptFindingsByIdx = new Map<number, Finding>();
       const keptConcernsByIdx = new Map<number, Concern>();
       let anyCalibratedConcerns = false;
 
-      for (const { findingIndices, concernIndices, v } of majorityOutcomes) {
+      for (const {
+        target,
+        findingIndices,
+        concernIndices,
+        v,
+      } of majorityOutcomes) {
         verify = mergeVerifyStatus(verify, v.status);
         recordVerifyAttribution(
           v.verifyModels.length > 0
@@ -4093,6 +4333,12 @@ async function produceReviewCore(input: {
               : [],
           v.verifyHarness,
         );
+        if (v.status === "failed" || v.status === "invalid") {
+          const label = `verify:${target.model ?? target.harness.name}`;
+          if (!verifyDegradedLegs.includes(label)) {
+            verifyDegradedLegs.push(label);
+          }
+        }
         anyCalibratedConcerns = anyCalibratedConcerns || v.calibratedConcerns;
         findingIndices.forEach((origIdx, localIdx) => {
           const kept = v.keptByIdx.get(localIdx);
@@ -4139,11 +4385,14 @@ async function produceReviewCore(input: {
       }
     }
 
-    // Verified high-severity minority promotion: promote ONLY on an explicit
-    // positive verdict (`real: true` from a valid verification pass), never on
-    // failed/invalid/skipped/missing verdicts. Explicitly refuted minority
-    // findings (`real: false`) are dropped from `uncertain` too.
+    // Verified high-severity minority promotion: promote on an explicit
+    // positive verdict (`real: true` from a valid verification pass), drop
+    // explicitly refuted findings (`real: false`), and when verification fails
+    // after retry + fallback, surface unverified single-model blockers inline
+    // with an explicit unverified badge at non-blocking warning severity so a
+    // blocker is never silently hidden behind a clean check.
     let totalMinorityDeduped = 0;
+    let totalUnverifiedBlockersSurfaced = 0;
     if (minorityOutcomes) {
       const promoted: Finding[] = [];
       const mergedInline = [...inline];
@@ -4189,7 +4438,7 @@ async function produceReviewCore(input: {
         };
       };
 
-      for (const { indices, mv } of minorityOutcomes) {
+      for (const { indices, mv, failedVerifiers } of minorityOutcomes) {
         verify = mergeVerifyStatus(verify, mv.status);
         recordVerifyAttribution(
           mv.verifyModels.length > 0
@@ -4199,6 +4448,13 @@ async function produceReviewCore(input: {
               : [],
           mv.verifyHarness,
         );
+        if (mv.status === "failed" || mv.status === "invalid") {
+          for (const leg of failedVerifiers) {
+            if (!verifyDegradedLegs.includes(leg)) {
+              verifyDegradedLegs.push(leg);
+            }
+          }
+        }
 
         indices.forEach((uncertainIdx, localIdx) => {
           if (mv.confirmedIds.has(localIdx)) {
@@ -4291,6 +4547,61 @@ async function produceReviewCore(input: {
           } else if (mv.rejectedIds.has(localIdx)) {
             removedFromUncertain.add(uncertainIdx);
             verifyDropped++;
+          } else if (mv.status === "failed" || mv.status === "invalid") {
+            // Verifier fail-safe: never silently hide an unverified single-model
+            // blocker in the collapsed drawer. Surface it inline with an explicit
+            // unverified marker at non-blocking warning severity so it stays
+            // visible in COMMENT posture without escalating to REQUEST_CHANGES.
+            const orig = uncertain[uncertainIdx];
+            if (
+              !orig ||
+              orig.severity !== "blocker" ||
+              !keep.has(orig.severity)
+            ) {
+              return;
+            }
+            const unverifiedTitle = orig.title
+              ? `[Unverified blocker] ${orig.title}`
+              : "[Unverified blocker]";
+            const unverifiedNotice = `> **Unverified single-model blocker:** independent verification ${mv.status === "invalid" ? "returned invalid output" : "failed"}; surfaced inline without requesting changes so this potential blocker is not hidden.`;
+            const unverifiedConsensus = orig.consensus
+              ? {
+                  agreedModels: orig.consensus.agreedModels,
+                  panelModels: orig.consensus.panelModels,
+                  agreement: orig.consensus.agreement,
+                }
+              : undefined;
+            const surfaced: Finding = {
+              ...orig,
+              severity: "warning",
+              title: unverifiedTitle,
+              body: `${unverifiedNotice}\n\n${orig.body}`,
+              ...(unverifiedConsensus
+                ? { consensus: unverifiedConsensus }
+                : {}),
+            };
+            const alreadyInline =
+              mergedInline.some((existing) =>
+                isStrictDuplicateFinding(
+                  existing,
+                  orig,
+                  DEDUPE_TIGHT_PROXIMITY,
+                ),
+              ) ||
+              promoted.some((existing) =>
+                isStrictDuplicateFinding(
+                  existing,
+                  surfaced,
+                  DEDUPE_TIGHT_PROXIMITY,
+                ),
+              );
+            removedFromUncertain.add(uncertainIdx);
+            if (alreadyInline) {
+              totalMinorityDeduped++;
+              return;
+            }
+            promoted.push(surfaced);
+            totalUnverifiedBlockersSurfaced++;
           }
         });
       }
@@ -4305,6 +4616,7 @@ async function produceReviewCore(input: {
         logger.info("Minority verification complete", {
           candidates: minorityCandidateCount,
           promoted: promoted.length,
+          unverifiedBlockersSurfaced: totalUnverifiedBlockersSurfaced,
           deduped: totalMinorityDeduped,
           removedFromUncertain: removedFromUncertain.size,
         });
@@ -4328,6 +4640,11 @@ async function produceReviewCore(input: {
       ? (singleResolvedModel ?? req.model)
       : undefined;
 
+    const combinedDegradedLegs = [
+      ...failedLegs,
+      ...verifyDegradedLegs.filter((leg) => !failedLegs.includes(leg)),
+    ];
+
     const diagnostics: ReviewDiagnostics = {
       mode: counts.mode,
       verify,
@@ -4349,7 +4666,7 @@ async function produceReviewCore(input: {
       offDiff: dropped.length,
       cappedDropped: 0,
       salvagedFindings: counts.salvagedFindings,
-      degradedLegs: failedLegs,
+      degradedLegs: combinedDegradedLegs,
       ...(fallbackLegs.length > 0 ? { fallbackLegs } : {}),
       durationMs,
       harness: req.harness.name,
@@ -4427,6 +4744,8 @@ async function produceReviewCore(input: {
       uncertain: uncertain.length,
       dropped: dropped.length,
       profile,
+      degradedLegs: diagnostics.degradedLegs,
+      fallbackLegs: diagnostics.fallbackLegs ?? [],
       diagnostics,
     });
 
@@ -5016,6 +5335,9 @@ async function verifyInline(
     };
   };
 
+  const verifyOwnsTransientRetries =
+    harnessHandlesTransientRetries(verifyHarness);
+
   const runShard = async (shard: VerifyShard): Promise<VerifyShardOutcome> => {
     const concernGlobalIds = shard.concernIndices.map(
       (j) => findings.length + j,
@@ -5043,305 +5365,358 @@ async function verifyInline(
       : verifyModel
         ? `${phasePrefix}:${verifyModel}`
         : phasePrefix;
-    let shardResolvedModel: string | undefined;
-    try {
-      const stdout = await withRateLimitRetry(
-        () =>
-          verifyHarness.review({
-            systemPrompt,
-            userPrompt: buildVerifyUserPrompt(shard.findings, files, {
-              cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
-              title: opts.title,
-              description: opts.description,
-              pathInstructions: opts.pathInstructions,
-              diffPath: verifyAgentic ? opts.diffPath : undefined,
-              diffLineRanges: verifyAgentic ? opts.diffLineRanges : undefined,
-              workdir: verifyAgentic ? opts.workdir : undefined,
-              shell: hasShell,
-              typeCheck: opts.typeCheck,
-              formalVerification: opts.formalVerification,
-              precedents: opts.precedents,
-              priorDiscussions: opts.priorDiscussions,
-              callSites: opts.callSites,
-              callSitesByExport: opts.callSitesByExport,
-              changedExports: opts.changedExports,
-              concerns: shard.concerns,
-              confirmedFindings: opts.confirmedFindings,
-              findingIndices: shard.findingIndices,
-              concernIndices: concernGlobalIds,
-            }),
-            model: verifyModel,
-            agentic: verifyAgentic,
-            immutableSnapshot: opts.immutableSnapshot,
-            ...(opts.immutableSnapshot && opts.scanCache
-              ? { scanCache: opts.scanCache }
-              : {}),
-            allowedReadPaths:
-              verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
-            workdir: harnessCwd,
-            env: verifyHarnessEnv,
-            whipConfig: req.whipConfig,
-            maxTurns: verifyMaxTurns,
-            reasoning: verifyReasoning,
-            cacheKey: shardCacheKey,
-            cacheRetention: verifyCacheRetention,
-            signal: req.signal,
-            trace: verifyTrace,
-            phase: shardPhase,
-            reviewer: req.reviewerName ?? "default",
-            logger: req.logger,
-            onResolvedModel: (m) => {
-              shardResolvedModel = m;
-            },
-          }),
-        {
-          onRetry: (attempt, waitMs) =>
-            req.logger.warn(
-              "Rate-limited on verify; backing off before retry",
-              {
-                attempt,
-                waitMs,
-                ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+
+    const runShardAttempt = async (
+      attemptIdx: 0 | 1,
+    ): Promise<{
+      readonly outcome: VerifyShardOutcome;
+      readonly retryable: boolean;
+    }> => {
+      const attemptCacheKey =
+        shardCacheKey === undefined
+          ? undefined
+          : attemptIdx > 0 && verifyHarness.name !== "whip"
+            ? `${shardCacheKey}/retry`
+            : shardCacheKey;
+      let shardResolvedModel: string | undefined;
+      try {
+        const stdout = await withRateLimitRetry(
+          () =>
+            verifyHarness.review({
+              systemPrompt,
+              userPrompt: buildVerifyUserPrompt(shard.findings, files, {
+                cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
+                title: opts.title,
+                description: opts.description,
+                pathInstructions: opts.pathInstructions,
+                diffPath: verifyAgentic ? opts.diffPath : undefined,
+                diffLineRanges: verifyAgentic ? opts.diffLineRanges : undefined,
+                workdir: verifyAgentic ? opts.workdir : undefined,
+                shell: hasShell,
+                typeCheck: opts.typeCheck,
+                formalVerification: opts.formalVerification,
+                precedents: opts.precedents,
+                priorDiscussions: opts.priorDiscussions,
+                callSites: opts.callSites,
+                callSitesByExport: opts.callSitesByExport,
+                changedExports: opts.changedExports,
+                concerns: shard.concerns,
+                confirmedFindings: opts.confirmedFindings,
+                findingIndices: shard.findingIndices,
+                concernIndices: concernGlobalIds,
+              }),
+              model: verifyModel,
+              agentic: verifyAgentic,
+              immutableSnapshot: opts.immutableSnapshot,
+              ...(opts.immutableSnapshot && opts.scanCache
+                ? { scanCache: opts.scanCache }
+                : {}),
+              allowedReadPaths:
+                verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
+              workdir: harnessCwd,
+              env: verifyHarnessEnv,
+              whipConfig: req.whipConfig,
+              maxTurns: verifyMaxTurns,
+              reasoning: verifyReasoning,
+              cacheKey: attemptCacheKey,
+              cacheRetention: verifyCacheRetention,
+              signal: req.signal,
+              trace: verifyTrace,
+              phase: shardPhase,
+              reviewer: req.reviewerName ?? "default",
+              logger: req.logger,
+              onResolvedModel: (m) => {
+                shardResolvedModel = m;
               },
-            ),
-        },
-      );
-      let result = parseShardVerification(
-        stdout,
-        expectedGlobalIds,
-        totalCount,
-        sharded,
-      );
-      if (
-        !result.valid &&
-        isVerificationParseFailure(result.reasons) &&
-        stdout.trim().length > 0
-      ) {
-        req.logger.warn(
-          "Verification output invalid; attempting one-shot JSON repair",
+            }),
           {
-            reasons: result.reasons,
-            ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+            ...(verifyOwnsTransientRetries ? { retries: 0 } : {}),
+            signal: req.signal,
+            onRetry: (attempt, waitMs) =>
+              req.logger.warn(
+                "Rate-limited on verify; backing off before retry",
+                {
+                  attempt,
+                  waitMs,
+                  ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+                },
+              ),
           },
         );
-        let repairResolvedModel: string | undefined;
-        try {
-          const repairedStdout = await withRateLimitRetry(
-            () =>
-              verifyHarness.review({
-                systemPrompt:
-                  buildVerifyJsonRepairSystemPrompt(expectedGlobalIds),
-                userPrompt: buildVerifyJsonRepairUserPrompt(
-                  stdout,
-                  expectedGlobalIds,
-                ),
-                model: verifyModel,
-                agentic: false,
-                workdir: harnessCwd,
-                env: verifyHarnessEnv,
-                whipConfig: req.whipConfig,
-                maxTurns: 1,
-                reasoning: "low",
-                cacheKey: shardCacheKey ? `${shardCacheKey}/repair` : undefined,
-                cacheRetention: verifyCacheRetention,
-                signal: req.signal,
-                trace: verifyTrace,
-                phase: `${shardPhase}:repair`,
-                reviewer: req.reviewerName ?? "default",
-                logger: req.logger,
-                onResolvedModel: (m) => {
-                  repairResolvedModel = m;
-                },
-              }),
+        let result = parseShardVerification(
+          stdout,
+          expectedGlobalIds,
+          totalCount,
+          sharded,
+        );
+        if (
+          !result.valid &&
+          isVerificationParseFailure(result.reasons) &&
+          stdout.trim().length > 0
+        ) {
+          req.logger.warn(
+            "Verification output invalid; attempting one-shot JSON repair",
             {
-              onRetry: (attempt, waitMs) =>
-                req.logger.warn(
-                  "Rate-limited on verify JSON repair; backing off before retry",
-                  {
-                    attempt,
-                    waitMs,
-                    ...(sharded ? { shardIdx: shard.shardIdx } : {}),
-                  },
-                ),
+              reasons: result.reasons,
+              ...(sharded ? { shardIdx: shard.shardIdx } : {}),
             },
           );
-          const repaired = parseShardVerification(
-            repairedStdout,
-            expectedGlobalIds,
-            totalCount,
-            sharded,
-          );
-          if (repaired.valid) {
-            result = repaired;
-            if (!shardResolvedModel && repairResolvedModel) {
-              shardResolvedModel = repairResolvedModel;
+          let repairResolvedModel: string | undefined;
+          try {
+            const repairedStdout = await withRateLimitRetry(
+              () =>
+                verifyHarness.review({
+                  systemPrompt:
+                    buildVerifyJsonRepairSystemPrompt(expectedGlobalIds),
+                  userPrompt: buildVerifyJsonRepairUserPrompt(
+                    stdout,
+                    expectedGlobalIds,
+                  ),
+                  model: verifyModel,
+                  agentic: false,
+                  workdir: harnessCwd,
+                  env: verifyHarnessEnv,
+                  whipConfig: req.whipConfig,
+                  maxTurns: 1,
+                  reasoning: "low",
+                  cacheKey: attemptCacheKey
+                    ? `${attemptCacheKey}/repair`
+                    : undefined,
+                  cacheRetention: verifyCacheRetention,
+                  signal: req.signal,
+                  trace: verifyTrace,
+                  phase: `${shardPhase}:repair`,
+                  reviewer: req.reviewerName ?? "default",
+                  logger: req.logger,
+                  onResolvedModel: (m) => {
+                    repairResolvedModel = m;
+                  },
+                }),
+              {
+                ...(verifyOwnsTransientRetries ? { retries: 0 } : {}),
+                signal: req.signal,
+                onRetry: (attempt, waitMs) =>
+                  req.logger.warn(
+                    "Rate-limited on verify JSON repair; backing off before retry",
+                    {
+                      attempt,
+                      waitMs,
+                      ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+                    },
+                  ),
+              },
+            );
+            const repaired = parseShardVerification(
+              repairedStdout,
+              expectedGlobalIds,
+              totalCount,
+              sharded,
+            );
+            if (repaired.valid) {
+              result = repaired;
+              if (!shardResolvedModel && repairResolvedModel) {
+                shardResolvedModel = repairResolvedModel;
+              }
+              req.logger.info("Verification JSON repair succeeded", {
+                ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+              });
+            } else {
+              req.logger.warn(
+                "Verification JSON repair produced invalid output",
+                {
+                  reasons: repaired.reasons,
+                  ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+                },
+              );
             }
-            req.logger.info("Verification JSON repair succeeded", {
+          } catch (repairErr) {
+            req.logger.warn("Verification JSON repair failed", {
+              error:
+                repairErr instanceof Error
+                  ? repairErr.message
+                  : String(repairErr),
               ...(sharded ? { shardIdx: shard.shardIdx } : {}),
             });
-          } else {
-            req.logger.warn(
-              "Verification JSON repair produced invalid output",
-              {
-                reasons: repaired.reasons,
-                ...(sharded ? { shardIdx: shard.shardIdx } : {}),
-              },
-            );
           }
-        } catch (repairErr) {
-          req.logger.warn("Verification JSON repair failed", {
-            error:
-              repairErr instanceof Error
-                ? repairErr.message
-                : String(repairErr),
-            ...(sharded ? { shardIdx: shard.shardIdx } : {}),
-          });
         }
-      }
-      if (!result.valid) {
-        req.logger.warn("Verification output invalid; keeping shard findings", {
-          reasons: result.reasons,
+        if (!result.valid) {
+          req.logger.warn(
+            "Verification output invalid; keeping shard findings",
+            {
+              reasons: result.reasons,
+              ...(attemptIdx > 0 ? { attempt: attemptIdx + 1 } : {}),
+              ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+            },
+          );
+          return {
+            outcome: keepAllInShard(shard, "invalid", shardResolvedModel),
+            retryable: !req.signal?.aborted,
+          };
+        }
+
+        const effectiveShardModel = shardResolvedModel ?? verifyModel;
+        const keptFindings = new Map<number, Finding>();
+        const confirmedIds = new Set<number>();
+        const rejectedIds = new Set<number>();
+        const duplicateOfByIdx = new Map<number, number>();
+        let calibrated = 0;
+        let synthesizedSuggestions = 0;
+        let attachedProofs = 0;
+
+        shard.findings.forEach((f, localIdx) => {
+          const globalIdx = shard.findingIndices[localIdx];
+          if (globalIdx === undefined) return;
+          const v = result.verdicts.get(globalIdx);
+          if (
+            v?.duplicateOf !== undefined &&
+            opts.confirmedFindings?.[v.duplicateOf]?.path === f.path
+          ) {
+            duplicateOfByIdx.set(globalIdx, v.duplicateOf);
+          }
+          if (v?.real === false) {
+            rejectedIds.add(globalIdx);
+            req.logger.info("Verification rejected a finding", {
+              path: f.path,
+              line: f.line,
+              reason: v.reason,
+            });
+            return;
+          }
+          let updated: Finding = f;
+          if (v?.real === true) {
+            confirmedIds.add(globalIdx);
+            if (effectiveShardModel !== undefined) {
+              updated = { ...updated, verifiedBy: effectiveShardModel };
+            }
+          }
+          const nextSeverity = calibrateSeverity(f.severity, v?.severity);
+          if (nextSeverity !== f.severity) {
+            calibrated++;
+            req.logger.info("Verification calibrated finding severity", {
+              path: f.path,
+              line: f.line,
+              from: f.severity,
+              to: nextSeverity,
+              reason: v?.reason,
+            });
+            updated = { ...updated, severity: nextSeverity };
+          }
+          if (verifyAgentic && hasShell && v?.proof !== undefined) {
+            attachedProofs++;
+            updated = { ...updated, proof: v.proof };
+          }
+          if (updated.suggestion === undefined && v?.suggestion !== undefined) {
+            const { startLine: _priorStartLine, ...withoutStartLine } = updated;
+            const candidate: Finding = {
+              ...withoutStartLine,
+              ...(v.startLine !== undefined ? { startLine: v.startLine } : {}),
+              suggestion: v.suggestion,
+            };
+            const revalidated = validateFindings([candidate], files, {
+              workdir: hasCheckout ? req.workdir : undefined,
+              logger: req.logger,
+            }).inline[0];
+            if (
+              revalidated &&
+              revalidated.line === updated.line &&
+              revalidated.suggestion !== undefined
+            ) {
+              synthesizedSuggestions++;
+              updated = revalidated;
+            } else {
+              req.logger.debug(
+                "Dropped invalid verifier-synthesized suggestion",
+                {
+                  path: updated.path,
+                  line: updated.line,
+                  startLine: v.startLine,
+                },
+              );
+            }
+          }
+          keptFindings.set(globalIdx, updated);
+        });
+
+        const keptConcerns = new Map<number, Concern>();
+        let calibratedConcerns = false;
+        shard.concerns.forEach((c, localIdx) => {
+          const globalIdx = shard.concernIndices[localIdx];
+          const globalVerdictId = concernGlobalIds[localIdx];
+          if (globalIdx === undefined || globalVerdictId === undefined) return;
+          const v = result.verdicts.get(globalVerdictId);
+          if (v?.real === false) {
+            req.logger.info("Verification rejected a concern", {
+              title: c.title,
+              reason: v.reason,
+            });
+            return;
+          }
+          const nextSeverity = calibrateSeverity(c.severity, v?.severity);
+          if (nextSeverity !== c.severity) {
+            calibrated++;
+            calibratedConcerns = true;
+            req.logger.info("Verification calibrated concern severity", {
+              title: c.title,
+              from: c.severity,
+              to: nextSeverity,
+              reason: v?.reason,
+            });
+            keptConcerns.set(globalIdx, { ...c, severity: nextSeverity });
+          } else {
+            keptConcerns.set(globalIdx, c);
+          }
+        });
+
+        return {
+          outcome: {
+            status: "passed",
+            keptFindings,
+            confirmedIds,
+            rejectedIds,
+            duplicateOfByIdx,
+            keptConcerns,
+            calibrated,
+            calibratedConcerns,
+            synthesizedSuggestions,
+            attachedProofs,
+            ...(effectiveShardModel !== undefined
+              ? { resolvedModel: effectiveShardModel }
+              : {}),
+          },
+          retryable: false,
+        };
+      } catch (err) {
+        req.logger.warn("Verification pass failed; keeping shard findings", {
+          error: err instanceof Error ? err.message : String(err),
+          agentic: verifyAgentic,
+          ...(attemptIdx > 0 ? { attempt: attemptIdx + 1 } : {}),
           ...(sharded ? { shardIdx: shard.shardIdx } : {}),
         });
-        return keepAllInShard(shard, "invalid", shardResolvedModel);
+        const retryable =
+          !isNonRetryableHarnessError(err) &&
+          !req.signal?.aborted &&
+          !(err instanceof Error && err.name === "AbortError");
+        return {
+          outcome: keepAllInShard(shard, "failed", shardResolvedModel),
+          retryable,
+        };
       }
+    };
 
-      const effectiveShardModel = shardResolvedModel ?? verifyModel;
-      const keptFindings = new Map<number, Finding>();
-      const confirmedIds = new Set<number>();
-      const rejectedIds = new Set<number>();
-      const duplicateOfByIdx = new Map<number, number>();
-      let calibrated = 0;
-      let synthesizedSuggestions = 0;
-      let attachedProofs = 0;
-
-      shard.findings.forEach((f, localIdx) => {
-        const globalIdx = shard.findingIndices[localIdx];
-        if (globalIdx === undefined) return;
-        const v = result.verdicts.get(globalIdx);
-        if (
-          v?.duplicateOf !== undefined &&
-          opts.confirmedFindings?.[v.duplicateOf]?.path === f.path
-        ) {
-          duplicateOfByIdx.set(globalIdx, v.duplicateOf);
-        }
-        if (v?.real === false) {
-          rejectedIds.add(globalIdx);
-          req.logger.info("Verification rejected a finding", {
-            path: f.path,
-            line: f.line,
-            reason: v.reason,
-          });
-          return;
-        }
-        let updated: Finding = f;
-        if (v?.real === true) {
-          confirmedIds.add(globalIdx);
-          if (effectiveShardModel !== undefined) {
-            updated = { ...updated, verifiedBy: effectiveShardModel };
-          }
-        }
-        const nextSeverity = calibrateSeverity(f.severity, v?.severity);
-        if (nextSeverity !== f.severity) {
-          calibrated++;
-          req.logger.info("Verification calibrated finding severity", {
-            path: f.path,
-            line: f.line,
-            from: f.severity,
-            to: nextSeverity,
-            reason: v?.reason,
-          });
-          updated = { ...updated, severity: nextSeverity };
-        }
-        if (verifyAgentic && hasShell && v?.proof !== undefined) {
-          attachedProofs++;
-          updated = { ...updated, proof: v.proof };
-        }
-        if (updated.suggestion === undefined && v?.suggestion !== undefined) {
-          const { startLine: _priorStartLine, ...withoutStartLine } = updated;
-          const candidate: Finding = {
-            ...withoutStartLine,
-            ...(v.startLine !== undefined ? { startLine: v.startLine } : {}),
-            suggestion: v.suggestion,
-          };
-          const revalidated = validateFindings([candidate], files, {
-            workdir: hasCheckout ? req.workdir : undefined,
-            logger: req.logger,
-          }).inline[0];
-          if (
-            revalidated &&
-            revalidated.line === updated.line &&
-            revalidated.suggestion !== undefined
-          ) {
-            synthesizedSuggestions++;
-            updated = revalidated;
-          } else {
-            req.logger.debug(
-              "Dropped invalid verifier-synthesized suggestion",
-              {
-                path: updated.path,
-                line: updated.line,
-                startLine: v.startLine,
-              },
-            );
-          }
-        }
-        keptFindings.set(globalIdx, updated);
-      });
-
-      const keptConcerns = new Map<number, Concern>();
-      let calibratedConcerns = false;
-      shard.concerns.forEach((c, localIdx) => {
-        const globalIdx = shard.concernIndices[localIdx];
-        const globalVerdictId = concernGlobalIds[localIdx];
-        if (globalIdx === undefined || globalVerdictId === undefined) return;
-        const v = result.verdicts.get(globalVerdictId);
-        if (v?.real === false) {
-          req.logger.info("Verification rejected a concern", {
-            title: c.title,
-            reason: v.reason,
-          });
-          return;
-        }
-        const nextSeverity = calibrateSeverity(c.severity, v?.severity);
-        if (nextSeverity !== c.severity) {
-          calibrated++;
-          calibratedConcerns = true;
-          req.logger.info("Verification calibrated concern severity", {
-            title: c.title,
-            from: c.severity,
-            to: nextSeverity,
-            reason: v?.reason,
-          });
-          keptConcerns.set(globalIdx, { ...c, severity: nextSeverity });
-        } else {
-          keptConcerns.set(globalIdx, c);
-        }
-      });
-
-      return {
-        status: "passed",
-        keptFindings,
-        confirmedIds,
-        rejectedIds,
-        duplicateOfByIdx,
-        keptConcerns,
-        calibrated,
-        calibratedConcerns,
-        synthesizedSuggestions,
-        attachedProofs,
-        ...(effectiveShardModel !== undefined
-          ? { resolvedModel: effectiveShardModel }
-          : {}),
-      };
-    } catch (err) {
-      req.logger.warn("Verification pass failed; keeping shard findings", {
-        error: err instanceof Error ? err.message : String(err),
-        agentic: verifyAgentic,
+    const first = await runShardAttempt(0);
+    if (
+      first.outcome.status !== "passed" &&
+      first.retryable &&
+      !req.signal?.aborted
+    ) {
+      req.logger.warn("Retrying failed verify shard once", {
+        status: first.outcome.status,
         ...(sharded ? { shardIdx: shard.shardIdx } : {}),
       });
-      return keepAllInShard(shard, "failed", shardResolvedModel);
+      const second = await runShardAttempt(1);
+      return second.outcome;
     }
+    return first.outcome;
   };
 
   const outcomes = await mapWithConcurrency(

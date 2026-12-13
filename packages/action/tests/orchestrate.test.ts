@@ -399,7 +399,7 @@ describe("runReviews cross-reviewer dedupe", () => {
           "svc/billing.ts",
           42,
           "blocker",
-          "concurrent index build will fail on existing duplicates",
+          "concurrent unique index build will fail on existing duplicate rows",
         ),
       ],
       tests: [
@@ -407,7 +407,7 @@ describe("runReviews cross-reviewer dedupe", () => {
           "svc/billing.ts",
           43,
           "warning",
-          "the unique index will error if rows already exist",
+          "the unique index build will fail if duplicate rows already exist",
         ),
       ],
     };
@@ -716,7 +716,7 @@ describe("runReviews streamingPublication mode", () => {
           "svc/billing.ts",
           42,
           "blocker",
-          "concurrent index build will fail on existing duplicates",
+          "concurrent unique index build will fail on existing duplicate rows",
         ),
       ],
       tests: [
@@ -724,7 +724,7 @@ describe("runReviews streamingPublication mode", () => {
           "svc/billing.ts",
           43,
           "warning",
-          "the unique index will error if rows already exist",
+          "the unique index build will fail if duplicate rows already exist",
         ),
       ],
     };
@@ -853,7 +853,7 @@ describe("runReviews streamingPublication mode", () => {
           "svc/billing.ts",
           42,
           "blocker",
-          "concurrent index build will fail on existing duplicates",
+          "concurrent unique index build will fail on existing duplicate rows",
         ),
       ],
       tests: [
@@ -861,7 +861,7 @@ describe("runReviews streamingPublication mode", () => {
           "svc/billing.ts",
           43,
           "warning",
-          "the unique index will error if rows already exist",
+          "the unique index build will fail if duplicate rows already exist",
         ),
       ],
     };

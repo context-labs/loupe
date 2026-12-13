@@ -87,6 +87,33 @@ describe("withRateLimitRetry", () => {
     );
     expect(spy).toHaveBeenCalledTimes(1);
   });
+
+  it("aborts immediately during backoff sleep when AbortSignal aborts", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const started = Date.now();
+    const pending = withRateLimitRetry(
+      () => {
+        calls++;
+        setTimeout(() => controller.abort(new Error("cancelled")), 10);
+        return Promise.reject(new HarnessError("429 rate limit", "rate-limit"));
+      },
+      { retries: 2, baseMs: 60_000, signal: controller.signal },
+    );
+    await expect(pending).rejects.toThrow(/cancelled|Aborted/);
+    expect(calls).toBe(1);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("rejects immediately without calling fn when AbortSignal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("already aborted"));
+    const spy = vi.fn(() => Promise.resolve("ok"));
+    await expect(
+      withRateLimitRetry(spy, { signal: controller.signal }),
+    ).rejects.toThrow(/already aborted|Aborted/);
+    expect(spy).toHaveBeenCalledTimes(0);
+  });
 });
 
 describe("makeOctokit throttling + retry", () => {

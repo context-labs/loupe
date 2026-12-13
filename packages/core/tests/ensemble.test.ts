@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   bodySimilarity,
   dedupeFindings,
+  dedupeNotes,
   findingsAgree,
+  findingsDedupeMatch,
   formatModelDisplay,
   formatModelList,
   majority,
@@ -11,6 +13,7 @@ import {
   mergeEnsemble,
   modelFamily,
   normalizeModelId,
+  NOTE_SIMILARITY_THRESHOLD,
   planStreamingDedup,
   resolveEnsembleVoterIds,
   splitModelVoterSuffix,
@@ -814,5 +817,127 @@ describe("planStreamingDedup consensus and provenance merging", () => {
     ]);
     expect(threeOfFour?.agreedModels).toHaveLength(3);
     expect(threeOfFour?.verifiedMinority).toBeUndefined();
+  });
+
+  it("does not merge distinct bugs (duplicate payment charge vs database connection leak) 2 lines apart into 2/2 consensus", () => {
+    const duplicateCharge: Finding = {
+      path: "src/checkout.ts",
+      line: 42,
+      severity: "blocker",
+      title: "Duplicate payment charge on retry",
+      body: "Calling the payment gateway without an idempotency key causes a duplicate charge when the request times out and retries.",
+    };
+    const connectionLeak: Finding = {
+      path: "src/checkout.ts",
+      line: 44,
+      severity: "blocker",
+      title: "Database connection leak on timeout",
+      body: "The database connection borrowed from the pool is never released when the request times out, causing a connection leak.",
+    };
+
+    const sim = bodySimilarity(duplicateCharge.body, connectionLeak.body);
+    expect(sim).toBeGreaterThan(0.18);
+    expect(sim).toBeLessThan(0.35);
+
+    expect(findingsAgree(duplicateCharge, connectionLeak)).toBe(false);
+    expect(findingsDedupeMatch(duplicateCharge, connectionLeak)).toBe(false);
+
+    const merged = mergeEnsemble([
+      { model: "openai/gpt-5.4", findings: [duplicateCharge] },
+      { model: "anthropic/claude-opus-4-6", findings: [connectionLeak] },
+    ]);
+    expect(merged.confirmed).toEqual([]);
+    expect(merged.uncertain).toHaveLength(2);
+    expect(merged.uncertain.map((f) => f.title)).toEqual([
+      "Duplicate payment charge on retry",
+      "Database connection leak on timeout",
+    ]);
+  });
+
+  it("does not dedupe unrelated adjacent-line cache-key defects (tenant leak vs unbounded memory growth)", () => {
+    const tenantLeak: Finding = {
+      path: "src/cache.ts",
+      line: 10,
+      severity: "blocker",
+      body: "Cache key ignores tenant id, exposing another customer records",
+    };
+    const memoryGrowth: Finding = {
+      path: "src/cache.ts",
+      line: 11,
+      severity: "warning",
+      body: "Cache key grows without bound when tenant ids change, causing memory exhaustion",
+    };
+
+    const sim = bodySimilarity(tenantLeak.body, memoryGrowth.body);
+    expect(sim).toBeGreaterThan(0.15);
+    expect(sim).toBeLessThan(0.25);
+
+    expect(findingsAgree(tenantLeak, memoryGrowth)).toBe(false);
+    expect(findingsDedupeMatch(tenantLeak, memoryGrowth)).toBe(false);
+  });
+
+  it("does not merge distinct findings whose short titles share two generic tokens below the title threshold", () => {
+    const authBypass: Finding = {
+      path: "src/session.ts",
+      line: 20,
+      severity: "blocker",
+      title: "Incorrect session expiration",
+      body: "Expired sessions remain valid because the expiry timestamp is never checked.",
+    };
+    const uxWarning: Finding = {
+      path: "src/session.ts",
+      line: 21,
+      severity: "warning",
+      title: "Session expiration warning",
+      body: "Users receive no warning before their active session expires.",
+    };
+
+    expect(findingsAgree(authBypass, uxWarning)).toBe(false);
+    expect(findingsDedupeMatch(authBypass, uxWarning)).toBe(false);
+  });
+
+  it("still merges reordered SQL-injection paraphrases into ensemble consensus", () => {
+    const a: Finding = {
+      path: "src/query.ts",
+      line: 15,
+      severity: "blocker",
+      body: "Possible SQL injection via string concatenation; input is not escaped before query execution",
+    };
+    const b: Finding = {
+      path: "src/query.ts",
+      line: 16,
+      severity: "blocker",
+      body: "Injection vulnerability: query built by concatenating unescaped user input",
+    };
+
+    const sim = bodySimilarity(a.body, b.body);
+    expect(sim).toBeGreaterThan(0.28);
+    expect(sim).toBeLessThan(0.35);
+
+    expect(findingsAgree(a, b)).toBe(true);
+    const merged = mergeEnsemble([
+      { model: "openai/gpt-5.4", findings: [a] },
+      { model: "anthropic/claude-opus-4-6", findings: [b] },
+    ]);
+    expect(merged.confirmed).toHaveLength(1);
+    expect(merged.uncertain).toEqual([]);
+  });
+
+  it("preserves off-diff note deduplication for paraphrased retry-limit notes using NOTE_SIMILARITY_THRESHOLD", () => {
+    const noteA = {
+      path: "src/retry.ts",
+      severity: "warning" as const,
+      body: "Retry limit is capped at 3 attempts, which may drop transient errors under spike load.",
+    };
+    const noteB = {
+      path: "src/retry.ts",
+      severity: "warning" as const,
+      body: "Capping retry attempts at 3 can still fail during brief upstream throttling spikes.",
+    };
+
+    const sim = bodySimilarity(noteA.body, noteB.body);
+    expect(sim).toBeGreaterThanOrEqual(NOTE_SIMILARITY_THRESHOLD);
+    expect(sim).toBeLessThan(0.25);
+    expect(dedupeNotes([[noteA], [noteB]])).toHaveLength(1);
   });
 });
