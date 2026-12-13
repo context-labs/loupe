@@ -208,7 +208,9 @@ command is killed and the review proceeds without type-check context.
 
 When `@loupe fix` runs in the chat workflow with `verify-command` set and at
 least one edited file matches `verify-command-globs`, the command also gates
-committing and pushing the fix (fixes that touch no matching file skip it): on failure, loupe runs one
+committing and pushing the fix (fixes that touch no matching file skip it, as
+do fixes whose target findings all come from reviewers with
+`verifyCommand: false`): on failure, loupe runs one
 automatic repair pass and re-checks `verify-command`; if verification still
 fails, loupe rolls the checkout back cleanly without committing or pushing,
 posts the verification output plus a collapsible diff patch, and exits nonzero.

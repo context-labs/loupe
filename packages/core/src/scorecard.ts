@@ -457,8 +457,10 @@ function analyzeThreadLifecycle(
     }
     if (!isHumanReply(reply)) continue;
     if (isHumanPushback(text)) {
-      pushbacks.push({ author: reply.author, text });
-      if (signal !== "loupe-dismissed") signal = "pushback";
+      if (signal !== "loupe-fixed") {
+        pushbacks.push({ author: reply.author, text });
+        if (signal !== "loupe-dismissed") signal = "pushback";
+      }
       continue;
     }
     if (

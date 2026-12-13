@@ -2371,6 +2371,20 @@ describe("verified Loupe lifecycle replies in scorecard outcomes", () => {
     expect(precedentsFor(fixedLater)).toContain(NO_RATIONALE);
   });
 
+  it("keeps authenticated verified-fix outcome when a human replies with pushback afterward", () => {
+    const fixedThenPushback = {
+      ...base,
+      isResolved: true,
+      resolvedBy: "github-actions[bot]",
+      replies: [
+        loupe(VERIFIED_FIXED_BODY),
+        human("alice", "false positive, by design"),
+      ],
+    };
+    expect(classifyFindingOutcome(fixedThenPushback)).toBe("fixed");
+    expect(precedentsFor(fixedThenPushback.replies)).toContain(NO_RATIONALE);
+  });
+
   it("does not count an unattributed resolvedBy: null resolution without a Loupe confirmation as a human dismissal", () => {
     expect(
       classifyFindingOutcome({
