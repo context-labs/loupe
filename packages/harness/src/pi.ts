@@ -114,6 +114,9 @@ const DEFAULT_MAX_TURN_RETRIES = 3;
 const DEFAULT_MAX_TOTAL_RETRIES = 6;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
+const RETRY_AFTER_CAP_MS = 60_000;
+const MAX_PARSED_RETRY_AFTER_MS = 24 * 60 * 60 * 1_000;
+const MIN_RETRY_ATTEMPT_WINDOW_MS = 5_000;
 
 const DEFAULT_CUSTOM_MAX_TOKENS = 32_768;
 
@@ -156,7 +159,7 @@ export type PiHarnessOptions = {
   readonly maxTurnRetries?: number;
   /** Total transient retry cap across the entire run. Defaults to 6. */
   readonly maxTotalRetries?: number;
-  /** Initial backoff delay in ms for transient retries. Defaults to 1000. */
+  /** Initial backoff in ms. Defaults to 1000. Zero waits only for provider Retry-After hints. */
   readonly retryBaseDelayMs?: number;
   /** Cap on per-attempt backoff delay in ms. Defaults to 15000. */
   readonly retryMaxDelayMs?: number;
@@ -1307,19 +1310,69 @@ export function isRetryableTurnError(message: AssistantMessage): boolean {
   return TRANSIENT_TURN_ERROR_RE.test(errText);
 }
 
-function computeRetryDelayMs(
+function boundRetryAfterMs(delayMs: number): number | undefined {
+  return Number.isFinite(delayMs)
+    ? Math.min(MAX_PARSED_RETRY_AFTER_MS, Math.max(0, delayMs))
+    : undefined;
+}
+
+export function parseRetryAfterMs(
+  errorText: string,
+  nowMs = Date.now(),
+): number | undefined {
+  const date =
+    /\bretry[-_]after["']?\s*:\s*["']?((?:[a-z]{3},\s+)?\d{1,2}\s+[a-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)\b/i.exec(
+      errorText,
+    )?.[1];
+  if (date !== undefined) {
+    return boundRetryAfterMs(Date.parse(date) - nowMs);
+  }
+  const header =
+    /\bretry[-_]after(?<ms>[-_]ms)?["']?\s*[:=]\s*["']?(?<amount>\d+(?:\.\d+)?)(?![\w-]|\.[\w.]|[ \t]+[a-z]{3,9}[ \t]+\d{4}\b)/i.exec(
+      errorText,
+    )?.groups;
+  if (header) {
+    return boundRetryAfterMs(
+      Number(header["amount"]) * (header["ms"] ? 1 : 1_000),
+    );
+  }
+  const relative =
+    /\b(?:retry\s+(?:after|in)|try\s+again\s+in)\s+(?:(?<minutes>\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?:\s*(?<seconds>\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?|(?<amount>\d+(?:\.\d+)?)\s*(?<unit>ms|milliseconds?|s|seconds?))\b/i.exec(
+      errorText,
+    )?.groups;
+  if (!relative) return undefined;
+  if (relative["minutes"] !== undefined) {
+    return boundRetryAfterMs(
+      Number(relative["minutes"]) * 60_000 +
+        Number(relative["seconds"] ?? 0) * 1_000,
+    );
+  }
+  return boundRetryAfterMs(
+    Number(relative["amount"]) *
+      (relative["unit"]?.toLowerCase().startsWith("m") ? 1 : 1_000),
+  );
+}
+
+export function computeRetryDelayMs(
   baseDelayMs: number,
   maxDelayMs: number,
   attempt: number,
+  retryAfterMs?: number,
 ): number {
-  if (baseDelayMs <= 0 || maxDelayMs <= 0) return 0;
   const rawDelayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
-  if (rawDelayMs <= 0) return 0;
-  const jitterFactor = 0.8 + Math.random() * 0.4;
-  return Math.min(
-    maxDelayMs,
-    Math.max(1, Math.round(rawDelayMs * jitterFactor)),
-  );
+  const backoffMs =
+    rawDelayMs > 0
+      ? Math.min(
+          maxDelayMs,
+          Math.max(1, Math.round(rawDelayMs * (0.8 + Math.random() * 0.4))),
+        )
+      : 0;
+  return retryAfterMs !== undefined && retryAfterMs > 0
+    ? Math.min(
+        Math.max(maxDelayMs, RETRY_AFTER_CAP_MS),
+        Math.max(backoffMs, retryAfterMs),
+      )
+    : backoffMs;
 }
 
 function isFallbackEligibleError(message: AssistantMessage): boolean {
@@ -1590,6 +1643,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const wallTimeoutMs =
         options?.timeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_TIMEOUT_MS", DEFAULT_WALL_TIMEOUT_MS);
+      const minRetryAttemptWindowMs =
+        wallTimeoutMs >= 2 * MIN_RETRY_ATTEMPT_WINDOW_MS
+          ? MIN_RETRY_ATTEMPT_WINDOW_MS
+          : 0;
       const idleTimeoutMs =
         options?.idleTimeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS);
@@ -1681,7 +1738,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let finalAssistant: AssistantMessage | undefined;
       let timeoutError: HarnessError | undefined;
       let errorEmitted = false;
-      let resetIdleTimer = (): void => {};
+      let resetIdleTimer: (retryDelayMs?: number) => void = () => {};
 
       const recordFailedAttemptUsage = (failed: AssistantMessage): void => {
         const usageEvent = buildUsageEvent(failed, 0);
@@ -1894,17 +1951,22 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             }
 
             const transient = isRetryableTurnError(attemptError);
-            if (
+            const delayMs =
               transient &&
               turnRetriesForModel < maxTurnRetries &&
               totalRetriesUsed < maxTotalRetries
+                ? computeRetryDelayMs(
+                    retryBaseDelayMs,
+                    retryMaxDelayMs,
+                    turnRetriesForModel,
+                    parseRetryAfterMs(attemptErrorText),
+                  )
+                : undefined;
+            if (
+              delayMs !== undefined &&
+              wallDeadlineMs - Date.now() > delayMs + minRetryAttemptWindowMs
             ) {
               recordFailedAttemptUsage(attemptError);
-              const delayMs = computeRetryDelayMs(
-                retryBaseDelayMs,
-                retryMaxDelayMs,
-                turnRetriesForModel,
-              );
               turnRetriesForModel += 1;
               totalRetriesUsed += 1;
               log.warn("retrying transient pi turn error", {
@@ -1915,7 +1977,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 delayMs,
                 error: scrub(attemptError.errorMessage),
               });
-              resetIdleTimer();
+              resetIdleTimer(delayMs);
               const slept = await sleepAbortable(delayMs, combinedSignal);
               if (!slept) {
                 const aborted = makeSyntheticErrorMessage(
@@ -1931,6 +1993,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 outerStream.end(aborted);
                 return;
               }
+              resetIdleTimer();
               continue;
             }
 
@@ -2324,7 +2387,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         triggerTimeoutReject?.(err);
       };
 
-      resetIdleTimer = (): void => {
+      resetIdleTimer = (retryDelayMs = 0): void => {
         if (timeoutError) return;
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
@@ -2334,7 +2397,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               "timeout",
             ),
           );
-        }, idleTimeoutMs);
+        }, idleTimeoutMs + retryDelayMs);
         idleTimer.unref?.();
       };
 
@@ -2349,6 +2412,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       // Keep wallTimer referenced so a stalled provider stream without other
       // open handles cannot exit the process early with code 0; clearTimers()
       // releases it in finally.
+      const wallDeadlineMs = Date.now() + wallTimeoutMs;
       wallTimer = setTimeout(() => {
         abortWithTimeout(
           new HarnessError(`pi timed out after ${wallTimeoutMs}ms`, "timeout"),

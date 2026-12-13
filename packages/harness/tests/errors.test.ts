@@ -40,6 +40,48 @@ describe("classifyHarnessError", () => {
     expect(
       classifyHarnessError("HTTP 503 unavailable (request id: req-429-abc)"),
     ).toBe("unknown");
+    expect(classifyHarnessError("request id: req-504-abc")).toBe("unknown");
+  });
+
+  it.each([
+    "Client.Timeout exceeded while awaiting headers",
+    "context deadline exceeded",
+    "deadline exceeded",
+    "exceeded while awaiting headers",
+    "connect ETIMEDOUT",
+    "run timed out after 15m0s",
+    "upstream request may time out",
+    "Gateway Timeout",
+    "socket timeout",
+    "HTTP 504",
+    "HTTP/2 504",
+    "status code: 504",
+    "504 Gateway Error",
+  ])("classifies %s as a timeout", (message) => {
+    expect(classifyHarnessError(message)).toBe("timeout");
+  });
+
+  it.each([
+    "index.js:504:17",
+    "main.go:504 +0x1f",
+    "error at main.go:504 +0x1f",
+    "read 504 bytes then EOF",
+    "error: read 504 bytes then EOF",
+    "10:00:01.504 fatal",
+    "usage: whip run [-timeout dur]",
+  ])("ignores incidental timeout evidence in %s", (message) => {
+    expect(classifyHarnessError(message)).toBe("unknown");
+  });
+
+  it("gives quota and rate limits precedence over timeout evidence", () => {
+    expect(classifyHarnessError("provider failure", 504)).toBe("timeout");
+    expect(classifyHarnessError("billing timeout", 504)).toBe("quota");
+    expect(
+      classifyHarnessError("rate limit exceeded during timeout window", 504),
+    ).toBe("rate-limit");
+    expect(
+      classifyHarnessError("Quota per minute exceeded; deadline exceeded"),
+    ).toBe("rate-limit");
   });
 });
 

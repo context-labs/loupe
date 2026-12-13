@@ -54,6 +54,10 @@ const TRANSIENT_RATE_WINDOW_RE =
 const QUOTA_TEXT_RE = /\b(?:quota|quota_exceeded)\b/;
 const RATE_LIMIT_RE =
   /(?<![a-z0-9_-])429(?![a-z0-9_-])|\b(?:rate limit|rate_limit_exceeded|too many requests)\b/;
+const TIMEOUT_RE =
+  /\b(?:timed?\s+out|deadline exceeded|etimedout|client\.timeout|exceeded while awaiting headers|(?:gateway|request|read|write|connect|connection|socket|idle|stream|http|response|execution|operation)\s+timeout)\b/;
+const HTTP_GATEWAY_TIMEOUT_RE =
+  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error|gateway)\b[^0-9.\n]{0,16}504\b(?![:.]\d|[ \t]+bytes?\b)|\b504\s+gateway\b/;
 
 export function classifyHarnessError(
   message: string,
@@ -76,6 +80,13 @@ export function classifyHarnessError(
   }
   if (RATE_LIMIT_RE.test(text)) {
     return "rate-limit";
+  }
+  if (
+    status === 504 ||
+    TIMEOUT_RE.test(text) ||
+    HTTP_GATEWAY_TIMEOUT_RE.test(text)
+  ) {
+    return "timeout";
   }
   return "unknown";
 }

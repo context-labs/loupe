@@ -50,6 +50,16 @@ flowchart LR
 | `reasoning` | harness default | Native effort setting on the harness plus one sentence in the prompt |
 | `LOUPE_HARNESS_TIMEOUT_MS` | 15m (`900000`) | Hard wall-clock cap on a single harness run (CLI subprocess or in-process `pi`) |
 | `LOUPE_HARNESS_IDLE_TIMEOUT_MS` | 5m (`300000`) | Continuous-silence cap on `whip` streaming and in-process `pi`: for `whip`, reset by any stdout/stderr output, paused while any `subagent` call is active, and re-armed after the last `subagent` finishes; for `pi`, reset by any agent event |
+| `LOUPE_WHIP_MAX_TURN_THINKING_CHARS` | `120000` | Maximum reasoning characters between nonempty reply text or tool events |
+| `LOUPE_WHIP_MAX_TURN_THINKING_MS` | 3m (`180000`) | Time from the first reasoning event until reply text, tool activity, or completion. The timer stays off while a subagent is active. |
+
+Both whip reasoning limits accept positive integers and classify breaches as
+timeouts. On every whip subprocess close, Loupe logs `whip session summary` with
+duration, reasoning characters, reply characters, and tool calls. When the binary
+emits usage, Loupe includes reported token, cache, and cost metrics in the log and
+`diagnostics.usage`. A final usage payload serves as a fallback when there are no
+standalone usage reports. Pi honors provider `Retry-After` hints when enough
+session time remains for another attempt.
 
 Hitting the wall-clock timeout or the idle timeout is an error from the harness, which triggers the headless retry. Hitting `maxTurns` is also a harness error for CLI harnesses (`whip`, `claude`, `codex`) and for `pi` when `maxTurns` is `1`. For `pi` with `maxTurns >= 2`, reaching `maxTurns - 1` while still issuing tool calls enters a two-stage wrap-up: Stage 1 keeps `tools`, thinking level (unless `wrapUpReasoning` is set), and `toolChoice` unchanged so provider KV prompt caches stay warm, prompts the model to synthesize its answer from what it already inspected, blocks any tool call via `beforeToolCall`, and preserves a complete JSON object answer even if a stray tool call appears alongside it; if Stage 1 emits tool calls without a complete JSON object (and not `error`/`aborted`/`length`), `pi` retries at most once in Stage 2 with `toolChoice: "none"`, and throws a `maxTurns` error (triggering the headless retry) if synthesis still returns empty text, fails, or emits tool calls without a complete JSON object.
 
