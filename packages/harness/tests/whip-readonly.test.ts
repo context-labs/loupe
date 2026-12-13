@@ -914,13 +914,18 @@ process.stdin.on("end", () => {
       "utf8",
     );
 
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${binDir}:${process.env["PATH"] ?? ""}`,
+      LOUPE_WHIP_MAX_TURN_THINKING_CHARS: "500",
+    };
+    delete childEnv["CI"];
+    delete childEnv["GITHUB_ACTIONS"];
+    delete childEnv["LOUPE_PINNED_WHIP_ONLY"];
+
     const res = spawnSync("bun", [script], {
       cwd: repo,
-      env: {
-        ...process.env,
-        PATH: `${binDir}:${process.env["PATH"] ?? ""}`,
-        LOUPE_WHIP_MAX_TURN_THINKING_CHARS: "500",
-      },
+      env: childEnv,
       encoding: "utf8",
       timeout: 15_000,
     });
