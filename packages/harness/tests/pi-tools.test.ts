@@ -19,8 +19,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
+  createGitTrackedLookup,
   createPiScanCache,
   createPiTools,
+  isSensitivePath,
   type CreatePiToolsOptions,
   type PiToolMetrics,
 } from "../src/pi-tools";
@@ -2458,5 +2460,1103 @@ describe("grep_files native directory-mode rg", () => {
     expect(textOf(rootFind)).not.toContain(".git/config");
     expect(textOf(rootFind)).toContain(".github/workflows/ci.yml");
     expect(textOf(rootFind)).toContain(".gitignore");
+  });
+});
+
+describe("sensitive-path and gitignore hardening", () => {
+  it("classifies credential/key/.git paths as sensitive while allowing safe env templates and source files", () => {
+    for (const blocked of [
+      ".env",
+      "apps/web/.env",
+      ".env.local",
+      ".env.production",
+      ".env.example.local",
+      ".envrc",
+      ".ENV",
+      "certs/server.pem",
+      "tls/private.key",
+      "keystore/app.p12",
+      "keystore/app.pfx",
+      ".npmrc",
+      "packages/app/.npmrc",
+      ".netrc",
+      ".pypirc",
+      ".git/config",
+      "sub/.git/HEAD",
+      ".ssh/id_rsa",
+      "keys/id_ed25519",
+      ".aws/credentials",
+      ".aws/config",
+      ".kube/config",
+      ".docker/config.json",
+      ".config/gh/hosts.yml",
+      ".config/gcloud/credentials.db",
+    ]) {
+      expect(isSensitivePath(blocked), `expected blocked: ${blocked}`).toBe(
+        true,
+      );
+    }
+
+    for (const allowed of [
+      ".env.example",
+      "apps/web/.env.sample",
+      ".env.template",
+      ".env.local.example",
+      ".gitignore",
+      "src/app.ts",
+      "src/env.ts",
+      "src/key-manager.ts",
+    ]) {
+      expect(isSensitivePath(allowed), `expected allowed: ${allowed}`).toBe(
+        false,
+      );
+    }
+  });
+
+  it("blocks reading, searching, listing, and editing sensitive paths across rg and JS fallback while allowing .env.example and source files", async () => {
+    const workdir = makeTempDir("loupe-pi-sensitive-");
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    mkdirSync(join(workdir, "certs"), { recursive: true });
+    mkdirSync(join(workdir, ".aws"), { recursive: true });
+    mkdirSync(join(workdir, ".ssh"), { recursive: true });
+
+    const needle = "SENSITIVE_HARDENING_MARKER";
+    writeFileSync(
+      join(workdir, "src", "app.ts"),
+      `export const ok = "${needle}";\n`,
+    );
+    writeFileSync(join(workdir, ".env.example"), `API_KEY=${needle}\n`);
+    writeFileSync(join(workdir, ".env"), `API_KEY=${needle}\n`);
+    writeFileSync(join(workdir, ".env.local"), `LOCAL_KEY=${needle}\n`);
+    writeFileSync(
+      join(workdir, ".npmrc"),
+      `//registry.npmjs.org/:_authToken=${needle}\n`,
+    );
+    writeFileSync(join(workdir, "certs", "server.pem"), `${needle}\n`);
+    writeFileSync(join(workdir, "certs", "private.key"), `${needle}\n`);
+    writeFileSync(
+      join(workdir, ".aws", "credentials"),
+      `aws_secret=${needle}\n`,
+    );
+    writeFileSync(join(workdir, ".ssh", "id_rsa"), `${needle}\n`);
+    symlinkSync(join(workdir, ".env"), join(workdir, "src", "env-link.txt"));
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(workdir, { readOnly: false, rgBinary });
+      const read = getTool(tools, "read_file");
+      const readBatch = getTool(tools, "read_files");
+      const grep = getTool(tools, "grep_files");
+      const find = getTool(tools, "find_files");
+      const write = getTool(tools, "write_file");
+      const edit = getTool(tools, "edit_file");
+
+      // Direct read_file refuses sensitive paths and symlinks to them.
+      for (const target of [
+        ".env",
+        ".env.local",
+        ".npmrc",
+        "certs/server.pem",
+        "certs/private.key",
+        ".aws/credentials",
+        ".ssh/id_rsa",
+        "src/env-link.txt",
+        ".env.does-not-exist",
+      ]) {
+        const res = await read.execute(`r-${label}-${target}`, {
+          path: target,
+        });
+        expect(res.isError, `${label} read_file(${target})`).toBe(true);
+        expect(textOf(res)).toMatch(/Refusing to read sensitive path/i);
+      }
+
+      // Safe files remain readable.
+      const okSource = await read.execute(`r-ok-${label}`, {
+        path: "src/app.ts",
+      });
+      expect(okSource.isError).toBeFalsy();
+      expect(textOf(okSource)).toContain(needle);
+
+      const okExample = await read.execute(`r-ex-${label}`, {
+        path: ".env.example",
+      });
+      expect(okExample.isError).toBeFalsy();
+      expect(textOf(okExample)).toContain(needle);
+
+      // read_files blocks sensitive slice while returning allowed sibling.
+      const batchRes = await readBatch.execute(`rb-${label}`, {
+        files: [{ path: ".env" }, { path: "src/app.ts" }],
+      });
+      expect(batchRes.isError).toBeFalsy();
+      const batchText = textOf(batchRes);
+      expect(batchText).toMatch(/Refusing to read sensitive path/i);
+      expect(batchText).toContain("src/app.ts");
+
+      // Direct grep_files and find_files on sensitive targets refuse.
+      const directGrep = await grep.execute(`dg-${label}`, {
+        path: ".env",
+        pattern: needle,
+      });
+      expect(directGrep.isError).toBe(true);
+      expect(textOf(directGrep)).toMatch(/Refusing to search sensitive path/i);
+
+      const directFind = await find.execute(`df-${label}`, {
+        path: "certs/server.pem",
+      });
+      expect(directFind.isError).toBe(true);
+      expect(textOf(directFind)).toMatch(/Refusing to list sensitive path/i);
+
+      // Whole-repo grep_files excludes all sensitive files and symlinks to them.
+      const repoGrep = await grep.execute(`rg-${label}`, { pattern: needle });
+      expect(repoGrep.isError).toBeFalsy();
+      const repoGrepText = textOf(repoGrep);
+      expect(repoGrepText).toContain("src/app.ts:1:");
+      expect(repoGrepText).toContain(".env.example:1:");
+      for (const hidden of [
+        ".env:",
+        ".env.local",
+        ".npmrc",
+        "server.pem",
+        "private.key",
+        ".aws/credentials",
+        ".ssh/id_rsa",
+        "env-link.txt",
+      ]) {
+        expect(repoGrepText, `${label} grep leaked ${hidden}`).not.toContain(
+          hidden,
+        );
+      }
+
+      // Whole-repo find_files (and explicit positive glob like "*.pem" / ".env*")
+      // excludes sensitive files while keeping .env.example and src/app.ts.
+      const repoFind = await find.execute(`rf-${label}`, {});
+      expect(repoFind.isError).toBeFalsy();
+      const listed = textOf(repoFind).split("\n");
+      expect(listed).toContain("src/app.ts");
+      expect(listed).toContain(".env.example");
+      expect(listed).not.toContain(".env");
+      expect(listed).not.toContain(".env.local");
+      expect(listed).not.toContain(".npmrc");
+      expect(listed).not.toContain("certs/server.pem");
+      expect(listed).not.toContain("certs/private.key");
+      expect(listed).not.toContain(".aws/credentials");
+      expect(listed).not.toContain(".ssh/id_rsa");
+
+      const pemFind = await find.execute(`rf-pem-${label}`, {
+        pattern: "**/*.pem",
+      });
+      expect(pemFind.isError).toBeFalsy();
+      expect(textOf(pemFind)).toBe("No files found.");
+
+      const envFind = await find.execute(`rf-env-${label}`, {
+        pattern: "**/.env*",
+      });
+      expect(envFind.isError).toBeFalsy();
+      expect(textOf(envFind).split("\n")).toEqual([".env.example"]);
+
+      // write_file / edit_file refuse sensitive paths too.
+      const writeEnv = await write.execute(`w-${label}`, {
+        path: ".env.local",
+        content: "X=1\n",
+      });
+      expect(writeEnv.isError).toBe(true);
+      expect(textOf(writeEnv)).toMatch(/Refusing to modify sensitive path/i);
+
+      const editNpmrc = await edit.execute(`e-${label}`, {
+        path: ".npmrc",
+        oldText: needle,
+        newText: "REPLACED",
+      });
+      expect(editNpmrc.isError).toBe(true);
+      expect(textOf(editNpmrc)).toMatch(/Refusing to modify sensitive path/i);
+    }
+  });
+
+  it("blocks gitignored files across read, grep, find, and git_inspect while allowing tracked files", async () => {
+    const repo = makeTempDir("loupe-pi-gitignore-hardening-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "ignored-dir"), { recursive: true });
+
+    const needle = "GITIGNORE_HARDENING_NEEDLE";
+    writeFileSync(
+      join(repo, ".gitignore"),
+      "ignored.log\nignored-dir/\n*.secret.txt\n",
+    );
+    writeFileSync(
+      join(repo, "src", "tracked.ts"),
+      `export const v = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "tracked.secret.txt"),
+      `force-tracked ${needle}\n`,
+    );
+    writeFileSync(join(repo, "ignored.log"), `untracked ${needle}\n`);
+    writeFileSync(
+      join(repo, "ignored-dir", "notes.txt"),
+      `dir-ignored ${needle}\n`,
+    );
+    writeFileSync(
+      join(repo, "untracked.secret.txt"),
+      `untracked-secret ${needle}\n`,
+    );
+    writeFileSync(join(repo, ".env"), `SECRET=${needle}\n`);
+    symlinkSync(
+      join(repo, "ignored.log"),
+      join(repo, "src", "link-to-ignored.txt"),
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", ".gitignore", "src/tracked.ts"], { cwd: repo });
+    spawnSync("git", ["add", "-f", "tracked.secret.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    // Also test .git/info/exclude.
+    writeFileSync(join(repo, ".git", "info", "exclude"), "local-only.txt\n");
+    writeFileSync(join(repo, "local-only.txt"), `excluded ${needle}\n`);
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(repo, { rgBinary });
+      const read = getTool(tools, "read_file");
+      const grep = getTool(tools, "grep_files");
+      const find = getTool(tools, "find_files");
+      const gitTool = getTool(tools, "git_inspect");
+
+      // Direct read_file blocks gitignored, dir-ignored, excluded, and symlinks to ignored.
+      for (const target of [
+        "ignored.log",
+        "ignored-dir/notes.txt",
+        "untracked.secret.txt",
+        "local-only.txt",
+        "src/link-to-ignored.txt",
+      ]) {
+        const res = await read.execute(`gi-r-${label}-${target}`, {
+          path: target,
+        });
+        expect(res.isError, `${label} read_file(${target})`).toBe(true);
+        expect(textOf(res)).toMatch(/Refusing to read gitignored file/i);
+      }
+
+      // .git/config is blocked as sensitive.
+      const readGitConfig = await read.execute(`gi-git-${label}`, {
+        path: ".git/config",
+      });
+      expect(readGitConfig.isError).toBe(true);
+      expect(textOf(readGitConfig)).toMatch(/Refusing to access \.git path/i);
+
+      // Normal tracked file and force-tracked file matching .gitignore remain readable.
+      const readTracked = await read.execute(`gi-ok-${label}`, {
+        path: "src/tracked.ts",
+      });
+      expect(readTracked.isError).toBeFalsy();
+
+      const readForceTracked = await read.execute(`gi-ft-${label}`, {
+        path: "tracked.secret.txt",
+      });
+      expect(readForceTracked.isError).toBeFalsy();
+      expect(textOf(readForceTracked)).toContain("force-tracked");
+
+      // Explicit target grep_files and find_files on gitignored files/dirs refuse.
+      const grepIgnoredFile = await grep.execute(`gi-gf-${label}`, {
+        path: "ignored.log",
+        pattern: needle,
+      });
+      expect(grepIgnoredFile.isError).toBe(true);
+      expect(textOf(grepIgnoredFile)).toMatch(/Refusing to search gitignored/i);
+
+      const grepIgnoredDir = await grep.execute(`gi-gd-${label}`, {
+        path: "ignored-dir",
+        pattern: needle,
+      });
+      expect(grepIgnoredDir.isError).toBe(true);
+      expect(textOf(grepIgnoredDir)).toMatch(/Refusing to search gitignored/i);
+
+      const findIgnoredDir = await find.execute(`gi-fd-${label}`, {
+        path: "ignored-dir",
+      });
+      expect(findIgnoredDir.isError).toBe(true);
+      expect(textOf(findIgnoredDir)).toMatch(/Refusing to list gitignored/i);
+
+      // Directory grep_files and find_files (including positive glob "*.log") omit ignored/excluded files.
+      const repoGrep = await grep.execute(`gi-all-g-${label}`, {
+        pattern: needle,
+      });
+      expect(repoGrep.isError).toBeFalsy();
+      const grepOut = textOf(repoGrep);
+      expect(grepOut).toContain("src/tracked.ts:1:");
+      for (const hidden of [
+        "ignored.log",
+        "ignored-dir/notes.txt",
+        "untracked.secret.txt",
+        "local-only.txt",
+        ".env",
+      ]) {
+        expect(grepOut, `${label} grep leaked ${hidden}`).not.toContain(hidden);
+      }
+
+      const findLogs = await find.execute(`gi-all-f-${label}`, {
+        pattern: "*.log",
+      });
+      expect(findLogs.isError).toBeFalsy();
+      expect(textOf(findLogs)).toBe("No files found.");
+
+      const findAll = await find.execute(`gi-all-f2-${label}`, {});
+      expect(findAll.isError).toBeFalsy();
+      const foundList = textOf(findAll).split("\n");
+      expect(foundList).toContain("src/tracked.ts");
+      expect(foundList).not.toContain("ignored.log");
+      expect(foundList).not.toContain("local-only.txt");
+      expect(foundList).not.toContain(".env");
+
+      // git_inspect refuses sensitive revision:path and path arguments.
+      const gitRevEnv = await gitTool.execute(`gi-git-rev-${label}`, {
+        subcommand: "show",
+        args: ["HEAD:.env"],
+      });
+      expect(gitRevEnv.isError).toBe(true);
+      expect(textOf(gitRevEnv)).toMatch(/Refusing to inspect sensitive path/i);
+
+      const gitPathEnv = await gitTool.execute(`gi-git-path-${label}`, {
+        subcommand: "log",
+        paths: [".env"],
+      });
+      expect(gitPathEnv.isError).toBe(true);
+      expect(textOf(gitPathEnv)).toMatch(/Refusing to inspect sensitive path/i);
+    }
+  });
+
+  it("blocks git_inspect pathspec magic, dot-segment sensitive paths, and glob expansion", async () => {
+    const repo = makeTempDir("loupe-pi-git-pathspec-");
+    mkdirSync(join(repo, ".aws"), { recursive: true });
+    writeFileSync(join(repo, ".env"), "TOP_SECRET=pathspec-magic-leak\n");
+    writeFileSync(join(repo, ".aws", "credentials"), "AWS_KEY=dot-segment\n");
+    writeFileSync(join(repo, "ok.txt"), "hello\n");
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", "-f", ".env", ".aws/credentials", "ok.txt"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    const tools = toolsFor(repo);
+    const gitTool = getTool(tools, "git_inspect");
+
+    // Pathspec magic in positional args must be rejected.
+    for (const arg of [":(top,literal).env", ":/.env", ":!.env", ":^.env"]) {
+      const res = await gitTool.execute(`ps-arg-${arg}`, {
+        subcommand: "show",
+        args: ["-p", arg],
+      });
+      expect(res.isError, `arg ${arg}`).toBe(true);
+      expect(textOf(res)).toMatch(/Disallowed git pathspec magic/i);
+      expect(textOf(res)).not.toContain("pathspec-magic-leak");
+    }
+
+    // Pathspec magic in `paths` must also be rejected.
+    const resMagicPath = await gitTool.execute("ps-paths-magic", {
+      subcommand: "show",
+      args: ["-p", "HEAD"],
+      paths: [":(top,literal).env"],
+    });
+    expect(resMagicPath.isError).toBe(true);
+    expect(textOf(resMagicPath)).toMatch(/Disallowed git pathspec magic/i);
+
+    // Dot-segment evasion in rev:path must be caught by isSensitivePath.
+    const resDotSeg = await gitTool.execute("ps-dot-seg", {
+      subcommand: "show",
+      args: ["HEAD:.aws/./credentials"],
+    });
+    expect(resDotSeg.isError).toBe(true);
+    expect(textOf(resDotSeg)).toMatch(/Refusing to inspect sensitive path/i);
+    expect(textOf(resDotSeg)).not.toContain("AWS_KEY");
+
+    // Wildcard pathspecs are treated literally (--literal-pathspecs) so `.e?v` cannot match `.env`.
+    const resGlob = await gitTool.execute("ps-glob", {
+      subcommand: "show",
+      args: ["-p", "HEAD"],
+      paths: [".e?v"],
+    });
+    expect(textOf(resGlob)).not.toContain("pathspec-magic-leak");
+  });
+
+  it("preserves force-tracked files in positive-glob find_files and .git/info/exclude searches", async () => {
+    const repo = makeTempDir("loupe-pi-tracked-positive-glob-");
+    writeFileSync(join(repo, ".gitignore"), "*.secret.txt\n");
+    writeFileSync(join(repo, "tracked.secret.txt"), "FORCE_TRACKED_TOKEN\n");
+    writeFileSync(
+      join(repo, "untracked.secret.txt"),
+      "UNTRACKED_IGNORED_TOKEN\n",
+    );
+    writeFileSync(join(repo, "tracked.excluded.txt"), "EXCLUDED_TRACKED\n");
+    writeFileSync(join(repo, "untracked.excluded.txt"), "EXCLUDED_UNTRACKED\n");
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    writeFileSync(join(repo, ".git", "info", "exclude"), "*.excluded.txt\n");
+    spawnSync(
+      "git",
+      ["add", "-f", ".gitignore", "tracked.secret.txt", "tracked.excluded.txt"],
+      { cwd: repo },
+    );
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(repo, { rgBinary });
+      const find = getTool(tools, "find_files");
+      const grep = getTool(tools, "grep_files");
+
+      // Positive-glob find_files preserves force-tracked file and hides untracked sibling.
+      const findSecrets = await find.execute(`pos-glob-secret-${label}`, {
+        pattern: "*.secret.txt",
+      });
+      expect(findSecrets.isError, label).toBeFalsy();
+      const secretList = textOf(findSecrets).split("\n");
+      expect(secretList, label).toContain("tracked.secret.txt");
+      expect(secretList, label).not.toContain("untracked.secret.txt");
+
+      // Same for .git/info/exclude (both positive glob and unscoped grep).
+      const findExcluded = await find.execute(`pos-glob-excl-${label}`, {
+        pattern: "*.excluded.txt",
+      });
+      expect(findExcluded.isError, label).toBeFalsy();
+      const exclList = textOf(findExcluded).split("\n");
+      expect(exclList, label).toContain("tracked.excluded.txt");
+      expect(exclList, label).not.toContain("untracked.excluded.txt");
+
+      const grepExcluded = await grep.execute(`grep-excl-${label}`, {
+        pattern: "EXCLUDED_",
+      });
+      expect(grepExcluded.isError, label).toBeFalsy();
+      expect(textOf(grepExcluded), label).toContain("tracked.excluded.txt");
+      expect(textOf(grepExcluded), label).not.toContain(
+        "untracked.excluded.txt",
+      );
+    }
+  });
+
+  it("refuses write_file and edit_file on untracked gitignored paths while allowing tracked files", async () => {
+    const repo = makeTempDir("loupe-pi-write-gitignore-");
+    writeFileSync(join(repo, ".gitignore"), "ignored.log\nignored-dir/\n");
+    writeFileSync(join(repo, "ignored.log"), "secret-log\n");
+    writeFileSync(join(repo, "tracked.txt"), "hello world\n");
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", ".gitignore", "tracked.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    const tools = toolsFor(repo, { readOnly: false });
+    const write = getTool(tools, "write_file");
+    const edit = getTool(tools, "edit_file");
+
+    const writeIgnored = await write.execute("w-gi", {
+      path: "ignored-dir/new.txt",
+      content: "nope\n",
+    });
+    expect(writeIgnored.isError).toBe(true);
+    expect(textOf(writeIgnored)).toMatch(/Refusing to modify gitignored path/i);
+
+    const editIgnored = await edit.execute("e-gi", {
+      path: "ignored.log",
+      oldText: "secret-log",
+      newText: "changed",
+    });
+    expect(editIgnored.isError).toBe(true);
+    expect(textOf(editIgnored)).toMatch(/Refusing to modify gitignored path/i);
+
+    const editTracked = await edit.execute("e-ok", {
+      path: "tracked.txt",
+      oldText: "hello",
+      newText: "hi",
+    });
+    expect(editTracked.isError).toBeFalsy();
+    expect(textOf(editTracked)).toContain("Updated tracked.txt");
+  });
+
+  it("never leaks untracked siblings inside partially tracked ignored directories or symlinks", async () => {
+    const repo = makeTempDir("loupe-pi-partial-ignored-dir-");
+    mkdirSync(join(repo, "ignored-mix", "sub"), { recursive: true });
+    mkdirSync(join(repo, "src"), { recursive: true });
+
+    const needle = "PARTIAL_IGNORED_DIR_NEEDLE";
+    writeFileSync(join(repo, ".gitignore"), "ignored-mix/\n");
+    writeFileSync(
+      join(repo, "ignored-mix", "tracked.ts"),
+      `export const tracked = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "ignored-mix", "untracked.ts"),
+      `export const leaked = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "ignored-mix", "sub", "untracked-nested.ts"),
+      `export const leakedNested = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "src", "main.ts"),
+      `export const main = "${needle}";\n`,
+    );
+    symlinkSync(
+      join(repo, "ignored-mix", "tracked.ts"),
+      join(repo, "src", "link-tracked.ts"),
+    );
+    symlinkSync(
+      join(repo, "ignored-mix", "untracked.ts"),
+      join(repo, "src", "link-untracked.ts"),
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync(
+      "git",
+      ["add", "-f", ".gitignore", "src/main.ts", "ignored-mix/tracked.ts"],
+      { cwd: repo },
+    );
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(repo, { rgBinary });
+      const read = getTool(tools, "read_file");
+      const find = getTool(tools, "find_files");
+      const grep = getTool(tools, "grep_files");
+
+      // Untracked sibling is refused on direct read; tracked file is readable.
+      const readUntracked = await read.execute(`pm-ru-${label}`, {
+        path: "ignored-mix/untracked.ts",
+      });
+      expect(readUntracked.isError, label).toBe(true);
+      const readTracked = await read.execute(`pm-rt-${label}`, {
+        path: "ignored-mix/tracked.ts",
+      });
+      expect(readTracked.isError, label).toBeFalsy();
+
+      // Whole-repo find and grep must never leak untracked siblings (or nested untracked files).
+      const findAll = await find.execute(`pm-fa-${label}`, {});
+      expect(findAll.isError, label).toBeFalsy();
+      const foundAll = textOf(findAll).split("\n");
+      expect(foundAll, label).toContain("src/main.ts");
+      expect(foundAll, label).toContain("ignored-mix/tracked.ts");
+      expect(foundAll, label).not.toContain("ignored-mix/untracked.ts");
+      expect(foundAll, label).not.toContain(
+        "ignored-mix/sub/untracked-nested.ts",
+      );
+
+      const grepAll = await grep.execute(`pm-ga-${label}`, { pattern: needle });
+      expect(grepAll.isError, label).toBeFalsy();
+      const grepOut = textOf(grepAll);
+      expect(grepOut, label).toContain("src/main.ts:1:");
+      expect(grepOut, label).toContain("ignored-mix/tracked.ts:1:");
+      expect(grepOut, label).not.toContain("untracked.ts");
+      expect(grepOut, label).not.toContain("untracked-nested.ts");
+
+      // Scoping directly to the partially tracked ignored directory also omits untracked siblings.
+      const findScoped = await find.execute(`pm-fs-${label}`, {
+        path: "ignored-mix",
+      });
+      expect(findScoped.isError, label).toBeFalsy();
+      expect(textOf(findScoped).split("\n"), label).toEqual([
+        "ignored-mix/tracked.ts",
+      ]);
+
+      const grepScoped = await grep.execute(`pm-gs-${label}`, {
+        path: "ignored-mix",
+        pattern: needle,
+      });
+      expect(grepScoped.isError, label).toBeFalsy();
+      expect(textOf(grepScoped), label).toContain("ignored-mix/tracked.ts:1:");
+      expect(textOf(grepScoped), label).not.toContain("untracked.ts");
+      expect(textOf(grepScoped), label).not.toContain("untracked-nested.ts");
+    }
+  });
+
+  it("classifies tracked git submodule directories as tracked in bulk lookup", () => {
+    const repo = makeTempDir("loupe-pi-submodule-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "ignored-sub"), { recursive: true });
+    mkdirSync(join(repo, "ignored-untracked"), { recursive: true });
+
+    writeFileSync(
+      join(repo, ".gitignore"),
+      "ignored-sub/\nignored-untracked/\n",
+    );
+    writeFileSync(join(repo, "src", "app.ts"), "export const ok = true;\n");
+    writeFileSync(
+      join(repo, "ignored-sub", "mod.ts"),
+      "export const sub = 1;\n",
+    );
+    writeFileSync(
+      join(repo, "ignored-untracked", "secret.ts"),
+      "export const secret = 1;\n",
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", ".gitignore", "src/app.ts"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    const headSha = spawnSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).stdout.trim();
+    expect(
+      spawnSync(
+        "git",
+        [
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${headSha},ignored-sub`,
+        ],
+        { cwd: repo },
+      ).status,
+    ).toBe(0);
+
+    const lookup = createGitTrackedLookup(repo);
+    expect(lookup.isTracked("src", true)).toBe(true);
+    expect(lookup.isTracked("src/app.ts", false)).toBe(true);
+    expect(lookup.isTracked("ignored-sub", true)).toBe(true);
+    expect(lookup.isTracked("ignored-untracked", true)).toBe(false);
+    expect(lookup.isTracked("ignored-sub/mod.ts", false)).toBe(false);
+  });
+
+  it("enforces repo-root .gitignore rules when workdir is a scoped subdirectory (rg and JS fallback)", async () => {
+    const repo = makeTempDir("loupe-pi-scoped-root-gi-");
+    const svc = join(repo, "packages", "svc");
+    mkdirSync(join(svc, "ignored"), { recursive: true });
+    mkdirSync(join(svc, "src"), { recursive: true });
+
+    const needle = "SCOPED_ROOT_GITIGNORE_NEEDLE";
+    writeFileSync(join(repo, ".gitignore"), "*.secret.txt\nignored/\n");
+    writeFileSync(
+      join(svc, "src", "ok.ts"),
+      `export const ok = "${needle}";\n`,
+    );
+    writeFileSync(join(svc, "src", "leak.secret.txt"), `SECRET="${needle}"\n`);
+    writeFileSync(
+      join(svc, "ignored", "hidden.ts"),
+      `export const hidden = "${needle}";\n`,
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", ".gitignore", "packages/svc/src/ok.ts"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(svc, { rgBinary });
+      const find = getTool(tools, "find_files");
+      const grep = getTool(tools, "grep_files");
+      const read = getTool(tools, "read_file");
+
+      const findRes = await find.execute(`sr-find-${label}`, {});
+      expect(findRes.isError, label).toBeFalsy();
+      const files = textOf(findRes).split("\n");
+      expect(files, label).toContain("src/ok.ts");
+      expect(files, label).not.toContain("src/leak.secret.txt");
+      expect(files, label).not.toContain("ignored/hidden.ts");
+
+      const grepRes = await grep.execute(`sr-grep-${label}`, {
+        pattern: needle,
+      });
+      expect(grepRes.isError, label).toBeFalsy();
+      const out = textOf(grepRes);
+      expect(out, label).toContain("src/ok.ts:1:");
+      expect(out, label).not.toContain("leak.secret.txt");
+      expect(out, label).not.toContain("hidden.ts");
+
+      const readRes = await read.execute(`sr-read-${label}`, {
+        path: "src/leak.secret.txt",
+      });
+      expect(readRes.isError, label).toBe(true);
+    }
+  });
+
+  it("applies target-ancestor .gitignore rules when walking symlinked directories (rg and JS fallback)", async () => {
+    const repo = makeTempDir("loupe-pi-symlink-rules-");
+    mkdirSync(join(repo, "z-real", "nested"), { recursive: true });
+    mkdirSync(join(repo, "src"), { recursive: true });
+
+    const needle = "SYMLINK_TARGET_GITIGNORE_NEEDLE";
+    writeFileSync(join(repo, "z-real", ".gitignore"), "secret.txt\n");
+    writeFileSync(
+      join(repo, "z-real", "nested", "secret.txt"),
+      `SECRET="${needle}"\n`,
+    );
+    writeFileSync(
+      join(repo, "z-real", "nested", "public.ts"),
+      `export const pub = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "src", "main.ts"),
+      `export const main = "${needle}";\n`,
+    );
+    symlinkSync(join(repo, "z-real", "nested"), join(repo, "a-link"));
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync(
+      "git",
+      ["add", "z-real/.gitignore", "z-real/nested/public.ts", "src/main.ts"],
+      { cwd: repo },
+    );
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(repo, { rgBinary });
+      const find = getTool(tools, "find_files");
+      const grep = getTool(tools, "grep_files");
+
+      const findRes = await find.execute(`sl-find-${label}`, {});
+      expect(findRes.isError, label).toBeFalsy();
+      const files = textOf(findRes).split("\n");
+      expect(files, label).toContain("z-real/nested/public.ts");
+      expect(files, label).not.toContain("z-real/nested/secret.txt");
+
+      const grepRes = await grep.execute(`sl-grep-${label}`, {
+        pattern: needle,
+      });
+      expect(grepRes.isError, label).toBeFalsy();
+      const out = textOf(grepRes);
+      expect(out, label).toContain("z-real/nested/public.ts:1:");
+      expect(out, label).not.toContain("secret.txt");
+    }
+  });
+
+  it("redacts sensitive diff sections and raw entries from git_inspect log, show, and diff output", async () => {
+    const repo = makeTempDir("loupe-pi-git-history-redact-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "certs"), { recursive: true });
+
+    const envSecret = "ENV_HISTORY_SECRET_VALUE_999";
+    const keySecret = "KEY_HISTORY_SECRET_VALUE_888";
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+
+    writeFileSync(join(repo, "src", "ok.txt"), "v1\n");
+    spawnSync("git", ["add", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+
+    writeFileSync(join(repo, ".env"), `TOKEN=${envSecret}   \n`);
+    writeFileSync(join(repo, "certs", "server.key"), `${keySecret}\n`);
+    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-change   \n");
+    spawnSync("git", ["add", "-f", ".env", "certs/server.key", "src/ok.txt"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["commit", "-q", "-m", "touch both"], { cwd: repo });
+
+    const gitTool = getTool(toolsFor(repo), "git_inspect");
+
+    const logPatch = await gitTool.execute("gh-log-p", {
+      subcommand: "log",
+      args: ["--all", "-p"],
+    });
+    expect(logPatch.isError).toBeFalsy();
+    expect(textOf(logPatch)).toContain("v2-safe-change");
+    expect(textOf(logPatch)).not.toContain(envSecret);
+    expect(textOf(logPatch)).not.toContain(keySecret);
+    expect(textOf(logPatch)).toContain("[redacted sensitive diff section]");
+
+    const logGraph = await gitTool.execute("gh-log-graph", {
+      subcommand: "log",
+      args: ["--all", "-p", "--graph"],
+    });
+    expect(logGraph.isError).toBeFalsy();
+    expect(textOf(logGraph)).toContain("v2-safe-change");
+    expect(textOf(logGraph)).not.toContain(envSecret);
+    expect(textOf(logGraph)).not.toContain(keySecret);
+
+    const showHead = await gitTool.execute("gh-show", {
+      subcommand: "show",
+      args: ["HEAD"],
+    });
+    expect(showHead.isError).toBeFalsy();
+    expect(textOf(showHead)).toContain("v2-safe-change");
+    expect(textOf(showHead)).not.toContain(envSecret);
+    expect(textOf(showHead)).not.toContain(keySecret);
+
+    const showRaw = await gitTool.execute("gh-show-raw", {
+      subcommand: "show",
+      args: ["--raw", "HEAD"],
+    });
+    expect(showRaw.isError).toBeFalsy();
+    expect(textOf(showRaw)).toContain("src/ok.txt");
+    expect(textOf(showRaw)).not.toContain("\t.env");
+    expect(textOf(showRaw)).not.toContain("certs/server.key");
+    expect(textOf(showRaw)).toContain("[redacted sensitive raw entry]");
+
+    const diffRes = await gitTool.execute("gh-diff", {
+      subcommand: "diff",
+      args: ["HEAD~1..HEAD"],
+    });
+    expect(diffRes.isError).toBeFalsy();
+    expect(textOf(diffRes)).toContain("v2-safe-change");
+    expect(textOf(diffRes)).not.toContain(envSecret);
+    expect(textOf(diffRes)).not.toContain(keySecret);
+
+    const diffCheck = await gitTool.execute("gh-diff-check", {
+      subcommand: "diff",
+      args: ["--check", "HEAD~1..HEAD"],
+    });
+    expect(textOf(diffCheck)).toContain("src/ok.txt:1:");
+    expect(textOf(diffCheck)).toContain("v2-safe-change");
+    expect(textOf(diffCheck)).not.toContain(envSecret);
+    expect(textOf(diffCheck)).not.toContain(".env:1:");
+    expect(textOf(diffCheck)).toContain(
+      "[redacted sensitive diff check diagnostic]",
+    );
+  });
+
+  it("rejects bare --color and keeps git_inspect redaction intact when repo config forces color", async () => {
+    const repo = makeTempDir("loupe-pi-git-color-redact-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const envSecret = "COLOR_ENV_SECRET_4242";
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["config", "color.ui", "always"], { cwd: repo });
+    spawnSync("git", ["config", "color.diff", "always"], { cwd: repo });
+
+    writeFileSync(join(repo, "src", "ok.txt"), "v1\n");
+    spawnSync("git", ["add", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+
+    writeFileSync(join(repo, ".env"), `TOKEN=${envSecret}   \n`);
+    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-color   \n");
+    spawnSync("git", ["add", "-f", ".env", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "add env and ok"], { cwd: repo });
+
+    const gitTool = getTool(toolsFor(repo), "git_inspect");
+
+    for (const subcommand of ["log", "show", "diff"] as const) {
+      const bareColor = await gitTool.execute(`bare-color-${subcommand}`, {
+        subcommand,
+        args: [
+          "--color",
+          ...(subcommand === "diff" ? ["HEAD~1..HEAD"] : ["HEAD"]),
+        ],
+      });
+      expect(bareColor.isError).toBe(true);
+      expect(textOf(bareColor)).not.toContain(envSecret);
+    }
+
+    const logPatch = await gitTool.execute("color-log-p", {
+      subcommand: "log",
+      args: ["--all", "-p", "--graph"],
+    });
+    expect(logPatch.isError).toBeFalsy();
+    expect(textOf(logPatch)).toContain("v2-safe-color");
+    expect(textOf(logPatch)).not.toContain(envSecret);
+    expect(textOf(logPatch)).toContain("[redacted sensitive diff section]");
+
+    const showHead = await gitTool.execute("color-show", {
+      subcommand: "show",
+      args: ["--color=auto", "HEAD"],
+    });
+    expect(showHead.isError).toBeFalsy();
+    expect(textOf(showHead)).toContain("v2-safe-color");
+    expect(textOf(showHead)).not.toContain(envSecret);
+    expect(textOf(showHead)).toContain("[redacted sensitive diff section]");
+
+    const showRaw = await gitTool.execute("color-show-raw", {
+      subcommand: "show",
+      args: ["--raw", "HEAD"],
+    });
+    expect(showRaw.isError).toBeFalsy();
+    expect(textOf(showRaw)).toContain("src/ok.txt");
+    expect(textOf(showRaw)).not.toContain("\t.env");
+    expect(textOf(showRaw)).toContain("[redacted sensitive raw entry]");
+
+    const diffRes = await gitTool.execute("color-diff", {
+      subcommand: "diff",
+      args: ["HEAD~1..HEAD"],
+    });
+    expect(diffRes.isError).toBeFalsy();
+    expect(textOf(diffRes)).toContain("v2-safe-color");
+    expect(textOf(diffRes)).not.toContain(envSecret);
+    expect(textOf(diffRes)).toContain("[redacted sensitive diff section]");
+
+    const diffCheck = await gitTool.execute("color-diff-check", {
+      subcommand: "diff",
+      args: ["--check", "HEAD~1..HEAD"],
+    });
+    expect(textOf(diffCheck)).toContain("src/ok.txt:1:");
+    expect(textOf(diffCheck)).not.toContain(envSecret);
+    expect(textOf(diffCheck)).toContain(
+      "[redacted sensitive diff check diagnostic]",
+    );
+  });
+
+  it("redacts diagnostic-shaped source lines in git_inspect diff --check", async () => {
+    const repo = makeTempDir("loupe-pi-git-check-diag-shaped-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const envSecret = "TOPSECRET_DIAG_LINE_777";
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+
+    writeFileSync(join(repo, "src", "ok.txt"), "v1\n");
+    spawnSync("git", ["add", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+
+    writeFileSync(join(repo, ".env"), `MESSAGE=foo:1: ${envSecret}   \n\n`);
+    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-check   \n");
+    spawnSync("git", ["add", "-f", ".env", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "diag shaped line"], { cwd: repo });
+
+    const gitTool = getTool(toolsFor(repo), "git_inspect");
+    const diffCheck = await gitTool.execute("gh-diff-check-diag-shaped", {
+      subcommand: "diff",
+      args: ["--check", "HEAD~1..HEAD"],
+    });
+    expect(textOf(diffCheck)).toContain("src/ok.txt:1:");
+    expect(textOf(diffCheck)).toContain("v2-safe-check");
+    expect(textOf(diffCheck)).not.toContain(envSecret);
+    expect(textOf(diffCheck)).not.toContain("MESSAGE=foo:1:");
+    expect(textOf(diffCheck)).not.toContain(".env:1:");
+    expect(textOf(diffCheck)).toContain(
+      "[redacted sensitive diff check diagnostic]",
+    );
+  });
+
+  it("enforces gitignore and SKIP_DIRS on dot-dot-prefixed in-jail paths like ..cache/secret.txt", async () => {
+    const repo = makeTempDir("loupe-pi-dotdot-gitignore-");
+    mkdirSync(join(repo, "..cache"), { recursive: true });
+    mkdirSync(join(repo, "..foo", "node_modules"), { recursive: true });
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+
+    writeFileSync(join(repo, ".gitignore"), "..cache/\n..secret.txt\n");
+    writeFileSync(join(repo, "..cache", "secret.txt"), "DOTDOT_IGNORED_111\n");
+    writeFileSync(join(repo, "..secret.txt"), "DOTDOT_IGNORED_222\n");
+    writeFileSync(join(repo, "..cache", "tracked.txt"), "DOTDOT_TRACKED_333\n");
+    writeFileSync(
+      join(repo, "..foo", "node_modules", "dep.ts"),
+      "DOTDOT_NODE_MODULES_444\n",
+    );
+    writeFileSync(join(repo, "ok.ts"), "DOTDOT_PUBLIC_555\n");
+    spawnSync(
+      "git",
+      ["add", "-f", ".gitignore", "..cache/tracked.txt", "ok.ts"],
+      { cwd: repo },
+    );
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    const writableTools = toolsFor(repo, { readOnly: false });
+    const readTool = getTool(writableTools, "read_file");
+    const writeTool = getTool(writableTools, "write_file");
+    const editTool = getTool(writableTools, "edit_file");
+
+    const readCacheSecret = await readTool.execute("dd-read-1", {
+      path: "..cache/secret.txt",
+    });
+    expect(readCacheSecret.isError).toBe(true);
+    expect(textOf(readCacheSecret)).not.toContain("DOTDOT_IGNORED_111");
+
+    const readDotSecret = await readTool.execute("dd-read-2", {
+      path: "..secret.txt",
+    });
+    expect(readDotSecret.isError).toBe(true);
+    expect(textOf(readDotSecret)).not.toContain("DOTDOT_IGNORED_222");
+
+    const readTracked = await readTool.execute("dd-read-tracked", {
+      path: "..cache/tracked.txt",
+    });
+    expect(readTracked.isError).toBeFalsy();
+    expect(textOf(readTracked)).toContain("DOTDOT_TRACKED_333");
+
+    const writeIgnored = await writeTool.execute("dd-write", {
+      path: "..cache/new.txt",
+      content: "nope\n",
+    });
+    expect(writeIgnored.isError).toBe(true);
+
+    const editIgnored = await editTool.execute("dd-edit", {
+      path: "..cache/secret.txt",
+      oldText: "DOTDOT_IGNORED_111",
+      newText: "changed",
+    });
+    expect(editIgnored.isError).toBe(true);
+
+    for (const forceJs of [false, true]) {
+      const tools = toolsFor(repo, {
+        readOnly: true,
+        ...(forceJs ? { _rgBinForTest: "/nonexistent-rg-bin" } : {}),
+      });
+      const grepTool = getTool(tools, "grep_files");
+      const findTool = getTool(tools, "find_files");
+
+      const grepRes = await grepTool.execute(`dd-grep-${forceJs}`, {
+        pattern: "DOTDOT_",
+      });
+      expect(grepRes.isError).toBeFalsy();
+      expect(textOf(grepRes)).toContain("ok.ts");
+      expect(textOf(grepRes)).not.toContain("DOTDOT_IGNORED_111");
+      expect(textOf(grepRes)).not.toContain("DOTDOT_IGNORED_222");
+      expect(textOf(grepRes)).not.toContain("DOTDOT_NODE_MODULES_444");
+
+      const findRes = await findTool.execute(`dd-find-${forceJs}`, {
+        pattern: "*",
+      });
+      expect(findRes.isError).toBeFalsy();
+      expect(textOf(findRes)).toContain("ok.ts");
+      expect(textOf(findRes)).not.toContain("..cache/secret.txt");
+      expect(textOf(findRes)).not.toContain("..secret.txt");
+    }
   });
 });

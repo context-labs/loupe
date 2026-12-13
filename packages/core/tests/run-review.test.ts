@@ -5121,6 +5121,181 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     ).toBe(true);
   });
 
+  it("disables agentic mode and isolates harness workdir when checkoutValid is false", async () => {
+    const callerDir = mkdtempSync(join(tmpdir(), "loupe-untrusted-cwd-"));
+    try {
+      writeFileSync(
+        join(callerDir, "local-secret.txt"),
+        "SUPER_LOCAL_SECRET=1\n",
+      );
+      writeFileSync(join(callerDir, "a.ts"), "const unrelated = true;\n");
+
+      const api = fakeOctokit({
+        files: [
+          {
+            filename: "svc/a.ts",
+            patch:
+              "@@ -1,2 +1,3 @@\n const a1 = 1;\n+const a2 = 2;\n const a3 = 3;",
+          },
+        ],
+      });
+      const seenContexts: {
+        phase?: string;
+        agentic: boolean | undefined;
+        workdir: string;
+        hadCallerSecret: boolean;
+        existedDuringRun: boolean;
+      }[] = [];
+
+      const harness: Harness = {
+        name: "pi",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          seenContexts.push({
+            phase: ctx.phase,
+            agentic: ctx.agentic,
+            workdir: ctx.workdir,
+            hadCallerSecret: existsSync(join(ctx.workdir, "local-secret.txt")),
+            existedDuringRun: existsSync(ctx.workdir),
+          });
+          if (
+            ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ) {
+            return verifyAll(1);
+          }
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Diff-only finding",
+              body: "Observed from diff without reading caller workdir.",
+            },
+          ]);
+        },
+      };
+
+      const produced = await produceReview(
+        request(api, harness, callerDir, {
+          agentic: true,
+          checkoutValid: false,
+          verify: true,
+        }),
+      );
+
+      expect(produced.inline).toHaveLength(1);
+      expect(seenContexts.length).toBeGreaterThanOrEqual(2);
+      for (const ctx of seenContexts) {
+        expect(ctx.agentic).toBe(false);
+        expect(ctx.workdir).not.toBe(callerDir);
+        expect(ctx.workdir).not.toBe(process.cwd());
+        expect(ctx.existedDuringRun).toBe(true);
+        expect(ctx.hadCallerSecret).toBe(false);
+        // Temporary empty workdir must be cleaned up after produceReview returns.
+        expect(existsSync(ctx.workdir)).toBe(false);
+      }
+    } finally {
+      rmSync(callerDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates headless review when verifiedHeadSha no longer matches pull.headSha", async () => {
+    const callerDir = mkdtempSync(join(tmpdir(), "loupe-stale-head-"));
+    try {
+      const scopedDir = join(callerDir, "svc");
+      mkdirSync(scopedDir, { recursive: true });
+      writeFileSync(
+        join(callerDir, "local-secret.txt"),
+        "STALE_CHECKOUT_SECRET=1\n",
+      );
+      writeFileSync(
+        join(scopedDir, "local-secret.txt"),
+        "STALE_CHECKOUT_SECRET=1\n",
+      );
+
+      const api = fakeOctokit({
+        headSha: "b".repeat(40),
+        files: [
+          {
+            filename: "svc/a.ts",
+            patch:
+              "@@ -1,2 +1,3 @@\n const a1 = 1;\n+const a2 = 2;\n const a3 = 3;",
+          },
+        ],
+      });
+      const seen: {
+        agentic: boolean | undefined;
+        workdir: string;
+        hadCallerSecret: boolean;
+      }[] = [];
+
+      const harness: Harness = {
+        name: "pi",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          seen.push({
+            agentic: ctx.agentic,
+            workdir: ctx.workdir,
+            hadCallerSecret: existsSync(join(ctx.workdir, "local-secret.txt")),
+          });
+          if (
+            ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ) {
+            return verifyAll(1);
+          }
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Diff-only finding after head drift",
+              body: "Observed from diff after PR head moved.",
+            },
+          ]);
+        },
+      };
+
+      // Mismatched verifiedHeadSha invalidates checkoutValid.
+      const stale = await produceReview(
+        request(api, harness, callerDir, {
+          agentic: true,
+          checkoutValid: true,
+          verifiedHeadSha: "a".repeat(40),
+          verify: true,
+        }),
+      );
+      expect(stale.inline).toHaveLength(1);
+      expect(stale.workdir).toBeUndefined();
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+      for (const ctx of seen) {
+        expect(ctx.agentic).toBe(false);
+        expect(ctx.workdir).not.toBe(callerDir);
+        expect(ctx.hadCallerSecret).toBe(false);
+        expect(existsSync(ctx.workdir)).toBe(false);
+      }
+
+      // Matching verifiedHeadSha preserves agentic checkout access.
+      seen.length = 0;
+      const fresh = await produceReview(
+        request(api, harness, callerDir, {
+          agentic: true,
+          checkoutValid: true,
+          verifiedHeadSha: "b".repeat(40),
+          verify: false,
+        }),
+      );
+      expect(fresh.inline).toHaveLength(1);
+      expect(fresh.workdir).toBe(callerDir);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.agentic).toBe(true);
+      expect(seen[0]?.workdir).toBe(scopedDir);
+    } finally {
+      rmSync(callerDir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects a reviewer dir that symlinks outside workdir before invoking the harness", async () => {
     const workdir = mkdtempSync(join(tmpdir(), "loupe-dir-escape-root-"));
     const outside = mkdtempSync(join(tmpdir(), "loupe-dir-escape-out-"));
