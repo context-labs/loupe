@@ -12,7 +12,9 @@ flowchart LR
     S --> SC{"Changed PR file in scope (and whenChanged matches)?"}
     SC -->|"no, file list truncated or caller-filtered"| XN["Stop; preserve prior comments"]
     SC -->|"no (scope cleared)"| Y["Sweep reviewer's stale threads, clear its summary, advance or reset baseline, maybe dismiss"]
-    SC -->|"yes"| C{"Files to assess?"}
+    SC -->|"yes"| IP["Start in_progress Check Run (optional, fail-open)"]
+    IP --> C{"Files to assess?"}
+    IP -.->|"crash, abort, or PR changed (finally)"| IF["Finalize in_progress Check Run (failure or cancelled)"]
     C -->|"no (no delta)"| X["Sweep stranded threads; no review or summary checkpoint"]
     X --> H
     Y --> H
@@ -24,7 +26,7 @@ flowchart LR
     M --> V
     V --> G["Post review and summary"]
     G --> H["Dismiss stale REQUEST_CHANGES (if PR-wide clear)"]
-    H --> I["Publish Check Run (optional, fail-open)"]
+    H --> I["Finalize Check Run in place (or create completed directly if all skipped)"]
     XT --> I
     XN --> I
 ```
@@ -45,7 +47,7 @@ flowchart LR
 12. **Cap.** If more than `maxComments` findings are still inline, they are ranked by severity (`blocker` > `warning` > `nit`); the top ones stay inline and the rest are listed in a collapsed "Additional findings" section of the summary. A demoted blocker still yields a REQUEST_CHANGES verdict. Failed severity-escalation fallback comments are preserved inline ahead of normal cap ranking and can cause a review to exceed `maxComments`.
 13. **Post.** Right before publishing, a freshness check re-reads the PR and skips the publish if it has merged, closed, or had its head move since the review started: findings were computed but are not posted onto a diff nobody can act on (issue #39). The reviewer is rendered as `⏸️ Skipped` in the combined summary. See [GitHub objects](./github-objects.md).
 14. **Dismiss stale `REQUEST_CHANGES`.** After summary publication and thread reconciliation complete, if the run was clean, complete, non-degraded, and non-filtered with zero active blockers, loupe runs its fail-closed PR-wide clearance checks and dismisses its own stale `CHANGES_REQUESTED` reviews via `pulls.dismissReview` (skipping on any preserved blocker, open or unauthorized-resolved blocker thread, pagination truncation, missing provenance, or mid-loop drift). See [GitHub objects](./github-objects.md#review-verdict).
-15. **Check run.** After the run (including all-skipped runs and a failed combined summary post), loupe publishes the optional, fail-open **Loupe Review** check run on the reviewed head, annotating up to 50 findings including overflow and 422-demoted ones. See [GitHub objects](./github-objects.md#check-run).
+15. **Check run.** Once PR metadata is resolved and at least one reviewer is scheduled, loupe starts an optional, fail-open `in_progress` **Loupe Review** check run on the prefetched head and finalizes it in place after the run (including a failed combined summary post), annotating up to 50 findings including overflow and 422-demoted ones. All-skipped runs publish the completed check run directly, and a fail-open `finally` fallback closes any created `in_progress` run if the Action crashes, aborts, or the PR closes/moves head mid-run. See [GitHub objects](./github-objects.md#check-run).
 
 ## Limits
 
