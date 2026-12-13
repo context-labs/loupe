@@ -10,10 +10,14 @@ export type SourceFunctionSpan = {
 const PYTHON_FUNCTION = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\b/;
 const PYTHON_CLASS = /^\s*class\s+([A-Za-z_]\w*)\b/;
 const GO_FUNCTION = /^\s*func\s+(?:\(([^)]*)\)\s*)?([A-Za-z_]\w*)\s*(?=[([])/;
+const GO_TOP_LEVEL_DECLARATION = /^\s*(?:func|type|var|const|import|package)\b/;
 const RUST_FUNCTION =
   /^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|default)\s+|extern(?:\s+"[^"]*")?\s+)*fn\s+([A-Za-z_]\w*)\b/;
 const ELIXIR_FUNCTION = /^\s*defp?\s+([a-z_][\w?!]*)/;
 const ELIXIR_MODULE = /^\s*defmodule\s+([A-Z][\w.]*)/;
+const ELIXIR_HEADER_CONTINUATION = /^(?:(?:when|and|or|in|do)\b(?![?!])|,)/;
+const ELIXIR_INCOMPLETE_HEADER =
+  /(?:[,+*/<>=|&^\\-]|\b(?:when|and|or|not|in))$/;
 
 const HASH_NOISE =
   /"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|#[^\n]*/g;
@@ -144,6 +148,14 @@ function bracedFunctions(
         depth,
         nesting: 0,
       };
+    } else if (
+      extension === ".go" &&
+      depth === 0 &&
+      pending?.nesting === 0 &&
+      GO_TOP_LEVEL_DECLARATION.test(line)
+    ) {
+      // Go permits assembly-backed declarations without a body.
+      pending = undefined;
     }
     for (const { 0: token, index: column } of line.matchAll(/[()[\]{};]/g)) {
       if (token === "{") {
@@ -170,14 +182,6 @@ function bracedFunctions(
         else if (pending.nesting === 0) pending = undefined;
       }
     }
-    // Go permits bodyless declarations whose implementations live in assembly.
-    if (
-      extension === ".go" &&
-      pending?.depth === depth &&
-      pending.nesting === 0
-    ) {
-      pending = undefined;
-    }
   }
   return spans;
 }
@@ -189,7 +193,10 @@ function elixirFunctions(lines: readonly string[]): SourceFunctionSpan[] {
   const spans: SourceFunctionSpan[] = [];
   let pending: ElixirBlock | undefined;
   let nesting = 0;
+  let continued = false;
   for (const [index, line] of lines.entries()) {
+    const code = line.trim();
+    if (!code) continue;
     const lineNo = index + 1;
     const name = ELIXIR_FUNCTION.exec(line)?.[1];
     const module = ELIXIR_MODULE.exec(line)?.[1];
@@ -199,6 +206,14 @@ function elixirFunctions(lines: readonly string[]): SourceFunctionSpan[] {
       pending = { fn: { name, qualifier, startLine: lineNo } };
     } else if (module) {
       pending = { module };
+    } else if (
+      pending &&
+      nesting === 0 &&
+      !continued &&
+      !ELIXIR_HEADER_CONTINUATION.test(code)
+    ) {
+      // A bodyless head must not claim a subsequent expression's do block.
+      pending = undefined;
     }
     const tokens = line.matchAll(
       /(?<![\w.:@])(?:do:|(?:do|fn|end)\b(?![\w?!:]))|[()[\]{}]/g,
@@ -207,6 +222,7 @@ function elixirFunctions(lines: readonly string[]): SourceFunctionSpan[] {
       if (token === "end") {
         const fn = scopes.pop()?.fn;
         if (fn) spans.push({ ...fn, endLine: lineNo });
+        if (nesting === 0) pending = undefined;
       } else if (token === "fn") {
         scopes.push({});
       } else if (token === "do") {
@@ -221,9 +237,7 @@ function elixirFunctions(lines: readonly string[]): SourceFunctionSpan[] {
         nesting = Math.max(0, nesting + ("([{".includes(token) ? 1 : -1));
       }
     }
-    if (nesting === 0 && line.trim() && !line.trimEnd().endsWith(",")) {
-      pending = undefined;
-    }
+    continued = ELIXIR_INCOMPLETE_HEADER.test(code);
   }
   return spans;
 }

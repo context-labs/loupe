@@ -129,6 +129,50 @@ describe("changedExports", () => {
     ).toEqual([{ name: "selectValue", file: "source.ts" }]);
   });
 
+  it.each([
+    {
+      kind: "trailing expression deletion",
+      source: [
+        "export const calc = () =>",
+        "  step1()",
+        "export function unrelated() { return 1; }",
+      ],
+      patch: [
+        "@@ -2,3 +2,2 @@",
+        "   step1()",
+        "-  + step2()",
+        " export function unrelated() { return 1; }",
+      ],
+      expected: "calc",
+    },
+    {
+      kind: "standalone function deletion",
+      source: ["export function foo() {}", "export function bar() {}"],
+      patch: [
+        "@@ -1,3 +1,2 @@",
+        " export function foo() {}",
+        "-export function removed() {}",
+        " export function bar() {}",
+      ],
+      expected: "removed",
+    },
+    {
+      kind: "interior block deletion",
+      source: ["export function calc() {", "}"],
+      patch: ["@@ -2 +1,0 @@", "-  step2();"],
+      expected: "calc",
+    },
+  ])("attributes a $kind to its declaration", ({ source, patch, expected }) => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-deletion-"));
+    const path = "source.ts";
+    writeFileSync(join(workdir, path), source.join("\n") + "\n");
+    expect(
+      changedExports([{ path, patch: patch.join("\n") }], undefined, {
+        workdir,
+      }),
+    ).toEqual([{ name: expected, file: path }]);
+  });
+
   it("does not read ASTs through symlinks outside the checkout", () => {
     const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-jail-"));
     const outside = mkdtempSync(join(tmpdir(), "loupe-callsites-outside-"));
@@ -569,9 +613,193 @@ describe("transitiveCallSites language scopes", () => {
     expect(resolveSymbol(path, line)).toBe(symbol);
     if (path.endsWith(".py")) expect(resolveSymbol(path, 4)).toBe("later:3");
   });
+
+  it.each([
+    {
+      kind: "Go return list on the next line",
+      path: "source.go",
+      lines: [
+        "package service",
+        "func wrapper()",
+        "(int, error) {",
+        "    return changed()",
+        "}",
+      ],
+      anchors: [[4, "wrapper:2"]],
+    },
+    {
+      kind: "Go multiline return list",
+      path: "source.go",
+      lines: [
+        "package service",
+        "func wrapper(",
+        "    x int,",
+        ") (",
+        "    int,",
+        "    error,",
+        ") {",
+        "    return changed(x)",
+        "}",
+      ],
+      anchors: [[8, "wrapper:2"]],
+    },
+    {
+      kind: "Go bodyless declarations",
+      path: "source.go",
+      lines: [
+        "package service",
+        "func external() int",
+        "var value = map[string]int{",
+        '    "n": changed(),',
+        "}",
+        "func wrapper() { changed() }",
+      ],
+      anchors: [
+        [4, undefined],
+        [6, "wrapper:6"],
+      ],
+    },
+    {
+      kind: "Elixir guard on the next line",
+      path: "source.ex",
+      lines: ["def wrapper(x)", "when is_integer(x) do", "  changed(x)", "end"],
+      anchors: [[3, "wrapper:1"]],
+    },
+    {
+      kind: "Elixir multiline guard",
+      path: "source.ex",
+      lines: [
+        "def wrapper(x)",
+        "when is_integer(x) and",
+        "     x >= 0 do",
+        "  changed(x)",
+        "end",
+      ],
+      anchors: [[4, "wrapper:1"]],
+    },
+    {
+      kind: "Elixir function and module blocks on the next line",
+      path: "source.ex",
+      lines: [
+        "defmodule Service",
+        "do",
+        "  def wrapper()",
+        "  do",
+        "    changed()",
+        "  end",
+        "end",
+      ],
+      anchors: [[5, "Service.wrapper:3"]],
+    },
+    {
+      kind: "Elixir default-argument head and implementation",
+      path: "source.ex",
+      lines: [
+        "defmodule Service do",
+        "  def wrapper(x \\\\ 1)",
+        "  def wrapper(x)",
+        "  do",
+        "    changed(x)",
+        "  end",
+        "end",
+      ],
+      anchors: [
+        [2, undefined],
+        [5, "Service.wrapper:3"],
+      ],
+    },
+    {
+      kind: "Elixir default-argument head before a module-level block",
+      path: "source.ex",
+      lines: [
+        "defmodule Service do",
+        "  def wrapper(x \\\\ 1)",
+        "  if true do",
+        "    @value changed()",
+        "  end",
+        "  def wrapper(x), do: x",
+        "end",
+      ],
+      anchors: [
+        [4, undefined],
+        [6, "Service.wrapper:6"],
+      ],
+    },
+  ] satisfies {
+    kind: string;
+    path: string;
+    lines: string[];
+    anchors: [number, string | undefined][];
+  }[])("resolves function spans for $kind", ({ path, lines, anchors }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-enclosing-scope-"));
+    writeFileSync(join(cwd, path), lines.join("\n"));
+    const resolveSymbol = createEnclosingSymbolResolver(cwd, [
+      { path, patch: undefined },
+    ]);
+    for (const [line, symbol] of anchors) {
+      expect(resolveSymbol(path, line), `line ${line}`).toBe(symbol);
+    }
+  });
 });
 
 describe("transitiveCallSites cross-package", () => {
+  it("finds callers of a default class imported under different names", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-default-class-"));
+    for (const dir of ["billing", "orders"]) {
+      mkdirSync(join(cwd, dir));
+      writeFileSync(join(cwd, dir, "package.json"), "{}");
+    }
+    const path = "billing/invoice.ts";
+    const method = "computeInvoiceTotal";
+    writeFileSync(
+      join(cwd, "billing/package.json"),
+      '{"name":"billing","main":"./invoice.ts"}',
+    );
+    mkdirSync(join(cwd, "node_modules"));
+    symlinkSync(join(cwd, "billing"), join(cwd, "node_modules/billing"));
+    writeFileSync(
+      join(cwd, path),
+      `export default class Invoice {\n  ${method}() { return 1; }\n}`,
+    );
+    const imports = {
+      "orders/default.ts": 'import BillingInvoice from "../billing/invoice";',
+      "orders/package.ts": 'import BillingInvoice from "billing";',
+      "orders/specifier.ts":
+        'import { default as BillingInvoice } from "../billing/invoice.ts";',
+      "orders/unrelated.ts": 'import BillingInvoice from "./other";',
+    };
+    writeFileSync(
+      join(cwd, "orders/other.ts"),
+      `export default class { ${method}() {} }`,
+    );
+    for (const [caller, declaration] of Object.entries(imports)) {
+      writeFileSync(
+        join(cwd, caller),
+        `${declaration}\nconst invoice = new BillingInvoice();\ninvoice.${method}();`,
+      );
+    }
+    const changed = changedExports(
+      [
+        {
+          path,
+          patch: `@@ -2 +2 @@\n-  ${method}() { return 0; }\n+  ${method}() { return 1; }`,
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(cwd, changed, new Set([path]));
+    expect(
+      groups
+        .find((group) => group.name === `Invoice.${method}`)
+        ?.sites.map((site) => `${site.path}:${site.line}`),
+    ).toEqual([
+      "orders/default.ts:3",
+      "orders/package.ts:3",
+      "orders/specifier.ts:3",
+    ]);
+  });
+
   it("finds a sibling package that imports the changed export, but not an unrelated same-named function", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-"));
     for (const d of ["pkg/core/src", "pkg/consumer/src", "pkg/other/src"]) {

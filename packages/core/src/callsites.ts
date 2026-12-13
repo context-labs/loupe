@@ -9,7 +9,16 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createRequire } from "node:module";
+import {
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 
 import {
   parseSync,
@@ -34,7 +43,11 @@ import {
 } from "./source-functions";
 
 /** An exported value the diff touches. Class members use `Class.method` names. */
-export type ChangedExport = { readonly name: string; readonly file: string };
+export type ChangedExport = {
+  readonly name: string;
+  readonly file: string;
+  readonly defaultClass?: true;
+};
 
 /**
  * Exported value declarations across TS/JS, Elixir, Rust, Python, and Go.
@@ -522,21 +535,42 @@ type DiffHunk = {
   readonly rightLines: string[];
   readonly rightStart: number | undefined;
   readonly changedRightLines: number[];
+  readonly deletions: { afterLine: number; firstContent: string }[];
 };
 
 function splitPatchHunks(patch: string): DiffHunk[] {
   const hunks: DiffHunk[] = [];
   let current: DiffHunk | undefined;
+  let firstDeletedContent: string | undefined;
+  let hasAddition = false;
+  const finishChange = (): void => {
+    if (
+      current?.rightStart !== undefined &&
+      firstDeletedContent !== undefined &&
+      !hasAddition
+    ) {
+      current.deletions.push({
+        afterLine: current.rightStart + current.rightLines.length,
+        firstContent: firstDeletedContent,
+      });
+    }
+    firstDeletedContent = undefined;
+    hasAddition = false;
+  };
 
   for (const line of patch.split("\n")) {
     if (line.startsWith("@@")) {
-      const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      finishChange();
+      const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
       current = {
         headerText: line.replace(/^@@[^@]*@@\s*/, ""),
         leftLines: [],
         rightLines: [],
-        rightStart: header?.[1] === undefined ? undefined : Number(header[1]),
+        rightStart: header
+          ? Number(header[1]) + Number(header[2] === "0")
+          : undefined,
         changedRightLines: [],
+        deletions: [],
       };
       hunks.push(current);
       continue;
@@ -549,6 +583,7 @@ function splitPatchHunks(patch: string): DiffHunk[] {
           rightLines: [],
           rightStart: undefined,
           changedRightLines: [],
+          deletions: [],
         };
         hunks.push(current);
       } else {
@@ -556,6 +591,7 @@ function splitPatchHunks(patch: string): DiffHunk[] {
       }
     }
     if (line.startsWith("+")) {
+      hasAddition = true;
       if (current.rightStart !== undefined) {
         current.changedRightLines.push(
           current.rightStart + current.rightLines.length,
@@ -563,18 +599,17 @@ function splitPatchHunks(patch: string): DiffHunk[] {
       }
       current.rightLines.push(line.slice(1));
     } else if (line.startsWith("-")) {
-      if (current.rightStart !== undefined) {
-        current.changedRightLines.push(
-          Math.max(1, current.rightStart + current.rightLines.length),
-        );
-      }
-      current.leftLines.push(line.slice(1));
+      const content = line.slice(1);
+      if (!firstDeletedContent) firstDeletedContent = content.trim();
+      current.leftLines.push(content);
     } else if (line === "" || line.startsWith(" ")) {
+      finishChange();
       const content = line.slice(1);
       current.leftLines.push(content);
       current.rightLines.push(content);
     }
   }
+  finishChange();
 
   return hunks;
 }
@@ -582,27 +617,47 @@ function splitPatchHunks(patch: string): DiffHunk[] {
 function collectChangedTsJsExports(
   parsed: ParsedTsJsFile,
   changedLines: ReadonlySet<number>,
-  push: (name: string) => void,
+  deletions: ReadonlyMap<number, string>,
+  push: (name: string, defaultClass?: true) => void,
 ): void {
-  const overlaps = (node: {
-    readonly start: number;
-    readonly end: number;
-  }): boolean => {
+  const overlaps = (
+    node: { readonly start: number; readonly end: number },
+    allowTrailingDeletion = false,
+  ): boolean => {
     const start = offsetToLine(parsed.lineStarts, node.start);
     const end = offsetToLine(
       parsed.lineStarts,
       Math.max(node.start, node.end - 1),
     );
     for (let line = start; line <= end; line++) {
-      if (changedLines.has(line)) return true;
+      if (changedLines.has(line) || (line > start && deletions.has(line))) {
+        return true;
+      }
     }
-    return false;
+    const trailingDeletion = allowTrailingDeletion && deletions.get(end + 1);
+    if (
+      !trailingDeletion ||
+      /^(?:export|import|(?:async\s+)?function|class|const|let|var)\b/.test(
+        trailingDeletion,
+      )
+    )
+      return false;
+    // An expression can end at the last surviving token before a deletion.
+    // Braces and semicolons already terminate the declaration at this boundary.
+    const lastLine = parsed.lines[end - 1] ?? "";
+    const endColumn = node.end - (parsed.lineStarts[end - 1] ?? 0);
+    return (
+      !/[};]/.test(lastLine[endColumn - 1] ?? "") &&
+      !lastLine.slice(endColumn).trimStart().startsWith(";")
+    );
   };
 
   const exportedLocals = new Map<string, Set<string>>();
+  const defaultLocals = new Set<string>();
   const addLocalExport = (local: string, exported: string): void => {
     const aliases = exportedLocals.get(local) ?? new Set<string>();
-    aliases.add(exported);
+    if (exported === "default") defaultLocals.add(local);
+    aliases.add(exported === "default" ? local : exported);
     exportedLocals.set(local, aliases);
   };
   for (const stmt of parsed.program.body) {
@@ -615,14 +670,14 @@ function collectChangedTsJsExports(
         const local = moduleExportName(spec.local);
         const exported = moduleExportName(spec.exported);
         if (local && exported && spec.exportKind !== "type") {
-          addLocalExport(local, exported === "default" ? local : exported);
+          addLocalExport(local, exported);
         }
       }
     } else if (
       stmt.type === "ExportDefaultDeclaration" &&
       stmt.declaration.type === "Identifier"
     ) {
-      addLocalExport(stmt.declaration.name, stmt.declaration.name);
+      addLocalExport(stmt.declaration.name, "default");
     }
   }
 
@@ -631,12 +686,11 @@ function collectChangedTsJsExports(
       stmt.type === "ExportNamedDeclaration" ||
       stmt.type === "ExportDefaultDeclaration";
     const decl = direct ? stmt.declaration : stmt;
-    if (!decl) continue;
     const exportedNames = (name: string): Iterable<string> =>
       direct ? [name] : (exportedLocals.get(name) ?? []);
     if (
-      decl.type === "FunctionDeclaration" ||
-      decl.type === "ClassDeclaration"
+      decl?.type === "FunctionDeclaration" ||
+      decl?.type === "ClassDeclaration"
     ) {
       const names = decl.id ? [...exportedNames(decl.id.name)] : [];
       if (names.length === 0 && !direct) continue;
@@ -666,22 +720,32 @@ function collectChangedTsJsExports(
             /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*$/u.test(name)
           ) {
             for (const owner of names.length > 0 ? names : ["default"]) {
-              push(`${owner}.${name}`);
+              const defaultClass =
+                stmt.type === "ExportDefaultDeclaration" ||
+                (owner === decl.id?.name && defaultLocals.has(owner));
+              push(`${owner}.${name}`, defaultClass ? true : undefined);
             }
           }
         }
       }
-    } else if (decl.type === "VariableDeclaration") {
+    } else if (decl?.type === "VariableDeclaration") {
       for (const binding of decl.declarations) {
-        if (
-          binding.id.type === "Identifier" &&
-          (binding.init?.type === "ArrowFunctionExpression" ||
-            binding.init?.type === "FunctionExpression") &&
-          overlaps(binding)
-        ) {
-          for (const name of exportedNames(binding.id.name)) push(name);
+        if (!overlaps(binding, true)) continue;
+        const names: string[] = [];
+        collectPatternNames(binding.id, names);
+        for (const name of names) {
+          for (const exported of exportedNames(name)) push(exported);
         }
       }
+    } else if (
+      (direct ||
+        stmt.type === "ExportAllDeclaration" ||
+        stmt.type === "TSModuleDeclaration") &&
+      overlaps(stmt)
+    ) {
+      const names: string[] = [];
+      collectExportsFromBody([stmt as unknown as AstNode], false, names);
+      for (const name of names) push(name);
     }
   }
 }
@@ -693,15 +757,38 @@ function extractFileExports(
   if (TEST_PATH.test(f.path) || !f.patch) return [];
   const out: ChangedExport[] = [];
   const seen = new Set<string>();
-  const push = (name: string): void => {
+  const push = (name: string, defaultClass?: true): void => {
     if (SKIP_EXPORTS.has(name) || seen.has(name)) return;
     seen.add(name);
-    out.push({ name, file: f.path });
+    out.push(
+      defaultClass
+        ? { name, file: f.path, defaultClass }
+        : { name, file: f.path },
+    );
   };
 
   if (isTsJsFile(f.path)) {
     const hunks = splitPatchHunks(f.patch);
     for (const hunk of hunks) {
+      const rightExports = extractTsJsExportsFromSnippet(
+        f.path,
+        hunk.rightLines.join("\n"),
+        false,
+      );
+      const leftExports = extractTsJsExportsFromSnippet(
+        f.path,
+        hunk.leftLines.join("\n"),
+        false,
+      );
+      if (parsed && hunk.deletions.length > 0) {
+        // The HEAD AST handles surviving declarations. The old side still
+        // identifies removed or renamed exports without tagging hunk context.
+        const surviving = new Set(rightExports);
+        for (const name of leftExports) {
+          if (!surviving.has(name)) push(name);
+        }
+        continue;
+      }
       if (hunk.headerText) {
         for (const name of extractTsJsExportsFromSnippet(
           f.path,
@@ -711,27 +798,21 @@ function extractFileExports(
           push(name);
         }
       }
-      for (const name of extractTsJsExportsFromSnippet(
-        f.path,
-        hunk.rightLines.join("\n"),
-        false,
-      )) {
-        push(name);
-      }
-      for (const name of extractTsJsExportsFromSnippet(
-        f.path,
-        hunk.leftLines.join("\n"),
-        false,
-      )) {
-        push(name);
-      }
+      for (const name of rightExports) push(name);
+      for (const name of leftExports) push(name);
     }
     if (parsed) {
       const changedLines = new Set(
         hunks.flatMap((hunk) => hunk.changedRightLines),
       );
-      if (changedLines.size > 0)
-        collectChangedTsJsExports(parsed, changedLines, push);
+      const deletions = new Map<number, string>();
+      for (const hunk of hunks) {
+        for (const { afterLine, firstContent } of hunk.deletions) {
+          if (firstContent) deletions.set(afterLine, firstContent);
+        }
+      }
+      if (changedLines.size > 0 || deletions.size > 0)
+        collectChangedTsJsExports(parsed, changedLines, deletions, push);
     }
     return out;
   }
@@ -2332,6 +2413,47 @@ function entryImportsSymbol(entry: CachedFile, name: string): boolean {
   return false;
 }
 
+function defaultImportModules(entry: CachedFile, caller: string): Set<string> {
+  const modules = new Set<string>();
+  if (!entry.parsed) return modules;
+  const resolver = createRequire(caller);
+  for (const stmt of entry.parsed.program.body) {
+    if (
+      stmt.type !== "ImportDeclaration" ||
+      stmt.importKind === "type" ||
+      !stmt.specifiers.some(
+        (spec) =>
+          spec.type === "ImportDefaultSpecifier" ||
+          (spec.type === "ImportSpecifier" &&
+            spec.importKind !== "type" &&
+            moduleExportName(spec.imported) === "default"),
+      )
+    )
+      continue;
+
+    const source = stmt.source.value;
+    const candidates = [source];
+    if (/^\.\.?\//.test(source) && !extname(source)) {
+      // Node's resolver omits TypeScript extensions on extensionless imports.
+      candidates.push(
+        `${source}.ts`,
+        `${source}.tsx`,
+        `${source}/index.ts`,
+        `${source}/index.tsx`,
+      );
+    }
+    for (const candidate of candidates) {
+      try {
+        modules.add(resolver.resolve(candidate));
+        break;
+      } catch {
+        // The review checkout may be missing dependencies or built output.
+      }
+    }
+  }
+  return modules;
+}
+
 function withContext(lines: readonly string[], site: CallSite): CallSite {
   const ctx: string[] = [];
   for (let i = site.line - 2; i >= 0 && ctx.length < 4; i--) {
@@ -2451,12 +2573,41 @@ export async function transitiveCallSites(
   // checkout for the changed exports and keep a site only when its file is in a
   // different package AND imports the symbol: the import gate separates a real
   // consumer from an unrelated same-named definition.
-  const declRootsByName = new Map<string, Set<string>>();
+  const declarations = new Map<
+    string,
+    { roots: Set<string>; exports: ChangedExport[] }
+  >();
   for (const c of changed) {
-    const roots = declRootsByName.get(c.name) ?? new Set<string>();
-    roots.add(packageRoot(cwd, c.file));
-    declRootsByName.set(c.name, roots);
+    const decl = declarations.get(c.name) ?? {
+      roots: new Set<string>(),
+      exports: [],
+    };
+    decl.roots.add(packageRoot(cwd, c.file));
+    decl.exports.push(c);
+    declarations.set(c.name, decl);
   }
+  const checkout = canonicalCheckout(cwd) ?? resolve(cwd);
+  const defaultModulesByFile = new Map<string, Set<string>>();
+  const importsExport = (site: CallSite, exported: ChangedExport): boolean => {
+    const entry = fileEntryOf(fileCache, cwd, site.path);
+    const memberSeparator = exported.name.lastIndexOf(".");
+    const importedName =
+      memberSeparator < 0
+        ? exported.name
+        : exported.name.slice(0, memberSeparator);
+    if (
+      (!exported.defaultClass || importedName !== "default") &&
+      entryImportsSymbol(entry, importedName)
+    )
+      return true;
+    if (!exported.defaultClass) return false;
+    let modules = defaultModulesByFile.get(site.path);
+    if (!modules) {
+      modules = defaultImportModules(entry, resolve(checkout, site.path));
+      defaultModulesByFile.set(site.path, modules);
+    }
+    return modules.has(resolve(checkout, exported.file));
+  };
   const wide = await findCallSites(
     cwd,
     changed.map((c) => c.name),
@@ -2465,20 +2616,18 @@ export async function transitiveCallSites(
     12,
     sharedCache,
     (s, name) => {
-      const ownedRoots = declRootsByName.get(name);
+      const decl = declarations.get(name);
       if (
-        ownedRoots?.has(packageRoot(cwd, s.path)) ||
+        !decl ||
+        decl.roots.has(packageRoot(cwd, s.path)) ||
         isDeclarationOrImport(s, name)
       ) {
         return false;
       }
       const entry = fileEntryOf(fileCache, cwd, s.path);
-      const memberSeparator = name.lastIndexOf(".");
-      const importedName =
-        memberSeparator < 0 ? name : name.slice(0, memberSeparator);
       return (
         !importLinesOf(entry).has(s.line) &&
-        entryImportsSymbol(entry, importedName)
+        decl.exports.some((exp) => importsExport(s, exp))
       );
     },
   );
@@ -2486,9 +2635,11 @@ export async function transitiveCallSites(
   for (const c of changed) {
     const key = rootKey(c);
     if (crossByExport.has(key)) continue;
-    const extra = (wide.get(c.name) ?? []).map((s) =>
-      withContext(fileEntryOf(fileCache, cwd, s.path).lines, s),
-    );
+    const extra = (wide.get(c.name) ?? [])
+      .filter((site) => importsExport(site, c))
+      .map((site) =>
+        withContext(fileEntryOf(fileCache, cwd, site.path).lines, site),
+      );
     if (extra.length > 0) crossByExport.set(key, extra);
   }
   if (crossByExport.size === 0) return groups;
