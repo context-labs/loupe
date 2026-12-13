@@ -112,25 +112,30 @@ CLI, GitHub Action, and `loupe mcp`, across both `whip.provider` and
   `NODE_OPTIONS`, `BUN_OPTIONS`). Those variables may be present in the runner or workstation env
   but are never a model-provider key, and naming one would send it to `baseUrl`.
 
-Additional `WhipGuard` rules enforced in **GitHub Action** and **`loupe mcp`**
-runs (which always attach a `WhipGuard`, checked across every provider in
-`whip.provider` and `whip.providers[]`, alongside a defense-in-depth re-check
-of `BLOCKED_API_KEY_ENVS`):
+Additional `WhipGuard` rules enforced in **GitHub Action**, **`loupe mcp`**,
+**auto-discovered `.loupe.json` / `.loupe/config.json` files in `loupe local`
+and `loupe fix`**, and **any `--config` path resolving inside the PR checkout
+during `loupe fix <pr>`** (which always attach a `WhipGuard`, checked across
+every provider in `whip.provider` and `whip.providers[]`, alongside a
+defense-in-depth re-check of `BLOCKED_API_KEY_ENVS`):
 
 - `baseUrl` must not contain embedded credentials (`username`/`password`) and
   may not target private, loopback, link-local, metadata, or local network
   addresses (including IPv6-mapped, IPv4-translated, NAT64, and 6to4 IPv4
   addresses; checked lexically on the URL hostname without DNS resolution).
 - Host allow-list: env `LOUPE_ALLOWED_PROVIDER_HOSTS` (comma-separated,
-  enforced in both the GitHub Action and `loupe mcp`, or via
-  `--allowed-provider-hosts` for `loupe mcp`). **Set** -> every configured
-  provider `baseUrl` host must be a member or the run fails. **Unset/empty** ->
-  any repo-supplied `whip` block is refused (fail closed); set
-  `LOUPE_ALLOWED_PROVIDER_HOSTS` to list every configured host before the
-  Action or MCP server will use it.
+  or via `--allowed-provider-hosts` for `loupe mcp`, `loupe local`, and
+  `loupe fix`). **Set** -> every configured provider `baseUrl` host must be a
+  member or the run fails. **Unset/empty** -> any repo-supplied `whip` block is
+  refused (fail closed); set `LOUPE_ALLOWED_PROVIDER_HOSTS` or pass
+  `--allowed-provider-hosts` to list every configured host before use. In
+  `loupe local` and `loupe fix`, `LOUPE_ALLOWED_PROVIDER_HOSTS` from
+  `process.env` is ignored (fail closed) whenever a Bun auto-loaded `.env*` file
+  in the working directory or checkout defines `LOUPE_ALLOWED_PROVIDER_HOSTS`;
+  pass `--allowed-provider-hosts` on the CLI instead.
 
-The direct local CLI (`loupe review`, `loupe local`, `loupe fix`) runs without a
-`WhipGuard` because the operator invokes it directly on their own config, so it
-skips the host allow-list, embedded-credential, and private/local-address
-checks (schema validation, including requiring an `https:` `baseUrl` and
-rejecting `BLOCKED_API_KEY_ENVS` names, still applies).
+Explicit operator-owned `--config` files outside a PR checkout (or passed
+directly to `loupe review`, `loupe local`, `loupe eval`, or
+`loupe fix --findings`) skip `WhipGuard` (host allow-list, embedded-credential,
+and private/local-address checks) while still enforcing the config schema's
+`https:` and `BLOCKED_API_KEY_ENVS` rules.
