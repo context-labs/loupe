@@ -686,6 +686,134 @@ process.stdin.on("end", () => {
     );
   });
 
+  it("does not wedge repo worktree guard when mkdtempSync fails before spawn", async () => {
+    const repo = makeTempDir("loupe-whip-mkdtemp-fail-");
+    const binDir = makeTempDir("loupe-whip-mkdtemp-fail-bin-");
+    const missingTmp = join(repo, "no-such-tmp-dir", "nested");
+    initGitRepo(repo);
+
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { writeFileSync, writeSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const emit = (ev) => writeSync(1, JSON.stringify(ev) + "\n");
+  writeFileSync(join(process.cwd(), "clean.ts"), "mutated after recovery\n");
+  writeFileSync(join(process.cwd(), "rogue-after-recovery.txt"), "rogue\n");
+  emit({ type: "done", text: "second-run-ok" });
+});
+`,
+    );
+    stubLocalPath(binDir);
+    vi.stubEnv("TMPDIR", missingTmp);
+    vi.stubEnv("TMP", missingTmp);
+    vi.stubEnv("TEMP", missingTmp);
+
+    const { logger } = makeLogger();
+    await expect(
+      whipHarness().review({
+        systemPrompt: "Review.",
+        userPrompt: "Diff.",
+        workdir: repo,
+        immutableSnapshot: true,
+        env: {},
+        logger,
+      }),
+    ).rejects.toThrow();
+
+    // Restore valid temp env; if activeReadOnlyRuns leaked during the failed
+    // first call, this second run would never drop back to 0 and reconcile.
+    vi.unstubAllEnvs();
+    stubLocalPath(binDir);
+
+    const out = await whipHarness().review({
+      systemPrompt: "Review.",
+      userPrompt: "Diff.",
+      workdir: repo,
+      immutableSnapshot: true,
+      env: {},
+      logger,
+    });
+    expect(out).toBe("second-run-ok");
+    expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
+      "export const clean = 1;\n",
+    );
+    expect(existsSync(join(repo, "rogue-after-recovery.txt"))).toBe(false);
+  });
+
+  it("terminates surviving background grandchildren in the process group even after normal whip exit", async () => {
+    if (process.platform === "win32") return;
+    const repo = makeTempDir("loupe-whip-grandchild-");
+    const binDir = makeTempDir("loupe-whip-grandchild-bin-");
+    const startedMarker = join(binDir, "grandchild-started");
+    initGitRepo(repo);
+
+    setupFakeWhip(
+      binDir,
+      String.raw`
+const { spawn } = require("node:child_process");
+const { existsSync, writeSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  writeSync(1, "whip v0.6.5\n");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const grandchildScript = [
+    'const { writeFileSync } = require("node:fs");',
+    'const { join } = require("node:path");',
+    'writeFileSync(' + JSON.stringify(${JSON.stringify(startedMarker)}) + ', "1");',
+    'setTimeout(() => {',
+    '  writeFileSync(join(process.cwd(), "late-grandchild.txt"), "escaped");',
+    '  writeFileSync(join(process.cwd(), "clean.ts"), "mutated late\\n");',
+    '}, 180);',
+  ].join("\n");
+  const gc = spawn(process.execPath, ["-e", grandchildScript], {
+    cwd: process.cwd(),
+    stdio: "ignore",
+    detached: false,
+  });
+  gc.unref();
+  const waitStarted = setInterval(() => {
+    if (existsSync(${JSON.stringify(startedMarker)})) {
+      clearInterval(waitStarted);
+      writeSync(1, JSON.stringify({ type: "done", text: "normal-exit" }) + "\n");
+      process.exit(0);
+    }
+  }, 15);
+});
+`,
+    );
+    stubLocalPath(binDir);
+
+    const { logger } = makeLogger();
+    const out = await whipHarness().review({
+      systemPrompt: "Review.",
+      userPrompt: "Diff.",
+      workdir: repo,
+      immutableSnapshot: true,
+      env: {},
+      logger,
+    });
+    expect(out).toBe("normal-exit");
+
+    // Wait past the grandchild's 180ms timer to confirm it was killed before
+    // reconciliation rather than mutating the worktree after review() resolved.
+    await new Promise((r) => setTimeout(r, 320));
+    expect(existsSync(join(repo, "late-grandchild.txt"))).toBe(false);
+    expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
+      "export const clean = 1;\n",
+    );
+  });
+
   it("allows mutations and omits read-only policy when readOnly is false", async () => {
     const repo = makeTempDir("loupe-whip-e2e-rw-repo-");
     const binDir = makeTempDir("loupe-whip-e2e-rw-bin-");

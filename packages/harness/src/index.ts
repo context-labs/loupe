@@ -1380,24 +1380,25 @@ async function waitForChildProcessTreeExit(
       if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
       if (hardCapTimer !== undefined) clearTimeout(hardCapTimer);
     }
+  }
 
-    // Confirm no detached process-group members survive after the direct child closes.
-    const pid = child.pid;
-    if (detached && pid && process.platform !== "win32") {
-      const groupAlive = (): boolean => {
-        try {
-          process.kill(-pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      if (groupAlive()) {
-        killProcessTree(child, "SIGKILL", detached);
-        const deadline = Date.now() + 1_000;
-        while (Date.now() < deadline && groupAlive()) {
-          await new Promise((r) => setTimeout(r, 25));
-        }
+  // Confirm no detached process-group members survive after the direct child closes,
+  // even on normal exit (a background grandchild with redirected stdio could outlive it).
+  const pid = child.pid;
+  if (detached && pid && process.platform !== "win32") {
+    const groupAlive = (): boolean => {
+      try {
+        process.kill(-pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (groupAlive()) {
+      killProcessTree(child, "SIGKILL", detached);
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline && groupAlive()) {
+        await new Promise((r) => setTimeout(r, 25));
       }
     }
   }
@@ -2390,35 +2391,6 @@ export function whipHarness(options?: {
         ctx.systemPrompt,
         ctx.readOnly,
       );
-      const guardedRepoRoot = resolveGitRepoRoot(ctx.workdir);
-      const runAttributedPaths = new Set<string>();
-      const pendingTerminations: Array<() => Promise<void>> = [];
-      let registeredGuard = false;
-      if (guardedRepoRoot) {
-        await withRepoWorktreeLock(guardedRepoRoot, (guard) => {
-          if (readOnly) {
-            guard.activeReadOnlyRuns += 1;
-            if (guard.activeReadOnlyRuns === 1) {
-              guard.baseline = snapshotGitWorktree(guardedRepoRoot);
-              guard.attributedPaths = new Set();
-              guard.writeOverlapDuringCohort = guard.activeWriteRuns > 0;
-              guard.allImmutableSnapshots = ctx.immutableSnapshot === true;
-            } else {
-              if (guard.activeWriteRuns > 0) {
-                guard.writeOverlapDuringCohort = true;
-              }
-              guard.allImmutableSnapshots =
-                guard.allImmutableSnapshots && ctx.immutableSnapshot === true;
-            }
-          } else {
-            guard.activeWriteRuns += 1;
-            if (guard.activeReadOnlyRuns > 0) {
-              guard.writeOverlapDuringCohort = true;
-            }
-          }
-          registeredGuard = true;
-        });
-      }
       const tempDir =
         whipEnv["WHIP_HOME"] ?? mkdtempSync(join(tmpdir(), "loupe-whip-"));
       const systemFilePath = join(tempDir, "system-prompt.txt");
@@ -2426,7 +2398,36 @@ export function whipHarness(options?: {
       let cacheKey = ctx.cacheKey
         ? normalizePromptCacheKey(ctx.cacheKey)
         : undefined;
+      const guardedRepoRoot = resolveGitRepoRoot(ctx.workdir);
+      const runAttributedPaths = new Set<string>();
+      const pendingTerminations: Array<() => Promise<void>> = [];
+      let registeredGuard = false;
       try {
+        if (guardedRepoRoot) {
+          await withRepoWorktreeLock(guardedRepoRoot, (guard) => {
+            if (readOnly) {
+              if (guard.activeReadOnlyRuns === 0) {
+                guard.baseline = snapshotGitWorktree(guardedRepoRoot);
+                guard.attributedPaths = new Set();
+                guard.writeOverlapDuringCohort = guard.activeWriteRuns > 0;
+                guard.allImmutableSnapshots = ctx.immutableSnapshot === true;
+              } else {
+                if (guard.activeWriteRuns > 0) {
+                  guard.writeOverlapDuringCohort = true;
+                }
+                guard.allImmutableSnapshots =
+                  guard.allImmutableSnapshots && ctx.immutableSnapshot === true;
+              }
+              guard.activeReadOnlyRuns += 1;
+            } else {
+              guard.activeWriteRuns += 1;
+              if (guard.activeReadOnlyRuns > 0) {
+                guard.writeOverlapDuringCohort = true;
+              }
+            }
+            registeredGuard = true;
+          });
+        }
         if (useSystemFile)
           writeFileSync(systemFilePath, effectiveSystemPrompt, "utf8");
         if (resolvedModel) ctx.onResolvedModel?.(resolvedModel);
