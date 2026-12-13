@@ -739,6 +739,7 @@ export async function changedLinesBetweenViaApi(
   base: string,
   head: string,
   logger?: Logger,
+  targetPaths?: ReadonlySet<string>,
 ): Promise<Map<string, Set<number>> | undefined> {
   if (!GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) return undefined;
   if (typeof octokit.repos?.compareCommits !== "function") return undefined;
@@ -749,8 +750,35 @@ export async function changedLinesBetweenViaApi(
       base,
       head,
     });
-    const result = new Map<string, Set<number>>();
     const files = data.files ?? [];
+    if (files.length >= COMPARE_FILE_CAP) {
+      logger?.warn(
+        "GitHub compare hit 300-file cap; skipping compare fallback for incremental touched lines",
+        {
+          base: base.slice(0, 7),
+          head: head.slice(0, 7),
+          files: files.length,
+        },
+      );
+      return undefined;
+    }
+    const missingPatch = files.some(
+      (file) =>
+        file.status !== "removed" &&
+        !file.patch &&
+        (!targetPaths || targetPaths.has(file.filename)),
+    );
+    if (missingPatch) {
+      logger?.warn(
+        "GitHub compare omitted patch for changed file; skipping compare fallback for incremental touched lines",
+        {
+          base: base.slice(0, 7),
+          head: head.slice(0, 7),
+        },
+      );
+      return undefined;
+    }
+    const result = new Map<string, Set<number>>();
     for (const file of files) {
       if (file.status === "removed" || !file.patch) continue;
       const lines = parseChangedLinesFromPatch(file.patch);
@@ -760,7 +788,6 @@ export async function changedLinesBetweenViaApi(
       base: base.slice(0, 7),
       head: head.slice(0, 7),
       files: result.size,
-      ...(files.length >= COMPARE_FILE_CAP ? { truncated: true } : {}),
     });
     return result;
   } catch (err) {
@@ -6881,6 +6908,7 @@ export async function postReview(
       opts.priorSha,
       opts.headSha,
       logger,
+      new Set(prior.threads.map((t) => t.path)),
     );
   }
 

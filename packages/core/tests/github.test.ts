@@ -9415,5 +9415,79 @@ describe("degraded reviews do not advance incremental baseline", () => {
         logger,
       ),
     ).resolves.toBeUndefined();
+
+    // Truncated compare responses (at GitHub's 300-file cap) fail closed.
+    const cappedApi = {
+      repos: {
+        compareCommits: vi.fn(async () => ({
+          data: {
+            files: Array.from({ length: 300 }, (_, i) => ({
+              filename: `src/f${i}.ts`,
+              status: "modified",
+              patch: "@@ -1 +1 @@\n-a\n+b",
+            })),
+          },
+        })),
+      },
+    };
+    await expect(
+      changedLinesBetweenViaApi(
+        cappedApi as never,
+        ref,
+        shaPrev,
+        shaNext,
+        logger,
+      ),
+    ).resolves.toBeUndefined();
+
+    // Omitted patch on a target file (or when targetPaths is omitted) fails closed,
+    // while an omitted patch on an unrelated binary/asset file outside targetPaths does not.
+    const omittedPatchApi = {
+      repos: {
+        compareCommits: vi.fn(async () => ({
+          data: {
+            files: [
+              {
+                filename: "src/docs-hygiene.test.ts",
+                status: "modified",
+                patch: "@@ -19,3 +19,3 @@\n ctx\n-old\n+new\n ctx",
+              },
+              {
+                filename: "assets/logo.png",
+                status: "modified",
+              },
+            ],
+          },
+        })),
+      },
+    };
+    await expect(
+      changedLinesBetweenViaApi(
+        omittedPatchApi as never,
+        ref,
+        shaPrev,
+        shaNext,
+        logger,
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      changedLinesBetweenViaApi(
+        omittedPatchApi as never,
+        ref,
+        shaPrev,
+        shaNext,
+        logger,
+        new Set(["assets/logo.png"]),
+      ),
+    ).resolves.toBeUndefined();
+    const filtered = await changedLinesBetweenViaApi(
+      omittedPatchApi as never,
+      ref,
+      shaPrev,
+      shaNext,
+      logger,
+      new Set(["src/docs-hygiene.test.ts"]),
+    );
+    expect(filtered?.get("src/docs-hygiene.test.ts")).toEqual(new Set([20]));
   });
 });
