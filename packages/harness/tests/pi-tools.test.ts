@@ -19,10 +19,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
+  clearGitNeutralizerCache,
   createGitTrackedLookup,
   createPiScanCache,
   createPiTools,
   isSensitivePath,
+  isShallowOrBloblessRepo,
   type CreatePiToolsOptions,
   type PiToolMetrics,
 } from "../src/pi-tools";
@@ -817,6 +819,148 @@ describe("git_inspect show revision-count flags", () => {
     });
     expect(typoArg.isError).toBe(true);
     expect(textOf(typoArg)).not.toContain("shallow or partial clone");
+  });
+});
+
+describe("shallow and blobless clone awareness in git_inspect", () => {
+  const initRepo = (dir: string): void => {
+    expect(spawnSync("git", ["init"], { cwd: dir }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: dir,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: dir });
+    writeFileSync(join(dir, "file.txt"), "v1\n");
+    spawnSync("git", ["add", "."], { cwd: dir });
+    expect(
+      spawnSync("git", ["commit", "-m", "first"], { cwd: dir }).status,
+    ).toBe(0);
+    writeFileSync(join(dir, "file.txt"), "v2\n");
+    spawnSync("git", ["add", "."], { cwd: dir });
+    expect(
+      spawnSync("git", ["commit", "-m", "second"], { cwd: dir }).status,
+    ).toBe(0);
+  };
+
+  it("keeps default git_inspect description for full repositories and non-git directories", () => {
+    clearGitNeutralizerCache();
+    const fullRepo = makeTempDir("loupe-full-repo-");
+    initRepo(fullRepo);
+
+    expect(isShallowOrBloblessRepo(fullRepo)).toBe(false);
+    const fullTool = createPiTools({
+      workdir: fullRepo,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(fullTool?.description).not.toMatch(/shallow|blobless/i);
+
+    const nonGit = makeTempDir("loupe-non-git-");
+    expect(isShallowOrBloblessRepo(nonGit)).toBe(false);
+    const nonGitTool = createPiTools({
+      workdir: nonGit,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(nonGitTool?.description).not.toMatch(/shallow|blobless/i);
+  });
+
+  it("detects shallow clones (.git/shallow and linked worktrees) and appends guidance to git_inspect description", () => {
+    clearGitNeutralizerCache();
+    const originRepo = makeTempDir("loupe-origin-repo-");
+    initRepo(originRepo);
+
+    const shallowClone = makeTempDir("loupe-shallow-clone-");
+    expect(
+      spawnSync(
+        "git",
+        ["clone", "--depth=1", `file://${originRepo}`, shallowClone],
+        { encoding: "utf8" },
+      ).status,
+    ).toBe(0);
+
+    expect(isShallowOrBloblessRepo(shallowClone)).toBe(true);
+    const shallowTool = createPiTools({
+      workdir: shallowClone,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(shallowTool?.description).toContain("shallow or blobless clone");
+    expect(shallowTool?.description).toContain("read_files/grep_files");
+    expect(shallowTool?.description).toContain("PR diff");
+
+    // Linked worktree backed by a shallow common dir is also detected.
+    const linkedWt = makeTempDir("loupe-shallow-wt-");
+    rmSync(linkedWt, { recursive: true, force: true });
+    expect(
+      spawnSync(
+        "git",
+        ["-C", shallowClone, "worktree", "add", "--detach", linkedWt, "HEAD"],
+        { encoding: "utf8" },
+      ).status,
+    ).toBe(0);
+    expect(isShallowOrBloblessRepo(linkedWt)).toBe(true);
+    const wtTool = createPiTools({
+      workdir: linkedWt,
+      agentic: true,
+      readOnly: true,
+    }).find((t) => t.name === "git_inspect");
+    expect(wtTool?.description).toContain("shallow or blobless clone");
+  });
+
+  it("detects promisor remotes and promisor metadata files, and invalidates cached status when metadata changes", () => {
+    clearGitNeutralizerCache();
+    const promisorConfigRepo = makeTempDir("loupe-promisor-config-");
+    initRepo(promisorConfigRepo);
+    expect(isShallowOrBloblessRepo(promisorConfigRepo)).toBe(false);
+
+    // Setting remote.origin.promisor=true invalidates the fingerprinted cache.
+    expect(
+      spawnSync("git", ["config", "remote.origin.promisor", "true"], {
+        cwd: promisorConfigRepo,
+      }).status,
+    ).toBe(0);
+    expect(isShallowOrBloblessRepo(promisorConfigRepo)).toBe(true);
+    expect(
+      createPiTools({
+        workdir: promisorConfigRepo,
+        agentic: true,
+        readOnly: true,
+      }).find((t) => t.name === "git_inspect")?.description,
+    ).toContain("shallow or blobless clone");
+
+    // Explicit false does not falsely mark a full repo as blobless.
+    const promisorFalseRepo = makeTempDir("loupe-promisor-false-");
+    initRepo(promisorFalseRepo);
+    expect(
+      spawnSync("git", ["config", "remote.origin.promisor", "false"], {
+        cwd: promisorFalseRepo,
+      }).status,
+    ).toBe(0);
+    expect(isShallowOrBloblessRepo(promisorFalseRepo)).toBe(false);
+
+    // .git/objects/info/promisor file is detected.
+    const promisorInfoRepo = makeTempDir("loupe-promisor-info-");
+    initRepo(promisorInfoRepo);
+    mkdirSync(join(promisorInfoRepo, ".git", "objects", "info"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(promisorInfoRepo, ".git", "objects", "info", "promisor"),
+      "",
+    );
+    expect(isShallowOrBloblessRepo(promisorInfoRepo)).toBe(true);
+
+    // .git/objects/pack/*.promisor file is detected.
+    const promisorPackRepo = makeTempDir("loupe-promisor-pack-");
+    initRepo(promisorPackRepo);
+    mkdirSync(join(promisorPackRepo, ".git", "objects", "pack"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(promisorPackRepo, ".git", "objects", "pack", "pack-abc.promisor"),
+      "",
+    );
+    expect(isShallowOrBloblessRepo(promisorPackRepo)).toBe(true);
   });
 });
 

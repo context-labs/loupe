@@ -5,6 +5,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -2864,10 +2865,19 @@ type CachedGitNeutralizers = {
 const gitNeutralizerCache = new Map<string, CachedGitNeutralizers>();
 let gitNeutralizerProbeCount = 0;
 
-/** Clear the per-repository git config neutralizer cache (for testing or reset). */
+type CachedShallowRepoCheck = {
+  readonly fingerprint: string;
+  readonly isShallowOrBlobless: boolean;
+};
+
+const MAX_SHALLOW_REPO_CACHE_ENTRIES = 256;
+const shallowRepoCache = new Map<string, CachedShallowRepoCheck>();
+
+/** Clear the per-repository git config neutralizer and shallow-clone caches (for testing or reset). */
 export function clearGitNeutralizerCache(): void {
   gitNeutralizerCache.clear();
   gitNeutralizerProbeCount = 0;
+  shallowRepoCache.clear();
 }
 
 /** Return the number of `git config --list` probes executed since process start or last cache clear. */
@@ -4158,13 +4168,14 @@ type ReadSliceResult = {
  * - read-only agentic (`readOnly: true`): read_file, read_files, grep_files, find_files, git_inspect
  * - writable agentic (`readOnly: false`): read-only tools plus write_file and edit_file
  */
-function resolveGitExcludeFile(realGitRoot: string): string | undefined {
+function resolveGitDirs(
+  realGitRoot: string,
+): { readonly gitDir: string; readonly commonDir: string } | undefined {
   const dotGit = join(realGitRoot, ".git");
   try {
     const st = statSync(dotGit);
     if (st.isDirectory()) {
-      const candidate = join(dotGit, "info", "exclude");
-      return existsSync(candidate) ? candidate : undefined;
+      return { gitDir: dotGit, commonDir: dotGit };
     }
     if (st.isFile()) {
       const text = readFileSync(dotGit, "utf8");
@@ -4175,19 +4186,157 @@ function resolveGitExcludeFile(realGitRoot: string): string | undefined {
       if (existsSync(commonDirFile)) {
         const commonRel = readFileSync(commonDirFile, "utf8").trim();
         if (commonRel) {
-          const commonCandidate = join(
-            resolve(gitDir, commonRel),
-            "info",
-            "exclude",
-          );
-          if (existsSync(commonCandidate)) return commonCandidate;
+          return { gitDir, commonDir: resolve(gitDir, commonRel) };
         }
       }
-      const directCandidate = join(gitDir, "info", "exclude");
-      return existsSync(directCandidate) ? directCandidate : undefined;
+      return { gitDir, commonDir: gitDir };
     }
   } catch {
     return undefined;
+  }
+  return undefined;
+}
+
+function hasPromisorPackFile(packDir: string): boolean {
+  try {
+    return readdirSync(packDir).some((entry) => entry.endsWith(".promisor"));
+  } catch {
+    return false;
+  }
+}
+
+function hasPromisorRemoteConfig(realRoot: string): boolean {
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_CEILING_DIRECTORIES: dirname(realRoot),
+  };
+  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  const res = spawnSync(
+    "git",
+    [
+      "-C",
+      realRoot,
+      "--no-pager",
+      "config",
+      "--no-includes",
+      "--local",
+      "--get-regexp",
+      "^(remote\\..+\\.(promisor|partialclonefilter)|extensions\\.partialclone)$",
+    ],
+    {
+      cwd: realRoot,
+      env,
+      encoding: "utf8",
+      timeout: 2_000,
+      maxBuffer: 64 * 1024,
+    },
+  );
+  if (res.error || res.status !== 0 || !res.stdout) {
+    return false;
+  }
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const spaceIdx = line.search(/\s/);
+    const key = (
+      spaceIdx === -1 ? line : line.slice(0, spaceIdx)
+    ).toLowerCase();
+    const val = (spaceIdx === -1 ? "" : line.slice(spaceIdx + 1))
+      .trim()
+      .toLowerCase();
+    if (key.endsWith(".promisor")) {
+      if (
+        val === "" ||
+        val === "true" ||
+        val === "yes" ||
+        val === "on" ||
+        val === "1"
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      (key.endsWith(".partialclonefilter") ||
+        key === "extensions.partialclone") &&
+      val.length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detect whether `workdir` (or its enclosing git checkout) is a shallow or
+ * blobless/partial clone where parent commits or historical objects are
+ * unavailable locally. Results are fingerprinted and cached per repository root.
+ */
+export function isShallowOrBloblessRepo(workdir: string): boolean {
+  const base = resolve(workdir);
+  const realBase = existsSync(base) ? realpathSync(base) : base;
+  const repoPrefix = computeWorkdirRepoPrefix(realBase);
+  const realRoot =
+    resolveGitWorktreeInfo(realBase, repoPrefix)?.realGitRoot ?? realBase;
+  const gitDirs = resolveGitDirs(realRoot);
+  if (!gitDirs) return false;
+
+  const { gitDir, commonDir } = gitDirs;
+  const dotGit = join(realRoot, ".git");
+  const gitShallowPath = join(gitDir, "shallow");
+  const commonShallowPath = join(commonDir, "shallow");
+  const promisorInfoPath = join(commonDir, "objects", "info", "promisor");
+  const packDirPath = join(commonDir, "objects", "pack");
+  const commonConfigPath = join(commonDir, "config");
+  const gitConfigPath = join(gitDir, "config");
+
+  const fingerprintParts = [
+    statFingerprint(dotGit),
+    statFingerprint(gitShallowPath),
+    statFingerprint(commonShallowPath),
+    statFingerprint(promisorInfoPath),
+    statFingerprint(packDirPath),
+    statFingerprint(commonConfigPath),
+  ];
+  if (gitDir !== commonDir) {
+    fingerprintParts.push(statFingerprint(gitConfigPath));
+  }
+  const fingerprint = fingerprintParts.join("|");
+
+  const cached = shallowRepoCache.get(realRoot);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached.isShallowOrBlobless;
+  }
+
+  const isShallowOrBlobless =
+    existsSync(gitShallowPath) ||
+    existsSync(commonShallowPath) ||
+    existsSync(promisorInfoPath) ||
+    hasPromisorPackFile(packDirPath) ||
+    hasPromisorRemoteConfig(realRoot);
+
+  if (shallowRepoCache.size >= MAX_SHALLOW_REPO_CACHE_ENTRIES) {
+    const oldest = shallowRepoCache.keys().next().value;
+    if (oldest !== undefined) shallowRepoCache.delete(oldest);
+  }
+  shallowRepoCache.set(realRoot, { fingerprint, isShallowOrBlobless });
+  return isShallowOrBlobless;
+}
+
+function resolveGitExcludeFile(realGitRoot: string): string | undefined {
+  const gitDirs = resolveGitDirs(realGitRoot);
+  if (!gitDirs) return undefined;
+  const commonCandidate = join(gitDirs.commonDir, "info", "exclude");
+  if (existsSync(commonCandidate)) return commonCandidate;
+  if (gitDirs.gitDir !== gitDirs.commonDir) {
+    const directCandidate = join(gitDirs.gitDir, "info", "exclude");
+    if (existsSync(directCandidate)) return directCandidate;
   }
   return undefined;
 }
@@ -4232,6 +4381,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   const realBase = existsSync(base) ? realpathSync(base) : base;
   const workdirRepoPrefix = computeWorkdirRepoPrefix(realBase);
   const gitWorktreeInfo = resolveGitWorktreeInfo(realBase, workdirRepoPrefix);
+  const shallowOrBloblessRepo = isShallowOrBloblessRepo(
+    gitWorktreeInfo?.realGitRoot ?? realBase,
+  );
   const secrets = opts.secrets ?? [];
   const allowedReadSet = canonicalizeAllowedReadFiles(opts.allowedReadPaths);
   const metrics = opts.metrics;
@@ -5988,8 +6140,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   const gitInspectTool: AgentTool<typeof gitInspectSchema, undefined> = {
     name: "git_inspect",
     label: "Git inspect",
-    description:
-      "Run read-only git inspection (log, show, blame, status, diff) inside the repository workdir.",
+    description: shallowOrBloblessRepo
+      ? "Run read-only git inspection (log, show, blame, status, diff) inside the repository workdir. Note: this checkout is a shallow or blobless clone, so parent commits and historical git objects are unavailable; use the provided PR diff and read_files/grep_files instead of git_inspect history lookups."
+      : "Run read-only git inspection (log, show, blame, status, diff) inside the repository workdir.",
     parameters: gitInspectSchema,
     executionMode: "parallel",
     execute: async (_id, params, signal) => {

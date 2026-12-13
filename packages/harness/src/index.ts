@@ -1,8 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 
 import type { Logger } from "@loupe/logger";
 
@@ -51,6 +51,7 @@ export {
   createPiScanCache,
   createPiTools,
   isSensitivePath,
+  isShallowOrBloblessRepo,
   PiScanCache,
   resolveJailedPath,
   resolveReadablePath,
@@ -369,6 +370,11 @@ export type Harness = {
   readonly credentialKeys: readonly string[];
   /** Optional runtime capability flags; omitted fields default to `true`. */
   readonly capabilities?: HarnessCapabilities;
+  /**
+   * True when the harness handles turn-level transient retries internally,
+   * so callers can avoid wrapping it in redundant full-session retries.
+   */
+  readonly handlesTransientRetries?: boolean;
   /** Is the harness installed and runnable? */
   available(): Promise<boolean>;
   review(ctx: HarnessContext): Promise<string>;
@@ -840,8 +846,294 @@ function whipSecretValues(ctx: HarnessContext): string[] {
   return out;
 }
 
-export const DEFAULT_WHIP_MAX_TURN_THINKING_CHARS = 120_000;
-export const DEFAULT_WHIP_MAX_TURN_THINKING_MS = 180_000;
+export const DEFAULT_WHIP_MAX_TURN_THINKING_CHARS = 60_000;
+export const DEFAULT_WHIP_MAX_TURN_THINKING_MS = 90_000;
+
+/** Tools considered file-mutating when observed on a read-only `whip` stream. */
+export const WHIP_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  "write",
+  "edit",
+  "apply_patch",
+]);
+
+/** Concise strict read-only policy appended to `whip`'s system prompt when `ctx.readOnly !== false`. */
+export const WHIP_READ_ONLY_POLICY =
+  "## Read-Only Review Policy\n" +
+  "This review session is strictly read-only. Do NOT call `write`, `edit`, `apply_patch`, `subagent`, or `todowrite`, and do NOT run file-mutating `bash` commands (no redirects, `sed -i`, `rm`, `mv`, `cp`, `touch`, `git checkout`, `git apply`, `git reset`, or package installs). Prefer `read` and `rg` over raw `bash` or `sed` when inspecting files.";
+
+/** Append {@link WHIP_READ_ONLY_POLICY} unless the caller explicitly sets `readOnly: false`. */
+export function buildWhipSystemPrompt(
+  systemPrompt: string,
+  readOnly?: boolean,
+): string {
+  if (readOnly === false) return systemPrompt;
+  if (!systemPrompt) return WHIP_READ_ONLY_POLICY;
+  return `${systemPrompt}\n\n${WHIP_READ_ONLY_POLICY}`;
+}
+
+export type GitWorktreeSnapshot = {
+  readonly repoRoot: string;
+  /** Map from repo-relative path to its 2-character porcelain status code. */
+  readonly entries: ReadonlyMap<string, string>;
+};
+
+export type GitWorktreeReconciliationPlan = {
+  /** Paths newly staged in the index during the run. */
+  readonly stagedToUnstage: readonly string[];
+  /** Tracked paths clean before the run that were modified/deleted during the run. */
+  readonly trackedToRestore: readonly string[];
+  /** Untracked paths newly created during the run. */
+  readonly untrackedToRemove: readonly string[];
+};
+
+function unquotePorcelainPath(raw: string): string {
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replace(/\\(["\\tnr])/g, (_, ch: string) => {
+      if (ch === "t") return "\t";
+      if (ch === "n") return "\n";
+      if (ch === "r") return "\r";
+      return ch;
+    });
+  }
+  return raw;
+}
+
+/**
+ * Parse `git status --porcelain -uall` (with or without `-z`) into a map from
+ * repo-relative path to its two-character status code. Renames (`R`) expand
+ * into the new path (`A `) and the original path (`D `) so reconciliation can
+ * unstage/remove the new path and restore the original tracked path.
+ */
+export function parseGitPorcelainStatus(
+  output: string,
+): ReadonlyMap<string, string> {
+  const entries = new Map<string, string>();
+  if (!output) return entries;
+
+  if (output.includes("\0")) {
+    const tokens = output.split("\0");
+    if (tokens.length > 0 && tokens[tokens.length - 1] === "") {
+      tokens.pop();
+    }
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i] ?? "";
+      if (token.length < 4 || token[2] !== " ") continue;
+      const status = token.slice(0, 2);
+      const path = token.slice(3);
+      const isRename = status[0] === "R" || status[1] === "R";
+      const isCopy = status[0] === "C" || status[1] === "C";
+      if (isRename || isCopy) {
+        const origPath = tokens[i + 1];
+        if (origPath !== undefined) i += 1;
+        if (path) entries.set(path, "A ");
+        if (isRename && origPath) entries.set(origPath, "D ");
+        continue;
+      }
+      if (path) entries.set(path, status);
+    }
+    return entries;
+  }
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (rawLine.length < 4 || rawLine[2] !== " ") continue;
+    const status = rawLine.slice(0, 2);
+    const rest = rawLine.slice(3);
+    const isRename = status[0] === "R" || status[1] === "R";
+    const isCopy = status[0] === "C" || status[1] === "C";
+    if (isRename || isCopy) {
+      const arrowIdx = rest.indexOf(" -> ");
+      if (arrowIdx !== -1) {
+        const origPath = unquotePorcelainPath(rest.slice(0, arrowIdx));
+        const newPath = unquotePorcelainPath(rest.slice(arrowIdx + 4));
+        if (newPath) entries.set(newPath, "A ");
+        if (isRename && origPath) entries.set(origPath, "D ");
+        continue;
+      }
+    }
+    const path = unquotePorcelainPath(rest);
+    if (path) entries.set(path, status);
+  }
+  return entries;
+}
+
+/**
+ * Compute the minimal reconciliation plan to undo changes made between two
+ * worktree snapshots while strictly preserving any path that was already dirty
+ * or untracked in `before`.
+ */
+export function diffGitWorktreeSnapshots(
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+): GitWorktreeReconciliationPlan {
+  const stagedToUnstage: string[] = [];
+  const trackedToRestore: string[] = [];
+  const untrackedToRemove: string[] = [];
+
+  for (const [path, status] of after) {
+    if (before.has(path)) continue;
+    if (status === "!!") continue;
+    if (status === "??") {
+      untrackedToRemove.push(path);
+      continue;
+    }
+    const indexStatus = status[0] ?? " ";
+    const worktreeStatus = status[1] ?? " ";
+    if (indexStatus === "A") {
+      stagedToUnstage.push(path);
+      untrackedToRemove.push(path);
+      continue;
+    }
+    if (indexStatus !== " " && indexStatus !== "?") {
+      stagedToUnstage.push(path);
+    }
+    if (worktreeStatus !== " " || indexStatus !== " ") {
+      trackedToRestore.push(path);
+    }
+  }
+
+  stagedToUnstage.sort();
+  trackedToRestore.sort();
+  untrackedToRemove.sort();
+  return { stagedToUnstage, trackedToRestore, untrackedToRemove };
+}
+
+function safeGitEnv(): Record<string, string> {
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  return env;
+}
+
+/**
+ * Snapshot git worktree cleanliness (`git status --porcelain -z -uall`) for a
+ * directory inside a git repository. Returns `undefined` when `workdir` is not
+ * in a git repository or `git` is unavailable.
+ */
+export function snapshotGitWorktree(
+  workdir: string,
+): GitWorktreeSnapshot | undefined {
+  const env = safeGitEnv();
+  const topRes = spawnSync(
+    "git",
+    ["-C", workdir, "rev-parse", "--show-toplevel"],
+    {
+      cwd: workdir,
+      env,
+      encoding: "utf8",
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+    },
+  );
+  if (topRes.error || topRes.status !== 0) return undefined;
+  const rawTop = topRes.stdout.trim();
+  if (!rawTop) return undefined;
+  let repoRoot: string;
+  try {
+    repoRoot = realpathSync(rawTop);
+  } catch {
+    repoRoot = resolve(rawTop);
+  }
+
+  const statusRes = spawnSync(
+    "git",
+    ["-C", repoRoot, "status", "--porcelain", "-z", "-uall"],
+    {
+      cwd: repoRoot,
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    },
+  );
+  if (statusRes.error || statusRes.status !== 0) return undefined;
+  return {
+    repoRoot,
+    entries: parseGitPorcelainStatus(statusRes.stdout),
+  };
+}
+
+const GIT_PATH_CHUNK_SIZE = 200;
+
+/**
+ * Restore tracked files newly modified during a read-only run and unlink newly
+ * created untracked files, without touching any file that was already dirty or
+ * untracked in `before`.
+ */
+export function reconcileGitWorktree(
+  before: GitWorktreeSnapshot,
+  after: GitWorktreeSnapshot,
+  logger?: Logger,
+): GitWorktreeReconciliationPlan {
+  const plan = diffGitWorktreeSnapshots(before.entries, after.entries);
+  if (
+    plan.stagedToUnstage.length === 0 &&
+    plan.trackedToRestore.length === 0 &&
+    plan.untrackedToRemove.length === 0
+  ) {
+    return plan;
+  }
+
+  const repoRoot = before.repoRoot;
+  const env = safeGitEnv();
+
+  for (let i = 0; i < plan.stagedToUnstage.length; i += GIT_PATH_CHUNK_SIZE) {
+    const chunk = plan.stagedToUnstage.slice(i, i + GIT_PATH_CHUNK_SIZE);
+    const resetRes = spawnSync(
+      "git",
+      ["-C", repoRoot, "reset", "-q", "HEAD", "--", ...chunk],
+      { cwd: repoRoot, env, encoding: "utf8", timeout: 10_000 },
+    );
+    if (resetRes.error || resetRes.status !== 0) {
+      spawnSync(
+        "git",
+        ["-C", repoRoot, "rm", "--cached", "-q", "-f", "--", ...chunk],
+        { cwd: repoRoot, env, encoding: "utf8", timeout: 10_000 },
+      );
+    }
+  }
+
+  for (let i = 0; i < plan.trackedToRestore.length; i += GIT_PATH_CHUNK_SIZE) {
+    const chunk = plan.trackedToRestore.slice(i, i + GIT_PATH_CHUNK_SIZE);
+    spawnSync("git", ["-C", repoRoot, "checkout", "--", ...chunk], {
+      cwd: repoRoot,
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+  }
+
+  for (const rel of plan.untrackedToRemove) {
+    const abs = resolve(repoRoot, rel);
+    const relFromRoot = relative(repoRoot, abs);
+    if (
+      !relFromRoot ||
+      relFromRoot.startsWith("..") ||
+      relFromRoot === ".git" ||
+      relFromRoot.startsWith(`.git${sep}`) ||
+      relFromRoot.startsWith(".git/")
+    ) {
+      continue;
+    }
+    try {
+      rmSync(abs, { force: true, recursive: true });
+    } catch {
+      // Best-effort removal so one failed unlink does not skip remaining paths.
+    }
+  }
+
+  logger?.warn("reverted worktree mutations made during read-only whip run", {
+    stagedUnstaged: plan.stagedToUnstage,
+    trackedRestored: plan.trackedToRestore,
+    untrackedRemoved: plan.untrackedToRemove,
+  });
+  return plan;
+}
 
 type WhipStreamingOptions = {
   readonly maxTurnThinkingChars?: number;
@@ -1161,6 +1453,22 @@ export function runWhipStreaming(
           if (event["name"] === "subagent") {
             inFlightSubagents += 1;
             if (inFlightSubagents === 1) idleTimer.pause();
+          }
+          if (
+            ctx.readOnly !== false &&
+            typeof event["name"] === "string" &&
+            WHIP_MUTATING_TOOLS.has(event["name"].toLowerCase())
+          ) {
+            log.warn("mutating tool call emitted during read-only whip run", {
+              name: event["name"],
+              args: scrub(
+                typeof event["args"] === "string"
+                  ? event["args"]
+                  : event["args"] === undefined
+                    ? undefined
+                    : JSON.stringify(event["args"]),
+              ),
+            });
           }
           log.info("tool call", {
             name: event["name"],
@@ -1774,6 +2082,14 @@ export function whipHarness(options?: {
           ...(whipEnv["WHIP_HOME"] ? { WHIP_HOME: whipEnv["WHIP_HOME"] } : {}),
         },
       };
+      const readOnly = ctx.readOnly !== false;
+      const effectiveSystemPrompt = buildWhipSystemPrompt(
+        ctx.systemPrompt,
+        ctx.readOnly,
+      );
+      const preRunSnapshot = readOnly
+        ? snapshotGitWorktree(ctx.workdir)
+        : undefined;
       const tempDir =
         whipEnv["WHIP_HOME"] ?? mkdtempSync(join(tmpdir(), "loupe-whip-"));
       const systemFilePath = join(tempDir, "system-prompt.txt");
@@ -1783,7 +2099,7 @@ export function whipHarness(options?: {
         : undefined;
       try {
         if (useSystemFile)
-          writeFileSync(systemFilePath, ctx.systemPrompt, "utf8");
+          writeFileSync(systemFilePath, effectiveSystemPrompt, "utf8");
         if (resolvedModel) ctx.onResolvedModel?.(resolvedModel);
         // Bounded flag-compatibility retries: at most one downgrade for
         // `-system-file` (older whip) and one for `-cache-key` (older whip or
@@ -1843,7 +2159,7 @@ export function whipHarness(options?: {
             maxTurns,
             ...(useSystemFile
               ? { systemFile: systemFilePath }
-              : { systemPrompt: ctx.systemPrompt }),
+              : { systemPrompt: effectiveSystemPrompt }),
             model: target.model,
             provider: target.provider,
             cacheKey,
@@ -1897,6 +2213,25 @@ export function whipHarness(options?: {
         }
       } finally {
         releaseProbe();
+        if (preRunSnapshot) {
+          try {
+            const postRunSnapshot = snapshotGitWorktree(
+              preRunSnapshot.repoRoot,
+            );
+            if (postRunSnapshot) {
+              reconcileGitWorktree(
+                preRunSnapshot,
+                postRunSnapshot,
+                harnessChildLogger(ctx, "whip"),
+              );
+            }
+          } catch (err) {
+            harnessChildLogger(ctx, "whip").warn(
+              "failed to reconcile worktree after read-only whip run",
+              { error: err instanceof Error ? err.message : String(err) },
+            );
+          }
+        }
         try {
           rmSync(tempDir, { recursive: true, force: true });
         } catch {
