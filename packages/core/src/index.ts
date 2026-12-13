@@ -117,6 +117,7 @@ import {
 import {
   changedExports,
   createCallSitesCache,
+  createEnclosingSymbolResolver,
   transitiveCallSites,
   renderCallSites,
   type CallSite,
@@ -2627,6 +2628,7 @@ async function produceReviewCore(input: {
       const rawExports = changedExports(
         callSiteFiles,
         req.runCache?.callSitesCache,
+        { workdir: req.workdir },
       );
       const changed = rawExports.map((c) => ({
         ...c,
@@ -3442,6 +3444,13 @@ async function produceReviewCore(input: {
         undefined,
         {
           panelModels: resolvedPanelMembers,
+          enclosingSymbol: hasCheckout
+            ? createEnclosingSymbolResolver(
+                req.workdir,
+                files,
+                req.runCache?.callSitesCache,
+              )
+            : undefined,
         },
       );
       inline = [...merged.confirmed];
@@ -3838,6 +3847,7 @@ async function produceReviewCore(input: {
                 maxTurns: target.maxTurns,
                 cacheRetention: target.cacheRetention,
                 cacheSuffix: `minority/${target.harness.name}`,
+                confirmedFindings: inline,
               },
             );
             return { indices, mv };
@@ -3850,6 +3860,7 @@ async function produceReviewCore(input: {
       minorityPromise,
     ]);
 
+    const confirmedInlineIndices = new Map<number, number>();
     if (majorityOutcomes) {
       const keptFindingsByIdx = new Map<number, Finding>();
       const keptConcernsByIdx = new Map<number, Concern>();
@@ -3879,7 +3890,10 @@ async function produceReviewCore(input: {
       const keptInline: Finding[] = [];
       for (let i = 0; i < inline.length; i++) {
         const f = keptFindingsByIdx.get(i);
-        if (f) keptInline.push(f);
+        if (f && keep.has(f.severity)) {
+          confirmedInlineIndices.set(i, keptInline.length);
+          keptInline.push(f);
+        }
       }
       const keptConcerns: Concern[] = [];
       for (let j = 0; j < review.concerns.length; j++) {
@@ -3889,13 +3903,12 @@ async function produceReviewCore(input: {
 
       verifyDropped =
         inline.length -
-        keptInline.length +
+        keptFindingsByIdx.size +
         (review.concerns.length - keptConcerns.length);
       // Re-apply the noise profile in case the verifier calibrated a finding
       // or concern down below this reviewer's minimum severity (e.g. warning -> nit under chill).
-      const afterProfile = keptInline.filter((f) => keep.has(f.severity));
-      counts.profileDropped += keptInline.length - afterProfile.length;
-      inline = afterProfile;
+      counts.profileDropped += keptFindingsByIdx.size - keptInline.length;
+      inline = keptInline;
       const afterProfileConcerns = keptConcerns.filter((c) =>
         keep.has(c.severity),
       );
@@ -3974,6 +3987,23 @@ async function produceReviewCore(input: {
           if (mv.confirmedIds.has(localIdx)) {
             const calibrated = mv.keptByIdx.get(localIdx);
             if (!calibrated) return;
+            const duplicateOf = mv.duplicateOfByIdx.get(localIdx);
+            const confirmedIdx =
+              duplicateOf === undefined
+                ? undefined
+                : confirmedInlineIndices.get(duplicateOf);
+            if (confirmedIdx !== undefined) {
+              const existing = mergedInline[confirmedIdx];
+              if (existing) {
+                mergedInline[confirmedIdx] = mergePromotedIntoExisting(
+                  existing,
+                  calibrated,
+                );
+                removedFromUncertain.add(uncertainIdx);
+                totalMinorityDeduped++;
+                return;
+              }
+            }
             if (!keep.has(calibrated.severity)) {
               removedFromUncertain.add(uncertainIdx);
               counts.profileDropped++;
@@ -4445,6 +4475,7 @@ type VerifyShardOutcome = {
   readonly keptFindings: ReadonlyMap<number, Finding>;
   readonly confirmedIds: ReadonlySet<number>;
   readonly rejectedIds: ReadonlySet<number>;
+  readonly duplicateOfByIdx: ReadonlyMap<number, number>;
   readonly keptConcerns: ReadonlyMap<number, Concern>;
   readonly calibrated: number;
   readonly calibratedConcerns: boolean;
@@ -4588,6 +4619,7 @@ async function verifyInline(
     /** Optional cancellation signal forwarded to active harness runs. */
     readonly signal?: AbortSignal;
     readonly cacheSuffix?: string;
+    readonly confirmedFindings?: readonly Finding[];
     readonly trace?: (event: HarnessTraceEvent) => void;
   } = {},
 ): Promise<{
@@ -4595,6 +4627,7 @@ async function verifyInline(
   keptByIdx: ReadonlyMap<number, Finding>;
   confirmedIds: ReadonlySet<number>;
   rejectedIds: ReadonlySet<number>;
+  duplicateOfByIdx: ReadonlyMap<number, number>;
   keptConcerns: Concern[];
   keptConcernsByIdx: ReadonlyMap<number, Concern>;
   calibratedConcerns: boolean;
@@ -4639,11 +4672,13 @@ async function verifyInline(
     req.promptCache,
     opts.cacheRetention ?? req.cacheRetention,
   );
+  const confirmedPaths = new Set(opts.confirmedFindings?.map((f) => f.path));
   const systemPrompt = buildVerifySystemPrompt({
     agentic: verifyAgentic,
     shell: hasShell,
     everystateAvailable: verifyEverystateAvailable,
     conventions: opts.conventions,
+    allowDuplicateReferences: findings.some((f) => confirmedPaths.has(f.path)),
   });
 
   const shards = buildVerifyShards(findings, concerns);
@@ -4669,6 +4704,7 @@ async function verifyInline(
       keptFindings,
       confirmedIds: new Set(),
       rejectedIds: new Set(),
+      duplicateOfByIdx: new Map(),
       keptConcerns,
       calibrated: 0,
       calibratedConcerns: false,
@@ -4728,6 +4764,7 @@ async function verifyInline(
               callSitesByExport: opts.callSitesByExport,
               changedExports: opts.changedExports,
               concerns: shard.concerns,
+              confirmedFindings: opts.confirmedFindings,
               findingIndices: shard.findingIndices,
               concernIndices: concernGlobalIds,
             }),
@@ -4871,6 +4908,7 @@ async function verifyInline(
       const keptFindings = new Map<number, Finding>();
       const confirmedIds = new Set<number>();
       const rejectedIds = new Set<number>();
+      const duplicateOfByIdx = new Map<number, number>();
       let calibrated = 0;
       let synthesizedSuggestions = 0;
       let attachedProofs = 0;
@@ -4879,6 +4917,12 @@ async function verifyInline(
         const globalIdx = shard.findingIndices[localIdx];
         if (globalIdx === undefined) return;
         const v = result.verdicts.get(globalIdx);
+        if (
+          v?.duplicateOf !== undefined &&
+          opts.confirmedFindings?.[v.duplicateOf]?.path === f.path
+        ) {
+          duplicateOfByIdx.set(globalIdx, v.duplicateOf);
+        }
         if (v?.real === false) {
           rejectedIds.add(globalIdx);
           req.logger.info("Verification rejected a finding", {
@@ -4978,6 +5022,7 @@ async function verifyInline(
         keptFindings,
         confirmedIds,
         rejectedIds,
+        duplicateOfByIdx,
         keptConcerns,
         calibrated,
         calibratedConcerns,
@@ -5006,6 +5051,7 @@ async function verifyInline(
   const keptByIdx = new Map<number, Finding>();
   const confirmedIds = new Set<number>();
   const rejectedIds = new Set<number>();
+  const duplicateOfByIdx = new Map<number, number>();
   const keptConcernsByIdx = new Map<number, Concern>();
   let anyFailed = false;
   let anyInvalid = false;
@@ -5031,6 +5077,9 @@ async function verifyInline(
     for (const [idx, f] of outcome.keptFindings) keptByIdx.set(idx, f);
     for (const idx of outcome.confirmedIds) confirmedIds.add(idx);
     for (const idx of outcome.rejectedIds) rejectedIds.add(idx);
+    for (const [idx, duplicateOf] of outcome.duplicateOfByIdx) {
+      duplicateOfByIdx.set(idx, duplicateOf);
+    }
     for (const [idx, c] of outcome.keptConcerns) keptConcernsByIdx.set(idx, c);
   }
   const finalVerifyModels =
@@ -5078,6 +5127,7 @@ async function verifyInline(
     keptByIdx,
     confirmedIds,
     rejectedIds,
+    duplicateOfByIdx,
     keptConcerns,
     keptConcernsByIdx,
     calibratedConcerns,

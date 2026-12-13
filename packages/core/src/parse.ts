@@ -197,6 +197,7 @@ export function parseReviewOutput(stdout: string): ParsedReview {
 
 export type Verdict = {
   readonly real: boolean;
+  readonly duplicateOf?: number;
   readonly reason?: string;
   readonly severity?: Severity;
   readonly startLine?: number;
@@ -255,6 +256,7 @@ export function parseVerification(
       verdicts.set(v.index, {
         real: v.real,
         reason: v.reason,
+        ...(v.duplicateOf !== undefined ? { duplicateOf: v.duplicateOf } : {}),
         ...(v.severity ? { severity: v.severity } : {}),
         ...(safeStartLine !== undefined ? { startLine: safeStartLine } : {}),
         ...(safeSuggestion !== undefined ? { suggestion: safeSuggestion } : {}),

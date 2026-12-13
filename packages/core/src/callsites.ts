@@ -1,6 +1,24 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import {
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 
 import {
   parseSync,
@@ -18,9 +36,18 @@ import {
 
 import type { DiffFile } from "./diff";
 import { minimalToolEnv } from "./env";
+import {
+  collectNonTsJsFunctions,
+  nonTsJsFunctionDeclaration,
+  type SourceFunctionSpan,
+} from "./source-functions";
 
-/** An exported value the diff touches, with the file that declares it. */
-export type ChangedExport = { readonly name: string; readonly file: string };
+/** An exported value the diff touches. Class members use `Class.method` names. */
+export type ChangedExport = {
+  readonly name: string;
+  readonly file: string;
+  readonly defaultClass?: true;
+};
 
 /**
  * Exported value declarations across TS/JS, Elixir, Rust, Python, and Go.
@@ -38,8 +65,20 @@ const SKIP_EXPORTS = new Set([
   "setUpClass",
   "tearDownClass",
 ]);
+const GENERIC_METHODS = new Set(
+  (
+    "get set has add run map init open read next done stop call bind keys size push pop load save " +
+    "send trim sort find fill copy test exec emit join free drop hash into from clone close write " +
+    "reset clear start flush parse build apply fetch check match count slice split merge print " +
+    "debug error render toString valueOf toJSON equals dispose destroy constructor"
+  ).split(" "),
+);
 
 const TS_JS_EXT = /\.(?:[cm]?[jt]sx?)$/i;
+
+function isGenericMethod(name: string): boolean {
+  return name.length < 4 || GENERIC_METHODS.has(name);
+}
 
 function isTsJsFile(filePath: string): boolean {
   return TS_JS_EXT.test(filePath);
@@ -498,56 +537,269 @@ type DiffHunk = {
   readonly headerText: string;
   readonly leftLines: string[];
   readonly rightLines: string[];
+  readonly rightStart: number | undefined;
+  readonly changedRightLines: number[];
+  readonly deletions: { afterLine: number; firstContent: string }[];
 };
 
 function splitPatchHunks(patch: string): DiffHunk[] {
   const hunks: DiffHunk[] = [];
   let current: DiffHunk | undefined;
+  let firstDeletedContent: string | undefined;
+  let deletionAfterLine: number | undefined;
+  const finishChange = (): void => {
+    if (
+      current?.rightStart !== undefined &&
+      deletionAfterLine !== undefined &&
+      firstDeletedContent !== undefined
+    ) {
+      current.deletions.push({
+        afterLine: deletionAfterLine,
+        firstContent: firstDeletedContent,
+      });
+    }
+    firstDeletedContent = undefined;
+    deletionAfterLine = undefined;
+  };
 
   for (const line of patch.split("\n")) {
     if (line.startsWith("@@")) {
+      finishChange();
+      const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
       current = {
         headerText: line.replace(/^@@[^@]*@@\s*/, ""),
         leftLines: [],
         rightLines: [],
+        rightStart: header
+          ? Number(header[1]) + Number(header[2] === "0")
+          : undefined,
+        changedRightLines: [],
+        deletions: [],
       };
       hunks.push(current);
       continue;
     }
     if (!current) {
       if (/^[+\- ]/.test(line)) {
-        current = { headerText: "", leftLines: [], rightLines: [] };
+        current = {
+          headerText: "",
+          leftLines: [],
+          rightLines: [],
+          rightStart: undefined,
+          changedRightLines: [],
+          deletions: [],
+        };
         hunks.push(current);
       } else {
         continue;
       }
     }
     if (line.startsWith("+")) {
+      if (current.rightStart !== undefined) {
+        current.changedRightLines.push(
+          current.rightStart + current.rightLines.length,
+        );
+      }
       current.rightLines.push(line.slice(1));
     } else if (line.startsWith("-")) {
-      current.leftLines.push(line.slice(1));
-    } else if (line.startsWith(" ")) {
+      const content = line.slice(1);
+      if (deletionAfterLine === undefined && current.rightStart !== undefined) {
+        deletionAfterLine = current.rightStart + current.rightLines.length;
+      }
+      if (!firstDeletedContent) firstDeletedContent = content.trim();
+      current.leftLines.push(content);
+    } else if (line === "" || line.startsWith(" ")) {
+      finishChange();
       const content = line.slice(1);
       current.leftLines.push(content);
       current.rightLines.push(content);
     }
   }
+  finishChange();
 
   return hunks;
 }
 
-function extractFileExports(f: DiffFile): ChangedExport[] {
+function collectChangedTsJsExports(
+  parsed: ParsedTsJsFile,
+  changedLines: ReadonlySet<number>,
+  deletions: ReadonlyMap<number, string>,
+  push: (name: string, defaultClass?: true) => void,
+): void {
+  const overlaps = (
+    node: { readonly start: number; readonly end: number },
+    allowTrailingDeletion = false,
+  ): boolean => {
+    const start = offsetToLine(parsed.lineStarts, node.start);
+    const end = offsetToLine(
+      parsed.lineStarts,
+      Math.max(node.start, node.end - 1),
+    );
+    for (let line = start; line <= end; line++) {
+      if (changedLines.has(line) || (line > start && deletions.has(line))) {
+        return true;
+      }
+    }
+    const trailingDeletion = allowTrailingDeletion && deletions.get(end + 1);
+    if (
+      !trailingDeletion ||
+      /^(?:export|import|(?:async\s+)?function|class|const|let|var)\b/.test(
+        trailingDeletion,
+      )
+    )
+      return false;
+    // An expression can end at the last surviving token before a deletion.
+    // Braces and semicolons already terminate the declaration at this boundary.
+    const lastLine = parsed.lines[end - 1] ?? "";
+    const endColumn = node.end - (parsed.lineStarts[end - 1] ?? 0);
+    return (
+      !/[};]/.test(lastLine[endColumn - 1] ?? "") &&
+      !lastLine.slice(endColumn).trimStart().startsWith(";")
+    );
+  };
+
+  const exportedLocals = new Map<string, Set<string>>();
+  const defaultLocals = new Set<string>();
+  const addLocalExport = (local: string, exported: string): void => {
+    const aliases = exportedLocals.get(local) ?? new Set<string>();
+    if (exported === "default") defaultLocals.add(local);
+    aliases.add(exported === "default" ? local : exported);
+    exportedLocals.set(local, aliases);
+  };
+  for (const stmt of parsed.program.body) {
+    if (
+      stmt.type === "ExportNamedDeclaration" &&
+      !stmt.source &&
+      stmt.exportKind !== "type"
+    ) {
+      for (const spec of stmt.specifiers) {
+        const local = moduleExportName(spec.local);
+        const exported = moduleExportName(spec.exported);
+        if (local && exported && spec.exportKind !== "type") {
+          addLocalExport(local, exported);
+        }
+      }
+    } else if (
+      stmt.type === "ExportDefaultDeclaration" &&
+      stmt.declaration.type === "Identifier"
+    ) {
+      addLocalExport(stmt.declaration.name, "default");
+    }
+  }
+
+  for (const stmt of parsed.program.body) {
+    const direct =
+      stmt.type === "ExportNamedDeclaration" ||
+      stmt.type === "ExportDefaultDeclaration";
+    const decl = direct ? stmt.declaration : stmt;
+    const exportedNames = (name: string): Iterable<string> =>
+      direct ? [name] : (exportedLocals.get(name) ?? []);
+    if (
+      decl?.type === "FunctionDeclaration" ||
+      decl?.type === "ClassDeclaration"
+    ) {
+      const names = new Set(decl.id ? exportedNames(decl.id.name) : []);
+      if (names.size === 0 && !direct) continue;
+      if (!overlaps(stmt)) continue;
+      if (direct && decl.type === "ClassDeclaration" && decl.id) {
+        for (const alias of exportedLocals.get(decl.id.name) ?? [])
+          names.add(alias);
+      }
+      for (const name of names) push(name);
+      if (decl.type === "ClassDeclaration") {
+        for (const member of decl.body.body) {
+          if (
+            member.type !== "MethodDefinition" ||
+            member.kind === "constructor" ||
+            member.computed ||
+            member.accessibility === "private" ||
+            member.accessibility === "protected" ||
+            !overlaps(member)
+          )
+            continue;
+          const key = member.key;
+          const name =
+            key.type === "Identifier" || key.type === "Literal"
+              ? moduleExportName(key)
+              : undefined;
+          if (
+            name &&
+            (names.size > 1 || !isGenericMethod(name)) &&
+            !SKIP_EXPORTS.has(name) &&
+            /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*$/u.test(name)
+          ) {
+            for (const owner of names.size > 0 ? names : ["default"]) {
+              const defaultClass =
+                !decl.id ||
+                (owner === decl.id.name &&
+                  (stmt.type === "ExportDefaultDeclaration" ||
+                    defaultLocals.has(owner)));
+              push(`${owner}.${name}`, defaultClass ? true : undefined);
+            }
+          }
+        }
+      }
+    } else if (decl?.type === "VariableDeclaration") {
+      for (const binding of decl.declarations) {
+        if (!overlaps(binding, true)) continue;
+        const names: string[] = [];
+        collectPatternNames(binding.id, names);
+        for (const name of names) {
+          for (const exported of exportedNames(name)) push(exported);
+        }
+      }
+    } else if (
+      (direct ||
+        stmt.type === "ExportAllDeclaration" ||
+        stmt.type === "TSModuleDeclaration") &&
+      overlaps(stmt)
+    ) {
+      const names: string[] = [];
+      collectExportsFromBody([stmt as unknown as AstNode], false, names);
+      for (const name of names) push(name);
+    }
+  }
+}
+
+function extractFileExports(
+  f: DiffFile,
+  parsed?: ParsedTsJsFile | null,
+): ChangedExport[] {
   if (TEST_PATH.test(f.path) || !f.patch) return [];
   const out: ChangedExport[] = [];
   const seen = new Set<string>();
-  const push = (name: string): void => {
+  const push = (name: string, defaultClass?: true): void => {
     if (SKIP_EXPORTS.has(name) || seen.has(name)) return;
     seen.add(name);
-    out.push({ name, file: f.path });
+    out.push(
+      defaultClass
+        ? { name, file: f.path, defaultClass }
+        : { name, file: f.path },
+    );
   };
 
   if (isTsJsFile(f.path)) {
-    for (const hunk of splitPatchHunks(f.patch)) {
+    const hunks = splitPatchHunks(f.patch);
+    for (const hunk of hunks) {
+      const rightExports = extractTsJsExportsFromSnippet(
+        f.path,
+        hunk.rightLines.join("\n"),
+        false,
+      );
+      const leftExports = extractTsJsExportsFromSnippet(
+        f.path,
+        hunk.leftLines.join("\n"),
+        false,
+      );
+      if (parsed && hunk.deletions.length > 0) {
+        // The HEAD AST handles surviving declarations. The old side still
+        // identifies removed or renamed exports without tagging hunk context.
+        const surviving = new Set(rightExports);
+        for (const name of leftExports) {
+          if (!surviving.has(name)) push(name);
+        }
+        continue;
+      }
       if (hunk.headerText) {
         for (const name of extractTsJsExportsFromSnippet(
           f.path,
@@ -557,20 +809,21 @@ function extractFileExports(f: DiffFile): ChangedExport[] {
           push(name);
         }
       }
-      for (const name of extractTsJsExportsFromSnippet(
-        f.path,
-        hunk.rightLines.join("\n"),
-        false,
-      )) {
-        push(name);
+      for (const name of rightExports) push(name);
+      for (const name of leftExports) push(name);
+    }
+    if (parsed) {
+      const changedLines = new Set(
+        hunks.flatMap((hunk) => hunk.changedRightLines),
+      );
+      const deletions = new Map<number, string>();
+      for (const hunk of hunks) {
+        for (const { afterLine, firstContent } of hunk.deletions) {
+          if (firstContent) deletions.set(afterLine, firstContent);
+        }
       }
-      for (const name of extractTsJsExportsFromSnippet(
-        f.path,
-        hunk.leftLines.join("\n"),
-        false,
-      )) {
-        push(name);
-      }
+      if (changedLines.size > 0 || deletions.size > 0)
+        collectChangedTsJsExports(parsed, changedLines, deletions, push);
     }
     return out;
   }
@@ -588,25 +841,29 @@ function extractFileExports(f: DiffFile): ChangedExport[] {
 }
 
 /**
- * Exported values (not types) the diff touches: a declaration line it adds or
- * rewrites, a declaration named in a hunk header (git prints the enclosing
- * declaration after the second `@@`), or a declaration appearing as context
- * inside a hunk (the edit landed within a few lines of it). A changed export is
- * the one place a diff can silently break code it never shows, so these are
- * the names worth locating callers for.
+ * Exported values the diff touches, including TS/JS function and class spans
+ * when the head checkout is available. Inspect both sides of the patch to
+ * retain deleted and renamed exports.
  */
 export function changedExports(
   files: readonly DiffFile[],
   cache?: CallSitesCache,
+  opts?: { readonly workdir?: string },
 ): ChangedExport[] {
   const out: ChangedExport[] = [];
   const seen = new Set<string>();
+  const root = canonicalCheckout(opts?.workdir);
+  const parsedFiles = cache?.parsedFiles ?? new Map<string, CachedFile>();
   for (const f of files) {
     if (TEST_PATH.test(f.path) || !f.patch) continue;
-    const cacheKey = `${f.path}\0${f.patch}`;
+    const cacheKey = `${root ?? ""}\0${f.path}\0${f.patch}`;
     let fileExports = cache?.changedExportsByFile.get(cacheKey);
     if (!fileExports) {
-      fileExports = extractFileExports(f);
+      const parsed =
+        root && isTsJsFile(f.path)
+          ? checkoutFile(parsedFiles, root, f.path)?.parsed
+          : undefined;
+      fileExports = extractFileExports(f, parsed);
       cache?.changedExportsByFile.set(cacheKey, fileExports);
     }
     for (const exp of fileExports) {
@@ -695,12 +952,12 @@ function symbolRe(name: string): RegExp {
   return new RegExp(`\\b${escaped}${tail}`);
 }
 
-/** True when the only occurrences of `name` on the line sit inside a string literal or a comment. */
-function inStringOrComment(text: string, name: string): boolean {
+function matchesCode(text: string, pattern: RegExp): boolean {
+  if (!pattern.test(text)) return false;
   const trimmed = text.trimStart();
-  if (/^(\/\/|\*|\/\*|#)/.test(trimmed)) return true;
+  if (/^(\/\/|\*|\/\*|#)/.test(trimmed)) return false;
   const stripped = text.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""');
-  return !symbolRe(name).test(stripped);
+  return pattern.test(stripped);
 }
 
 type EnclosingSpan = {
@@ -1267,6 +1524,7 @@ function extendScopeFromStatements(
 function findAstReferences(
   parsed: ParsedTsJsFile,
   targetNames: ReadonlySet<string>,
+  membersByName: ReadonlyMap<string, readonly string[]>,
 ): Map<string, number[]> {
   const byName = new Map<string, Set<number>>();
 
@@ -1319,6 +1577,22 @@ function findAstReferences(
     scope: AliasScope,
   ): void => {
     if (node.type === "JSXClosingElement") return;
+
+    if (membersByName.size > 0 && node.type === "CallExpression") {
+      const callee = node["callee"];
+      if (
+        isAstNode(callee) &&
+        callee.type === "MemberExpression" &&
+        !callee["computed"]
+      ) {
+        const property = callee["property"];
+        if (isAstNode(property) && typeof property["name"] === "string") {
+          for (const name of membersByName.get(property["name"]) ?? []) {
+            record(name, property.start);
+          }
+        }
+      }
+    }
 
     if (node.type === "Identifier" && typeof node["name"] === "string") {
       if (inBinding) return;
@@ -1552,6 +1826,7 @@ function findAstReferences(
 }
 
 const SEARCH_MAX_BYTES = 16 * 1024 * 1024;
+const MAX_CHECKOUT_SOURCE_BYTES = 2 * 1024 * 1024;
 const SEARCH_TIMEOUT_MS = 15_000;
 const MAX_CACHED_SITES_PER_SYMBOL = 1_000;
 const MAX_FRONTIER_PER_HOP = 30;
@@ -1675,7 +1950,25 @@ async function searchUncachedSymbols(
 ): Promise<Map<string, readonly CallSite[]>> {
   const out = new Map<string, CallSite[]>();
   if (names.length === 0) return out;
-  const pattern = names.map(escapeRe).join("|");
+  const membersByName = new Map<string, string[]>();
+  const searchNames = new Set<string>();
+  const wordRe = new Map<string, RegExp>();
+  for (const name of names) {
+    const member = name.slice(name.lastIndexOf(".") + 1);
+    searchNames.add(member);
+    if (member === name) {
+      wordRe.set(name, symbolRe(name));
+    } else {
+      const qualifiedNames = membersByName.get(member) ?? [];
+      qualifiedNames.push(name);
+      membersByName.set(member, qualifiedNames);
+      wordRe.set(
+        name,
+        new RegExp(`\\.\\s*${escapeRe(member)}\\s*(?:\\?\\.\\s*)?\\(`),
+      );
+    }
+  }
+  const pattern = [...searchNames].map(escapeRe).join("|");
   const useRg = await hasRg();
   const res = useRg
     ? await runSearchAsync(
@@ -1729,7 +2022,6 @@ async function searchUncachedSymbols(
   }
 
   const targetNameSet = new Set(names);
-  const wordRe = new Map(names.map((n) => [n, symbolRe(n)]));
 
   const pushSite = (name: string, site: CallSite): void => {
     const list = out.get(name) ?? [];
@@ -1739,11 +2031,18 @@ async function searchUncachedSymbols(
     out.set(name, list);
   };
 
-  for (const [absPath, rawHits] of candidatesByAbsPath) {
+  const sortedCandidates = [...candidatesByAbsPath.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  for (const [absPath, rawHits] of sortedCandidates) {
     if (isTsJsFile(absPath)) {
       const entry = fileEntryByAbsPath(parsedFiles, absPath);
       if (entry.parsed) {
-        const refs = findAstReferences(entry.parsed, targetNameSet);
+        const refs = findAstReferences(
+          entry.parsed,
+          targetNameSet,
+          membersByName,
+        );
         for (const name of names) {
           const hitLines = refs.get(name);
           if (!hitLines) continue;
@@ -1760,7 +2059,7 @@ async function searchUncachedSymbols(
 
     for (const hit of rawHits) {
       for (const [name, re] of wordRe) {
-        if (!re.test(hit.text) || inStringOrComment(hit.text, name)) continue;
+        if (!matchesCode(hit.text, re)) continue;
         pushSite(name, {
           path: absPath,
           line: hit.line,
@@ -1869,29 +2168,162 @@ const FN_DECL =
 type CachedFile = {
   readonly lines: readonly string[];
   readonly parsed: ParsedTsJsFile | null;
+  readonly importHeader?: ParsedTsJsFile | null;
+  readonly nonTsJsFunctions?: readonly SourceFunctionSpan[];
 };
+
+function canonicalCheckout(workdir: string | undefined): string | undefined {
+  if (!workdir) return undefined;
+  try {
+    return realpathSync(workdir);
+  } catch {
+    return undefined;
+  }
+}
+
+function insideCheckout(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return (
+    rel !== "" &&
+    rel !== ".." &&
+    !rel.startsWith(`..${sep}`) &&
+    !isAbsolute(rel)
+  );
+}
+
+function readCheckoutSource(
+  absPath: string,
+  root?: string,
+): {
+  source: string;
+  truncated: boolean;
+} {
+  const fd = openSync(
+    absPath,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = fstatSync(fd);
+    const truncated = opened.size > MAX_CHECKOUT_SOURCE_BYTES;
+    if (
+      !opened.isFile() ||
+      (truncated && (root !== undefined || !isTsJsFile(absPath)))
+    ) {
+      throw new Error(
+        "Source exceeded the checkout read limit or was not a regular file",
+      );
+    }
+    if (root !== undefined) {
+      const currentPath = realpathSync(absPath);
+      if (!insideCheckout(root, currentPath))
+        throw new Error("Source escaped the checkout");
+      const current = statSync(currentPath);
+      if (opened.dev !== current.dev || opened.ino !== current.ino) {
+        throw new Error("Source changed during checkout read");
+      }
+    }
+    const buffer = Buffer.allocUnsafe(
+      truncated ? MAX_CHECKOUT_SOURCE_BYTES : opened.size + 1,
+    );
+    let length = 0;
+    while (length < buffer.length) {
+      const count = readSync(fd, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (length > opened.size)
+      throw new Error("Source grew during checkout read");
+    return { source: buffer.toString("utf8", 0, length), truncated };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function checkoutFile(
+  cache: Map<string, CachedFile>,
+  root: string,
+  filePath: string,
+): CachedFile | undefined {
+  if (isAbsolute(filePath)) return undefined;
+  const absPath = resolve(root, filePath);
+  if (!insideCheckout(root, absPath)) return undefined;
+  try {
+    const canonicalPath = realpathSync(absPath);
+    if (!insideCheckout(root, canonicalPath)) return undefined;
+    const stat = statSync(canonicalPath);
+    if (!stat.isFile() || stat.size > MAX_CHECKOUT_SOURCE_BYTES)
+      return undefined;
+    return fileEntryByAbsPath(cache, canonicalPath, root);
+  } catch {
+    return undefined;
+  }
+}
 
 function fileEntryByAbsPath(
   cache: Map<string, CachedFile>,
   absPath: string,
+  checkoutRoot?: string,
 ): CachedFile {
   let entry = cache.get(absPath);
   if (!entry) {
     try {
-      const source = readFileSync(absPath, "utf8");
-      const parsed = isTsJsFile(absPath)
-        ? parseTsJsSource(absPath, source)
-        : null;
-      entry = {
-        lines: parsed ? parsed.lines : source.split("\n"),
-        parsed,
-      };
+      const { source, truncated } = readCheckoutSource(absPath, checkoutRoot);
+      if (truncated) {
+        // A prefix can end mid-expression. Parse through the last import only
+        // and leave parsed null so raw hits beyond the prefix still count.
+        const lines = source.split("\n");
+        let lastImport = 0;
+        for (const line of importLineNumbersRegex(lines)) lastImport = line;
+        lines.length = lastImport;
+        entry = {
+          lines,
+          parsed: null,
+          importHeader: parseTsJsSource(absPath, lines.join("\n")),
+        };
+      } else {
+        const parsed = isTsJsFile(absPath)
+          ? parseTsJsSource(absPath, source)
+          : null;
+        const lines = parsed ? parsed.lines : source.split("\n");
+        entry = {
+          lines,
+          parsed,
+          nonTsJsFunctions: collectNonTsJsFunctions(absPath, lines),
+        };
+      }
     } catch {
       entry = { lines: [], parsed: null };
     }
     cache.set(absPath, entry);
   }
   return entry;
+}
+
+/** Resolve finding anchors to their innermost function in the HEAD checkout. */
+export function createEnclosingSymbolResolver(
+  workdir: string,
+  files: readonly DiffFile[],
+  cache?: CallSitesCache,
+): (path: string, line: number) => string | undefined {
+  const root = canonicalCheckout(workdir);
+  const parsedFiles = cache?.parsedFiles ?? new Map<string, CachedFile>();
+  const changedPaths = new Set(files.map((file) => file.path));
+  const entries = new Map<string, CachedFile | undefined>();
+  return (path, line) => {
+    if (!root || !changedPaths.has(path)) return undefined;
+    if (!entries.has(path))
+      entries.set(path, checkoutFile(parsedFiles, root, path));
+    const entry = entries.get(path);
+    const span = entry && innermostFunction(entry, line);
+    // The declaration line distinguishes same-named methods, nested functions
+    // and Elixir clauses in the same file.
+    return (
+      span &&
+      `${span.qualifier ? `${span.qualifier}.` : ""}${span.name}:${span.startLine}`
+    );
+  };
 }
 
 /** Source lines and optional parsed AST of `path` under `cwd`. Cached per call tree. */
@@ -1903,24 +2335,32 @@ function fileEntryOf(
   return fileEntryByAbsPath(cache, resolve(cwd, path));
 }
 
-/** Name of the nearest enclosing function declaration for `line` (1-based), exported or not. */
+function innermostFunction(
+  entry: CachedFile,
+  line: number,
+): SourceFunctionSpan | undefined {
+  let best: SourceFunctionSpan | undefined;
+  let bestSize = Number.POSITIVE_INFINITY;
+  const spans = entry.parsed?.enclosingFns ?? entry.nonTsJsFunctions ?? [];
+  for (const fn of spans) {
+    if (fn.startLine <= line && line <= fn.endLine) {
+      const size = fn.endLine - fn.startLine;
+      if (size <= bestSize) {
+        best = fn;
+        bestSize = size;
+      }
+    }
+  }
+  return best;
+}
+
+/** Name of the nearest enclosing function declaration for a 1-based line. */
 function enclosingFunction(
   entry: CachedFile,
   line: number,
 ): string | undefined {
-  if (entry.parsed) {
-    let best: EnclosingSpan | undefined;
-    let bestSize = Number.POSITIVE_INFINITY;
-    for (const fn of entry.parsed.enclosingFns) {
-      if (fn.startLine <= line && line <= fn.endLine) {
-        const size = fn.endLine - fn.startLine;
-        if (size <= bestSize) {
-          best = fn;
-          bestSize = size;
-        }
-      }
-    }
-    return best?.name;
+  if (entry.parsed || entry.nonTsJsFunctions || "importHeader" in entry) {
+    return innermostFunction(entry, line)?.name;
   }
   const { lines } = entry;
   for (let i = Math.min(line, lines.length) - 1; i >= 0; i--) {
@@ -1977,9 +2417,10 @@ function importLineNumbersRegex(lines: readonly string[]): Set<number> {
 }
 
 function importLinesOf(entry: CachedFile): ReadonlySet<number> {
-  return entry.parsed
-    ? entry.parsed.importLines
-    : importLineNumbersRegex(entry.lines);
+  return (
+    (entry.parsed ?? entry.importHeader)?.importLines ??
+    importLineNumbersRegex(entry.lines)
+  );
 }
 
 /**
@@ -1996,22 +2437,462 @@ export function importsSymbol(lines: readonly string[], name: string): boolean {
   const re = symbolRe(name);
   for (const lineNo of importLineNumbersRegex(lines)) {
     const l = lines[lineNo - 1] ?? "";
-    if (re.test(l) && !inStringOrComment(l, name)) return true;
+    if (matchesCode(l, re)) return true;
   }
   return false;
 }
 
 function entryImportsSymbol(entry: CachedFile, name: string): boolean {
-  if (entry.parsed) return entry.parsed.importedNames.has(name);
+  const parsed = entry.parsed ?? entry.importHeader;
+  if (parsed) return parsed.importedNames.has(name);
   const re = symbolRe(name);
   for (const lineNo of importLineNumbersRegex(entry.lines)) {
     const l = entry.lines[lineNo - 1] ?? "";
-    if (re.test(l) && !inStringOrComment(l, name)) return true;
+    if (matchesCode(l, re)) return true;
   }
   return false;
 }
 
+type DefaultImportModules = {
+  files: Set<string>;
+  namedExports: Set<string>;
+  packages: Set<string>;
+};
+
+function recordModuleExport(
+  modules: DefaultImportModules,
+  stem: string,
+  exportName: string | undefined,
+): void {
+  if (exportName === "default") {
+    modules.files.add(stem);
+  } else if (exportName) {
+    modules.namedExports.add(`${stem}\0${exportName}`);
+  }
+}
+
+function moduleStem(path: string): string {
+  return path.replace(/(?:\.d)?\.[cm]?[jt]sx?$/i, "");
+}
+
+function isPackageEntrySpecifier(specifier: string): boolean {
+  return /^(@[^/]+\/[^/]+|[^@/#][^/]*)$/.test(specifier);
+}
+
+function existingModuleFile(
+  base: string,
+  checkout: string,
+): string | undefined {
+  let candidates: string[];
+  if (/\.js$/i.test(base)) {
+    const stem = base.slice(0, -3);
+    candidates = [
+      base,
+      `${stem}.ts`,
+      `${stem}.tsx`,
+      `${stem}.mts`,
+      `${stem}.cts`,
+    ];
+  } else if (/\.mjs$/i.test(base)) {
+    const stem = base.slice(0, -4);
+    candidates = [base, `${stem}.mts`, `${stem}.ts`, `${stem}.tsx`];
+  } else if (/\.cjs$/i.test(base)) {
+    const stem = base.slice(0, -4);
+    candidates = [base, `${stem}.cts`, `${stem}.ts`];
+  } else if (/\.jsx$/i.test(base)) {
+    const stem = base.slice(0, -4);
+    candidates = [base, `${stem}.tsx`, `${stem}.ts`];
+  } else if (/\.[cm]?tsx?$/i.test(base)) {
+    candidates = [base];
+  } else {
+    candidates = [
+      base,
+      `${base}.ts`,
+      `${base}.tsx`,
+      `${base}.mts`,
+      `${base}.cts`,
+      `${base}.js`,
+      `${base}.jsx`,
+      `${base}.mjs`,
+      `${base}.cjs`,
+      join(base, "index.ts"),
+      join(base, "index.tsx"),
+      join(base, "index.mts"),
+      join(base, "index.js"),
+      join(base, "index.mjs"),
+    ];
+  }
+  for (const candidate of candidates) {
+    if (!insideCheckout(checkout, candidate) || !existsSync(candidate)) {
+      continue;
+    }
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+function addResolvedModuleFile(
+  modules: DefaultImportModules,
+  checkout: string,
+  filePath: string,
+  exportName: string | undefined = "default",
+): { root: string; walkFiles: string[] } | undefined {
+  if (!isAbsolute(filePath) || !insideCheckout(checkout, filePath)) {
+    return undefined;
+  }
+  recordModuleExport(modules, moduleStem(filePath), exportName);
+  const walkFiles = [filePath];
+  const root = packageRoot(checkout, relative(checkout, filePath));
+  const dir = resolve(checkout, root);
+  const output = relative(dir, filePath).replace(/\\/g, "/");
+  if (/^(dist|build)\//.test(output)) {
+    const stem = moduleStem(output.slice(output.indexOf("/") + 1));
+    const rootSrc = join(dir, stem);
+    const nestedSrc = join(dir, "src", stem);
+    recordModuleExport(modules, rootSrc, exportName);
+    recordModuleExport(modules, nestedSrc, exportName);
+    for (const candidateBase of [nestedSrc, rootSrc]) {
+      const existing = existingModuleFile(candidateBase, checkout);
+      if (existing && !walkFiles.includes(existing)) {
+        walkFiles.push(existing);
+      }
+    }
+  }
+  return { root, walkFiles };
+}
+
+function resolveLocalModulePath(
+  fromFile: string,
+  specifier: string,
+  checkout: string,
+): string | undefined {
+  try {
+    const resolved = createRequire(fromFile).resolve(specifier);
+    if (isAbsolute(resolved) && insideCheckout(checkout, resolved)) {
+      return resolved;
+    }
+  } catch {
+    // Fall back to direct TS/JS source probing when exports or extensions omit the file suffix.
+  }
+  if (!/^\.\.?\//.test(specifier)) return undefined;
+  return existingModuleFile(resolve(dirname(fromFile), specifier), checkout);
+}
+
+const MAX_REEXPORT_VISITED = 16;
+
+function declarationExportsName(
+  decl: NonNullable<ExportNamedDeclaration["declaration"]>,
+  name: string,
+): boolean {
+  if (
+    (decl.type === "FunctionDeclaration" || decl.type === "ClassDeclaration") &&
+    decl.id?.name === name
+  ) {
+    return true;
+  }
+  if (decl.type === "VariableDeclaration") {
+    for (const d of decl.declarations) {
+      if (d.id.type === "Identifier" && d.id.name === name) return true;
+    }
+  }
+  return false;
+}
+
+function sourceMayExportName(
+  filePath: string,
+  checkout: string,
+  exportName: string,
+): boolean {
+  if (!isTsJsFile(filePath)) return false;
+  try {
+    const { source } = readCheckoutSource(filePath, checkout);
+    return source.includes(exportName) || /\bexport\s*\*/.test(source);
+  } catch {
+    return false;
+  }
+}
+
+function collectDefaultReexportTargets(
+  checkout: string,
+  startFiles: readonly string[],
+  modules: DefaultImportModules,
+): void {
+  const visited = new Set<string>();
+  const queue: Array<{ file: string; exportName: string }> = startFiles.map(
+    (file) => ({ file, exportName: "default" }),
+  );
+  while (queue.length > 0 && visited.size < MAX_REEXPORT_VISITED) {
+    const current = queue.shift();
+    if (!current) break;
+    const visitKey = `${current.file}\0${current.exportName}`;
+    if (visited.has(visitKey)) continue;
+    visited.add(visitKey);
+    if (!isTsJsFile(current.file)) continue;
+    let source: string;
+    try {
+      source = readCheckoutSource(current.file, checkout).source;
+    } catch {
+      continue;
+    }
+    const parsed = parseTsJsSource(current.file, source);
+    if (!parsed) continue;
+
+    // Pass 1: collect all hoisted import bindings before evaluating exports.
+    const importedFrom = new Map<
+      string,
+      { specifier: string; importedName: string }
+    >();
+    for (const stmt of parsed.program.body) {
+      if (stmt.type !== "ImportDeclaration" || stmt.importKind === "type") {
+        continue;
+      }
+      for (const spec of stmt.specifiers) {
+        if (spec.type === "ImportDefaultSpecifier") {
+          importedFrom.set(spec.local.name, {
+            specifier: stmt.source.value,
+            importedName: "default",
+          });
+        } else if (
+          spec.type === "ImportSpecifier" &&
+          spec.importKind !== "type"
+        ) {
+          const importedName = moduleExportName(spec.imported);
+          if (importedName) {
+            importedFrom.set(spec.local.name, {
+              specifier: stmt.source.value,
+              importedName,
+            });
+          }
+        }
+      }
+    }
+
+    // Pass 2: resolve direct re-exports, local declarations, and star re-exports.
+    const directTargets: Array<{ specifier: string; exportName: string }> = [];
+    const starSpecifiers: string[] = [];
+    let locallyDeclared = false;
+    for (const stmt of parsed.program.body) {
+      if (
+        stmt.type === "ExportNamedDeclaration" &&
+        stmt.exportKind !== "type" &&
+        stmt.source
+      ) {
+        for (const spec of stmt.specifiers) {
+          if (
+            spec.exportKind !== "type" &&
+            moduleExportName(spec.exported) === current.exportName
+          ) {
+            const orig = moduleExportName(spec.local);
+            if (orig) {
+              directTargets.push({
+                specifier: stmt.source.value,
+                exportName: orig,
+              });
+            }
+          }
+        }
+      } else if (
+        stmt.type === "ExportAllDeclaration" &&
+        stmt.exportKind !== "type" &&
+        current.exportName !== "default"
+      ) {
+        starSpecifiers.push(stmt.source.value);
+      } else if (
+        stmt.type === "ExportNamedDeclaration" &&
+        stmt.exportKind !== "type" &&
+        !stmt.source
+      ) {
+        if (
+          stmt.declaration &&
+          declarationExportsName(stmt.declaration, current.exportName)
+        ) {
+          locallyDeclared = true;
+        }
+        for (const spec of stmt.specifiers) {
+          if (
+            spec.exportKind !== "type" &&
+            moduleExportName(spec.exported) === current.exportName
+          ) {
+            const localName = moduleExportName(spec.local);
+            const imp = localName ? importedFrom.get(localName) : undefined;
+            if (imp) {
+              directTargets.push({
+                specifier: imp.specifier,
+                exportName: imp.importedName,
+              });
+            } else {
+              locallyDeclared = true;
+            }
+          }
+        }
+      } else if (
+        current.exportName === "default" &&
+        stmt.type === "ExportDefaultDeclaration"
+      ) {
+        if (stmt.declaration.type === "Identifier") {
+          const imp = importedFrom.get(stmt.declaration.name);
+          if (imp) {
+            directTargets.push({
+              specifier: imp.specifier,
+              exportName: imp.importedName,
+            });
+          } else {
+            locallyDeclared = true;
+          }
+        } else {
+          locallyDeclared = true;
+        }
+      }
+    }
+
+    if (locallyDeclared && current.exportName !== "default") {
+      addResolvedModuleFile(
+        modules,
+        checkout,
+        current.file,
+        current.exportName,
+      );
+    }
+
+    for (const target of directTargets) {
+      if (/^\.\.?\//.test(target.specifier)) {
+        const rawTarget = resolve(dirname(current.file), target.specifier);
+        if (insideCheckout(checkout, rawTarget)) {
+          recordModuleExport(modules, moduleStem(rawTarget), target.exportName);
+          if (!extname(target.specifier)) {
+            recordModuleExport(
+              modules,
+              join(rawTarget, "index"),
+              target.exportName,
+            );
+          }
+        }
+      }
+      const nextFile = resolveLocalModulePath(
+        current.file,
+        target.specifier,
+        checkout,
+      );
+      if (nextFile) {
+        const resolved = addResolvedModuleFile(
+          modules,
+          checkout,
+          nextFile,
+          target.exportName,
+        );
+        if (resolved) {
+          for (const wf of resolved.walkFiles) {
+            queue.push({ file: wf, exportName: target.exportName });
+          }
+        }
+      }
+    }
+
+    if (
+      directTargets.length === 0 &&
+      !locallyDeclared &&
+      current.exportName !== "default"
+    ) {
+      for (const specifier of starSpecifiers) {
+        const nextFile = resolveLocalModulePath(
+          current.file,
+          specifier,
+          checkout,
+        );
+        if (!nextFile) continue;
+        const resolved = addResolvedModuleFile(
+          modules,
+          checkout,
+          nextFile,
+          undefined,
+        );
+        if (!resolved) continue;
+        for (const wf of resolved.walkFiles) {
+          if (sourceMayExportName(wf, checkout, current.exportName)) {
+            queue.push({ file: wf, exportName: current.exportName });
+          }
+        }
+      }
+    }
+  }
+}
+
+function defaultImportModules(
+  entry: CachedFile,
+  caller: string,
+  checkout: string,
+): DefaultImportModules {
+  const modules: DefaultImportModules = {
+    files: new Set(),
+    namedExports: new Set(),
+    packages: new Set(),
+  };
+  const parsed = entry.parsed ?? entry.importHeader;
+  if (!parsed) return modules;
+  const resolver = createRequire(caller);
+  for (const stmt of parsed.program.body) {
+    if (
+      stmt.type !== "ImportDeclaration" ||
+      stmt.importKind === "type" ||
+      !stmt.specifiers.some(
+        (spec) =>
+          spec.type === "ImportDefaultSpecifier" ||
+          (spec.type === "ImportSpecifier" &&
+            spec.importKind !== "type" &&
+            moduleExportName(spec.imported) === "default"),
+      )
+    )
+      continue;
+
+    const source = stmt.source.value;
+    // Keep source candidates even when Node finds a compiled sibling first.
+    const local = /^\.\.?\//.test(source);
+    if (local) {
+      const path = resolve(dirname(caller), source);
+      modules.files.add(moduleStem(path));
+      if (!extname(source)) modules.files.add(join(path, "index"));
+    }
+    try {
+      const path = resolver.resolve(source);
+      const resolved = addResolvedModuleFile(modules, checkout, path);
+      if (resolved === undefined) continue;
+      const dir = resolve(checkout, resolved.root);
+      // Only a package-entry import (or a local import targeting the package root)
+      // grants package-wide matching; subpath and `#` imports follow their actual
+      // default re-export chain so unrelated subpaths never cross-match.
+      if (
+        (!local && isPackageEntrySpecifier(source)) ||
+        (local && resolve(dirname(caller), source) === dir)
+      ) {
+        modules.packages.add(resolved.root);
+      } else {
+        collectDefaultReexportTargets(checkout, resolved.walkFiles, modules);
+      }
+    } catch {
+      if (local) {
+        const localFile = resolveLocalModulePath(caller, source, checkout);
+        if (localFile) {
+          const resolved = addResolvedModuleFile(modules, checkout, localFile);
+          if (resolved) {
+            collectDefaultReexportTargets(
+              checkout,
+              resolved.walkFiles,
+              modules,
+            );
+          }
+        }
+      }
+    }
+  }
+  return modules;
+}
+
 function withContext(lines: readonly string[], site: CallSite): CallSite {
+  if (site.line > lines.length) return site;
   const ctx: string[] = [];
   for (let i = site.line - 2; i >= 0 && ctx.length < 4; i--) {
     const t = (lines[i] ?? "").trim();
@@ -2050,6 +2931,42 @@ export async function transitiveCallSites(
 ): Promise<CallSiteGroup[]> {
   const groups: CallSiteGroup[] = [];
   const fileCache = sharedCache?.parsedFiles ?? new Map<string, CachedFile>();
+  const checkout = canonicalCheckout(cwd) ?? resolve(cwd);
+  const defaultModulesByFile = new Map<string, DefaultImportModules>();
+  const importsExport = (site: CallSite, exported: ChangedExport): boolean => {
+    const entry = fileEntryOf(fileCache, cwd, site.path);
+    const memberSeparator = exported.name.lastIndexOf(".");
+    const importedName =
+      memberSeparator < 0
+        ? exported.name
+        : exported.name.slice(0, memberSeparator);
+    if (
+      (!exported.defaultClass || importedName !== "default") &&
+      entryImportsSymbol(entry, importedName)
+    )
+      return true;
+    let modules = defaultModulesByFile.get(site.path);
+    if (!modules) {
+      modules = defaultImportModules(
+        entry,
+        resolve(checkout, site.path),
+        checkout,
+      );
+      defaultModulesByFile.set(site.path, modules);
+    }
+    const stem = moduleStem(resolve(checkout, exported.file));
+    if (
+      importedName !== "default" &&
+      modules.namedExports.has(`${stem}\0${importedName}`)
+    ) {
+      return true;
+    }
+    if (!exported.defaultClass) return false;
+    return (
+      modules.files.has(stem) ||
+      modules.packages.has(packageRoot(checkout, exported.file))
+    );
+  };
   const rootKey = (exp: ChangedExport): string => `${exp.file}\0${exp.name}`;
   const seen = new Set(changed.map((c) => rootKey(c)));
   // Functions to look up next: name -> where it is defined, what it calls, and which changed export it belongs to.
@@ -2081,9 +2998,21 @@ export async function transitiveCallSites(
           root,
           hop === 1 ? 12 : 6,
           sharedCache,
-          (s) => {
-            if (FN_DECL.test(s.text) || /^import\b/.test(s.text)) return false;
+          (s, name) => {
+            if (isDeclarationOrImport(s, name)) return false;
             const entry = fileEntryOf(fileCache, cwd, s.path);
+            // Common methods on re-exported classes need import evidence
+            // even inside the defining package (including aliased default imports).
+            const dot = name.lastIndexOf(".");
+            if (dot >= 0 && isGenericMethod(name.slice(dot + 1))) {
+              const matching = fns.filter((f) => f.name === name);
+              const hasImport = matching.some((f) =>
+                f.root.name === name
+                  ? importsExport(s, f.root)
+                  : entryImportsSymbol(entry, name.slice(0, dot)),
+              );
+              if (!hasImport) return false;
+            }
             return !importLinesOf(entry).has(s.line);
           },
         );
@@ -2130,11 +3059,18 @@ export async function transitiveCallSites(
   // checkout for the changed exports and keep a site only when its file is in a
   // different package AND imports the symbol: the import gate separates a real
   // consumer from an unrelated same-named definition.
-  const declRootsByName = new Map<string, Set<string>>();
+  const declarations = new Map<
+    string,
+    { roots: Set<string>; exports: ChangedExport[] }
+  >();
   for (const c of changed) {
-    const roots = declRootsByName.get(c.name) ?? new Set<string>();
-    roots.add(packageRoot(cwd, c.file));
-    declRootsByName.set(c.name, roots);
+    const decl = declarations.get(c.name) ?? {
+      roots: new Set<string>(),
+      exports: [],
+    };
+    decl.roots.add(packageRoot(cwd, c.file));
+    decl.exports.push(c);
+    declarations.set(c.name, decl);
   }
   const wide = await findCallSites(
     cwd,
@@ -2144,17 +3080,18 @@ export async function transitiveCallSites(
     12,
     sharedCache,
     (s, name) => {
-      const ownedRoots = declRootsByName.get(name);
+      const decl = declarations.get(name);
       if (
-        ownedRoots?.has(packageRoot(cwd, s.path)) ||
-        FN_DECL.test(s.text) ||
-        /^import\b/.test(s.text)
+        !decl ||
+        decl.roots.has(packageRoot(cwd, s.path)) ||
+        isDeclarationOrImport(s, name)
       ) {
         return false;
       }
       const entry = fileEntryOf(fileCache, cwd, s.path);
       return (
-        !importLinesOf(entry).has(s.line) && entryImportsSymbol(entry, name)
+        !importLinesOf(entry).has(s.line) &&
+        decl.exports.some((exp) => importsExport(s, exp))
       );
     },
   );
@@ -2162,9 +3099,11 @@ export async function transitiveCallSites(
   for (const c of changed) {
     const key = rootKey(c);
     if (crossByExport.has(key)) continue;
-    const extra = (wide.get(c.name) ?? []).map((s) =>
-      withContext(fileEntryOf(fileCache, cwd, s.path).lines, s),
-    );
+    const extra = (wide.get(c.name) ?? [])
+      .filter((site) => importsExport(site, c))
+      .map((site) =>
+        withContext(fileEntryOf(fileCache, cwd, site.path).lines, site),
+      );
     if (extra.length > 0) crossByExport.set(key, extra);
   }
   if (crossByExport.size === 0) return groups;
@@ -2193,6 +3132,15 @@ export async function transitiveCallSites(
     done.add(key);
   }
   return merged;
+}
+
+function isDeclarationOrImport(site: CallSite, name: string): boolean {
+  return (
+    /^import\b/.test(site.text) ||
+    (isTsJsFile(site.path)
+      ? !name.includes(".") && FN_DECL.test(site.text)
+      : nonTsJsFunctionDeclaration(site.path, site.text) === name)
+  );
 }
 
 /** Prompt section: one block per export with its callers outside the diff, capped at `maxChars`. */

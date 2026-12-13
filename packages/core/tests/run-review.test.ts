@@ -3464,6 +3464,69 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     });
   });
 
+  it.each([true, false])(
+    "uses the HEAD checkout for call sites and ensemble scope (checkoutValid=%s)",
+    async (checkoutValid) => {
+      const workdir = checkout();
+      const path = "svc/selector.ts";
+      const lines = [
+        "export const deepSelect = () => {",
+        "  const values: number[] = [];",
+        ...Array.from({ length: 28 }, (_, i) => `  values.push(${i});`),
+        "  return values;",
+        "};",
+      ];
+      writeFileSync(join(workdir, path), lines.join("\n"));
+      writeFileSync(join(workdir, "svc/cmd/run.ts"), "deepSelect();\n");
+      const api = fakeOctokit({
+        files: [
+          {
+            filename: path,
+            patch: [5, 30]
+              .map(
+                (line) =>
+                  `@@ -${line} +${line} @@\n-  values.push(0);\n+${lines[line - 1]}`,
+              )
+              .join("\n"),
+          },
+        ],
+      });
+      const review = vi.fn(async (ctx: HarnessContext) =>
+        reviewJson([
+          {
+            path,
+            line: ctx.model === "openai/gpt-5.4" ? 5 : 30,
+            severity: "warning",
+            body: "The selector repeats values when the input is empty.",
+          },
+        ]),
+      );
+      const harness: Harness = {
+        name: "whip",
+        credentialKeys: [],
+        available: async () => true,
+        review,
+      };
+      const produced = await produceReview(
+        request(api, harness, workdir, {
+          checkoutValid,
+          agentic: checkoutValid,
+          verify: false,
+          ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        }),
+      );
+      expect(produced.inline).toHaveLength(checkoutValid ? 1 : 0);
+      expect(produced.uncertain).toHaveLength(checkoutValid ? 0 : 2);
+      const prompt = review.mock.calls[0]?.[0].userPrompt;
+      if (checkoutValid) {
+        expect(prompt).toContain("Call sites of changed exports");
+        expect(prompt).toContain("svc/cmd/run.ts:1");
+      } else {
+        expect(prompt).not.toContain("Call sites of changed exports");
+      }
+    },
+  );
+
   it("promotes high-severity minority findings ONLY on explicit real:true verdict using a cross-family panel verifier and drops refuted ones", async () => {
     const api = fakeOctokit({});
     const verifyCalls: HarnessContext[] = [];
@@ -3800,6 +3863,117 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       "Missing bounds check in B",
     ]);
   });
+
+  it.each([
+    { duplicateOf: 0, keepMajority: true, promoteMinority: false },
+    { duplicateOf: 0, keepMajority: false, promoteMinority: true },
+    { duplicateOf: 1, keepMajority: true, promoteMinority: true },
+  ])(
+    "uses same-file confirmed finding references during minority verification (%j)",
+    async ({ duplicateOf, keepMajority, promoteMinority }) => {
+      const api = fakeOctokit({
+        files: [
+          {
+            filename: "svc/a.ts",
+            patch: `@@ -1 +1,26 @@\n unchanged\n${Array.from({ length: 25 }, (_, i) => `+statement ${i}`).join("\n")}`,
+          },
+          { filename: "svc/b.ts", patch: patchB },
+        ],
+      });
+      const majority = [
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          title: "Unchecked commit error",
+          body: "The commit can fail without the caller observing the error.",
+        },
+        {
+          path: "svc/b.ts",
+          line: 11,
+          severity: "warning",
+          title: "Unrelated bounds error",
+          body: "The index may exceed the length of the array.",
+        },
+      ];
+      const minority = {
+        path: "svc/a.ts",
+        line: 26,
+        severity: "blocker",
+        title: "Ignored transaction rejection",
+        body: "The operation reports success when the transaction aborts.",
+      };
+      const minorityPrompts: HarnessContext[] = [];
+      const harness: Harness = {
+        name: "whip",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          if (ctx.phase?.startsWith("verify-minority/")) {
+            minorityPrompts.push(ctx);
+            return JSON.stringify({
+              verdicts: [{ index: 0, real: true, duplicateOf }],
+            });
+          }
+          if (
+            ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ) {
+            return JSON.stringify({
+              verdicts: [
+                { index: 0, real: keepMajority, severity: "warning" },
+                { index: 1, real: true },
+              ],
+            });
+          }
+          return reviewJson(
+            ctx.model === "google/gemini-2.5-pro" ? [minority] : majority,
+          );
+        },
+      };
+
+      const produced = await produceReview(
+        request(api, harness, checkout(), {
+          ensembleModels: [
+            "openai/gpt-5.4",
+            "anthropic/claude-opus-4-6",
+            "google/gemini-2.5-pro",
+          ],
+        }),
+      );
+
+      expect(produced.inline.map((f) => f.title)).toEqual([
+        ...(keepMajority ? ["Unchecked commit error"] : []),
+        "Unrelated bounds error",
+        ...(promoteMinority ? [minority.title] : []),
+      ]);
+      expect(produced.uncertain).toEqual([]);
+      if (keepMajority && !promoteMinority) {
+        expect(produced.inline[0]).toMatchObject({
+          line: 2,
+          severity: "blocker",
+          consensus: {
+            agreedModels: [
+              "openai/gpt-5.4",
+              "anthropic/claude-opus-4-6",
+              "google/gemini-2.5-pro",
+            ],
+            agreement: 1,
+          },
+        });
+      }
+      expect(minorityPrompts).toHaveLength(1);
+      expect(minorityPrompts[0]?.systemPrompt).toContain('"duplicateOf"');
+      expect(minorityPrompts[0]?.userPrompt).toContain(
+        "Confirmed #0 svc/a.ts:2",
+      );
+      expect(minorityPrompts[0]?.userPrompt).toContain(
+        "Unchecked commit error",
+      );
+      expect(minorityPrompts[0]?.userPrompt).not.toContain(
+        "Unrelated bounds error",
+      );
+    },
+  );
 
   it("strips dismissed uncertain minority findings via fingerprint and suppresses dismissed off-diff notes", async () => {
     const dir = checkout();

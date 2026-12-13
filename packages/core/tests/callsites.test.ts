@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   changedExports,
   createCallSitesCache,
+  createEnclosingSymbolResolver,
   extractTsJsExports,
   findCallSites,
   importsSymbol,
@@ -45,6 +47,173 @@ describe("changedExports", () => {
       { name: "signInWithDevice", file: "lib/auth.ts" },
       { name: "loadAndPersistPrimaryProject", file: "lib/auth.ts" },
     ]);
+  });
+
+  it("finds exported arrows and public methods from edited HEAD lines", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-ast-"));
+    const lines = [
+      "export const select = () => {",
+      "  const first = 1;",
+      "  const second = 2;",
+      "  const third = 3;",
+      "  return first + second + third;",
+      "};",
+      "export class Service {",
+      "  public lookup() {",
+      "    const first = 1;",
+      "    const second = 2;",
+      "    const third = 3;",
+      "    return first + second + third;",
+      "  }",
+      "  private hidden() {",
+      "    return 4;",
+      "  }",
+      "  untouched() {",
+      "    return 5;",
+      "  }",
+      "}",
+    ];
+    writeFileSync(join(workdir, "service.ts"), lines.join("\n"));
+    const files = [
+      {
+        path: "service.ts",
+        patch: [
+          "@@ -5 +5 @@",
+          "-  return first + second;",
+          "+" + lines[4],
+          "@@ -12 +12 @@ class Service",
+          "-    return first + second;",
+          "+" + lines[11],
+          "@@ -15,4 +15,4 @@ class Service",
+          "-    return 0;",
+          "+" + lines[14],
+          ...lines.slice(15, 18).map((line) => " " + line),
+          "@@ -21 +20,0 @@",
+          "-export function removed() {}",
+        ].join("\n"),
+      },
+    ];
+    const cache = createCallSitesCache();
+    expect(changedExports(files, cache)).toEqual([
+      { name: "removed", file: "service.ts" },
+    ]);
+    const exports = changedExports(files, cache, { workdir });
+    expect(exports.map((entry) => entry.name).sort()).toEqual([
+      "Service",
+      "Service.lookup",
+      "removed",
+      "select",
+    ]);
+    expect(cache.parsedFiles.size).toBe(1);
+  });
+
+  it.each([
+    {
+      kind: "deletion-only",
+      source:
+        "export function selectValue() {\n  const value = 1;\n  return value;\n}",
+      patch:
+        "@@ -2,3 +2,2 @@\n   const value = 1;\n-  trace(value);\n   return value;",
+    },
+    {
+      kind: "blank context",
+      source: "\nconst selectValue = () => 1;\nexport { selectValue };",
+      patch:
+        "@@ -1,2 +1,2 @@\n\n-const selectValue = () => 0;\n+const selectValue = () => 1;",
+    },
+  ])("identifies the changed export in a $kind hunk", ({ source, patch }) => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-hunk-"));
+    writeFileSync(join(workdir, "source.ts"), source);
+    expect(
+      changedExports([{ path: "source.ts", patch }], undefined, { workdir }),
+    ).toEqual([{ name: "selectValue", file: "source.ts" }]);
+  });
+
+  it.each([
+    {
+      kind: "trailing expression deletion",
+      source: [
+        "export const calc = () =>",
+        "  step1()",
+        "export function unrelated() { return 1; }",
+      ],
+      patch: [
+        "@@ -2,3 +2,2 @@",
+        "   step1()",
+        "-  + step2()",
+        " export function unrelated() { return 1; }",
+      ],
+      expected: "calc",
+    },
+    {
+      kind: "standalone function deletion",
+      source: ["export function foo() {}", "export function bar() {}"],
+      patch: [
+        "@@ -1,3 +1,2 @@",
+        " export function foo() {}",
+        "-export function removed() {}",
+        " export function bar() {}",
+      ],
+      expected: "removed",
+    },
+    {
+      kind: "interior block deletion",
+      source: ["export function calc() {", "}"],
+      patch: ["@@ -2 +1,0 @@", "-  step2();"],
+      expected: "calc",
+    },
+  ])("attributes a $kind to its declaration", ({ source, patch, expected }) => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-deletion-"));
+    const path = "source.ts";
+    writeFileSync(join(workdir, path), source.join("\n") + "\n");
+    expect(
+      changedExports([{ path, patch: patch.join("\n") }], undefined, {
+        workdir,
+      }),
+    ).toEqual([{ name: expected, file: path }]);
+  });
+
+  it("does not read ASTs through symlinks outside the checkout", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "loupe-callsites-jail-"));
+    const outside = mkdtempSync(join(tmpdir(), "loupe-callsites-outside-"));
+    writeFileSync(
+      join(outside, "source.ts"),
+      "export const outside = () => {\n  return 1;\n};",
+    );
+    symlinkSync(outside, join(workdir, "external"));
+    const files = [
+      {
+        path: "external/source.ts",
+        patch: "@@ -2 +2 @@\n-  return 0;\n+  return 1;",
+      },
+    ];
+    expect(changedExports(files, undefined, { workdir })).toEqual([]);
+  });
+
+  it("finds aliased JavaScript exports and skips files above the checkout read limit", () => {
+    const workdir = mkdtempSync(
+      join(tmpdir(), "loupe-callsites-source-limit-"),
+    );
+    const source =
+      "const local = function () {\n  return 1;\n};\nexport { local as publicName };\n";
+    writeFileSync(join(workdir, "normal.js"), source);
+    writeFileSync(
+      join(workdir, "large.js"),
+      source + "// " + "x".repeat(2 * 1024 * 1024),
+    );
+    const patch = "@@ -2 +2 @@\n-  return 0;\n+  return 1;";
+    const cache = createCallSitesCache();
+    expect(
+      changedExports(
+        [
+          { path: "normal.js", patch },
+          { path: "large.js", patch },
+        ],
+        cache,
+        { workdir },
+      ),
+    ).toEqual([{ name: "publicName", file: "normal.js" }]);
+    expect(cache.parsedFiles.size).toBe(1);
   });
 });
 
@@ -113,6 +282,147 @@ describe("findCallSites", () => {
 });
 
 describe("transitiveCallSites", () => {
+  it("skips generic changed methods while retaining the same-named standalone export", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-generic-member-"));
+    mkdirSync(join(cwd, "ui"));
+    mkdirSync(join(cwd, "api"));
+    writeFileSync(join(cwd, "ui/package.json"), "{}");
+    writeFileSync(join(cwd, "api/package.json"), "{}");
+    writeFileSync(
+      join(cwd, "ui/widget.ts"),
+      "export class Widget {\n  render() { return 1; }\n}",
+    );
+    writeFileSync(join(cwd, "ui/other.ts"), "other.render();\n".repeat(15));
+    writeFileSync(
+      join(cwd, "api/renderer.ts"),
+      "export function render() { return 1; }",
+    );
+    writeFileSync(
+      join(cwd, "api/use.ts"),
+      'import { render } from "./renderer";\nrender();',
+    );
+    const changed = changedExports(
+      [
+        {
+          path: "ui/widget.ts",
+          patch:
+            "@@ -2 +2 @@\n-  render() { return 0; }\n+  render() { return 1; }",
+        },
+        {
+          path: "api/renderer.ts",
+          patch:
+            "@@ -1 +1 @@\n-export function render() { return 0; }\n+export function render() { return 1; }",
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    expect(changed).toEqual([
+      { name: "Widget", file: "ui/widget.ts" },
+      { name: "render", file: "api/renderer.ts" },
+    ]);
+    const groups = await transitiveCallSites(
+      cwd,
+      changed,
+      new Set(changed.map((entry) => entry.file)),
+    );
+    expect(
+      groups.map((group) => [
+        group.name,
+        group.root?.file,
+        ...group.sites.map((site) => site.path),
+      ]),
+    ).toEqual([["render", "api/renderer.ts", "api/use.ts"]]);
+  });
+
+  it("finds qualified method calls across files and packages", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-specific-member-"));
+    for (const dir of ["billing", "orders"]) {
+      mkdirSync(join(cwd, dir));
+      writeFileSync(join(cwd, dir, "package.json"), "{}");
+    }
+    const path = "billing/invoice.ts";
+    writeFileSync(
+      join(cwd, path),
+      "export class Invoice {\n  computeInvoiceTotal() { return 1; }\n}",
+    );
+    writeFileSync(
+      join(cwd, "billing/local.ts"),
+      [
+        "function computeInvoiceTotal() { return 0; }",
+        "computeInvoiceTotal();",
+        "invoice.computeInvoiceTotal;",
+        '"invoice.computeInvoiceTotal()";',
+        "function runBilling() { return invoice.computeInvoiceTotal(); }",
+        "invoice?.computeInvoiceTotal?.();",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "orders/use.ts"),
+      [
+        'import { Invoice as BillingInvoice } from "../billing/invoice";',
+        "const invoice = new BillingInvoice();",
+        "invoice.computeInvoiceTotal();",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "orders/unrelated.ts"),
+      "other.computeInvoiceTotal();",
+    );
+    writeFileSync(
+      join(cwd, "billing/unparseable.ts"),
+      "const = ;\ncomputeInvoiceTotal();\ninvoice.computeInvoiceTotal();",
+    );
+    const changed = changedExports(
+      [
+        {
+          path,
+          patch:
+            "@@ -2 +2 @@\n-  computeInvoiceTotal() { return 0; }\n+  computeInvoiceTotal() { return 1; }",
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(cwd, changed, new Set([path]));
+    const method = groups.find(
+      (group) => group.name === "Invoice.computeInvoiceTotal",
+    );
+    expect(method?.root).toEqual({
+      name: "Invoice.computeInvoiceTotal",
+      file: path,
+    });
+    expect(method?.sites.map(({ path, line }) => [path, line])).toEqual([
+      ["billing/local.ts", 5],
+      ["billing/local.ts", 6],
+      ["billing/unparseable.ts", 3],
+      ["orders/use.ts", 3],
+    ]);
+  });
+
+  it("keeps raw callers in oversized Python files without loading function spans", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-large-python-"));
+    const large = join(cwd, "large.py");
+    writeFileSync(
+      large,
+      "def call_changed():\n    return changed()\n#" +
+        "x".repeat(2 * 1024 * 1024),
+    );
+    writeFileSync(join(cwd, "client.py"), "call_changed()\n");
+    const cache = createCallSitesCache();
+    const groups = await transitiveCallSites(
+      cwd,
+      [{ name: "changed", file: "source.py" }],
+      new Set(),
+      cache,
+    );
+    expect(groups.map((group) => group.name)).toEqual(["changed"]);
+    expect(groups[0]?.sites).toEqual([
+      { path: "large.py", line: 2, text: "return changed()" },
+    ]);
+    expect(cache.parsedFiles.get(large)?.nonTsJsFunctions).toBeUndefined();
+  });
+
   it("follows callers through enclosing functions, exported or not, with preceding context", async () => {
     const cwd = repo();
     // Add a private helper in harness.ts that a spinner wraps: the 3-hop chain
@@ -167,7 +477,445 @@ describe("transitiveCallSites", () => {
   });
 });
 
+describe("transitiveCallSites language scopes", () => {
+  it.each([
+    {
+      extension: "py",
+      wrappers: [
+        "class Service:",
+        "    async def wrapper(",
+        "        self,",
+        "    ):",
+        "        async def rival():",
+        "            return 0",
+        "        return changed()",
+        "    value = changed()",
+      ],
+      consumer: "value = Service().wrapper() + rival()",
+    },
+    {
+      extension: "go",
+      wrappers: [
+        "package service",
+        "func (s Service) wrapper() int {",
+        '    _ = "}"',
+        "    return changed()",
+        "}",
+        "func rival() int { return 0 }",
+        "var value = changed()",
+      ],
+      consumer: "var result = Service{}.wrapper() + rival()",
+    },
+    {
+      extension: "rs",
+      wrappers: [
+        "impl Service {",
+        "    #[inline] pub(crate) default async unsafe fn wrapper() -> usize {",
+        '        let _ = r#"}"#;',
+        "        changed()",
+        "    }",
+        "    fn rival() -> usize { 0 }",
+        "    const VALUE: usize = changed();",
+        "}",
+      ],
+      consumer:
+        "fn consume() { let value = Service::wrapper() + Service::rival(); }",
+    },
+    {
+      extension: "ex",
+      wrappers: [
+        "defmodule Service do",
+        "  def wrapper() do",
+        "    if true do",
+        "      changed()",
+        "    end",
+        "  end",
+        "  defp rival(), do: 0",
+        "  @value changed()",
+        "end",
+      ],
+      consumer: "value = Service.wrapper() + Service.rival()",
+    },
+    {
+      extension: "exs",
+      wrappers: [
+        "defmodule Service do",
+        "  def wrapper(), do: changed()",
+        "  defp rival(), do: 0",
+        "  @value changed()",
+        "end",
+      ],
+      consumer: "value = Service.wrapper() + Service.rival()",
+    },
+  ])(
+    "follows $extension callers without matching sibling definitions",
+    async ({ extension, wrappers, consumer }) => {
+      const cwd = mkdtempSync(join(tmpdir(), "loupe-language-scopes-"));
+      const changed = { name: "changed", file: `source.${extension}` };
+      const wrapperFile = `wrapper.${extension}`;
+      const consumerFile = `use.${extension}`;
+      writeFileSync(join(cwd, wrapperFile), wrappers.join("\n"));
+      writeFileSync(join(cwd, consumerFile), consumer);
+
+      const groups = await transitiveCallSites(
+        cwd,
+        [changed],
+        new Set([changed.file]),
+      );
+
+      expect(groups.map((group) => group.name)).toEqual(["changed", "wrapper"]);
+      expect(groups[0]?.sites).toHaveLength(2);
+      expect(groups[1]?.via).toEqual({ file: wrapperFile, uses: "changed" });
+      expect(groups[1]?.sites.map((site) => [site.path, site.line])).toEqual([
+        [consumerFile, 1],
+      ]);
+    },
+  );
+
+  it.each([
+    {
+      path: "source.ex",
+      lines: [
+        "defmodule Service do",
+        "  def first() do",
+        String.raw`    [~r/\(/, ?\(, ?", ?#, ?(, ~s|( |]`,
+        '    "multiline string with',
+        "def phantom() do [",
+        'end"',
+        "  end",
+        "  def ready?(), do: true",
+        "  def later(), do: changed()",
+        "end",
+      ],
+      line: 9,
+      symbol: "Service.later:9",
+    },
+    {
+      path: "source.py",
+      lines: [
+        "def broken():",
+        "    return [",
+        "async def later():",
+        "    return changed()",
+        "class Service:",
+        "    def method(self):",
+        "        return changed()",
+      ],
+      line: 7,
+      symbol: "Service.method:6",
+    },
+  ])("recovers enclosing scopes in $path", ({ path, lines, line, symbol }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-enclosing-scope-"));
+    writeFileSync(join(cwd, path), lines.join("\n"));
+    const resolveSymbol = createEnclosingSymbolResolver(cwd, [
+      { path, patch: undefined },
+    ]);
+    expect(resolveSymbol(path, line)).toBe(symbol);
+    if (path.endsWith(".py")) expect(resolveSymbol(path, 4)).toBe("later:3");
+  });
+
+  it.each([
+    {
+      kind: "Go return list on the next line",
+      path: "source.go",
+      lines: [
+        "package service",
+        "func wrapper()",
+        "(int, error) {",
+        "    return changed()",
+        "}",
+      ],
+      anchors: [[4, "wrapper:2"]],
+    },
+    {
+      kind: "Go multiline return list",
+      path: "source.go",
+      lines: [
+        "package service",
+        "func wrapper(",
+        "    x int,",
+        ") (",
+        "    int,",
+        "    error,",
+        ") {",
+        "    return changed(x)",
+        "}",
+      ],
+      anchors: [[8, "wrapper:2"]],
+    },
+    {
+      kind: "Go bodyless declarations",
+      path: "source.go",
+      lines: [
+        "package service",
+        "func external() int",
+        "var value = map[string]int{",
+        '    "n": changed(),',
+        "}",
+        "func wrapper() { changed() }",
+      ],
+      anchors: [
+        [4, undefined],
+        [6, "wrapper:6"],
+      ],
+    },
+    {
+      kind: "Elixir guard on the next line",
+      path: "source.ex",
+      lines: ["def wrapper(x)", "when is_integer(x) do", "  changed(x)", "end"],
+      anchors: [[3, "wrapper:1"]],
+    },
+    {
+      kind: "Elixir multiline guard",
+      path: "source.ex",
+      lines: [
+        "def wrapper(x)",
+        "when is_integer(x) and",
+        "     x >= 0 do",
+        "  changed(x)",
+        "end",
+      ],
+      anchors: [[4, "wrapper:1"]],
+    },
+    {
+      kind: "Elixir function and module blocks on the next line",
+      path: "source.ex",
+      lines: [
+        "defmodule Service",
+        "do",
+        "  def wrapper()",
+        "  do",
+        "    changed()",
+        "  end",
+        "end",
+      ],
+      anchors: [[5, "Service.wrapper:3"]],
+    },
+    {
+      kind: "Elixir default-argument head and implementation",
+      path: "source.ex",
+      lines: [
+        "defmodule Service do",
+        "  def wrapper(x \\\\ 1)",
+        "  def wrapper(x)",
+        "  do",
+        "    changed(x)",
+        "  end",
+        "end",
+      ],
+      anchors: [
+        [2, undefined],
+        [5, "Service.wrapper:3"],
+      ],
+    },
+    {
+      kind: "Elixir default-argument head before a module-level block",
+      path: "source.ex",
+      lines: [
+        "defmodule Service do",
+        "  def wrapper(x \\\\ 1)",
+        "  if true do",
+        "    @value changed()",
+        "  end",
+        "  def wrapper(x), do: x",
+        "end",
+      ],
+      anchors: [
+        [4, undefined],
+        [6, "Service.wrapper:6"],
+      ],
+    },
+  ] satisfies {
+    kind: string;
+    path: string;
+    lines: string[];
+    anchors: [number, string | undefined][];
+  }[])("resolves function spans for $kind", ({ path, lines, anchors }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-enclosing-scope-"));
+    writeFileSync(join(cwd, path), lines.join("\n"));
+    const resolveSymbol = createEnclosingSymbolResolver(cwd, [
+      { path, patch: undefined },
+    ]);
+    for (const [line, symbol] of anchors) {
+      expect(resolveSymbol(path, line), `line ${line}`).toBe(symbol);
+    }
+  });
+});
+
 describe("transitiveCallSites cross-package", () => {
+  it("finds callers of a default class imported under different names", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-default-class-"));
+    for (const dir of ["billing", "orders"]) {
+      mkdirSync(join(cwd, dir));
+      writeFileSync(join(cwd, dir, "package.json"), "{}");
+    }
+    const path = "billing/invoice.ts";
+    const method = "computeInvoiceTotal";
+    writeFileSync(
+      join(cwd, "billing/package.json"),
+      '{"name":"billing","exports":{"import":"./dist/index.js","require":"./dist/index.cjs"}}',
+    );
+    mkdirSync(join(cwd, "billing/dist"));
+    writeFileSync(
+      join(cwd, "billing/dist/invoice.d.ts"),
+      "export default class Invoice {}",
+    );
+    writeFileSync(
+      join(cwd, "billing/dist/index.js"),
+      'export { default } from "../invoice.js";',
+    );
+    writeFileSync(
+      join(cwd, "billing/dist/index.cjs"),
+      'module.exports = require("../invoice.js");',
+    );
+    writeFileSync(
+      join(cwd, "billing/invoice.js"),
+      "export default class Invoice {}",
+    );
+    writeFileSync(
+      join(cwd, "billing/other.ts"),
+      "export default class Other {}",
+    );
+    mkdirSync(join(cwd, "node_modules"));
+    symlinkSync(join(cwd, "billing"), join(cwd, "node_modules/billing"));
+    writeFileSync(
+      join(cwd, path),
+      `export default class Invoice {\n  ${method}() { return 1; }\n}`,
+    );
+    const imports = {
+      "orders/declaration.ts":
+        'import BillingInvoice from "../billing/dist/invoice.d.ts";',
+      "orders/default.ts": 'import BillingInvoice from "../billing/invoice";',
+      "orders/explicit.ts":
+        'import BillingInvoice from "../billing/invoice.js";',
+      "orders/package.ts": 'import BillingInvoice from "billing";',
+      "orders/other-module.ts":
+        'import BillingInvoice from "../billing/other";',
+      "orders/specifier.ts":
+        'import { default as BillingInvoice } from "../billing/invoice.ts";',
+      "orders/unrelated.ts": 'import BillingInvoice from "./other";',
+    };
+    writeFileSync(
+      join(cwd, "orders/other.ts"),
+      `export default class { ${method}() {} }`,
+    );
+    for (const [caller, declaration] of Object.entries(imports)) {
+      writeFileSync(
+        join(cwd, caller),
+        `${declaration}\nconst invoice = new BillingInvoice();\ninvoice.${method}();`,
+      );
+    }
+    const changed = changedExports(
+      [
+        {
+          path,
+          patch: `@@ -2 +2 @@\n-  ${method}() { return 0; }\n+  ${method}() { return 1; }`,
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(cwd, changed, new Set([path]));
+    expect(
+      groups
+        .find((group) => group.name === `Invoice.${method}`)
+        ?.sites.map((site) => `${site.path}:${site.line}`),
+    ).toEqual([
+      "orders/declaration.ts:3",
+      "orders/default.ts:3",
+      "orders/explicit.ts:3",
+      "orders/package.ts:3",
+      "orders/specifier.ts:3",
+    ]);
+  });
+
+  it.each(["computeTotal", "run"])(
+    "tracks %s under direct, aliased and default class exports",
+    async (method) => {
+      const cwd = mkdtempSync(join(tmpdir(), "loupe-class-alias-"));
+      for (const dir of ["billing", "orders"]) {
+        mkdirSync(join(cwd, dir));
+        writeFileSync(join(cwd, dir, "package.json"), "{}");
+      }
+      const path = "billing/invoice.ts";
+      writeFileSync(
+        join(cwd, path),
+        `export class Foo {\n  ${method}() { return 1; }\n}\nexport { Foo as Bar, Foo as default };`,
+      );
+      writeFileSync(join(cwd, "billing/unrelated.ts"), "task.run();");
+      writeFileSync(
+        join(cwd, "orders/alias.ts"),
+        `import { Bar } from "../billing/invoice";\nnew Bar().${method}();`,
+      );
+      writeFileSync(
+        join(cwd, "orders/default.ts"),
+        `import Invoice from "../billing/invoice";\nnew Invoice().${method}();`,
+      );
+      const changed = changedExports(
+        [
+          {
+            path,
+            patch: `@@ -2 +2 @@\n-  ${method}() { return 0; }\n+  ${method}() { return 1; }`,
+          },
+        ],
+        undefined,
+        { workdir: cwd },
+      );
+      const groups = await transitiveCallSites(cwd, changed, new Set([path]));
+      expect(
+        groups
+          .filter((g) => g.name.endsWith(`.${method}`))
+          .map((g) => [g.name, g.sites.map((s) => s.path)]),
+      ).toEqual([
+        [`Foo.${method}`, ["orders/default.ts"]],
+        [`Bar.${method}`, ["orders/alias.ts"]],
+      ]);
+    },
+  );
+
+  it.each(["//", "/*"])(
+    "keeps imports and late calls in oversized callers with %s padding",
+    async (comment) => {
+      const cwd = mkdtempSync(join(tmpdir(), "loupe-large-caller-"));
+      for (const dir of ["billing", "orders"]) {
+        mkdirSync(join(cwd, dir));
+        writeFileSync(join(cwd, dir, "package.json"), "{}");
+      }
+      const file = "billing/invoice.ts";
+      writeFileSync(
+        join(cwd, file),
+        "export default class Invoice { computeTotal() {} }\nexport function quote() {}",
+      );
+      const path = "orders/use.ts";
+      writeFileSync(
+        join(cwd, path),
+        [
+          "import Order, {",
+          "  quote,",
+          '} from "../billing/invoice";',
+          comment + "x".repeat(2 * 1024 * 1024) + "*/",
+          "quote();",
+          "new Order().computeTotal();",
+        ].join("\n"),
+      );
+      const groups = await transitiveCallSites(
+        cwd,
+        [
+          { name: "quote", file },
+          { name: "Invoice.computeTotal", file, defaultClass: true },
+        ],
+        new Set([file]),
+        createCallSitesCache(),
+      );
+      expect(
+        groups.map((g) => [g.name, g.sites.map((s) => [s.path, s.line])]),
+      ).toEqual([
+        ["quote", [[path, 5]]],
+        ["Invoice.computeTotal", [[path, 6]]],
+      ]);
+    },
+  );
+
   it("finds a sibling package that imports the changed export, but not an unrelated same-named function", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-xpkg-"));
     for (const d of ["pkg/core/src", "pkg/consumer/src", "pkg/other/src"]) {
@@ -1401,7 +2149,7 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
       "node",
       [
         "-e",
-        'for (let i = 0; i < 5000; i++) process.stdout.write("line-" + i + "-" + "x".repeat(80) + "\\n");',
+        'for (let i = 0; i < 5000; i++) require("node:fs").writeSync(1, "line-" + i + "-" + "x".repeat(80) + "\\n");',
       ],
       hopCwd,
       { maxBytes: 1024, timeoutMs: 5_000 },
@@ -1467,5 +2215,392 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     const paths = (rootGroup?.sites ?? []).map((s) => s.path);
     expect(paths).toContain("packages/alpha/src/z_real_caller.ts");
     expect(paths).toContain("packages/beta/src/consumer.ts");
+  });
+
+  it("finds same-package generic-method callers and cross-package subpath barrel callers for aliased default classes", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-default-alias-"));
+    mkdirSync(join(cwd, "packages/a/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/b/src"), { recursive: true });
+    mkdirSync(join(cwd, "node_modules"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/a/package.json"),
+      JSON.stringify({
+        name: "pkg-a",
+        exports: {
+          "./feature": "./src/feature.ts",
+          "./other": "./src/other.ts",
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, "packages/b/package.json"),
+      JSON.stringify({ name: "pkg-b" }),
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/billing.ts"),
+      [
+        "export class Foo {",
+        "  run() {",
+        "    return 42;",
+        "  }",
+        "}",
+        "export { Foo as default, Foo as Bar };",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/feature.ts"),
+      'export { default } from "./billing";\n',
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/other.ts"),
+      "export default class Other {\n  run() {\n    return 0;\n  }\n}\n",
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/local-caller.ts"),
+      [
+        'import Invoice from "./billing";',
+        "export function triggerLocal() {",
+        "  return new Invoice().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/b/src/subpath-caller.ts"),
+      [
+        'import BillingInvoice from "pkg-a/feature";',
+        "export function triggerSubpath() {",
+        "  return new BillingInvoice().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/b/src/unrelated-subpath-caller.ts"),
+      [
+        'import Other from "pkg-a/other";',
+        "export function triggerOther() {",
+        "  return new Other().run();",
+        "}",
+      ].join("\n"),
+    );
+    // Link packages/a under node_modules/pkg-a so createRequire resolves "pkg-a/feature" and "pkg-a/other".
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync(
+      join(cwd, "packages/a"),
+      join(cwd, "node_modules/pkg-a"),
+      "dir",
+    );
+
+    const exported = changedExports(
+      [
+        {
+          path: "packages/a/src/billing.ts",
+          patch: [
+            "@@ -2,3 +2,3 @@",
+            "   run() {",
+            "-    return 1;",
+            "+    return 42;",
+            "   }",
+          ].join("\n"),
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    expect(exported.some((e) => e.name === "Foo.run" && e.defaultClass)).toBe(
+      true,
+    );
+
+    const groups = await transitiveCallSites(
+      cwd,
+      exported,
+      new Set(["packages/a/src/billing.ts"]),
+    );
+    const locations = groups.flatMap((g) =>
+      g.sites.map((s) => `${s.path}:${s.line}`),
+    );
+    expect(locations).toContain("packages/a/src/local-caller.ts:3");
+    expect(locations).toContain("packages/b/src/subpath-caller.ts:3");
+    expect(locations).not.toContain(
+      "packages/b/src/unrelated-subpath-caller.ts:3",
+    );
+  });
+
+  it("handles root-package default barrels, renamed re-export chains, and #imports without package-wide leakage", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-root-reexport-"));
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        name: "root-pkg",
+        imports: {
+          "#other": "./src/other.ts",
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, "src/billing.ts"),
+      [
+        "export class Foo {",
+        "  run() {",
+        "    return 99;",
+        "  }",
+        "}",
+        "export { Foo as default, Foo as Bar };",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/other.ts"),
+      "export default class Other {\n  run() {\n    return 0;\n  }\n}\n",
+    );
+    writeFileSync(
+      join(cwd, "src/hop1.ts"),
+      'export { default as Invoice } from "./billing";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop2.ts"),
+      'export { Invoice as Wrapped } from "./hop1";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop3.ts"),
+      'export { Wrapped as Renamed } from "./hop2";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop4.ts"),
+      'export { Renamed as FinalInvoice } from "./hop3";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/hop5.ts"),
+      'import { FinalInvoice } from "./hop4";\nexport default FinalInvoice;\n',
+    );
+    writeFileSync(
+      join(cwd, "src/chain-caller.ts"),
+      [
+        'import Billing from "./hop5";',
+        "export function triggerChain() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/hash-caller.ts"),
+      [
+        'import Other from "#other";',
+        "export function triggerHash() {",
+        "  return new Other().run();",
+        "}",
+      ].join("\n"),
+    );
+
+    const exported = changedExports(
+      [
+        {
+          path: "src/billing.ts",
+          patch: [
+            "@@ -2,3 +2,3 @@",
+            "   run() {",
+            "-    return 1;",
+            "+    return 99;",
+            "   }",
+          ].join("\n"),
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(
+      cwd,
+      exported,
+      new Set(["src/billing.ts"]),
+    );
+    const locations = groups.flatMap((g) =>
+      g.sites.map((s) => `${s.path}:${s.line}`),
+    );
+    expect(locations).toContain("src/chain-caller.ts:3");
+    expect(locations).not.toContain("src/hash-caller.ts:3");
+  });
+
+  it("handles hoisted imports, .js->.ts ESM specifiers, dotted dist stems, and avoids false matches on star or non-default re-exports", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-reexport-precision-"));
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    mkdirSync(join(cwd, "dist"), { recursive: true });
+    writeFileSync(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        name: "precision-pkg",
+        exports: {
+          "./feature": "./dist/feature.client.js",
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, "src/billing.ts"),
+      [
+        "export class Foo {",
+        "  run() {",
+        "    return 42;",
+        "  }",
+        "}",
+        "export { Foo as default, Foo as Bar };",
+        "export class Other {",
+        "  run() {",
+        "    return 0;",
+        "  }",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/unrelated.ts"),
+      "export default class Unrelated {\n  run() {\n    return 7;\n  }\n}\n",
+    );
+    writeFileSync(
+      join(cwd, "src/hoisted-barrel.ts"),
+      [
+        "export default LocalBilling;",
+        'import LocalBilling from "./billing.js";',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "dist/feature.client.js"),
+      "module.exports = {};\n",
+    );
+    writeFileSync(
+      join(cwd, "src/feature.client.ts"),
+      'export { default } from "./hoisted-barrel.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/star-mid.ts"),
+      'export { default as TargetInvoice } from "./billing.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/star-barrel.ts"),
+      [
+        'export * from "./unrelated.js";',
+        'export\t* from "./star-mid.js";',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/star-entry.ts"),
+      'export { TargetInvoice as default } from "./star-barrel.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/named-default-barrel.ts"),
+      'export { Foo as default } from "./billing.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/wrong-export-barrel.ts"),
+      'export { Other as default } from "./billing.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/caller-named-default.ts"),
+      [
+        'import Billing from "./named-default-barrel.js";',
+        "export function callNamedDefault() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/caller-dotted.ts"),
+      [
+        'import Billing from "precision-pkg/feature";',
+        "export function callDotted() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/caller-star.ts"),
+      [
+        'import Billing from "./star-entry.js";',
+        "export function callStar() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/caller-wrong.ts"),
+      [
+        'import OtherThing from "./wrong-export-barrel.js";',
+        "export function callWrong() {",
+        "  return new OtherThing().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "src/caller-unrelated.ts"),
+      [
+        'import UnrelatedThing from "./unrelated.js";',
+        "export function callUnrelated() {",
+        "  return new UnrelatedThing().run();",
+        "}",
+      ].join("\n"),
+    );
+
+    const exported = changedExports(
+      [
+        {
+          path: "src/billing.ts",
+          patch: [
+            "@@ -2,3 +2,3 @@",
+            "   run() {",
+            "-    return 1;",
+            "+    return 42;",
+            "   }",
+          ].join("\n"),
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    const groups = await transitiveCallSites(
+      cwd,
+      exported,
+      new Set(["src/billing.ts"]),
+    );
+    const locations = groups.flatMap((g) =>
+      g.sites.map((s) => `${s.path}:${s.line}`),
+    );
+    expect(locations).toContain("src/caller-dotted.ts:3");
+    expect(locations).toContain("src/caller-star.ts:3");
+    expect(locations).toContain("src/caller-named-default.ts:3");
+    expect(locations).not.toContain("src/caller-wrong.ts:3");
+    expect(locations).not.toContain("src/caller-unrelated.ts:3");
+  });
+
+  it("retains enclosing export when a body deletion is immediately followed by an addition in the next declaration", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-mixed-hunk-del-"));
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "src/math.ts"),
+      [
+        "export const computeTotal = (a: number, b: number) =>",
+        "  a + b",
+        "export const addedHelper = () => 1;",
+        "export function trailing() {",
+        "  return 2;",
+        "}",
+      ].join("\n"),
+    );
+    const patch = [
+      "@@ -1,8 +1,6 @@",
+      " export const computeTotal = (a: number, b: number) =>",
+      "   a + b",
+      "-  + 10",
+      "+export const addedHelper = () => 1;",
+      " export function trailing() {",
+      "-  const dead = 0;",
+      "   return 2;",
+      " }",
+    ].join("\n");
+    const exported = changedExports(
+      [{ path: "src/math.ts", patch }],
+      undefined,
+      { workdir: cwd },
+    );
+    expect(exported.map((e) => e.name).sort()).toEqual([
+      "addedHelper",
+      "computeTotal",
+      "trailing",
+    ]);
   });
 });

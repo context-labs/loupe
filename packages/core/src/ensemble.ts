@@ -4,6 +4,7 @@ const SEV_RANK: Record<Severity, number> = { blocker: 3, warning: 2, nit: 1 };
 
 export const ENSEMBLE_PROXIMITY = 5;
 export const ENSEMBLE_EXTENDED_PROXIMITY = 12;
+const ENSEMBLE_SYMBOL_PROXIMITY = 80;
 
 const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
   gemini: "google",
@@ -210,6 +211,7 @@ export type MergeEnsembleOptions = {
    * duplicate entries.
    */
   readonly panelModels?: readonly EnsemblePanelMember[];
+  readonly enclosingSymbol?: (path: string, line: number) => string | undefined;
 };
 
 type NormalizedPanelMember = {
@@ -452,6 +454,10 @@ export function mergeEnsemble(
     models: Set<string>;
   };
   const clusters: Cluster[] = [];
+  const enclosingSymbol = options?.enclosingSymbol;
+  const maxProximity = enclosingSymbol
+    ? ENSEMBLE_SYMBOL_PROXIMITY
+    : ENSEMBLE_EXTENDED_PROXIMITY;
   for (const member of flat) {
     let target: Cluster | undefined;
     for (let i = clusters.length - 1; i >= 0; i--) {
@@ -459,9 +465,9 @@ export function mergeEnsemble(
       if (!c) break;
       if (c.anchor.finding.path !== member.finding.path) break;
       const lineDelta = member.finding.line - c.anchor.finding.line;
-      // Anchors are sorted by line, so the first one beyond the extended
+      // Anchors are sorted by line, so the first one beyond the maximum
       // clustering window marks the end of the scan.
-      if (lineDelta > ENSEMBLE_EXTENDED_PROXIMITY) {
+      if (lineDelta > maxProximity) {
         break;
       }
       // Never merge two distinct findings from the same voter at the loose
@@ -477,7 +483,14 @@ export function mergeEnsemble(
         }
         continue;
       }
-      if (findingsAgree(c.anchor.finding, member.finding)) {
+      if (
+        findingsAgree(
+          c.anchor.finding,
+          member.finding,
+          undefined,
+          enclosingSymbol,
+        )
+      ) {
         target = c;
         break;
       }
@@ -667,11 +680,11 @@ export type DedupeResult = {
  * overwhelmingly unrelated same-line noise, which scores at the floor).
  *
  * Trigram sets are cheap to build but pair comparisons are quadratic, so cache
- * them per body string. The cache lives for the process; bodies are short and
- * bounded by the size of a review, so unbounded growth isn't a concern.
+ * them per body string with FIFO eviction across reviews.
  */
 export const SIMILARITY_THRESHOLD = 0.1;
 
+const MAX_TRIGRAM_CACHE_ENTRIES = 2_000;
 const trigramCache = new Map<string, Set<string>>();
 
 function trigrams(s: string): Set<string> {
@@ -681,6 +694,10 @@ function trigrams(s: string): Set<string> {
   const set = new Set<string>();
   for (let i = 0; i + 3 <= normalized.length; i++)
     set.add(normalized.slice(i, i + 3));
+  if (trigramCache.size >= MAX_TRIGRAM_CACHE_ENTRIES) {
+    const oldest = trigramCache.keys().next().value;
+    if (oldest !== undefined) trigramCache.delete(oldest);
+  }
   trigramCache.set(s, set);
   return set;
 }
@@ -808,12 +825,15 @@ function sharedCodeIdentifierCount(a: Finding, b: Finding): number {
  * or at least 2 distinctive backticked code identifiers (>= 6 chars, keeping
  * dotted member expressions intact) backed by minimal body overlap
  * (`bodySimilarity >= 0.5 * SIMILARITY_THRESHOLD`).
+ * Beyond that window, findings up to 80 lines apart in the same function need
+ * stronger body similarity, or a title or identifier match with body overlap.
  * Degenerate (one-liner) bodies fall back to position-only agreement within 3 lines.
  */
 export function findingsAgree(
   a: Finding,
   b: Finding,
   proximity = ENSEMBLE_PROXIMITY,
+  enclosingSymbol?: MergeEnsembleOptions["enclosingSymbol"],
 ): boolean {
   if (a.path !== b.path) return false;
   const near = Math.abs(a.line - b.line);
@@ -826,9 +846,22 @@ export function findingsAgree(
     proximity >= ENSEMBLE_PROXIMITY
       ? Math.max(proximity, ENSEMBLE_EXTENDED_PROXIMITY)
       : proximity;
-  if (near > maxWindow) return false;
+  const symbol =
+    near > proximity && near <= ENSEMBLE_SYMBOL_PROXIMITY
+      ? enclosingSymbol?.(a.path, a.line)
+      : undefined;
+  const sameSymbol = !!symbol && symbol === enclosingSymbol?.(b.path, b.line);
+  if (near > maxWindow && !sameSymbol) return false;
   const bodySim = bodySimilarity(a.body, b.body);
-  if (near <= proximity && bodySim >= SIMILARITY_THRESHOLD) {
+  if (near > maxWindow) {
+    return (
+      bodySim >= SIMILARITY_THRESHOLD &&
+      (bodySim >= 3 * SIMILARITY_THRESHOLD ||
+        titlesMatch(a, b, bodySim) ||
+        sharedCodeIdentifierCount(a, b) >= 2)
+    );
+  }
+  if ((near <= proximity || sameSymbol) && bodySim >= SIMILARITY_THRESHOLD) {
     return true;
   }
   if (titlesMatch(a, b, bodySim)) return true;
