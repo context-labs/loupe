@@ -205,9 +205,11 @@ const mockCheckPublishable = vi.fn(async () =>
 const mockCheckPrOpen = vi.fn(async () =>
   checkPrOpenScript ? checkPrOpenScript() : ({ open: true } as const),
 );
+let mockChecks: Record<string, unknown> | undefined;
 vi.mock("@loupe/core", () => ({
   ...core,
   makeOctokit: () => ({
+    ...(mockChecks ? { checks: mockChecks } : {}),
     pulls: {
       updateReviewComment: vi.fn(async () => ({})),
       createReview: vi.fn(async () => ({})),
@@ -327,6 +329,7 @@ function reset() {
   mockListResolvedLoupeFindings.mockClear();
   mockUpsertCombinedSummary.mockClear();
   mockDismissStaleLoupeRequestChanges.mockClear();
+  mockChecks = undefined;
 }
 
 describe("runReviews cross-reviewer dedupe", () => {
@@ -3684,5 +3687,119 @@ describe("streaming upgrade model and consensus threading", () => {
     );
     expect(rateLimitRow?.severity).toBe("warning");
     expect(jwtRow?.severity).toBe("blocker");
+  });
+});
+
+describe("runReviews native check run", () => {
+  const head = "b".repeat(40);
+
+  it("publishes an action_required check run with annotations on the reviewed head", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 99 } }));
+    mockChecks = { create };
+    findingsScript = {
+      code: [
+        f("svc/billing.ts", 42, "blocker", "double charge on retry"),
+        f("svc/billing.ts", 50, "nit", "rename"),
+      ],
+    };
+    const path = writeConfig([{ name: "code" }]);
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(create).toHaveBeenCalledTimes(1);
+    const params = (create.mock.calls[0] as unknown[])[0] as {
+      head_sha: string;
+      name: string;
+      conclusion: string;
+      external_id: string;
+      output: { annotations: { annotation_level: string; path: string }[] };
+    };
+    expect(params.head_sha).toBe(head);
+    expect(params.name).toBe("Loupe Review");
+    expect(params.conclusion).toBe("action_required");
+    expect(params.external_id).toBe("loupe-review");
+    expect(params.output.annotations.map((a) => a.annotation_level)).toEqual([
+      "failure",
+      "notice",
+    ]);
+  });
+
+  it("fails open when the token lacks checks: write", async () => {
+    reset();
+    const create = vi.fn(async () => {
+      throw Object.assign(new Error("Resource not accessible by integration"), {
+        status: 403,
+      });
+    });
+    mockChecks = { create };
+    findingsScript = { code: [f("svc/billing.ts", 42, "warning", "w")] };
+    const path = writeConfig([{ name: "code" }]);
+    logger.info.mockClear();
+    const outcomes = await runReviews(baseConfig(path, true), logger as any);
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(summaryCalls).toHaveLength(1);
+    expect(
+      logger.info.mock.calls.some((c) =>
+        String(c[0]).includes("checks: write"),
+      ),
+    ).toBe(true);
+  });
+
+  it("skips the check run when publishCheckRun is false or the PR closed", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 1 } }));
+    mockChecks = { create };
+    findingsScript = { code: [f("svc/billing.ts", 42, "warning", "w")] };
+    const path = writeConfig([{ name: "code" }]);
+    await runReviews(baseConfig(path, true), logger as any, {
+      publishCheckRun: false,
+    });
+    expect(create).not.toHaveBeenCalled();
+
+    checkPrOpenScript = async () => ({ open: false, reason: "merged" });
+    await runReviews(baseConfig(path, true), logger as any);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("suffixes the check name with the reviewer filter", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 5 } }));
+    mockChecks = { create };
+    findingsScript = { code: [] };
+    const path = writeConfig([{ name: "code" }, { name: "docs" }]);
+    await runReviews(
+      { ...baseConfig(path, true), reviewerFilter: "code" } as Config,
+      logger as any,
+    );
+    const params = (create.mock.calls[0] as unknown[])[0] as {
+      name: string;
+      conclusion: string;
+    };
+    expect(params.name).toBe("Loupe Review (code)");
+    expect(params.conclusion).toBe("success");
+  });
+
+  it("publishes a neutral check run when every reviewer is title-skipped", async () => {
+    reset();
+    const create = vi.fn(async () => ({ data: { id: 7 } }));
+    mockChecks = { create };
+    mockPullTitle = "chore: bump deps";
+    const path = writeConfig([{ name: "code" }]);
+    await runReviews(
+      { ...baseConfig(path, true), skipTitlePatterns: ["^chore"] } as Config,
+      logger as any,
+    );
+    expect(producedCalls).toHaveLength(0);
+    const params = (create.mock.calls[0] as unknown[])[0] as {
+      head_sha: string;
+      conclusion: string;
+      output: { title: string };
+    };
+    expect(params.head_sha).toBe(head);
+    expect(params.conclusion).toBe("neutral");
+    expect(params.output.title).toBe("Nothing to review");
   });
 });

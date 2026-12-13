@@ -1096,6 +1096,7 @@ export * from "./fix";
 export * from "./eval";
 export * from "./graduation";
 export * from "./hotspots";
+export * from "./check-run";
 
 export { resolveEffectiveCacheRetention };
 export type { PromptCacheRetention };

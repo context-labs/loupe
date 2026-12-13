@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import type { Finding, ReviewResult } from "@loupe/core";
 import { HarnessError } from "@loupe/harness";
 
 import {
@@ -15,6 +16,7 @@ import {
   setOutput,
   statusForError,
   statusForOutcomes,
+  summarizeOutputs,
 } from "../src/output";
 
 let outputDir: string;
@@ -218,5 +220,134 @@ describe("statusForOutcomes with a failed summary post", () => {
     expect(statusForOutcomes([fail("a", "429", "rate-limit")], true)).toBe(
       "rate-limit",
     );
+  });
+});
+
+describe("summarizeOutputs", () => {
+  const head = "a".repeat(40);
+  const fd = (severity: Finding["severity"], line = 1): Finding => ({
+    path: "x.ts",
+    line,
+    severity,
+    body: `${severity} ${line}`,
+  });
+  const ran = (
+    name: string,
+    result: Partial<ReviewResult> = {},
+  ): ReviewerOutcome => ({
+    name,
+    ok: true,
+    result: {
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: "s",
+      inline: [],
+      overflow: [],
+      dropped: [],
+      diagnostics: {} as ReviewResult["diagnostics"],
+      reviewedHeadSha: head,
+      ...result,
+    },
+  });
+  const emptyScope = (name: string) =>
+    ran(name, {
+      reviewedHeadSha: undefined,
+      summary: "No changed files in scope",
+    });
+
+  it("is clean when reviewers ran with no findings", () => {
+    expect(summarizeOutputs([ran("a")])).toEqual({
+      verdict: "clean",
+      blockers: 0,
+      warnings: 0,
+      nits: 0,
+    });
+  });
+
+  it("is nits / warnings by highest non-blocking severity", () => {
+    expect(summarizeOutputs([ran("a", { inline: [fd("nit")] })]).verdict).toBe(
+      "nits",
+    );
+    expect(
+      summarizeOutputs([
+        ran("a", { inline: [fd("nit")] }),
+        ran("b", { overflow: [fd("warning")] }),
+      ]),
+    ).toEqual({ verdict: "warnings", blockers: 0, warnings: 1, nits: 1 });
+  });
+
+  it("is changes_requested on blockers, outranking failures", () => {
+    expect(
+      summarizeOutputs([
+        ran("a", { inline: [fd("blocker")] }),
+        fail("b", "boom"),
+      ]),
+    ).toEqual({
+      verdict: "changes_requested",
+      blockers: 1,
+      warnings: 0,
+      nits: 0,
+    });
+  });
+
+  it("counts a REQUEST_CHANGES-only blocker once without double-counting", () => {
+    expect(summarizeOutputs([ran("a", { requestedChanges: true })])).toEqual({
+      verdict: "changes_requested",
+      blockers: 1,
+      warnings: 0,
+      nits: 0,
+    });
+    expect(
+      summarizeOutputs([
+        ran("a", {
+          requestedChanges: true,
+          inline: [fd("blocker"), fd("blocker", 2)],
+        }),
+      ]).blockers,
+    ).toBe(2);
+  });
+
+  it("sums inline, overflow, concerns, and demotedBy422 exactly once", () => {
+    const out = summarizeOutputs([
+      ran("a", {
+        inline: [fd("nit", 1)],
+        overflow: [fd("warning", 2)],
+        concerns: [{ title: "c", detail: "d", severity: "warning" }],
+        demotedBy422: [fd("blocker", 3)],
+        // 422-demoted findings are also mirrored into dropped notes; those
+        // must not be counted again.
+        dropped: [fd("blocker", 3)],
+      }),
+    ]);
+    expect(out).toEqual({
+      verdict: "changes_requested",
+      blockers: 1,
+      warnings: 2,
+      nits: 1,
+    });
+  });
+
+  it("is failed when a reviewer failed or the summary failed without blockers", () => {
+    expect(summarizeOutputs([ran("a"), fail("b", "boom")]).verdict).toBe(
+      "failed",
+    );
+    expect(
+      summarizeOutputs([ran("a", { inline: [fd("warning")] })], true),
+    ).toEqual({ verdict: "failed", blockers: 0, warnings: 1, nits: 0 });
+  });
+
+  it("is skipped when nothing ran", () => {
+    expect(summarizeOutputs([]).verdict).toBe("skipped");
+    expect(
+      summarizeOutputs([
+        emptyScope("a"),
+        ran("b", { reviewedHeadSha: undefined, titleSkipped: true }),
+        ran("c", {
+          inline: [fd("blocker")],
+          skipped: { reason: "head-moved" },
+        }),
+      ]),
+    ).toEqual({ verdict: "skipped", blockers: 0, warnings: 0, nits: 0 });
   });
 });

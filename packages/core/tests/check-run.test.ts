@@ -1,0 +1,492 @@
+import type { Logger } from "@loupe/logger";
+import type { Octokit } from "@octokit/rest";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  aggregateReviewOutcomes,
+  buildCheckRunOutput,
+  CHECK_RUN_EXTERNAL_ID,
+  checkRunConclusion,
+  collectCheckRunAnnotations,
+  MAX_CHECK_RUN_ANNOTATIONS,
+  publishReviewCheckRun,
+  type CheckRunReviewerOutcome,
+  type CheckRunReviewerResult,
+} from "../src/check-run";
+import type { Finding } from "../src/types";
+
+const HEAD = "a".repeat(40);
+const OTHER = "c".repeat(40);
+
+const f = (
+  path: string,
+  line: number,
+  severity: Finding["severity"],
+  body: string,
+  extra: Partial<Finding> = {},
+): Finding => ({ path, line, severity, body, ...extra });
+
+const ok = (
+  name: string,
+  result: Partial<CheckRunReviewerResult> = {},
+): CheckRunReviewerOutcome => ({
+  name,
+  ok: true,
+  result: {
+    requestedChanges: false,
+    inline: [],
+    overflow: [],
+    reviewedHeadSha: HEAD,
+    ...result,
+  },
+});
+const failed = (name: string): CheckRunReviewerOutcome => ({
+  name,
+  ok: false,
+  error: "boom",
+});
+const notRun = (name: string): CheckRunReviewerOutcome =>
+  ok(name, { reviewedHeadSha: undefined });
+
+function makeLogger() {
+  return {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: vi.fn(),
+  };
+}
+
+const ref = { owner: "acme", repo: "app" };
+const asOctokit = (checks: unknown): Octokit =>
+  ({ checks }) as unknown as Octokit;
+const httpError = (status: number, message = `HTTP ${status}`) =>
+  Object.assign(new Error(message), { status });
+
+describe("checkRunConclusion", () => {
+  const conclusion = (outcomes: CheckRunReviewerOutcome[], sf = false) =>
+    checkRunConclusion(aggregateReviewOutcomes(outcomes), sf);
+
+  it("is action_required on blockers or requestedChanges, even with failures", () => {
+    expect(
+      conclusion([ok("a", { inline: [f("x.ts", 1, "blocker", "b")] })]),
+    ).toBe("action_required");
+    expect(conclusion([ok("a", { requestedChanges: true })])).toBe(
+      "action_required",
+    );
+    expect(
+      conclusion([
+        ok("a", { overflow: [f("x.ts", 1, "blocker", "b")] }),
+        failed("b"),
+      ]),
+    ).toBe("action_required");
+  });
+
+  it("is neutral when a reviewer failed or the summary failed", () => {
+    expect(conclusion([ok("a"), failed("b")])).toBe("neutral");
+    expect(conclusion([ok("a")], true)).toBe("neutral");
+  });
+
+  it("is neutral when nothing was reviewed", () => {
+    expect(conclusion([notRun("a"), ok("b", { titleSkipped: true })])).toBe(
+      "neutral",
+    );
+    expect(conclusion([])).toBe("neutral");
+  });
+
+  it("is success when at least one reviewer ran with zero blockers", () => {
+    expect(conclusion([ok("a")])).toBe("success");
+    expect(
+      conclusion([
+        ok("a", {
+          inline: [f("x.ts", 1, "warning", "w")],
+          concerns: [{ title: "c", detail: "d", severity: "nit" }],
+        }),
+        notRun("b"),
+      ]),
+    ).toBe("success");
+  });
+
+  it("counts a blocker carried only in the reviewer's summary row", () => {
+    const summaryBody =
+      'text\n<!-- loupe:row:{"verdict":"x","scope":"y","blockers":0,"unanchoredBlockers":2} -->';
+    const agg = aggregateReviewOutcomes([ok("a", { summaryBody })]);
+    expect(agg.blockers).toBe(2);
+    expect(checkRunConclusion(agg)).toBe("action_required");
+  });
+});
+
+describe("collectCheckRunAnnotations", () => {
+  it("collects inline, overflow, and 422-demoted findings with level mapping", () => {
+    const { annotations, total } = collectCheckRunAnnotations([
+      ok("code", {
+        inline: [f("a.ts", 3, "nit", "inline nit")],
+        overflow: [f("b.ts", 7, "warning", "overflow warn")],
+        demotedBy422: [f("c.ts", 9, "blocker", "demoted blocker")],
+      }),
+    ]);
+    expect(total).toBe(3);
+    expect(annotations.map((a) => [a.path, a.annotation_level])).toEqual([
+      ["c.ts", "failure"],
+      ["b.ts", "warning"],
+      ["a.ts", "notice"],
+    ]);
+    expect(annotations[0]!.title).toBe("demoted blocker");
+  });
+
+  it("dedupes cross-reviewer duplicates and prefixes multi-reviewer titles", () => {
+    const dup = f("a.ts", 3, "warning", "Same   Issue", { title: "Leak" });
+    const { annotations } = collectCheckRunAnnotations([
+      ok("one", { inline: [dup] }),
+      ok("two", { inline: [{ ...dup, title: "leak " }] }),
+      ok("three", { inline: [{ ...dup, severity: "nit" }] }),
+    ]);
+    expect(annotations).toHaveLength(2);
+    expect(annotations[0]!.title).toBe("[one] Leak");
+    expect(annotations[1]!.annotation_level).toBe("notice");
+  });
+
+  it("ranks by severity and caps at 50", () => {
+    const nits = Array.from({ length: 60 }, (_, i) =>
+      f("n.ts", i + 1, "nit", `nit ${i}`),
+    );
+    const { annotations, total } = collectCheckRunAnnotations([
+      ok("a", { inline: nits, overflow: [f("z.ts", 1, "blocker", "late")] }),
+    ]);
+    expect(total).toBe(61);
+    expect(annotations).toHaveLength(MAX_CHECK_RUN_ANNOTATIONS);
+    expect(annotations[0]!.path).toBe("z.ts");
+    expect(annotations[1]!.start_line).toBe(1);
+  });
+
+  it("drops invalid paths/lines and normalizes start/end lines", () => {
+    const { annotations } = collectCheckRunAnnotations([
+      ok("a", {
+        inline: [
+          f("", 3, "nit", "empty path"),
+          f("   ", 3, "nit", "blank path"),
+          f("a.ts", 0, "nit", "zero line"),
+          f("a.ts", 2.5, "nit", "fractional"),
+          f("a.ts", 10, "nit", "range", { startLine: 5 }),
+          f("b.ts", 10, "nit", "inverted", { startLine: 20 }),
+        ],
+      }),
+    ]);
+    expect(annotations.map((a) => [a.path, a.start_line, a.end_line])).toEqual([
+      ["a.ts", 5, 10],
+      ["b.ts", 10, 10],
+    ]);
+  });
+
+  it("ignores withheld (stale) and failed reviewers", () => {
+    const { annotations } = collectCheckRunAnnotations([
+      ok("a", {
+        inline: [f("a.ts", 1, "blocker", "x")],
+        skipped: { reason: "head-moved" },
+      }),
+      failed("b"),
+    ]);
+    expect(annotations).toHaveLength(0);
+  });
+
+  it("truncates long titles and messages", () => {
+    const { annotations } = collectCheckRunAnnotations([
+      ok("a", {
+        inline: [
+          f("a.ts", 1, "nit", "m".repeat(10_000), { title: "t".repeat(400) }),
+        ],
+      }),
+    ]);
+    expect(annotations[0]!.title.length).toBe(255);
+    expect(annotations[0]!.message.length).toBe(4_000);
+    expect(annotations[0]!.message.endsWith("…")).toBe(true);
+  });
+});
+
+describe("buildCheckRunOutput", () => {
+  it("titles counts, failures, and no-op runs", () => {
+    expect(
+      buildCheckRunOutput([
+        ok("a", {
+          inline: [f("a.ts", 1, "warning", "w")],
+          overflow: [f("a.ts", 2, "nit", "n"), f("a.ts", 3, "nit", "n2")],
+        }),
+      ]).output.title,
+    ).toBe("1 warning, 2 nits");
+    expect(buildCheckRunOutput([ok("a")]).output.title).toBe("No issues");
+    expect(buildCheckRunOutput([ok("a"), failed("b")]).output.title).toBe(
+      "Review incomplete: 1 reviewer failed",
+    );
+    expect(buildCheckRunOutput([notRun("a")]).output.title).toBe(
+      "Nothing to review",
+    );
+    expect(
+      buildCheckRunOutput([ok("a", { requestedChanges: true })]).output.title,
+    ).toBe("1 blocker");
+  });
+
+  it("keeps the summary under GitHub's output limit", () => {
+    const many = Array.from({ length: 3_000 }, (_, i) =>
+      ok(`reviewer-${"x".repeat(30)}-${i}`),
+    );
+    const { output } = buildCheckRunOutput(many);
+    expect(output.summary.length).toBeLessThanOrEqual(60_000);
+  });
+});
+
+describe("publishReviewCheckRun", () => {
+  it("creates a completed check run on the reviewed head", async () => {
+    const logger = makeLogger();
+    const create = vi.fn(async () => ({ data: { id: 11 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [ok("a", { inline: [f("a.ts", 4, "blocker", "bad")] })],
+      { logger: logger as unknown as Logger },
+    );
+    expect(res).toMatchObject({
+      published: true,
+      mode: "created",
+      headSha: HEAD,
+      conclusion: "action_required",
+      annotations: 1,
+    });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner: "acme",
+        repo: "app",
+        name: "Loupe Review",
+        head_sha: HEAD,
+        status: "completed",
+        conclusion: "action_required",
+        external_id: CHECK_RUN_EXTERNAL_ID,
+      }),
+    );
+  });
+
+  it("fails open at info level on 403 (missing checks: write)", async () => {
+    const logger = makeLogger();
+    const create = vi.fn(async () => {
+      throw httpError(403, "Resource not accessible by integration");
+    });
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [ok("a")],
+      {
+        logger: logger as unknown as Logger,
+      },
+    );
+    expect(res).toEqual({
+      published: false,
+      skippedReason: "missing-permission",
+    });
+    expect(logger.info).toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("fails open at warn level on other API errors", async () => {
+    const logger = makeLogger();
+    const create = vi.fn(async () => {
+      throw httpError(500);
+    });
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [ok("a")],
+      {
+        logger: logger as unknown as Logger,
+      },
+    );
+    expect(res).toEqual({ published: false, skippedReason: "api-error" });
+    expect(logger.warn).toHaveBeenCalled();
+  });
+
+  it("is a no-op when the Octokit has no checks API", async () => {
+    const res = await publishReviewCheckRun(
+      {} as unknown as Octokit,
+      ref,
+      [ok("a")],
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(res).toEqual({ published: false, skippedReason: "no-checks-api" });
+  });
+
+  it("updates an existing annotation-free loupe run, else falls back to create", async () => {
+    const logger = makeLogger();
+    const listForRef = vi.fn(async () => ({
+      data: {
+        check_runs: [
+          { id: 1, external_id: null, output: { annotations_count: 0 } },
+          {
+            id: 7,
+            external_id: CHECK_RUN_EXTERNAL_ID,
+            output: { annotations_count: 0 },
+          },
+        ],
+      },
+    }));
+    const update = vi.fn(async () => ({ data: { id: 7 } }));
+    const create = vi.fn(async () => ({ data: { id: 8 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ listForRef, update, create }),
+      ref,
+      [ok("a")],
+      { logger: logger as unknown as Logger },
+    );
+    expect(res).toMatchObject({
+      published: true,
+      mode: "updated",
+      checkRunId: 7,
+    });
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({ check_run_id: 7, conclusion: "success" }),
+    );
+    expect(create).not.toHaveBeenCalled();
+
+    update.mockRejectedValueOnce(httpError(403));
+    const res2 = await publishReviewCheckRun(
+      asOctokit({ listForRef, update, create }),
+      ref,
+      [ok("a")],
+      { logger: logger as unknown as Logger },
+    );
+    expect(res2).toMatchObject({
+      published: true,
+      mode: "created",
+      checkRunId: 8,
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("never updates a run that already has annotations (GitHub appends them)", async () => {
+    const listForRef = vi.fn(async () => ({
+      data: {
+        check_runs: [
+          {
+            id: 7,
+            external_id: CHECK_RUN_EXTERNAL_ID,
+            output: { annotations_count: 3 },
+          },
+        ],
+      },
+    }));
+    const update = vi.fn(async () => ({ data: { id: 7 } }));
+    const create = vi.fn(async () => ({ data: { id: 9 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ listForRef, update, create }),
+      ref,
+      [ok("a")],
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(res).toMatchObject({ mode: "created" });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("still creates when listing check runs is forbidden", async () => {
+    const listForRef = vi.fn(async () => {
+      throw httpError(403);
+    });
+    const create = vi.fn(async () => ({ data: { id: 3 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ listForRef, create }),
+      ref,
+      [ok("a")],
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(res).toMatchObject({ published: true, mode: "created" });
+  });
+
+  it("retries without annotations when GitHub rejects them with 422", async () => {
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(httpError(422))
+      .mockResolvedValueOnce({ data: { id: 4 } });
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [ok("a", { inline: [f("a.ts", 1, "nit", "n")] })],
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(res).toMatchObject({ published: true, annotations: 0 });
+    const second = create.mock.calls[1]![0] as {
+      output: { annotations: unknown[] };
+    };
+    expect(second.output.annotations).toEqual([]);
+  });
+
+  it.each([
+    [
+      "a withheld (head-moved) reviewer",
+      [ok("a"), ok("b", { skipped: { reason: "head-moved" } })],
+      "stale",
+    ],
+    [
+      "a merged PR",
+      [ok("a", { skipped: { reason: "merged" }, reviewedHeadSha: undefined })],
+      "stale",
+    ],
+    [
+      "reviewers that disagree on the head",
+      [ok("a"), ok("b", { reviewedHeadSha: OTHER })],
+      "head-moved",
+    ],
+    ["no head at all", [notRun("a")], "no-head-sha"],
+  ] as const)("skips on %s", async (_label, outcomes, reason) => {
+    const create = vi.fn(async () => ({ data: { id: 1 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      outcomes as unknown as CheckRunReviewerOutcome[],
+      { logger: makeLogger() as unknown as Logger },
+    );
+    expect(res).toEqual({ published: false, skippedReason: reason });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("skips when the PR is no longer open", async () => {
+    const create = vi.fn(async () => ({ data: { id: 1 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [ok("a")],
+      {
+        logger: makeLogger() as unknown as Logger,
+        prOpen: false,
+      },
+    );
+    expect(res).toEqual({ published: false, skippedReason: "pr-not-open" });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("uses the fallback head for all-empty-scope runs (neutral)", async () => {
+    const create = vi.fn(async () => ({ data: { id: 2 } }));
+    const res = await publishReviewCheckRun(
+      asOctokit({ create }),
+      ref,
+      [notRun("a")],
+      { logger: makeLogger() as unknown as Logger, fallbackHeadSha: OTHER },
+    );
+    expect(res).toMatchObject({
+      published: true,
+      headSha: OTHER,
+      conclusion: "neutral",
+    });
+  });
+
+  it("marks a summary failure neutral and names custom checks", async () => {
+    const create = vi.fn(async () => ({ data: { id: 2 } }));
+    await publishReviewCheckRun(asOctokit({ create }), ref, [ok("a")], {
+      logger: makeLogger() as unknown as Logger,
+      summaryFailed: true,
+      name: "Loupe Review (code)",
+    });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Loupe Review (code)",
+        conclusion: "neutral",
+      }),
+    );
+  });
+});

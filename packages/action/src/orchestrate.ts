@@ -15,6 +15,7 @@ import {
   computeFindingFingerprint,
   countSeverities,
   createReviewRunCache,
+  DEFAULT_CHECK_RUN_NAME,
   dedupeFindings,
   dismissStaleLoupeRequestChanges,
   encodeSummaryRow,
@@ -35,6 +36,7 @@ import {
   parseSummaryRow,
   planStreamingDedup,
   postIssueComment,
+  publishReviewCheckRun,
   resolveEnsembleVoterIds,
   resolveWithin,
   severityRank,
@@ -755,6 +757,11 @@ export type RunReviewsOptions = {
    * `@loupe review` before switching the working tree to the PR head.
    */
   readonly prefetchedReviewers?: readonly Reviewer[];
+  /**
+   * Publish the native "Loupe Review" check run on the reviewed head after the
+   * run (default true). Fail-open: skipped silently without `checks: write`.
+   */
+  readonly publishCheckRun?: boolean;
 };
 
 const TITLE_SKIP_REASON = "Skipped: PR title matches skipTitlePatterns";
@@ -816,6 +823,13 @@ function findMatchingTitlePattern(
   return undefined;
 }
 
+/** Run facts the inner review loop records for the post-run check run. */
+type CheckRunContext = {
+  octokit?: Octokit;
+  prefetchedHeadSha?: string;
+  prOpen?: boolean;
+};
+
 export async function runReviews(
   config: Config,
   logger: Logger,
@@ -825,6 +839,74 @@ export async function runReviews(
     typeof overrideFullOrOpts === "boolean"
       ? { full: overrideFullOrOpts }
       : (overrideFullOrOpts ?? {});
+  const ctx: CheckRunContext = {};
+  let outcomes: ReviewerOutcome[];
+  try {
+    outcomes = await runReviewsInner(config, logger, opts, ctx);
+  } catch (err: unknown) {
+    // Reviewers finished and posted; only the combined summary failed. Still
+    // publish the check run (neutral unless blockers) before rethrowing.
+    if (err instanceof CombinedSummaryPublicationError) {
+      await publishCheckRunFailOpen(
+        config,
+        logger,
+        opts,
+        ctx,
+        err.outcomes,
+        true,
+      );
+    }
+    throw err;
+  }
+  await publishCheckRunFailOpen(config, logger, opts, ctx, outcomes, false);
+  return outcomes;
+}
+
+/**
+ * Publish the native "Loupe Review" check run for a finished run. Never throws
+ * and never changes the run's status: a token without `checks: write` (the
+ * common case, and every fork PR) just logs and moves on.
+ */
+async function publishCheckRunFailOpen(
+  config: Config,
+  logger: Logger,
+  opts: RunReviewsOptions,
+  ctx: CheckRunContext,
+  outcomes: readonly ReviewerOutcome[],
+  summaryFailed: boolean,
+): Promise<void> {
+  if (opts.publishCheckRun === false || !ctx.octokit) return;
+  if (typeof publishReviewCheckRun !== "function") return;
+  try {
+    await publishReviewCheckRun(
+      ctx.octokit,
+      { owner: config.owner, repo: config.repo },
+      outcomes,
+      {
+        logger,
+        ...(ctx.prefetchedHeadSha
+          ? { fallbackHeadSha: ctx.prefetchedHeadSha }
+          : {}),
+        ...(ctx.prOpen === false ? { prOpen: false } : {}),
+        ...(summaryFailed ? { summaryFailed: true } : {}),
+        ...(config.reviewerFilter
+          ? { name: `${DEFAULT_CHECK_RUN_NAME} (${config.reviewerFilter})` }
+          : {}),
+      },
+    );
+  } catch (err: unknown) {
+    logger.warn("Check run publication failed (fail-open)", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function runReviewsInner(
+  config: Config,
+  logger: Logger,
+  opts: RunReviewsOptions,
+  ctx: CheckRunContext,
+): Promise<ReviewerOutcome[]> {
   const full = opts.full ?? config.full;
   const ref = {
     owner: config.owner,
@@ -832,6 +914,7 @@ export async function runReviews(
     pull_number: config.pullNumber,
   };
   const sharedOctokit = makeOctokit(config.token, logger);
+  ctx.octokit = sharedOctokit;
   const createdRequestChangesReviewIds: number[] = [];
   const base = {
     token: config.token,
@@ -1143,6 +1226,7 @@ export async function runReviews(
           : Promise.resolve([]),
       ]);
     prefetchedPull = pullResult;
+    ctx.prefetchedHeadSha = pullResult?.headSha;
     prefetchedResolved = resolvedResult;
     prefetchedHistory = historyResult;
     for (const [key, conv] of convEntries) {
@@ -2964,6 +3048,7 @@ export async function runReviews(
     "final combined summary",
   );
   if (!open.open) {
+    ctx.prOpen = false;
     logger.warn("Skipping combined summary - PR is no longer open", {
       reason: open.reason,
     });

@@ -1,7 +1,12 @@
 # GitHub Action
 
 `action.yml` is a composite action: it sets up Bun, installs loupe's production
-deps, and runs the reviewer against the PR. External CLI harnesses (`claude`,
+deps, and runs the reviewer against the PR. The install
+(`scripts/install-deps.sh`) retries transient registry or cache failures up to
+3 attempts (2s, then 5s backoff); the third attempt targets
+`https://registry.npmjs.org` directly with a `::warning::` in case a configured
+mirror is unreachable. Every attempt keeps `--frozen-lockfile --production`, so
+lockfile integrity is always enforced. External CLI harnesses (`claude`,
 `codex`) must be installed by the consuming workflow. For `whip`, CI runs
 (`CI=true` or `GITHUB_ACTIONS=true`) always skip `PATH` lookup and download
 the SHA-256-verified pinned `whip` release automatically (failing closed if
@@ -20,6 +25,7 @@ on:
 permissions:
   contents: read
   pull-requests: write # required to post the review
+  checks: write # optional: "Loupe Review" check run with line annotations
 jobs:
   review:
     if: github.event.pull_request.draft == false
@@ -273,6 +279,25 @@ nothing into the repo. For local verification, set
   each reviewer's prior threads statefully, keeping still-unfixed open
   discussions intact and resolving fixed threads instead of accumulating
   duplicates (`delete` remains opt-in).
+## Check run
+
+With `checks: write`, each review run publishes a native **Loupe Review** check
+run on the reviewed head with up to 50 line annotations (including findings
+ranked out by `max-comments` and findings GitHub rejected as inline comments).
+It is optional and fail-open: without the permission (or on fork PRs) loupe
+logs one line and continues. With the `reviewer` input the check is named
+`Loupe Review (<reviewer>)`, so per-reviewer jobs do not overwrite each other.
+
+| Run result | Conclusion |
+| --- | --- |
+| any blocker or `REQUEST_CHANGES` | `action_required` |
+| a reviewer failed or the summary failed to post | `neutral` |
+| nothing to review (all skipped, empty scope, no delta) | `neutral` |
+| otherwise | `success` |
+
+Making `Loupe Review` a required check therefore blocks merge only on
+blockers. See [GitHub objects](how-it-works/github-objects.md#check-run).
+
 ## Branching on failure
 
 The action exposes a `status` output so a workflow can detect a failed review
@@ -299,3 +324,26 @@ read `steps.<id>.outputs.status`:
 - `quota`: the provider rejected the call for a permanent billing or account quota reason (HTTP 402, payment required, insufficient balance, `insufficient_quota`, account billing limit). Per-minute/per-second transient quota messages (RPM/TPM/QPM/QPS) classify as `rate-limit`, not `quota`. The one-shot fallback is **not** retried for this kind, so it costs one call per reviewer, not two.
 - `rate-limit`: the provider throttled the call (HTTP 429, rate limit exceeded, or transient per-minute/per-second RPM/TPM/QPM/QPS quota limits). Also not retried via the mode-switch fallback.
 - `failed`: any other failure (harness crash, wall-clock or idle timeout, transient error, etc.). The agentic-to-one-shot fallback still runs for unclassified errors.
+
+Four more outputs describe what the review found, on every exit path (PR
+review, `@loupe review`, other chat commands, and setup errors):
+
+| Output | Values |
+| --- | --- |
+| `verdict` | `clean \| nits \| warnings \| changes_requested \| skipped \| failed` |
+| `blockers` | active blocker count, e.g. `"0"` |
+| `warnings` | active warning count |
+| `nits` | active nit count |
+
+`verdict` precedence: `changes_requested` (any blocker or `REQUEST_CHANGES`) >
+`failed` (a reviewer or the summary post failed) > `skipped` (nothing
+reviewed, or a non-review chat command) > `warnings` > `nits` > `clean`.
+Counts sum inline, overflow, PR-level concern, and 422-demoted findings across
+published reviewers exactly once; a blocker signalled only by
+`REQUEST_CHANGES` counts as one. Findings withheld because the PR merged,
+closed, or moved are not counted.
+
+```yaml
+- if: steps.loupe-run.outputs.verdict == 'changes_requested'
+  run: echo "loupe found ${{ steps.loupe-run.outputs.blockers }} blocker(s)"
+```
