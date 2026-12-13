@@ -65,7 +65,7 @@ Globs are matched against repo-relative paths. `include` composes with `dir`.
 
 ### Top-level `whip` block (custom provider and Pi model overrides)
 
-Optional top-level `whip` configuration in `.loupe.json` declares an OpenAI-compatible provider panel (used by `whip` and `pi`, subject to `LOUPE_ALLOWED_PROVIDER_HOSTS` in Actions; see [Credentials](./credentials.md#repo-supplied-provider-block-loupejson-whip)).
+Optional top-level `whip` configuration in `.loupe.json` declares an OpenAI-compatible provider panel (used by `whip` and `pi`, subject to `LOUPE_ALLOWED_PROVIDER_HOSTS` in Actions, `loupe mcp`, and auto-discovered / PR-checkout CLI runs; see [Credentials](./credentials.md#repo-supplied-provider-block-loupejson-whip)).
 
 | Field | Required | Default | Applicability | Meaning |
 | --- | --- | --- | --- | --- |

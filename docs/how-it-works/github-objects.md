@@ -1,12 +1,13 @@
 # GitHub objects
 
-Three kinds of object, all owned by loupe's TypeScript, never by the agent.
+Four kinds of object, all owned by loupe's TypeScript, never by the agent.
 
 | Object                         | API                                                                                                                               | Per run                                                | Marker                                                                     |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------- |
 | Pull request review            | `pulls.createReview` (and `pulls.dismissReview` when stale `REQUEST_CHANGES` reviews clear)                                       | 0 or 1 normally (only if there are inline findings or a blocker); 422 anchor-bisection recovery may split one reviewer's inline batch across multiple reviews | `<!-- loupe:review:<reviewer> sha=<head> -->` in the body on `REQUEST_CHANGES` reviews and body-only reviews (except in-place blocker-upgrade reviews, where `submitRequestChangesReview` preserves the non-checkpoint `<!-- loupe:blocker-upgrade -->` marker; both are distinct from inline markers so cancelled runs never poison `getLastReviewed`; inline `COMMENT` reviews keep an empty body); created `REQUEST_CHANGES` review IDs are recorded in the protected `<!-- loupe:state:... -->` summary footer |
 | Inline review comment          | created inside the review above; prior ones resolved via GraphQL `resolveReviewThread` (or deleted, or kept, per `priorComments`) | n                                                      | `<!-- loupe:<reviewer> sha=<head> -->` appended to every comment body      |
 | Combined summary issue comment | `issues.createComment` first time, `issues.updateComment` after                                                                   | exactly 1, updated after all reviewers finish (or progressively in streaming mode) | `<!-- loupe:summary:combined -->`, protected `<!-- loupe:state:... -->` footer, plus each reviewer's SHA marker |
+| Check run (optional)           | `checks.create` (or `checks.update` on an annotation-free loupe-owned run for the same head)                                     | 0 or 1, after the run finishes; skipped without `checks: write` | `external_id: loupe-review`; name `Loupe Review` (`Loupe Review (<reviewer>)` with the `reviewer` input) |
 
 `<reviewer>` is the reviewer's `name` (or `default` with no config). Inline objects remain reviewer-specific; the single combined summary preserves each reviewer's `<!-- loupe:summary:<reviewer> sha=<head> -->` marker for incremental history.
 
@@ -31,6 +32,58 @@ This page expands the **Post review and summary** box in [A review run](./review
 6. After the last reviewer settles, the orchestrator runs the same final open-PR check and combined summary update as batch mode (skipping the rewrite if every active reviewer was skipped).
 
 On migration, old bot-authored per-reviewer summaries are tagged stale and best-effort minimized via GraphQL `minimizeComment(classifier: OUTDATED)` after the combined comment exists.
+
+## Check run
+
+After every `runReviews` (PR event or `@loupe review`), loupe publishes a
+native **Loupe Review** check run on the reviewed head SHA. It needs
+`checks: write`; without it (the default for many workflows, and every fork
+PR's read-only token) loupe logs one `info` line and moves on. Any other API
+error logs a `warn`. Neither changes the run's `status`, outputs, or exit code.
+
+Conclusion mapping (first match wins):
+
+| Condition | Conclusion |
+| --- | --- |
+| any blocker (inline, overflow, concern, 422-demoted, or carried in the summary row) or a `REQUEST_CHANGES` verdict | `action_required` |
+| any reviewer failed, or the combined summary failed to post | `neutral` |
+| no reviewer reviewed anything (title-skipped, empty scope, no delta) | `neutral` |
+| otherwise (at least one reviewer ran, zero blockers) | `success` |
+
+`action_required` blocks merge if you make the check required; `neutral`
+passes branch protection but stays visually distinct from `success`, so an
+incomplete run never reads as a clean pass.
+
+Annotations: up to 50 (GitHub's per-request cap) from every published
+reviewer's inline findings, **overflow** findings ranked out by `maxComments`,
+and findings GitHub's review API rejected with **422** (demoted to summary
+notes). Those last two never become inline review comments, so the check run
+is the only place they render on the Files Changed diff. Severity maps
+`blocker` -> `failure`, `warning` -> `warning`, `nit` -> `notice`. Annotations
+are deduplicated by path, line, severity, and normalized title/body, ranked by
+severity, and capped; titles are capped at 255 chars and messages at 4,000.
+A 422 on the annotations retries once without them.
+
+Skipped entirely (never annotates a stale or closed head): the PR closed or
+merged before the summary, any reviewer withheld its findings
+(`merged` / `closed` / `head-moved`), reviewers reviewed different heads,
+or a final `checkPublishable` re-read right before the write finds the PR
+closed or its head moved (this also covers title-skip runs). A run where no
+reviewer published a head uses the prefetched PR head.
+
+Counts also include blockers the merged combined summary still carries for this
+run's reviewers (for example a prior unanchored blocker preserved across a
+delta run) and whatever a failed reviewer confirmed before its publish threw
+(accepted comments and a submitted `REQUEST_CHANGES`). An in-place severity
+upgrade of a peer's finding counts once.
+
+Upsert: GitHub appends annotations on `checks.update`, so loupe only updates
+an existing loupe-owned run (matched by `external_id`) when it has no
+annotations; otherwise, or when the update is definitively refused
+(403/404/422), it creates a new run. Check run writes disable Octokit retries,
+and an ambiguous update failure (5xx or network) re-reads the run instead of
+creating, so a lost response never duplicates the run or its annotations.
+The newest run per name is what the PR checks list and branch protection use.
 
 ## Review verdict
 

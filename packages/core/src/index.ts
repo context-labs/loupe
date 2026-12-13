@@ -1097,6 +1097,7 @@ export * from "./fix";
 export * from "./eval";
 export * from "./graduation";
 export * from "./hotspots";
+export * from "./check-run";
 
 export { resolveEffectiveCacheRetention };
 export type { PromptCacheRetention };
@@ -1330,6 +1331,11 @@ export type ReviewResult = {
   readonly skipped?: { readonly reason: SkipReason };
   /** True when the reviewer was skipped by a configured `skipTitlePatterns` rule. */
   readonly titleSkipped?: boolean;
+  /**
+   * True when `requestedChanges` was set only to back an in-place upgrade of
+   * another reviewer's already-counted finding (adds no blocker of its own).
+   */
+  readonly requestedChangesBacksUpgrade?: boolean;
 };
 
 /** Default cap on inline comments posted per review; extras go to the summary. */

@@ -52,6 +52,6 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf node_modules packages/*/node_modules
-          bun install --frozen-lockfile --production
+          bash ./scripts/install-deps.sh
           bun run packages/action/src/cli.ts --help >/dev/null
           bun -e 'await import("./packages/action/src/config.ts"); await import("./packages/action/src/orchestrate.ts"); await import("./packages/action/src/respond.ts"); await import("./packages/action/src/output.ts");'

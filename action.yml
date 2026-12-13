@@ -123,6 +123,18 @@ outputs:
   status:
     description: "Review outcome a workflow can branch on: ok | quota | rate-limit | failed."
     value: ${{ steps.loupe-run.outputs.status }}
+  verdict:
+    description: "Review verdict: clean | nits | warnings | changes_requested | skipped | failed. Precedence: changes_requested > failed > skipped > warnings > nits > clean."
+    value: ${{ steps.loupe-run.outputs.verdict }}
+  blockers:
+    description: "Number of active blocker findings across reviewers (non-negative integer string)."
+    value: ${{ steps.loupe-run.outputs.blockers }}
+  warnings:
+    description: "Number of active warning findings across reviewers (non-negative integer string)."
+    value: ${{ steps.loupe-run.outputs.warnings }}
+  nits:
+    description: "Number of active nit findings across reviewers (non-negative integer string)."
+    value: ${{ steps.loupe-run.outputs.nits }}
 runs:
   using: "composite"
   steps:
@@ -131,7 +143,9 @@ runs:
         bun-version: "1.4.5"
     - shell: bash
       working-directory: ${{ github.action_path }}
-      run: bun install --frozen-lockfile --production
+      # Retries transient registry/cache failures, then falls back to the public
+      # npm registry; --frozen-lockfile --production holds on every attempt.
+      run: bash ./scripts/install-deps.sh
     - id: loupe-run
       shell: bash
       working-directory: ${{ github.action_path }}
