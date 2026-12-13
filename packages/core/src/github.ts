@@ -2130,6 +2130,11 @@ export async function submitRequestChangesReview(
       throw new Error("Cannot reconcile createReview: listReviews unavailable");
     }
     const self = await getSelfLogin(octokit);
+    if (!isBotLogin(self)) {
+      throw new Error(
+        "Cannot reconcile createReview for a non-bot actor without unforgeable provenance",
+      );
+    }
     const { items: reviews, truncated: reviewsTruncated } =
       await paginateWithTruncation<ListedPullReview>(
         octokit,
@@ -7080,6 +7085,11 @@ export async function postReview(
         );
       }
       const self = await getSelfLogin(octokit);
+      if (!isBotLogin(self)) {
+        throw new Error(
+          "Cannot reconcile createReview for a non-bot actor without unforgeable provenance",
+        );
+      }
       const { items: allReviews, truncated: reviewsTruncated } =
         await paginateWithTruncation<ListedPullReview>(
           octokit,

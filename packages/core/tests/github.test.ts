@@ -24,6 +24,7 @@ import {
   cleanupStrandedThreads,
   compactPathLabels,
   DEFAULT_MAX_CONVENTIONS_CHARS,
+  dismissStaleLoupeRequestChanges,
   dismissalKey,
   encodeModelMeta,
   encodeSummaryRow,
@@ -7915,6 +7916,7 @@ describe("round-2 dismissal and summary-marker hardening", () => {
 
 describe("idempotent pulls.createReview on transient failures", () => {
   const headSha = "a".repeat(40);
+  const appBot = { login: "loupe[bot]" };
   const findingA: Finding = {
     path: "src/auth.ts",
     line: 12,
@@ -7940,7 +7942,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         in_reply_to_id?: number | null;
       }
     > = [];
-    api = octokit({ reviews, reviewComments });
+    api = octokit({ reviews, reviewComments, login: appBot.login });
     let nextCommentId = 700;
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
@@ -7955,7 +7957,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         const reviewId = 501;
         reviews.push({
           id: reviewId,
-          user: bot,
+          user: appBot,
           state:
             params.event === "REQUEST_CHANGES"
               ? "CHANGES_REQUESTED"
@@ -7968,7 +7970,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
           reviewComments.push({
             id,
             pull_request_review_id: reviewId,
-            user: bot,
+            user: appBot,
             path: c.path,
             line: c.line,
             body: c.body,
@@ -8031,7 +8033,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         in_reply_to_id?: number | null;
       }
     > = [];
-    api = octokit({ reviews, reviewComments });
+    api = octokit({ reviews, reviewComments, login: appBot.login });
     let attempt = 0;
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
@@ -8048,7 +8050,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         }
         reviews.push({
           id: 502,
-          user: bot,
+          user: appBot,
           state:
             params.event === "REQUEST_CHANGES"
               ? "CHANGES_REQUESTED"
@@ -8117,7 +8119,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         in_reply_to_id?: number | null;
       }
     > = [];
-    api = octokit({ reviews, reviewComments });
+    api = octokit({ reviews, reviewComments, login: appBot.login });
     let attempt = 0;
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
@@ -8133,7 +8135,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
           // Only findingA landed under a COMMENT review before 502.
           reviews.push({
             id: 601,
-            user: bot,
+            user: appBot,
             state: "COMMENTED",
             commit_id: params.commit_id,
             body: "",
@@ -8143,7 +8145,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
             reviewComments.push({
               id: 801,
               pull_request_review_id: 601,
-              user: bot,
+              user: appBot,
               path: first.path,
               line: first.line,
               body: first.body,
@@ -8185,7 +8187,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
   });
 
   it("preserves 422 anchor bisection while disabling Octokit automatic retries", async () => {
-    api = octokit();
+    api = octokit({ login: appBot.login });
     const postedPaths: string[] = [];
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
@@ -8234,14 +8236,14 @@ describe("idempotent pulls.createReview on transient failures", () => {
 
   it("reconciles submitRequestChangesReview on HTTP 502 without duplicating REQUEST_CHANGES", async () => {
     const reviews: Comment[] = [];
-    api = octokit({ reviews });
+    api = octokit({ reviews, login: appBot.login });
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
     ).mockImplementation(
       async (params: { commit_id: string; body: string }) => {
         reviews.push({
           id: 777,
-          user: bot,
+          user: appBot,
           state: "CHANGES_REQUESTED",
           commit_id: params.commit_id,
           body: params.body,
@@ -8270,20 +8272,20 @@ describe("idempotent pulls.createReview on transient failures", () => {
     const reviews: Comment[] = [
       {
         id: 700,
-        user: bot,
+        user: appBot,
         state: "CHANGES_REQUESTED",
         commit_id: headSha,
         body: `<!-- loupe:review:security sha=${headSha} -->`,
       },
       {
         id: 701,
-        user: bot,
+        user: appBot,
         state: "CHANGES_REQUESTED",
         commit_id: headSha,
         body: `<!-- loupe:review:default sha=${headSha} -->`,
       },
     ];
-    api = octokit({ reviews });
+    api = octokit({ reviews, login: appBot.login });
     let attempt = 0;
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
@@ -8295,7 +8297,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         }
         reviews.push({
           id: 780,
-          user: bot,
+          user: appBot,
           state: "CHANGES_REQUESTED",
           commit_id: params.commit_id,
           body: params.body,
@@ -8331,7 +8333,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         }
         reviews.push({
           id: 781,
-          user: bot,
+          user: appBot,
           state: "CHANGES_REQUESTED",
           commit_id: params.commit_id,
           body: params.body,
@@ -8388,7 +8390,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
         in_reply_to_id?: number | null;
       }
     > = [];
-    api = octokit({ reviews, reviewComments });
+    api = octokit({ reviews, reviewComments, login: appBot.login });
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
     ).mockImplementation(
@@ -8400,7 +8402,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
       }) => {
         reviews.push({
           id: 505,
-          user: bot,
+          user: appBot,
           state: "CHANGES_REQUESTED",
           commit_id: params.commit_id,
           body: params.body ?? "",
@@ -8409,7 +8411,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
           reviewComments.push({
             id: 900 + idx,
             pull_request_review_id: 505,
-            user: bot,
+            user: appBot,
             path: c.path,
             line: c.line,
             body: c.body,
@@ -8436,7 +8438,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
 
     // If reconciliation itself fails (cannot read existing reviews), fail closed
     // without blindly retrying createReview and risking duplicates.
-    api = octokit();
+    api = octokit({ login: appBot.login });
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
     ).mockRejectedValue(
@@ -8468,17 +8470,17 @@ describe("idempotent pulls.createReview on transient failures", () => {
     expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
   });
 
-  it("does not mistake an unrelated shared-PAT CHANGES_REQUESTED review for Loupe's review", async () => {
+  it("does not mistake an unrelated CHANGES_REQUESTED review under the bot login for Loupe's review", async () => {
     const reviews: Comment[] = [
       {
         id: 404,
-        user: bot,
+        user: appBot,
         state: "CHANGES_REQUESTED",
         commit_id: headSha,
-        body: "Human review via shared PAT: please fix tests.",
+        body: "Unrelated bot review: please fix tests.",
       },
     ];
-    api = octokit({ reviews });
+    api = octokit({ reviews, login: appBot.login });
     let attempt = 0;
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
@@ -8516,6 +8518,139 @@ describe("idempotent pulls.createReview on transient failures", () => {
     expect(capturedMeta?.createdRequestChangesReviewIds).toEqual([506]);
   });
 
+  it("fails closed on non-bot shared-PAT actors without retrying or minting provenance for human reviews", async () => {
+    const sharedHuman = { login: "alice" };
+    const humanReviews: Comment[] = [
+      {
+        id: 9001,
+        user: sharedHuman,
+        state: "CHANGES_REQUESTED",
+        commit_id: headSha,
+        body: `<!-- loupe:review:code sha=${headSha} -->`,
+      },
+      {
+        id: 9002,
+        user: sharedHuman,
+        state: "CHANGES_REQUESTED",
+        commit_id: headSha,
+        body: "<!-- loupe:blocker-upgrade -->",
+      },
+    ];
+    const humanComments: Comment[] = [
+      {
+        id: 9101,
+        user: sharedHuman,
+        path: findingA.path,
+        body: `${findingA.body}\n${findingIdMarker(findingA, "code", 0)}`,
+      },
+    ];
+    const dismissReview = vi.fn(async () => ({}));
+    const attachDismissApis = (client: ReturnType<typeof octokit>) => {
+      Object.assign(client.pulls, {
+        dismissReview,
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: headSha } },
+        })),
+      });
+    };
+
+    // 1. postReview under shared PAT fails closed and never adopts human review 9001.
+    api = octokit({
+      reviews: humanReviews,
+      reviewComments: humanComments,
+      login: sharedHuman.login,
+    });
+    attachDismissApis(api);
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+
+    let capturedMeta: PostReviewPublishMeta | undefined;
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Blocker found.",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        },
+        [findingA],
+        [],
+        logger as never,
+        {
+          reviewerName: "code",
+          headSha,
+          fileCount: 1,
+          onPublishMeta: (meta) => {
+            capturedMeta = meta;
+          },
+        },
+      ),
+    ).rejects.toThrow("Bad Gateway");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(capturedMeta).toBeUndefined();
+
+    // 2. submitRequestChangesReview under shared PAT fails closed and never records human review 9002.
+    api = octokit({ reviews: humanReviews, login: sharedHuman.login });
+    attachDismissApis(api);
+    (
+      api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+
+    const createdIds: number[] = [];
+    await expect(
+      submitRequestChangesReview(
+        api as never,
+        ref,
+        headSha,
+        "<!-- loupe:blocker-upgrade -->",
+        logger as never,
+        (id) => createdIds.push(id),
+      ),
+    ).rejects.toThrow("Bad Gateway");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(createdIds).toEqual([]);
+
+    // 3. A subsequent clean run under the shared PAT must never dismiss human reviews 9001 or 9002.
+    const cleanComments: Comment[] = [];
+    api = octokit({
+      reviews: humanReviews,
+      issueComments: cleanComments,
+      login: sharedHuman.login,
+    });
+    attachDismissApis(api);
+    api.issues.createComment.mockImplementation((async (input: {
+      body: string;
+    }) => {
+      cleanComments.push({ id: 99, user: sharedHuman, body: input.body });
+      return { data: { id: 99 } };
+    }) as never);
+    await upsertCombinedSummary(
+      api as never,
+      ref,
+      `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n✅ No issues\n<!-- loupe:summary:code sha=${headSha} -->\n<!-- loupe:section:code:end -->`,
+      { createdReviewIds: createdIds },
+    );
+    const dismissed = await dismissStaleLoupeRequestChanges(
+      api as never,
+      ref,
+      logger as never,
+      {
+        hasActiveBlockers: false,
+        runHeadSha: headSha,
+        combinedSummaryBody: cleanComments[0]?.body ?? undefined,
+      },
+    );
+    expect(dismissed.dismissedReviewIds).toEqual([]);
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
+
   it("fails closed without retrying when reconciliation pagination is truncated", async () => {
     // 1. postReview: listReviews hits the 2,000-item pagination cap.
     const cappedReviews: Comment[] = Array.from({ length: 2000 }, (_, i) => ({
@@ -8525,7 +8660,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
       commit_id: "0".repeat(40),
       body: "",
     }));
-    api = octokit({ reviews: cappedReviews });
+    api = octokit({ reviews: cappedReviews, login: appBot.login });
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
     ).mockRejectedValue(
@@ -8556,7 +8691,11 @@ describe("idempotent pulls.createReview on transient failures", () => {
       path: "src/other.ts",
       body: "old comment",
     }));
-    api = octokit({ reviews: [], reviewComments: cappedComments });
+    api = octokit({
+      reviews: [],
+      reviewComments: cappedComments,
+      login: appBot.login,
+    });
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
     ).mockRejectedValue(
@@ -8585,13 +8724,14 @@ describe("idempotent pulls.createReview on transient failures", () => {
       reviews: [
         {
           id: 999,
-          user: bot,
+          user: appBot,
           state: "COMMENTED",
           commit_id: headSha,
           body: "",
         },
       ],
       reviewComments: [],
+      login: appBot.login,
     });
     api.pulls.listCommentsForReview = vi.fn();
     (api.paginate as unknown as ReturnType<typeof vi.fn>).mockImplementation(
@@ -8607,7 +8747,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
           return [
             {
               id: 999,
-              user: bot,
+              user: appBot,
               state: "COMMENTED",
               commit_id: headSha,
               body: "",
@@ -8625,7 +8765,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
               ...mapFn(
                 {
                   data: [
-                    { id: page, user: bot, path: "src/other.ts", body: "x" },
+                    { id: page, user: appBot, path: "src/other.ts", body: "x" },
                   ],
                   headers: {
                     link: '<https://api.github.com/next>; rel="next"',
@@ -8666,7 +8806,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
     expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
 
     // 4. submitRequestChangesReview: listReviews hits pagination cap.
-    api = octokit({ reviews: cappedReviews });
+    api = octokit({ reviews: cappedReviews, login: appBot.login });
     (
       api.pulls.createReview as unknown as ReturnType<typeof vi.fn>
     ).mockRejectedValue(
