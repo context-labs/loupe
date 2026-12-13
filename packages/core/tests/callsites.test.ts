@@ -2566,4 +2566,41 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     expect(locations).not.toContain("src/caller-wrong.ts:3");
     expect(locations).not.toContain("src/caller-unrelated.ts:3");
   });
+
+  it("retains enclosing export when a body deletion is immediately followed by an addition in the next declaration", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-mixed-hunk-del-"));
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(
+      join(cwd, "src/math.ts"),
+      [
+        "export const computeTotal = (a: number, b: number) =>",
+        "  a + b",
+        "export const addedHelper = () => 1;",
+        "export function trailing() {",
+        "  return 2;",
+        "}",
+      ].join("\n"),
+    );
+    const patch = [
+      "@@ -1,8 +1,6 @@",
+      " export const computeTotal = (a: number, b: number) =>",
+      "   a + b",
+      "-  + 10",
+      "+export const addedHelper = () => 1;",
+      " export function trailing() {",
+      "-  const dead = 0;",
+      "   return 2;",
+      " }",
+    ].join("\n");
+    const exported = changedExports(
+      [{ path: "src/math.ts", patch }],
+      undefined,
+      { workdir: cwd },
+    );
+    expect(exported.map((e) => e.name).sort()).toEqual([
+      "addedHelper",
+      "computeTotal",
+      "trailing",
+    ]);
+  });
 });

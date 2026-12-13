@@ -546,20 +546,20 @@ function splitPatchHunks(patch: string): DiffHunk[] {
   const hunks: DiffHunk[] = [];
   let current: DiffHunk | undefined;
   let firstDeletedContent: string | undefined;
-  let hasAddition = false;
+  let deletionAfterLine: number | undefined;
   const finishChange = (): void => {
     if (
       current?.rightStart !== undefined &&
-      firstDeletedContent !== undefined &&
-      !hasAddition
+      deletionAfterLine !== undefined &&
+      firstDeletedContent !== undefined
     ) {
       current.deletions.push({
-        afterLine: current.rightStart + current.rightLines.length,
+        afterLine: deletionAfterLine,
         firstContent: firstDeletedContent,
       });
     }
     firstDeletedContent = undefined;
-    hasAddition = false;
+    deletionAfterLine = undefined;
   };
 
   for (const line of patch.split("\n")) {
@@ -595,7 +595,6 @@ function splitPatchHunks(patch: string): DiffHunk[] {
       }
     }
     if (line.startsWith("+")) {
-      hasAddition = true;
       if (current.rightStart !== undefined) {
         current.changedRightLines.push(
           current.rightStart + current.rightLines.length,
@@ -604,6 +603,9 @@ function splitPatchHunks(patch: string): DiffHunk[] {
       current.rightLines.push(line.slice(1));
     } else if (line.startsWith("-")) {
       const content = line.slice(1);
+      if (deletionAfterLine === undefined && current.rightStart !== undefined) {
+        deletionAfterLine = current.rightStart + current.rightLines.length;
+      }
       if (!firstDeletedContent) firstDeletedContent = content.trim();
       current.leftLines.push(content);
     } else if (line === "" || line.startsWith(" ")) {
