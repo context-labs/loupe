@@ -2773,4 +2773,106 @@ describe("sensitive-path and gitignore hardening", () => {
     expect(editTracked.isError).toBeFalsy();
     expect(textOf(editTracked)).toContain("Updated tracked.txt");
   });
+
+  it("never leaks untracked siblings inside partially tracked ignored directories or symlinks", async () => {
+    const repo = makeTempDir("loupe-pi-partial-ignored-dir-");
+    mkdirSync(join(repo, "ignored-mix", "sub"), { recursive: true });
+    mkdirSync(join(repo, "src"), { recursive: true });
+
+    const needle = "PARTIAL_IGNORED_DIR_NEEDLE";
+    writeFileSync(join(repo, ".gitignore"), "ignored-mix/\n");
+    writeFileSync(
+      join(repo, "ignored-mix", "tracked.ts"),
+      `export const tracked = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "ignored-mix", "untracked.ts"),
+      `export const leaked = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "ignored-mix", "sub", "untracked-nested.ts"),
+      `export const leakedNested = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "src", "main.ts"),
+      `export const main = "${needle}";\n`,
+    );
+    symlinkSync(
+      join(repo, "ignored-mix", "tracked.ts"),
+      join(repo, "src", "link-tracked.ts"),
+    );
+    symlinkSync(
+      join(repo, "ignored-mix", "untracked.ts"),
+      join(repo, "src", "link-untracked.ts"),
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync(
+      "git",
+      ["add", "-f", ".gitignore", "src/main.ts", "ignored-mix/tracked.ts"],
+      { cwd: repo },
+    );
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(repo, { rgBinary });
+      const read = getTool(tools, "read_file");
+      const find = getTool(tools, "find_files");
+      const grep = getTool(tools, "grep_files");
+
+      // Untracked sibling is refused on direct read; tracked file is readable.
+      const readUntracked = await read.execute(`pm-ru-${label}`, {
+        path: "ignored-mix/untracked.ts",
+      });
+      expect(readUntracked.isError, label).toBe(true);
+      const readTracked = await read.execute(`pm-rt-${label}`, {
+        path: "ignored-mix/tracked.ts",
+      });
+      expect(readTracked.isError, label).toBeFalsy();
+
+      // Whole-repo find and grep must never leak untracked siblings (or nested untracked files).
+      const findAll = await find.execute(`pm-fa-${label}`, {});
+      expect(findAll.isError, label).toBeFalsy();
+      const foundAll = textOf(findAll).split("\n");
+      expect(foundAll, label).toContain("src/main.ts");
+      expect(foundAll, label).toContain("ignored-mix/tracked.ts");
+      expect(foundAll, label).not.toContain("ignored-mix/untracked.ts");
+      expect(foundAll, label).not.toContain(
+        "ignored-mix/sub/untracked-nested.ts",
+      );
+
+      const grepAll = await grep.execute(`pm-ga-${label}`, { pattern: needle });
+      expect(grepAll.isError, label).toBeFalsy();
+      const grepOut = textOf(grepAll);
+      expect(grepOut, label).toContain("src/main.ts:1:");
+      expect(grepOut, label).toContain("ignored-mix/tracked.ts:1:");
+      expect(grepOut, label).not.toContain("untracked.ts");
+      expect(grepOut, label).not.toContain("untracked-nested.ts");
+
+      // Scoping directly to the partially tracked ignored directory also omits untracked siblings.
+      const findScoped = await find.execute(`pm-fs-${label}`, {
+        path: "ignored-mix",
+      });
+      expect(findScoped.isError, label).toBeFalsy();
+      expect(textOf(findScoped).split("\n"), label).toEqual([
+        "ignored-mix/tracked.ts",
+      ]);
+
+      const grepScoped = await grep.execute(`pm-gs-${label}`, {
+        path: "ignored-mix",
+        pattern: needle,
+      });
+      expect(grepScoped.isError, label).toBeFalsy();
+      expect(textOf(grepScoped), label).toContain("ignored-mix/tracked.ts:1:");
+      expect(textOf(grepScoped), label).not.toContain("untracked.ts");
+      expect(textOf(grepScoped), label).not.toContain("untracked-nested.ts");
+    }
+  });
 });
