@@ -2928,4 +2928,197 @@ describe("sensitive-path and gitignore hardening", () => {
     expect(lookup.isTracked("ignored-untracked", true)).toBe(false);
     expect(lookup.isTracked("ignored-sub/mod.ts", false)).toBe(false);
   });
+
+  it("enforces repo-root .gitignore rules when workdir is a scoped subdirectory (rg and JS fallback)", async () => {
+    const repo = makeTempDir("loupe-pi-scoped-root-gi-");
+    const svc = join(repo, "packages", "svc");
+    mkdirSync(join(svc, "ignored"), { recursive: true });
+    mkdirSync(join(svc, "src"), { recursive: true });
+
+    const needle = "SCOPED_ROOT_GITIGNORE_NEEDLE";
+    writeFileSync(join(repo, ".gitignore"), "*.secret.txt\nignored/\n");
+    writeFileSync(
+      join(svc, "src", "ok.ts"),
+      `export const ok = "${needle}";\n`,
+    );
+    writeFileSync(join(svc, "src", "leak.secret.txt"), `SECRET="${needle}"\n`);
+    writeFileSync(
+      join(svc, "ignored", "hidden.ts"),
+      `export const hidden = "${needle}";\n`,
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", ".gitignore", "packages/svc/src/ok.ts"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(svc, { rgBinary });
+      const find = getTool(tools, "find_files");
+      const grep = getTool(tools, "grep_files");
+      const read = getTool(tools, "read_file");
+
+      const findRes = await find.execute(`sr-find-${label}`, {});
+      expect(findRes.isError, label).toBeFalsy();
+      const files = textOf(findRes).split("\n");
+      expect(files, label).toContain("src/ok.ts");
+      expect(files, label).not.toContain("src/leak.secret.txt");
+      expect(files, label).not.toContain("ignored/hidden.ts");
+
+      const grepRes = await grep.execute(`sr-grep-${label}`, {
+        pattern: needle,
+      });
+      expect(grepRes.isError, label).toBeFalsy();
+      const out = textOf(grepRes);
+      expect(out, label).toContain("src/ok.ts:1:");
+      expect(out, label).not.toContain("leak.secret.txt");
+      expect(out, label).not.toContain("hidden.ts");
+
+      const readRes = await read.execute(`sr-read-${label}`, {
+        path: "src/leak.secret.txt",
+      });
+      expect(readRes.isError, label).toBe(true);
+    }
+  });
+
+  it("applies target-ancestor .gitignore rules when walking symlinked directories (rg and JS fallback)", async () => {
+    const repo = makeTempDir("loupe-pi-symlink-rules-");
+    mkdirSync(join(repo, "z-real", "nested"), { recursive: true });
+    mkdirSync(join(repo, "src"), { recursive: true });
+
+    const needle = "SYMLINK_TARGET_GITIGNORE_NEEDLE";
+    writeFileSync(join(repo, "z-real", ".gitignore"), "secret.txt\n");
+    writeFileSync(
+      join(repo, "z-real", "nested", "secret.txt"),
+      `SECRET="${needle}"\n`,
+    );
+    writeFileSync(
+      join(repo, "z-real", "nested", "public.ts"),
+      `export const pub = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "src", "main.ts"),
+      `export const main = "${needle}";\n`,
+    );
+    symlinkSync(join(repo, "z-real", "nested"), join(repo, "a-link"));
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync(
+      "git",
+      ["add", "z-real/.gitignore", "z-real/nested/public.ts", "src/main.ts"],
+      { cwd: repo },
+    );
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(repo, { rgBinary });
+      const find = getTool(tools, "find_files");
+      const grep = getTool(tools, "grep_files");
+
+      const findRes = await find.execute(`sl-find-${label}`, {});
+      expect(findRes.isError, label).toBeFalsy();
+      const files = textOf(findRes).split("\n");
+      expect(files, label).toContain("z-real/nested/public.ts");
+      expect(files, label).not.toContain("z-real/nested/secret.txt");
+
+      const grepRes = await grep.execute(`sl-grep-${label}`, {
+        pattern: needle,
+      });
+      expect(grepRes.isError, label).toBeFalsy();
+      const out = textOf(grepRes);
+      expect(out, label).toContain("z-real/nested/public.ts:1:");
+      expect(out, label).not.toContain("secret.txt");
+    }
+  });
+
+  it("redacts sensitive diff sections and raw entries from git_inspect log, show, and diff output", async () => {
+    const repo = makeTempDir("loupe-pi-git-history-redact-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "certs"), { recursive: true });
+
+    const envSecret = "ENV_HISTORY_SECRET_VALUE_999";
+    const keySecret = "KEY_HISTORY_SECRET_VALUE_888";
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+
+    writeFileSync(join(repo, "src", "ok.txt"), "v1\n");
+    spawnSync("git", ["add", "src/ok.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+
+    writeFileSync(join(repo, ".env"), `TOKEN=${envSecret}\n`);
+    writeFileSync(join(repo, "certs", "server.key"), `${keySecret}\n`);
+    writeFileSync(join(repo, "src", "ok.txt"), "v2-safe-change\n");
+    spawnSync("git", ["add", "-f", ".env", "certs/server.key", "src/ok.txt"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["commit", "-q", "-m", "touch both"], { cwd: repo });
+
+    const gitTool = getTool(toolsFor(repo), "git_inspect");
+
+    const logPatch = await gitTool.execute("gh-log-p", {
+      subcommand: "log",
+      args: ["--all", "-p"],
+    });
+    expect(logPatch.isError).toBeFalsy();
+    expect(textOf(logPatch)).toContain("v2-safe-change");
+    expect(textOf(logPatch)).not.toContain(envSecret);
+    expect(textOf(logPatch)).not.toContain(keySecret);
+    expect(textOf(logPatch)).toContain("[redacted sensitive diff section]");
+
+    const logGraph = await gitTool.execute("gh-log-graph", {
+      subcommand: "log",
+      args: ["--all", "-p", "--graph"],
+    });
+    expect(logGraph.isError).toBeFalsy();
+    expect(textOf(logGraph)).toContain("v2-safe-change");
+    expect(textOf(logGraph)).not.toContain(envSecret);
+    expect(textOf(logGraph)).not.toContain(keySecret);
+
+    const showHead = await gitTool.execute("gh-show", {
+      subcommand: "show",
+      args: ["HEAD"],
+    });
+    expect(showHead.isError).toBeFalsy();
+    expect(textOf(showHead)).toContain("v2-safe-change");
+    expect(textOf(showHead)).not.toContain(envSecret);
+    expect(textOf(showHead)).not.toContain(keySecret);
+
+    const showRaw = await gitTool.execute("gh-show-raw", {
+      subcommand: "show",
+      args: ["--raw", "HEAD"],
+    });
+    expect(showRaw.isError).toBeFalsy();
+    expect(textOf(showRaw)).toContain("src/ok.txt");
+    expect(textOf(showRaw)).not.toContain("\t.env");
+    expect(textOf(showRaw)).not.toContain("certs/server.key");
+    expect(textOf(showRaw)).toContain("[redacted sensitive raw entry]");
+
+    const diffRes = await gitTool.execute("gh-diff", {
+      subcommand: "diff",
+      args: ["HEAD~1..HEAD"],
+    });
+    expect(diffRes.isError).toBeFalsy();
+    expect(textOf(diffRes)).toContain("v2-safe-change");
+    expect(textOf(diffRes)).not.toContain(envSecret);
+    expect(textOf(diffRes)).not.toContain(keySecret);
+  });
 });

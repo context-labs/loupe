@@ -59,7 +59,17 @@ export function assertLocalCheckoutMatchesPr(
     encoding: "utf8",
     timeout: GIT_TIMEOUT_MS,
   });
-  if (remoteRes.status === 0 && remoteRes.stdout.trim().length > 0) {
+  if (remoteRes.status !== 0) {
+    if (action === "review") {
+      const detail =
+        (remoteRes.stderr ?? "").trim() ||
+        remoteRes.error?.message ||
+        "git remote -v failed";
+      throw new Error(
+        `Refusing to review ${input.owner}/${input.repo}#${input.pullNumber} against "${input.workdir}": could not verify local git remotes (${detail}).`,
+      );
+    }
+  } else {
     const slugs = new Set<string>();
     for (const line of remoteRes.stdout.split(/\r?\n/)) {
       const parts = line.trim().split(/\s+/);
@@ -67,6 +77,11 @@ export function assertLocalCheckoutMatchesPr(
       if (!url) continue;
       const slug = parseGitHubRepoSlug(url);
       if (slug) slugs.add(slug);
+    }
+    if (action === "review" && slugs.size === 0) {
+      throw new Error(
+        `Refusing to review ${input.owner}/${input.repo}#${input.pullNumber} against "${input.workdir}": no GitHub remote matches ${input.owner}/${input.repo}.`,
+      );
     }
     if (slugs.size > 0 && !slugs.has(expectedSlug)) {
       throw new Error(

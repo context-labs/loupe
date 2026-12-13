@@ -143,4 +143,32 @@ describe("assertLocalCheckoutMatchesPr", () => {
       }),
     ).toThrow(/loupe review.*--no-agentic/);
   });
+
+  it("rejects repos with no remotes or only non-GitHub remotes in review mode even when HEAD matches", () => {
+    const noRemote = makeTempRepo();
+    expect(() =>
+      assertLocalCheckoutMatchesPr({
+        workdir: noRemote.dir,
+        owner: "context-labs",
+        repo: "loupe",
+        pullNumber: 91,
+        expectedHeadSha: noRemote.headSha,
+        action: "review",
+      }),
+    ).toThrow(/no GitHub remote matches context-labs\/loupe/);
+
+    const gitlabOnly = makeTempRepo(
+      "https://gitlab.com/context-labs/loupe.git",
+    );
+    expect(() =>
+      assertLocalCheckoutMatchesPr({
+        workdir: gitlabOnly.dir,
+        owner: "context-labs",
+        repo: "loupe",
+        pullNumber: 91,
+        expectedHeadSha: gitlabOnly.headSha,
+        action: "review",
+      }),
+    ).toThrow(/no GitHub remote matches context-labs\/loupe/);
+  });
 });
