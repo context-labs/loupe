@@ -17,9 +17,12 @@ import type {
 } from "@loupe/harness";
 import type { Finding } from "../src/types";
 import { describe, expect, it, vi } from "vitest";
+import { renderCallSites, type CallSiteGroup } from "../src/callsites";
 
 import {
+  acquireDiffFile,
   assembleCombinedSummary,
+  callSiteCacheKey,
   buildVerifyShards,
   calibrateSeverity,
   createReviewRunCache,
@@ -28,6 +31,8 @@ import {
   isDegraded,
   isDismissedFinding,
   parseSummaryRow,
+  prioritizeDeltaCallSiteGroups,
+  prioritizeDeltaFiles,
   produceReview,
   publishReview,
   renderPriorDiscussions,
@@ -2129,6 +2134,231 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     );
     expect(runCache.callSites.size).toBe(1);
     expect(runCache.formalSpecs.size).toBe(1);
+  });
+
+  it("coalesces the read-only resolved-thread startup snapshot across reviewers via ReviewRunCache", async () => {
+    const threadQueries = (api: ReturnType<typeof fakeOctokit>) =>
+      api.graphql.mock.calls.filter(([q]) =>
+        String(q).includes("reviewThreads"),
+      ).length;
+
+    const uncached = fakeOctokit({});
+    const workdir = checkout();
+    await Promise.all(
+      ["code", "security"].map((reviewerName) =>
+        produceReview(
+          request(
+            uncached,
+            fakeHarness({ agentic: reviewJson([]) }).harness,
+            workdir,
+            { reviewerName },
+          ),
+        ),
+      ),
+    );
+    expect(threadQueries(uncached)).toBe(2);
+
+    const api = fakeOctokit({});
+    const runCache = createReviewRunCache();
+    await Promise.all(
+      ["code", "security", "docs"].map((reviewerName) =>
+        produceReview(
+          request(
+            api,
+            fakeHarness({ agentic: reviewJson([]) }).harness,
+            workdir,
+            { reviewerName, runCache },
+          ),
+        ),
+      ),
+    );
+    expect(threadQueries(api)).toBe(1);
+    expect([...(runCache.resolvedThreads?.keys() ?? [])]).toEqual([
+      "acme/app#7",
+    ]);
+  });
+
+  it("shares one pr.diff and pi scan cache across concurrent reviewers and removes it when the last holder releases", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const runCache = createReviewRunCache();
+    const seen: Array<{
+      diff: string | undefined;
+      existed: boolean;
+      scanCache: unknown;
+    }> = [];
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((r) => {
+      releaseBarrier = r;
+    });
+    const harness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        const diff = ctx.allowedReadPaths?.[0];
+        seen.push({
+          diff,
+          existed: diff ? existsSync(diff) : false,
+          scanCache: ctx.scanCache,
+        });
+        arrived += 1;
+        if (arrived === 2) releaseBarrier();
+        await barrier;
+        return reviewJson([]);
+      },
+    };
+
+    await Promise.all(
+      ["code", "security"].map((reviewerName) =>
+        produceReview(
+          request(api, harness, workdir, { reviewerName, runCache }),
+        ),
+      ),
+    );
+
+    expect(seen).toHaveLength(2);
+    expect(seen[0]?.diff).toBeDefined();
+    expect(seen[0]?.diff).toBe(seen[1]?.diff);
+    expect(seen.every((s) => s.existed)).toBe(true);
+    expect(seen[0]?.scanCache).toBe(runCache.piScanCache);
+    expect(seen[1]?.scanCache).toBe(runCache.piScanCache);
+    // Refcounted: the last reviewer to finish removes the shared file.
+    expect(existsSync(seen[0]!.diff!)).toBe(false);
+    expect(runCache.diffFiles?.size).toBe(0);
+  });
+
+  it("acquireDiffFile refcounts shared leases, dispose() never deletes a held file, and falls back to private files without a run cache", () => {
+    const files = [{ path: "svc/a.ts", patch: patchA }];
+    const runCache = createReviewRunCache();
+    const a = acquireDiffFile(files, logger as never, runCache);
+    const b = acquireDiffFile(files, logger as never, runCache);
+    expect(a.path).toBe(b.path);
+    a.release();
+    a.release(); // idempotent: must not drop b's reference
+    expect(existsSync(b.path)).toBe(true);
+    const other = acquireDiffFile(
+      [{ path: "svc/b.ts", patch: patchB }],
+      logger as never,
+      runCache,
+    );
+    expect(other.path).not.toBe(b.path);
+    // A sibling still holding a lease keeps its file across dispose().
+    runCache.dispose?.();
+    expect(existsSync(b.path)).toBe(true);
+    expect(existsSync(other.path)).toBe(true);
+    b.release();
+    other.release();
+    expect(existsSync(b.path)).toBe(false);
+    expect(existsSync(other.path)).toBe(false);
+    expect(runCache.diffFiles?.size).toBe(0);
+    // An idle entry left in the map (e.g. a file the OS kept) is removed.
+    const idle = acquireDiffFile(files, logger as never, runCache);
+    const entry = runCache.diffFiles?.values().next().value;
+    if (entry) entry.refs = 0;
+    runCache.dispose?.();
+    expect(existsSync(idle.path)).toBe(false);
+    expect(runCache.diffFiles?.size).toBe(0);
+    idle.release();
+
+    const p1 = acquireDiffFile(files, logger as never);
+    const p2 = acquireDiffFile(files, logger as never);
+    expect(p1.path).not.toBe(p2.path);
+    p1.release();
+    expect(existsSync(p1.path)).toBe(false);
+    expect(existsSync(p2.path)).toBe(true);
+    p2.release();
+    expect(existsSync(p2.path)).toBe(false);
+  });
+
+  it("prioritizes delta paths ahead of unchanged scoped files for call-site budgeting", async () => {
+    const scoped = [
+      {
+        path: "svc/old1.ts",
+        patch: "@@ -1 +1 @@\n+export function oldOne() {}",
+      },
+      { path: "svc/new.ts", patch: "@@ -1 +1 @@\n+export function fresh() {}" },
+      {
+        path: "svc/old2.ts",
+        patch: "@@ -1 +1 @@\n+export function oldTwo() {}",
+      },
+    ];
+    expect(
+      prioritizeDeltaFiles(scoped, new Set(["svc/new.ts"])).map((f) => f.path),
+    ).toEqual(["svc/new.ts", "svc/old1.ts", "svc/old2.ts"]);
+    expect(prioritizeDeltaFiles(scoped, new Set()).map((f) => f.path)).toEqual(
+      scoped.map((f) => f.path),
+    );
+
+    // End-to-end: an incremental delta run keys its call-site bundle by the
+    // focus set and lists the delta file's export first.
+    const api = fakeOctokit({ compare: ["svc/b.ts"] });
+    const prefetchedHistory = {
+      self: "bot",
+      issueComments: [
+        {
+          id: 1,
+          body: `<!-- loupe:summary:code sha=${SHA_A} -->`,
+          user: { login: "bot" },
+        },
+      ],
+    };
+    const runCache = createReviewRunCache();
+    await produceReview(
+      request(
+        api,
+        fakeHarness({ agentic: reviewJson([]) }).harness,
+        checkout(),
+        { prefetchedHistory, runCache },
+      ),
+    );
+    const keys = [...runCache.callSites.keys()];
+    expect(keys).toHaveLength(1);
+    expect(JSON.parse(keys[0]!)[3]).toEqual(["svc/b.ts"]);
+  });
+
+  it("keeps delta-rooted call-site groups inside the render cap", () => {
+    const group = (file: string, name: string): CallSiteGroup => ({
+      name,
+      root: { name, file },
+      sites: [{ path: "consumer.ts", line: 1, text: "x".repeat(200) }],
+    });
+    // Cross-package delta group arrives last from the call-site search.
+    const groups = [
+      group("svc/old1.ts", "oldOne"),
+      group("svc/old2.ts", "oldTwo"),
+      group("svc/old3.ts", "oldThree"),
+      group("other/new.ts", "fresh"),
+    ];
+    const prioritized = prioritizeDeltaCallSiteGroups(
+      groups,
+      new Set(["other/new.ts"]),
+    );
+    expect(prioritized.map((g) => g.name)).toEqual([
+      "fresh",
+      "oldOne",
+      "oldTwo",
+      "oldThree",
+    ]);
+    expect(renderCallSites(groups, "", 600)).not.toContain("`fresh`");
+    expect(renderCallSites(prioritized, "", 600)).toContain("`fresh`");
+    expect(prioritizeDeltaCallSiteGroups(groups, new Set())).toEqual(groups);
+  });
+
+  it("encodes the scoped/focus boundary in call-site cache keys unambiguously", () => {
+    const full = callSiteCacheKey("/w", "", ["a.ts", "focus", "b.ts"]);
+    const delta = callSiteCacheKey("/w", "", ["a.ts"], ["b.ts"]);
+    expect(full).not.toBe(delta);
+    expect(callSiteCacheKey("/w", "", ["a\0b"])).not.toBe(
+      callSiteCacheKey("/w", "", ["a", "b"]),
+    );
+    expect(callSiteCacheKey("/w", "", ["a.ts"], [])).not.toBe(
+      callSiteCacheKey("/w", "", ["a.ts"]),
+    );
+    expect(callSiteCacheKey("/w", "", ["a.ts"], ["c.ts", "b.ts"])).toBe(
+      callSiteCacheKey("/w", "", ["a.ts"], ["b.ts", "c.ts"]),
+    );
   });
 
   it("memoizes incremental changedFilesBetween deltas across concurrent reviewers via ReviewRunCache", async () => {

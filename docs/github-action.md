@@ -199,7 +199,8 @@ at least one of its scoped changed files matches TS/JS extensions (`.ts`, `.tsx`
 `package.json`. Reviewers scoped only to non-matching files (such as docs or SQL
 migrations) skip `verify-command` and start immediately. Override the default
 file globs with the `verify-command-globs` input or comma-separated `LOUPE_VERIFY_COMMAND_GLOBS` (omitting `with.verify-command-globs` preserves workflow-level `env.LOUPE_VERIFY_COMMAND_GLOBS`; e.g.
-`**/*.sql,**/*.ts`).
+`**/*.sql,**/*.ts`). A reviewer can also opt out entirely with `"verifyCommand": false`
+in `.loupe.json` (boolean only; the command string never comes from repo config).
 
 The command is capped at 3 minutes by default. A large monorepo whose cold
 type-check runs longer needs `LOUPE_TYPE_CHECK_TIMEOUT_MS` raised (ms), or the
