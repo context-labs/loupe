@@ -250,6 +250,39 @@ it("sums standalone whip usage and skips the final summary", async () => {
   expect(trace).toHaveBeenCalledWith(expect.objectContaining({ type: "done" }));
 });
 
+it("falls back to done.usage when standalone usage carries only timing metadata", async () => {
+  const { logger, run, trace } = setup();
+  await expect(
+    run(`
+    send({ type: "usage", durationMs: 50, turns: 1 });
+    writeSync(1, JSON.stringify({ type: "done", text: "ok", usage: {
+      inputTokens: 10, outputTokens: 4, totalTokens: 14, costUsd: 0.02,
+    } }));
+  `),
+  ).resolves.toBe("ok");
+
+  const usage = trace.mock.calls
+    .map(([event]) => event)
+    .filter((event) => event.type === "usage");
+  expect(usage).toHaveLength(2);
+  expect(usage[1]).toMatchObject({
+    inputTokens: 10,
+    outputTokens: 4,
+    totalTokens: 14,
+    costUsd: 0.02,
+    durationMs: undefined,
+  });
+  expect(logger.info).toHaveBeenCalledWith(
+    "whip session summary",
+    expect.objectContaining({
+      inputTokens: 10,
+      outputTokens: 4,
+      totalTokens: 14,
+      costUsd: 0.02,
+    }),
+  );
+});
+
 it.each([undefined, 7])(
   "uses done.usage after an empty standalone report (duration: %s)",
   async (durationMs) => {

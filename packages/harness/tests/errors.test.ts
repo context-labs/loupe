@@ -69,6 +69,8 @@ describe("classifyHarnessError", () => {
     "error: read 504 bytes then EOF",
     "10:00:01.504 fatal",
     "usage: whip run [-timeout dur]",
+    "whip error: error at line 504",
+    "whip error: req-504-abc failed",
   ])("ignores incidental timeout evidence in %s", (message) => {
     expect(classifyHarnessError(message)).toBe("unknown");
   });

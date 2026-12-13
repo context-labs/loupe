@@ -57,7 +57,7 @@ const RATE_LIMIT_RE =
 const TIMEOUT_RE =
   /\b(?:timed?\s+out|deadline exceeded|etimedout|client\.timeout|exceeded while awaiting headers|(?:gateway|request|read|write|connect|connection|socket|idle|stream|http|response|execution|operation)\s+timeout)\b/;
 const HTTP_GATEWAY_TIMEOUT_RE =
-  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error|gateway)\b[^0-9.\n]{0,16}504\b(?![:.]\d|[ \t]+bytes?\b)|\b504\s+gateway\b/;
+  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|gateway)\s*[:=]?\s*504(?![a-z0-9_-]|[:.]\d|[ \t]+bytes?\b)|(?<![a-z0-9_-])504\s+gateway\b/;
 
 export function classifyHarnessError(
   message: string,

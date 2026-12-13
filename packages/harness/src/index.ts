@@ -991,6 +991,7 @@ export function runWhipStreaming(
     };
     let sawUsage = false;
     let sawStandaloneUsage = false;
+    let sawStandaloneTokenUsage = false;
     let toolCalls = 0;
     let sawDone = false;
     let stderr = "";
@@ -1037,9 +1038,22 @@ export function runWhipStreaming(
           : undefined;
       for (const t of whipEventToTrace(event, secrets, elapsedMs)) {
         if (t.type === "usage") {
-          // The done payload summarizes the standalone reports when both exist.
-          if (type === "done" && sawStandaloneUsage) continue;
-          if (type === "usage") sawStandaloneUsage = true;
+          // The done payload summarizes standalone token/cost reports when both exist.
+          if (type === "done" && sawStandaloneTokenUsage) continue;
+          if (type === "usage") {
+            sawStandaloneUsage = true;
+            if (
+              t.totalTokens > 0 ||
+              t.inputTokens > 0 ||
+              t.outputTokens > 0 ||
+              t.cacheReadTokens > 0 ||
+              t.cacheWriteTokens > 0 ||
+              (t.reasoningTokens ?? 0) > 0 ||
+              (t.costUsd ?? 0) > 0
+            ) {
+              sawStandaloneTokenUsage = true;
+            }
+          }
           sawUsage = true;
           usageTotals.inputTokens += t.inputTokens;
           usageTotals.outputTokens += t.outputTokens;

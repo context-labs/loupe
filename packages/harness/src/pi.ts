@@ -1328,13 +1328,19 @@ export function parseRetryAfterMs(
     return boundRetryAfterMs(Date.parse(date) - nowMs);
   }
   const header =
-    /\bretry[-_]after(?<ms>[-_]ms)?["']?\s*[:=]\s*["']?(?<amount>\d+(?:\.\d+)?)(?![\w-]|\.[\w.]|[ \t]+[a-z]{3,9}[ \t]+\d{4}\b)/i.exec(
+    /\bretry[-_]after(?<ms>[-_]ms)?["']?\s*[:=]\s*["']?(?:(?<minutes>\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?:\s*(?<seconds>\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?|(?<amount>\d+(?:\.\d+)?)(?:\s*(?<unit>ms|milliseconds?|s|sec(?:ond)?s?))?)(?![\w-]|\.[\w.]|[ \t]+[a-z]{3,9}[ \t]+\d{4}\b)/i.exec(
       errorText,
     )?.groups;
   if (header) {
-    return boundRetryAfterMs(
-      Number(header["amount"]) * (header["ms"] ? 1 : 1_000),
-    );
+    if (header["minutes"] !== undefined) {
+      return boundRetryAfterMs(
+        Number(header["minutes"]) * 60_000 +
+          Number(header["seconds"] ?? 0) * 1_000,
+      );
+    }
+    const unit = header["unit"]?.toLowerCase();
+    const scale = header["ms"] || unit?.startsWith("m") ? 1 : 1_000;
+    return boundRetryAfterMs(Number(header["amount"]) * scale);
   }
   const relative =
     /\b(?:retry\s+(?:after|in)|try\s+again\s+in)\s+(?:(?<minutes>\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?(?:\s*(?<seconds>\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?|(?<amount>\d+(?:\.\d+)?)\s*(?<unit>ms|milliseconds?|s|seconds?))\b/i.exec(
