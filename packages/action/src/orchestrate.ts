@@ -14,6 +14,7 @@ import {
   assembleCombinedSummary,
   checkPrOpen,
   checkPublishable,
+  cleanupStrandedThreads,
   computeFindingFingerprint,
   countSeverities,
   createReviewRunCache,
@@ -32,9 +33,11 @@ import {
   formatModelList,
   isDegraded,
   isDismissedFinding,
+  listOpenLoupeFindings,
   listResolvedLoupeFindings,
   makeMarker,
   makeOctokit,
+  matchesReviewerScope,
   parseSummaryRow,
   planStreamingDedup,
   postIssueComment,
@@ -1641,6 +1644,13 @@ async function runReviewsInner(
     );
   }
 
+  const pullPaths = prefetchedPull?.files.map((f) => f.path);
+  const staticScopeClearedEntries: {
+    readonly index: number;
+    readonly entry: InputEntry;
+    readonly resetBaseline: boolean;
+  }[] = [];
+
   for (let i = 0; i < inputs.length; i++) {
     const entry = inputs[i];
     if (!entry) continue;
@@ -1654,18 +1664,80 @@ async function runReviewsInner(
           )
         : [...entry.input.conventionPaths]
     ).join("\0");
+    const emptyInclude =
+      entry.input.include !== undefined && entry.input.include.length === 0;
     const scopedPaths =
-      prefetchedPull && typeof filterScopedPaths === "function"
-        ? filterScopedPaths(
-            prefetchedPull.files.map((f) => f.path),
-            {
+      pullPaths && typeof filterScopedPaths === "function"
+        ? emptyInclude
+          ? []
+          : filterScopedPaths(pullPaths, {
               dirs: entry.input.dirs,
               include: entry.input.include,
               exclude: entry.input.exclude,
-            },
-          )
+            })
         : undefined;
+
+    let staticallyExcluded = preSkippedOutcomes.has(i);
+    if (!staticallyExcluded && prefetchedPull && scopedPaths) {
+      const noScopedFiles = scopedPaths.length === 0;
+      const noWhenChangedTrigger =
+        !noScopedFiles &&
+        Boolean(
+          entry.input.whenChanged && entry.input.whenChanged.length > 0,
+        ) &&
+        typeof matchesReviewerScope === "function" &&
+        !matchesReviewerScope(scopedPaths, {
+          whenChanged: entry.input.whenChanged,
+        });
+      if (noScopedFiles || noWhenChangedTrigger) {
+        staticallyExcluded = true;
+        if (prefetchedPull.filesTruncated || entry.input.scopeFiltered) {
+          if (prefetchedPull.filesTruncated) {
+            logger.warn(
+              "PR file list truncated; not treating empty reviewer scope as scope-cleared",
+              { reviewer: entry.label, listed: prefetchedPull.files.length },
+            );
+          } else {
+            logger.info(
+              "No changed files in the filtered scope; not treating it as scope-cleared",
+              { reviewer: entry.label, dirs: entry.input.dirs },
+            );
+          }
+          preSkippedOutcomes.set(i, {
+            name: entry.label,
+            ok: true,
+            result: {
+              inlineCount: 0,
+              droppedCount: 0,
+              requestedChanges: false,
+              summary: prefetchedPull.filesTruncated
+                ? "No changed files in scope (PR file list truncated; prior findings kept)."
+                : "No changed files in the filtered scope (prior findings kept).",
+              inline: [],
+              overflow: [],
+              dropped: [],
+              diagnostics: {
+                ...SKIP_CLEAN_DIAGNOSTICS,
+                mode: (entry.input.agentic ?? true) ? "agentic" : "headless",
+              },
+            },
+          });
+        } else {
+          logger.info("Pre-filtered reviewer with no matching files in scope", {
+            reviewer: entry.label,
+            reason: noWhenChangedTrigger ? "no_trigger" : "empty_scope",
+          });
+          staticScopeClearedEntries.push({
+            index: i,
+            entry,
+            resetBaseline: noWhenChangedTrigger,
+          });
+        }
+      }
+    }
+
     const skipVerifyCommand =
+      !staticallyExcluded &&
       !mismatchWorkdir &&
       Boolean(entry.input.verifyCommand) &&
       scopedPaths !== undefined &&
@@ -1705,6 +1777,156 @@ async function runReviewsInner(
         runCache,
       },
     };
+  }
+
+  // Resolve all statically scope-cleared reviewers in one batched freshness
+  // gate (and at most one shared open-thread lookup for stranded cleanup)
+  // instead of N serial produce/publish cycles.
+  if (staticScopeClearedEntries.length > 0 && prefetchedPull) {
+    let verdict: PublishCheck;
+    if (typeof checkPublishable !== "function") {
+      verdict = { publishable: true };
+    } else {
+      try {
+        verdict = await checkPublishable(
+          sharedOctokit,
+          ref,
+          prefetchedPull.headSha,
+        );
+      } catch (err: unknown) {
+        logger.warn(
+          "Could not verify freshness for pre-filtered scope-cleared reviewers; skipping",
+          { error: err instanceof Error ? err.message : String(err) },
+        );
+        verdict = { publishable: false, reason: "head-moved" };
+      }
+    }
+
+    if (!verdict.publishable) {
+      logger.warn(
+        "Skipping pre-filtered scope-cleared outcomes - PR no longer safe",
+        {
+          reason: verdict.reason,
+          reviewers: staticScopeClearedEntries.map((e) => e.entry.label),
+        },
+      );
+      for (const { index, entry } of staticScopeClearedEntries) {
+        preSkippedOutcomes.set(index, {
+          name: entry.label,
+          ok: true,
+          result: {
+            inlineCount: 0,
+            droppedCount: 0,
+            requestedChanges: false,
+            summary: "No changed files in scope.",
+            inline: [],
+            overflow: [],
+            dropped: [],
+            diagnostics: {
+              ...SKIP_CLEAN_DIAGNOSTICS,
+              mode: (entry.input.agentic ?? true) ? "agentic" : "headless",
+            },
+            skipped: { reason: verdict.reason },
+          },
+        });
+      }
+    } else {
+      const sweepEligible = staticScopeClearedEntries.filter(
+        ({ entry }) =>
+          !entry.input.dryRun &&
+          (entry.input.priorComments ?? "resolve") !== "keep",
+      );
+      const sweptByIndex = new Map<
+        number,
+        {
+          readonly clearedThreadIds: readonly string[];
+          readonly sweptCount: number;
+        }
+      >();
+      if (
+        sweepEligible.length > 0 &&
+        typeof listOpenLoupeFindings === "function" &&
+        typeof cleanupStrandedThreads === "function" &&
+        typeof sharedOctokit.graphql === "function"
+      ) {
+        const eligibleNames = new Set(
+          sweepEligible.map(
+            ({ entry }) => entry.input.reviewerName ?? "default",
+          ),
+        );
+        let reviewersWithOpenThreads = new Set<string>();
+        try {
+          const openFindings = await listOpenLoupeFindings(
+            sharedOctokit,
+            ref,
+            prefetchedPull.headSha,
+            eligibleNames,
+          );
+          reviewersWithOpenThreads = new Set(
+            openFindings.map((finding) => finding.reviewer),
+          );
+        } catch (err: unknown) {
+          logger.warn(
+            "Could not check open threads for pre-filtered scope-cleared reviewers; skipping stranded sweep",
+            { error: err instanceof Error ? err.message : String(err) },
+          );
+        }
+        for (const { index, entry, resetBaseline } of sweepEligible) {
+          const reviewerKey = entry.input.reviewerName ?? "default";
+          if (!reviewersWithOpenThreads.has(reviewerKey)) continue;
+          try {
+            const swept = await cleanupStrandedThreads(
+              sharedOctokit,
+              ref,
+              new Set(),
+              logger,
+              {
+                reviewerName: entry.input.reviewerName,
+                priorComments: entry.input.priorComments,
+                clearedReason: resetBaseline
+                  ? "reviewer no longer triggered by this PR's changes"
+                  : "file no longer changed in this PR",
+                headSha: prefetchedPull.headSha,
+              },
+            );
+            sweptByIndex.set(index, swept);
+          } catch (err: unknown) {
+            logger.warn(
+              `[${entry.label}] could not sweep stranded threads for pre-filtered scope-cleared reviewer`,
+              { error: err instanceof Error ? err.message : String(err) },
+            );
+          }
+        }
+      }
+
+      for (const { index, entry, resetBaseline } of staticScopeClearedEntries) {
+        const swept = sweptByIndex.get(index);
+        preSkippedOutcomes.set(index, {
+          name: entry.label,
+          ok: true,
+          result: {
+            inlineCount: 0,
+            droppedCount: 0,
+            requestedChanges: false,
+            summary: "No changed files in scope.",
+            inline: [],
+            overflow: [],
+            dropped: [],
+            diagnostics: {
+              ...SKIP_CLEAN_DIAGNOSTICS,
+              mode: (entry.input.agentic ?? true) ? "agentic" : "headless",
+            },
+            scopeCleared: true,
+            reviewedHeadSha: prefetchedPull.headSha,
+            ...(resetBaseline ? { resetBaseline: true } : {}),
+            ...(swept && swept.clearedThreadIds.length > 0
+              ? { clearedThreadIds: swept.clearedThreadIds }
+              : {}),
+            ...(swept && swept.sweptCount > 0 ? { sweptStranded: true } : {}),
+          },
+        });
+      }
+    }
   }
 
   const activeCollectors = inputs
@@ -2331,20 +2553,17 @@ async function runReviewsInner(
         outcomeSlots[index] = finalOutcome;
 
         // Upsert progressive combined summary while other reviewers are still
-        // running, but skip if no active reviewer has completed cleanly/failed
-        // yet (preserving any prior valid summary if every reviewer skips).
+        // running, but only when this reviewer produced a real outcome (failed
+        // or active review). Empty/not-run/skipped stubs fold into the next
+        // active reviewer's summary or the final combined summary instead of
+        // firing redundant serial summary upserts.
+        const isRealOutcome = (o: ReviewerOutcome): boolean =>
+          !o.ok ||
+          (o.result.skipped === undefined &&
+            (!isNotRunSummary(o.result.summary) ||
+              Boolean(o.result.summaryBody)));
         const hasPending = outcomeSlots.some((o) => o === undefined);
-        const completed = outcomeSlots.filter(
-          (o): o is ReviewerOutcome => o !== undefined,
-        );
-        const hasCompletedRealOutcome = completed.some(
-          (o) =>
-            !o.ok ||
-            (o.result.skipped === undefined &&
-              (!isNotRunSummary(o.result.summary) ||
-                Boolean(o.result.summaryBody))),
-        );
-        if (hasPending && hasCompletedRealOutcome) {
+        if (hasPending && isRealOutcome(finalOutcome)) {
           const fresh = await checkSummaryFreshness(
             sharedOctokit,
             ref,
