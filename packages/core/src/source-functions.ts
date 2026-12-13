@@ -165,9 +165,12 @@ function bracedFunctions(
       pending = undefined;
     }
     const signature = rust ? line.slice(rust[0].length) : line;
-    for (const { 0: token, index: column } of signature.matchAll(
-      /[()[\]{};<>]/g,
-    )) {
+    for (const match of signature.matchAll(/<<|<=|>=|->|=>|[()[\]{};<>]/g)) {
+      const token = match[0];
+      const column = match.index;
+      // Skip multi-char operators (shifts, comparisons, arrows) so they do not
+      // corrupt Rust generic angle depth; keep single '>' so 'Vec<Vec<T>>' works.
+      if (token.length > 1) continue;
       if (token === "{") {
         // Go struct and interface literals can occur in a function signature.
         const typeLiteral =

@@ -2497,11 +2497,8 @@ function defaultImportModules(
       modules.files.add(moduleStem(path));
       const root = packageRoot(checkout, relative(checkout, path));
       const dir = resolve(checkout, root);
-      // A package entry may be a barrel or a conditional build under dist/.
-      if (
-        /^(?:@[^/]+\/)?[\w-][^/]*$/.test(source) ||
-        (local && resolve(dirname(caller), source) === dir)
-      ) {
+      // A package entry or subpath export may be a barrel or a conditional build under dist/.
+      if (!local || resolve(dirname(caller), source) === dir) {
         modules.packages.add(root);
       }
       const output = relative(dir, path).replace(/\\/g, "/");
@@ -2557,6 +2554,35 @@ export async function transitiveCallSites(
 ): Promise<CallSiteGroup[]> {
   const groups: CallSiteGroup[] = [];
   const fileCache = sharedCache?.parsedFiles ?? new Map<string, CachedFile>();
+  const checkout = canonicalCheckout(cwd) ?? resolve(cwd);
+  const defaultModulesByFile = new Map<string, DefaultImportModules>();
+  const importsExport = (site: CallSite, exported: ChangedExport): boolean => {
+    const entry = fileEntryOf(fileCache, cwd, site.path);
+    const memberSeparator = exported.name.lastIndexOf(".");
+    const importedName =
+      memberSeparator < 0
+        ? exported.name
+        : exported.name.slice(0, memberSeparator);
+    if (
+      (!exported.defaultClass || importedName !== "default") &&
+      entryImportsSymbol(entry, importedName)
+    )
+      return true;
+    if (!exported.defaultClass) return false;
+    let modules = defaultModulesByFile.get(site.path);
+    if (!modules) {
+      modules = defaultImportModules(
+        entry,
+        resolve(checkout, site.path),
+        checkout,
+      );
+      defaultModulesByFile.set(site.path, modules);
+    }
+    return (
+      modules.files.has(moduleStem(resolve(checkout, exported.file))) ||
+      modules.packages.has(packageRoot(checkout, exported.file))
+    );
+  };
   const rootKey = (exp: ChangedExport): string => `${exp.file}\0${exp.name}`;
   const seen = new Set(changed.map((c) => rootKey(c)));
   // Functions to look up next: name -> where it is defined, what it calls, and which changed export it belongs to.
@@ -2592,14 +2618,17 @@ export async function transitiveCallSites(
             if (isDeclarationOrImport(s, name)) return false;
             const entry = fileEntryOf(fileCache, cwd, s.path);
             // Common methods on re-exported classes need import evidence
-            // even inside the defining package.
+            // even inside the defining package (including aliased default imports).
             const dot = name.lastIndexOf(".");
-            if (
-              dot >= 0 &&
-              isGenericMethod(name.slice(dot + 1)) &&
-              !entryImportsSymbol(entry, name.slice(0, dot))
-            )
-              return false;
+            if (dot >= 0 && isGenericMethod(name.slice(dot + 1))) {
+              const matching = fns.filter((f) => f.name === name);
+              const hasImport = matching.some((f) =>
+                f.root.name === name
+                  ? importsExport(s, f.root)
+                  : entryImportsSymbol(entry, name.slice(0, dot)),
+              );
+              if (!hasImport) return false;
+            }
             return !importLinesOf(entry).has(s.line);
           },
         );
@@ -2659,35 +2688,6 @@ export async function transitiveCallSites(
     decl.exports.push(c);
     declarations.set(c.name, decl);
   }
-  const checkout = canonicalCheckout(cwd) ?? resolve(cwd);
-  const defaultModulesByFile = new Map<string, DefaultImportModules>();
-  const importsExport = (site: CallSite, exported: ChangedExport): boolean => {
-    const entry = fileEntryOf(fileCache, cwd, site.path);
-    const memberSeparator = exported.name.lastIndexOf(".");
-    const importedName =
-      memberSeparator < 0
-        ? exported.name
-        : exported.name.slice(0, memberSeparator);
-    if (
-      (!exported.defaultClass || importedName !== "default") &&
-      entryImportsSymbol(entry, importedName)
-    )
-      return true;
-    if (!exported.defaultClass) return false;
-    let modules = defaultModulesByFile.get(site.path);
-    if (!modules) {
-      modules = defaultImportModules(
-        entry,
-        resolve(checkout, site.path),
-        checkout,
-      );
-      defaultModulesByFile.set(site.path, modules);
-    }
-    return (
-      modules.files.has(moduleStem(resolve(checkout, exported.file))) ||
-      modules.packages.has(packageRoot(checkout, exported.file))
-    );
-  };
   const wide = await findCallSites(
     cwd,
     changed.map((c) => c.name),

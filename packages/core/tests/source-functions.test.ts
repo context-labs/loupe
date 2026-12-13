@@ -53,6 +53,7 @@ describe("enclosing symbols and transitive callers", () => {
     "fn init_array<T, const N: usize>() -> [usize; { N }]",
     "fn init_array<T: Bar<{ 1 + 1 }>>()",
     "fn init_array<const N: usize = { 1 << 2 }>()",
+    "fn init_array<const N: usize = 1 << 2>()",
     "fn init_array<T: Fn() -> Bar<{ 1 + 1 }>>()\nwhere T: Baz<{ 2 > 1 }>",
     "fn init_array() -> [usize; 1 << 2]",
   ])("follows Rust callers through %s", async (signature) => {

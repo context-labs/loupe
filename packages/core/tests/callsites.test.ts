@@ -2216,4 +2216,95 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     expect(paths).toContain("packages/alpha/src/z_real_caller.ts");
     expect(paths).toContain("packages/beta/src/consumer.ts");
   });
+
+  it("finds same-package generic-method callers and cross-package subpath barrel callers for aliased default classes", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "loupe-cs-default-alias-"));
+    mkdirSync(join(cwd, "packages/a/src"), { recursive: true });
+    mkdirSync(join(cwd, "packages/b/src"), { recursive: true });
+    mkdirSync(join(cwd, "node_modules"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/a/package.json"),
+      JSON.stringify({
+        name: "pkg-a",
+        exports: {
+          "./feature": "./src/feature.ts",
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, "packages/b/package.json"),
+      JSON.stringify({ name: "pkg-b" }),
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/billing.ts"),
+      [
+        "export class Foo {",
+        "  run() {",
+        "    return 42;",
+        "  }",
+        "}",
+        "export { Foo as default, Foo as Bar };",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/feature.ts"),
+      'export { default } from "./billing";\n',
+    );
+    writeFileSync(
+      join(cwd, "packages/a/src/local-caller.ts"),
+      [
+        'import Invoice from "./billing";',
+        "export function triggerLocal() {",
+        "  return new Invoice().run();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(cwd, "packages/b/src/subpath-caller.ts"),
+      [
+        'import BillingInvoice from "pkg-a/feature";',
+        "export function triggerSubpath() {",
+        "  return new BillingInvoice().run();",
+        "}",
+      ].join("\n"),
+    );
+    // Link packages/a under node_modules/pkg-a so createRequire resolves "pkg-a/feature".
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync(
+      join(cwd, "packages/a"),
+      join(cwd, "node_modules/pkg-a"),
+      "dir",
+    );
+
+    const exported = changedExports(
+      [
+        {
+          path: "packages/a/src/billing.ts",
+          patch: [
+            "@@ -2,3 +2,3 @@",
+            "   run() {",
+            "-    return 1;",
+            "+    return 42;",
+            "   }",
+          ].join("\n"),
+        },
+      ],
+      undefined,
+      { workdir: cwd },
+    );
+    expect(exported.some((e) => e.name === "Foo.run" && e.defaultClass)).toBe(
+      true,
+    );
+
+    const groups = await transitiveCallSites(
+      cwd,
+      exported,
+      new Set(["packages/a/src/billing.ts"]),
+    );
+    const locations = groups.flatMap((g) =>
+      g.sites.map((s) => `${s.path}:${s.line}`),
+    );
+    expect(locations).toContain("packages/a/src/local-caller.ts:3");
+    expect(locations).toContain("packages/b/src/subpath-caller.ts:3");
+  });
 });
