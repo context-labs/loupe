@@ -12,7 +12,9 @@ flowchart LR
     S --> SC{"Changed PR file in scope (and whenChanged matches)?"}
     SC -->|"no, file list truncated or caller-filtered"| XN["Stop; preserve prior comments"]
     SC -->|"no (scope cleared)"| Y["Sweep reviewer's stale threads, clear its summary, advance or reset baseline, maybe dismiss"]
-    SC -->|"yes"| C{"Files to assess?"}
+    SC -->|"yes"| IP["Start in_progress Check Run (optional, fail-open)"]
+    IP --> C{"Files to assess?"}
+    IP -.->|"crash, abort, or PR changed (finally)"| IF["Finalize in_progress Check Run (failure or cancelled)"]
     C -->|"no (no delta)"| X["Sweep stranded threads; no review or summary checkpoint"]
     X --> H
     Y --> H
@@ -24,7 +26,7 @@ flowchart LR
     M --> V
     V --> G["Post review and summary"]
     G --> H["Dismiss stale REQUEST_CHANGES (if PR-wide clear)"]
-    H --> I["Publish Check Run (optional, fail-open)"]
+    H --> I["Finalize Check Run in place (or create completed directly if all skipped)"]
     XT --> I
     XN --> I
 ```
