@@ -355,10 +355,12 @@ reviewed, or a non-review chat command) > `warnings` > `nits` > `clean`.
 Counts sum inline, overflow, PR-level concern, and 422-demoted findings across
 published reviewers exactly once; a blocker signalled only by
 `REQUEST_CHANGES` counts as one (an in-place severity upgrade of another
-reviewer's finding counts once, not twice). Blockers the combined summary
-carries from earlier runs and findings a failed reviewer already published are
-included. Findings withheld because the PR merged, closed, or moved are not
-counted.
+reviewer's finding counts once, not twice). Blockers, warnings, and nits the
+combined summary carries from earlier runs (including for reviewers skipped as
+`head-moved` whose prior summary section was preserved) and findings a failed
+reviewer already published are included. New findings withheld because the PR
+merged, closed, or moved are not counted, and Check Run publication remains
+suppressed whenever any reviewer outcome is stale or withheld.
 
 ```yaml
 - if: steps.loupe-run.outputs.verdict == 'changes_requested'

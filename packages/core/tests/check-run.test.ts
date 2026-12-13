@@ -768,7 +768,7 @@ describe("carried and partially published counts", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it("does not double-count carried unanchored blockers when a current row omits unanchoredBlockers", async () => {
+  it("does not double-count carried unanchored blockers on legacy unanchored rows without unanchoredBlockers", async () => {
     const priorSummary = [
       "<!-- loupe:section:code:start -->",
       encodeSummaryRow({
@@ -783,6 +783,8 @@ describe("carried and partially published counts", () => {
     const currentDeltaWithoutUnanchoredField = [
       "<!-- loupe:section:code:start -->",
       "<!-- loupe:delta -->",
+      "#### PR-level concerns",
+      "- 🔴 **Blocker**: overflow blocker",
       encodeSummaryRow({
         verdict: "🔴 1 blocker",
         scope: "1 file",
@@ -812,6 +814,52 @@ describe("carried and partially published counts", () => {
       aggregateReviewOutcomes(applyCarriedSummaryCounts([outcome], body))
         .blockers,
     ).toBe(1);
+  });
+
+  it("preserves prior carried unanchored blockers when a delta row omits unanchoredBlockers and has no unanchored markup", async () => {
+    const priorSummary = [
+      "<!-- loupe:section:code:start -->",
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "1 file",
+        blockers: 1,
+        unanchoredBlockers: 1,
+      }),
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:summary:combined -->",
+    ].join("\n");
+    const currentDeltaAnchoredOnly = [
+      "<!-- loupe:section:code:start -->",
+      "<!-- loupe:delta -->",
+      encodeSummaryRow({
+        verdict: "🔴 1 blocker",
+        scope: "1 file",
+        blockers: 1,
+      }),
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:summary:combined -->",
+    ].join("\n");
+    const octokit = {
+      paginate: vi.fn(async () => [
+        { id: 1, user: { login: "github-actions[bot]" }, body: priorSummary },
+      ]),
+      issues: {
+        listComments: vi.fn(),
+        updateComment: vi.fn(async () => ({})),
+      },
+    } as unknown as Octokit;
+    const { body } = await upsertCombinedSummary(
+      octokit,
+      { ...ref, pull_number: 9 },
+      currentDeltaAnchoredOnly,
+    );
+    const outcome = ok("code", {
+      inline: [f("a.ts", 3, "blocker", "anchored blocker")],
+    });
+    expect(
+      aggregateReviewOutcomes(applyCarriedSummaryCounts([outcome], body))
+        .blockers,
+    ).toBe(2);
   });
 
   it("keeps annotation paths exactly and rejects control characters", () => {
