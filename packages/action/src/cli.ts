@@ -136,6 +136,8 @@ export function cliAggregateDismissalHeadSha(input: {
     return undefined;
   }
   const heads = new Set<string>();
+  const sweptHeads = new Set<string>();
+  let anyStrandedClearedOrSwept = false;
   for (const r of results) {
     if (
       r.skipped !== undefined ||
@@ -157,10 +159,20 @@ export function cliAggregateDismissalHeadSha(input: {
       return undefined;
     }
     if (r.reviewedHeadSha) heads.add(r.reviewedHeadSha);
+    if ((r.clearedThreadIds?.length ?? 0) > 0 || r.sweptStranded) {
+      anyStrandedClearedOrSwept = true;
+      if (r.sweptHeadSha) sweptHeads.add(r.sweptHeadSha);
+    }
   }
-  if (heads.size !== 1) return undefined;
-  const [head] = heads;
-  return head;
+  if (heads.size === 1) {
+    const [head] = heads;
+    return head;
+  }
+  if (heads.size === 0 && anyStrandedClearedOrSwept && sweptHeads.size === 1) {
+    const [head] = sweptHeads;
+    return head;
+  }
+  return undefined;
 }
 
 /**

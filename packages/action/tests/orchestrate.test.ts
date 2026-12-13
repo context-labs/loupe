@@ -282,6 +282,7 @@ let emptyScript: Record<
     readonly summary: string;
     readonly scopeCleared?: boolean;
     readonly clearedThreadIds?: readonly string[];
+    readonly sweptStranded?: boolean;
   }
 > = {};
 
@@ -4059,6 +4060,26 @@ describe("scope-cleared vs no-delta reviewer sections", () => {
       expect.objectContaining({
         runHeadSha: "b".repeat(40),
         inRunClearedThreadIds: new Set(["T_stranded"]),
+      }),
+    );
+
+    reset();
+    mockPullTitle = "chore: no delta with directly resolved stranded thread";
+    emptyScript = {
+      alpha: {
+        summary: "No in-scope changes since the last review.",
+        sweptStranded: true,
+      },
+    };
+    await runReviews(baseConfig(cfgPath, true), logger as any);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledTimes(1);
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        runHeadSha: "b".repeat(40),
+        inRunClearedThreadIds: new Set(),
       }),
     );
   });

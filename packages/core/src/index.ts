@@ -1345,6 +1345,13 @@ export type ReviewResult = {
    */
   readonly clearedThreadIds?: readonly string[];
   /**
+   * True when an empty-scope or no-delta sweep directly resolved or deleted
+   * at least one stranded prior thread (even without posting a clearance reply).
+   */
+  readonly sweptStranded?: boolean;
+  /** PR head SHA at which a stranded sweep cleared, resolved, or deleted threads. */
+  readonly sweptHeadSha?: string;
+  /**
    * Present when findings were computed but not published because the PR was no
    * longer safe to post onto (merged, closed, or the head moved since the review
    * started). The reviewer stays silent on GitHub rather than commenting on a
@@ -1451,8 +1458,10 @@ export type ProducedReview = {
     readonly scopeCleared?: boolean;
     /** Scope-cleared by an unmatched `whenChanged` trigger; see {@link ReviewResult.resetBaseline}. */
     readonly resetBaseline?: boolean;
-    /** Threads the scope-cleared sweep cleared with a fresh `sha=`-stamped reply. */
+    /** Threads the scope-cleared or no-delta sweep cleared with a fresh `sha=`-stamped reply. */
     readonly clearedThreadIds?: readonly string[];
+    /** True when the sweep directly resolved or deleted at least one stranded prior thread. */
+    readonly sweptStranded?: boolean;
   };
 };
 
@@ -1521,6 +1530,11 @@ export function reviewResultFromProduced(
       ...(produced.empty.clearedThreadIds &&
       produced.empty.clearedThreadIds.length > 0
         ? { clearedThreadIds: produced.empty.clearedThreadIds }
+        : {}),
+      ...(produced.empty.sweptStranded ? { sweptStranded: true } : {}),
+      ...((produced.empty.clearedThreadIds?.length ?? 0) > 0 ||
+      produced.empty.sweptStranded
+        ? { sweptHeadSha: produced.headSha }
         : {}),
     };
   }
@@ -2134,6 +2148,7 @@ function makeEmptyProduced(
     readonly scopeCleared?: boolean;
     readonly resetBaseline?: boolean;
     readonly clearedThreadIds?: readonly string[];
+    readonly sweptStranded?: boolean;
   },
 ): ProducedReview {
   const emptyDiagnostics: ReviewDiagnostics = {
@@ -2160,6 +2175,7 @@ function makeEmptyProduced(
       ...(opts?.clearedThreadIds && opts.clearedThreadIds.length > 0
         ? { clearedThreadIds: opts.clearedThreadIds }
         : {}),
+      ...(opts?.sweptStranded ? { sweptStranded: true } : {}),
     },
   };
 }
@@ -2175,8 +2191,12 @@ async function sweepScopeClearedThreads(
   req: ReviewRequest,
   pull: PullContext,
   clearedReason: StrandedClearedReason,
-): Promise<readonly string[]> {
-  if (req.dryRun || (req.priorComments ?? "resolve") === "keep") return [];
+): Promise<{
+  readonly clearedThreadIds: readonly string[];
+  readonly sweptCount: number;
+}> {
+  const empty = { clearedThreadIds: [] as readonly string[], sweptCount: 0 };
+  if (req.dryRun || (req.priorComments ?? "resolve") === "keep") return empty;
   const { logger } = req;
   try {
     const publishable = await checkPublishable(
@@ -2189,14 +2209,14 @@ async function sweepScopeClearedThreads(
         reviewer: req.reviewerName ?? "default",
         reason: publishable.reason,
       });
-      return [];
+      return empty;
     }
   } catch (err) {
     logger.warn("Could not verify PR freshness; skipping scope-cleared sweep", {
       reviewer: req.reviewerName ?? "default",
       error: err instanceof Error ? err.message : String(err),
     });
-    return [];
+    return empty;
   }
   return cleanupStrandedThreads(req.octokit, req.ref, new Set(), logger, {
     reviewerName: req.reviewerName,
@@ -2326,14 +2346,15 @@ export async function produceReview(
   }
   if (scopedFiles.length === 0) {
     logger.info("No changed files in scope; nothing to review", { dirs });
-    const clearedThreadIds = await sweepScopeClearedThreads(
+    const swept = await sweepScopeClearedThreads(
       req,
       pull,
       "file no longer changed in this PR",
     );
     return makeEmptyProduced(req, pull, "No changed files in scope.", {
       scopeCleared: true,
-      clearedThreadIds,
+      clearedThreadIds: swept.clearedThreadIds,
+      sweptStranded: swept.sweptCount > 0,
     });
   }
 
@@ -2342,7 +2363,7 @@ export async function produceReview(
       reviewer: req.reviewerName ?? "default",
       whenChanged: req.whenChanged,
     });
-    const clearedThreadIds = await sweepScopeClearedThreads(
+    const swept = await sweepScopeClearedThreads(
       req,
       pull,
       "reviewer no longer triggered by this PR's changes",
@@ -2352,7 +2373,8 @@ export async function produceReview(
     return makeEmptyProduced(req, pull, "No changed files in scope.", {
       scopeCleared: true,
       resetBaseline: true,
-      clearedThreadIds,
+      clearedThreadIds: swept.clearedThreadIds,
+      sweptStranded: swept.sweptCount > 0,
     });
   }
 
@@ -2421,7 +2443,7 @@ export async function produceReview(
           // deletion since the last review would otherwise sit there forever,
           // since no scoped refresh will ever reach them. Skipped on dry runs,
           // which must not mutate the PR.
-          const clearedThreadIds =
+          const swept =
             !req.dryRun && !pull.filesTruncated
               ? await cleanupStrandedThreads(
                   octokit,
@@ -2434,12 +2456,15 @@ export async function produceReview(
                     headSha: pull.headSha,
                   },
                 )
-              : [];
+              : { clearedThreadIds: [] as readonly string[], sweptCount: 0 };
           return makeEmptyProduced(
             req,
             pull,
             "No in-scope changes since the last review.",
-            { clearedThreadIds },
+            {
+              clearedThreadIds: swept.clearedThreadIds,
+              sweptStranded: swept.sweptCount > 0,
+            },
           );
         }
       } catch (err) {
@@ -4466,14 +4491,15 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
       !req.deferSummary &&
       !req.skipStaleReviewDismissal &&
       !req.scopeFiltered &&
-      (produced.empty.clearedThreadIds?.length ?? 0) > 0
+      ((produced.empty.clearedThreadIds?.length ?? 0) > 0 ||
+        produced.empty.sweptStranded)
     ) {
       await dismissStaleLoupeRequestChanges(req.octokit, req.ref, logger, {
         runHeadSha: produced.headSha,
         hasActiveBlockers: false,
         degraded: false,
         incomplete: false,
-        inRunClearedThreadIds: new Set(produced.empty.clearedThreadIds),
+        inRunClearedThreadIds: new Set(produced.empty.clearedThreadIds ?? []),
       });
     }
     return result;

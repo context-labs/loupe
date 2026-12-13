@@ -2680,6 +2680,14 @@ async function postStrandedClearedReply(
  * Loupe cannot resolve (`viewerCanResolve: false` or a forbidden resolve) get a
  * single idempotent `loupe:stranded-cleared` reply instead.
  */
+/** Outcome of cleaning up prior Loupe review comments/threads. */
+export interface CleanupPriorResult {
+  /** Threads that received a fresh `sha=`-stamped clearance reply in this call. */
+  readonly clearedThreadIds: readonly string[];
+  /** Number of prior threads directly resolved or review comments deleted. */
+  readonly sweptCount: number;
+}
+
 async function cleanupPriorComments(
   octokit: Octokit,
   ref: PullRef,
@@ -2690,9 +2698,10 @@ async function cleanupPriorComments(
     /** Head SHA stamped on stranded-cleared replies. */
     readonly headSha?: string;
   },
-): Promise<readonly string[]> {
+): Promise<CleanupPriorResult> {
   // Threads that received a fresh `sha=`-stamped clearance reply in this call.
   const clearedThreadIds: string[] = [];
+  let sweptCount = 0;
   for (const id of snapshot.commentIds) {
     try {
       await octokit.pulls.deleteReviewComment({
@@ -2700,6 +2709,7 @@ async function cleanupPriorComments(
         repo: ref.repo,
         comment_id: id,
       });
+      sweptCount += 1;
     } catch (err) {
       logger.warn("Could not delete a prior loupe comment", {
         comment: id,
@@ -2761,6 +2771,7 @@ async function cleanupPriorComments(
   for (const threadId of snapshot.threadIds) {
     try {
       await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
+      sweptCount += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const snap = snapshotById.get(threadId);
@@ -2791,7 +2802,7 @@ async function cleanupPriorComments(
   }
   const n = snapshot.commentIds.length + snapshot.threadIds.length;
   if (n > 0) logger.debug("Cleaned up prior loupe comments", { count: n });
-  return clearedThreadIds;
+  return { clearedThreadIds, sweptCount };
 }
 
 const SEV_EMOJI: Record<Finding["severity"], string> = {
@@ -5667,9 +5678,9 @@ export async function cleanupStrandedThreads(
     /** Head SHA stamped on stranded-cleared replies (`sha=<headSha>`). */
     headSha?: string;
   },
-): Promise<readonly string[]> {
+): Promise<CleanupPriorResult> {
   const policy = options?.priorComments ?? "resolve";
-  if (policy === "keep") return [];
+  if (policy === "keep") return { clearedThreadIds: [], sweptCount: 0 };
   const snapshot = await snapshotPriorComments(
     octokit,
     ref,

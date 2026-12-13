@@ -5645,4 +5645,86 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     expect(res.summary).toBe("No in-scope changes since the last review.");
     expect(res.clearedThreadIds).toEqual(["t-stranded-unresolvable"]);
   });
+
+  it("no-delta dismisses stale REQUEST_CHANGES when sweeping a resolvable stranded thread directly", async () => {
+    const cleanPriorSummary = [
+      "## 🔍 Loupe · code · ✅ 0",
+      encodeSummaryRow({
+        verdict: "✅ 0",
+        scope: "1 file",
+        blockers: 0,
+        unanchoredBlockers: 0,
+        warnings: 0,
+        nits: 0,
+      }),
+      encodeSummaryState({
+        v: 1,
+        reviewers: { code: { b: 0, u: 0 } },
+        reviewIds: [777],
+      }),
+      `<!-- loupe:summary:code sha=${SHA_A} -->`,
+    ].join("\n\n");
+    let resolved = false;
+    const api = fakeOctokit({
+      selfLogin: self,
+      priorSummaryBody: cleanPriorSummary,
+      compare: ["unrelated/file.ts"],
+      staleReviews,
+    });
+    const baseGraphql = api.graphql.getMockImplementation();
+    api.graphql.mockImplementation(
+      async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("resolveReviewThread")) {
+          resolved = true;
+          return {
+            resolveReviewThread: {
+              thread: { id: vars?.threadId, isResolved: true },
+            },
+          };
+        }
+        if (query.includes("reviewThreads(")) {
+          return {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "t-stranded-resolvable",
+                      path: "svc/deleted.ts",
+                      line: 10,
+                      originalLine: 10,
+                      isResolved: resolved,
+                      isOutdated: true,
+                      resolvedBy: resolved ? { login: self } : null,
+                      viewerCanResolve: true,
+                      comments: {
+                        nodes: [
+                          {
+                            databaseId: 902,
+                            body: `🔴 **Blocker** · \`code\`\n\nOld.\n\n<!-- loupe:code sha=${"1".repeat(40)} -->`,
+                            url: "https://example.test/stranded-resolvable",
+                            author: { login: self },
+                            replyTo: null,
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          };
+        }
+        return baseGraphql ? baseGraphql(query, vars) : {};
+      },
+    );
+    const { harness } = fakeHarness({ agentic: reviewJson([]) });
+    const res = await runReview(request(api, harness, checkout()));
+    expect(res.summary).toBe("No in-scope changes since the last review.");
+    expect(res.clearedThreadIds).toBeUndefined();
+    expect(res.sweptStranded).toBe(true);
+    expect(resolved).toBe(true);
+    expect(api.calls).toContain("dismissReview:777");
+  });
 });

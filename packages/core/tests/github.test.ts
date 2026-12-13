@@ -1352,7 +1352,7 @@ describe("stranded-thread cleanup", () => {
         ],
       ],
     });
-    await cleanupStrandedThreads(
+    const result = await cleanupStrandedThreads(
       api as never,
       ref,
       new Set(["kept.ts"]),
@@ -1362,6 +1362,7 @@ describe("stranded-thread cleanup", () => {
       },
     );
     expect(resolveCalls()).toEqual(["t-stranded"]);
+    expect(result).toEqual({ clearedThreadIds: [], sweptCount: 1 });
   });
 });
 
@@ -7509,10 +7510,10 @@ describe("viewerCanResolve=false clearance replies", () => {
         ),
       }),
     ]);
-    expect(strandedCleared).toEqual([
-      "t-stranded-stale",
-      "t-stranded-superseded",
-    ]);
+    expect(strandedCleared).toEqual({
+      clearedThreadIds: ["t-stranded-stale", "t-stranded-superseded"],
+      sweptCount: 0,
+    });
   });
 });
 

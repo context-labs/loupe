@@ -1075,6 +1075,37 @@ describe("multi-reviewer CLI aggregate stale-review dismissal", () => {
     );
   });
 
+  it("dismisses on pure no-delta runs when a reviewer directly resolved a stranded thread", async () => {
+    const dismiss = vi.fn(async () => ({ dismissedReviewIds: [1] }));
+    const head = "a".repeat(40);
+    await runCliAggregateStaleDismissal(
+      {} as never,
+      ref,
+      logger,
+      {
+        ...base,
+        results: [
+          cleanResult({ reviewedHeadSha: undefined }),
+          cleanResult({
+            reviewedHeadSha: undefined,
+            sweptStranded: true,
+            sweptHeadSha: head,
+          }),
+        ],
+      },
+      dismiss as never,
+    );
+    expect(dismiss).toHaveBeenCalledWith(
+      {},
+      ref,
+      logger,
+      expect.objectContaining({
+        runHeadSha: head,
+        inRunClearedThreadIds: new Set(),
+      }),
+    );
+  });
+
   it("skips the aggregate pass for filtered, partial, failed, degraded, blocking, dry, or split-head runs", async () => {
     const results = [cleanResult(), cleanResult()];
     const cases = [

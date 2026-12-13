@@ -3355,9 +3355,11 @@ async function runReviewsInner(
 
   if (typeof dismissStaleLoupeRequestChanges === "function") {
     const reviewedHeadShas = new Set<string>();
+    const sweptHeadShas = new Set<string>();
     // Threads this run itself cleared at its head; stale bot clearances from
     // earlier runs never count for unresolved threads.
     const inRunClearedThreadIds = new Set<string>();
+    let anyStrandedSwept = false;
     let hasActiveBlockers = false;
     let degraded = false;
     let incomplete = isReviewerFilteredRun;
@@ -3378,6 +3380,12 @@ async function runReviewsInner(
       }
       if (o.result.reviewedHeadSha) {
         reviewedHeadShas.add(o.result.reviewedHeadSha);
+      }
+      if (o.result.sweptStranded) {
+        anyStrandedSwept = true;
+      }
+      if (o.result.sweptHeadSha) {
+        sweptHeadShas.add(o.result.sweptHeadSha);
       }
       for (const id of o.result.clearedThreadIds ?? []) {
         inRunClearedThreadIds.add(id);
@@ -3400,8 +3408,13 @@ async function runReviewsInner(
     const runHeadSha =
       reviewedHeadShas.size === 1
         ? [...reviewedHeadShas][0]
-        : reviewedHeadShas.size === 0 && inRunClearedThreadIds.size > 0
-          ? prefetchedPull?.headSha
+        : reviewedHeadShas.size === 0 &&
+            (inRunClearedThreadIds.size > 0 || anyStrandedSwept)
+          ? sweptHeadShas.size === 1
+            ? [...sweptHeadShas][0]
+            : sweptHeadShas.size === 0
+              ? prefetchedPull?.headSha
+              : undefined
           : undefined;
     if (
       !incomplete &&
