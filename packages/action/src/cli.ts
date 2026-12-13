@@ -20,6 +20,7 @@ import {
   createReviewRunCache,
   dedupeFindings,
   dismissStaleLoupeRequestChanges,
+  fetchPullContext,
   findDuplicateEnsembleLeg,
   formatThreadsText,
   harvestPullRequestOutcomes,
@@ -46,6 +47,7 @@ import {
   type ProducedReview,
   type Profile,
   type PromptCacheRetention,
+  type PullContext,
   type PullRef,
   type ReasoningEffort,
   type ReviewResult,
@@ -570,6 +572,7 @@ export type CliReviewRunEntry = {
   readonly run: (
     checkoutValid: boolean,
     verifiedHeadSha?: string,
+    prefetchedPull?: PullContext,
   ) => Promise<ReviewResult>;
 };
 
@@ -586,6 +589,8 @@ export async function executeCliReview(input: {
   readonly workdir: string;
   readonly entries: readonly CliReviewRunEntry[];
   readonly checkCheckout?: typeof assertLocalCheckoutMatchesPr;
+  /** Optional shared PullContext fetcher invoked once after checkout checks. */
+  readonly fetchPull?: () => Promise<PullContext | undefined>;
   readonly onResult?: (result: ReviewResult, label?: string) => void;
   readonly onError?: (err: unknown, label?: string) => void;
 }): Promise<{
@@ -604,10 +609,17 @@ export async function executeCliReview(input: {
     checkCheckout: input.checkCheckout,
   });
 
+  const prefetchedPull = input.fetchPull ? await input.fetchPull() : undefined;
+
+  const invoke = (entry: CliReviewRunEntry): Promise<ReviewResult> =>
+    prefetchedPull !== undefined
+      ? entry.run(checkoutValid, verifiedHeadSha, prefetchedPull)
+      : entry.run(checkoutValid, verifiedHeadSha);
+
   if (input.entries.length === 1 && !input.entries[0]?.label) {
     const entry = input.entries[0];
     if (entry) {
-      const result = await entry.run(checkoutValid, verifiedHeadSha);
+      const result = await invoke(entry);
       input.onResult?.(result);
     }
     return { checkoutValid, verifiedHeadSha, failed: 0 };
@@ -616,7 +628,7 @@ export async function executeCliReview(input: {
   let failed = 0;
   for (const entry of input.entries) {
     try {
-      const result = await entry.run(checkoutValid, verifiedHeadSha);
+      const result = await invoke(entry);
       input.onResult?.(result, entry.label);
     } catch (err) {
       failed++;
@@ -1302,23 +1314,39 @@ program
           logger.info("Running reviewers", {
             reviewers: reviewers.map((r) => r.name),
           });
-          // Sequential: harnesses are heavy and may share rate limits. One
-          // failed reviewer does not stop the others; the exit code reports it.
+          // Fetch one shared PullContext so every sequential reviewer evaluates
+          // and sweeps against the same PR head SHA (preventing split-head
+          // suppression in aggregate stale-review dismissal).
           const { failed } = await executeCliReview({
             octokit,
             owner,
             repo,
             pullNumber,
             workdir: opts.workdir,
+            fetchPull: () =>
+              fetchPullContext(octokit, {
+                owner,
+                repo,
+                pull_number: pullNumber,
+              }).catch((err: unknown) => {
+                logger.warn(
+                  "Could not prefetch PR context for multi-reviewer CLI run; each reviewer will fetch independently",
+                  {
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                );
+                return undefined;
+              }),
             entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
               label: r.name,
               agentic: reviewerOpts.agentic,
-              run: (checkoutValid, verifiedHeadSha) =>
+              run: (checkoutValid, verifiedHeadSha, prefetchedPull) =>
                 reviewPullRequest({
                   ...base,
                   ...reviewerOpts,
                   checkoutValid,
                   verifiedHeadSha,
+                  ...(prefetchedPull ? { prefetchedPull } : {}),
                   ...(skipStaleReviewDismissal
                     ? { skipStaleReviewDismissal: true }
                     : {}),

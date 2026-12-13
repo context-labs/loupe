@@ -1106,6 +1106,56 @@ describe("multi-reviewer CLI aggregate stale-review dismissal", () => {
     );
   });
 
+  it("executeCliReview prefetches one PullContext after checkout validation and shares it across sequential reviewers", async () => {
+    const sharedPull = {
+      title: "feat: shared head",
+      description: "",
+      baseSha: "0".repeat(40),
+      headSha: "a".repeat(40),
+      files: [],
+      headPaths: new Set<string>(),
+      filesTruncated: false,
+    };
+    const fetchPull = vi.fn(async () => sharedPull);
+    const seenHeads: Array<string | undefined> = [];
+    const octokit = {
+      pulls: {
+        get: vi.fn(async () => ({
+          data: { head: { sha: sharedPull.headSha, ref: "feat/x" } },
+        })),
+      },
+    };
+    await executeCliReview({
+      octokit: octokit as never,
+      owner: "acme",
+      repo: "app",
+      pullNumber: 7,
+      workdir: "/tmp",
+      checkCheckout: vi.fn(),
+      fetchPull,
+      entries: [
+        {
+          label: "alpha",
+          agentic: true,
+          run: async (_v, _sha, pull) => {
+            seenHeads.push(pull?.headSha);
+            return cleanResult({ reviewedHeadSha: pull?.headSha });
+          },
+        },
+        {
+          label: "beta",
+          agentic: true,
+          run: async (_v, _sha, pull) => {
+            seenHeads.push(pull?.headSha);
+            return cleanResult({ reviewedHeadSha: pull?.headSha });
+          },
+        },
+      ],
+    });
+    expect(fetchPull).toHaveBeenCalledTimes(1);
+    expect(seenHeads).toEqual([sharedPull.headSha, sharedPull.headSha]);
+  });
+
   it("skips the aggregate pass for filtered, partial, failed, degraded, blocking, dry, or split-head runs", async () => {
     const results = [cleanResult(), cleanResult()];
     const cases = [
