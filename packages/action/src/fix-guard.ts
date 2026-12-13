@@ -23,16 +23,18 @@ export type LocalCheckoutCheckInput = {
   readonly pullNumber: number;
   readonly expectedHeadSha: string;
   readonly expectedHeadRef?: string;
+  readonly action?: "fix" | "review";
 };
 
 /**
  * Verify that `workdir` is a git checkout for `owner/repo` at `expectedHeadSha`.
- * Prevents `loupe fix owner/repo#123` from generating or applying patches against
- * an unrelated repo, branch, or stale commit.
+ * Prevents `loupe fix` or agentic `loupe review` from reading or patching an
+ * unrelated repo, branch, directory, or stale commit.
  */
 export function assertLocalCheckoutMatchesPr(
   input: LocalCheckoutCheckInput,
 ): void {
+  const action = input.action ?? "fix";
   const headRes = spawnSync("git", ["rev-parse", "HEAD"], {
     cwd: input.workdir,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
@@ -40,8 +42,12 @@ export function assertLocalCheckoutMatchesPr(
     timeout: GIT_TIMEOUT_MS,
   });
   if (headRes.status !== 0) {
+    const detail =
+      (headRes.stderr ?? "").trim() ||
+      headRes.error?.message ||
+      "git rev-parse HEAD failed";
     throw new Error(
-      `Refusing to fix ${input.owner}/${input.repo}#${input.pullNumber}: "${input.workdir}" is not a valid git checkout (${(headRes.stderr ?? "").trim() || "git rev-parse HEAD failed"}).`,
+      `Refusing to ${action} ${input.owner}/${input.repo}#${input.pullNumber}: "${input.workdir}" is not a valid git checkout (${detail}).`,
     );
   }
   const localHead = (headRes.stdout ?? "").trim();
@@ -64,15 +70,19 @@ export function assertLocalCheckoutMatchesPr(
     }
     if (slugs.size > 0 && !slugs.has(expectedSlug)) {
       throw new Error(
-        `Refusing to fix ${input.owner}/${input.repo}#${input.pullNumber} against "${input.workdir}": local git remotes (${[...slugs].join(", ")}) do not match ${input.owner}/${input.repo}.`,
+        `Refusing to ${action} ${input.owner}/${input.repo}#${input.pullNumber} against "${input.workdir}": local git remotes (${[...slugs].join(", ")}) do not match ${input.owner}/${input.repo}.`,
       );
     }
   }
 
   if (localHead !== input.expectedHeadSha) {
     const refNote = input.expectedHeadRef ? ` (${input.expectedHeadRef})` : "";
+    const hint =
+      action === "review"
+        ? "Check out the PR head revision before running loupe review, or pass --no-agentic for a diff-only review."
+        : "Check out the PR head revision before running loupe fix.";
     throw new Error(
-      `Refusing to fix ${input.owner}/${input.repo}#${input.pullNumber}: local HEAD (${localHead.slice(0, 12)}) does not match PR head ${input.expectedHeadSha.slice(0, 12)}${refNote}. Check out the PR head revision before running loupe fix.`,
+      `Refusing to ${action} ${input.owner}/${input.repo}#${input.pullNumber}: local HEAD (${localHead.slice(0, 12)}) does not match PR head ${input.expectedHeadSha.slice(0, 12)}${refNote}. ${hint}`,
     );
   }
 }

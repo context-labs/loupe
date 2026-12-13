@@ -75,6 +75,116 @@ const SKIP_DIR_RG_GLOBS: readonly string[] = [...SKIP_DIRS].flatMap((dir) => [
   `!${dir}/**`,
 ]);
 
+const SENSITIVE_DIR_SEGMENTS = new Set([".git", ".ssh", ".gnupg"]);
+
+const SENSITIVE_SUBPATH_SEGMENTS: readonly (readonly string[])[] = [
+  [".aws", "credentials"],
+  [".aws", "config"],
+  [".kube", "config"],
+  [".docker", "config.json"],
+  [".config", "gh", "hosts.yml"],
+  [".config", "gcloud"],
+];
+
+const SENSITIVE_BASENAMES = new Set([
+  ".env",
+  ".envrc",
+  ".npmrc",
+  ".netrc",
+  "_netrc",
+  ".pypirc",
+  ".pgpass",
+  ".my.cnf",
+  ".htpasswd",
+  ".git-credentials",
+  "id_rsa",
+  "id_dsa",
+  "id_ecdsa",
+  "id_ed25519",
+  "id_ecdsa_sk",
+  "id_ed25519_sk",
+]);
+
+const SAFE_ENV_TEMPLATE_RE =
+  /^\.env(?:rc)?(?:\.[^.]+)*\.(?:example|sample|template|schema|dist|defaults)$/;
+
+const SENSITIVE_EXT_RE = /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|ovpn)$/;
+
+// Negative-only ripgrep globs for high-signal credential paths and directories
+// so `rg` skips traversing them. Never include `!.env.*` here because safe
+// template files like `.env.example` must remain visible; the full
+// `isSensitivePath` check runs on every emitted path in `handleLine`.
+const SENSITIVE_RG_GLOBS: readonly string[] = [
+  "!.env",
+  "!.envrc",
+  "!.env.local",
+  "!.npmrc",
+  "!.netrc",
+  "!.ssh",
+  "!.ssh/**",
+  "!.gnupg",
+  "!.gnupg/**",
+  "!*.pem",
+  "!*.key",
+  "!**/.aws/credentials",
+  "!**/.kube/config",
+].flatMap((glob) => ["--glob", glob]);
+
+function containsSegmentSequence(
+  segments: readonly string[],
+  needle: readonly string[],
+): boolean {
+  if (needle.length === 0 || segments.length < needle.length) return false;
+  outer: for (let i = 0; i <= segments.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (segments[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Return true if `relPath` points to a credential, private key, secret config,
+ * or `.git` metadata path that agentic review tools must never read or expose.
+ * Safe template files such as `.env.example`, `.env.sample`, and `.env.template`
+ * remain allowed.
+ */
+export function isSensitivePath(relPath: string): boolean {
+  const normalized = relPath
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+|\/+$/g, "");
+  if (!normalized || normalized === ".") return false;
+  const segments = normalized
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => segment.toLowerCase());
+  if (segments.length === 0) return false;
+
+  for (const segment of segments) {
+    if (SENSITIVE_DIR_SEGMENTS.has(segment)) {
+      return true;
+    }
+  }
+  for (const subpath of SENSITIVE_SUBPATH_SEGMENTS) {
+    if (containsSegmentSequence(segments, subpath)) {
+      return true;
+    }
+  }
+
+  const last = segments[segments.length - 1];
+  if (!last) return false;
+  if (SENSITIVE_BASENAMES.has(last)) return true;
+  if (
+    (last.startsWith(".env.") || last.startsWith(".envrc.")) &&
+    !SAFE_ENV_TEMPLATE_RE.test(last)
+  ) {
+    return true;
+  }
+  return SENSITIVE_EXT_RE.test(last);
+}
+
 function buildSkipDirRgGlobs(searchRootRel: string): readonly string[] {
   if (!searchRootRel || searchRootRel === ".") {
     return SKIP_DIR_RG_GLOBS;
@@ -976,6 +1086,178 @@ async function readGitignoreRulesForDir(
   }
 }
 
+type GitWorktreeInfo = {
+  readonly realGitRoot: string;
+  readonly excludeFile: string | undefined;
+};
+
+type GitignoreCheckOptions = {
+  readonly checkTracked?: boolean;
+  readonly dirRuleCache?: Map<string, readonly GitignoreRule[]>;
+  readonly excludeRules?: readonly GitignoreRule[];
+};
+
+function readGitignoreRulesForDirSync(
+  dir: string,
+  baseRelDir: string,
+  cache?: Map<string, readonly GitignoreRule[]>,
+): readonly GitignoreRule[] {
+  const cacheKey = `${dir}\0${baseRelDir}`;
+  const cached = cache?.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let rules: readonly GitignoreRule[] = [];
+  try {
+    const content = readFileSync(join(dir, ".gitignore"), "utf8");
+    rules = parseGitignoreContent(content, baseRelDir);
+  } catch {
+    rules = [];
+  }
+  cache?.set(cacheKey, rules);
+  return rules;
+}
+
+function readGitExcludeRulesSync(
+  gitInfo: GitWorktreeInfo | undefined,
+): readonly GitignoreRule[] {
+  if (!gitInfo?.excludeFile) return [];
+  try {
+    const content = readFileSync(gitInfo.excludeFile, "utf8");
+    return parseGitignoreContent(content, "");
+  } catch {
+    return [];
+  }
+}
+
+function isPathExcludedByRules(
+  relPath: string,
+  isDir: boolean,
+  rules: readonly GitignoreRule[],
+): boolean {
+  if (rules.length === 0 || !relPath || relPath === ".") return false;
+  const parts = relPath.split("/").filter(Boolean);
+  let cur = "";
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    cur = cur ? `${cur}/${part}` : part;
+    const partIsDir = i < parts.length - 1 ? true : isDir;
+    if (isGitignored(cur, partIsDir, rules)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTrackedInGitSync(
+  realGitRoot: string,
+  relFromGitRoot: string,
+  isDir: boolean,
+): boolean {
+  if (!relFromGitRoot || relFromGitRoot === ".") return true;
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_CEILING_DIRECTORIES: dirname(realGitRoot),
+  };
+  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  const baseArgs = [
+    "-C",
+    realGitRoot,
+    "--literal-pathspecs",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "ls-files",
+  ];
+  if (isDir) {
+    const res = spawnSync("git", [...baseArgs, "--", relFromGitRoot], {
+      cwd: realGitRoot,
+      env,
+      encoding: "utf8",
+      timeout: 2_000,
+      maxBuffer: 64 * 1024,
+    });
+    return !res.error && res.status === 0 && res.stdout.trim().length > 0;
+  }
+  const res = spawnSync(
+    "git",
+    [...baseArgs, "--error-unmatch", "--", relFromGitRoot],
+    {
+      cwd: realGitRoot,
+      env,
+      stdio: "ignore",
+      timeout: 2_000,
+    },
+  );
+  return !res.error && res.status === 0;
+}
+
+function isPathGitignoredSync(
+  realBase: string,
+  resolvedPath: string,
+  isDir: boolean,
+  gitInfo: GitWorktreeInfo | undefined,
+  opts?: GitignoreCheckOptions,
+): boolean {
+  const relFromBase = toDisplayRelPath(realBase, resolvedPath);
+  if (!relFromBase || relFromBase === "." || relFromBase.startsWith("..")) {
+    return false;
+  }
+  const ruleRoot = gitInfo?.realGitRoot ?? realBase;
+  const relFromRoot = toDisplayRelPath(ruleRoot, resolvedPath);
+  if (!relFromRoot || relFromRoot === "." || relFromRoot.startsWith("..")) {
+    return false;
+  }
+
+  const parts = relFromRoot.split("/").filter(Boolean);
+  if (parts.length === 0) return false;
+
+  const excludeRules = opts?.excludeRules ?? readGitExcludeRulesSync(gitInfo);
+  const rules: GitignoreRule[] = [
+    ...excludeRules,
+    ...readGitignoreRulesForDirSync(ruleRoot, "", opts?.dirRuleCache),
+  ];
+
+  let curRel = "";
+  let matchedIgnore = false;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    curRel = curRel ? `${curRel}/${part}` : part;
+    const partIsDir = i < parts.length - 1 ? true : isDir;
+    if (rules.length > 0 && isGitignored(curRel, partIsDir, rules)) {
+      matchedIgnore = true;
+      break;
+    }
+    if (i < parts.length - 1) {
+      const nested = readGitignoreRulesForDirSync(
+        join(ruleRoot, curRel),
+        curRel,
+        opts?.dirRuleCache,
+      );
+      if (nested.length > 0) {
+        rules.push(...nested);
+      }
+    }
+  }
+
+  if (!matchedIgnore) return false;
+  if (opts?.checkTracked && gitInfo) {
+    if (isTrackedInGitSync(gitInfo.realGitRoot, relFromRoot, isDir)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function collectAncestorGitignoreRules(
   realBase: string,
   realStartDir: string,
@@ -1133,9 +1415,12 @@ async function walkJailedFilesAsync(
   signal: AbortSignal | undefined,
   onFile: (absPath: string, relPath: string, st: Stats) => boolean,
   globMatcher?: (relPath: string) => boolean,
+  gitInfo?: GitWorktreeInfo,
 ): Promise<void> {
   const visitedDirs = new Set<string>();
   const emittedFiles = new Set<string>();
+  const dirRuleCache = new Map<string, readonly GitignoreRule[]>();
+  const excludeRules = readGitExcludeRulesSync(gitInfo);
   let realStart: string;
   try {
     realStart = await realpathAsync(startDir);
@@ -1145,6 +1430,12 @@ async function walkJailedFilesAsync(
   if (!containsPath(realBase, realStart)) return;
 
   const initialRules = await collectAncestorGitignoreRules(realBase, realStart);
+
+  const isExcludedByRepo = (fullPath: string, isDir: boolean): boolean => {
+    if (!gitInfo || excludeRules.length === 0) return false;
+    const relFromGitRoot = toDisplayRelPath(gitInfo.realGitRoot, fullPath);
+    return isPathExcludedByRules(relFromGitRoot, isDir, excludeRules);
+  };
 
   const visit = async (
     realDir: string,
@@ -1181,18 +1472,22 @@ async function walkJailedFilesAsync(
 
       if (entry.isDirectory()) {
         const rel = toDisplayRelPath(realBase, fullPath);
+        if (isSensitivePath(rel)) continue;
         if (rules.length > 0 && isGitignored(rel, true, rules)) {
           continue;
         }
+        if (isExcludedByRepo(fullPath, true)) continue;
         if (!(await visit(fullPath, rules))) return false;
         continue;
       }
 
       if (entry.isFile()) {
         const rel = toDisplayRelPath(realBase, fullPath);
+        if (isSensitivePath(rel)) continue;
         if (rules.length > 0 && isGitignored(rel, false, rules)) {
           continue;
         }
+        if (isExcludedByRepo(fullPath, false)) continue;
         if (globMatcher && !globMatcher(rel)) continue;
         if (emittedFiles.has(fullPath)) continue;
         let st: Stats;
@@ -1217,13 +1512,30 @@ async function walkJailedFilesAsync(
           continue;
         }
         const rel = toDisplayRelPath(realBase, realEntry);
+        if (isSensitivePath(rel)) continue;
         if (st.isDirectory()) {
           if (rules.length > 0 && isGitignored(rel, true, rules)) {
+            continue;
+          }
+          if (
+            isPathGitignoredSync(realBase, realEntry, true, gitInfo, {
+              dirRuleCache,
+              excludeRules,
+            })
+          ) {
             continue;
           }
           if (!(await visit(realEntry, rules))) return false;
         } else if (st.isFile()) {
           if (rules.length > 0 && isGitignored(rel, false, rules)) {
+            continue;
+          }
+          if (
+            isPathGitignoredSync(realBase, realEntry, false, gitInfo, {
+              dirRuleCache,
+              excludeRules,
+            })
+          ) {
             continue;
           }
           if (globMatcher && !globMatcher(rel)) continue;
@@ -1251,6 +1563,7 @@ async function collectInJailSymlinkFilesAsync(
   signal: AbortSignal | undefined,
   onFile: (relPath: string, absPath: string) => boolean,
   deadlineMs?: number | (() => number | undefined),
+  gitInfo?: GitWorktreeInfo,
 ): Promise<boolean> {
   let timedOut = false;
   const isExpired = (): boolean => {
@@ -1266,6 +1579,8 @@ async function collectInJailSymlinkFilesAsync(
 
   const visitedDirs = new Set<string>();
   const emittedFiles = new Set<string>();
+  const dirRuleCache = new Map<string, readonly GitignoreRule[]>();
+  const excludeRules = readGitExcludeRulesSync(gitInfo);
   let realStart: string;
   try {
     realStart = await realpathAsync(startDir);
@@ -1276,6 +1591,12 @@ async function collectInJailSymlinkFilesAsync(
   if (isExpired()) return true;
 
   const initialRules = await collectAncestorGitignoreRules(realBase, realStart);
+
+  const isExcludedByRepo = (fullPath: string, isDir: boolean): boolean => {
+    if (!gitInfo || excludeRules.length === 0) return false;
+    const relFromGitRoot = toDisplayRelPath(gitInfo.realGitRoot, fullPath);
+    return isPathExcludedByRules(relFromGitRoot, isDir, excludeRules);
+  };
 
   const visit = async (
     realDir: string,
@@ -1313,9 +1634,11 @@ async function collectInJailSymlinkFilesAsync(
 
       if (entry.isDirectory()) {
         const rel = toDisplayRelPath(realBase, fullPath);
+        if (isSensitivePath(rel)) continue;
         if (rules.length > 0 && isGitignored(rel, true, rules)) {
           continue;
         }
+        if (isExcludedByRepo(fullPath, true)) continue;
         if (!(await visit(fullPath, rules, insideSymlinkDir))) return false;
         continue;
       }
@@ -1323,9 +1646,11 @@ async function collectInJailSymlinkFilesAsync(
       if (entry.isFile()) {
         if (!insideSymlinkDir) continue;
         const rel = toDisplayRelPath(realBase, fullPath);
+        if (isSensitivePath(rel)) continue;
         if (rules.length > 0 && isGitignored(rel, false, rules)) {
           continue;
         }
+        if (isExcludedByRepo(fullPath, false)) continue;
         if (emittedFiles.has(fullPath)) continue;
         emittedFiles.add(fullPath);
         if (!onFile(rel, fullPath)) return false;
@@ -1345,13 +1670,30 @@ async function collectInJailSymlinkFilesAsync(
           continue;
         }
         const rel = toDisplayRelPath(realBase, realEntry);
+        if (isSensitivePath(rel)) continue;
         if (st.isDirectory()) {
           if (rules.length > 0 && isGitignored(rel, true, rules)) {
+            continue;
+          }
+          if (
+            isPathGitignoredSync(realBase, realEntry, true, gitInfo, {
+              dirRuleCache,
+              excludeRules,
+            })
+          ) {
             continue;
           }
           if (!(await visit(realEntry, rules, true))) return false;
         } else if (st.isFile()) {
           if (rules.length > 0 && isGitignored(rel, false, rules)) {
+            continue;
+          }
+          if (
+            isPathGitignoredSync(realBase, realEntry, false, gitInfo, {
+              dirRuleCache,
+              excludeRules,
+            })
+          ) {
             continue;
           }
           if (emittedFiles.has(realEntry)) continue;
@@ -1447,6 +1789,8 @@ async function runRgGrep(opts: {
   readonly reportedTimeoutMs?: number;
   readonly signal: AbortSignal | undefined;
   readonly ancestorIgnoreArgs?: readonly string[];
+  readonly gitWorktreeInfo?: GitWorktreeInfo;
+  readonly repoExcludeRules?: readonly GitignoreRule[];
 }): Promise<RgGrepOutcome> {
   if (opts.signal?.aborted) {
     throw new Error("grep_files aborted");
@@ -1505,7 +1849,7 @@ async function runRgGrep(opts: {
         String(opts.maxFileBytes),
         opts.caseSensitive ? "--case-sensitive" : "--ignore-case",
         ...(!opts.external && !opts.files
-          ? buildSkipDirRgGlobs(searchRootRel)
+          ? [...buildSkipDirRgGlobs(searchRootRel), ...SENSITIVE_RG_GLOBS]
           : []),
         "--regexp",
         opts.pattern,
@@ -1607,6 +1951,26 @@ async function runRgGrep(opts: {
           const absCandidate = resolve(opts.realBase, rawPath);
           if (!containsPath(opts.realBase, absCandidate)) return;
           relPath = toDisplayRelPath(opts.realBase, absCandidate);
+          if (isSensitivePath(relPath)) return;
+          if (
+            opts.gitWorktreeInfo &&
+            opts.repoExcludeRules &&
+            opts.repoExcludeRules.length > 0
+          ) {
+            const relFromGitRoot = toDisplayRelPath(
+              opts.gitWorktreeInfo.realGitRoot,
+              absCandidate,
+            );
+            if (
+              isPathExcludedByRules(
+                relFromGitRoot,
+                false,
+                opts.repoExcludeRules,
+              )
+            ) {
+              return;
+            }
+          }
           matchedKey = absCandidate;
           if (!opts.files) {
             const relFromRoot = toDisplayRelPath(realSearchRoot, absCandidate);
@@ -1701,6 +2065,9 @@ async function runRgFind(opts: {
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
   readonly ancestorIgnoreArgs?: readonly string[];
+  readonly gitWorktreeInfo?: GitWorktreeInfo;
+  readonly repoExcludeRules?: readonly GitignoreRule[];
+  readonly skipGitignoreFilter?: boolean;
 }): Promise<RgFindOutcome> {
   if (opts.signal?.aborted) {
     throw new Error("find_files aborted");
@@ -1732,6 +2099,10 @@ async function runRgFind(opts: {
       const normalizedGlob = opts.glob
         ? normalizeGlobPattern(opts.glob)
         : undefined;
+      const passedPositiveGlob = Boolean(
+        normalizedGlob && canPassGlobToRg(normalizedGlob),
+      );
+      const dirRuleCache = new Map<string, readonly GitignoreRule[]>();
       const args = [
         "--files",
         "--hidden",
@@ -1744,7 +2115,8 @@ async function runRgFind(opts: {
         "--no-ignore-parent",
         ...ancestorIgnoreArgs,
         ...buildSkipDirRgGlobs(relRoot),
-        ...(normalizedGlob && canPassGlobToRg(normalizedGlob)
+        ...(!opts.skipGitignoreFilter ? SENSITIVE_RG_GLOBS : []),
+        ...(passedPositiveGlob && normalizedGlob
           ? ["--glob", normalizedGlob]
           : []),
         "--",
@@ -1811,6 +2183,43 @@ async function runRgFind(opts: {
           /\\/g,
           "/",
         );
+        if (isSensitivePath(relPath)) return;
+        if (!opts.skipGitignoreFilter) {
+          if (passedPositiveGlob) {
+            if (
+              isPathGitignoredSync(
+                opts.realBase,
+                absCandidate,
+                false,
+                opts.gitWorktreeInfo,
+                {
+                  dirRuleCache,
+                  excludeRules: opts.repoExcludeRules,
+                },
+              )
+            ) {
+              return;
+            }
+          } else if (
+            opts.gitWorktreeInfo &&
+            opts.repoExcludeRules &&
+            opts.repoExcludeRules.length > 0
+          ) {
+            const relFromGitRoot = toDisplayRelPath(
+              opts.gitWorktreeInfo.realGitRoot,
+              absCandidate,
+            );
+            if (
+              isPathExcludedByRules(
+                relFromGitRoot,
+                false,
+                opts.repoExcludeRules,
+              )
+            ) {
+              return;
+            }
+          }
+        }
         if (opts.globMatcher && !opts.globMatcher(relPath)) return;
         const entryBytes = Buffer.byteLength(relPath, "utf8") + 1;
         if (
@@ -1898,6 +2307,7 @@ async function hasPosixGitignoreInSubtree(opts: {
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
     ancestorIgnoreArgs: opts.ancestorIgnoreArgs,
+    skipGitignoreFilter: true,
   });
   if (scan.kind !== "ok") {
     return { hasPosix: true, cacheable: false };
@@ -1975,6 +2385,17 @@ function validateGitPositionalArg(
   ) {
     throw new Error(`Disallowed path-like git argument "${arg}"`);
   }
+  const colonIdx = arg.indexOf(":");
+  if (colonIdx >= 0) {
+    const revPath = /^:[0-3]:/.test(arg)
+      ? arg.slice(3)
+      : arg.slice(colonIdx + 1);
+    if (revPath && isSensitivePath(revPath)) {
+      throw new Error(`Refusing to inspect sensitive path "${arg}"`);
+    }
+  } else if (isSensitivePath(arg)) {
+    throw new Error(`Refusing to inspect sensitive path "${arg}"`);
+  }
   // If a positional token resolves to a filesystem entry in workdir (including
   // a symlink), ensure it stays strictly inside the workdir jail.
   const candidate = resolve(realBase, arg);
@@ -1986,7 +2407,11 @@ function validateGitPositionalArg(
     exists = false;
   }
   if (exists) {
-    resolveJailedPath(realBase, arg);
+    const resolved = resolveJailedPath(realBase, arg);
+    const rel = toDisplayRelPath(realBase, resolved);
+    if (isSensitivePath(rel)) {
+      throw new Error(`Refusing to inspect sensitive path "${arg}"`);
+    }
   }
 }
 
@@ -2471,12 +2896,18 @@ function runGitInspect(
   const combinedPaths = [...trailingPaths, ...rawPaths];
   const jailedRelPaths: string[] = [];
   for (const p of combinedPaths) {
-    resolveJailedPath(realBase, p);
+    const resolved = resolveJailedPath(realBase, p);
     const lexicalAbs = resolve(realBase, p);
     if (!containsPath(realBase, lexicalAbs)) {
       return Promise.reject(new Error(`Path "${p}" escapes workdir`));
     }
     const rel = relative(realBase, lexicalAbs).replace(/\\/g, "/");
+    const realRel = toDisplayRelPath(realBase, resolved);
+    if (isSensitivePath(rel) || isSensitivePath(realRel)) {
+      return Promise.reject(
+        new Error(`Refusing to inspect sensitive path "${p}"`),
+      );
+    }
     jailedRelPaths.push(rel || ".");
   }
 
@@ -3105,12 +3536,80 @@ type ReadSliceResult = {
  * - read-only agentic (`readOnly: true`): read_file, read_files, grep_files, find_files, git_inspect
  * - writable agentic (`readOnly: false`): read-only tools plus write_file and edit_file
  */
+function resolveGitExcludeFile(realGitRoot: string): string | undefined {
+  const dotGit = join(realGitRoot, ".git");
+  try {
+    const st = statSync(dotGit);
+    if (st.isDirectory()) {
+      const candidate = join(dotGit, "info", "exclude");
+      return existsSync(candidate) ? candidate : undefined;
+    }
+    if (st.isFile()) {
+      const text = readFileSync(dotGit, "utf8");
+      const match = /^gitdir:\s*(.+)$/m.exec(text);
+      if (!match?.[1]) return undefined;
+      const gitDir = resolve(realGitRoot, match[1].trim());
+      const commonDirFile = join(gitDir, "commondir");
+      if (existsSync(commonDirFile)) {
+        const commonRel = readFileSync(commonDirFile, "utf8").trim();
+        if (commonRel) {
+          const commonCandidate = join(
+            resolve(gitDir, commonRel),
+            "info",
+            "exclude",
+          );
+          if (existsSync(commonCandidate)) return commonCandidate;
+        }
+      }
+      const directCandidate = join(gitDir, "info", "exclude");
+      return existsSync(directCandidate) ? directCandidate : undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function resolveGitWorktreeInfo(
+  realBase: string,
+  workdirRepoPrefix: string | undefined,
+): GitWorktreeInfo | undefined {
+  if (inspectGitMarker(join(realBase, ".git")) === "valid") {
+    return {
+      realGitRoot: realBase,
+      excludeFile: resolveGitExcludeFile(realBase),
+    };
+  }
+  if (!workdirRepoPrefix) {
+    return undefined;
+  }
+  const depth = workdirRepoPrefix.split("/").filter(Boolean).length;
+  let dir = realBase;
+  for (let i = 0; i < depth; i++) {
+    dir = dirname(dir);
+  }
+  if (inspectGitMarker(join(dir, ".git")) !== "valid") {
+    return undefined;
+  }
+  try {
+    const realGitRoot = realpathSync(dir);
+    if (!containsPath(realGitRoot, realBase)) return undefined;
+    return {
+      realGitRoot,
+      excludeFile: resolveGitExcludeFile(realGitRoot),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   if (!opts.agentic) return [];
 
   const base = resolve(opts.workdir);
   const realBase = existsSync(base) ? realpathSync(base) : base;
   const workdirRepoPrefix = computeWorkdirRepoPrefix(realBase);
+  const gitWorktreeInfo = resolveGitWorktreeInfo(realBase, workdirRepoPrefix);
   const secrets = opts.secrets ?? [];
   const allowedReadSet = canonicalizeAllowedReadFiles(opts.allowedReadPaths);
   const metrics = opts.metrics;
@@ -3433,6 +3932,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               return true;
             },
             () => deadlineState.maxDeadlineMs,
+            gitWorktreeInfo,
           );
           const complete =
             !walkTimedOut && !capExceeded && !controller.signal.aborted;
@@ -3558,12 +4058,26 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           workdirRepoPrefix,
           allowedReadSet,
         );
+      if (!external) {
+        const relPath = toDisplayRelPath(realBase, resolved);
+        if (isSensitivePath(relPath)) {
+          return fail(`Refusing to read sensitive path: ${path}`);
+        }
+      }
       if (!existsSync(resolved)) {
         return fail(`File not found: ${path}`);
       }
       const st = statSync(resolved);
       if (!st.isFile()) {
         return fail(`Not a regular file: ${path}`);
+      }
+      if (
+        !external &&
+        isPathGitignoredSync(realBase, resolved, false, gitWorktreeInfo, {
+          checkTracked: true,
+        })
+      ) {
+        return fail(`Refusing to read gitignored file: ${path}`);
       }
       const maxFileBytes = external
         ? MAX_ALLOWED_EXTERNAL_GREP_BYTES
@@ -3822,6 +4336,19 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         if (repoPrefixStripped && metrics) {
           metrics.repoPrefixFallbacks += 1;
         }
+        const rootRel = external ? "" : toDisplayRelPath(realBase, searchRoot);
+        if (
+          !external &&
+          rootRel &&
+          rootRel !== "." &&
+          isSensitivePath(rootRel)
+        ) {
+          return textResult(
+            `Refusing to search sensitive path: ${params.path ?? "."}`,
+            secrets,
+            true,
+          );
+        }
         if (!existsSync(searchRoot)) {
           return textResult(
             `Search path not found: ${params.path ?? "."}`,
@@ -3863,6 +4390,27 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         let candidateFilesCount = 0;
 
         const rootStat = await statAsync(searchRoot);
+        if (
+          !external &&
+          rootRel &&
+          rootRel !== "." &&
+          isPathGitignoredSync(
+            realBase,
+            searchRoot,
+            rootStat.isDirectory(),
+            gitWorktreeInfo,
+            { checkTracked: true },
+          )
+        ) {
+          return textResult(
+            `Refusing to search gitignored path: ${params.path ?? "."}`,
+            secrets,
+            true,
+          );
+        }
+        const repoExcludeRules = external
+          ? []
+          : readGitExcludeRulesSync(gitWorktreeInfo);
         if (rootStat.isFile()) {
           const rel = external
             ? basename(searchRoot)
@@ -3960,6 +4508,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                     reportedTimeoutMs: grepTimeoutMs,
                     signal,
                     ancestorIgnoreArgs: ancestorIgnore.args,
+                    gitWorktreeInfo,
+                    repoExcludeRules,
                   });
                   if (rgOutcome.kind === "fallback") {
                     rgReturnedFallback = true;
@@ -4017,6 +4567,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                       }[] = [];
                       if (!symlinkPassTimedOut) {
                         const seenRealTargets = new Set<string>();
+                        const symlinkRuleCache = new Map<
+                          string,
+                          readonly GitignoreRule[]
+                        >();
                         for (const target of rawSymlinkTargets) {
                           if (signal?.aborted) {
                             throw new Error("grep_files aborted");
@@ -4046,6 +4600,21 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                             realBase,
                             realTarget,
                           );
+                          if (isSensitivePath(displayRelPath)) continue;
+                          if (
+                            isPathGitignoredSync(
+                              realBase,
+                              realTarget,
+                              false,
+                              gitWorktreeInfo,
+                              {
+                                dirRuleCache: symlinkRuleCache,
+                                excludeRules: repoExcludeRules,
+                              },
+                            )
+                          ) {
+                            continue;
+                          }
                           if (globMatcher && !globMatcher(displayRelPath)) {
                             continue;
                           }
@@ -4249,6 +4818,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               signal,
               collectCandidate,
               globMatcher,
+              gitWorktreeInfo,
             );
             candidateFilesCount = candidateFiles.length;
 
@@ -4408,6 +4978,14 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         if (repoPrefixStripped && metrics) {
           metrics.repoPrefixFallbacks += 1;
         }
+        const rootRel = toDisplayRelPath(realBase, searchRoot);
+        if (rootRel && rootRel !== "." && isSensitivePath(rootRel)) {
+          return textResult(
+            `Refusing to list sensitive path: ${params.path ?? "."}`,
+            secrets,
+            true,
+          );
+        }
         if (!existsSync(searchRoot)) {
           return textResult(
             `Search path not found: ${params.path ?? "."}`,
@@ -4427,6 +5005,24 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           ? compileGlobMatcher(params.pattern)
           : undefined;
         const rootStat = await statAsync(searchRoot);
+        if (
+          rootRel &&
+          rootRel !== "." &&
+          isPathGitignoredSync(
+            realBase,
+            searchRoot,
+            rootStat.isDirectory(),
+            gitWorktreeInfo,
+            { checkTracked: true },
+          )
+        ) {
+          return textResult(
+            `Refusing to list gitignored path: ${params.path ?? "."}`,
+            secrets,
+            true,
+          );
+        }
+        const repoExcludeRules = readGitExcludeRulesSync(gitWorktreeInfo);
         if (rootStat.isFile()) {
           const rel = relative(realBase, searchRoot).replace(/\\/g, "/");
           if (!globMatcher || globMatcher(rel)) {
@@ -4472,6 +5068,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                   timeoutMs: Math.max(1, timeoutMs - elapsedBeforeFind),
                   signal,
                   ancestorIgnoreArgs: ancestorIgnore.args,
+                  gitWorktreeInfo,
+                  repoExcludeRules,
                 });
                 if (rgOutcome.kind === "ok") {
                   found.push(...rgOutcome.found);
@@ -4482,6 +5080,10 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                     const seen = new Set(found);
                     const deadlineMs = startedAt + timeoutMs;
                     const symCacheKey = scanCacheKey(realSearchRoot);
+                    const symlinkRuleCache = new Map<
+                      string,
+                      readonly GitignoreRule[]
+                    >();
                     const cachedSymlinks = retainCrossCallScanCache
                       ? symlinkCache.get(symCacheKey)
                       : undefined;
@@ -4507,6 +5109,21 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           realBase,
                           realTarget,
                         );
+                        if (isSensitivePath(displayRelPath)) continue;
+                        if (
+                          isPathGitignoredSync(
+                            realBase,
+                            realTarget,
+                            false,
+                            gitWorktreeInfo,
+                            {
+                              dirRuleCache: symlinkRuleCache,
+                              excludeRules: repoExcludeRules,
+                            },
+                          )
+                        ) {
+                          continue;
+                        }
                         if (seen.has(displayRelPath)) continue;
                         if (globMatcher && !globMatcher(displayRelPath)) {
                           continue;
@@ -4561,6 +5178,21 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           realBase,
                           realTarget,
                         );
+                        if (isSensitivePath(displayRelPath)) continue;
+                        if (
+                          isPathGitignoredSync(
+                            realBase,
+                            realTarget,
+                            false,
+                            gitWorktreeInfo,
+                            {
+                              dirRuleCache: symlinkRuleCache,
+                              excludeRules: repoExcludeRules,
+                            },
+                          )
+                        ) {
+                          continue;
+                        }
                         if (seen.has(displayRelPath)) continue;
                         if (globMatcher && !globMatcher(displayRelPath)) {
                           continue;
@@ -4624,6 +5256,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                             return true;
                           },
                           deadlineMs,
+                          gitWorktreeInfo,
                         );
                       } finally {
                         coldSymlinkControllers.delete(mutationController);
@@ -4685,6 +5318,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                 return true;
               },
               globMatcher,
+              gitWorktreeInfo,
             );
           }
         }
@@ -4785,6 +5419,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       try {
         const resolved = resolveJailedPath(realBase, params.path);
         assertNotGitDir(realBase, resolved, params.path);
+        if (isSensitivePath(toDisplayRelPath(realBase, resolved))) {
+          throw new Error(`Refusing to modify sensitive path "${params.path}"`);
+        }
         try {
           mkdirSync(dirname(resolved), { recursive: true });
           writeFileSync(resolved, params.content, "utf8");
@@ -4815,6 +5452,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       try {
         const resolved = resolveJailedPath(realBase, params.path);
         assertNotGitDir(realBase, resolved, params.path);
+        if (isSensitivePath(toDisplayRelPath(realBase, resolved))) {
+          throw new Error(`Refusing to modify sensitive path "${params.path}"`);
+        }
         if (!existsSync(resolved)) {
           return textResult(`File not found: ${params.path}`, secrets, true);
         }

@@ -20,6 +20,7 @@ import {
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
   createPiTools,
+  isSensitivePath,
   type CreatePiToolsOptions,
   type PiToolMetrics,
 } from "../src/pi-tools";
@@ -2240,5 +2241,375 @@ describe("grep_files native directory-mode rg", () => {
     // the cold walk and marked the result truncated (never hanging or erroring).
     const out = textOf(findRes);
     expect(out).toMatch(/No files found/);
+  });
+});
+
+describe("sensitive-path and gitignore hardening", () => {
+  it("classifies credential/key/.git paths as sensitive while allowing safe env templates and source files", () => {
+    for (const blocked of [
+      ".env",
+      "apps/web/.env",
+      ".env.local",
+      ".env.production",
+      ".env.example.local",
+      ".envrc",
+      ".ENV",
+      "certs/server.pem",
+      "tls/private.key",
+      "keystore/app.p12",
+      "keystore/app.pfx",
+      ".npmrc",
+      "packages/app/.npmrc",
+      ".netrc",
+      ".pypirc",
+      ".git/config",
+      "sub/.git/HEAD",
+      ".ssh/id_rsa",
+      "keys/id_ed25519",
+      ".aws/credentials",
+      ".aws/config",
+      ".kube/config",
+      ".docker/config.json",
+      ".config/gh/hosts.yml",
+      ".config/gcloud/credentials.db",
+    ]) {
+      expect(isSensitivePath(blocked), `expected blocked: ${blocked}`).toBe(
+        true,
+      );
+    }
+
+    for (const allowed of [
+      ".env.example",
+      "apps/web/.env.sample",
+      ".env.template",
+      ".env.local.example",
+      ".gitignore",
+      "src/app.ts",
+      "src/env.ts",
+      "src/key-manager.ts",
+    ]) {
+      expect(isSensitivePath(allowed), `expected allowed: ${allowed}`).toBe(
+        false,
+      );
+    }
+  });
+
+  it("blocks reading, searching, listing, and editing sensitive paths across rg and JS fallback while allowing .env.example and source files", async () => {
+    const workdir = makeTempDir("loupe-pi-sensitive-");
+    mkdirSync(join(workdir, "src"), { recursive: true });
+    mkdirSync(join(workdir, "certs"), { recursive: true });
+    mkdirSync(join(workdir, ".aws"), { recursive: true });
+    mkdirSync(join(workdir, ".ssh"), { recursive: true });
+
+    const needle = "SENSITIVE_HARDENING_MARKER";
+    writeFileSync(
+      join(workdir, "src", "app.ts"),
+      `export const ok = "${needle}";\n`,
+    );
+    writeFileSync(join(workdir, ".env.example"), `API_KEY=${needle}\n`);
+    writeFileSync(join(workdir, ".env"), `API_KEY=${needle}\n`);
+    writeFileSync(join(workdir, ".env.local"), `LOCAL_KEY=${needle}\n`);
+    writeFileSync(
+      join(workdir, ".npmrc"),
+      `//registry.npmjs.org/:_authToken=${needle}\n`,
+    );
+    writeFileSync(join(workdir, "certs", "server.pem"), `${needle}\n`);
+    writeFileSync(join(workdir, "certs", "private.key"), `${needle}\n`);
+    writeFileSync(
+      join(workdir, ".aws", "credentials"),
+      `aws_secret=${needle}\n`,
+    );
+    writeFileSync(join(workdir, ".ssh", "id_rsa"), `${needle}\n`);
+    symlinkSync(join(workdir, ".env"), join(workdir, "src", "env-link.txt"));
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(workdir, { readOnly: false, rgBinary });
+      const read = getTool(tools, "read_file");
+      const readBatch = getTool(tools, "read_files");
+      const grep = getTool(tools, "grep_files");
+      const find = getTool(tools, "find_files");
+      const write = getTool(tools, "write_file");
+      const edit = getTool(tools, "edit_file");
+
+      // Direct read_file refuses sensitive paths and symlinks to them.
+      for (const target of [
+        ".env",
+        ".env.local",
+        ".npmrc",
+        "certs/server.pem",
+        "certs/private.key",
+        ".aws/credentials",
+        ".ssh/id_rsa",
+        "src/env-link.txt",
+        ".env.does-not-exist",
+      ]) {
+        const res = await read.execute(`r-${label}-${target}`, {
+          path: target,
+        });
+        expect(res.isError, `${label} read_file(${target})`).toBe(true);
+        expect(textOf(res)).toMatch(/Refusing to read sensitive path/i);
+      }
+
+      // Safe files remain readable.
+      const okSource = await read.execute(`r-ok-${label}`, {
+        path: "src/app.ts",
+      });
+      expect(okSource.isError).toBeFalsy();
+      expect(textOf(okSource)).toContain(needle);
+
+      const okExample = await read.execute(`r-ex-${label}`, {
+        path: ".env.example",
+      });
+      expect(okExample.isError).toBeFalsy();
+      expect(textOf(okExample)).toContain(needle);
+
+      // read_files blocks sensitive slice while returning allowed sibling.
+      const batchRes = await readBatch.execute(`rb-${label}`, {
+        files: [{ path: ".env" }, { path: "src/app.ts" }],
+      });
+      expect(batchRes.isError).toBeFalsy();
+      const batchText = textOf(batchRes);
+      expect(batchText).toMatch(/Refusing to read sensitive path/i);
+      expect(batchText).toContain("src/app.ts");
+
+      // Direct grep_files and find_files on sensitive targets refuse.
+      const directGrep = await grep.execute(`dg-${label}`, {
+        path: ".env",
+        pattern: needle,
+      });
+      expect(directGrep.isError).toBe(true);
+      expect(textOf(directGrep)).toMatch(/Refusing to search sensitive path/i);
+
+      const directFind = await find.execute(`df-${label}`, {
+        path: "certs/server.pem",
+      });
+      expect(directFind.isError).toBe(true);
+      expect(textOf(directFind)).toMatch(/Refusing to list sensitive path/i);
+
+      // Whole-repo grep_files excludes all sensitive files and symlinks to them.
+      const repoGrep = await grep.execute(`rg-${label}`, { pattern: needle });
+      expect(repoGrep.isError).toBeFalsy();
+      const repoGrepText = textOf(repoGrep);
+      expect(repoGrepText).toContain("src/app.ts:1:");
+      expect(repoGrepText).toContain(".env.example:1:");
+      for (const hidden of [
+        ".env:",
+        ".env.local",
+        ".npmrc",
+        "server.pem",
+        "private.key",
+        ".aws/credentials",
+        ".ssh/id_rsa",
+        "env-link.txt",
+      ]) {
+        expect(repoGrepText, `${label} grep leaked ${hidden}`).not.toContain(
+          hidden,
+        );
+      }
+
+      // Whole-repo find_files (and explicit positive glob like "*.pem" / ".env*")
+      // excludes sensitive files while keeping .env.example and src/app.ts.
+      const repoFind = await find.execute(`rf-${label}`, {});
+      expect(repoFind.isError).toBeFalsy();
+      const listed = textOf(repoFind).split("\n");
+      expect(listed).toContain("src/app.ts");
+      expect(listed).toContain(".env.example");
+      expect(listed).not.toContain(".env");
+      expect(listed).not.toContain(".env.local");
+      expect(listed).not.toContain(".npmrc");
+      expect(listed).not.toContain("certs/server.pem");
+      expect(listed).not.toContain("certs/private.key");
+      expect(listed).not.toContain(".aws/credentials");
+      expect(listed).not.toContain(".ssh/id_rsa");
+
+      const pemFind = await find.execute(`rf-pem-${label}`, {
+        pattern: "**/*.pem",
+      });
+      expect(pemFind.isError).toBeFalsy();
+      expect(textOf(pemFind)).toBe("No files found.");
+
+      const envFind = await find.execute(`rf-env-${label}`, {
+        pattern: "**/.env*",
+      });
+      expect(envFind.isError).toBeFalsy();
+      expect(textOf(envFind).split("\n")).toEqual([".env.example"]);
+
+      // write_file / edit_file refuse sensitive paths too.
+      const writeEnv = await write.execute(`w-${label}`, {
+        path: ".env.local",
+        content: "X=1\n",
+      });
+      expect(writeEnv.isError).toBe(true);
+      expect(textOf(writeEnv)).toMatch(/Refusing to modify sensitive path/i);
+
+      const editNpmrc = await edit.execute(`e-${label}`, {
+        path: ".npmrc",
+        oldText: needle,
+        newText: "REPLACED",
+      });
+      expect(editNpmrc.isError).toBe(true);
+      expect(textOf(editNpmrc)).toMatch(/Refusing to modify sensitive path/i);
+    }
+  });
+
+  it("blocks gitignored files across read, grep, find, and git_inspect while allowing tracked files", async () => {
+    const repo = makeTempDir("loupe-pi-gitignore-hardening-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "ignored-dir"), { recursive: true });
+
+    const needle = "GITIGNORE_HARDENING_NEEDLE";
+    writeFileSync(
+      join(repo, ".gitignore"),
+      "ignored.log\nignored-dir/\n*.secret.txt\n",
+    );
+    writeFileSync(
+      join(repo, "src", "tracked.ts"),
+      `export const v = "${needle}";\n`,
+    );
+    writeFileSync(
+      join(repo, "tracked.secret.txt"),
+      `force-tracked ${needle}\n`,
+    );
+    writeFileSync(join(repo, "ignored.log"), `untracked ${needle}\n`);
+    writeFileSync(
+      join(repo, "ignored-dir", "notes.txt"),
+      `dir-ignored ${needle}\n`,
+    );
+    writeFileSync(
+      join(repo, "untracked.secret.txt"),
+      `untracked-secret ${needle}\n`,
+    );
+    writeFileSync(join(repo, ".env"), `SECRET=${needle}\n`);
+    symlinkSync(
+      join(repo, "ignored.log"),
+      join(repo, "src", "link-to-ignored.txt"),
+    );
+
+    expect(spawnSync("git", ["init", "-q"], { cwd: repo }).status).toBe(0);
+    spawnSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
+    });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    spawnSync("git", ["add", ".gitignore", "src/tracked.ts"], { cwd: repo });
+    spawnSync("git", ["add", "-f", "tracked.secret.txt"], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    // Also test .git/info/exclude.
+    writeFileSync(join(repo, ".git", "info", "exclude"), "local-only.txt\n");
+    writeFileSync(join(repo, "local-only.txt"), `excluded ${needle}\n`);
+
+    for (const [label, rgBinary] of [
+      ["default-rg", undefined],
+      ["js-fallback", null],
+    ] as const) {
+      const tools = toolsFor(repo, { rgBinary });
+      const read = getTool(tools, "read_file");
+      const grep = getTool(tools, "grep_files");
+      const find = getTool(tools, "find_files");
+      const gitTool = getTool(tools, "git_inspect");
+
+      // Direct read_file blocks gitignored, dir-ignored, excluded, and symlinks to ignored.
+      for (const target of [
+        "ignored.log",
+        "ignored-dir/notes.txt",
+        "untracked.secret.txt",
+        "local-only.txt",
+        "src/link-to-ignored.txt",
+      ]) {
+        const res = await read.execute(`gi-r-${label}-${target}`, {
+          path: target,
+        });
+        expect(res.isError, `${label} read_file(${target})`).toBe(true);
+        expect(textOf(res)).toMatch(/Refusing to read gitignored file/i);
+      }
+
+      // .git/config is blocked as sensitive.
+      const readGitConfig = await read.execute(`gi-git-${label}`, {
+        path: ".git/config",
+      });
+      expect(readGitConfig.isError).toBe(true);
+      expect(textOf(readGitConfig)).toMatch(/Refusing to read sensitive path/i);
+
+      // Normal tracked file and force-tracked file matching .gitignore remain readable.
+      const readTracked = await read.execute(`gi-ok-${label}`, {
+        path: "src/tracked.ts",
+      });
+      expect(readTracked.isError).toBeFalsy();
+
+      const readForceTracked = await read.execute(`gi-ft-${label}`, {
+        path: "tracked.secret.txt",
+      });
+      expect(readForceTracked.isError).toBeFalsy();
+      expect(textOf(readForceTracked)).toContain("force-tracked");
+
+      // Explicit target grep_files and find_files on gitignored files/dirs refuse.
+      const grepIgnoredFile = await grep.execute(`gi-gf-${label}`, {
+        path: "ignored.log",
+        pattern: needle,
+      });
+      expect(grepIgnoredFile.isError).toBe(true);
+      expect(textOf(grepIgnoredFile)).toMatch(/Refusing to search gitignored/i);
+
+      const grepIgnoredDir = await grep.execute(`gi-gd-${label}`, {
+        path: "ignored-dir",
+        pattern: needle,
+      });
+      expect(grepIgnoredDir.isError).toBe(true);
+      expect(textOf(grepIgnoredDir)).toMatch(/Refusing to search gitignored/i);
+
+      const findIgnoredDir = await find.execute(`gi-fd-${label}`, {
+        path: "ignored-dir",
+      });
+      expect(findIgnoredDir.isError).toBe(true);
+      expect(textOf(findIgnoredDir)).toMatch(/Refusing to list gitignored/i);
+
+      // Directory grep_files and find_files (including positive glob "*.log") omit ignored/excluded files.
+      const repoGrep = await grep.execute(`gi-all-g-${label}`, {
+        pattern: needle,
+      });
+      expect(repoGrep.isError).toBeFalsy();
+      const grepOut = textOf(repoGrep);
+      expect(grepOut).toContain("src/tracked.ts:1:");
+      for (const hidden of [
+        "ignored.log",
+        "ignored-dir/notes.txt",
+        "untracked.secret.txt",
+        "local-only.txt",
+        ".env",
+      ]) {
+        expect(grepOut, `${label} grep leaked ${hidden}`).not.toContain(hidden);
+      }
+
+      const findLogs = await find.execute(`gi-all-f-${label}`, {
+        pattern: "*.log",
+      });
+      expect(findLogs.isError).toBeFalsy();
+      expect(textOf(findLogs)).toBe("No files found.");
+
+      const findAll = await find.execute(`gi-all-f2-${label}`, {});
+      expect(findAll.isError).toBeFalsy();
+      const foundList = textOf(findAll).split("\n");
+      expect(foundList).toContain("src/tracked.ts");
+      expect(foundList).not.toContain("ignored.log");
+      expect(foundList).not.toContain("local-only.txt");
+      expect(foundList).not.toContain(".env");
+
+      // git_inspect refuses sensitive revision:path and path arguments.
+      const gitRevEnv = await gitTool.execute(`gi-git-rev-${label}`, {
+        subcommand: "show",
+        args: ["HEAD:.env"],
+      });
+      expect(gitRevEnv.isError).toBe(true);
+      expect(textOf(gitRevEnv)).toMatch(/Refusing to inspect sensitive path/i);
+
+      const gitPathEnv = await gitTool.execute(`gi-git-path-${label}`, {
+        subcommand: "log",
+        paths: [".env"],
+      });
+      expect(gitPathEnv.isError).toBe(true);
+      expect(textOf(gitPathEnv)).toMatch(/Refusing to inspect sensitive path/i);
+    }
   });
 });

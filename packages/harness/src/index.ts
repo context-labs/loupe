@@ -48,6 +48,7 @@ export {
   MAX_READ_FILES_BATCH_BYTES,
   clearGitNeutralizerCache,
   createPiTools,
+  isSensitivePath,
   resolveJailedPath,
   resolveReadablePath,
   type CreatePiToolsOptions,

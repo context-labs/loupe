@@ -104,4 +104,43 @@ describe("assertLocalCheckoutMatchesPr", () => {
       }),
     ).toThrow(/do not match context-labs\/loupe/);
   });
+
+  it("rejects non-git and missing directories in review mode and hints --no-agentic on HEAD mismatch", () => {
+    const nonGitDir = mkdtempSync(join(tmpdir(), "loupe-review-nongit-"));
+    tempDirs.push(nonGitDir);
+    expect(() =>
+      assertLocalCheckoutMatchesPr({
+        workdir: nonGitDir,
+        owner: "context-labs",
+        repo: "loupe",
+        pullNumber: 91,
+        expectedHeadSha: "a".repeat(40),
+        action: "review",
+      }),
+    ).toThrow(/Refusing to review.*not a valid git checkout/);
+
+    expect(() =>
+      assertLocalCheckoutMatchesPr({
+        workdir: join(nonGitDir, "does-not-exist"),
+        owner: "context-labs",
+        repo: "loupe",
+        pullNumber: 91,
+        expectedHeadSha: "a".repeat(40),
+        action: "review",
+      }),
+    ).toThrow(/Refusing to review.*not a valid git checkout/);
+
+    const { dir } = makeTempRepo("git@github.com:context-labs/loupe.git");
+    expect(() =>
+      assertLocalCheckoutMatchesPr({
+        workdir: dir,
+        owner: "context-labs",
+        repo: "loupe",
+        pullNumber: 91,
+        expectedHeadSha: "0".repeat(40),
+        expectedHeadRef: "feat/check",
+        action: "review",
+      }),
+    ).toThrow(/loupe review.*--no-agentic/);
+  });
 });

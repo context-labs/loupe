@@ -43,6 +43,7 @@ import {
 } from "@loupe/core";
 import type { Harness } from "@loupe/harness";
 import { createRootLogger, shutdownLogger, type Logger } from "@loupe/logger";
+import type { Octokit } from "@octokit/rest";
 import { Command } from "commander";
 import { z } from "zod";
 
@@ -375,6 +376,101 @@ export function parseCliEnsemble(
     );
   }
   return models;
+}
+
+export type CliReviewCheckoutInput = {
+  readonly octokit: Pick<Octokit, "pulls">;
+  readonly owner: string;
+  readonly repo: string;
+  readonly pullNumber: number;
+  readonly workdir: string;
+  readonly anyAgentic: boolean;
+  readonly checkCheckout?: typeof assertLocalCheckoutMatchesPr;
+};
+
+/**
+ * Verify that `workdir` matches the target PR repo and head SHA before running
+ * an agentic `loupe review <pr>`. Diff-only (`--no-agentic`) reviews do not
+ * require a local checkout and force `checkoutValid: false` so core never reads
+ * local files from an unverified working directory.
+ */
+export async function resolveCliReviewCheckout(
+  input: CliReviewCheckoutInput,
+): Promise<{ readonly checkoutValid: boolean }> {
+  if (!input.anyAgentic) {
+    return { checkoutValid: false };
+  }
+  const { data: prData } = await input.octokit.pulls.get({
+    owner: input.owner,
+    repo: input.repo,
+    pull_number: input.pullNumber,
+  });
+  const check = input.checkCheckout ?? assertLocalCheckoutMatchesPr;
+  check({
+    workdir: input.workdir,
+    owner: input.owner,
+    repo: input.repo,
+    pullNumber: input.pullNumber,
+    expectedHeadSha: prData.head.sha,
+    expectedHeadRef: prData.head.ref,
+    action: "review",
+  });
+  return { checkoutValid: true };
+}
+
+export type CliReviewRunEntry = {
+  readonly label?: string;
+  readonly agentic: boolean;
+  readonly run: (checkoutValid: boolean) => Promise<ReviewResult>;
+};
+
+/**
+ * Gate CLI PR review execution behind {@link resolveCliReviewCheckout} so a
+ * mismatched or unrelated `--workdir` fails closed before any harness is
+ * resolved or invoked.
+ */
+export async function executeCliReview(input: {
+  readonly octokit: Pick<Octokit, "pulls">;
+  readonly owner: string;
+  readonly repo: string;
+  readonly pullNumber: number;
+  readonly workdir: string;
+  readonly entries: readonly CliReviewRunEntry[];
+  readonly checkCheckout?: typeof assertLocalCheckoutMatchesPr;
+  readonly onResult?: (result: ReviewResult, label?: string) => void;
+  readonly onError?: (err: unknown, label?: string) => void;
+}): Promise<{ readonly checkoutValid: boolean; readonly failed: number }> {
+  const anyAgentic = input.entries.some((entry) => entry.agentic);
+  const { checkoutValid } = await resolveCliReviewCheckout({
+    octokit: input.octokit,
+    owner: input.owner,
+    repo: input.repo,
+    pullNumber: input.pullNumber,
+    workdir: input.workdir,
+    anyAgentic,
+    checkCheckout: input.checkCheckout,
+  });
+
+  if (input.entries.length === 1 && !input.entries[0]?.label) {
+    const entry = input.entries[0];
+    if (entry) {
+      const result = await entry.run(checkoutValid);
+      input.onResult?.(result);
+    }
+    return { checkoutValid, failed: 0 };
+  }
+
+  let failed = 0;
+  for (const entry of input.entries) {
+    try {
+      const result = await entry.run(checkoutValid);
+      input.onResult?.(result, entry.label);
+    } catch (err) {
+      failed++;
+      input.onError?.(err, entry.label);
+    }
+  }
+  return { checkoutValid, failed };
 }
 
 export function resolveEvalConfigPath(
@@ -759,8 +855,11 @@ program
               .map((m) => m.trim())
               .filter(Boolean)
           : undefined;
+        const token = resolveToken(opts.token);
+        const octokit = makeOctokit(token, logger);
         const base = {
-          token: resolveToken(opts.token),
+          token,
+          octokit,
           owner,
           repo,
           pullNumber,
@@ -801,83 +900,112 @@ program
               throw new Error(`No reviewer named "${opts.reviewer}" in config`);
             }
           }
+          const resolvedReviewers = reviewers.map((r) => ({
+            reviewer: r,
+            reviewerOpts: resolveCliReviewerOptions({
+              reviewer: r,
+              settings,
+              cli: {
+                harness: opts.harness,
+                model: opts.model,
+                reasoning: opts.reasoning,
+                profile: opts.profile,
+                dir: opts.dir,
+                maxTurns: opts.maxTurns,
+                maxComments: opts.maxComments,
+                priorComments: opts.priorComments,
+                verify: opts.verify,
+                verifyExplicit,
+                agentic: opts.agentic,
+                agenticExplicit,
+                promptCache: opts.promptCache,
+                promptCacheExplicit,
+                cacheRetention: opts.cacheRetention,
+                explicitEnsemble,
+                skills,
+              },
+              base: {
+                harnessName: base.harnessName,
+                model,
+                reasoning,
+                profile,
+                dirs,
+                maxTurns,
+                maxComments,
+                priorComments,
+                cacheRetention,
+                ensembleModels,
+              },
+            }),
+          }));
           logger.info("Running reviewers", {
             reviewers: reviewers.map((r) => r.name),
           });
           // Sequential: harnesses are heavy and may share rate limits. One
           // failed reviewer does not stop the others; the exit code reports it.
-          let failed = 0;
-          for (const r of reviewers) {
-            try {
-              const reviewerOpts = resolveCliReviewerOptions({
-                reviewer: r,
-                settings,
-                cli: {
-                  harness: opts.harness,
-                  model: opts.model,
-                  reasoning: opts.reasoning,
-                  profile: opts.profile,
-                  dir: opts.dir,
-                  maxTurns: opts.maxTurns,
-                  maxComments: opts.maxComments,
-                  priorComments: opts.priorComments,
-                  verify: opts.verify,
-                  verifyExplicit,
-                  agentic: opts.agentic,
-                  agenticExplicit,
-                  promptCache: opts.promptCache,
-                  promptCacheExplicit,
-                  cacheRetention: opts.cacheRetention,
-                  explicitEnsemble,
-                  skills,
-                },
-                base: {
-                  harnessName: base.harnessName,
-                  model,
-                  reasoning,
-                  profile,
-                  dirs,
-                  maxTurns,
-                  maxComments,
-                  priorComments,
-                  cacheRetention,
-                  ensembleModels,
-                },
-              });
-              const result = await reviewPullRequest({
-                ...base,
-                ...reviewerOpts,
-                logger,
-              });
-              logger.info(`[${r.name}] ${formatResult(result)}`);
+          const { failed } = await executeCliReview({
+            octokit,
+            owner,
+            repo,
+            pullNumber,
+            workdir: opts.workdir,
+            entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
+              label: r.name,
+              agentic: reviewerOpts.agentic,
+              run: (checkoutValid) =>
+                reviewPullRequest({
+                  ...base,
+                  ...reviewerOpts,
+                  checkoutValid,
+                  logger,
+                }),
+            })),
+            onResult: (result, label) => {
+              logger.info(`[${label}] ${formatResult(result)}`);
               if (opts.dryRun) console.log(renderReview(result));
-            } catch (err) {
-              failed++;
-              logger.error(`[${r.name}] review failed`, {
+            },
+            onError: (err, label) => {
+              logger.error(`[${label}] review failed`, {
                 error: err instanceof Error ? err.message : String(err),
               });
-            }
-          }
+            },
+          });
           if (failed > 0) process.exitCode = 1;
           return;
         }
 
-        const result = await reviewPullRequest({
-          ...base,
-          agentic: opts.agentic,
-          model,
-          reasoning,
-          profile,
-          guidance: opts.promptFile
-            ? readFileSync(opts.promptFile, "utf8")
-            : undefined,
-          precedentsText: settings.precedentsText,
-          hotspots: settings.hotspots,
-          incidentMemoryText: settings.incidentMemoryText,
-          logger,
+        await executeCliReview({
+          octokit,
+          owner,
+          repo,
+          pullNumber,
+          workdir: opts.workdir,
+          entries: [
+            {
+              agentic: opts.agentic,
+              run: (checkoutValid) =>
+                reviewPullRequest({
+                  ...base,
+                  checkoutValid,
+                  agentic: opts.agentic,
+                  model,
+                  reasoning,
+                  profile,
+                  guidance: opts.promptFile
+                    ? readFileSync(opts.promptFile, "utf8")
+                    : undefined,
+                  precedentsText: settings.precedentsText,
+                  hotspots: settings.hotspots,
+                  incidentMemoryText: settings.incidentMemoryText,
+                  logger,
+                }),
+            },
+          ],
+          onResult: (result) => {
+            logger.info(formatResult(result));
+            if (opts.dryRun) console.log(renderReview(result));
+          },
         });
-        logger.info(formatResult(result));
-        if (opts.dryRun) console.log(renderReview(result));
       } finally {
         await shutdownLogger();
       }

@@ -4861,4 +4861,83 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       seenCacheKeys.some((k) => k.endsWith("/pi/google/gemini-4-neon/low")),
     ).toBe(true);
   });
+
+  it("disables agentic mode and isolates harness workdir when checkoutValid is false", async () => {
+    const callerDir = mkdtempSync(join(tmpdir(), "loupe-untrusted-cwd-"));
+    try {
+      writeFileSync(
+        join(callerDir, "local-secret.txt"),
+        "SUPER_LOCAL_SECRET=1\n",
+      );
+      writeFileSync(join(callerDir, "a.ts"), "const unrelated = true;\n");
+
+      const api = fakeOctokit({
+        files: [
+          {
+            filename: "svc/a.ts",
+            patch:
+              "@@ -1,2 +1,3 @@\n const a1 = 1;\n+const a2 = 2;\n const a3 = 3;",
+          },
+        ],
+      });
+      const seenContexts: {
+        phase?: string;
+        agentic: boolean | undefined;
+        workdir: string;
+        hadCallerSecret: boolean;
+        existedDuringRun: boolean;
+      }[] = [];
+
+      const harness: Harness = {
+        name: "pi",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          seenContexts.push({
+            phase: ctx.phase,
+            agentic: ctx.agentic,
+            workdir: ctx.workdir,
+            hadCallerSecret: existsSync(join(ctx.workdir, "local-secret.txt")),
+            existedDuringRun: existsSync(ctx.workdir),
+          });
+          if (
+            ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ) {
+            return verifyAll(1);
+          }
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Diff-only finding",
+              body: "Observed from diff without reading caller workdir.",
+            },
+          ]);
+        },
+      };
+
+      const produced = await produceReview(
+        request(api, harness, callerDir, {
+          agentic: true,
+          checkoutValid: false,
+          verify: true,
+        }),
+      );
+
+      expect(produced.inline).toHaveLength(1);
+      expect(seenContexts.length).toBeGreaterThanOrEqual(2);
+      for (const ctx of seenContexts) {
+        expect(ctx.agentic).toBe(false);
+        expect(ctx.workdir).not.toBe(callerDir);
+        expect(ctx.workdir).not.toBe(process.cwd());
+        expect(ctx.existedDuringRun).toBe(true);
+        expect(ctx.hadCallerSecret).toBe(false);
+        // Temporary empty workdir must be cleaned up after produceReview returns.
+        expect(existsSync(ctx.workdir)).toBe(false);
+      }
+    } finally {
+      rmSync(callerDir, { recursive: true, force: true });
+    }
+  });
 });
