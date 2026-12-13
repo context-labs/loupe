@@ -580,4 +580,53 @@ describe("runVerifiedFix", () => {
     );
     expect(listWorktrees(repo)).toHaveLength(1);
   });
+
+  it("does not silently exit 0 in a standalone process when verifyCommand times out as the sole active handle", () => {
+    const repo = createTempRepo({
+      "src/math.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+    });
+    const fixEntry = join(import.meta.dirname, "..", "src", "fix.ts");
+    const script = join(repo, "repro-fix-timeout.ts");
+    writeFileSync(
+      script,
+      [
+        `import { writeFileSync } from "node:fs";`,
+        `import { join } from "node:path";`,
+        `import { runVerifiedFix } from ${JSON.stringify(fixEntry)};`,
+        `async function main() {`,
+        `  const harness = {`,
+        `    name: "fake",`,
+        `    credentialKeys: [],`,
+        `    available: async () => true,`,
+        `    async review(ctx: { workdir: string }) {`,
+        `      writeFileSync(join(ctx.workdir, "src/math.mjs"), "export function add(a, b) { return a + b; }\\n", "utf8");`,
+        `      return "ok";`,
+        `    },`,
+        `  };`,
+        `  const res = await runVerifiedFix({`,
+        `    workdir: ${JSON.stringify(repo)},`,
+        `    findings: [{ path: "src/math.mjs", line: 2, severity: "blocker", body: "bug" }],`,
+        `    harness: harness as never,`,
+        `    verifyCommand: "sleep 30",`,
+        `    timeoutMs: 150,`,
+        `    apply: false,`,
+        `  });`,
+        `  console.log("FIX_RESULT:" + JSON.stringify({ ok: res.ok, verifyPassed: res.verifyPassed, error: res.error }));`,
+        `}`,
+        `main();`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = spawnSync("bun", [script], {
+      cwd: repo,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("FIX_RESULT:");
+    expect(res.stdout).toContain('"ok":false');
+    expect(res.stdout).toContain('"verifyPassed":false');
+  }, 20_000);
 });

@@ -1367,12 +1367,14 @@ async function waitForChildProcessTreeExit(
         await Promise.race([
           childExitPromise,
           new Promise<void>((res) => {
+            // Keep both timers ref'd until cleared in finally: killProcessTree
+            // destroys stdio and unrefs `child`, so unref'd wait timers would
+            // let the event loop drain and exit 0 when this subprocess is the
+            // last active handle.
             forceKillTimer = setTimeout(() => {
               killProcessTree(child, "SIGKILL", detached);
             }, 2_200);
-            forceKillTimer.unref?.();
             hardCapTimer = setTimeout(res, 4_000);
-            hardCapTimer.unref?.();
           }),
         ]);
       }
@@ -2222,11 +2224,12 @@ async function waitForCacheKeyProbe(
     return await Promise.race([
       promise,
       new Promise<"wait-cap" | "timeout">((resolve) => {
+        // Keep ref'd until cleared in finally so a sibling awaiting the probe
+        // never drains the event loop if the probe holder's child was unref'd.
         timer = setTimeout(
           () => resolve(expiresDeadline ? "timeout" : "wait-cap"),
           effectiveWaitMs,
         );
-        timer.unref?.();
       }),
     ]);
   } finally {

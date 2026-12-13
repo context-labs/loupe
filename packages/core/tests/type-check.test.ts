@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -284,5 +285,33 @@ describe("runTypeCheck", () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     expect(alive).toBe(false);
+  }, 15_000);
+
+  it("does not silently exit 0 in a standalone process when runTypeCheck times out as the sole active handle", () => {
+    const cwd = tmp();
+    const coreEntry = join(import.meta.dirname, "..", "src", "index.ts");
+    const script = join(cwd, "repro-typecheck.ts");
+    writeFileSync(
+      script,
+      [
+        `import { runTypeCheck } from ${JSON.stringify(coreEntry)};`,
+        `const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, child: () => logger };`,
+        `async function main() {`,
+        `  const r = await runTypeCheck(${JSON.stringify(cwd)}, "sleep 30", ["src/a.ts"], logger as never, undefined, 150);`,
+        `  console.log("AFTER_TIMEOUT:" + r.status);`,
+        `}`,
+        `main();`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = spawnSync("bun", [script], {
+      cwd,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("AFTER_TIMEOUT:skipped");
   }, 15_000);
 });

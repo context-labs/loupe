@@ -79,7 +79,9 @@ import {
   modelFamily,
   normalizeModelId,
   resolveEnsembleVoterIds,
+  selectEnsembleSummary,
   splitModelVoterSuffix,
+  type EnsembleSummaryCandidate,
 } from "./ensemble";
 import {
   extractLastJsonObject,
@@ -240,6 +242,14 @@ function execTypeCheckRaw(
         () => killProcessTree(child, "SIGKILL", detached),
         2_000,
       ).unref();
+      // Settle immediately rather than waiting for `close`: killProcessTree
+      // unrefs `child` and destroys stdio, which would otherwise drain the
+      // event loop and exit 0 when this command is the sole active handle.
+      logger.warn("verifyCommand timed out; skipping type-check context", {
+        timeoutMs,
+        cmd,
+      });
+      finish({ status: "skipped" });
     }, timeoutMs);
     timer.unref();
     if (signal) {
@@ -266,10 +276,6 @@ function execTypeCheckRaw(
     });
     child.on("close", (code) => {
       if (timedOut) {
-        logger.warn("verifyCommand timed out; skipping type-check context", {
-          timeoutMs,
-          cmd,
-        });
         finish({ status: "skipped" });
         return;
       }
@@ -3594,6 +3600,7 @@ async function produceReviewCore(input: {
       readonly effectiveModel: string;
     };
     let survivingLegs: SurvivingLeg[] = [];
+    let ensembleSummaryCandidates: EnsembleSummaryCandidate[] = [];
     const survivingLegByConfig = new Map<
       ResolvedLeg & { readonly model: string },
       SurvivingLeg
@@ -3673,6 +3680,15 @@ async function produceReviewCore(input: {
         throw new Error(`all ensemble models failed: ${failedLegs.join(", ")}`);
       }
       survivingLegs = runs.map((r) => r.leg);
+      ensembleSummaryCandidates = runs.map((r) => ({
+        voterId:
+          ensemblePanelVoterIds?.[r.legIndex] ??
+          normalizeModelId(r.leg.effectiveModel),
+        model: r.leg.effectiveModel,
+        summary: r.review.summary,
+        findingCount: r.inline.length,
+        concernCount: r.review.concerns.length,
+      }));
       review = {
         ...firstSurvivor.review,
         concerns: mergeEnsembleConcerns(runs.map((r) => r.review.concerns)),
@@ -4620,6 +4636,17 @@ async function produceReviewCore(input: {
           deduped: totalMinorityDeduped,
           removedFromUncertain: removedFromUncertain.size,
         });
+      }
+    }
+
+    if (ensembleSummaryCandidates.length > 0) {
+      const selectedSummary = selectEnsembleSummary(
+        ensembleSummaryCandidates,
+        inline,
+        review.concerns,
+      );
+      if (selectedSummary !== review.summary) {
+        review = { ...review, summary: selectedSummary };
       }
     }
 
