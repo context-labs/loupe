@@ -1,7 +1,12 @@
 # GitHub Action
 
 `action.yml` is a composite action: it sets up Bun, installs loupe's production
-deps, and runs the reviewer against the PR. External CLI harnesses (`claude`,
+deps, and runs the reviewer against the PR. The install
+(`scripts/install-deps.sh`) retries transient registry or cache failures up to
+3 attempts (2s, then 5s backoff); the third attempt targets
+`https://registry.npmjs.org` directly with a `::warning::` in case a configured
+mirror is unreachable. Every attempt keeps `--frozen-lockfile --production`, so
+lockfile integrity is always enforced. External CLI harnesses (`claude`,
 `codex`) must be installed by the consuming workflow. For `whip`, CI runs
 (`CI=true` or `GITHUB_ACTIONS=true`) always skip `PATH` lookup and download
 the SHA-256-verified pinned `whip` release automatically (failing closed if
@@ -20,6 +25,7 @@ on:
 permissions:
   contents: read
   pull-requests: write # required to post the review
+  checks: write # optional: "Loupe Review" check run with line annotations
 jobs:
   review:
     if: github.event.pull_request.draft == false
@@ -113,6 +119,7 @@ jobs:
     permissions:
       contents: write # required only if you use @loupe fix
       pull-requests: write
+      checks: write # optional: "Loupe Review" check run with line annotations
     steps:
       - uses: actions/checkout@v4
         with:
@@ -186,8 +193,8 @@ cross-model verification); when unset, verification uses the reviewer's
 
 Opt-in. Set `verify-command` to your project's type-check (e.g. `bunx tsc
 --noEmit`) and loupe runs it once in the checkout before an agentic review,
-attaching the diagnostics for the changed files as ground truth — the model is
-told not to raise a type error the compiler doesn't report, and to treat a
+attaching the diagnostics for the changed files as ground truth. The model is
+told not to raise a type error the compiler doesn't report and to treat a
 reported error it missed as a finding. Your workflow must install the repo's
 deps first (loupe does not), or the command skips silently. **Security:** this
 is read only from the base-controlled action input / `LOUPE_VERIFY_COMMAND`,
@@ -195,8 +202,8 @@ never from a PR's `.loupe.json` (which is attacker-controlled on forks and
 would otherwise be remote code execution in the runner). The command runs with
 an explicit non-secret environment safelist (`VERIFY_ENV_SAFELIST` in
 `packages/core/src/env.ts`: `PATH`, `HOME`, `GOMEMLIMIT`, `NODE_OPTIONS`,
-toolchain/XDG/proxy vars) — workflow secrets, `GITHUB_TOKEN`, `GITHUB_ENV`, and
-OIDC request tokens are stripped.
+toolchain/XDG/proxy vars). Loupe strips workflow secrets, `GITHUB_TOKEN`,
+`GITHUB_ENV`, and OIDC request tokens.
 
 The command is gated per reviewer: a reviewer only awaits `verify-command` when
 at least one of its scoped changed files matches TS/JS extensions (`.ts`, `.tsx`,
@@ -252,27 +259,56 @@ supply a verified comment payload (ignored on all other triggers, so
 ## Review traces in the step summary
 
 After every reviewer finishes, loupe appends a bounded Markdown **review trace**
-to the Actions step summary (`GITHUB_STEP_SUMMARY`) — a multi-reviewer overview
-table (`Reviewer | Status | Harness | Model | Inspections`) when more than one
-reviewer ran, followed by each reviewer's collapsed reasoning, tool
-calls/results, reply text, and final result/error. It is automatic (the action
+to the Actions step summary (`GITHUB_STEP_SUMMARY`). When more than one reviewer
+ran, the trace starts with an overview table
+(`Reviewer | Status | Harness | Model | Inspections`). The trace includes each
+reviewer's collapsed reasoning, tool calls/results, reply text, and final
+result/error. It is automatic (the action
 already sets `GITHUB_STEP_SUMMARY`), offline (no model calls), and writes
 nothing into the repo. For local verification, set
 `GITHUB_STEP_SUMMARY=/tmp/loupe-summary.md`. See [Review traces](review-traces.md).
 
 ## Recommended posture
 
-- **Event:** use `pull_request` (fork PRs get a read-only token and no secrets),
-  never `pull_request_target` — it exposes base-repo secrets to attacker PR-head
-  content, so loupe refuses to run under it.
-- **Advisory:** `continue-on-error: true`, not a required check — findings are PR
-  comments, never a merge gate.
+- **Event.** Use `pull_request`. Fork PRs get a read-only token and no secrets.
+  Loupe refuses `pull_request_target` because it exposes base-repo secrets to
+  attacker PR-head content.
+- **Advisory.** Set `continue-on-error: true` and keep the review check optional
+  so findings remain advisory.
 - **Cadence:** `ready_for_review` + skip drafts + `concurrency: cancel-in-progress`
   so drafts are ignored and rapid pushes collapse to the latest commit.
 - **Reconciliation:** by default (`priorComments: "resolve"`), loupe reconciles
   each reviewer's prior threads statefully, keeping still-unfixed open
   discussions intact and resolving fixed threads instead of accumulating
   duplicates (`delete` remains opt-in).
+## Check run
+
+With `checks: write`, each review run publishes a native **Loupe Review** check
+run on the reviewed head with up to 50 line annotations (including findings
+ranked out by `max-comments` and findings GitHub rejected as inline comments).
+It is optional and fail-open: without the permission (or on fork PRs) loupe
+logs one line and continues. With the `reviewer` input the check is named
+`Loupe Review (<reviewer>)`, so per-reviewer jobs do not overwrite each other.
+
+| Run result | Conclusion |
+| --- | --- |
+| any blocker or `REQUEST_CHANGES` | `action_required` |
+| a reviewer failed or the summary failed to post | `neutral` |
+| nothing to review (all skipped, empty scope, no delta) | `neutral` |
+| otherwise | `success` |
+
+Counts include blockers the combined summary carries from earlier runs (for
+example an unanchored blocker preserved across a delta review) and anything a
+failed reviewer already published, such as a submitted `REQUEST_CHANGES`.
+
+A reported `neutral` check passes branch protection and `action_required`
+blocks merge. Caveat for required checks: when no check run is reported at all
+(missing `checks: write`, a GitHub API error, the PR closed or its head moved
+before publication, or the job failed during setup before loupe ran), a
+required `Loupe Review` check stays pending and blocks merge. Only mark it
+required when every PR job has `checks: write`. See
+[GitHub objects](how-it-works/github-objects.md#check-run).
+
 ## Branching on failure
 
 The action exposes a `status` output so a workflow can detect a failed review
@@ -287,7 +323,7 @@ read `steps.<id>.outputs.status`:
     github-token: ${{ secrets.GITHUB_TOKEN }}
 - if: steps.loupe-run.outputs.status == 'quota'
   run: |
-    echo "loupe hit a billing/quota limit — ping #billing"
+    echo "loupe hit a billing/quota limit. Ping #billing."
     # e.g. send a Slack alert or open a tracking issue
 - if: steps.loupe-run.outputs.status == 'rate-limit'
   run: echo "loupe was throttled; consider requeuing with backoff"
@@ -299,3 +335,34 @@ read `steps.<id>.outputs.status`:
 - `quota`: the provider rejected the call for a permanent billing or account quota reason (HTTP 402, payment required, insufficient balance, `insufficient_quota`, account billing limit). Per-minute/per-second transient quota messages (RPM/TPM/QPM/QPS) classify as `rate-limit`, not `quota`. The one-shot fallback is **not** retried for this kind, so it costs one call per reviewer, not two.
 - `rate-limit`: the provider throttled the call (HTTP 429, rate limit exceeded, or transient per-minute/per-second RPM/TPM/QPM/QPS quota limits). Also not retried via the mode-switch fallback.
 - `failed`: any other failure (harness crash, wall-clock or idle timeout, transient error, etc.). The agentic-to-one-shot fallback still runs for unclassified errors.
+
+Four more outputs describe what the review found, on every exit path once the
+loupe entrypoint starts (PR review, `@loupe review`, other chat commands, and
+loupe setup errors). A failure in an earlier composite step (`setup-bun` or the
+dependency install) happens before loupe runs, so `status` and these outputs
+are empty; treat an empty `status` as a failed run:
+
+| Output | Values |
+| --- | --- |
+| `verdict` | `clean \| nits \| warnings \| changes_requested \| skipped \| failed` |
+| `blockers` | active blocker count, e.g. `"0"` |
+| `warnings` | active warning count |
+| `nits` | active nit count |
+
+`verdict` precedence: `changes_requested` (any blocker or `REQUEST_CHANGES`) >
+`failed` (a reviewer or the summary post failed) > `skipped` (nothing
+reviewed, or a non-review chat command) > `warnings` > `nits` > `clean`.
+Counts sum inline, overflow, PR-level concern, and 422-demoted findings across
+published reviewers exactly once; a blocker signalled only by
+`REQUEST_CHANGES` counts as one (an in-place severity upgrade of another
+reviewer's finding counts once, not twice). Blockers, warnings, and nits the
+combined summary carries from earlier runs (including for reviewers skipped as
+`head-moved` whose prior summary section was preserved) and findings a failed
+reviewer already published are included. New findings withheld because the PR
+merged, closed, or moved are not counted, and Check Run publication remains
+suppressed whenever any reviewer outcome is stale or withheld.
+
+```yaml
+- if: steps.loupe-run.outputs.verdict == 'changes_requested'
+  run: echo "loupe found ${{ steps.loupe-run.outputs.blockers }} blocker(s)"
+```
