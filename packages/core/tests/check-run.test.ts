@@ -9,12 +9,18 @@ import {
   CHECK_RUN_EXTERNAL_ID,
   checkRunConclusion,
   collectCheckRunAnnotations,
+  createInProgressCheckRun,
   MAX_CHECK_RUN_ANNOTATIONS,
   publishReviewCheckRun,
+  type CheckRunAggregate,
   type CheckRunReviewerOutcome,
   type CheckRunReviewerResult,
 } from "../src/check-run";
-import { encodeSummaryRow, upsertCombinedSummary } from "../src/github";
+import {
+  encodeSummaryRow,
+  upsertCombinedSummary,
+  type ReviewDiagnostics,
+} from "../src/github";
 import type { Finding } from "../src/types";
 
 const HEAD = "a".repeat(40);
@@ -876,5 +882,241 @@ describe("carried and partially published counts", () => {
       }),
     ]);
     expect(annotations.map((a) => a.path)).toEqual([" padded.ts "]);
+  });
+});
+
+function makeDiagnostics(
+  overrides: Partial<ReviewDiagnostics> = {},
+): ReviewDiagnostics {
+  return {
+    mode: "agentic",
+    incremental: "full",
+    verify: "passed",
+    malformedDropped: { findings: 0, concerns: 0 },
+    salvagedFindings: 0,
+    outOfScopeDropped: 0,
+    profileDropped: 0,
+    verifyDropped: 0,
+    dismissedDropped: 0,
+    cappedDropped: 0,
+    crossReviewerDropped: 0,
+    offDiff: 0,
+    degradedLegs: [],
+    ...overrides,
+  };
+}
+
+describe("degraded coverage and in_progress check-run lifecycle", () => {
+  it("concludes neutral (never success) when degraded is set on aggregate, option, or diagnostics", () => {
+    const cleanAgg: CheckRunAggregate = aggregateReviewOutcomes([ok("code")]);
+    expect(checkRunConclusion(cleanAgg)).toBe("success");
+    expect(checkRunConclusion({ ...cleanAgg, degraded: true })).toBe("neutral");
+    expect(checkRunConclusion(cleanAgg, false, true)).toBe("neutral");
+
+    const fromDiag = buildCheckRunOutput([
+      ok("code", {
+        inline: [
+          f(
+            "svc/a.ts",
+            2,
+            "warning",
+            "> **Unverified single-model blocker:** independent verification failed",
+            { title: "[Unverified blocker] Potential race" },
+          ),
+        ],
+        diagnostics: makeDiagnostics({
+          verify: "failed",
+          degradedLegs: ["verify:anthropic/claude-opus-4-6"],
+        }),
+      }),
+    ]);
+    expect(fromDiag.conclusion).toBe("neutral");
+    expect(fromDiag.output.title).toBe("Review degraded (1 warning)");
+    expect(fromDiag.output.summary).toContain("**Coverage degraded:**");
+    expect(fromDiag.output.summary).toContain("verification failed");
+    expect(fromDiag.output.summary).toContain(
+      "verify:anthropic/claude-opus-4-6",
+    );
+    expect(fromDiag.output.summary).toContain("(degraded)");
+    expect(fromDiag.output.annotations).toHaveLength(1);
+
+    const fromOpt = buildCheckRunOutput([ok("code")], {
+      degraded: true,
+      degradedReason: "verifier timed out on minority shard",
+    });
+    expect(fromOpt.conclusion).toBe("neutral");
+    expect(fromOpt.output.title).toBe("Review degraded");
+    expect(fromOpt.output.summary).toContain(
+      "verifier timed out on minority shard",
+    );
+  });
+
+  it("keeps action_required when blockers exist on a degraded run while reporting coverage diagnostics", () => {
+    const built = buildCheckRunOutput(
+      [
+        ok("code", {
+          requestedChanges: true,
+          inline: [f("svc/a.ts", 2, "blocker", "Confirmed SQL injection")],
+          diagnostics: makeDiagnostics({
+            fallbackLegs: ["openai/gpt-5.4"],
+          }),
+        }),
+      ],
+      { degradedReason: "fallback leg ran headless" },
+    );
+    expect(built.conclusion).toBe("action_required");
+    expect(built.output.summary).toContain("**Coverage degraded:**");
+    expect(built.output.summary).toContain("fallback leg ran headless");
+    expect(built.output.summary).toContain("fallback legs (openai/gpt-5.4)");
+  });
+
+  it("createInProgressCheckRun creates an in_progress check run and fails open on errors", async () => {
+    const logger = makeLogger();
+    const create = vi.fn(async () => ({ data: { id: 42 } }));
+    const created = await createInProgressCheckRun(asOctokit({ create }), ref, {
+      headSha: HEAD,
+      logger: logger as unknown as Logger,
+      detailsUrl: "https://example.test/runs/1",
+    });
+    expect(created).toEqual({
+      created: true,
+      checkRunId: 42,
+      headSha: HEAD,
+    });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner: "acme",
+        repo: "app",
+        name: "Loupe Review",
+        head_sha: HEAD,
+        status: "in_progress",
+        external_id: CHECK_RUN_EXTERNAL_ID,
+        details_url: "https://example.test/runs/1",
+        request: { retries: 0 },
+      }),
+    );
+
+    const noApi = await createInProgressCheckRun(
+      {} as unknown as Octokit,
+      ref,
+      { headSha: HEAD, logger: logger as unknown as Logger },
+    );
+    expect(noApi).toEqual({
+      created: false,
+      skippedReason: "no-checks-api",
+    });
+
+    const badSha = await createInProgressCheckRun(asOctokit({ create }), ref, {
+      headSha: "not-a-sha",
+      logger: logger as unknown as Logger,
+    });
+    expect(badSha).toEqual({
+      created: false,
+      skippedReason: "no-head-sha",
+    });
+
+    const denied = await createInProgressCheckRun(
+      asOctokit({
+        create: vi.fn(async () => {
+          throw httpError(403, "Resource not accessible by integration");
+        }),
+      }),
+      ref,
+      { headSha: HEAD, logger: logger as unknown as Logger },
+    );
+    expect(denied).toEqual({
+      created: false,
+      skippedReason: "missing-permission",
+    });
+
+    const serverErr = await createInProgressCheckRun(
+      asOctokit({
+        create: vi.fn(async () => {
+          throw httpError(500);
+        }),
+      }),
+      ref,
+      { headSha: HEAD, logger: logger as unknown as Logger },
+    );
+    expect(serverErr).toEqual({
+      created: false,
+      skippedReason: "api-error",
+    });
+  });
+
+  it("updates an existing in_progress checkRunId in place without listing or creating a duplicate", async () => {
+    const logger = makeLogger();
+    const create = vi.fn(async () => ({ data: { id: 77 } }));
+    const listForRef = vi.fn(async () => ({ data: { check_runs: [] } }));
+    const update = vi.fn(async () => ({ data: { id: 77 } }));
+    const octokit = asOctokit({ create, listForRef, update });
+
+    const started = await createInProgressCheckRun(octokit, ref, {
+      headSha: HEAD,
+      logger: logger as unknown as Logger,
+    });
+    expect(started).toEqual({ created: true, checkRunId: 77, headSha: HEAD });
+
+    const finalized = await publishReviewCheckRun(
+      octokit,
+      ref,
+      [
+        ok("code", {
+          diagnostics: makeDiagnostics({ verify: "failed" }),
+        }),
+      ],
+      {
+        logger: logger as unknown as Logger,
+        checkRunId: started.created ? started.checkRunId : undefined,
+      },
+    );
+    expect(finalized).toMatchObject({
+      published: true,
+      checkRunId: 77,
+      mode: "updated",
+      headSha: HEAD,
+      conclusion: "neutral",
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(listForRef).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 77,
+        status: "completed",
+        conclusion: "neutral",
+      }),
+    );
+  });
+
+  it("finalizes an in_progress checkRunId to neutral when a run crashes before reviewers finish", async () => {
+    const logger = makeLogger();
+    const update = vi.fn(async () => ({ data: { id: 88 } }));
+    const create = vi.fn(async () => ({ data: { id: 99 } }));
+    const finalized = await publishReviewCheckRun(
+      asOctokit({ update, create }),
+      ref,
+      [failed("code")],
+      {
+        logger: logger as unknown as Logger,
+        checkRunId: 88,
+        fallbackHeadSha: HEAD,
+      },
+    );
+    expect(finalized).toMatchObject({
+      published: true,
+      checkRunId: 88,
+      mode: "updated",
+      headSha: HEAD,
+      conclusion: "neutral",
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 88,
+        status: "completed",
+        conclusion: "neutral",
+      }),
+    );
   });
 });

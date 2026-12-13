@@ -670,19 +670,27 @@ export type DedupeResult = {
  * Similarity gate for body comparison: character-trigram Jaccard.
  *
  * Calibration (see the bodySimilarity tests in packages/core/tests/diff.test.ts):
- * real cross-model agreements (same defect, rephrased) score >= 0.09 even for
- * one-line bodies, while same-line findings describing *different* defects
- * score <= ~0.13 with the observed worst case at 0.133 — the classes are close,
- * so the threshold is deliberately inclusive (issue #40: a missed agreement
- * only demotes a finding to the uncertain section, and verify + the profile
- * severity filter still gate what gets posted; a false merge would post a
- * confirmed wrong comment, but position agreement below this threshold is
- * overwhelmingly unrelated same-line noise, which scores at the floor).
+ * real cross-model agreements (same defect, rephrased) score well above this
+ * floor or corroborate via shared content tokens, titles, or code identifiers,
+ * while unrelated bugs on nearby lines sharing generic prose framing stay below
+ * agreement thresholds.
  *
  * Trigram sets are cheap to build but pair comparisons are quadratic, so cache
  * them per body string with FIFO eviction across reviews.
  */
-export const SIMILARITY_THRESHOLD = 0.1;
+export const SIMILARITY_THRESHOLD = 0.25;
+/** Direct trigram threshold for merging without title/identifier corroboration. */
+const BODY_AGREE_TRIGRAM_THRESHOLD = 0.35;
+/** Content-token Jaccard threshold for merging paraphrased descriptions. */
+const BODY_AGREE_TOKEN_THRESHOLD = 0.35;
+/** Minimum trigram overlap required alongside content-token agreement. */
+const BODY_TOKEN_TRIGRAM_FLOOR = 0.15;
+/** Minimum content-token Jaccard required even when trigram overlap >= 0.35. */
+const BODY_TRIGRAM_TOKEN_FLOOR = 0.2;
+/** Minimum body trigram overlap required to corroborate a title match. */
+const TITLE_MATCH_BODY_FLOOR = 0.1;
+/** Minimum content-token Jaccard for title-token agreement on nearby lines. */
+const TITLE_TOKEN_SIMILARITY_THRESHOLD = 0.5;
 
 const MAX_TRIGRAM_CACHE_ENTRIES = 2_000;
 const trigramCache = new Map<string, Set<string>>();
@@ -774,7 +782,192 @@ const CODE_IDENTIFIER_STOPWORDS = new Set([
 ]);
 
 const MIN_CODE_IDENTIFIER_LENGTH = 6;
-const IDENTIFIER_SIMILARITY_FLOOR = 0.5 * SIMILARITY_THRESHOLD;
+const IDENTIFIER_SIMILARITY_FLOOR = 0.05;
+
+const PROSE_STOPWORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "and",
+  "or",
+  "but",
+  "if",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "of",
+  "with",
+  "by",
+  "from",
+  "as",
+  "into",
+  "about",
+  "after",
+  "before",
+  "during",
+  "without",
+  "under",
+  "over",
+  "between",
+  "through",
+  "out",
+  "off",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "being",
+  "has",
+  "have",
+  "had",
+  "do",
+  "does",
+  "did",
+  "can",
+  "could",
+  "will",
+  "would",
+  "should",
+  "may",
+  "might",
+  "must",
+  "this",
+  "that",
+  "these",
+  "those",
+  "it",
+  "its",
+  "they",
+  "them",
+  "their",
+  "we",
+  "our",
+  "you",
+  "your",
+  "not",
+  "no",
+  "never",
+  "when",
+  "while",
+  "where",
+  "which",
+  "who",
+  "what",
+  "how",
+  "than",
+  "then",
+  "also",
+  "only",
+  "just",
+  "very",
+  "more",
+  "most",
+  "some",
+  "any",
+  "all",
+  "each",
+  "every",
+  "error",
+  "issue",
+  "bug",
+  "problem",
+  "handler",
+  "function",
+  "method",
+  "code",
+  "line",
+  "value",
+  "data",
+  "request",
+  "response",
+  "return",
+  "returns",
+  "returning",
+  "cause",
+  "causes",
+  "causing",
+  "calling",
+  "call",
+  "calls",
+  "used",
+  "using",
+  "use",
+]);
+
+function stemContentToken(word: string): string {
+  if (word.length > 5 && word.endsWith("ing")) return word.slice(0, -3);
+  if (word.length > 5 && word.endsWith("tion")) return word.slice(0, -4);
+  if (word.length > 4 && word.endsWith("ed")) return word.slice(0, -2);
+  if (word.length > 4 && word.endsWith("es")) return word.slice(0, -2);
+  if (word.length > 3 && word.endsWith("s") && !word.endsWith("ss")) {
+    return word.slice(0, -1);
+  }
+  return word;
+}
+
+function contentTokens(s: string): Set<string> {
+  const out = new Set<string>();
+  for (const raw of s.toLowerCase().split(/[^a-z0-9_]+/)) {
+    if (raw.length < 3 || PROSE_STOPWORDS.has(raw)) continue;
+    const stemmed = stemContentToken(raw);
+    if (stemmed.length >= 2 && !PROSE_STOPWORDS.has(stemmed)) {
+      out.add(stemmed);
+    }
+  }
+  return out;
+}
+
+function tokenSimilarity(
+  a: string,
+  b: string,
+): {
+  readonly jaccard: number;
+  readonly shared: number;
+  readonly minSize: number;
+} {
+  const A = contentTokens(a);
+  const B = contentTokens(b);
+  const minSize = Math.min(A.size, B.size);
+  if (minSize === 0) return { jaccard: 0, shared: 0, minSize: 0 };
+  let shared = 0;
+  for (const t of A) {
+    if (B.has(t)) shared++;
+  }
+  return {
+    jaccard: shared / (A.size + B.size - shared),
+    shared,
+    minSize,
+  };
+}
+
+/**
+ * True when two finding bodies strongly corroborate the same root cause via
+ * either high trigram similarity backed by content-token overlap or high
+ * content-token Jaccard backed by a trigram floor.
+ */
+function bodiesCorroborate(a: string, b: string, bodySim: number): boolean {
+  const tok = tokenSimilarity(a, b);
+  if (bodySim >= BODY_AGREE_TRIGRAM_THRESHOLD) {
+    return (
+      tok.minSize < 2 ||
+      (tok.shared >= 2 && tok.jaccard >= BODY_TRIGRAM_TOKEN_FLOOR)
+    );
+  }
+  if (tok.minSize === 1) {
+    return (
+      bodySim >= SIMILARITY_THRESHOLD && tok.shared === 1 && tok.jaccard >= 0.5
+    );
+  }
+  return (
+    bodySim >= BODY_TOKEN_TRIGRAM_FLOOR &&
+    tok.shared >= 2 &&
+    tok.jaccard >= BODY_AGREE_TOKEN_THRESHOLD
+  );
+}
 
 function extractCodeIdentifiers(finding: Finding): Set<string> {
   const text = `${finding.title ?? ""} ${finding.body}`;
@@ -856,12 +1049,15 @@ export function findingsAgree(
   if (near > maxWindow) {
     return (
       bodySim >= SIMILARITY_THRESHOLD &&
-      (bodySim >= 3 * SIMILARITY_THRESHOLD ||
+      (bodiesCorroborate(a.body, b.body, bodySim) ||
         titlesMatch(a, b, bodySim) ||
         sharedCodeIdentifierCount(a, b) >= 2)
     );
   }
-  if ((near <= proximity || sameSymbol) && bodySim >= SIMILARITY_THRESHOLD) {
+  if (
+    (near <= proximity || sameSymbol) &&
+    bodiesCorroborate(a.body, b.body, bodySim)
+  ) {
     return true;
   }
   if (titlesMatch(a, b, bodySim)) return true;
@@ -923,13 +1119,21 @@ function titlesMatch(a: Finding, b: Finding, bodySim: number): boolean {
     : isDegenerateBody(ta) || isDegenerateBody(tb)
       ? 0
       : bodySimilarity(ta, tb);
-  if (titleSim < DEDUPE_TITLE_SIMILARITY_THRESHOLD) return false;
+  const titleTok = tokenSimilarity(ta, tb);
+  const tokenTitleMatch =
+    titleTok.shared >= 2 &&
+    titleTok.jaccard >= TITLE_TOKEN_SIMILARITY_THRESHOLD;
+  if (titleSim < DEDUPE_TITLE_SIMILARITY_THRESHOLD && !tokenTitleMatch) {
+    return false;
+  }
   // Require body evidence for short/generic titles (e.g. "Missing validation")
   // so distinct defects sharing a generic heading stay separate.
   const specificTitles =
     titleWordCount(ta) >= SPECIFIC_TITLE_MIN_WORDS &&
     titleWordCount(tb) >= SPECIFIC_TITLE_MIN_WORDS;
-  return bodySim >= SIMILARITY_THRESHOLD || (specificTitles && titleSim >= 0.6);
+  return (
+    bodySim >= TITLE_MATCH_BODY_FLOOR || (specificTitles && titleSim >= 0.6)
+  );
 }
 
 /**
@@ -957,7 +1161,21 @@ export function findingsDedupeMatch(
   if (titlesMatch(a, b, bodySim)) return true;
   const tight = Math.min(DEDUPE_TIGHT_PROXIMITY, proximity);
   if (near <= tight) {
-    return findingsAgree(a, b, tight);
+    if (findingsAgree(a, b, tight)) return true;
+    // Cross-reviewer dedupe on the same or immediately adjacent line can also
+    // collapse concise rewordings that share multiple distinctive content
+    // tokens with meaningful containment even when trigrams are sparse.
+    if (near <= 1 && bodySim >= 0.14) {
+      const tok = tokenSimilarity(a.body, b.body);
+      if (
+        tok.shared >= 2 &&
+        tok.jaccard >= 0.2 &&
+        tok.minSize > 0 &&
+        tok.shared / tok.minSize >= 0.35
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }

@@ -4,6 +4,7 @@ import {
   bodySimilarity,
   dedupeFindings,
   findingsAgree,
+  findingsDedupeMatch,
   formatModelDisplay,
   formatModelList,
   majority,
@@ -814,5 +815,40 @@ describe("planStreamingDedup consensus and provenance merging", () => {
     ]);
     expect(threeOfFour?.agreedModels).toHaveLength(3);
     expect(threeOfFour?.verifiedMinority).toBeUndefined();
+  });
+
+  it("does not merge distinct bugs (duplicate payment charge vs database connection leak) 2 lines apart into 2/2 consensus", () => {
+    const duplicateCharge: Finding = {
+      path: "src/checkout.ts",
+      line: 42,
+      severity: "blocker",
+      title: "Duplicate payment charge on retry",
+      body: "Calling the payment gateway without an idempotency key causes a duplicate charge when the request times out and retries.",
+    };
+    const connectionLeak: Finding = {
+      path: "src/checkout.ts",
+      line: 44,
+      severity: "blocker",
+      title: "Database connection leak on timeout",
+      body: "The database connection borrowed from the pool is never released when the request times out, causing a connection leak.",
+    };
+
+    const sim = bodySimilarity(duplicateCharge.body, connectionLeak.body);
+    expect(sim).toBeGreaterThan(0.18);
+    expect(sim).toBeLessThan(0.35);
+
+    expect(findingsAgree(duplicateCharge, connectionLeak)).toBe(false);
+    expect(findingsDedupeMatch(duplicateCharge, connectionLeak)).toBe(false);
+
+    const merged = mergeEnsemble([
+      { model: "openai/gpt-5.4", findings: [duplicateCharge] },
+      { model: "anthropic/claude-opus-4-6", findings: [connectionLeak] },
+    ]);
+    expect(merged.confirmed).toEqual([]);
+    expect(merged.uncertain).toHaveLength(2);
+    expect(merged.uncertain.map((f) => f.title)).toEqual([
+      "Duplicate payment charge on retry",
+      "Database connection leak on timeout",
+    ]);
   });
 });
