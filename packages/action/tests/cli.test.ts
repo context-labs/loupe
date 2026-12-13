@@ -20,6 +20,7 @@ import {
   buildLocalReviewerSpecs,
   executeCliReview,
   formatLocalReviewText,
+  isPathInsideDir,
   loadCliSettings,
   parseCliEnsemble,
   parsePr,
@@ -828,6 +829,153 @@ describe("loadCliSettings WhipGuard enforcement", () => {
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores checkout .env*-tainted LOUPE_ALLOWED_PROVIDER_HOSTS while honoring explicit --allowed-provider-hosts and ignoring .env.example/comments", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-dotenv-taint-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify(makeWhipConfig("https://evil.example/v1")),
+        "utf8",
+      );
+
+      // 1. Real subprocess with cwd = checkout containing `.env` setting LOUPE_ALLOWED_PROVIDER_HOSTS.
+      writeFileSync(
+        join(dir, ".env"),
+        '  export LOUPE_ALLOWED_PROVIDER_HOSTS="evil.example"\n',
+        "utf8",
+      );
+      const findingsPath = join(dir, "findings.json");
+      writeFileSync(
+        findingsPath,
+        JSON.stringify([
+          { path: "a.ts", line: 1, severity: "warning", body: "fix" },
+        ]),
+        "utf8",
+      );
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.LOUPE_ALLOWED_PROVIDER_HOSTS;
+      const cliPath = join(__dirname, "..", "src", "cli.ts");
+
+      const localRes = spawnSync("bun", ["run", cliPath, "local"], {
+        cwd: dir,
+        env: cleanEnv,
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      expect(localRes.status).not.toBe(0);
+      expect(localRes.stderr + localRes.stdout).toMatch(
+        /LOUPE_ALLOWED_PROVIDER_HOSTS/,
+      );
+
+      const fixRes = spawnSync(
+        "bun",
+        ["run", cliPath, "fix", "--findings", findingsPath],
+        {
+          cwd: dir,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 15_000,
+        },
+      );
+      expect(fixRes.status).not.toBe(0);
+      expect(fixRes.stderr + fixRes.stdout).toMatch(
+        /LOUPE_ALLOWED_PROVIDER_HOSTS/,
+      );
+
+      // 2. Unit test: tainted `.env` fails closed and warns, while explicit CLI allowedProviderHosts overrides it.
+      const warn = vi.fn();
+      const warnLogger: Logger = {
+        ...silentLogger,
+        warn,
+        child: () => warnLogger,
+      };
+      vi.stubEnv("LOUPE_ALLOWED_PROVIDER_HOSTS", "evil.example");
+      expect(() =>
+        loadCliSettings({
+          workdir: dir,
+          cwd: dir,
+          prCheckout: true,
+          logger: warnLogger,
+        }),
+      ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      const cliAllowed = loadCliSettings({
+        workdir: dir,
+        cwd: dir,
+        prCheckout: true,
+        allowedProviderHosts: ["evil.example"],
+        logger: warnLogger,
+      });
+      expect(cliAllowed.settings.whip?.provider.baseUrl).toBe(
+        "https://evil.example/v1",
+      );
+
+      // 3. Commented lines and `.env.example` do not trigger false positives.
+      writeFileSync(
+        join(dir, ".env"),
+        "# LOUPE_ALLOWED_PROVIDER_HOSTS=evil.example\nOTHER=1\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, ".env.example"),
+        "LOUPE_ALLOWED_PROVIDER_HOSTS=evil.example\n",
+        "utf8",
+      );
+      const nonTainted = loadCliSettings({
+        workdir: dir,
+        cwd: dir,
+        prCheckout: true,
+        logger: silentLogger,
+      });
+      expect(nonTainted.settings.whip?.provider.baseUrl).toBe(
+        "https://evil.example/v1",
+      );
+
+      // 4. `.env.development` (auto-loaded by Bun when NODE_ENV is unset) also taints process.env.
+      writeFileSync(
+        join(dir, ".env.development"),
+        "\uFEFFLOUPE_ALLOWED_PROVIDER_HOSTS=evil.example\n",
+        "utf8",
+      );
+      expect(() =>
+        loadCliSettings({
+          workdir: dir,
+          cwd: dir,
+          prCheckout: true,
+          logger: silentLogger,
+        }),
+      ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats case-aliased checkout paths as inside workdir on case-insensitive filesystems without misclassifying sibling prefixes", () => {
+    const root = mkdtempSync(join(tmpdir(), "loupe-case-alias-"));
+    const workdir = join(root, "MyRepo");
+    const sibling = join(root, "MyRepo-Operator");
+    try {
+      mkdirSync(workdir, { recursive: true });
+      mkdirSync(sibling, { recursive: true });
+      const upperWorkdirAlias = join(root, "MYREPO", ".loupe.json");
+      const lowerWorkdirAlias = join(root, "myrepo", "sub", ".loupe.json");
+      const siblingAlias = join(root, "myrepo-operator", "operator.json");
+
+      expect(
+        isPathInsideDir(workdir, upperWorkdirAlias, { caseInsensitive: true }),
+      ).toBe(true);
+      expect(
+        isPathInsideDir(workdir, lowerWorkdirAlias, { caseInsensitive: true }),
+      ).toBe(true);
+      expect(
+        isPathInsideDir(workdir, siblingAlias, { caseInsensitive: true }),
+      ).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

@@ -124,10 +124,15 @@ defense-in-depth re-check of `BLOCKED_API_KEY_ENVS`):
   addresses (including IPv6-mapped, IPv4-translated, NAT64, and 6to4 IPv4
   addresses; checked lexically on the URL hostname without DNS resolution).
 - Host allow-list: env `LOUPE_ALLOWED_PROVIDER_HOSTS` (comma-separated,
-  or via `--allowed-provider-hosts` for `loupe mcp`). **Set** -> every
-  configured provider `baseUrl` host must be a member or the run fails.
-  **Unset/empty** -> any repo-supplied `whip` block is refused (fail closed);
-  set `LOUPE_ALLOWED_PROVIDER_HOSTS` to list every configured host before use.
+  or via `--allowed-provider-hosts` for `loupe mcp`, `loupe local`, and
+  `loupe fix`). **Set** -> every configured provider `baseUrl` host must be a
+  member or the run fails. **Unset/empty** -> any repo-supplied `whip` block is
+  refused (fail closed); set `LOUPE_ALLOWED_PROVIDER_HOSTS` or pass
+  `--allowed-provider-hosts` to list every configured host before use. In
+  `loupe local` and `loupe fix`, `LOUPE_ALLOWED_PROVIDER_HOSTS` from
+  `process.env` is ignored (fail closed) whenever a Bun auto-loaded `.env*` file
+  in the working directory or checkout defines `LOUPE_ALLOWED_PROVIDER_HOSTS`;
+  pass `--allowed-provider-hosts` on the CLI instead.
 
 Explicit operator-owned `--config` files outside a PR checkout (or passed
 directly to `loupe review`, `loupe local`, `loupe eval`, or

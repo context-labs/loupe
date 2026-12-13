@@ -63,7 +63,7 @@ bun run packages/action/src/cli.ts local --uncommitted --format json
 bun run packages/action/src/cli.ts local --base origin/main --config .loupe.json --reviewer code --verify-command "bun run check"
 ```
 
-Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` fail-closed for `whip` provider blocks), `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--cache-retention <none|short|long>`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
+Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `whip` provider blocks), `--allowed-provider-hosts <hosts>`, `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--cache-retention <none|short|long>`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
 
 ## Inspect PR threads
 
@@ -143,7 +143,7 @@ gh pr checkout 123 # or: git fetch origin <head-ref> && git checkout <head-sha>
 bun run packages/action/src/cli.ts fix owner/repo#123 --verify-command "bun run check" --apply
 ```
 
-Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs and any `--config` path inside a `loupe fix <pr>` checkout enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` fail-closed for `whip` provider blocks), `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--cache-retention <none|short|long>`, `--max-turns <n>` (default `20`), `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
+Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs and any `--config` path inside a `loupe fix <pr>` checkout enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `whip` provider blocks), `--allowed-provider-hosts <hosts>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--cache-retention <none|short|long>`, `--max-turns <n>` (default `20`), `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
 
 ## Native coding-agent MCP server (`mcp`)
 

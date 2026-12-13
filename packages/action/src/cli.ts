@@ -5,9 +5,10 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
   anchorLabel,
@@ -506,23 +507,122 @@ export function resolveEvalConfigPath(
   return resolve(repoDir, configPath);
 }
 
-function isPathInsideDir(dir: string, targetPath: string): boolean {
+const DOTENV_ALLOWED_HOSTS_ASSIGNMENT_RE =
+  /^\s*(?:export\s+)?["']?LOUPE_ALLOWED_PROVIDER_HOSTS["']?\s*=/im;
+
+function getBunAutoLoadedDotenvFiles(dir: string): string[] {
+  const names = new Set<string>([
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.development.local",
+    ".env.production",
+    ".env.production.local",
+    ".env.test",
+    ".env.test.local",
+  ]);
+  const nodeEnv = process.env.NODE_ENV?.trim();
+  if (nodeEnv && !nodeEnv.includes("/") && !nodeEnv.includes("\\")) {
+    names.add(`.env.${nodeEnv}`);
+    names.add(`.env.${nodeEnv}.local`);
+  }
+  return [...names].map((name) => join(dir, name));
+}
+
+function checkoutDefinesAllowedProviderHosts(dirs: readonly string[]): boolean {
+  const checkedDirs = new Set<string>();
+  for (const dir of dirs) {
+    const resolvedDir = resolve(dir);
+    if (checkedDirs.has(resolvedDir)) continue;
+    checkedDirs.add(resolvedDir);
+    for (const candidate of getBunAutoLoadedDotenvFiles(resolvedDir)) {
+      let st: ReturnType<typeof statSync>;
+      try {
+        st = statSync(candidate);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        // Fail closed on unexpected stat errors (e.g. EACCES / ELOOP).
+        return true;
+      }
+      if (!st.isFile()) continue;
+      try {
+        const raw = readFileSync(candidate, "utf8").replace(/^\uFEFF/, "");
+        if (DOTENV_ALLOWED_HOSTS_ASSIGNMENT_RE.test(raw)) {
+          return true;
+        }
+      } catch {
+        // Fail closed if a present .env* file cannot be read cleanly.
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isPathInsideDir(
+  dir: string,
+  targetPath: string,
+  opts?: { readonly caseInsensitive?: boolean },
+): boolean {
   const resolvedDir = resolve(dir);
   const resolvedTarget = resolve(targetPath);
+  const caseInsensitive =
+    opts?.caseInsensitive ??
+    (process.platform === "darwin" || process.platform === "win32");
+  const normalizeForCompare = (p: string): string =>
+    caseInsensitive ? p.toLowerCase() : p;
   const contains = (parent: string, child: string): boolean => {
-    const rel = relative(parent, child);
+    const rel = relative(
+      normalizeForCompare(parent),
+      normalizeForCompare(child),
+    );
     return (
       rel === "" ||
       (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
     );
   };
   if (contains(resolvedDir, resolvedTarget)) return true;
-  if (existsSync(resolvedDir) && existsSync(resolvedTarget)) {
-    try {
-      return contains(realpathSync(resolvedDir), realpathSync(resolvedTarget));
-    } catch {
+
+  const realpathFn =
+    typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+
+  let realDir: string;
+  let realTarget: string;
+  try {
+    realDir = realpathFn(resolvedDir);
+    realTarget = realpathFn(resolvedTarget);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
       return false;
     }
+    // Fail closed on unexpected filesystem errors (e.g. ELOOP / EACCES).
+    return true;
+  }
+
+  if (contains(realDir, realTarget)) return true;
+
+  // Catch case-insensitive mounts on Linux and filesystem aliases by walking
+  // realTarget's ancestors and matching (dev, ino) against realDir.
+  try {
+    const dirStat = statSync(realDir, { bigint: true });
+    if (dirStat.ino !== 0n) {
+      let cursor = realTarget;
+      for (;;) {
+        const st = statSync(cursor, { bigint: true });
+        if (st.dev === dirStat.dev && st.ino === dirStat.ino) {
+          return true;
+        }
+        const parent = dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
+    }
+  } catch {
+    return true;
   }
   return false;
 }
@@ -530,6 +630,8 @@ function isPathInsideDir(dir: string, targetPath: string): boolean {
 export type LoadCliSettingsOptions = {
   readonly explicitConfig?: string;
   readonly workdir: string;
+  /** Working directory used to detect Bun auto-loaded `.env*` files (defaults to `process.cwd()`). */
+  readonly cwd?: string;
   /**
    * When true, `workdir` is a checked-out PR head (e.g. `loupe fix <pr>`), so
    * any config resolving inside `workdir` (whether auto-discovered or passed
@@ -546,7 +648,9 @@ export type LoadCliSettingsOptions = {
  * Load `.loupe.json` / `.loupe/config.json` settings for CLI commands that
  * operate on a repository checkout (`loupe fix`, `loupe local`). Auto-discovered
  * repo configs and any config inside a verified PR checkout always pass a
- * fail-closed `WhipGuard` built from `LOUPE_ALLOWED_PROVIDER_HOSTS`.
+ * fail-closed `WhipGuard` built from `--allowed-provider-hosts` or
+ * `LOUPE_ALLOWED_PROVIDER_HOSTS` (refusing env values tainted by checkout
+ * `.env*` files that Bun auto-loads).
  */
 export function loadCliSettings(opts: LoadCliSettingsOptions): {
   readonly configPath: string | undefined;
@@ -567,9 +671,28 @@ export function loadCliSettings(opts: LoadCliSettingsOptions): {
     return { configPath, settings: loadSettings(configPath) };
   }
 
-  const allowedProviderHosts =
-    opts.allowedProviderHosts ??
-    parseAllowedProviderHosts(process.env.LOUPE_ALLOWED_PROVIDER_HOSTS);
+  let allowedProviderHosts: readonly string[];
+  if (opts.allowedProviderHosts !== undefined) {
+    allowedProviderHosts = opts.allowedProviderHosts;
+  } else {
+    const envHosts = parseAllowedProviderHosts(
+      process.env.LOUPE_ALLOWED_PROVIDER_HOSTS,
+    );
+    if (
+      envHosts.length > 0 &&
+      checkoutDefinesAllowedProviderHosts([
+        opts.cwd ?? process.cwd(),
+        opts.workdir,
+      ])
+    ) {
+      opts.logger.warn(
+        "Ignoring LOUPE_ALLOWED_PROVIDER_HOSTS from process.env because a checkout .env* file defines it; pass --allowed-provider-hosts on the CLI instead.",
+      );
+      allowedProviderHosts = [];
+    } else {
+      allowedProviderHosts = envHosts;
+    }
+  }
   return {
     configPath,
     settings: loadSettings(configPath, {
@@ -1281,6 +1404,10 @@ program
     "--fail-on <severity>",
     "exit with code 1 when findings reach severity: blocker|warning|nit",
   )
+  .option(
+    "--allowed-provider-hosts <hosts>",
+    "comma-separated allow-list of whip provider hosts for auto-discovered configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+  )
   .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
   .option("--infisical-env <env>", "Infisical environment slug")
   .option("--infisical-project <id>", "Infisical project id")
@@ -1305,6 +1432,7 @@ program
         agentic: boolean;
         format: string;
         failOn?: string;
+        allowedProviderHosts?: string;
         providers: string;
         infisicalEnv?: string;
         infisicalProject?: string;
@@ -1327,6 +1455,13 @@ program
           explicitConfig: opts.config,
           workdir: opts.workdir,
           prCheckout: false,
+          ...(opts.allowedProviderHosts !== undefined
+            ? {
+                allowedProviderHosts: parseAllowedProviderHosts(
+                  opts.allowedProviderHosts,
+                ),
+              }
+            : {}),
           logger,
         });
 
@@ -2017,6 +2152,10 @@ program
   .option("--timeout-ms <n>", "timeout for --verify-command in ms", (v) =>
     parsePositiveInt("--timeout-ms", v),
   )
+  .option(
+    "--allowed-provider-hosts <hosts>",
+    "comma-separated allow-list of whip provider hosts for auto-discovered or PR-checkout configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+  )
   .option("--format <format>", "output format: text|json", "text")
   .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
   .option("-t, --token <token>", "GitHub token when fetching PR threads")
@@ -2039,6 +2178,7 @@ program
         cacheRetention?: string;
         maxTurns?: number;
         timeoutMs?: number;
+        allowedProviderHosts?: string;
         format: string;
         providers: string;
         token?: string;
@@ -2117,6 +2257,13 @@ program
           explicitConfig: opts.config,
           workdir: opts.workdir,
           prCheckout: Boolean(prArg),
+          ...(opts.allowedProviderHosts !== undefined
+            ? {
+                allowedProviderHosts: parseAllowedProviderHosts(
+                  opts.allowedProviderHosts,
+                ),
+              }
+            : {}),
           logger,
         });
         const harnessName = opts.harness ?? settings.harness ?? "whip";
