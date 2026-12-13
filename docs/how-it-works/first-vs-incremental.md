@@ -20,7 +20,7 @@ flowchart TD
     C -->|no| CMP[repos.compareCommits sha..head]
     CMP -->|error or 300-file cap, and local git fallback unavailable| UNK
     CMP -->|delta| INC[Incremental run: reassess in-scope delta files, whole in-scope diff as context]
-    INC -->|0 files| KEEP[Post nothing, keep prior comments]
+    INC -->|0 files| KEEP[No review or summary checkpoint; sweep stranded threads and forward clearance IDs]
 ```
 
 The "sha equals head" case happens on `reopened` or `ready_for_review` with no new commits, and on a manual re-run. Treating it as a full run means the review is recomputed and replaced, not skipped.

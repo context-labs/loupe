@@ -10,10 +10,11 @@ flowchart LR
     T -->|"skipped"| XT["Skip reviewer (Not run)"]
     T -->|"yes"| S["Scope PR files & choose full or incremental"]
     S --> SC{"Changed PR file in scope (and whenChanged matches)?"}
-    SC -->|"no, file list truncated or caller-filtered"| X
+    SC -->|"no, file list truncated or caller-filtered"| XN["Stop; preserve prior comments"]
     SC -->|"no (scope cleared)"| Y["Sweep reviewer's stale threads, clear its summary, advance or reset baseline, maybe dismiss"]
     SC -->|"yes"| C{"Files to assess?"}
-    C -->|"no (no delta)"| X["Stop; preserve prior comments"]
+    C -->|"no (no delta)"| X["Sweep stranded threads; no review or summary checkpoint"]
+    X --> H
     C -->|"yes"| D["Build context and run agent"]
     D --> E["Parse, anchor, profile & dismissal filter"]
     E --> F{"Ensemble?"}

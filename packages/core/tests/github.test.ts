@@ -7354,7 +7354,7 @@ describe("viewerCanResolve=false clearance replies", () => {
     ]);
   });
 
-  it("refreshes a stale clearance on unresolvable blocking threads when an active REQUEST_CHANGES review exists, and records same-head cleared IDs without duplicate replies", async () => {
+  it("posts fresh clearances on unresolvable blocking threads (including superseded ones) only when an active REQUEST_CHANGES review exists", async () => {
     let refreshedMeta: readonly string[] | undefined;
     api = octokit({
       reviews: [
@@ -7378,14 +7378,14 @@ describe("viewerCanResolve=false clearance replies", () => {
             ],
           },
           {
-            id: "t-same-head",
+            id: "t-superseded",
             path: "src/a.ts",
             line: 20,
             viewerCanResolve: false,
             root: { id: 502, body: rootBody, login: bot.login },
             replies: [
               {
-                body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+                body: `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded sha=${shaOld} -->`,
                 login: bot.login,
               },
             ],
@@ -7409,8 +7409,49 @@ describe("viewerCanResolve=false clearance replies", () => {
         comment_id: 501,
         body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
       }),
+      expect.objectContaining({
+        comment_id: 502,
+        body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+      }),
     ]);
-    expect(refreshedMeta).toEqual(["t-stale-verified", "t-same-head"]);
+    expect(refreshedMeta).toEqual(["t-stale-verified", "t-superseded"]);
+
+    // When no active REQUEST_CHANGES review exists, even a same-head clearance
+    // is neither reposted nor added to clearedThreadIds.
+    let quietMeta: readonly string[] | undefined;
+    api = octokit({
+      reviews: [],
+      threadPages: [
+        [
+          {
+            id: "t-same-head-no-rc",
+            path: "src/a.ts",
+            line: 20,
+            viewerCanResolve: false,
+            root: { id: 503, body: rootBody, login: bot.login },
+            replies: [
+              {
+                body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+                login: bot.login,
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([20])]]),
+      onPublishMeta: (meta) => {
+        quietMeta = meta.clearedThreadIds;
+      },
+    });
+    expect(replyBodies()).toEqual([]);
+    expect(quietMeta ?? []).toEqual([]);
 
     api = octokit({
       reviews: [
@@ -7433,13 +7474,13 @@ describe("viewerCanResolve=false clearance replies", () => {
             ],
           },
           {
-            id: "t-stranded-same-head",
+            id: "t-stranded-superseded",
             path: "gone2.ts",
             viewerCanResolve: false,
             root: { id: 602, body: rootBody, login: bot.login },
             replies: [
               {
-                body: `✅ Cleared (file no longer changed in this PR). <!-- loupe:stranded-cleared sha=${shaNew} -->`,
+                body: `ℹ️ Resolved after reopen (prior dismissal superseded).\n\n<!-- loupe:dismissal-superseded sha=${shaOld} -->`,
                 login: bot.login,
               },
             ],
@@ -7461,10 +7502,16 @@ describe("viewerCanResolve=false clearance replies", () => {
           `<!-- loupe:stranded-cleared sha=${shaNew} -->`,
         ),
       }),
+      expect.objectContaining({
+        comment_id: 602,
+        body: expect.stringContaining(
+          `<!-- loupe:stranded-cleared sha=${shaNew} -->`,
+        ),
+      }),
     ]);
     expect(strandedCleared).toEqual([
       "t-stranded-stale",
-      "t-stranded-same-head",
+      "t-stranded-superseded",
     ]);
   });
 });

@@ -1111,8 +1111,11 @@ export type PriorThreadSnapshot = {
   readonly lastSelfReplyVerifiedFixed?: boolean;
   /** True when the LATEST Loupe-authored reply is an exact stranded-cleared reply. */
   readonly lastSelfReplyStrandedCleared?: boolean;
-  /** Commit SHA recorded on the LATEST Loupe `Verified fixed` or stranded-cleared reply, if any. */
-  readonly lastSelfReplyClearanceSha?: string;
+  /**
+   * True when the LATEST Loupe-authored reply is a bot clearance reply
+   * (`Verified fixed`, stranded-cleared, or dismissal-superseded).
+   */
+  readonly lastSelfReplyBotClearance?: boolean;
   /**
    * True when the LATEST Loupe-authored reply is any exact Loupe clearance
    * reply or a trusted `@loupe dismiss` confirmation.
@@ -2124,17 +2127,10 @@ async function snapshotPriorComments(
           isStrandedClearedReply(lastSelfReplyBody)
             ? { lastSelfReplyStrandedCleared: true }
             : {}),
-          ...(() => {
-            if (
-              lastSelfReplyBody === undefined ||
-              (!isVerifiedFixedReply(lastSelfReplyBody) &&
-                !isStrandedClearedReply(lastSelfReplyBody))
-            ) {
-              return {};
-            }
-            const sha = clearanceReplySha(lastSelfReplyBody);
-            return sha ? { lastSelfReplyClearanceSha: sha } : {};
-          })(),
+          ...(lastSelfReplyBody !== undefined &&
+          isLoupeClearanceReply(lastSelfReplyBody)
+            ? { lastSelfReplyBotClearance: true }
+            : {}),
           // A dismissal confirmation clears a thread for stale-review
           // dismissal just like a clearance reply, so a recurring blocker on
           // a thread whose latest Loupe reply is one must be re-flagged too.
@@ -2629,10 +2625,10 @@ async function hasActiveSelfRequestChanges(
 /**
  * Post Loupe's idempotent stranded-thread clearance reply on a thread it cannot
  * resolve, stamped `sha=<headSha>`. Skipped when the latest Loupe reply is
- * already a `Verified fixed` or stranded-cleared reply (returning `true` without
- * re-posting when that reply already matches `headSha`, or posting a fresh
- * `headSha`-stamped reply when an active Loupe `CHANGES_REQUESTED` review still
- * needs this blocking thread cleared at the new head). Best-effort.
+ * already a bot clearance (`Verified fixed`, stranded-cleared, or
+ * dismissal-superseded), unless an active Loupe `CHANGES_REQUESTED` review
+ * still needs a fresh in-run `headSha`-stamped clearance on a blocking thread.
+ * Best-effort.
  */
 async function postStrandedClearedReply(
   octokit: Octokit,
@@ -2643,10 +2639,7 @@ async function postStrandedClearedReply(
   headSha?: string,
   checkActiveRequestChanges?: () => Promise<boolean>,
 ): Promise<boolean> {
-  if (t.lastSelfReplyVerifiedFixed || t.lastSelfReplyStrandedCleared) {
-    if (headSha && shaMatches(t.lastSelfReplyClearanceSha, headSha)) {
-      return true;
-    }
+  if (t.lastSelfReplyBotClearance) {
     const needsFreshClearance =
       headSha !== undefined &&
       isBlockingPriorThread(t) &&
@@ -7373,37 +7366,29 @@ export async function postReview(
         if (
           !repliedVerified &&
           !verified.prior.viewerCanResolve &&
-          (verified.prior.lastSelfReplyVerifiedFixed ||
-            verified.prior.lastSelfReplyStrandedCleared)
+          verified.prior.lastSelfReplyBotClearance &&
+          isBlockingPriorThread(verified.prior) &&
+          verified.prior.rootCommentId !== undefined &&
+          typeof octokit.pulls?.createReplyForReviewComment === "function" &&
+          (await checkActiveRequestChanges())
         ) {
-          if (
-            shaMatches(verified.prior.lastSelfReplyClearanceSha, opts.headSha)
-          ) {
+          try {
+            await replyToReviewComment(
+              octokit,
+              ref,
+              verified.prior.rootCommentId,
+              `✅ Verified fixed in \`${shortSha}\`.`,
+            );
             clearedThreadIds.push(verified.prior.threadId);
-          } else if (
-            isBlockingPriorThread(verified.prior) &&
-            verified.prior.rootCommentId !== undefined &&
-            typeof octokit.pulls?.createReplyForReviewComment === "function" &&
-            (await checkActiveRequestChanges())
-          ) {
-            try {
-              await replyToReviewComment(
-                octokit,
-                ref,
-                verified.prior.rootCommentId,
-                `✅ Verified fixed in \`${shortSha}\`.`,
-              );
-              clearedThreadIds.push(verified.prior.threadId);
-            } catch (err) {
-              logger.warn(
-                "Could not refresh verified-fixed reply on unresolvable thread",
-                {
-                  thread: verified.prior.threadId,
-                  comment: verified.prior.rootCommentId,
-                  error: err instanceof Error ? err.message : String(err),
-                },
-              );
-            }
+          } catch (err) {
+            logger.warn(
+              "Could not refresh verified-fixed reply on unresolvable thread",
+              {
+                thread: verified.prior.threadId,
+                comment: verified.prior.rootCommentId,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
           }
         }
         if (!verified.prior.viewerCanResolve) {
