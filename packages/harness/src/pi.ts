@@ -1214,13 +1214,14 @@ export function lengthRecoveryThinkingLevel(
 }
 
 /**
- * Thinking level for forced wrap-up turns. All tool reads are already done and
- * the turn only formats the final JSON answer, so by default `medium`/`high`/
- * `xhigh`/`max` are lowered to at most `"low"` via
- * {@link lengthRecoveryThinkingLevel} (walking downward on models lacking
- * `"low"`; `off`/`minimal`/`low` stay untouched when supported). The result
- * is always clamped to a level the model supports. An explicit `override` is
- * honored via `clampThinkingLevel`.
+ * Thinking level for Stage 2 hard wrap-up turns or when an explicit wrap-up
+ * override is configured. Stage 1 cache-safe wrap-up preserves the session's
+ * base thinking level when `override` is unset so provider KV cache prefixes
+ * stay intact; Stage 2 hard wrap-up lowers `medium`/`high`/`xhigh`/`max` to at
+ * most `"low"` via {@link lengthRecoveryThinkingLevel} (walking downward on
+ * models lacking `"low"`; `off`/`minimal`/`low` stay untouched when supported).
+ * The result is always clamped to a level the model supports. An explicit
+ * `override` is honored via `clampThinkingLevel`.
  */
 export function wrapUpThinkingLevel(
   model: Model<Api>,
@@ -1493,6 +1494,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
     name: "pi",
     credentialKeys: PI_CREDENTIAL_KEYS,
     capabilities: { shell: false, subagents: false },
+    handlesTransientRetries: true,
     available: () => Promise.resolve(true),
     review: async (ctx: HarnessContext): Promise<string> => {
       const log = harnessChildLogger(ctx, "pi");
@@ -1612,6 +1614,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           return lengthRecoveryThinkingLevel(model, baseLevel);
         }
         if (!inWrapUpTurn) return baseLevel;
+        if (!inHardWrapUpTurn && options?.wrapUpReasoning === undefined) {
+          return baseLevel;
+        }
         return wrapUpThinkingLevel(model, baseLevel, options?.wrapUpReasoning);
       };
       const getActiveTraceModel = (): string => {

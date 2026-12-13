@@ -30,7 +30,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HarnessError } from "../src/errors";
 import {
   PI_CREDENTIAL_KEYS,
+  claudeHarness,
   clearGitNeutralizerCache,
+  codexHarness,
   compactPiContext,
   compactPiContextWithWatermark,
   estimatePiContextTokens,
@@ -5585,14 +5587,16 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(wrapUpThinkingLevel(noOffOrMinimal, "off")).toBe("low");
     });
 
-    it("lowers wrap-up thinking to low across APIs by default while honoring explicit wrapUpReasoning", async () => {
+    it("preserves thinkingLevel on Stage 1 cache-safe wrap-up by default, lowers on Stage 2 hard wrap-up, and honors explicit wrapUpReasoning", async () => {
       const workdir = makeTempDir("loupe-pi-wrapup-reasoning-");
       writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
 
       const run = async (opts: {
         model: string;
         env: Record<string, string>;
+        reasoning?: "low" | "medium" | "high";
         wrapUpReasoning?: "low" | "medium" | "high";
+        strayToolCallOnStage1?: boolean;
       }) => {
         const seen: Array<string | undefined> = [];
         let turn = 0;
@@ -5605,6 +5609,13 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
               pushDone(
                 stream,
                 toolCallTurn(model, [{ id: `c${turn}`, path: "a.ts" }]),
+              );
+              return;
+            }
+            if (turn === 3 && opts.strayToolCallOnStage1) {
+              pushDone(
+                stream,
+                toolCallTurn(model, [{ id: "stray", path: "a.ts" }]),
               );
               return;
             }
@@ -5630,42 +5641,72 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
             env: opts.env,
             agentic: true,
             maxTurns: 3,
-            reasoning: "high",
+            reasoning: opts.reasoning ?? "high",
           }),
         );
         expect(res).toBe("done");
         return seen;
       };
 
-      // Wrap-up only formats the final answer from reads already done, so the
-      // default lowers "high" to "low"; an explicit wrapUpReasoning wins.
+      // Stage 1 cache-safe wrap-up preserves base thinkingLevel to keep provider KV cache prefix intact.
       expect(
         await run({
           model: "openai/gpt-5.4",
           env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
+          reasoning: "medium",
         }),
-      ).toEqual(["high", "high", "low"]);
+      ).toEqual(["medium", "medium", "medium"]);
       expect(
         await run({
-          model: "openai/gpt-5.4",
-          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
-          wrapUpReasoning: "high",
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+          reasoning: "high",
         }),
       ).toEqual(["high", "high", "high"]);
 
+      // Explicit wrapUpReasoning still overrides Stage 1 wrap-up.
       expect(
         await run({
-          model: "anthropic/claude-opus-4-6",
-          env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+          model: "openai/gpt-5.4",
+          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
+          reasoning: "high",
+          wrapUpReasoning: "low",
         }),
       ).toEqual(["high", "high", "low"]);
       expect(
         await run({
           model: "anthropic/claude-opus-4-6",
           env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+          reasoning: "high",
           wrapUpReasoning: "medium",
         }),
       ).toEqual(["high", "high", "medium"]);
+
+      // Stage 2 hard wrap-up (toolChoice="none") lowers thinkingLevel automatically when wrapUpReasoning is unset.
+      expect(
+        await run({
+          model: "openai/gpt-5.4",
+          env: { OPENAI_API_KEY: "sk-openai-test-key-1234567890" },
+          reasoning: "high",
+          strayToolCallOnStage1: true,
+        }),
+      ).toEqual(["high", "high", "high", "low"]);
+      expect(
+        await run({
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+          reasoning: "high",
+          wrapUpReasoning: "medium",
+          strayToolCallOnStage1: true,
+        }),
+      ).toEqual(["high", "high", "medium", "medium"]);
+    });
+
+    it("declares handlesTransientRetries only on piHarness", () => {
+      expect(piHarness().handlesTransientRetries).toBe(true);
+      expect(whipHarness().handlesTransientRetries).toBeUndefined();
+      expect(claudeHarness().handlesTransientRetries).toBeUndefined();
+      expect(codexHarness().handlesTransientRetries).toBeUndefined();
     });
   });
 
@@ -6495,7 +6536,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       });
       expect(turnLogs[2]?.[1]).toMatchObject({
         turn: 3,
-        thinkingLevel: "low",
+        thinkingLevel: "high",
         durationMs: 210,
         cacheHitPct: 90,
         toolCalls: 0,

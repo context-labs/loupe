@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  DEFAULT_WHIP_MAX_TURN_THINKING_CHARS,
+  DEFAULT_WHIP_MAX_TURN_THINKING_MS,
   runWhipStreaming,
   type HarnessContext,
   type HarnessTraceEvent,
@@ -403,4 +405,36 @@ it("ignores trailing reasoning after done instead of failing a completed review"
       { maxTurnThinkingChars: 8 },
     ),
   ).resolves.toBe("final answer");
+});
+
+it("tightens default whip runaway thinking limits to 60_000 chars and 90_000 ms", () => {
+  expect(DEFAULT_WHIP_MAX_TURN_THINKING_CHARS).toBe(60_000);
+  expect(DEFAULT_WHIP_MAX_TURN_THINKING_MS).toBe(90_000);
+});
+
+it("warns when whip emits mutating tool calls during read-only runs", async () => {
+  const { logger, run } = setup();
+  await expect(
+    run(`
+    send({ type: "tool_start", name: "read", args: { path: "a.ts" } });
+    send({ type: "tool_start", name: "write", args: { path: "a.ts", content: "bad" } });
+    send({ type: "tool_start", name: "edit", args: { path: "b.ts" } });
+    send({ type: "tool_start", name: "apply_patch", args: { patch: "..." } });
+    send({ type: "done", text: "ok" });
+  `),
+  ).resolves.toBe("ok");
+
+  expect(logger.warn).toHaveBeenCalledTimes(3);
+  expect(logger.warn).toHaveBeenCalledWith(
+    "mutating tool call emitted during read-only whip run",
+    expect.objectContaining({ name: "write" }),
+  );
+  expect(logger.warn).toHaveBeenCalledWith(
+    "mutating tool call emitted during read-only whip run",
+    expect.objectContaining({ name: "edit" }),
+  );
+  expect(logger.warn).toHaveBeenCalledWith(
+    "mutating tool call emitted during read-only whip run",
+    expect.objectContaining({ name: "apply_patch" }),
+  );
 });
