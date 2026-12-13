@@ -2451,7 +2451,23 @@ function entryImportsSymbol(entry: CachedFile, name: string): boolean {
   return false;
 }
 
-type DefaultImportModules = { files: Set<string>; packages: Set<string> };
+type DefaultImportModules = {
+  files: Set<string>;
+  namedExports: Set<string>;
+  packages: Set<string>;
+};
+
+function recordModuleExport(
+  modules: DefaultImportModules,
+  stem: string,
+  exportName: string | undefined,
+): void {
+  if (exportName === "default") {
+    modules.files.add(stem);
+  } else if (exportName) {
+    modules.namedExports.add(`${stem}\0${exportName}`);
+  }
+}
 
 function moduleStem(path: string): string {
   return path.replace(/(?:\.d)?\.[cm]?[jt]sx?$/i, "");
@@ -2521,14 +2537,12 @@ function addResolvedModuleFile(
   modules: DefaultImportModules,
   checkout: string,
   filePath: string,
-  recordAsDefault = true,
+  exportName: string | undefined = "default",
 ): { root: string; walkFiles: string[] } | undefined {
   if (!isAbsolute(filePath) || !insideCheckout(checkout, filePath)) {
     return undefined;
   }
-  if (recordAsDefault) {
-    modules.files.add(moduleStem(filePath));
-  }
+  recordModuleExport(modules, moduleStem(filePath), exportName);
   const walkFiles = [filePath];
   const root = packageRoot(checkout, relative(checkout, filePath));
   const dir = resolve(checkout, root);
@@ -2537,10 +2551,8 @@ function addResolvedModuleFile(
     const stem = moduleStem(output.slice(output.indexOf("/") + 1));
     const rootSrc = join(dir, stem);
     const nestedSrc = join(dir, "src", stem);
-    if (recordAsDefault) {
-      modules.files.add(rootSrc);
-      modules.files.add(nestedSrc);
-    }
+    recordModuleExport(modules, rootSrc, exportName);
+    recordModuleExport(modules, nestedSrc, exportName);
     for (const candidateBase of [nestedSrc, rootSrc]) {
       const existing = existingModuleFile(candidateBase, checkout);
       if (existing && !walkFiles.includes(existing)) {
@@ -2596,11 +2608,7 @@ function sourceMayExportName(
   if (!isTsJsFile(filePath)) return false;
   try {
     const { source } = readCheckoutSource(filePath, checkout);
-    return (
-      source.includes(exportName) ||
-      source.includes("export *") ||
-      source.includes("export*")
-    );
+    return source.includes(exportName) || /\bexport\s*\*/.test(source);
   } catch {
     return false;
   }
@@ -2739,14 +2747,26 @@ function collectDefaultReexportTargets(
       }
     }
 
+    if (locallyDeclared && current.exportName !== "default") {
+      addResolvedModuleFile(
+        modules,
+        checkout,
+        current.file,
+        current.exportName,
+      );
+    }
+
     for (const target of directTargets) {
-      const recordAsDefault = target.exportName === "default";
-      if (recordAsDefault && /^\.\.?\//.test(target.specifier)) {
+      if (/^\.\.?\//.test(target.specifier)) {
         const rawTarget = resolve(dirname(current.file), target.specifier);
         if (insideCheckout(checkout, rawTarget)) {
-          modules.files.add(moduleStem(rawTarget));
+          recordModuleExport(modules, moduleStem(rawTarget), target.exportName);
           if (!extname(target.specifier)) {
-            modules.files.add(join(rawTarget, "index"));
+            recordModuleExport(
+              modules,
+              join(rawTarget, "index"),
+              target.exportName,
+            );
           }
         }
       }
@@ -2760,7 +2780,7 @@ function collectDefaultReexportTargets(
           modules,
           checkout,
           nextFile,
-          recordAsDefault,
+          target.exportName,
         );
         if (resolved) {
           for (const wf of resolved.walkFiles) {
@@ -2786,7 +2806,7 @@ function collectDefaultReexportTargets(
           modules,
           checkout,
           nextFile,
-          false,
+          undefined,
         );
         if (!resolved) continue;
         for (const wf of resolved.walkFiles) {
@@ -2806,6 +2826,7 @@ function defaultImportModules(
 ): DefaultImportModules {
   const modules: DefaultImportModules = {
     files: new Set(),
+    namedExports: new Set(),
     packages: new Set(),
   };
   const parsed = entry.parsed ?? entry.importHeader;
@@ -2922,7 +2943,6 @@ export async function transitiveCallSites(
       entryImportsSymbol(entry, importedName)
     )
       return true;
-    if (!exported.defaultClass) return false;
     let modules = defaultModulesByFile.get(site.path);
     if (!modules) {
       modules = defaultImportModules(
@@ -2932,8 +2952,16 @@ export async function transitiveCallSites(
       );
       defaultModulesByFile.set(site.path, modules);
     }
+    const stem = moduleStem(resolve(checkout, exported.file));
+    if (
+      importedName !== "default" &&
+      modules.namedExports.has(`${stem}\0${importedName}`)
+    ) {
+      return true;
+    }
+    if (!exported.defaultClass) return false;
     return (
-      modules.files.has(moduleStem(resolve(checkout, exported.file))) ||
+      modules.files.has(stem) ||
       modules.packages.has(packageRoot(checkout, exported.file))
     );
   };

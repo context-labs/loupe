@@ -2475,7 +2475,7 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
       join(cwd, "src/star-barrel.ts"),
       [
         'export * from "./unrelated.js";',
-        'export * from "./star-mid.js";',
+        'export\t* from "./star-mid.js";',
       ].join("\n"),
     );
     writeFileSync(
@@ -2483,8 +2483,21 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
       'export { TargetInvoice as default } from "./star-barrel.js";\n',
     );
     writeFileSync(
+      join(cwd, "src/named-default-barrel.ts"),
+      'export { Foo as default } from "./billing.js";\n',
+    );
+    writeFileSync(
       join(cwd, "src/wrong-export-barrel.ts"),
       'export { Other as default } from "./billing.js";\n',
+    );
+    writeFileSync(
+      join(cwd, "src/caller-named-default.ts"),
+      [
+        'import Billing from "./named-default-barrel.js";',
+        "export function callNamedDefault() {",
+        "  return new Billing().run();",
+        "}",
+      ].join("\n"),
     );
     writeFileSync(
       join(cwd, "src/caller-dotted.ts"),
@@ -2549,6 +2562,7 @@ describe("CallSitesCache per-file and per-symbol coalescing", () => {
     );
     expect(locations).toContain("src/caller-dotted.ts:3");
     expect(locations).toContain("src/caller-star.ts:3");
+    expect(locations).toContain("src/caller-named-default.ts:3");
     expect(locations).not.toContain("src/caller-wrong.ts:3");
     expect(locations).not.toContain("src/caller-unrelated.ts:3");
   });
