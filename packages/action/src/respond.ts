@@ -72,6 +72,7 @@ import { z } from "zod";
 import type { Config } from "./config";
 import {
   CombinedSummaryPublicationError,
+  ReviewSignalAbortError,
   runReviews,
   skipReasonText,
   type ReviewerOutcome,
@@ -3117,6 +3118,14 @@ export async function handleComment(
         });
       }
     } catch (err) {
+      if (err instanceof ReviewSignalAbortError) {
+        logger.warn("Chat command cancelled by termination signal: review", {
+          signal: err.signal,
+          exitCode: err.exitCode,
+        });
+        process.exitCode = err.exitCode;
+        throw err;
+      }
       const reason = err instanceof Error ? err.message : String(err);
       logger.error("Chat command failed: review", { error: reason });
       process.exitCode = 1;
@@ -3245,6 +3254,10 @@ export async function handleComment(
             );
           }
         } catch (err: unknown) {
+          if (err instanceof ReviewSignalAbortError) {
+            process.exitCode = err.exitCode;
+            throw err;
+          }
           logger.warn(
             "Automatic post-fix incremental re-review failed; keeping fix reply intact",
             {
@@ -3424,6 +3437,14 @@ export async function handleComment(
       );
       await runPostFixIncrementalReview(fixResult);
     } catch (err) {
+      if (err instanceof ReviewSignalAbortError) {
+        logger.warn("Chat command cancelled by termination signal: fix", {
+          signal: err.signal,
+          exitCode: err.exitCode,
+        });
+        process.exitCode = err.exitCode;
+        throw err;
+      }
       const reason = err instanceof Error ? err.message : String(err);
       logger.error("Chat command failed: fix", { error: reason });
       try {

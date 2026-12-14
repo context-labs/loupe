@@ -276,6 +276,7 @@ const PR_REF = { owner: "acme", repo: "app", pull_number: 7 };
 const { statusForOutcomes, summarizeOutputs } = await import("../src/output");
 const {
   CombinedSummaryPublicationError,
+  ReviewSignalAbortError,
   runReviews,
   renderCombinedSummary,
   renderProgressiveCombinedSummary,
@@ -4801,8 +4802,14 @@ describe("runReviews native check run", () => {
       emitter.emit("SIGINT");
       const caught = await runPromise.catch((err: unknown) => err);
 
-      expect(caught).toBeInstanceOf(Error);
+      expect(caught).toBeInstanceOf(ReviewSignalAbortError);
       expect((caught as Error).name).toBe("AbortError");
+      expect(
+        (caught as InstanceType<typeof ReviewSignalAbortError>).signal,
+      ).toBe("SIGINT");
+      expect(
+        (caught as InstanceType<typeof ReviewSignalAbortError>).exitCode,
+      ).toBe(130);
       expect(seenSignal?.aborted).toBe(true);
       expect(process.exitCode).toBe(130);
       expect(mockPostIssueComment).not.toHaveBeenCalled();
@@ -4861,8 +4868,14 @@ describe("runReviews native check run", () => {
       emitter.emit("SIGINT");
 
       const caught = await runPromise.catch((err: unknown) => err);
-      expect(caught).toBeInstanceOf(Error);
+      expect(caught).toBeInstanceOf(ReviewSignalAbortError);
       expect((caught as Error).name).toBe("AbortError");
+      expect(
+        (caught as InstanceType<typeof ReviewSignalAbortError>).signal,
+      ).toBe("SIGTERM");
+      expect(
+        (caught as InstanceType<typeof ReviewSignalAbortError>).exitCode,
+      ).toBe(143);
       expect(signalExits).toEqual([{ signal: "SIGTERM", exitCode: 143 }]);
       expect(update).toHaveBeenCalledTimes(1);
       expect(update).toHaveBeenCalledWith(

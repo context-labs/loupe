@@ -29,6 +29,16 @@ vi.mock("../src/orchestrate", () => ({
       this.outcomes = outcomes;
     }
   },
+  ReviewSignalAbortError: class extends Error {
+    readonly signal: "SIGINT" | "SIGTERM";
+    readonly exitCode: number;
+    constructor(signal: "SIGINT" | "SIGTERM") {
+      super(`Loupe review cancelled by ${signal}`);
+      this.name = "AbortError";
+      this.signal = signal;
+      this.exitCode = signal === "SIGINT" ? 130 : 143;
+    }
+  },
 }));
 vi.mock("../src/output", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -40,7 +50,10 @@ vi.mock("../src/output", async (importOriginal) => {
 });
 
 import { handleMainError, runMain } from "../src/main";
-import { CombinedSummaryPublicationError } from "../src/orchestrate";
+import {
+  CombinedSummaryPublicationError,
+  ReviewSignalAbortError,
+} from "../src/orchestrate";
 
 const outputsOf = (): Record<string, string> =>
   Object.fromEntries(
@@ -207,5 +220,32 @@ describe("runMain structured outputs", () => {
       "loupe run failed: bad config",
     );
     expect(process.exitCode).toBe(1);
+  });
+
+  it("preserves signal-specific exit codes (130/143) on ReviewSignalAbortError", () => {
+    process.exitCode = 0;
+    handleMainError(new ReviewSignalAbortError("SIGINT"));
+    expect(process.exitCode).toBe(130);
+    expect(outputsOf()).toEqual({
+      status: "failed",
+      verdict: "failed",
+      blockers: "0",
+      warnings: "0",
+      nits: "0",
+    });
+    expect(annotateFailureMock).not.toHaveBeenCalled();
+
+    setOutputMock.mockReset();
+    process.exitCode = 0;
+    handleMainError(new ReviewSignalAbortError("SIGTERM"));
+    expect(process.exitCode).toBe(143);
+    expect(outputsOf()).toEqual({
+      status: "failed",
+      verdict: "failed",
+      blockers: "0",
+      warnings: "0",
+      nits: "0",
+    });
+    expect(annotateFailureMock).not.toHaveBeenCalled();
   });
 });

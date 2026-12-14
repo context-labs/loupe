@@ -312,6 +312,16 @@ vi.mock("@loupe/harness", async () => {
 vi.mock("../src/orchestrate", () => ({
   runReviews,
   CombinedSummaryPublicationError: class extends Error {},
+  ReviewSignalAbortError: class extends Error {
+    readonly signal: "SIGINT" | "SIGTERM";
+    readonly exitCode: number;
+    constructor(signal: "SIGINT" | "SIGTERM") {
+      super(`Loupe review cancelled by ${signal}`);
+      this.name = "AbortError";
+      this.signal = signal;
+      this.exitCode = signal === "SIGINT" ? 130 : 143;
+    }
+  },
   skipReasonText: (r: string) => r,
 }));
 const { loadReviewers } = vi.hoisted(() => ({
@@ -329,7 +339,10 @@ import {
   sanitizeChatOutput,
 } from "../src/respond";
 import type { Config } from "../src/config";
-import { CombinedSummaryPublicationError } from "../src/orchestrate";
+import {
+  CombinedSummaryPublicationError,
+  ReviewSignalAbortError,
+} from "../src/orchestrate";
 
 const loggerInfo = vi.fn();
 const loggerWarn = vi.fn();
@@ -5080,6 +5093,37 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
       pullsGet.mockImplementation(async () => defaultPr());
       harnessReview.mockReset();
       harnessReview.mockResolvedValue("Looks safe.");
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves exitCode 143 and skips failure ack overwrite when @loupe review is cancelled by SIGTERM", async () => {
+    state.merged = false;
+    state.closed = false;
+    const { root, workDir } = setupRepo();
+    const prevExitCode = process.exitCode;
+    process.exitCode = 0;
+    runReviews.mockReset();
+    updateIssueComment.mockClear();
+    runReviews.mockRejectedValueOnce(new ReviewSignalAbortError("SIGTERM"));
+    try {
+      await expect(
+        handleComment(
+          {
+            ...eventConfig("@loupe review", "OWNER", "alice"),
+            workdir: workDir,
+          },
+          logger,
+        ),
+      ).rejects.toBeInstanceOf(ReviewSignalAbortError);
+      expect(process.exitCode).toBe(143);
+      const failureAckUpdates = updateIssueComment.mock.calls.filter((call) =>
+        String(call[3]).includes("could not complete the re-review"),
+      );
+      expect(failureAckUpdates).toHaveLength(0);
+    } finally {
+      process.exitCode = prevExitCode;
+      pullsGet.mockImplementation(async () => defaultPr());
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -1116,6 +1116,23 @@ function isAbortError(err: unknown): boolean {
   return name === "AbortError" || code === "ABORT_ERR";
 }
 
+/**
+ * Thrown by `runReviews` when cancelled via `SIGINT` or `SIGTERM` so callers
+ * (`main.ts`, `respond.ts`) preserve the signal-specific exit code (130/143)
+ * instead of overwriting it with generic failure code 1.
+ */
+export class ReviewSignalAbortError extends Error {
+  readonly signal: TerminationSignal;
+  readonly exitCode: number;
+
+  constructor(signal: TerminationSignal) {
+    super(`Loupe review cancelled by ${signal}`);
+    this.name = "AbortError";
+    this.signal = signal;
+    this.exitCode = signal === "SIGINT" ? 130 : 143;
+  }
+}
+
 function createAbortError(message: string): Error {
   const err = new Error(message);
   err.name = "AbortError";
@@ -1211,8 +1228,8 @@ export async function runReviews(
     if (signalHandled) return;
     signalHandled = true;
     detachSignalListeners();
-    const exitCode = sig === "SIGINT" ? 130 : 143;
-    const abortErr = createAbortError(`Loupe review cancelled by ${sig}`);
+    const abortErr = new ReviewSignalAbortError(sig);
+    const exitCode = abortErr.exitCode;
     logger.warn("Received termination signal; cancelling review", {
       signal: sig,
     });

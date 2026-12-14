@@ -93,21 +93,27 @@ post), `publishReviewCheckRun` receives `checkRunId` and updates that run in
 place via `checks.update` (skipping `checks.listForRef` so a second run is
 never created). If every reviewer is statically skipped before execution (title
 rules, empty scope, or unmatched `whenChanged`), loupe skips creating an
-`in_progress` run and publishes the completed check run directly. If the PR
-closed, merged, or moved head mid-run so `publishReviewCheckRun` withholds
-findings, or if an uncaught exception or abort exits `runReviews` after
-`checkRunId` was created, a fail-open `finally` fallback updates `checkRunId`
-out of `in_progress` (`cancelled` on abort or PR close/merge/head move,
+`in_progress` run and publishes the completed check run directly. `runReviews`
+also installs one-shot `SIGINT` and `SIGTERM` handlers (removed in `finally`)
+that abort active reviewers, await best-effort `cancelled` check-run
+finalization under a 4-second cap, and propagate the signal-specific exit code
+(`130` for `SIGINT`, `143` for `SIGTERM`). If the PR closed, merged, or moved
+head mid-run so `publishReviewCheckRun` withholds findings, or if an uncaught
+exception or abort exits `runReviews` after `checkRunId` was created, a
+fail-open `finally` fallback updates `checkRunId` out of `in_progress`
+(`cancelled` on abort, termination signal, or PR close/merge/head move;
 `failure` on uncaught errors, preserving the original error) so a run never
 leaves a dangling `in_progress` check run on the PR. When `checkRunId` is not
 supplied (for example on an all-skipped run or when `createInProgressCheckRun`
 could not run), GitHub appends annotations on `checks.update`, so loupe only
 updates an existing loupe-owned run (matched by `external_id`) when it has no
 annotations; otherwise, or when the update is definitively refused
-(403/404/422), it creates a new run. Check run writes disable Octokit retries,
-and an ambiguous update failure (5xx or network) re-reads the run instead of
-creating, so a lost response never duplicates the run or its annotations. The
-newest run per name is what the PR checks list and branch protection use.
+(403/404/422), it creates a new run. Check run writes disable Octokit retries;
+on an ambiguous update failure (transient 5xx or network error), reconciliation
+re-reads the run and retries `checks.update` at most once only when the run is
+still `in_progress` with zero annotations, never retrying on 4xx or creating a
+duplicate run, so a lost response never duplicates the run or its annotations.
+The newest run per name is what the PR checks list and branch protection use.
 
 ## Review verdict
 

@@ -306,12 +306,14 @@ at least one reviewer is scheduled to run, the Action creates an `in_progress`
 `checks: write` is absent) and passes its `checkRunId` to
 `publishReviewCheckRun` so the same check run finalizes in place on completion.
 All-skipped runs (title rules, empty scope, or unmatched `whenChanged`) publish
-the completed check run directly without starting an `in_progress` run. If an
-uncaught error, abort, or mid-run PR close/merge/head move prevents normal
-publication after an `in_progress` run was created, a fail-open `finally`
-fallback closes that check run out of `in_progress` (`cancelled` on abort or PR
-state change, `failure` on uncaught crash) so no PR is left with a dangling
-pending check.
+the completed check run directly without starting an `in_progress` run. On
+`SIGINT` or `SIGTERM`, the Action aborts active reviewers, awaits best-effort
+`cancelled` check-run finalization under a 4-second cap, and exits with code
+`130` (`SIGINT`) or `143` (`SIGTERM`). If an uncaught error, abort, or mid-run
+PR close/merge/head move prevents normal publication after an `in_progress` run
+was created, a fail-open `finally` fallback closes that check run out of
+`in_progress` (`cancelled` on abort, termination signal, or PR state change;
+`failure` on uncaught crash) so no PR is left with a dangling pending check.
 
 Counts include blockers the combined summary carries from earlier runs (for
 example an unanchored blocker preserved across a delta review) and anything a
