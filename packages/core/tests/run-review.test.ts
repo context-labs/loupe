@@ -6805,4 +6805,90 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
       ]);
     }
   });
+
+  it("isolates cacheKeys across concurrent majority fallback batches targeting the same verifier model", async () => {
+    const fallbackCacheKeys: string[] = [];
+    const api = fakeOctokit({});
+    const findingOA = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "warning" as const,
+      title: "OA consensus issue",
+      body: "Missing validation before parsing request header.",
+    };
+    const findingOG = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker" as const,
+      title: "OG consensus issue",
+      body: "Auth check is bypassed on empty bearer token.",
+    };
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          if (
+            ctx.model === "google/gemini-2.5-pro" ||
+            ctx.model === "anthropic/claude-opus-4-6"
+          ) {
+            throw new Error(`primary verifier ${ctx.model} unavailable`);
+          }
+          if (ctx.model === "deepseek/deepseek-r1" && ctx.cacheKey) {
+            fallbackCacheKeys.push(ctx.cacheKey);
+          }
+          return JSON.stringify({
+            verdicts: [{ index: 0, real: true, reason: "confirmed" }],
+          });
+        }
+        // Five-model panel (majority >= 3): findingOA is authored by OpenAI,
+        // Anthropic, and Mistral (primary verifier Google), findingOG by OpenAI,
+        // Google, and Mistral (primary verifier Anthropic). Both primaries fail
+        // and fall back concurrently to non-author DeepSeek.
+        if (
+          ctx.model === "openai/gpt-5.4" ||
+          ctx.model === "mistral/mistral-large"
+        ) {
+          return reviewJson([findingOA, findingOG]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([findingOA]);
+        }
+        if (ctx.model === "google/gemini-2.5-pro") {
+          return reviewJson([findingOG]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+          "mistral/mistral-large",
+          "deepseek/deepseek-r1",
+        ],
+      }),
+    );
+
+    expect(produced.diagnostics.verify).toBe("passed");
+    expect(produced.inline).toHaveLength(2);
+    expect(fallbackCacheKeys).toHaveLength(2);
+    expect(new Set(fallbackCacheKeys).size).toBe(2);
+    expect(
+      fallbackCacheKeys.some((k) =>
+        k.includes("majority-fallback/pi/leg:pi:google/gemini-2.5-pro:"),
+      ),
+    ).toBe(true);
+    expect(
+      fallbackCacheKeys.some((k) =>
+        k.includes("majority-fallback/pi/leg:pi:anthropic/claude-opus-4-6:"),
+      ),
+    ).toBe(true);
+  });
 });

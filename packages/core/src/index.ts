@@ -4345,7 +4345,7 @@ async function produceReviewCore(input: {
                           reasoning: fbTarget.reasoning,
                           maxTurns: fbTarget.maxTurns,
                           cacheRetention: fbTarget.cacheRetention,
-                          cacheSuffix: `majority-fallback/${fbTarget.harness.name}`,
+                          cacheSuffix: `majority-fallback/${fbTarget.harness.name}/${target.key}`,
                         },
                       );
                       return {
@@ -4592,7 +4592,7 @@ async function produceReviewCore(input: {
                       reasoning: fbTarget.reasoning,
                       maxTurns: fbTarget.maxTurns,
                       cacheRetention: fbTarget.cacheRetention,
-                      cacheSuffix: `minority-fallback/${fbTarget.harness.name}`,
+                      cacheSuffix: `minority-fallback/${fbTarget.harness.name}/${target.key}`,
                       confirmedFindings: inline,
                     },
                   );
