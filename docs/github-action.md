@@ -255,6 +255,8 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness run in ms, covering both CLI subprocesses and in-process `pi` runs; default 15 minutes),
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),
+`LOUPE_PI_MAX_TURN_THINKING_CHARS` (per-attempt continuous thinking character cap for in-process `pi`; default `60000`, set to `0` to disable),
+`LOUPE_PI_MAX_TURN_THINKING_MS` (per-attempt continuous thinking duration cap in ms for in-process `pi`; default `90000`, set to `0` to disable),
 `LOUPE_VERIFY_COMMAND` (base-controlled command for type-check ground truth),
 `LOUPE_VERIFY_COMMAND_GLOBS` (comma-separated globs gating which reviewers run `verify-command`; defaults to TS/JS files, `tsconfig*.json`, and `package.json`),
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes),

@@ -29,6 +29,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { HarnessError } from "../src/errors";
 import {
+  DEFAULT_PI_MAX_TURN_THINKING_CHARS,
+  DEFAULT_PI_MAX_TURN_THINKING_MS,
   PI_CREDENTIAL_KEYS,
   claudeHarness,
   clearGitNeutralizerCache,
@@ -7940,6 +7942,655 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(timeoutErr).toBeInstanceOf(HarnessError);
       expect((timeoutErr as HarnessError).kind).toBe("timeout");
       expect((timeoutErr as HarnessError).message).toContain("timed out");
+    });
+  });
+
+  describe("pi turn thinking guard", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    it("exports default thinking guard constants matching whip defaults", () => {
+      expect(DEFAULT_PI_MAX_TURN_THINKING_CHARS).toBe(60_000);
+      expect(DEFAULT_PI_MAX_TURN_THINKING_MS).toBe(90_000);
+    });
+
+    it("trips after maxTurnThinkingMs despite continuous thinking_delta chunks without refreshing the timer", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-timeout-");
+      const logger = makeLogger();
+      const attemptSignals: AbortSignal[] = [];
+      let chunksEmitted = 0;
+
+      const streamFn: StreamFn = (model, _context, options) => {
+        const stream = createAssistantMessageEventStream();
+        if (options?.signal) attemptSignals.push(options.signal);
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial });
+          stream.push({ type: "thinking_start", contentIndex: 0, partial });
+          const interval = setInterval(() => {
+            if (options?.signal?.aborted) {
+              clearInterval(interval);
+              return;
+            }
+            chunksEmitted += 1;
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "x",
+              partial,
+            });
+          }, 15);
+          interval.unref?.();
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearInterval(interval);
+              stream.end();
+            },
+            { once: true },
+          );
+        });
+        return stream;
+      };
+
+      const startMs = Date.now();
+      let caught: unknown;
+      try {
+        await piHarness({
+          streamFn,
+          timeoutMs: 10_000,
+          idleTimeoutMs: 10_000,
+          maxTurnThinkingMs: 80,
+          maxTurnThinkingChars: 10_000,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            reasoning: "low",
+            logger,
+          }),
+        );
+      } catch (err) {
+        caught = err;
+      }
+      const elapsedMs = Date.now() - startMs;
+
+      expect(caught).toBeInstanceOf(HarnessError);
+      expect((caught as HarnessError).kind).toBe("timeout");
+      expect((caught as HarnessError).message).toBe(
+        "pi turn thinking timed out after 80ms",
+      );
+      expect(chunksEmitted).toBeGreaterThanOrEqual(2);
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(attemptSignals).toHaveLength(1);
+      expect(attemptSignals[0]?.aborted).toBe(true);
+      expect(logger.warn).toHaveBeenCalledWith(
+        "pi turn thinking limit exceeded",
+        expect.objectContaining({
+          model: "anthropic/claude-opus-4-6",
+          reason: "timeout",
+          limit: 80,
+          thinkingChars: expect.any(Number),
+          elapsedMs: expect.any(Number),
+        }),
+      );
+    });
+
+    it("trips when thinking_delta exceeds maxTurnThinkingChars and ignores empty text_delta", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-chars-");
+      const logger = makeLogger();
+      const attemptSignals: AbortSignal[] = [];
+
+      const streamFn: StreamFn = (model, _context, options) => {
+        const stream = createAssistantMessageEventStream();
+        if (options?.signal) attemptSignals.push(options.signal);
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial });
+          stream.push({ type: "thinking_start", contentIndex: 0, partial });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "1234",
+            partial,
+          });
+          // Empty text_delta must NOT reset the continuous thinking counter.
+          stream.push({
+            type: "text_delta",
+            contentIndex: 1,
+            delta: "",
+            partial,
+          });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "56",
+            partial,
+          });
+        });
+        return stream;
+      };
+
+      let caught: unknown;
+      try {
+        await piHarness({
+          streamFn,
+          maxTurnThinkingChars: 5,
+          maxTurnThinkingMs: 60_000,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            logger,
+          }),
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(HarnessError);
+      expect((caught as HarnessError).kind).toBe("timeout");
+      expect((caught as HarnessError).message).toBe(
+        "pi turn thinking exceeded 5 chars",
+      );
+      expect(attemptSignals).toHaveLength(1);
+      expect(attemptSignals[0]?.aborted).toBe(true);
+      expect(logger.warn).toHaveBeenCalledWith(
+        "pi turn thinking limit exceeded",
+        expect.objectContaining({
+          model: "anthropic/claude-opus-4-6",
+          reason: "chars",
+          limit: 5,
+          thinkingChars: 6,
+          elapsedMs: expect.any(Number),
+        }),
+      );
+    });
+
+    it("clears the thinking timer and char counter on text_delta, toolcall_start, and toolcall_end", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-reset-");
+      writeFileSync(join(workdir, "app.ts"), "export const v = 42;\n");
+
+      let turn = 0;
+      const streamFn: StreamFn = (model) => {
+        turn += 1;
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial });
+          if (turn === 1) {
+            // Segment 1: 5 chars (exact cap) -> toolcall_start resets timer & counter.
+            stream.push({ type: "thinking_start", contentIndex: 0, partial });
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "12345",
+              partial,
+            });
+            stream.push({ type: "toolcall_start", contentIndex: 1, partial });
+            // Wait longer than maxTurnThinkingMs (70ms) while streaming tool args.
+            setTimeout(() => {
+              const tc = {
+                type: "toolCall" as const,
+                id: "tc-1",
+                name: "read_file",
+                arguments: { path: "app.ts" },
+              };
+              stream.push({
+                type: "toolcall_end",
+                contentIndex: 1,
+                toolCall: tc,
+                partial,
+              });
+              // Segment 2 after toolcall_end: another 5 chars succeeds.
+              stream.push({
+                type: "thinking_delta",
+                contentIndex: 2,
+                delta: "abcde",
+                partial,
+              });
+              stream.push({
+                type: "done",
+                reason: "toolUse",
+                message: makeAssistantMessage(model, [tc], "toolUse"),
+              });
+            }, 130);
+            return;
+          }
+
+          // Turn 2: thinking -> non-empty text_delta clears timer & counter -> delay > maxTurnThinkingMs -> more thinking -> done.
+          stream.push({ type: "thinking_start", contentIndex: 0, partial });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "12345",
+            partial,
+          });
+          stream.push({
+            type: "text_delta",
+            contentIndex: 1,
+            delta: "Final ",
+            partial,
+          });
+          setTimeout(() => {
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 2,
+              delta: "67890",
+              partial,
+            });
+            stream.push({
+              type: "text_delta",
+              contentIndex: 3,
+              delta: "answer",
+              partial,
+            });
+            stream.push({
+              type: "done",
+              reason: "stop",
+              message: makeAssistantMessage(
+                model,
+                [{ type: "text", text: "Final answer" }],
+                "stop",
+              ),
+            });
+          }, 130);
+        });
+        return stream;
+      };
+
+      const result = await piHarness({
+        streamFn,
+        maxTurnThinkingChars: 5,
+        maxTurnThinkingMs: 70,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 4,
+          reasoning: "high",
+        }),
+      );
+
+      expect(result).toBe("Final answer");
+      expect(turn).toBe(2);
+    });
+
+    it("retries once with stepped-down reasoning on first thinking-limit hit while preserving prior turns and tool results", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-stepdown-");
+      writeFileSync(
+        join(workdir, "app.ts"),
+        "export const sentinel = 'preserved-tool-output';\n",
+      );
+      const logger = makeLogger();
+      const traceEvents: HarnessTraceEvent[] = [];
+      const recordedCalls: {
+        reasoning: SimpleStreamOptions["reasoning"];
+        signalAbortedAfter?: boolean;
+        toolResults: Map<string, string>;
+      }[] = [];
+
+      let callIndex = 0;
+      const streamFn: StreamFn = (model, context, options) => {
+        callIndex += 1;
+        const currentCall = callIndex;
+        const entry = {
+          reasoning: options?.reasoning,
+          signalAbortedAfter: false,
+          toolResults: toolResultTexts(context),
+        };
+        recordedCalls.push(entry);
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        options?.signal?.addEventListener(
+          "abort",
+          () => {
+            entry.signalAbortedAfter = true;
+            stream.end();
+          },
+          { once: true },
+        );
+
+        queueMicrotask(() => {
+          if (currentCall === 1) {
+            // Turn 1: issue read_file tool call at high reasoning.
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: "tc-read-1",
+                    name: "read_file",
+                    arguments: { path: "app.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+
+          if (currentCall === 2) {
+            // Turn 2 Attempt 1 (high): runaway thinking exceeds char cap.
+            stream.push({ type: "start", partial });
+            stream.push({ type: "thinking_start", contentIndex: 0, partial });
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "discarded-runaway-thinking-loop",
+              partial,
+            });
+            return;
+          }
+
+          // Turn 2 Attempt 2 (stepped down to low): completes cleanly using prior tool result.
+          stream.push({ type: "start", partial });
+          stream.push({ type: "thinking_start", contentIndex: 0, partial });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "brief",
+            partial,
+          });
+          stream.push({
+            type: "done",
+            reason: "stop",
+            message: makeAssistantMessage(
+              model,
+              [{ type: "text", text: "verified sentinel" }],
+              "stop",
+            ),
+          });
+        });
+        return stream;
+      };
+
+      const out = await piHarness({
+        streamFn,
+        maxTurnThinkingChars: 10,
+        maxTurnThinkingMs: 60_000,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 4,
+          reasoning: "high",
+          logger,
+          trace: (ev) => traceEvents.push(ev),
+        }),
+      );
+
+      expect(out).toBe("verified sentinel");
+      expect(recordedCalls).toHaveLength(3);
+      expect(recordedCalls[0]?.reasoning).toBe("high");
+      expect(recordedCalls[1]?.reasoning).toBe("high");
+      expect(recordedCalls[1]?.signalAbortedAfter).toBe(true);
+      expect(recordedCalls[2]?.reasoning).toBe("low");
+      expect(recordedCalls[2]?.signalAbortedAfter).toBe(false);
+      // Prior Turn 1 tool result is preserved intact on the stepped-down retry.
+      expect(recordedCalls[2]?.toolResults.get("tc-read-1")).toContain(
+        "preserved-tool-output",
+      );
+      // Aborted attempt's buffered thinking_delta never leaked to trace.
+      const reasoningTrace = traceEvents
+        .filter((e) => e.type === "reasoning")
+        .map((e) => e.delta)
+        .join("");
+      expect(reasoningTrace).not.toContain("discarded-runaway");
+      expect(reasoningTrace).toContain("brief");
+      expect(logger.warn).toHaveBeenCalledWith(
+        "pi turn thinking limit exceeded; retrying attempt with stepped-down reasoning",
+        expect.objectContaining({
+          model: "anthropic/claude-opus-4-6",
+          reason: "chars",
+          limit: 10,
+          fromThinkingLevel: "high",
+          toThinkingLevel: "low",
+        }),
+      );
+    });
+
+    it("fails over to fallbackModels when repeated thinking-limit hits occur after step-down", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-fallback-");
+      const calls: {
+        model: string;
+        reasoning: SimpleStreamOptions["reasoning"];
+      }[] = [];
+
+      const streamFn: StreamFn = (model, _context, options) => {
+        calls.push({
+          model: `${model.provider}/${model.id}`,
+          reasoning: options?.reasoning,
+        });
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            stream.push({ type: "start", partial });
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "runaway thinking on primary",
+              partial,
+            });
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: "recovered on fallback" }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const out = await piHarness({
+        streamFn,
+        maxTurnThinkingChars: 8,
+        maxTurnThinkingMs: 60_000,
+        fallbackModels: ["openai/gpt-5.4"],
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          reasoning: "high",
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890",
+            OPENAI_API_KEY: "sk-oai-test-key-1234567890",
+          },
+        }),
+      );
+
+      expect(out).toBe("recovered on fallback");
+      expect(calls).toEqual([
+        { model: "anthropic/claude-opus-4-6", reasoning: "high" },
+        { model: "anthropic/claude-opus-4-6", reasoning: "low" },
+        { model: "openai/gpt-5.4", reasoning: "high" },
+      ]);
+    });
+
+    it("surfaces HarnessError with kind='timeout' when step-down retry also hits thinking limit and no fallback exists", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-exhausted-");
+      const reasonings: SimpleStreamOptions["reasoning"][] = [];
+
+      const streamFn: StreamFn = (model, _context, options) => {
+        reasonings.push(options?.reasoning);
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "still thinking forever",
+            partial,
+          });
+        });
+        return stream;
+      };
+
+      let caught: unknown;
+      try {
+        await piHarness({
+          streamFn,
+          maxTurnThinkingChars: 8,
+          maxTurnThinkingMs: 60_000,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            reasoning: "high",
+          }),
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(reasonings).toEqual(["high", "low"]);
+      expect(caught).toBeInstanceOf(HarnessError);
+      expect((caught as HarnessError).kind).toBe("timeout");
+      expect((caught as HarnessError).message).toBe(
+        "pi turn thinking exceeded 8 chars",
+      );
+    });
+
+    it("allows 0 to disable maxTurnThinkingChars and maxTurnThinkingMs", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-disabled-");
+      const streamFn: StreamFn = (model) => {
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "a".repeat(200),
+            partial,
+          });
+          setTimeout(() => {
+            stream.push({
+              type: "done",
+              reason: "stop",
+              message: makeAssistantMessage(
+                model,
+                [{ type: "text", text: "ok" }],
+                "stop",
+              ),
+            });
+          }, 40);
+        });
+        return stream;
+      };
+
+      const out = await piHarness({
+        streamFn,
+        maxTurnThinkingChars: 0,
+        maxTurnThinkingMs: 0,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          reasoning: "high",
+        }),
+      );
+      expect(out).toBe("ok");
+    });
+
+    it("unrefs thinking timers and clears them on completion and abort without leaking handles", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-timer-cleanup-");
+      const activeThinkingTimers = new Set<ReturnType<typeof setTimeout>>();
+      let unrefCalled = false;
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
+      const THINKING_BUDGET_MS = 43_210;
+
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+        cb: (...args: unknown[]) => void,
+        ms?: number,
+        ...args: unknown[]
+      ) => {
+        const handle = origSetTimeout(cb, ms, ...args);
+        if (ms === THINKING_BUDGET_MS) {
+          activeThinkingTimers.add(handle);
+          const origUnref = handle.unref?.bind(handle);
+          if (origUnref) {
+            handle.unref = () => {
+              unrefCalled = true;
+              return origUnref();
+            };
+          }
+        }
+        return handle;
+      }) as typeof setTimeout);
+
+      vi.spyOn(globalThis, "clearTimeout").mockImplementation(((
+        handle?: ReturnType<typeof setTimeout>,
+      ) => {
+        if (handle !== undefined) activeThinkingTimers.delete(handle);
+        return origClearTimeout(handle);
+      }) as typeof clearTimeout);
+
+      // 1) Normal completion clears the thinking timer.
+      const doneStreamFn: StreamFn = (model) => {
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial });
+          stream.push({ type: "thinking_start", contentIndex: 0, partial });
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: 0,
+            delta: "ok",
+            partial,
+          });
+          stream.push({
+            type: "done",
+            reason: "stop",
+            message: makeAssistantMessage(
+              model,
+              [{ type: "text", text: "done" }],
+              "stop",
+            ),
+          });
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({
+          streamFn: doneStreamFn,
+          maxTurnThinkingMs: THINKING_BUDGET_MS,
+        }).review(makeHarnessContext(workdir, { agentic: false })),
+      ).resolves.toBe("done");
+
+      expect(unrefCalled).toBe(true);
+      expect(activeThinkingTimers.size).toBe(0);
+
+      // 2) Thrown stream error also clears the thinking timer in finally.
+      const errorStreamFn: StreamFn = (model) => {
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial });
+          stream.push({ type: "thinking_start", contentIndex: 0, partial });
+          stream.push({
+            type: "error",
+            reason: "error",
+            error: makeAssistantMessage(model, [], "error", "400 bad request"),
+          });
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({
+          streamFn: errorStreamFn,
+          maxTurnThinkingMs: THINKING_BUDGET_MS,
+          maxTurnRetries: 0,
+        }).review(makeHarnessContext(workdir, { agentic: false })),
+      ).rejects.toBeInstanceOf(HarnessError);
+
+      expect(activeThinkingTimers.size).toBe(0);
     });
   });
 });
