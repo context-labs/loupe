@@ -3466,12 +3466,19 @@ async function produceReviewCore(input: {
         // In an ensemble, this runs per leg against shared counts; a leg that
         // dies on the fallback too must not leave "fallback" behind to taint the
         // survivors' mode.
+        const primaryTimedOut =
+          primaryFailed &&
+          primaryErr instanceof HarnessError &&
+          primaryErr.kind === "timeout";
+        const fallbackReasoning = primaryTimedOut
+          ? stepDownReasoningForTimeout(leg.reasoning)
+          : leg.reasoning;
         const fallbackRaw = await invokeRaw({
           systemPrompt: legPrompts.headlessSystem,
           userPrompt: headlessUserPrompt,
           agentic: false,
           maxTurns: leg.maxTurns,
-          reasoning: leg.reasoning,
+          reasoning: fallbackReasoning,
           cacheKey: legCacheKey,
           phase: model ? `fallback:${model}` : "fallback",
           onResolvedModel: (resolved) => {
@@ -3903,6 +3910,24 @@ async function produceReviewCore(input: {
       cacheRetention: leg.cacheRetention,
     });
 
+    const isExcludedTarget = (
+      candidate: EnsembleVerifierTarget,
+      excluded: EnsembleVerifierTarget | undefined,
+    ): boolean => {
+      if (!excluded) return false;
+      if (candidate === excluded || candidate.key === excluded.key) return true;
+      if (candidate.harness.name !== excluded.harness.name) return false;
+      if (excluded.model === undefined && candidate.model === undefined) {
+        return true;
+      }
+      if (excluded.model !== undefined && candidate.model !== undefined) {
+        return (
+          normalizeModelId(candidate.model) === normalizeModelId(excluded.model)
+        );
+      }
+      return false;
+    };
+
     const pickNonAuthorVerifier = (
       authorVotersInput: readonly string[],
       allowAnchorFallback: boolean,
@@ -3911,29 +3936,22 @@ async function produceReviewCore(input: {
         readonly excludeTarget?: EnsembleVerifierTarget;
       },
     ): EnsembleVerifierTarget | undefined => {
+      const excluded = pickOpts?.excludeTarget;
       if (hasExplicitVerifier && !pickOpts?.bypassExplicitVerifier) {
-        return defaultVerifier;
+        return isExcludedTarget(defaultVerifier, excluded)
+          ? undefined
+          : defaultVerifier;
       }
       if (!ensembleLegs || survivingLegs.length === 0) {
-        return allowAnchorFallback ? defaultVerifier : undefined;
+        if (!allowAnchorFallback) return undefined;
+        return isExcludedTarget(defaultVerifier, excluded)
+          ? undefined
+          : defaultVerifier;
       }
-      const excluded = pickOpts?.excludeTarget;
-      const excludedModel =
-        excluded?.model !== undefined
-          ? normalizeModelId(excluded.model)
-          : undefined;
       const candidateLegs = excluded
-        ? survivingLegs.filter((leg) => {
-            if (toLegVerifierTarget(leg).key === excluded.key) return false;
-            if (
-              excludedModel !== undefined &&
-              leg.harness.name === excluded.harness.name &&
-              normalizeModelId(leg.effectiveModel) === excludedModel
-            ) {
-              return false;
-            }
-            return true;
-          })
+        ? survivingLegs.filter(
+            (leg) => !isExcludedTarget(toLegVerifierTarget(leg), excluded),
+          )
         : survivingLegs;
       const authorVoters = new Set(authorVotersInput);
       const authorModels = new Set(
@@ -3983,12 +4001,23 @@ async function produceReviewCore(input: {
       }
       if (
         defaultVerifier.model !== undefined &&
-        !pickOpts?.bypassExplicitVerifier
+        !pickOpts?.bypassExplicitVerifier &&
+        !isExcludedTarget(defaultVerifier, excluded)
       ) {
         return defaultVerifier;
       }
       const fallbackLeg = candidateLegs[0];
-      return fallbackLeg ? toLegVerifierTarget(fallbackLeg) : defaultVerifier;
+      if (fallbackLeg) {
+        return toLegVerifierTarget(fallbackLeg);
+      }
+      if (
+        isExcludedTarget(defaultVerifier, excluded) ||
+        excluded !== undefined ||
+        pickOpts?.bypassExplicitVerifier
+      ) {
+        return undefined;
+      }
+      return defaultVerifier;
     };
 
     const findingAuthorVoters = (f: Finding): readonly string[] => {
@@ -4119,7 +4148,312 @@ async function produceReviewCore(input: {
                       : {}),
                   },
                 );
-                return { target, findingIndices, concernIndices, v };
+                const failedVerifiers: string[] = [];
+                const recordFailedVerifier = (
+                  t: EnsembleVerifierTarget,
+                ): void => {
+                  const label = `verify:${t.model ?? t.harness.name}`;
+                  if (!failedVerifiers.includes(label)) {
+                    failedVerifiers.push(label);
+                  }
+                };
+
+                if (v.status !== "failed" && v.status !== "invalid") {
+                  return {
+                    target,
+                    findingIndices,
+                    concernIndices,
+                    v,
+                    failedVerifiers,
+                  };
+                }
+                if (req.signal?.aborted) {
+                  recordFailedVerifier(target);
+                  return {
+                    target,
+                    findingIndices,
+                    concernIndices,
+                    v,
+                    failedVerifiers,
+                  };
+                }
+
+                // Collect findings and concerns that did not receive a verdict on
+                // the failed/invalid pass and attempt bounded 1-hop fallback to
+                // another ensemble leg (preferring non-author legs and bypassing
+                // any explicit verifier short-circuit).
+                const fallbackGroups = new Map<
+                  string,
+                  {
+                    target: EnsembleVerifierTarget;
+                    localFindingIndices: number[];
+                    localConcernIndices: number[];
+                  }
+                >();
+                const addToFallbackGroup = (
+                  fbTarget: EnsembleVerifierTarget,
+                  localFindingIdx?: number,
+                  localConcernIdx?: number,
+                ): void => {
+                  let group = fallbackGroups.get(fbTarget.key);
+                  if (!group) {
+                    group = {
+                      target: fbTarget,
+                      localFindingIndices: [],
+                      localConcernIndices: [],
+                    };
+                    fallbackGroups.set(fbTarget.key, group);
+                  }
+                  if (localFindingIdx !== undefined) {
+                    group.localFindingIndices.push(localFindingIdx);
+                  }
+                  if (localConcernIdx !== undefined) {
+                    group.localConcernIndices.push(localConcernIdx);
+                  }
+                };
+
+                let unrecoveredWithoutFallback = 0;
+                findingIndices.forEach((origIdx, localIdx) => {
+                  if (
+                    v.confirmedIds.has(localIdx) ||
+                    v.rejectedIds.has(localIdx)
+                  ) {
+                    return;
+                  }
+                  const f = inline[origIdx];
+                  if (!f) return;
+                  const fbTarget = pickNonAuthorVerifier(
+                    findingAuthorVoters(f),
+                    true,
+                    {
+                      bypassExplicitVerifier: true,
+                      excludeTarget: target,
+                    },
+                  );
+                  if (!fbTarget) {
+                    unrecoveredWithoutFallback += 1;
+                    return;
+                  }
+                  addToFallbackGroup(fbTarget, localIdx, undefined);
+                });
+                concernIndices.forEach((origIdx, localIdx) => {
+                  if (
+                    v.confirmedConcernIds.has(localIdx) ||
+                    v.rejectedConcernIds.has(localIdx)
+                  ) {
+                    return;
+                  }
+                  const c = review.concerns[origIdx];
+                  if (!c) return;
+                  const concernAuthors = c.model
+                    ? [normalizeModelId(c.model)]
+                    : [];
+                  const fbTarget = pickNonAuthorVerifier(concernAuthors, true, {
+                    bypassExplicitVerifier: true,
+                    excludeTarget: target,
+                  });
+                  if (!fbTarget) {
+                    unrecoveredWithoutFallback += 1;
+                    return;
+                  }
+                  addToFallbackGroup(fbTarget, undefined, localIdx);
+                });
+
+                if (fallbackGroups.size === 0) {
+                  recordFailedVerifier(target);
+                  return {
+                    target,
+                    findingIndices,
+                    concernIndices,
+                    v,
+                    failedVerifiers,
+                  };
+                }
+
+                logger.warn(
+                  "Majority verification failed; falling back to panel verifier",
+                  {
+                    failedVerifier: target.model ?? target.harness.name,
+                    status: v.status,
+                    fallbackTargets: [...fallbackGroups.values()].map(
+                      (g) => g.target.model ?? g.target.harness.name,
+                    ),
+                  },
+                );
+
+                const mergedKeptByIdx = new Map(v.keptByIdx);
+                const mergedConfirmedIds = new Set(v.confirmedIds);
+                const mergedRejectedIds = new Set(v.rejectedIds);
+                const mergedDuplicateOfByIdx = new Map(v.duplicateOfByIdx);
+                const mergedKeptConcernsByIdx = new Map(v.keptConcernsByIdx);
+                const mergedConfirmedConcernIds = new Set(
+                  v.confirmedConcernIds,
+                );
+                const mergedRejectedConcernIds = new Set(v.rejectedConcernIds);
+                const hadPrimaryVerdict =
+                  v.confirmedIds.size > 0 ||
+                  v.rejectedIds.size > 0 ||
+                  v.confirmedConcernIds.size > 0 ||
+                  v.rejectedConcernIds.size > 0;
+                const mergedVerifyModels = hadPrimaryVerdict
+                  ? [...v.verifyModels]
+                  : [];
+                let mergedCalibratedConcerns = v.calibratedConcerns;
+                let effectiveStatus: ReviewDiagnostics["verify"] =
+                  unrecoveredWithoutFallback > 0 ? v.status : "passed";
+                let effectiveVerifyModel = hadPrimaryVerdict
+                  ? v.verifyModel
+                  : undefined;
+                let effectiveVerifyHarness = v.verifyHarness;
+
+                const fbResults = await Promise.all(
+                  [...fallbackGroups.values()].map(
+                    async ({
+                      target: fbTarget,
+                      localFindingIndices,
+                      localConcernIndices,
+                    }) => {
+                      const fbFindings = localFindingIndices
+                        .map((localIdx) => {
+                          const origIdx = findingIndices[localIdx];
+                          return origIdx !== undefined
+                            ? inline[origIdx]
+                            : undefined;
+                        })
+                        .filter((f): f is Finding => f !== undefined);
+                      const fbConcerns = localConcernIndices
+                        .map((localIdx) => {
+                          const origIdx = concernIndices[localIdx];
+                          return origIdx !== undefined
+                            ? review.concerns[origIdx]
+                            : undefined;
+                        })
+                        .filter((c): c is Concern => c !== undefined);
+                      const fbV = await verifyInline(
+                        req,
+                        cacheKeyPrefix,
+                        files,
+                        fbFindings,
+                        fbConcerns,
+                        harnessCwd,
+                        hasCheckout,
+                        {
+                          ...effectiveVerifyOpts,
+                          harness: fbTarget.harness,
+                          harnessEnv: fbTarget.harnessEnv,
+                          model: fbTarget.model,
+                          reasoning: fbTarget.reasoning,
+                          maxTurns: fbTarget.maxTurns,
+                          cacheRetention: fbTarget.cacheRetention,
+                          cacheSuffix: `majority-fallback/${fbTarget.harness.name}`,
+                        },
+                      );
+                      return {
+                        fbTarget,
+                        localFindingIndices,
+                        localConcernIndices,
+                        fbV,
+                      };
+                    },
+                  ),
+                );
+
+                for (const {
+                  fbTarget,
+                  localFindingIndices,
+                  localConcernIndices,
+                  fbV,
+                } of fbResults) {
+                  for (const m of fbV.verifyModels) {
+                    if (!mergedVerifyModels.includes(m)) {
+                      mergedVerifyModels.push(m);
+                    }
+                  }
+                  mergedCalibratedConcerns =
+                    mergedCalibratedConcerns || fbV.calibratedConcerns;
+                  if (fbV.status === "passed") {
+                    effectiveVerifyModel =
+                      fbV.verifyModel ?? effectiveVerifyModel;
+                    effectiveVerifyHarness = fbV.verifyHarness;
+                  } else {
+                    effectiveStatus = mergeVerifyStatus(
+                      effectiveStatus === "passed" ? v.status : effectiveStatus,
+                      fbV.status,
+                    );
+                    recordFailedVerifier(target);
+                    recordFailedVerifier(fbTarget);
+                  }
+                  localFindingIndices.forEach((origLocalIdx, fbLocalIdx) => {
+                    if (fbV.confirmedIds.has(fbLocalIdx)) {
+                      mergedConfirmedIds.add(origLocalIdx);
+                      const kept = fbV.keptByIdx.get(fbLocalIdx);
+                      if (kept) mergedKeptByIdx.set(origLocalIdx, kept);
+                      const dup = fbV.duplicateOfByIdx.get(fbLocalIdx);
+                      if (dup !== undefined) {
+                        mergedDuplicateOfByIdx.set(origLocalIdx, dup);
+                      }
+                    } else if (fbV.rejectedIds.has(fbLocalIdx)) {
+                      mergedRejectedIds.add(origLocalIdx);
+                      mergedKeptByIdx.delete(origLocalIdx);
+                    }
+                  });
+                  localConcernIndices.forEach((origLocalIdx, fbLocalIdx) => {
+                    if (fbV.confirmedConcernIds.has(fbLocalIdx)) {
+                      mergedConfirmedConcernIds.add(origLocalIdx);
+                      const kept = fbV.keptConcernsByIdx.get(fbLocalIdx);
+                      if (kept) mergedKeptConcernsByIdx.set(origLocalIdx, kept);
+                    } else if (fbV.rejectedConcernIds.has(fbLocalIdx)) {
+                      mergedRejectedConcernIds.add(origLocalIdx);
+                      mergedKeptConcernsByIdx.delete(origLocalIdx);
+                    }
+                  });
+                }
+
+                if (effectiveStatus !== "passed") {
+                  recordFailedVerifier(target);
+                  if (mergedVerifyModels.length === 0) {
+                    for (const m of v.verifyModels) {
+                      if (!mergedVerifyModels.includes(m)) {
+                        mergedVerifyModels.push(m);
+                      }
+                    }
+                  }
+                }
+
+                const mergedKept: Finding[] = [];
+                for (let i = 0; i < findingIndices.length; i++) {
+                  const f = mergedKeptByIdx.get(i);
+                  if (f) mergedKept.push(f);
+                }
+                const mergedKeptConcerns: Concern[] = [];
+                for (let j = 0; j < concernIndices.length; j++) {
+                  const c = mergedKeptConcernsByIdx.get(j);
+                  if (c) mergedKeptConcerns.push(c);
+                }
+
+                return {
+                  target,
+                  findingIndices,
+                  concernIndices,
+                  v: {
+                    ...v,
+                    kept: mergedKept,
+                    keptByIdx: mergedKeptByIdx,
+                    confirmedIds: mergedConfirmedIds,
+                    rejectedIds: mergedRejectedIds,
+                    duplicateOfByIdx: mergedDuplicateOfByIdx,
+                    keptConcerns: mergedKeptConcerns,
+                    keptConcernsByIdx: mergedKeptConcernsByIdx,
+                    confirmedConcernIds: mergedConfirmedConcernIds,
+                    rejectedConcernIds: mergedRejectedConcernIds,
+                    calibratedConcerns: mergedCalibratedConcerns,
+                    status: effectiveStatus,
+                    verifyModel: effectiveVerifyModel ?? v.verifyModel,
+                    verifyModels: mergedVerifyModels,
+                    verifyHarness: effectiveVerifyHarness,
+                  },
+                  failedVerifiers,
+                };
               },
             ),
           );
@@ -4344,6 +4678,7 @@ async function produceReviewCore(input: {
         findingIndices,
         concernIndices,
         v,
+        failedVerifiers,
       } of majorityOutcomes) {
         verify = mergeVerifyStatus(verify, v.status);
         recordVerifyAttribution(
@@ -4354,7 +4689,15 @@ async function produceReviewCore(input: {
               : [],
           v.verifyHarness,
         );
-        if (v.status === "failed" || v.status === "invalid") {
+        for (const label of failedVerifiers) {
+          if (!verifyDegradedLegs.includes(label)) {
+            verifyDegradedLegs.push(label);
+          }
+        }
+        if (
+          failedVerifiers.length === 0 &&
+          (v.status === "failed" || v.status === "invalid")
+        ) {
           const label = `verify:${target.model ?? target.harness.name}`;
           if (!verifyDegradedLegs.includes(label)) {
             verifyDegradedLegs.push(label);
@@ -5123,6 +5466,31 @@ export type VerifyShard = {
   readonly concerns: readonly Concern[];
 };
 
+/**
+ * Lower `"xhigh"`, `"high"`, or `"medium"` reasoning effort to `"low"` after a
+ * timeout so headless fallbacks and verify-shard retries spend their budget on
+ * synthesis instead of extended thinking. Never raises `"low"`, `"minimal"`,
+ * `"none"`, or `undefined`.
+ */
+export function stepDownReasoningForTimeout(
+  reasoning: ReasoningEffort | undefined,
+): ReasoningEffort | undefined;
+export function stepDownReasoningForTimeout(
+  reasoning: string | undefined,
+): string | undefined;
+export function stepDownReasoningForTimeout(
+  reasoning: string | undefined,
+): string | undefined {
+  switch (reasoning) {
+    case "xhigh":
+    case "high":
+    case "medium":
+      return "low";
+    default:
+      return reasoning;
+  }
+}
+
 type VerifyShardOutcome = {
   readonly status: "passed" | "invalid" | "failed";
   readonly keptFindings: ReadonlyMap<number, Finding>;
@@ -5130,6 +5498,8 @@ type VerifyShardOutcome = {
   readonly rejectedIds: ReadonlySet<number>;
   readonly duplicateOfByIdx: ReadonlyMap<number, number>;
   readonly keptConcerns: ReadonlyMap<number, Concern>;
+  readonly confirmedConcernIds: ReadonlySet<number>;
+  readonly rejectedConcernIds: ReadonlySet<number>;
   readonly calibrated: number;
   readonly calibratedConcerns: boolean;
   readonly synthesizedSuggestions: number;
@@ -5283,6 +5653,8 @@ async function verifyInline(
   duplicateOfByIdx: ReadonlyMap<number, number>;
   keptConcerns: Concern[];
   keptConcernsByIdx: ReadonlyMap<number, Concern>;
+  confirmedConcernIds: ReadonlySet<number>;
+  rejectedConcernIds: ReadonlySet<number>;
   calibratedConcerns: boolean;
   status: ReviewDiagnostics["verify"];
   verifyModel: string | undefined;
@@ -5359,6 +5731,8 @@ async function verifyInline(
       rejectedIds: new Set(),
       duplicateOfByIdx: new Map(),
       keptConcerns,
+      confirmedConcernIds: new Set(),
+      rejectedConcernIds: new Set(),
       calibrated: 0,
       calibratedConcerns: false,
       synthesizedSuggestions: 0,
@@ -5400,9 +5774,11 @@ async function verifyInline(
 
     const runShardAttempt = async (
       attemptIdx: 0 | 1,
+      attemptReasoning: ReasoningEffort | undefined,
     ): Promise<{
       readonly outcome: VerifyShardOutcome;
       readonly retryable: boolean;
+      readonly timedOut: boolean;
     }> => {
       const attemptCacheKey =
         shardCacheKey === undefined
@@ -5449,7 +5825,7 @@ async function verifyInline(
               env: verifyHarnessEnv,
               whipConfig: req.whipConfig,
               maxTurns: verifyMaxTurns,
-              reasoning: verifyReasoning,
+              reasoning: attemptReasoning,
               cacheKey: attemptCacheKey,
               cacheRetention: verifyCacheRetention,
               signal: req.signal,
@@ -5583,6 +5959,7 @@ async function verifyInline(
           return {
             outcome: keepAllInShard(shard, "invalid", shardResolvedModel),
             retryable: !req.signal?.aborted,
+            timedOut: false,
           };
         }
 
@@ -5670,6 +6047,8 @@ async function verifyInline(
         });
 
         const keptConcerns = new Map<number, Concern>();
+        const confirmedConcernIds = new Set<number>();
+        const rejectedConcernIds = new Set<number>();
         let calibratedConcerns = false;
         shard.concerns.forEach((c, localIdx) => {
           const globalIdx = shard.concernIndices[localIdx];
@@ -5677,11 +6056,15 @@ async function verifyInline(
           if (globalIdx === undefined || globalVerdictId === undefined) return;
           const v = result.verdicts.get(globalVerdictId);
           if (v?.real === false) {
+            rejectedConcernIds.add(globalIdx);
             req.logger.info("Verification rejected a concern", {
               title: c.title,
               reason: v.reason,
             });
             return;
+          }
+          if (v?.real === true) {
+            confirmedConcernIds.add(globalIdx);
           }
           const nextSeverity = calibrateSeverity(c.severity, v?.severity);
           if (nextSeverity !== c.severity) {
@@ -5707,6 +6090,8 @@ async function verifyInline(
             rejectedIds,
             duplicateOfByIdx,
             keptConcerns,
+            confirmedConcernIds,
+            rejectedConcernIds,
             calibrated,
             calibratedConcerns,
             synthesizedSuggestions,
@@ -5716,6 +6101,7 @@ async function verifyInline(
               : {}),
           },
           retryable: false,
+          timedOut: false,
         };
       } catch (err) {
         req.logger.warn("Verification pass failed; keeping shard findings", {
@@ -5728,24 +6114,32 @@ async function verifyInline(
           !isNonRetryableHarnessError(err) &&
           !req.signal?.aborted &&
           !(err instanceof Error && err.name === "AbortError");
+        const timedOut = err instanceof HarnessError && err.kind === "timeout";
         return {
           outcome: keepAllInShard(shard, "failed", shardResolvedModel),
           retryable,
+          timedOut,
         };
       }
     };
 
-    const first = await runShardAttempt(0);
+    const first = await runShardAttempt(0, verifyReasoning);
     if (
       first.outcome.status !== "passed" &&
       first.retryable &&
       !req.signal?.aborted
     ) {
+      const retryReasoning = first.timedOut
+        ? stepDownReasoningForTimeout(verifyReasoning)
+        : verifyReasoning;
       req.logger.warn("Retrying failed verify shard once", {
         status: first.outcome.status,
+        ...(first.timedOut && retryReasoning !== verifyReasoning
+          ? { reasoning: retryReasoning }
+          : {}),
         ...(sharded ? { shardIdx: shard.shardIdx } : {}),
       });
-      const second = await runShardAttempt(1);
+      const second = await runShardAttempt(1, retryReasoning);
       return second.outcome;
     }
     return first.outcome;
@@ -5762,6 +6156,8 @@ async function verifyInline(
   const rejectedIds = new Set<number>();
   const duplicateOfByIdx = new Map<number, number>();
   const keptConcernsByIdx = new Map<number, Concern>();
+  const confirmedConcernIds = new Set<number>();
+  const rejectedConcernIds = new Set<number>();
   let anyFailed = false;
   let anyInvalid = false;
   let calibrated = 0;
@@ -5790,6 +6186,8 @@ async function verifyInline(
       duplicateOfByIdx.set(idx, duplicateOf);
     }
     for (const [idx, c] of outcome.keptConcerns) keptConcernsByIdx.set(idx, c);
+    for (const idx of outcome.confirmedConcernIds) confirmedConcernIds.add(idx);
+    for (const idx of outcome.rejectedConcernIds) rejectedConcernIds.add(idx);
   }
   const finalVerifyModels =
     shardVerifyModels.length > 0
@@ -5839,6 +6237,8 @@ async function verifyInline(
     duplicateOfByIdx,
     keptConcerns,
     keptConcernsByIdx,
+    confirmedConcernIds,
+    rejectedConcernIds,
     calibratedConcerns,
     status,
     verifyModel: finalVerifyModel,

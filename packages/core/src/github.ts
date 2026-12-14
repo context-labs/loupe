@@ -683,20 +683,58 @@ export function parseChangedLinesFromPatch(patch: string): Set<number> {
   return touched;
 }
 
+const GIT_DIFF_PATH_CHUNK_MAX_PATHS = 200;
+const GIT_DIFF_PATH_CHUNK_MAX_BYTES = 32 * 1024;
+
+function chunkGitPathspecs(paths: ReadonlySet<string>): string[][] {
+  const chunks: string[][] = [];
+  let current: string[] = [];
+  let currentBytes = 0;
+  for (const p of paths) {
+    if (!p) continue;
+    const bytes = Buffer.byteLength(p, "utf8") + 1;
+    if (
+      current.length > 0 &&
+      (current.length >= GIT_DIFF_PATH_CHUNK_MAX_PATHS ||
+        currentBytes + bytes > GIT_DIFF_PATH_CHUNK_MAX_BYTES)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(p);
+    currentBytes += bytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
 /**
  * Compute per-file touched RIGHT-side line numbers between `base` and `head`
  * via local git (`git diff --no-ext-diff -U0 --no-renames`). Attempts a shallow
  * fetch for missing commits when full SHAs are given and passes ephemeral token
  * auth to `git diff` so partial clones (`--filter=blob:none`) with
- * `persist-credentials: false` can lazily fetch promisor blobs. Returns
- * `undefined` when `cwd` is not a git repo or either commit is unavailable.
+ * `persist-credentials: false` can lazily fetch promisor blobs. When `opts.paths`
+ * is provided, scopes `git --literal-pathspecs diff` to those exact paths in
+ * bounded chunks (returning `new Map()` when `paths` is empty, and `undefined`
+ * fail-closed if any chunk fails). Returns `undefined` when `cwd` is not a git
+ * repo or either commit is unavailable.
  */
 export function changedLinesBetweenViaGit(
   cwd: string,
   base: string,
   head: string,
-  opts?: { readonly token?: string; readonly pullNumber?: number },
+  opts?: {
+    readonly token?: string;
+    readonly pullNumber?: number;
+    readonly paths?: ReadonlySet<string>;
+  },
 ): Map<string, Set<number>> | undefined {
+  const pathChunks =
+    opts?.paths !== undefined ? chunkGitPathspecs(opts.paths) : undefined;
+  if (pathChunks !== undefined && pathChunks.length === 0) {
+    return new Map();
+  }
   if (!existsSync(cwd) || !GIT_SHA_RE.test(base) || !GIT_SHA_RE.test(head)) {
     return undefined;
   }
@@ -711,19 +749,56 @@ export function changedLinesBetweenViaGit(
   ) {
     return undefined;
   }
-  const diff = spawnSync(
-    "git",
-    ["diff", "--no-ext-diff", "-U0", "--no-renames", base, head],
-    {
-      cwd,
-      env: minimalGitEnv(opts?.token),
-      encoding: "utf8",
-      timeout: GIT_COMPARE_TIMEOUT_MS,
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
-  if (diff.status !== 0 || diff.error) return undefined;
-  return parseChangedLinesFromDiff(diff.stdout);
+  const env = minimalGitEnv(opts?.token);
+  if (pathChunks === undefined) {
+    const diff = spawnSync(
+      "git",
+      ["diff", "--no-ext-diff", "-U0", "--no-renames", base, head],
+      {
+        cwd,
+        env,
+        encoding: "utf8",
+        timeout: GIT_COMPARE_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    if (diff.status !== 0 || diff.error) return undefined;
+    return parseChangedLinesFromDiff(diff.stdout);
+  }
+  const merged = new Map<string, Set<number>>();
+  for (const chunk of pathChunks) {
+    const diff = spawnSync(
+      "git",
+      [
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "-U0",
+        "--no-renames",
+        base,
+        head,
+        "--",
+        ...chunk,
+      ],
+      {
+        cwd,
+        env,
+        encoding: "utf8",
+        timeout: GIT_COMPARE_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    if (diff.status !== 0 || diff.error) return undefined;
+    for (const [filePath, lines] of parseChangedLinesFromDiff(diff.stdout)) {
+      const existing = merged.get(filePath);
+      if (existing) {
+        for (const ln of lines) existing.add(ln);
+      } else {
+        merged.set(filePath, lines);
+      }
+    }
+  }
+  return merged;
 }
 
 /**
@@ -6887,20 +6962,28 @@ export async function postReview(
     if (fp) fingerprints.set(f, fp);
   }
 
+  const needsIncrementalTouchedLines =
+    opts.touchedLinesByPath === undefined &&
+    policy === "resolve" &&
+    prior.threads.length > 0 &&
+    Boolean(opts.priorSha) &&
+    opts.priorSha !== opts.headSha;
+  const priorPaths = needsIncrementalTouchedLines
+    ? new Set(prior.threads.map((t) => t.path))
+    : undefined;
   let touchedLinesByPath =
     opts.touchedLinesByPath ??
-    (opts.workdir && opts.priorSha && opts.priorSha !== opts.headSha
+    (needsIncrementalTouchedLines && opts.workdir && opts.priorSha
       ? changedLinesBetweenViaGit(opts.workdir, opts.priorSha, opts.headSha, {
           ...(opts.gitToken ? { token: opts.gitToken } : {}),
           pullNumber: ref.pull_number,
+          paths: priorPaths,
         })
       : undefined);
   if (
     touchedLinesByPath === undefined &&
-    policy === "resolve" &&
-    prior.threads.length > 0 &&
-    opts.priorSha &&
-    opts.priorSha !== opts.headSha
+    needsIncrementalTouchedLines &&
+    opts.priorSha
   ) {
     touchedLinesByPath = await changedLinesBetweenViaApi(
       octokit,
@@ -6908,7 +6991,7 @@ export async function postReview(
       opts.priorSha,
       opts.headSha,
       logger,
-      new Set(prior.threads.map((t) => t.path)),
+      priorPaths,
     );
   }
 
