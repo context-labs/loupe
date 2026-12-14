@@ -386,6 +386,14 @@ describe("produceLocalReview and runLocalReview", () => {
             ],
           });
         }
+        if (ctx.phase?.startsWith("typecheck")) {
+          return JSON.stringify({
+            summary: "Type-check diagnostics already covered.",
+            findings: [],
+            concerns: [],
+            highlights: [],
+          });
+        }
         return JSON.stringify({
           summary: "Found a subtraction bug in add().",
           findings: [
@@ -434,14 +442,19 @@ describe("produceLocalReview and runLocalReview", () => {
       logger,
     });
 
-    // Primary + verify calls ran; no Octokit existed anywhere
-    expect(calls).toHaveLength(2);
+    // Primary + diagnostic typecheck follow-up + verify calls ran; no Octokit existed anywhere
+    expect(calls).toHaveLength(3);
     expect(calls[0]?.systemPrompt).toContain("Always validate user input.");
     expect(calls[0]?.userPrompt).toContain("Check arithmetic carefully.");
-    expect(calls[0]?.userPrompt).toContain(
+    expect(calls[0]?.cacheKey).toContain("loupe/local/");
+    expect(calls[1]?.phase).toBe("typecheck");
+    expect(calls[1]?.userPrompt).toContain(
       "src/calc.ts:2:1 error TS0001: mock diagnostic",
     );
-    expect(calls[0]?.cacheKey).toContain("loupe/local/");
+    expect(calls[2]?.phase).toBe("verify");
+    expect(calls[2]?.userPrompt).toContain(
+      "src/calc.ts:2:1 error TS0001: mock diagnostic",
+    );
 
     // Validation kept on-diff findings and moved line 99 to dropped notes
     expect(produced.dropped).toHaveLength(1);

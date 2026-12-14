@@ -1,6 +1,9 @@
 # GitHub Action
 
-`action.yml` is a composite action: it sets up Bun, installs loupe's production
+`action.yml` is a composite action: it checks for a compatible preinstalled
+Bun binary (`>= 1.4.0, < 2.0.0`) via `scripts/check-bun.sh` (skipping
+`oven-sh/setup-bun` when already available on `PATH`, and falling back to
+`oven-sh/setup-bun` otherwise), installs loupe's production
 deps, and runs the reviewer against the PR. The install
 (`scripts/install-deps.sh`) retries transient registry or cache failures up to
 3 attempts (2s, then 5s backoff); the third attempt targets
@@ -192,10 +195,17 @@ cross-model verification); when unset, verification uses the reviewer's
 ### Type-check ground truth (`verify-command`)
 
 Opt-in. Set `verify-command` to your project's type-check (e.g. `bunx tsc
---noEmit`) and loupe runs it once in the checkout before an agentic review,
-attaching the diagnostics for the changed files as ground truth. The model is
-told not to raise a type error the compiler doesn't report and to treat a
-reported error it missed as a finding. Your workflow must install the repo's
+--noEmit`) and loupe launches it eagerly once per checkout (memoized across
+reviewers). When verification is enabled (default), `verify-command` runs in
+parallel with prep and primary LLM reviewers so clean runs pay `max(tsc, llm)`
+instead of `tsc + llm`, and the verifier always receives the full compiler
+ground truth before judging findings. If `verify-command` finishes with real
+diagnostics on changed files or downstream callers, loupe runs a focused
+single-leg diagnostic follow-up pass before verification so compiler errors are
+never missed (with a fallback blocker concern if the follow-up pass fails on a
+non-zero exit). When `verify: false`, loupe awaits `verify-command` before
+primary review so the sole LLM pass receives compiler ground truth directly.
+Your workflow must install the repo's
 deps first (loupe does not), or the command skips silently. **Security:** this
 is read only from the base-controlled action input / `LOUPE_VERIFY_COMMAND`,
 never from a PR's `.loupe.json` (which is attacker-controlled on forks and
