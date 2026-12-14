@@ -33,6 +33,8 @@ export {
 } from "./errors";
 export {
   DEFAULT_COMPACTION_MAX_TOKENS,
+  DEFAULT_PI_MAX_TURN_THINKING_CHARS,
+  DEFAULT_PI_MAX_TURN_THINKING_MS,
   PI_CREDENTIAL_KEYS,
   clearPiPromptCacheKeyMemo,
   compactPiContext,
