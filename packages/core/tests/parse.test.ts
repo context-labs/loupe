@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   extractLastJsonObject,
   hasVerdictsShape,
+  isLeakedToolCallOnlyOutput,
   parseReviewOutput,
   parseVerification,
 } from "../src/parse";
@@ -340,5 +341,45 @@ describe("parseReviewOutput — loupe marker neutralization (N7/N10)", () => {
     expect(parseReviewOutput(sameLineQuotedBrace).review.summary).toBe(
       "Recovered",
     );
+  });
+});
+
+describe("isLeakedToolCallOnlyOutput", () => {
+  it("detects raw closed, truncated, special-token, and fenced tool-call leaks", () => {
+    expect(
+      isLeakedToolCallOnlyOutput(
+        "<tool_call>bash<arg_key>command</arg_key><arg_value>rg foo src/",
+      ),
+    ).toBe(true);
+    expect(
+      isLeakedToolCallOnlyOutput(
+        "<tool_call>read</tool_call>\n<tool_call>bash<arg_key>command</arg_key>",
+      ),
+    ).toBe(true);
+    expect(
+      isLeakedToolCallOnlyOutput(
+        '```xml\n<function_calls><invoke name="read"></invoke></function_calls>\n```',
+      ),
+    ).toBe(true);
+    expect(
+      isLeakedToolCallOnlyOutput(
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.read:0<|tool_call_end|><|tool_calls_section_end|>",
+      ),
+    ).toBe(true);
+  });
+
+  it("returns false for empty text and for substantive prose mentioning tool-call tags", () => {
+    expect(isLeakedToolCallOnlyOutput("")).toBe(false);
+    expect(isLeakedToolCallOnlyOutput("   ")).toBe(false);
+    expect(
+      isLeakedToolCallOnlyOutput(
+        "Found a bug in src/parser.ts:42 where <tool_call> tags are not escaped.",
+      ),
+    ).toBe(false);
+    expect(
+      isLeakedToolCallOnlyOutput(
+        "<tool_call>read</tool_call>\nLine 10 has a null dereference.",
+      ),
+    ).toBe(false);
   });
 });

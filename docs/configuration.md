@@ -216,10 +216,12 @@ Two scopes:
   isolation; stateless `whip` shards share the verifier's base `cacheKey` for
   KV-cache prefix reuse while stateful harnesses like `pi` keep distinct
   `:verify:<idx>` shard keys.
-  When a verifier shard returns non-empty malformed JSON or prose, loupe first
-  runs a single-turn headless JSON syntax repair attempt (`agentic: false`,
-  `maxTurns: 1`, `reasoning: "low"`, omitting unjudged indices rather than
-  fabricating verdicts). If a shard still errors or returns an invalid verdict
+  When a verifier shard returns non-empty malformed JSON or prose (excluding
+  output consisting solely of closed or truncated leaked tool-call markup,
+  which skips JSON repair and continues directly to the remaining retry and
+  fallback recovery steps), loupe first runs a single-turn headless JSON syntax
+  repair attempt (`agentic: false`, `maxTurns: 1`, `reasoning: "low"`, omitting
+  unjudged indices rather than fabricating verdicts). If a shard still errors or returns an invalid verdict
   set and the failure is retryable (not `quota`, `rate-limit`, or aborted),
   loupe retries that shard once (with a distinct `/retry` cache key on stateful
   harnesses, and stepping `verifyReasoning`/`reasoning` down from `xhigh`,

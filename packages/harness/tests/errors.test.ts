@@ -7,12 +7,32 @@ import {
 } from "../src/errors";
 
 describe("classifyHarnessError", () => {
-  it("maps billing/quota messages to 'quota'", () => {
+  it("maps billing/quota/budget-cap messages to 'quota'", () => {
     expect(classifyHarnessError("402 Payment Required")).toBe("quota");
     expect(classifyHarnessError("insufficient balance")).toBe("quota");
     expect(classifyHarnessError("quota exceeded")).toBe("quota");
     expect(classifyHarnessError("billing: account suspended")).toBe("quota");
     expect(classifyHarnessError("error", 402)).toBe("quota");
+    expect(
+      classifyHarnessError(
+        '422: {"message":"Budget has been exceeded! Key=test-key Current cost: 2000.45, Max budget: 2000.0","type":"budget_exceeded","param":null,"code":"422"}',
+      ),
+    ).toBe("quota");
+    expect(classifyHarnessError("Monthly budget exceeded for key")).toBe(
+      "quota",
+    );
+    expect(classifyHarnessError("spend limit exceeded")).toBe("quota");
+    expect(classifyHarnessError("credit_limit_exceeded")).toBe("quota");
+  });
+
+  it("does not misclassify non-billing turn/token/context budgets or generic 422s as 'quota'", () => {
+    expect(classifyHarnessError("turn budget exceeded")).toBe("unknown");
+    expect(classifyHarnessError("token budget exceeded")).toBe("unknown");
+    expect(classifyHarnessError("context budget exceeded")).toBe("unknown");
+    expect(classifyHarnessError("thinking budget exceeded")).toBe("unknown");
+    expect(classifyHarnessError("422 Unprocessable Entity: bad schema")).toBe(
+      "unknown",
+    );
   });
 
   it("maps throttle messages (including transient per-minute quota limits) to 'rate-limit'", () => {
