@@ -38,6 +38,7 @@ import {
   prioritizeDeltaFiles,
   produceReview,
   publishReview,
+  stepDownReasoningForTimeout,
   renderPriorDiscussions,
   reviewResultFromProduced,
   runReview,
@@ -6642,5 +6643,512 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     expect(res.clearedThreadIds).toBeUndefined();
     expect(api.calls).not.toContain("resolve:thread:svc/deleted.ts");
     expect(api.calls).not.toContain("dismissReview:777");
+  });
+
+  it("falls back to a non-author panel verifier on majority findings and concerns when explicit verifyModel fails or returns invalid output", async () => {
+    for (const primaryFailure of ["throw", "invalid"] as const) {
+      const verifyModelsCalled: Array<string | undefined> = [];
+      const api = fakeOctokit({});
+      const harness: Harness = {
+        name: "whip",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          if (
+            ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ) {
+            verifyModelsCalled.push(ctx.model);
+            if (ctx.model === "google/gemini-3-pro") {
+              if (primaryFailure === "throw") {
+                throw new Error("explicit majority verifier unavailable");
+              }
+              return "";
+            }
+            // Fallback verifier confirms finding 0 (calibrating blocker -> warning),
+            // rejects finding 1, confirms concern 2, and rejects concern 3.
+            return JSON.stringify({
+              verdicts: [
+                {
+                  index: 0,
+                  real: true,
+                  severity: "warning",
+                  reason: "Confirmed warning",
+                },
+                {
+                  index: 1,
+                  real: false,
+                  reason: "False positive finding",
+                },
+                {
+                  index: 2,
+                  real: true,
+                  reason: "Confirmed concern",
+                },
+                {
+                  index: 3,
+                  real: false,
+                  reason: "False positive concern",
+                },
+              ],
+            });
+          }
+          // OpenAI and Anthropic agree on 2 majority findings + 2 concerns;
+          // DeepSeek is a non-author leg on a third family.
+          const sharedFindings = [
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "blocker" as const,
+              title: "Unchecked boundary value",
+              body: "Input boundary is not validated before indexing.",
+            },
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning" as const,
+              title: "Spurious cache warning",
+              body: "Cache lookup may return null on cold boot.",
+            },
+          ];
+          const sharedConcerns = [
+            {
+              title: "Missing rollback path",
+              severity: "warning" as const,
+              detail: "Migration leaves partial state if step 2 fails.",
+            },
+            {
+              title: "Spurious architecture concern",
+              severity: "warning" as const,
+              detail: "Config loader runs synchronously on startup.",
+            },
+          ];
+          if (
+            ctx.model === "openai/gpt-5.4" ||
+            ctx.model === "anthropic/claude-opus-4-6"
+          ) {
+            return JSON.stringify({
+              summary: "Found issues.",
+              findings: sharedFindings,
+              concerns: ctx.model === "openai/gpt-5.4" ? sharedConcerns : [],
+              highlights: [],
+              checked: [],
+            });
+          }
+          return reviewJson([]);
+        },
+      };
+
+      const produced = await produceReview(
+        request(api, harness, checkout(), {
+          verifyModel: "google/gemini-3-pro",
+          ensembleModels: [
+            "openai/gpt-5.4",
+            "deepseek/deepseek-r1",
+            "anthropic/claude-opus-4-6",
+          ],
+        }),
+      );
+
+      // Primary verifier ran attempt 1 + shard retry, then fell back once to non-author leg.
+      expect(verifyModelsCalled, primaryFailure).toEqual([
+        "google/gemini-3-pro",
+        "google/gemini-3-pro",
+        "deepseek/deepseek-r1",
+      ]);
+      expect(produced.diagnostics.verify, primaryFailure).toBe("passed");
+      expect(produced.diagnostics.degradedLegs, primaryFailure).toEqual([]);
+      expect(isDegraded(produced.diagnostics), primaryFailure).toBe(false);
+      // Rejected finding and rejected concern must be dropped (not kept by fail-open).
+      expect(produced.inline, primaryFailure).toHaveLength(1);
+      expect(produced.inline[0]?.title, primaryFailure).toBe(
+        "Unchecked boundary value",
+      );
+      expect(produced.inline[0]?.severity, primaryFailure).toBe("warning");
+      expect(produced.inline[0]?.verifiedBy, primaryFailure).toBe(
+        "deepseek/deepseek-r1",
+      );
+      expect(produced.review.concerns, primaryFailure).toHaveLength(1);
+      expect(produced.review.concerns[0]?.title, primaryFailure).toBe(
+        "Missing rollback path",
+      );
+      expect(produced.diagnostics.verifyModels, primaryFailure).toEqual([
+        "deepseek/deepseek-r1",
+      ]);
+    }
+  });
+
+  it("degrades and fails open when majority fallback verifier also fails, and never re-runs excluded defaultVerifier when no other leg exists", async () => {
+    // 1. Both primary and fallback majority verifiers fail -> fail open, degraded, both recorded.
+    const bothCalled: Array<string | undefined> = [];
+    const api1 = fakeOctokit({});
+    const bothFailHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          bothCalled.push(ctx.model);
+          throw new Error(`verify failed on ${ctx.model}`);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Shared majority warning",
+            body: "Handler omits error propagation on async write.",
+          },
+        ]);
+      },
+    };
+    const bothFailed = await produceReview(
+      request(api1, bothFailHarness, checkout(), {
+        verifyModel: "google/gemini-3-pro",
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "deepseek/deepseek-r1",
+        ],
+      }),
+    );
+    expect(bothCalled).toEqual([
+      "google/gemini-3-pro",
+      "google/gemini-3-pro",
+      "anthropic/claude-opus-4-6",
+      "anthropic/claude-opus-4-6",
+    ]);
+    expect(bothFailed.diagnostics.verify).toBe("failed");
+    expect(isDegraded(bothFailed.diagnostics)).toBe(true);
+    expect(bothFailed.diagnostics.degradedLegs).toEqual(
+      expect.arrayContaining([
+        "verify:google/gemini-3-pro",
+        "verify:anthropic/claude-opus-4-6",
+      ]),
+    );
+    expect(bothFailed.inline).toHaveLength(1);
+
+    // 2. Regression for pickNonAuthorVerifier excluded-default bug:
+    // When every surviving ensemble leg matches the excluded verifyModel (so
+    // candidateLegs is empty after filtering excludeTarget), majority fallback
+    // must NOT re-run defaultVerifier.
+    const excludedDefaultVerifyCalls: Array<string | undefined> = [];
+    const api2 = fakeOctokit({});
+    const excludedDefaultHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          excludedDefaultVerifyCalls.push(ctx.model);
+          throw new Error("verifier failed");
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Same-model consensus finding",
+            body: "State update races with concurrent close.",
+          },
+        ]);
+      },
+    };
+    const excludedDefault = await produceReview(
+      request(api2, excludedDefaultHarness, checkout(), {
+        verifyModel: "openai/gpt-5.4",
+        ensembleModels: [
+          { model: "openai/gpt-5.4", reasoning: "high" },
+          { model: "openai/gpt-5.4", reasoning: "medium" },
+        ],
+      }),
+    );
+    // Strictly 2 verify calls (primary attempt + 1 shard retry), zero duplicate fallback call.
+    expect(excludedDefaultVerifyCalls).toEqual([
+      "openai/gpt-5.4",
+      "openai/gpt-5.4",
+    ]);
+    expect(excludedDefault.diagnostics.verify).toBe("failed");
+    expect(excludedDefault.diagnostics.degradedLegs).toEqual([
+      "verify:openai/gpt-5.4",
+    ]);
+    expect(excludedDefault.inline).toHaveLength(1);
+
+    // 3. Same excluded-default check for a sole-survivor concern when the other leg died.
+    const soleSurvivorVerifyCalls: Array<string | undefined> = [];
+    const api3 = fakeOctokit({});
+    const soleSurvivorHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          soleSurvivorVerifyCalls.push(ctx.model);
+          throw new Error("verifier failed");
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          throw new HarnessError("quota exceeded", "quota", 402);
+        }
+        return JSON.stringify({
+          summary: "Concern found.",
+          findings: [],
+          concerns: [
+            {
+              title: "Sole survivor concern",
+              severity: "warning",
+              detail: "Retry loop lacks jitter.",
+            },
+          ],
+          highlights: [],
+          checked: [],
+        });
+      },
+    };
+    const soleSurvivor = await produceReview(
+      request(api3, soleSurvivorHarness, checkout(), {
+        verifyModel: "openai/gpt-5.4",
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      }),
+    );
+    expect(soleSurvivorVerifyCalls).toEqual([
+      "openai/gpt-5.4",
+      "openai/gpt-5.4",
+    ]);
+    expect(soleSurvivor.diagnostics.verify).toBe("failed");
+    expect(soleSurvivor.diagnostics.degradedLegs).toEqual(
+      expect.arrayContaining([
+        "anthropic/claude-opus-4-6",
+        "verify:openai/gpt-5.4",
+      ]),
+    );
+    expect(soleSurvivor.review.concerns).toHaveLength(1);
+  });
+
+  it("stepDownReasoningForTimeout lowers xhigh/high/medium to low without raising lower levels", () => {
+    expect(stepDownReasoningForTimeout("xhigh")).toBe("low");
+    expect(stepDownReasoningForTimeout("high")).toBe("low");
+    expect(stepDownReasoningForTimeout("medium")).toBe("low");
+    expect(stepDownReasoningForTimeout("low")).toBe("low");
+    expect(stepDownReasoningForTimeout("minimal")).toBe("minimal");
+    expect(stepDownReasoningForTimeout("none")).toBe("none");
+    expect(stepDownReasoningForTimeout(undefined)).toBeUndefined();
+  });
+
+  it("steps down reasoning on timeout headless fallback and timeout verify-shard retry without altering non-timeout retries", async () => {
+    // 1. Headless fallback after timeout lowers high -> low, preserves low/undefined,
+    //    and keeps high unchanged after a non-timeout error.
+    for (const tc of [
+      {
+        label: "timeout high -> low",
+        err: new HarnessError("timed out", "timeout"),
+        reasoning: "high" as const,
+        expectedFallback: "low" as const,
+      },
+      {
+        label: "timeout medium -> low",
+        err: new HarnessError("timed out", "timeout"),
+        reasoning: "medium" as const,
+        expectedFallback: "low" as const,
+      },
+      {
+        label: "timeout low stays low",
+        err: new HarnessError("timed out", "timeout"),
+        reasoning: "low" as const,
+        expectedFallback: "low" as const,
+      },
+      {
+        label: "timeout undefined stays undefined",
+        err: new HarnessError("timed out", "timeout"),
+        reasoning: undefined,
+        expectedFallback: undefined,
+      },
+      {
+        label: "non-timeout high stays high",
+        err: new HarnessError("max turns reached", "unknown"),
+        reasoning: "high" as const,
+        expectedFallback: "high" as const,
+      },
+    ]) {
+      const seen: Array<{
+        agentic: boolean | undefined;
+        reasoning: string | undefined;
+      }> = [];
+      const api = fakeOctokit({});
+      const harness: Harness = {
+        name: "whip",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          seen.push({ agentic: ctx.agentic, reasoning: ctx.reasoning });
+          if (ctx.agentic) throw tc.err;
+          return reviewJson([]);
+        },
+      };
+      await produceReview(
+        request(api, harness, checkout(), {
+          agentic: true,
+          verify: false,
+          reasoning: tc.reasoning,
+        }),
+      );
+      expect(seen, tc.label).toEqual([
+        { agentic: true, reasoning: tc.reasoning },
+        { agentic: false, reasoning: tc.expectedFallback },
+      ]);
+    }
+
+    // 2. Verify-shard retry after timeout lowers high -> low, while non-timeout retry keeps high.
+    for (const tc of [
+      {
+        label: "verify timeout high -> low",
+        err: new HarnessError("verify timed out", "timeout"),
+        verifyReasoning: "high" as const,
+        expectedRetry: "low" as const,
+      },
+      {
+        label: "verify timeout low stays low",
+        err: new HarnessError("verify timed out", "timeout"),
+        verifyReasoning: "low" as const,
+        expectedRetry: "low" as const,
+      },
+      {
+        label: "verify non-timeout high stays high",
+        err: new Error("503 backend reset"),
+        verifyReasoning: "high" as const,
+        expectedRetry: "high" as const,
+      },
+    ]) {
+      const verifyReasonings: Array<string | undefined> = [];
+      let verifyAttempts = 0;
+      const api = fakeOctokit({});
+      const harness: Harness = {
+        name: "whip",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          if (
+            ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+          ) {
+            verifyReasonings.push(ctx.reasoning);
+            verifyAttempts += 1;
+            if (verifyAttempts === 1) throw tc.err;
+            return JSON.stringify({
+              verdicts: [{ index: 0, real: true, reason: "confirmed" }],
+            });
+          }
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Retry reasoning check",
+              body: "Missing null check before dereferencing response.",
+            },
+          ]);
+        },
+      };
+      const produced = await produceReview(
+        request(api, harness, checkout(), {
+          verify: true,
+          verifyReasoning: tc.verifyReasoning,
+        }),
+      );
+      expect(produced.diagnostics.verify, tc.label).toBe("passed");
+      expect(verifyReasonings, tc.label).toEqual([
+        tc.verifyReasoning,
+        tc.expectedRetry,
+      ]);
+    }
+  });
+
+  it("isolates cacheKeys across concurrent majority fallback batches targeting the same verifier model", async () => {
+    const fallbackCacheKeys: string[] = [];
+    const api = fakeOctokit({});
+    const findingOA = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "warning" as const,
+      title: "OA consensus issue",
+      body: "Missing validation before parsing request header.",
+    };
+    const findingOG = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker" as const,
+      title: "OG consensus issue",
+      body: "Auth check is bypassed on empty bearer token.",
+    };
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          if (
+            ctx.model === "google/gemini-2.5-pro" ||
+            ctx.model === "anthropic/claude-opus-4-6"
+          ) {
+            throw new Error(`primary verifier ${ctx.model} unavailable`);
+          }
+          if (ctx.model === "deepseek/deepseek-r1" && ctx.cacheKey) {
+            fallbackCacheKeys.push(ctx.cacheKey);
+          }
+          return JSON.stringify({
+            verdicts: [{ index: 0, real: true, reason: "confirmed" }],
+          });
+        }
+        // Five-model panel (majority >= 3): findingOA is authored by OpenAI,
+        // Anthropic, and Mistral (primary verifier Google), findingOG by OpenAI,
+        // Google, and Mistral (primary verifier Anthropic). Both primaries fail
+        // and fall back concurrently to non-author DeepSeek.
+        if (
+          ctx.model === "openai/gpt-5.4" ||
+          ctx.model === "mistral/mistral-large"
+        ) {
+          return reviewJson([findingOA, findingOG]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([findingOA]);
+        }
+        if (ctx.model === "google/gemini-2.5-pro") {
+          return reviewJson([findingOG]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, checkout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+          "mistral/mistral-large",
+          "deepseek/deepseek-r1",
+        ],
+      }),
+    );
+
+    expect(produced.diagnostics.verify).toBe("passed");
+    expect(produced.inline).toHaveLength(2);
+    expect(fallbackCacheKeys).toHaveLength(2);
+    expect(new Set(fallbackCacheKeys).size).toBe(2);
+    expect(
+      fallbackCacheKeys.some((k) =>
+        k.includes("majority-fallback/pi/leg:pi:google/gemini-2.5-pro:"),
+      ),
+    ).toBe(true);
+    expect(
+      fallbackCacheKeys.some((k) =>
+        k.includes("majority-fallback/pi/leg:pi:anthropic/claude-opus-4-6:"),
+      ),
+    ).toBe(true);
   });
 });

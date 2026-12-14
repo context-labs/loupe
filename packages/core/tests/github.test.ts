@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -9489,5 +9490,299 @@ describe("degraded reviews do not advance incremental baseline", () => {
       new Set(["src/docs-hygiene.test.ts"]),
     );
     expect(filtered?.get("src/docs-hygiene.test.ts")).toEqual(new Set([20]));
+  });
+
+  it("scopes changedLinesBetweenViaGit with --literal-pathspecs, handles empty sets, chunks >200 paths, and fails closed on chunk errors", () => {
+    const repo = mkdtempSync(join(tmpdir(), "loupe-scoped-git-diff-"));
+    const runG = (args: string[]): string => {
+      const r = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+      return r.stdout.trim();
+    };
+    try {
+      runG(["init", "-b", "main"]);
+      runG(["config", "user.email", "test@example.com"]);
+      runG(["config", "user.name", "Test"]);
+      mkdirSync(join(repo, "src/[id]"), { recursive: true });
+      mkdirSync(join(repo, "src/unrelated"), { recursive: true });
+      writeFileSync(join(repo, "src/[id]/page.ts"), "a\nb\n");
+      writeFileSync(join(repo, "src/unrelated/huge.ts"), "x\ny\n");
+      runG(["add", "."]);
+      runG(["commit", "-m", "c1"]);
+      const baseSha = runG(["rev-parse", "HEAD"]);
+
+      writeFileSync(join(repo, "src/[id]/page.ts"), "a\nb-fixed\n");
+      writeFileSync(join(repo, "src/unrelated/huge.ts"), "x\ny-changed\n");
+      runG(["add", "."]);
+      runG(["commit", "-m", "c2"]);
+      const headSha = runG(["rev-parse", "HEAD"]);
+
+      // Empty path set returns empty Map without needing git diff.
+      const empty = changedLinesBetweenViaGit(repo, baseSha, headSha, {
+        paths: new Set(),
+      });
+      expect(empty).toEqual(new Map());
+
+      // Literal pathspec matches bracketed directory and omits unrelated files.
+      const scoped = changedLinesBetweenViaGit(repo, baseSha, headSha, {
+        paths: new Set(["src/[id]/page.ts"]),
+      });
+      expect(scoped?.get("src/[id]/page.ts")).toEqual(new Set([2]));
+      expect(scoped?.has("src/unrelated/huge.ts")).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+
+    // Verify chunking (>200 paths), --literal-pathspecs argv, and fail-closed on chunk failure via a git shim.
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-git-chunk-shim-"));
+    const repoDir = mkdtempSync(join(tmpdir(), "loupe-git-chunk-repo-"));
+    const callLog = join(binDir, "calls.log");
+    const countFile = join(binDir, "diff-count");
+    const failOnSecondFlag = join(binDir, "fail-second");
+    const baseSha = "3".repeat(40);
+    const headSha = "4".repeat(40);
+    const fakeGit = join(binDir, "git");
+    writeFileSync(
+      fakeGit,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> "${callLog}"`,
+        'if [ "$1" = "rev-parse" ]; then echo ".git"; exit 0; fi',
+        'if [ "$1" = "cat-file" ]; then exit 0; fi',
+        'if [ "$1" = "--literal-pathspecs" ] && [ "$2" = "diff" ]; then',
+        `  n=$(cat "${countFile}" 2>/dev/null || echo 0)`,
+        "  n=$((n + 1))",
+        `  printf '%s' "$n" > "${countFile}"`,
+        `  if [ -f "${failOnSecondFlag}" ] && [ "$n" -eq 2 ]; then exit 2; fi`,
+        '  if [ "$n" -eq 1 ]; then',
+        '    printf "+++ b/f0.ts\\n@@ -1 +1 @@\\n+x\\n"',
+        "  else",
+        '    printf "+++ b/f204.ts\\n@@ -5 +5 @@\\n+y\\n"',
+        "  fi",
+        "  exit 0",
+        "fi",
+        "exit 0",
+      ].join("\n"),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const savedPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}${delimiter}${savedPath ?? ""}`;
+    try {
+      const manyPaths = new Set(
+        Array.from({ length: 205 }, (_, i) => `f${i}.ts`),
+      );
+      const merged = changedLinesBetweenViaGit(repoDir, baseSha, headSha, {
+        paths: manyPaths,
+      });
+      expect(merged?.get("f0.ts")).toEqual(new Set([1]));
+      expect(merged?.get("f204.ts")).toEqual(new Set([5]));
+
+      const diffCalls = readFileSync(callLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((l) => l.startsWith("--literal-pathspecs diff "));
+      expect(diffCalls).toHaveLength(2);
+      expect(diffCalls[0]).toContain(" -- f0.ts ");
+      expect(diffCalls[1]).toContain(" -- f200.ts ");
+      expect(diffCalls[1]).toContain("f204.ts");
+
+      // Fail-closed: if the second chunk fails, the whole call returns undefined.
+      writeFileSync(countFile, "0");
+      writeFileSync(failOnSecondFlag, "1");
+      expect(
+        changedLinesBetweenViaGit(repoDir, baseSha, headSha, {
+          paths: manyPaths,
+        }),
+      ).toBeUndefined();
+    } finally {
+      process.env["PATH"] = savedPath;
+      rmSync(binDir, { recursive: true, force: true });
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("gates changedLinesBetweenViaGit in postReview to resolve policy with prior threads and scopes diff to prior thread paths", async () => {
+    const binDir = mkdtempSync(join(tmpdir(), "loupe-post-gate-shim-"));
+    const repoDir = mkdtempSync(join(tmpdir(), "loupe-post-gate-repo-"));
+    const callLog = join(binDir, "calls.log");
+    const fakeGit = join(binDir, "git");
+    const priorSha = "a".repeat(40);
+    const headSha = "b".repeat(40);
+
+    writeFileSync(
+      fakeGit,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> "${callLog}"`,
+        'if [ "$1" = "rev-parse" ]; then echo ".git"; exit 0; fi',
+        'if [ "$1" = "cat-file" ]; then exit 0; fi',
+        'if [ "$1" = "--literal-pathspecs" ] && [ "$2" = "diff" ]; then',
+        '  printf "+++ b/src/prior.ts\\n@@ -10 +10 @@\\n+fixed\\n"',
+        "  exit 0",
+        "fi",
+        "exit 0",
+      ].join("\n"),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const makeApi = (hasPriorThread: boolean) => {
+      const resolvedIds: string[] = [];
+      const replies: string[] = [];
+      const api = {
+        users: {
+          getAuthenticated: vi.fn(async () => ({
+            data: { login: "loupe-bot[bot]" },
+          })),
+        },
+        pulls: {
+          createReview: vi.fn(async () => ({ data: { id: 1 } })),
+          listReviewComments: vi.fn(async () => ({ data: [] })),
+          createReplyForReviewComment: vi.fn(async (p: { body: string }) => {
+            replies.push(p.body);
+            return { data: {} };
+          }),
+          deleteReviewComment: vi.fn(async () => ({})),
+        },
+        issues: {
+          listComments: vi.fn(async () => ({ data: [] })),
+          createComment: vi.fn(async () => ({ data: { id: 2 } })),
+          updateComment: vi.fn(async () => ({ data: { id: 2 } })),
+        },
+        repos: {
+          compareCommits: vi.fn(async () => ({ data: { files: [] } })),
+        },
+        paginate: vi.fn(async () =>
+          hasPriorThread
+            ? [
+                {
+                  id: 501,
+                  path: "src/prior.ts",
+                  line: 10,
+                  body: `🟡 **Warning** · \`code\`\n\nOld bug.\n\n<!-- loupe:code sha=${priorSha} -->`,
+                  user: { login: "loupe-bot[bot]" },
+                },
+              ]
+            : [],
+        ),
+        graphql: vi.fn(async (query: string) => {
+          if (query.includes("resolveReviewThread")) {
+            resolvedIds.push("PRRT_1");
+            return { resolveReviewThread: { thread: { isResolved: true } } };
+          }
+          return {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: hasPriorThread
+                    ? [
+                        {
+                          id: "PRRT_1",
+                          isResolved: false,
+                          isOutdated: false,
+                          viewerCanResolve: true,
+                          path: "src/prior.ts",
+                          line: 10,
+                          comments: {
+                            nodes: [
+                              {
+                                databaseId: 501,
+                                body: `🟡 **Warning** · \`code\`\n\nOld bug.\n\n<!-- loupe:code sha=${priorSha} -->`,
+                                url: "https://example.test/t1",
+                                author: { login: "loupe-bot[bot]" },
+                                replyTo: null,
+                              },
+                            ],
+                          },
+                        },
+                      ]
+                    : [],
+                },
+              },
+            },
+          };
+        }),
+      };
+      return { api, resolvedIds, replies };
+    };
+
+    const savedPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}${delimiter}${savedPath ?? ""}`;
+    try {
+      const emptyReview = {
+        summary: "Clean.",
+        findings: [],
+        concerns: [],
+        highlights: [],
+        checked: [],
+      };
+      const baseOpts = {
+        reviewerName: "code",
+        headSha,
+        priorSha,
+        headPaths: new Set(["src/prior.ts", "src/other.ts"]),
+        refreshPaths: new Set(["src/prior.ts", "src/other.ts"]),
+        fileCount: 2,
+        deferSummary: true,
+        workdir: repoDir,
+      };
+
+      // 1. Zero prior threads under resolve policy -> skips git completely.
+      const noThreads = makeApi(false);
+      await postReview(
+        noThreads.api as never,
+        ref,
+        emptyReview,
+        [],
+        [],
+        logger,
+        { ...baseOpts, priorComments: "resolve" },
+      );
+      expect(existsSync(callLog)).toBe(false);
+      expect(noThreads.api.repos.compareCommits).not.toHaveBeenCalled();
+
+      // 2. Policy !== "resolve" ("keep" and "delete") with prior threads -> skips git completely.
+      for (const policy of ["keep", "delete"] as const) {
+        const nonResolve = makeApi(true);
+        await postReview(
+          nonResolve.api as never,
+          ref,
+          emptyReview,
+          [],
+          [],
+          logger,
+          { ...baseOpts, priorComments: policy },
+        );
+        expect(existsSync(callLog)).toBe(false);
+        expect(nonResolve.api.repos.compareCommits).not.toHaveBeenCalled();
+      }
+
+      // 3. Policy === "resolve" with prior threads -> runs path-scoped git diff only for prior thread paths.
+      const withThreads = makeApi(true);
+      await postReview(
+        withThreads.api as never,
+        ref,
+        emptyReview,
+        [],
+        [],
+        logger,
+        { ...baseOpts, priorComments: "resolve" },
+      );
+      const calls = readFileSync(callLog, "utf8").trim().split("\n");
+      const diffLine = calls.find((l) =>
+        l.startsWith("--literal-pathspecs diff "),
+      );
+      expect(diffLine).toBeDefined();
+      expect(diffLine).toContain(`${priorSha} ${headSha} -- src/prior.ts`);
+      expect(diffLine).not.toContain("src/other.ts");
+      expect(withThreads.replies).toHaveLength(1);
+      expect(withThreads.replies[0]).toContain("Verified fixed");
+      expect(withThreads.resolvedIds).toEqual(["PRRT_1"]);
+    } finally {
+      process.env["PATH"] = savedPath;
+      rmSync(binDir, { recursive: true, force: true });
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });
