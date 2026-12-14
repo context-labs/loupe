@@ -756,6 +756,16 @@ function isDefinitiveRejection(err: unknown): boolean {
   return status === 403 || status === 404 || status === 422;
 }
 
+/**
+ * True only for transient server (5xx) or network errors where an in-progress
+ * check-run update may safely be retried once after confirming via `listForRef`
+ * that the run is still `in_progress` with zero annotations. Never true for 4xx.
+ */
+function isTransientUpdateError(err: unknown): boolean {
+  const status = statusOf(err);
+  return status === undefined || status >= 500;
+}
+
 function isPermissionError(err: unknown): boolean {
   const status = statusOf(err);
   return (
@@ -967,8 +977,11 @@ export async function publishReviewCheckRun(
     };
 
     if (existingId !== undefined && typeof checks.update === "function") {
+      const updateCheckRun = checks.update;
+      const updateExisting = () =>
+        send(updateCheckRun, { check_run_id: existingId });
       try {
-        const sent = await send(checks.update, { check_run_id: existingId });
+        const sent = await updateExisting();
         logger.info("Updated check run", {
           name,
           conclusion,
@@ -996,6 +1009,7 @@ export async function publishReviewCheckRun(
             { conclusion, title: output.title },
             err,
             logger,
+            updateExisting,
           );
         }
         logger.debug("Could not update existing check run; creating", {
@@ -1037,9 +1051,9 @@ export async function publishReviewCheckRun(
 
 /**
  * After an ambiguous `checks.update` failure, re-read the run: if it already
- * shows this run's conclusion and title the update landed; otherwise fail open
- * without creating (a duplicate run is worse than a stale one, which the next
- * run refreshes).
+ * shows this run's conclusion and title the update landed; if a transient
+ * 5xx/network failure left it `in_progress` with zero annotations, retry the
+ * update once; otherwise fail open without creating a duplicate run.
  */
 async function reconcileAmbiguousUpdate(
   checks: ChecksApi,
@@ -1050,6 +1064,7 @@ async function reconcileAmbiguousUpdate(
   expected: { readonly conclusion: CheckRunConclusion; readonly title: string },
   cause: unknown,
   logger: Logger,
+  retryUpdate?: () => Promise<{ id: number; annotations: number }>,
 ): Promise<CheckRunPublishResult> {
   let current: ListedCheckRun | undefined;
   try {
@@ -1085,6 +1100,43 @@ async function reconcileAmbiguousUpdate(
       conclusion: expected.conclusion,
       annotations: current.output?.annotations_count ?? 0,
     };
+  }
+  if (
+    retryUpdate &&
+    isTransientUpdateError(cause) &&
+    current?.status === "in_progress" &&
+    (current.output?.annotations_count ?? 0) === 0
+  ) {
+    logger.info(
+      "Check run still in_progress with zero annotations after transient update error; retrying once",
+      { name, checkRunId, status: statusOf(cause) },
+    );
+    try {
+      const sent = await retryUpdate();
+      logger.info("Updated check run (succeeded on retry)", {
+        name,
+        conclusion: expected.conclusion,
+        annotations: sent.annotations,
+      });
+      return {
+        published: true,
+        checkRunId: sent.id,
+        mode: "updated",
+        headSha,
+        conclusion: expected.conclusion,
+        annotations: sent.annotations,
+      };
+    } catch (retryErr: unknown) {
+      logger.warn(
+        "Check run update retry failed; not creating a duplicate (fail-open)",
+        { status: statusOf(retryErr), error: messageOf(retryErr) },
+      );
+      return {
+        published: false,
+        skippedReason: "api-error",
+        conclusion: expected.conclusion,
+      };
+    }
   }
   logger.warn(
     "Check run update failed ambiguously; not creating a duplicate (fail-open)",

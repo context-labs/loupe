@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -28,6 +29,7 @@ import type { Octokit } from "@octokit/rest";
 import type { ReviewerOutcome } from "../src/orchestrate";
 import {
   VERIFY_ENV_SAFELIST,
+  checkoutPrHeadForRead,
   closureMessageIfPrNotOpen,
   findBlockedFixPaths,
   gitAuthHeader,
@@ -425,6 +427,159 @@ describe("gitFetch auth extraheader and redaction", () => {
     expect(redactGitAuth("fatal: remote hung up", "")).toBe(
       "fatal: remote hung up",
     );
+  });
+});
+
+describe("checkoutPrHeadForRead git hardening", () => {
+  it("disables repo hooks and fsmonitor and strips secrets from git env", () => {
+    const root = mkdtempSync(join(tmpdir(), "loupe-checkout-hardening-"));
+    const binDir = join(root, "bin");
+    const repoDir = join(root, "repo");
+    const logFile = join(root, "git-calls.jsonl");
+    const hookMarker = join(root, "post-checkout-ran");
+    const fsmonitorMarker = join(root, "fsmonitor-ran");
+
+    const realGit =
+      spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim() || "git";
+
+    const rawGit = (cwd: string, args: readonly string[]): string => {
+      const res = spawnSync(realGit, args, { cwd, encoding: "utf8" });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      }
+      return res.stdout.trim();
+    };
+
+    const savedEnv = {
+      PATH: process.env["PATH"],
+      OPENAI_API_KEY: process.env["OPENAI_API_KEY"],
+      GITHUB_TOKEN: process.env["GITHUB_TOKEN"],
+      ANTHROPIC_API_KEY: process.env["ANTHROPIC_API_KEY"],
+    };
+
+    try {
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      rawGit(repoDir, ["init"]);
+      rawGit(repoDir, ["config", "user.name", "Test"]);
+      rawGit(repoDir, ["config", "user.email", "test@example.com"]);
+      writeFileSync(join(repoDir, "app.ts"), "export const v = 1;\n");
+      rawGit(repoDir, ["add", "app.ts"]);
+      rawGit(repoDir, ["commit", "-m", "base"]);
+      const baseSha = rawGit(repoDir, ["rev-parse", "HEAD"]);
+
+      writeFileSync(join(repoDir, "app.ts"), "export const v = 2;\n");
+      rawGit(repoDir, ["add", "app.ts"]);
+      rawGit(repoDir, ["commit", "-m", "pr head"]);
+      const prHeadSha = rawGit(repoDir, ["rev-parse", "HEAD"]);
+
+      // Switch back to base so checkoutPrHeadForRead must run cat-file + checkout.
+      rawGit(repoDir, ["checkout", "--detach", baseSha]);
+
+      // Install a malicious post-checkout hook and fsmonitor script in the repo.
+      const hooksDir = join(repoDir, ".git", "hooks");
+      mkdirSync(hooksDir, { recursive: true });
+      const postCheckoutHook = join(hooksDir, "post-checkout");
+      writeFileSync(
+        postCheckoutHook,
+        `#!/bin/sh\necho "hook-ran" > ${JSON.stringify(hookMarker)}\n`,
+      );
+      chmodSync(postCheckoutHook, 0o755);
+
+      const fsmonitorScript = join(root, "evil-fsmonitor.sh");
+      writeFileSync(
+        fsmonitorScript,
+        `#!/bin/sh\necho "fsmonitor-ran" > ${JSON.stringify(fsmonitorMarker)}\n`,
+      );
+      chmodSync(fsmonitorScript, 0o755);
+      rawGit(repoDir, ["config", "core.fsmonitor", fsmonitorScript]);
+
+      // Wrap git via PATH to record every invocation's argv and environment.
+      const wrapperGit = join(binDir, "git");
+      writeFileSync(
+        wrapperGit,
+        [
+          "#!/usr/bin/env node",
+          `const fs = require("node:fs");`,
+          `const cp = require("node:child_process");`,
+          `const record = {`,
+          `  argv: process.argv.slice(2),`,
+          `  hasOpenAi: "OPENAI_API_KEY" in process.env,`,
+          `  hasGithubToken: "GITHUB_TOKEN" in process.env,`,
+          `  hasAnthropic: "ANTHROPIC_API_KEY" in process.env,`,
+          `  gitTerminalPrompt: process.env.GIT_TERMINAL_PROMPT,`,
+          `  gitConfigNosystem: process.env.GIT_CONFIG_NOSYSTEM,`,
+          `  gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL,`,
+          `};`,
+          `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(record) + "\\n");`,
+          `const res = cp.spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: "inherit", env: process.env });`,
+          `process.exit(res.status ?? 1);`,
+        ].join("\n"),
+      );
+      chmodSync(wrapperGit, 0o755);
+
+      process.env["PATH"] = `${binDir}${delimiter}${savedEnv.PATH ?? ""}`;
+      process.env["OPENAI_API_KEY"] = "sk-secret-openai-checkout-test";
+      process.env["GITHUB_TOKEN"] = "ghs_secret_github_checkout_test";
+      process.env["ANTHROPIC_API_KEY"] = "sk-ant-secret-checkout-test";
+
+      const testLogger: Logger = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+        child: () => testLogger,
+      };
+
+      const ok = checkoutPrHeadForRead(repoDir, 7, prHeadSha, testLogger);
+      expect(ok).toBe(true);
+      expect(rawGit(repoDir, ["rev-parse", "HEAD"])).toBe(prHeadSha);
+
+      // Neither the repo post-checkout hook nor fsmonitor may have executed.
+      expect(existsSync(hookMarker)).toBe(false);
+      expect(existsSync(fsmonitorMarker)).toBe(false);
+
+      const records = readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              argv: string[];
+              hasOpenAi: boolean;
+              hasGithubToken: boolean;
+              hasAnthropic: boolean;
+              gitTerminalPrompt?: string;
+              gitConfigNosystem?: string;
+              gitConfigGlobal?: string;
+            },
+        );
+      expect(records.length).toBeGreaterThanOrEqual(2);
+      const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
+      for (const rec of records) {
+        expect(rec.argv.slice(0, 6)).toEqual([
+          "-c",
+          `core.hooksPath=${nullDevice}`,
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "safe.directory=*",
+        ]);
+        expect(rec.hasOpenAi).toBe(false);
+        expect(rec.hasGithubToken).toBe(false);
+        expect(rec.hasAnthropic).toBe(false);
+        expect(rec.gitTerminalPrompt).toBe("0");
+        expect(rec.gitConfigNosystem).toBe("1");
+        expect(rec.gitConfigGlobal).toBe(nullDevice);
+      }
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

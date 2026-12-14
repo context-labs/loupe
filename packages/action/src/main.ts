@@ -15,6 +15,7 @@ import {
 import {
   runReviews,
   CombinedSummaryPublicationError,
+  ReviewSignalAbortError,
   type ReviewerOutcome,
 } from "./orchestrate";
 import { handleComment } from "./respond";
@@ -95,6 +96,15 @@ function writeReviewOutputs(status: string, outputs: ReviewOutputs): void {
 
 /** Top-level failure handler: annotate, emit outputs, and fail the step. */
 export function handleMainError(err: unknown): void {
+  if (err instanceof ReviewSignalAbortError) {
+    logger.warn("loupe cancelled by termination signal", {
+      signal: err.signal,
+      exitCode: err.exitCode,
+    });
+    writeReviewOutputs("failed", FAILED_OUTPUTS);
+    process.exitCode = err.exitCode;
+    return;
+  }
   logger.error("loupe failed", {
     error: err instanceof Error ? err.message : String(err),
   });

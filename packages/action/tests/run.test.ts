@@ -53,6 +53,7 @@ vi.mock("@loupe/credentials", async (importOriginal) => {
 });
 
 import {
+  buildRequest,
   formatResult,
   publishReviewPullRequest,
   resolveHarness,
@@ -221,5 +222,29 @@ describe("publishReviewPullRequest", () => {
       | readonly string[]
       | undefined;
     expect(claudeKeys).not.toContain("LITELLM_CUSTOM_KEY");
+  });
+
+  it("threads optional signal through buildRequest into ReviewRequest.signal", async () => {
+    const controller = new AbortController();
+    const baseInput: RunInput = {
+      owner: "octo",
+      repo: "repo",
+      pullNumber: 42,
+      token: "ghs_test",
+      harnessName: "pi",
+      conventionPaths: [],
+      providers: [],
+      workdir: "/tmp/repo",
+      logger: silentLogger,
+    };
+
+    const withSignal = await buildRequest({
+      ...baseInput,
+      signal: controller.signal,
+    });
+    expect(withSignal.signal).toBe(controller.signal);
+
+    const withoutSignal = await buildRequest(baseInput);
+    expect(withoutSignal.signal).toBeUndefined();
   });
 });
