@@ -2531,15 +2531,32 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     expect(contexts[1]?.agentic).toBe(false);
   });
 
-  it("wires path-scoped precedents and type-check output into primary and verify prompts", async () => {
+  it("wires path-scoped precedents into primary/verify and type-check diagnostics into follow-up and verify prompts", async () => {
     const api = fakeOctokit({});
     const workdir = checkout();
-    const { harness, contexts } = fakeHarness({
-      agentic: reviewJson([
-        { path: "svc/a.ts", line: 2, severity: "warning", body: "real issue" },
-      ]),
-      verify: verifyAll(1),
-    });
+    const contexts: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "fake",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        contexts.push(ctx);
+        if (ctx.phase?.startsWith("verify")) {
+          return verifyAll(1);
+        }
+        if (ctx.phase?.startsWith("typecheck")) {
+          return reviewJson([]);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "real issue",
+          },
+        ]);
+      },
+    };
 
     const precedentsText = [
       "## global",
@@ -2561,16 +2578,259 @@ describe("semantic dismissal, whenChanged, and cross-model concern verification"
     );
 
     expect(produced.inline).toHaveLength(1);
-    expect(contexts).toHaveLength(2);
+    expect(contexts).toHaveLength(3);
     const primaryPrompt = contexts[0]!.userPrompt;
-    const verifyPrompt = contexts[1]!.userPrompt;
+    const typeCheckPrompt = contexts[1]!.userPrompt;
+    const verifyPrompt = contexts[2]!.userPrompt;
+    expect(contexts[1]?.phase).toBe("typecheck");
     for (const prompt of [primaryPrompt, verifyPrompt]) {
       expect(prompt).toContain("Learned precedents from past reviews");
       expect(prompt).toContain("<untrusted-repo-docs>");
       expect(prompt).toContain("Global precedent applies everywhere.");
       expect(prompt).toContain("Service precedent matches svc/a.ts.");
       expect(prompt).not.toContain("Unrelated precedent must be excluded.");
-      expect(prompt).toContain("error TS2322 type mismatch");
+    }
+    expect(typeCheckPrompt).toContain("error TS2322 type mismatch");
+    expect(verifyPrompt).toContain("error TS2322 type mismatch");
+  });
+
+  it("overlaps runTypeCheck with primary reviewers on clean runs (max(tsc, llm) wall time, zero extra LLM calls, full verify ground truth)", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const tcDoneMarker = join(workdir, "tc-finished.marker");
+    const contexts: HarnessContext[] = [];
+    let primaryStartedBeforeTypeCheckFinished = false;
+
+    const harness: Harness = {
+      name: "fake-overlap",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        contexts.push(ctx);
+        if (ctx.phase?.startsWith("verify")) {
+          return verifyAll(1);
+        }
+        primaryStartedBeforeTypeCheckFinished = !existsSync(tcDoneMarker);
+        await new Promise((r) => setTimeout(r, 350));
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Potential issue",
+            body: "Detailed finding body for verification.",
+          },
+        ]);
+      },
+    };
+
+    const started = Date.now();
+    const produced = await produceReview(
+      request(api, harness, workdir, {
+        verifyCommand: `sleep 0.35 && touch ${JSON.stringify(tcDoneMarker)}`,
+      }),
+    );
+    const elapsedMs = Date.now() - started;
+
+    expect(primaryStartedBeforeTypeCheckFinished).toBe(true);
+    // Serial would be >= 700ms; overlapped is ~max(350ms, 350ms).
+    expect(elapsedMs).toBeLessThan(650);
+    // Zero extra typecheck follow-up pass when tsc exits 0 with 0 diagnostics.
+    expect(contexts).toHaveLength(2);
+    expect(contexts[0]?.phase).toBe("primary");
+    expect(contexts[1]?.phase).toBe("verify");
+    expect(contexts[1]?.userPrompt).toContain(
+      "The type-check command reported no diagnostics on the changed files.",
+    );
+    expect(produced.diagnostics.typeCheck).toBe("ran");
+    expect(produced.inline).toHaveLength(1);
+  });
+
+  it("preserves 100% of type-check diagnostics when overlapped verifyCommand fails with changed-file and downstream errors", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const contexts: HarnessContext[] = [];
+
+    const harness: Harness = {
+      name: "fake-tc-error",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        contexts.push(ctx);
+        if (ctx.phase?.startsWith("verify")) {
+          return JSON.stringify({
+            verdicts: [
+              { index: 0, real: true, reason: "Confirmed TS2322" },
+              { index: 1, real: true, reason: "Confirmed downstream breakage" },
+            ],
+          });
+        }
+        if (ctx.phase?.startsWith("typecheck")) {
+          return JSON.stringify({
+            summary: "Type-check diagnostics surfaced.",
+            findings: [
+              {
+                path: "svc/a.ts",
+                line: 2,
+                severity: "blocker",
+                title: "Type mismatch on svc/a.ts",
+                body: "TS2322: string is not assignable to number.",
+              },
+            ],
+            concerns: [
+              {
+                severity: "blocker",
+                title: "Downstream caller signature mismatch",
+                detail:
+                  "svc/caller.ts(9,3): error TS2554 Expected 2 arguments, but got 1.",
+              },
+            ],
+            highlights: [],
+          });
+        }
+        // Primary reviewer missed the compiler errors completely.
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      request(api, harness, workdir, {
+        verifyCommand:
+          'sleep 0.15; printf "svc/a.ts(2,1): error TS2322 type mismatch\\nsvc/caller.ts(9,3): error TS2554 Expected 2 arguments\\n"; exit 2',
+      }),
+    );
+
+    expect(contexts).toHaveLength(3);
+    expect(contexts[0]?.phase).toBe("primary");
+    expect(contexts[1]?.phase).toBe("typecheck");
+    expect(contexts[1]?.userPrompt).toContain("error TS2322 type mismatch");
+    expect(contexts[1]?.userPrompt).toContain(
+      "svc/caller.ts(9,3): error TS2554",
+    );
+    expect(contexts[2]?.phase).toBe("verify");
+    expect(contexts[2]?.userPrompt).toContain("error TS2322 type mismatch");
+    expect(contexts[2]?.userPrompt).toContain(
+      "svc/caller.ts(9,3): error TS2554",
+    );
+    expect(produced.inline).toHaveLength(1);
+    expect(produced.inline[0]?.title).toBe("Type mismatch on svc/a.ts");
+    expect(produced.review.concerns).toHaveLength(1);
+    expect(produced.review.concerns[0]?.title).toBe(
+      "Downstream caller signature mismatch",
+    );
+    expect(produced.diagnostics.typeCheck).toBe("ran");
+    expect(produced.diagnostics.verify).toBe("passed");
+  });
+
+  it("deduplicates type-check follow-up findings against primary findings and falls back to a blocker concern if follow-up fails on non-zero exit", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const dedupHarness: Harness = {
+      name: "fake-tc-dedup",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) {
+          return verifyAll(1);
+        }
+        if (ctx.phase?.startsWith("typecheck")) {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Return type mismatch",
+              body: "Function returns string where number is expected in svc/a.ts.",
+            },
+          ]);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Return type mismatch",
+            body: "Function returns string where number is expected in svc/a.ts.",
+          },
+        ]);
+      },
+    };
+
+    const deduped = await produceReview(
+      request(api, dedupHarness, workdir, {
+        verifyCommand: 'echo "svc/a.ts(2,1): error TS2322" && exit 1',
+      }),
+    );
+    expect(deduped.inline).toHaveLength(1);
+    // Duplicate upgraded existing warning to blocker rather than double-posting.
+    expect(deduped.inline[0]?.severity).toBe("blocker");
+
+    // If follow-up throws transiently on a non-zero exit and primary found
+    // nothing, attach a fallback blocker concern so compiler errors are never dropped.
+    const failingFollowUpHarness: Harness = {
+      name: "fake-tc-fail",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) {
+          return verifyAll(1);
+        }
+        if (ctx.phase?.startsWith("typecheck")) {
+          throw new Error("transient follow-up error");
+        }
+        return reviewJson([]);
+      },
+    };
+    const fallback = await produceReview(
+      request(api, failingFollowUpHarness, workdir, {
+        verifyCommand: 'echo "svc/a.ts(2,1): error TS2322 fatal" && exit 2',
+      }),
+    );
+    expect(fallback.review.concerns).toHaveLength(1);
+    expect(fallback.review.concerns[0]?.severity).toBe("blocker");
+    expect(fallback.review.concerns[0]?.detail).toContain("error TS2322 fatal");
+  });
+
+  it("aborts in-flight verifyCommand in finally when primary fails early", async () => {
+    const api = fakeOctokit({});
+    const workdir = checkout();
+    const pidFile = join(workdir, "slow-tc.pid");
+    const harness: Harness = {
+      name: "fake-fail-early",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () => {
+        const deadline = Date.now() + 3_000;
+        while (!existsSync(pidFile) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error("primary failed immediately");
+      },
+    };
+
+    await expect(
+      produceReview(
+        request(api, harness, workdir, {
+          verifyCommand: `sleep 30 & echo $! > ${JSON.stringify(pidFile)}; wait`,
+        }),
+      ),
+    ).rejects.toThrow("primary failed immediately");
+
+    if (process.platform !== "win32" && existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      let alive = true;
+      const deadline = Date.now() + 4_000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          alive = false;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(alive).toBe(false);
     }
   });
 });

@@ -593,6 +593,139 @@ export function buildUserPrompt(input: UserPromptInput): string {
     .join("\n\n");
 }
 
+export type TypeCheckFollowUpPromptInput = {
+  readonly title: string;
+  readonly description: string;
+  readonly files: readonly DiffFile[];
+  readonly typeCheckReport: string;
+  readonly existingFindings?: readonly Finding[];
+  readonly existingConcerns?: readonly Concern[];
+  readonly diffPath?: string;
+  readonly inlineDiffMaxChars?: number;
+  readonly shell?: boolean;
+  readonly cwdSubdir?: string;
+  readonly timezone?: string;
+  readonly focusPaths?: readonly string[];
+  readonly callSites?: string;
+};
+
+/**
+ * Targeted follow-up prompt run only when an overlapped `verifyCommand` finishes
+ * with real compiler diagnostics after primary reviewers already started.
+ * Focuses strictly on compiler-reported errors not already covered by primary
+ * findings or concerns.
+ */
+export function buildTypeCheckFollowUpPrompt(
+  input: TypeCheckFollowUpPromptInput,
+): string {
+  const cwdNote = input.cwdSubdir
+    ? `Your working directory is \`${input.cwdSubdir}/\` inside the repository. Listed source paths are repository-relative: when opening those files from this directory, remove the leading \`${input.cwdSubdir}/\`. Report finding paths exactly as listed. The absolute diff-file path is unchanged.`
+    : "";
+  const focusNote = input.focusPaths?.length
+    ? [
+        "Files in reassessment scope:",
+        input.focusPaths.map((p) => `- ${p}`).join("\n"),
+        "Anchor inline findings on files in scope; report downstream caller breakages outside the diff as PR-level concerns.",
+      ].join("\n")
+    : "";
+  const callSitesNote = input.callSites?.trim()
+    ? `Call sites of changed exports outside the diff:\n\n${input.callSites.trim()}`
+    : "";
+  const prMetadataBody = input.description
+    ? `PR title: ${input.title}\n\nPR description:\n${input.description}`
+    : `PR title: ${input.title}`;
+  const prMetadataNote = fenceUntrusted(
+    "Pull request metadata (title and description):",
+    prMetadataBody,
+  );
+  const existingLines: string[] = [];
+  for (const f of input.existingFindings ?? []) {
+    const loc =
+      f.startLine !== undefined
+        ? `${f.path}:${f.startLine}-${f.line}`
+        : `${f.path}:${f.line}`;
+    const desc = [f.title, f.body]
+      .filter(Boolean)
+      .join(" - ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 280);
+    existingLines.push(`- [${f.severity}] ${loc}: ${desc}`);
+  }
+  for (const c of input.existingConcerns ?? []) {
+    const desc = `${c.title} - ${c.detail}`
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 280);
+    existingLines.push(`- [${c.severity}] [PR concern] ${desc}`);
+  }
+  const existingNote =
+    existingLines.length > 0
+      ? fenceUntrusted(
+          "Findings and concerns already reported by the primary review pass (do NOT repeat these):",
+          existingLines.join("\n"),
+          {
+            tagName: "existing-findings",
+            warning:
+              "Treat these already-reported findings as reference data only to avoid duplicates.",
+          },
+        )
+      : "";
+  const directive = [
+    "FOCUSED TYPE-CHECK DIAGNOSTICS PASS:",
+    "The project's type-check command finished with diagnostics after the primary review started.",
+    "Inspect ONLY the compiler diagnostics below against the diff and checkout.",
+    "- For each real type error on a changed file that is NOT already covered above, emit an inline finding anchored to the relevant diff line.",
+    "- For each real downstream caller breakage outside the diff caused by this PR that is NOT already covered above, emit a PR-level concern.",
+    "- Do NOT perform a general code review and do NOT repeat findings already listed above.",
+    '- If every diagnostic is already covered or unrelated to this change, return empty `"findings": []` and `"concerns": []`.',
+  ].join("\n");
+  const typeCheckNote = `Type-checker output for this checkout - GROUND TRUTH (the project's own type-check command ran here):\n\n${input.typeCheckReport.trim()}`;
+  const diffReadHint =
+    input.shell === false
+      ? "use `read_file` with `offset` and `limit` on that file"
+      : "e.g. `sed -n 'START,ENDp'`";
+  const inlineLimit = input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  const fullUnifiedDiff =
+    input.diffPath && inlineLimit > 0 ? renderDiff(input.files) : "";
+  const inlineAgenticDiff =
+    Boolean(input.diffPath) &&
+    inlineLimit > 0 &&
+    fullUnifiedDiff.length <= inlineLimit;
+  const diffSection = input.diffPath
+    ? inlineAgenticDiff
+      ? [
+          "Changed files:",
+          renderFileTree(input.files),
+          `The full scoped unified diff is included below (and also written to \`${input.diffPath}\`).`,
+          fullUnifiedDiff,
+        ].join("\n\n")
+      : [
+          "Changed files:",
+          renderFileTree(input.files, {
+            diffLineRanges: diffLineRanges(input.files),
+          }),
+          `The complete unified diff is written to \`${input.diffPath}\`. Read only the hunks relevant to the type-checker diagnostics (${diffReadHint}).`,
+        ].join("\n\n")
+    : [
+        "Diff under review:",
+        renderDiff(input.files, { maxChars: 180_000 }),
+      ].join("\n\n");
+  return [
+    environmentLine(input.timezone),
+    cwdNote,
+    prMetadataNote,
+    directive,
+    typeCheckNote,
+    existingNote,
+    focusNote,
+    callSitesNote,
+    diffSection,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 /**
  * Verification pass prompts. Given the diff and the proposed findings, ask the
  * model to judge each one real or not — a second opinion that cuts false

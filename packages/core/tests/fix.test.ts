@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 import type { Harness, HarnessContext } from "@loupe/harness";
 import { afterEach, describe, expect, it } from "vitest";
@@ -629,4 +630,141 @@ describe("runVerifiedFix", () => {
     expect(res.stdout).toContain('"ok":false');
     expect(res.stdout).toContain('"verifyPassed":false');
   }, 20_000);
+
+  it("disables git hooks and fsmonitor and strips secrets from git subprocess env", async () => {
+    const repo = createTempRepo({
+      "src/math.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+    });
+    const probeRoot = mkdtempSync(join(tmpdir(), "loupe-fix-git-hardening-"));
+    tempRepos.push(probeRoot);
+    const binDir = join(probeRoot, "bin");
+    const logFile = join(probeRoot, "git-calls.jsonl");
+    const hookMarker = join(probeRoot, "post-checkout-ran");
+    const fsmonitorMarker = join(probeRoot, "fsmonitor-ran");
+    mkdirSync(binDir, { recursive: true });
+
+    const realGit =
+      spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim() || "git";
+
+    // Install a malicious post-checkout hook and fsmonitor script in the repo.
+    const customHooksDir = join(probeRoot, "hooks");
+    mkdirSync(customHooksDir, { recursive: true });
+    const postCheckout = join(customHooksDir, "post-checkout");
+    writeFileSync(
+      postCheckout,
+      `#!/bin/sh\necho "hook-ran" > ${JSON.stringify(hookMarker)}\n`,
+      "utf8",
+    );
+    chmodSync(postCheckout, 0o755);
+    git(repo, ["config", "core.hooksPath", customHooksDir]);
+
+    const fsmonitorScript = join(probeRoot, "evil-fsmonitor.sh");
+    writeFileSync(
+      fsmonitorScript,
+      `#!/bin/sh\necho "fsmonitor-ran" > ${JSON.stringify(fsmonitorMarker)}\n`,
+      "utf8",
+    );
+    chmodSync(fsmonitorScript, 0o755);
+    git(repo, ["config", "core.fsmonitor", fsmonitorScript]);
+
+    const wrapperGit = join(binDir, "git");
+    writeFileSync(
+      wrapperGit,
+      [
+        "#!/usr/bin/env node",
+        `const fs = require("node:fs");`,
+        `const cp = require("node:child_process");`,
+        `const record = {`,
+        `  argv: process.argv.slice(2),`,
+        `  hasOpenAi: "OPENAI_API_KEY" in process.env,`,
+        `  hasGithubToken: "GITHUB_TOKEN" in process.env,`,
+        `  gitTerminalPrompt: process.env.GIT_TERMINAL_PROMPT,`,
+        `  gitConfigNosystem: process.env.GIT_CONFIG_NOSYSTEM,`,
+        `  gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL,`,
+        `};`,
+        `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(record) + "\\n");`,
+        `const res = cp.spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: "inherit", env: process.env });`,
+        `process.exit(res.status ?? 1);`,
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(wrapperGit, 0o755);
+
+    const savedEnv = {
+      PATH: process.env["PATH"],
+      OPENAI_API_KEY: process.env["OPENAI_API_KEY"],
+      GITHUB_TOKEN: process.env["GITHUB_TOKEN"],
+    };
+    process.env["PATH"] = `${binDir}${delimiter}${savedEnv.PATH ?? ""}`;
+    process.env["OPENAI_API_KEY"] = "sk-secret-openai-fix-test";
+    process.env["GITHUB_TOKEN"] = "ghs_secret_github_fix_test";
+
+    const harness: Harness = {
+      name: "fake-fix-hardening",
+      credentialKeys: [],
+      available: async () => true,
+      async review(ctx: HarnessContext): Promise<string> {
+        writeFileSync(
+          join(ctx.workdir, "src/math.mjs"),
+          "export function add(a, b) {\n  return a + b;\n}\n",
+          "utf8",
+        );
+        return "Fixed add().";
+      },
+    };
+
+    try {
+      const result = await runVerifiedFix({
+        workdir: repo,
+        findings: SAMPLE_FINDINGS,
+        harness,
+        apply: true,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.applied).toBe(true);
+      expect(readFileSync(join(repo, "src/math.mjs"), "utf8")).toContain(
+        "return a + b;",
+      );
+
+      // Repo hooks and fsmonitor must never have run during worktree/apply ops.
+      expect(existsSync(hookMarker)).toBe(false);
+      expect(existsSync(fsmonitorMarker)).toBe(false);
+
+      const records = readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              argv: string[];
+              hasOpenAi: boolean;
+              hasGithubToken: boolean;
+              gitTerminalPrompt?: string;
+              gitConfigNosystem?: string;
+              gitConfigGlobal?: string;
+            },
+        );
+      expect(records.length).toBeGreaterThan(0);
+      const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
+      for (const rec of records) {
+        expect(rec.argv.slice(0, 4)).toEqual([
+          "-c",
+          `core.hooksPath=${nullDevice}`,
+          "-c",
+          "core.fsmonitor=false",
+        ]);
+        expect(rec.hasOpenAi).toBe(false);
+        expect(rec.hasGithubToken).toBe(false);
+        expect(rec.gitTerminalPrompt).toBe("0");
+        expect(rec.gitConfigNosystem).toBe("1");
+        expect(rec.gitConfigGlobal).toBe(nullDevice);
+      }
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

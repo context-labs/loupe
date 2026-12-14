@@ -104,6 +104,8 @@ export type RunInput = {
   readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
+  /** Optional cancellation signal forwarded to active harness runs. */
+  readonly signal?: AbortSignal;
   /** Optional trace sink forwarded to every harness call this review makes. */
   readonly trace?: (event: HarnessTraceEvent) => void;
   readonly logger: Logger;
@@ -304,6 +306,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
       ? { skipStaleReviewDismissal: true }
       : {}),
     ...(input.scopeFiltered ? { scopeFiltered: true } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
     trace: input.trace,
     logger,
   };

@@ -213,13 +213,13 @@ function reviewJson(
 }
 
 describe("synthesizeMissingPatches", () => {
-  it("synthesizes missing patches from a local git repo and skips binaries and oversized patches", () => {
+  it("synthesizes missing patches from a local git repo and skips binaries and oversized patches", async () => {
     const repo = createTempGitRepo();
     const files = [
       { path: "src/large.ts", patch: undefined },
       { path: "src/already.ts", patch: "@@ -1,1 +1,1 @@\n-a\n+b" },
     ];
-    const result = synthesizeMissingPatches(files, {
+    const result = await synthesizeMissingPatches(files, {
       workdir: repo.dir,
       baseSha: repo.baseSha,
       headSha: repo.headSha,
@@ -230,7 +230,7 @@ describe("synthesizeMissingPatches", () => {
     expect(result[1]!.patch).toBe("@@ -1,1 +1,1 @@\n-a\n+b");
 
     // Binary diff and NUL bytes are skipped.
-    const binarySkipped = synthesizeMissingPatches(
+    const binarySkipped = await synthesizeMissingPatches(
       [
         { path: "assets/logo.png", patch: undefined },
         { path: "assets/raw.bin", patch: undefined },
@@ -253,7 +253,7 @@ describe("synthesizeMissingPatches", () => {
     expect(binarySkipped[1]!.patch).toBeUndefined();
 
     // Oversized synthesized patch beyond MAX_SYNTHESIZED_PATCH_CHARS is skipped.
-    const oversized = synthesizeMissingPatches(
+    const oversized = await synthesizeMissingPatches(
       [{ path: "pnpm-lock.yaml", patch: undefined }],
       {
         workdir: repo.dir,
@@ -268,7 +268,7 @@ describe("synthesizeMissingPatches", () => {
     expect(oversized[0]!.patch).toBeUndefined();
   });
 
-  it("uses git merge-base against baseSha so diverged base commits do not leak, and skips cleanly on shallow clones without guessing branches", () => {
+  it("uses git merge-base against baseSha so diverged base commits do not leak, and skips cleanly on shallow clones without guessing branches", async () => {
     const dir = mkdtempSync(join(tmpdir(), "loupe-mergebase-repo-"));
     git(dir, ["init", "-b", "main"]);
     git(dir, ["config", "user.name", "Test User"]);
@@ -303,7 +303,7 @@ describe("synthesizeMissingPatches", () => {
     const divergedBaseSha = git(dir, ["rev-parse", "HEAD"]);
     git(dir, ["checkout", "feat/branch"]);
 
-    const result = synthesizeMissingPatches(
+    const result = await synthesizeMissingPatches(
       [{ path: "src/shared.ts", patch: undefined }],
       {
         workdir: dir,
@@ -316,7 +316,7 @@ describe("synthesizeMissingPatches", () => {
 
     // When merge-base fails (e.g. shallow clone), skip cleanly without guessing origin/main or origin/development.
     const calls: (readonly string[])[] = [];
-    const shallow = synthesizeMissingPatches(
+    const shallow = await synthesizeMissingPatches(
       [{ path: "src/shared.ts", patch: undefined }],
       {
         workdir: dir,
@@ -336,7 +336,7 @@ describe("synthesizeMissingPatches", () => {
     delete process.env["GITHUB_BASE_REF"];
     try {
       const noBaseCalls: (readonly string[])[] = [];
-      const skipped = synthesizeMissingPatches(
+      const skipped = await synthesizeMissingPatches(
         [{ path: "src/shared.ts", patch: undefined }],
         {
           workdir: dir,
@@ -403,7 +403,7 @@ describe("synthesizeMissingPatches", () => {
 
     // Verify exact git argv passed for literal pathspecs and rename detection.
     const seenArgs: (readonly string[])[] = [];
-    const synthesized = synthesizeMissingPatches(
+    const synthesized = await synthesizeMissingPatches(
       [
         { path: "app/users/[id].tsx", patch: undefined },
         {
@@ -509,7 +509,7 @@ describe("synthesizeMissingPatches", () => {
     process.env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc-secret";
     process.env["OPENAI_API_KEY"] = "sk-secret";
     try {
-      const synthesized = synthesizeMissingPatches(
+      const synthesized = await synthesizeMissingPatches(
         [{ path: "src/a.ts", patch: undefined }],
         {
           workdir: repoDir,
@@ -570,6 +570,88 @@ describe("synthesizeMissingPatches", () => {
       }
       rmSync(binDir, { recursive: true, force: true });
       rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("synthesizes missing patches asynchronously with bounded concurrency, per-path memoization, and byte-identical output", async () => {
+    const baseSha = "a".repeat(40);
+    const headSha = "b".repeat(40);
+    const files = Array.from({ length: 12 }, (_, i) => ({
+      path: `src/file-${i}.ts`,
+      patch: undefined as string | undefined,
+    }));
+
+    // Serial reference run (concurrency: 1) for byte-identical comparison.
+    const makeDiff = (path: string) =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,1 +1,2 @@\n export const id = "${path}";\n+export const updated = true;\n`;
+    const serial = await synthesizeMissingPatches(files, {
+      workdir: "/tmp/fake-repo",
+      baseSha,
+      headSha,
+      concurrency: 1,
+      runGit: (args) => {
+        if (args[0] === "merge-base") return baseSha;
+        return makeDiff(args[args.length - 1] ?? "");
+      },
+    });
+
+    // Bounded concurrent run (concurrency: 4) with async delay per file.
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const diffCallCounts = new Map<string, number>();
+    const started = Date.now();
+    const concurrent = await synthesizeMissingPatches(files, {
+      workdir: "/tmp/fake-repo",
+      baseSha,
+      headSha,
+      concurrency: 4,
+      runGit: async (args) => {
+        if (args[0] === "merge-base") return baseSha;
+        const target = args[args.length - 1] ?? "";
+        diffCallCounts.set(target, (diffCallCounts.get(target) ?? 0) + 1);
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 40));
+        inFlight -= 1;
+        return makeDiff(target);
+      },
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(peakInFlight).toBe(4);
+    expect(elapsedMs).toBeLessThan(350);
+    expect(concurrent).toEqual(serial);
+
+    // Shared cache coalesces concurrent reviewers on overlapping missing paths.
+    const sharedCache = new Map<string, Promise<string | undefined>>();
+    const cacheCalls = new Map<string, number>();
+    const runner = async (args: readonly string[]) => {
+      if (args[0] === "merge-base") return baseSha;
+      const target = args[args.length - 1] ?? "";
+      cacheCalls.set(target, (cacheCalls.get(target) ?? 0) + 1);
+      await new Promise((r) => setTimeout(r, 15));
+      return makeDiff(target);
+    };
+    const [r1, r2] = await Promise.all([
+      synthesizeMissingPatches(files.slice(0, 6), {
+        workdir: "/tmp/fake-repo",
+        baseSha,
+        headSha,
+        cache: sharedCache,
+        runGit: runner,
+      }),
+      synthesizeMissingPatches(files.slice(3, 9), {
+        workdir: "/tmp/fake-repo",
+        baseSha,
+        headSha,
+        cache: sharedCache,
+        runGit: runner,
+      }),
+    ]);
+    expect(r1).toEqual(serial.slice(0, 6));
+    expect(r2).toEqual(serial.slice(3, 9));
+    for (let i = 0; i < 9; i += 1) {
+      expect(cacheCalls.get(`src/file-${i}.ts`)).toBe(1);
     }
   });
 });

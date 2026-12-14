@@ -93,8 +93,12 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
    still carries (delta runs, not-run reviewers) and whatever a failed reviewer
    confirmed on GitHub before throwing. A final freshness check skips it if the
    PR closed or its head moved. Writes disable Octokit retries; an ambiguous
-   update error re-reads the run instead of creating a duplicate. Always
-   fail-open: it never changes the run's status.
+   5xx/network update error re-reads the run and retries `checks.update` once
+   only when it is still `in_progress` with zero annotations (never retrying on
+   4xx, completed runs, or runs with annotations, and never creating a
+   duplicate). On `SIGINT`/`SIGTERM`, `runReviews` aborts active reviewers and
+   finalizes any `in_progress` check run to `cancelled` under a 4s cap before
+   cleaning up listeners. Always fail-open: it never changes the run's status.
 
 ### core files
 
