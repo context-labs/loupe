@@ -4412,6 +4412,16 @@ process.exit(2);
             sampleModel,
             [],
             "error",
+            '422: {"message":"Budget has been exceeded! Key=test-key Current cost: 2000.45, Max budget: 2000.0","type":"budget_exceeded","param":null,"code":"422"}',
+          ),
+        ),
+      ).toBe(false);
+      expect(
+        isRetryableTurnError(
+          makeAssistantMessage(
+            sampleModel,
+            [],
+            "error",
             "HTTP 402 Payment Required",
           ),
         ),

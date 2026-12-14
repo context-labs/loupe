@@ -48,7 +48,7 @@ export class HarnessError extends Error {
  * common substrings. Anything unmatched falls back to "unknown".
  */
 const HARD_QUOTA_RE =
-  /(?<![a-z0-9_-])402(?![a-z0-9_-])|\b(?:payment required|insufficient balance|insufficient_quota|billing)\b/;
+  /(?<![a-z0-9_-])402(?![a-z0-9_-])|\b(?:payment required|insufficient balance|insufficient_quota|budget_exceeded|max[_ ]budget|monthly[_ ]budget|spend(?:ing)?[_ ]limit(?:_exceeded|\s+exceeded)?|credit[_ ]limit(?:_exceeded|\s+exceeded)?|billing)\b|(?<!\b(?:turn|token|context|time|char|character|byte|memory|prompt|thinking)\s+)\bbudget(?: has been)? exceeded\b/;
 const TRANSIENT_RATE_WINDOW_RE =
   /\b(?:per\s+(?:minute|second|min|sec)|requests?\s+per\s+(?:minute|second)|tokens?\s+per\s+(?:minute|second)|rpm|tpm|qpm|qps)\b/;
 const QUOTA_TEXT_RE = /\b(?:quota|quota_exceeded)\b/;

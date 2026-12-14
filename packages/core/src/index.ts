@@ -87,6 +87,7 @@ import {
 import {
   extractLastJsonObject,
   hasVerdictsShape,
+  isLeakedToolCallOnlyOutput,
   parseReviewOutput,
   parseVerification,
   type ParsedReview,
@@ -3503,7 +3504,11 @@ async function produceReviewCore(input: {
           parsed = parseReviewOutput(rawPrimary ?? "");
         } catch (parseErr) {
           if (!agentic) throw parseErr;
-          if (rawPrimary && rawPrimary.trim().length > 0) {
+          if (
+            rawPrimary &&
+            rawPrimary.trim().length > 0 &&
+            !isLeakedToolCallOnlyOutput(rawPrimary)
+          ) {
             logger.warn(
               "Agentic review output failed JSON parsing; attempting one-shot JSON repair",
               {
@@ -3567,13 +3572,22 @@ async function produceReviewCore(input: {
             }
           } else {
             if (runOpts?.disableFallback) throw parseErr;
+            const leakedToolCall =
+              typeof rawPrimary === "string" &&
+              rawPrimary.trim().length > 0 &&
+              isLeakedToolCallOnlyOutput(rawPrimary);
             logger.warn(
-              "Agentic review returned empty output; falling back to one-shot diff review",
+              leakedToolCall
+                ? "Agentic review emitted raw tool-call markup instead of review output; falling back to one-shot diff review"
+                : "Agentic review returned empty output; falling back to one-shot diff review",
               {
                 error:
                   parseErr instanceof Error
                     ? parseErr.message
                     : String(parseErr),
+                ...(leakedToolCall && rawPrimary !== undefined
+                  ? { rawChars: rawPrimary.length }
+                  : {}),
                 model: model ?? "(harness default)",
               },
             );
@@ -3614,8 +3628,19 @@ async function produceReviewCore(input: {
         const fallbackReasoning = primaryTimedOut
           ? stepDownReasoningForTimeout(leg.reasoning)
           : leg.reasoning;
+        const fallbackSystemPrompt =
+          fallbackReasoning === leg.reasoning
+            ? legPrompts.headlessSystem
+            : buildSystemPrompt({
+                ...promptOpts,
+                reasoning: fallbackReasoning,
+                subagents: leg.harness.capabilities?.subagents !== false,
+                everystateAvailable:
+                  hasCheckout && legPrompts.hasShell && hasEverystate(),
+                agentic: false,
+              });
         const fallbackRaw = await invokeRaw({
-          systemPrompt: legPrompts.headlessSystem,
+          systemPrompt: fallbackSystemPrompt,
           userPrompt: headlessUserPrompt,
           agentic: false,
           maxTurns: leg.maxTurns,
@@ -6132,7 +6157,8 @@ async function verifyInline(
         if (
           !result.valid &&
           isVerificationParseFailure(result.reasons) &&
-          stdout.trim().length > 0
+          stdout.trim().length > 0 &&
+          !isLeakedToolCallOnlyOutput(stdout)
         ) {
           req.logger.warn(
             "Verification output invalid; attempting one-shot JSON repair",

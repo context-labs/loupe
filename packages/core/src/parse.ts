@@ -724,3 +724,34 @@ export function extractLastJsonObject(
   if (lastMatch !== undefined) return lastMatch;
   return predicate ? undefined : spans[spans.length - 1];
 }
+
+const TOOL_CALL_OPEN_RE =
+  /<(?:[a-z0-9_-]+:)?(?:tool_call|function_calls?|invoke)\b|<\|tool_calls?_section_begin\|>|<\|tool_call_begin\|>/i;
+const CLOSED_TOOL_CALL_TAG_RE =
+  /<(?:[a-z0-9_-]+:)?(tool_call|function_calls?|invoke)\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_-]+:)?\1\s*>/gi;
+const CLOSED_SPECIAL_TOOL_CALL_RE =
+  /<\|tool_calls?_section_begin\|>[\s\S]*?(?:<\|tool_calls?_section_end\|>|$)|<\|tool_call_begin\|>[\s\S]*?(?:<\|tool_call_end\|>|$)/gi;
+const UNCLOSED_TOOL_CALL_TAIL_RE =
+  /<(?:[a-z0-9_-]+:)?(?:tool_call|function_calls?|invoke)\b[^>]*>[\s\S]*$/i;
+
+/**
+ * True when raw harness output consists solely of leaked model tool-call
+ * markup (closed or truncated) with no substantive review text outside it.
+ * Passing such output to headless JSON repair (which never sees the diff)
+ * would fabricate an empty clean review instead of falling back to diff-only
+ * review.
+ */
+export function isLeakedToolCallOnlyOutput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || !TOOL_CALL_OPEN_RE.test(trimmed)) return false;
+  const unwrapped = trimmed
+    .replace(/^```[^\n]*\n?/, "")
+    .replace(/\n?```$/, "")
+    .trim();
+  const stripped = unwrapped
+    .replace(CLOSED_SPECIAL_TOOL_CALL_RE, "")
+    .replace(CLOSED_TOOL_CALL_TAG_RE, "")
+    .replace(UNCLOSED_TOOL_CALL_TAIL_RE, "")
+    .trim();
+  return stripped.length === 0;
+}

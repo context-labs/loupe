@@ -13,6 +13,7 @@ import { join } from "node:path";
 
 import {
   HarnessError,
+  classifyHarnessError,
   type Harness,
   type HarnessContext,
   type HarnessTraceEvent,
@@ -6977,6 +6978,7 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
       const seen: Array<{
         agentic: boolean | undefined;
         reasoning: string | undefined;
+        systemPrompt: string;
       }> = [];
       const api = fakeOctokit({});
       const harness: Harness = {
@@ -6984,7 +6986,11 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
         credentialKeys: [],
         available: async () => true,
         review: async (ctx) => {
-          seen.push({ agentic: ctx.agentic, reasoning: ctx.reasoning });
+          seen.push({
+            agentic: ctx.agentic,
+            reasoning: ctx.reasoning,
+            systemPrompt: ctx.systemPrompt,
+          });
           if (ctx.agentic) throw tc.err;
           return reviewJson([]);
         },
@@ -6996,10 +7002,18 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
           reasoning: tc.reasoning,
         }),
       );
-      expect(seen, tc.label).toEqual([
+      expect(
+        seen.map(({ agentic, reasoning }) => ({ agentic, reasoning })),
+        tc.label,
+      ).toEqual([
         { agentic: true, reasoning: tc.reasoning },
         { agentic: false, reasoning: tc.expectedFallback },
       ]);
+      if (tc.expectedFallback !== undefined) {
+        expect(seen[1]?.systemPrompt, `${tc.label} systemPrompt`).toContain(
+          `Reasoning effort: ${tc.expectedFallback}.`,
+        );
+      }
     }
 
     // 2. Verify-shard retry after timeout lowers high -> low, while non-timeout retry keeps high.
@@ -7150,5 +7164,76 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
         k.includes("majority-fallback/pi/leg:pi:anthropic/claude-opus-4-6:"),
       ),
     ).toBe(true);
+  });
+
+  it("skips JSON repair and falls back to headless diff review when agentic output is only leaked tool-call markup", async () => {
+    const api = fakeOctokit({});
+    const phases: string[] = [];
+    const warns: string[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        phases.push(ctx.phase ?? "");
+        if (ctx.agentic) {
+          return "<tool_call>bash<arg_key>command</arg_key><arg_value>rg foo src/</arg_value>";
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "fallback caught real issue",
+          },
+        ]);
+      },
+    };
+    const spyLogger = {
+      ...logger,
+      warn: (msg: string) => {
+        warns.push(msg);
+      },
+    };
+    const res = await produceReview(
+      request(api, harness, checkout(), {
+        agentic: true,
+        verify: false,
+        logger: spyLogger,
+      }),
+    );
+    expect(phases).toEqual(["primary", "fallback"]);
+    expect(res.diagnostics.mode).toBe("fallback");
+    expect(res.inline).toHaveLength(1);
+    expect(
+      warns.some((m) =>
+        m.includes("emitted raw tool-call markup instead of review output"),
+      ),
+    ).toBe(true);
+  });
+
+  it("fails fast without headless fallback when a provider returns HTTP 422 budget_exceeded", async () => {
+    const api = fakeOctokit({});
+    let calls = 0;
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () => {
+        calls += 1;
+        const msg =
+          '422: {"message":"Budget has been exceeded! Key=test-key Current cost: 2000.45, Max budget: 2000.0","type":"budget_exceeded","param":null,"code":"422"}';
+        throw new HarnessError(msg, classifyHarnessError(msg), 422);
+      },
+    };
+    await expect(
+      produceReview(
+        request(api, harness, checkout(), {
+          agentic: true,
+          verify: false,
+        }),
+      ),
+    ).rejects.toMatchObject({ kind: "quota" });
+    expect(calls).toBe(1);
   });
 });
