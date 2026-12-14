@@ -603,9 +603,15 @@ async function produceOne(
       ...input,
       trace: onTrace,
     });
+    if (input.signal?.aborted) {
+      throw abortReasonAsError(input.signal.reason);
+    }
     logger.info(`[${label}] produced ${produced.inline.length} finding(s)`);
     return { name: label, ok: true, produced };
   } catch (err) {
+    if (input.signal?.aborted) {
+      throw isAbortError(err) ? err : abortReasonAsError(input.signal.reason);
+    }
     const reason = err instanceof Error ? err.message : String(err);
     // The harness already classified its own failures when it built the
     // HarnessError, so carry that kind through. Don't re-classify arbitrary
@@ -977,6 +983,27 @@ export type RunReviewsOptions = {
    * do not report the combined summary as updated in place.
    */
   readonly onSummarySkipped?: (reason: string) => void;
+  /** Optional cancellation signal forwarded to reviewers and check-run cleanup. */
+  readonly signal?: AbortSignal;
+  /**
+   * Injectable process-signal emitter (defaults to `process`). One-shot
+   * `SIGINT` and `SIGTERM` listeners are always removed in `finally`.
+   */
+  readonly signalTarget?: SignalTarget;
+  /**
+   * Optional hook called after bounded check-run cancellation on `SIGINT`/`SIGTERM`.
+   * Defaults to setting `process.exitCode` (130 for `SIGINT`, 143 for `SIGTERM`).
+   */
+  readonly onSignalExit?: (signal: TerminationSignal, exitCode: number) => void;
+  /** Maximum time (ms) to wait for check-run cancellation on `SIGINT`/`SIGTERM` (default 4000). */
+  readonly signalFinalizeTimeoutMs?: number;
+};
+
+export type TerminationSignal = "SIGINT" | "SIGTERM";
+
+export type SignalTarget = {
+  on(event: TerminationSignal, listener: () => void): unknown;
+  off(event: TerminationSignal, listener: () => void): unknown;
 };
 
 const TITLE_SKIP_REASON = "Skipped: PR title matches skipTitlePatterns";
@@ -1046,6 +1073,7 @@ type CheckRunContext = {
   checkRunId?: number;
   checkRunHeadSha?: string;
   checkRunFinalized?: boolean;
+  checkRunCreatePromise?: Promise<void>;
 };
 
 type ChecksLifecycleApi = {
@@ -1080,10 +1108,63 @@ function checkRunNameForConfig(config: Config): string | undefined {
     : undefined;
 }
 
+const DEFAULT_SIGNAL_FINALIZE_TIMEOUT_MS = 4_000;
+
 function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const { name, code } = err as { name?: unknown; code?: unknown };
   return name === "AbortError" || code === "ABORT_ERR";
+}
+
+function createAbortError(message: string): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function abortReasonAsError(reason: unknown): Error {
+  if (reason instanceof Error && isAbortError(reason)) return reason;
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string" && reason.trim().length > 0
+        ? reason
+        : "Loupe review was cancelled";
+  const err = createAbortError(message);
+  if (reason !== undefined && reason !== message) {
+    (err as Error & { cause?: unknown }).cause = reason;
+  }
+  return err;
+}
+
+async function finalizeWithTimeout(
+  work: Promise<void>,
+  timeoutMs: number,
+  logger: Logger,
+): Promise<void> {
+  const safeWork = work.then(
+    () => "done" as const,
+    () => "done" as const,
+  );
+  if (timeoutMs <= 0) {
+    await safeWork;
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    const winner = await Promise.race([safeWork, timeoutPromise]);
+    if (winner === "timeout") {
+      logger.warn("Timed out finalizing check run after termination signal", {
+        timeoutMs,
+      });
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export async function runReviews(
@@ -1096,18 +1177,109 @@ export async function runReviews(
       ? { full: overrideFullOrOpts }
       : (overrideFullOrOpts ?? {});
   const ctx: CheckRunContext = {};
+  const runController = new AbortController();
+  const callerSignal = opts.signal;
+  const onCallerAbort = (): void => {
+    runController.abort(abortReasonAsError(callerSignal?.reason));
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      runController.abort(abortReasonAsError(callerSignal.reason));
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
+  const signalTarget: SignalTarget = opts.signalTarget ?? process;
+  const finalizeTimeoutMs =
+    opts.signalFinalizeTimeoutMs ?? DEFAULT_SIGNAL_FINALIZE_TIMEOUT_MS;
+  let signalHandled = false;
+  let pendingSignalFinalization: Promise<void> | undefined;
+  let rejectOnSignal: ((err: Error) => void) | undefined;
+  const signalAbortPromise = new Promise<never>((_resolve, reject) => {
+    rejectOnSignal = reject;
+  });
+  // Avoid unhandled rejections if work completes before signal or races cleanly.
+  signalAbortPromise.catch(() => {});
+
+  const detachSignalListeners = (): void => {
+    signalTarget.off("SIGINT", onSigInt);
+    signalTarget.off("SIGTERM", onSigTerm);
+  };
+
+  const handleSignal = (sig: TerminationSignal): void => {
+    if (signalHandled) return;
+    signalHandled = true;
+    detachSignalListeners();
+    const exitCode = sig === "SIGINT" ? 130 : 143;
+    const abortErr = createAbortError(`Loupe review cancelled by ${sig}`);
+    logger.warn("Received termination signal; cancelling review", {
+      signal: sig,
+    });
+    const finalizeOnSignal = async (): Promise<void> => {
+      if (ctx.checkRunCreatePromise) {
+        await ctx.checkRunCreatePromise.catch(() => {});
+      }
+      await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
+        kind: "error",
+        error: abortErr,
+      });
+    };
+    const finalizePromise = finalizeWithTimeout(
+      finalizeOnSignal(),
+      finalizeTimeoutMs,
+      logger,
+    ).finally(() => {
+      if (opts.onSignalExit) {
+        opts.onSignalExit(sig, exitCode);
+      } else {
+        process.exitCode = exitCode;
+      }
+      rejectOnSignal?.(abortErr);
+    });
+    pendingSignalFinalization = finalizePromise;
+    runController.abort(abortErr);
+  };
+
+  const onSigInt = (): void => {
+    handleSignal("SIGINT");
+  };
+  const onSigTerm = (): void => {
+    handleSignal("SIGTERM");
+  };
+  signalTarget.on("SIGINT", onSigInt);
+  signalTarget.on("SIGTERM", onSigTerm);
+
   let caughtErr: unknown;
   let hasCaughtErr = false;
-  try {
-    const outcomes = await runReviewsInner(config, logger, opts, ctx);
+  const workPromise = (async (): Promise<ReviewerOutcome[]> => {
+    const outcomes = await runReviewsInner(
+      config,
+      logger,
+      opts,
+      ctx,
+      runController.signal,
+    );
+    if (runController.signal.aborted) {
+      throw abortReasonAsError(runController.signal.reason);
+    }
     await publishCheckRunFailOpen(config, logger, opts, ctx, outcomes, false);
     return outcomes;
+  })();
+  // Prevent unhandled rejection if signalAbortPromise settles before workPromise.
+  workPromise.catch(() => {});
+
+  try {
+    return await Promise.race([workPromise, signalAbortPromise]);
   } catch (err: unknown) {
     caughtErr = err;
     hasCaughtErr = true;
     // Reviewers finished and posted; only the combined summary failed. Still
     // publish the check run (neutral unless blockers) before rethrowing.
-    if (err instanceof CombinedSummaryPublicationError) {
+    if (
+      err instanceof CombinedSummaryPublicationError &&
+      !runController.signal.aborted
+    ) {
       await publishCheckRunFailOpen(
         config,
         logger,
@@ -1119,6 +1291,13 @@ export async function runReviews(
     }
     throw err;
   } finally {
+    detachSignalListeners();
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+    if (pendingSignalFinalization) {
+      await pendingSignalFinalization;
+    }
     if (ctx.checkRunId !== undefined && !ctx.checkRunFinalized) {
       await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
         kind: "error",
@@ -1139,9 +1318,11 @@ async function startInProgressCheckRunFailOpen(
   opts: RunReviewsOptions,
   ctx: CheckRunContext,
   activeReviewerNames: readonly string[],
+  signal?: AbortSignal,
 ): Promise<void> {
   if (
     opts.publishCheckRun === false ||
+    signal?.aborted ||
     !ctx.octokit ||
     !ctx.prefetchedHeadSha ||
     activeReviewerNames.length === 0
@@ -1164,27 +1345,41 @@ async function startInProgressCheckRunFailOpen(
     activeReviewerNames.length === 1
       ? `Loupe is reviewing this pull request (${activeReviewerNames[0]}).`
       : `Loupe is reviewing this pull request (${activeReviewerNames.length} reviewers: ${activeReviewerNames.join(", ")}).`;
-  try {
-    const started = await createInProgressCheckRun(
-      ctx.octokit,
-      { owner: config.owner, repo: config.repo },
-      {
-        headSha: ctx.prefetchedHeadSha,
-        logger,
-        ...(checkName ? { name: checkName } : {}),
-        summary,
-      },
-    );
-    if (started.created) {
-      ctx.checkRunId = started.checkRunId;
-      ctx.checkRunHeadSha = started.headSha;
-      ctx.checkRunFinalized = false;
+  const octokit = ctx.octokit;
+  const headSha = ctx.prefetchedHeadSha;
+  const createWork = (async (): Promise<void> => {
+    try {
+      const started = await createInProgressCheckRun(
+        octokit,
+        { owner: config.owner, repo: config.repo },
+        {
+          headSha,
+          logger,
+          ...(checkName ? { name: checkName } : {}),
+          summary,
+        },
+      );
+      if (started.created) {
+        ctx.checkRunId = started.checkRunId;
+        ctx.checkRunHeadSha = started.headSha;
+        ctx.checkRunFinalized = false;
+        if (signal?.aborted) {
+          await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
+            kind: "error",
+            error: abortReasonAsError(signal.reason),
+          });
+        }
+      }
+    } catch (err: unknown) {
+      logger.warn("In-progress check run creation failed (fail-open)", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      ctx.checkRunCreatePromise = undefined;
     }
-  } catch (err: unknown) {
-    logger.warn("In-progress check run creation failed (fail-open)", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
+  })();
+  ctx.checkRunCreatePromise = createWork;
+  await createWork;
 }
 
 /**
@@ -1279,7 +1474,9 @@ async function publishCheckRunFailOpen(
   outcomes: readonly ReviewerOutcome[],
   summaryFailed: boolean,
 ): Promise<void> {
-  if (opts.publishCheckRun === false || !ctx.octokit) return;
+  if (opts.publishCheckRun === false || !ctx.octokit || ctx.checkRunFinalized) {
+    return;
+  }
   if (typeof publishReviewCheckRun !== "function") return;
   const octokit = ctx.octokit;
   const pullRef: PullRef = {
@@ -1372,7 +1569,11 @@ async function runReviewsInner(
   logger: Logger,
   opts: RunReviewsOptions,
   ctx: CheckRunContext,
+  signal: AbortSignal,
 ): Promise<ReviewerOutcome[]> {
+  if (signal.aborted) {
+    throw abortReasonAsError(signal.reason);
+  }
   const full = opts.full ?? config.full;
   const ref = {
     owner: config.owner,
@@ -1404,6 +1605,7 @@ async function runReviewsInner(
     verifyCommandGlobs: config.verifyCommandGlobs,
     maxComments: config.maxComments,
     full,
+    signal,
   };
 
   // Build the RunInput for each reviewer (or a single default review) without
@@ -1698,6 +1900,9 @@ async function runReviewsInner(
     for (const [key, conv] of convEntries) {
       if (conv) prefetchedConventions.set(key, conv);
     }
+  }
+  if (signal.aborted) {
+    throw abortReasonAsError(signal.reason);
   }
 
   const changedFileSet = new Set(
@@ -2190,7 +2395,11 @@ async function runReviewsInner(
       opts,
       ctx,
       nonDryRunActiveNames,
+      signal,
     );
+  }
+  if (signal.aborted) {
+    throw abortReasonAsError(signal.reason);
   }
 
   let outcomes: ReviewerOutcome[];
@@ -2224,6 +2433,9 @@ async function runReviewsInner(
       producedOutcome: ProducedOutcome,
     ): Promise<void> => {
       const next = publishChain.then(async () => {
+        if (signal.aborted) {
+          throw abortReasonAsError(signal.reason);
+        }
         let finalOutcome: ReviewerOutcome;
         if (!producedOutcome.ok) {
           finalOutcome = {
@@ -2946,6 +3158,9 @@ async function runReviewsInner(
       }
     }
     for (const s of settled) produced.push(s);
+    if (signal.aborted) {
+      throw abortReasonAsError(signal.reason);
+    }
     const traces = produced.map((r) => r.readTrace());
 
     // Offline, no model calls: append the captured transcripts to the step

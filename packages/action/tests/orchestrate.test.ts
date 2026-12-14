@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -4754,6 +4755,254 @@ describe("runReviews native check run", () => {
         }),
       }),
     );
+  });
+
+  it("cancels active work, finalizes the in_progress check run to cancelled, sets exitCode 130, and removes listeners on SIGINT", async () => {
+    reset();
+    mockPullTitle = "feat: sigint check run cancellation";
+    const emitter = new EventEmitter();
+    const create = vi.fn(async () => ({ data: { id: 709 } }));
+    const update = vi.fn(async () => ({ data: { id: 709 } }));
+    mockChecks = { create, update };
+
+    let seenSignal: AbortSignal | undefined;
+    let startedProduce!: () => void;
+    const produceStarted = new Promise<void>((resolve) => {
+      startedProduce = resolve;
+    });
+    produceHook = async () => {
+      const currentCall = producedCalls[producedCalls.length - 1];
+      seenSignal = currentCall?.input.signal;
+      startedProduce();
+      await new Promise<void>((_resolve, reject) => {
+        const onAbort = () => {
+          reject(
+            seenSignal?.reason instanceof Error
+              ? seenSignal.reason
+              : Object.assign(new Error("aborted"), { name: "AbortError" }),
+          );
+        };
+        if (seenSignal?.aborted) onAbort();
+        else seenSignal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    const savedExitCode = process.exitCode;
+    process.exitCode = undefined;
+    const path = writeConfig([{ name: "code" }]);
+    try {
+      const runPromise = runReviews(baseConfig(path, true), logger as any, {
+        signalTarget: emitter,
+      });
+      await produceStarted;
+      expect(emitter.listenerCount("SIGINT")).toBe(1);
+      expect(emitter.listenerCount("SIGTERM")).toBe(1);
+
+      emitter.emit("SIGINT");
+      const caught = await runPromise.catch((err: unknown) => err);
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).name).toBe("AbortError");
+      expect(seenSignal?.aborted).toBe(true);
+      expect(process.exitCode).toBe(130);
+      expect(mockPostIssueComment).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          check_run_id: 709,
+          status: "completed",
+          conclusion: "cancelled",
+          output: expect.objectContaining({
+            title: "Review cancelled",
+          }),
+        }),
+      );
+      expect(emitter.listenerCount("SIGINT")).toBe(0);
+      expect(emitter.listenerCount("SIGTERM")).toBe(0);
+    } finally {
+      process.exitCode = savedExitCode;
+    }
+  });
+
+  it("finalizes in_progress check run to cancelled on SIGTERM even when in-flight reviewer ignores abort, enforces one-shot handling, and invokes onSignalExit(143)", async () => {
+    reset();
+    mockPullTitle = "feat: sigterm hung reviewer cancellation";
+    const emitter = new EventEmitter();
+    const create = vi.fn(async () => ({ data: { id: 710 } }));
+    const update = vi.fn(async () => ({ data: { id: 710 } }));
+    mockChecks = { create, update };
+
+    let startedProduce!: () => void;
+    const produceStarted = new Promise<void>((resolve) => {
+      startedProduce = resolve;
+    });
+    let releaseHungReviewer!: () => void;
+    const hungGate = new Promise<void>((resolve) => {
+      releaseHungReviewer = resolve;
+    });
+    produceHook = async () => {
+      startedProduce();
+      await hungGate;
+    };
+
+    const signalExits: Array<{ signal: string; exitCode: number }> = [];
+    const path = writeConfig([{ name: "code" }]);
+    try {
+      const runPromise = runReviews(baseConfig(path, true), logger as any, {
+        signalTarget: emitter,
+        onSignalExit: (signal, exitCode) => {
+          signalExits.push({ signal, exitCode });
+        },
+      });
+      await produceStarted;
+
+      emitter.emit("SIGTERM");
+      // Second signal must be ignored (one-shot listeners already detached).
+      emitter.emit("SIGINT");
+
+      const caught = await runPromise.catch((err: unknown) => err);
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).name).toBe("AbortError");
+      expect(signalExits).toEqual([{ signal: "SIGTERM", exitCode: 143 }]);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          check_run_id: 710,
+          status: "completed",
+          conclusion: "cancelled",
+        }),
+      );
+      expect(emitter.listenerCount("SIGINT")).toBe(0);
+      expect(emitter.listenerCount("SIGTERM")).toBe(0);
+    } finally {
+      releaseHungReviewer();
+    }
+  });
+
+  it("caps check-run cancellation wait on SIGTERM when checks.update hangs", async () => {
+    reset();
+    mockPullTitle = "feat: sigterm check run timeout cap";
+    const emitter = new EventEmitter();
+    const create = vi.fn(async () => ({ data: { id: 711 } }));
+    let releaseUpdate!: () => void;
+    const update = vi.fn(
+      () =>
+        new Promise<{ data: { id: number } }>((resolve) => {
+          releaseUpdate = () => resolve({ data: { id: 711 } });
+        }),
+    );
+    mockChecks = { create, update };
+
+    let startedProduce!: () => void;
+    const produceStarted = new Promise<void>((resolve) => {
+      startedProduce = resolve;
+    });
+    let releaseReviewer!: () => void;
+    const reviewerGate = new Promise<void>((resolve) => {
+      releaseReviewer = resolve;
+    });
+    produceHook = async () => {
+      startedProduce();
+      await reviewerGate;
+    };
+
+    const signalExits: Array<{ signal: string; exitCode: number }> = [];
+    const path = writeConfig([{ name: "code" }]);
+    try {
+      const runPromise = runReviews(baseConfig(path, true), logger as any, {
+        signalTarget: emitter,
+        signalFinalizeTimeoutMs: 40,
+        onSignalExit: (signal, exitCode) => {
+          signalExits.push({ signal, exitCode });
+        },
+      });
+      await produceStarted;
+
+      const t0 = Date.now();
+      emitter.emit("SIGTERM");
+      const caught = await runPromise.catch((err: unknown) => err);
+      const elapsedMs = Date.now() - t0;
+
+      expect((caught as Error).name).toBe("AbortError");
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(signalExits).toEqual([{ signal: "SIGTERM", exitCode: 143 }]);
+      expect(emitter.listenerCount("SIGINT")).toBe(0);
+      expect(emitter.listenerCount("SIGTERM")).toBe(0);
+    } finally {
+      releaseUpdate?.();
+      releaseReviewer();
+    }
+  });
+
+  it("chains caller-provided AbortSignal and cleans up signal listeners on both abort and normal completion", async () => {
+    reset();
+    mockPullTitle = "feat: caller abort signal chaining";
+    const emitter = new EventEmitter();
+    const create = vi.fn(async () => ({ data: { id: 712 } }));
+    const update = vi.fn(async () => ({ data: { id: 712 } }));
+    mockChecks = { create, update };
+
+    const callerController = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    let startedProduce!: () => void;
+    const produceStarted = new Promise<void>((resolve) => {
+      startedProduce = resolve;
+    });
+    produceHook = async () => {
+      seenSignal = producedCalls[producedCalls.length - 1]?.input.signal;
+      startedProduce();
+      await new Promise<void>((_resolve, reject) => {
+        seenSignal?.addEventListener(
+          "abort",
+          () =>
+            reject(
+              seenSignal?.reason instanceof Error
+                ? seenSignal.reason
+                : Object.assign(new Error("aborted"), { name: "AbortError" }),
+            ),
+          { once: true },
+        );
+      });
+    };
+
+    const path = writeConfig([{ name: "code" }]);
+    const savedExitCode = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      const runPromise = runReviews(baseConfig(path, true), logger as any, {
+        signal: callerController.signal,
+        signalTarget: emitter,
+      });
+      await produceStarted;
+      callerController.abort("caller cancelled");
+
+      const caught = await runPromise.catch((err: unknown) => err);
+      expect((caught as Error).name).toBe("AbortError");
+      expect(seenSignal?.aborted).toBe(true);
+      expect(process.exitCode).toBeUndefined();
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          check_run_id: 712,
+          status: "completed",
+          conclusion: "cancelled",
+        }),
+      );
+      expect(emitter.listenerCount("SIGINT")).toBe(0);
+      expect(emitter.listenerCount("SIGTERM")).toBe(0);
+
+      // Normal completion also removes all listeners cleanly.
+      produceHook = undefined;
+      findingsScript = { code: [] };
+      await runReviews(baseConfig(path, true), logger as any, {
+        signalTarget: emitter,
+      });
+      expect(emitter.listenerCount("SIGINT")).toBe(0);
+      expect(emitter.listenerCount("SIGTERM")).toBe(0);
+    } finally {
+      process.exitCode = savedExitCode;
+    }
   });
 });
 

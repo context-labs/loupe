@@ -1119,4 +1119,156 @@ describe("degraded coverage and in_progress check-run lifecycle", () => {
       }),
     );
   });
+
+  it("retries checks.update once after a transient 5xx or network error when listForRef confirms in_progress with zero annotations", async () => {
+    for (const err of [httpError(502), new Error("ECONNRESET")]) {
+      const logger = makeLogger();
+      const listForRef = vi.fn(async () => ({
+        data: {
+          check_runs: [
+            {
+              id: 91,
+              external_id: CHECK_RUN_EXTERNAL_ID,
+              status: "in_progress",
+              output: { annotations_count: 0 },
+            },
+          ],
+        },
+      }));
+      const update = vi
+        .fn()
+        .mockRejectedValueOnce(err)
+        .mockResolvedValueOnce({ data: { id: 91 } });
+      const create = vi.fn(async () => ({ data: { id: 92 } }));
+
+      const res = await publishReviewCheckRun(
+        asOctokit({ listForRef, update, create }),
+        ref,
+        [ok("a", { inline: [f("a.ts", 2, "warning", "warn")] })],
+        {
+          logger: logger as unknown as Logger,
+          checkRunId: 91,
+        },
+      );
+
+      expect(res).toMatchObject({
+        published: true,
+        checkRunId: 91,
+        mode: "updated",
+        headSha: HEAD,
+        conclusion: "success",
+        annotations: 1,
+      });
+      expect(listForRef).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(create).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fails open without creating a duplicate if the single in_progress retry also fails", async () => {
+    const logger = makeLogger();
+    const listForRef = vi.fn(async () => ({
+      data: {
+        check_runs: [
+          {
+            id: 93,
+            external_id: CHECK_RUN_EXTERNAL_ID,
+            status: "in_progress",
+            output: { annotations_count: 0 },
+          },
+        ],
+      },
+    }));
+    const update = vi
+      .fn()
+      .mockRejectedValueOnce(httpError(503))
+      .mockRejectedValueOnce(httpError(502));
+    const create = vi.fn(async () => ({ data: { id: 94 } }));
+
+    const res = await publishReviewCheckRun(
+      asOctokit({ listForRef, update, create }),
+      ref,
+      [ok("a")],
+      { logger: logger as unknown as Logger, checkRunId: 93 },
+    );
+
+    expect(res).toEqual({
+      published: false,
+      skippedReason: "api-error",
+      conclusion: "success",
+    });
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("never retries reconcileAmbiguousUpdate on 4xx, completed runs, or runs that already have annotations", async () => {
+    const cases = [
+      {
+        label: "429 rate limit",
+        err: httpError(429),
+        run: {
+          id: 95,
+          external_id: CHECK_RUN_EXTERNAL_ID,
+          status: "in_progress",
+          output: { annotations_count: 0 },
+        },
+      },
+      {
+        label: "400 bad request",
+        err: httpError(400),
+        run: {
+          id: 95,
+          external_id: CHECK_RUN_EXTERNAL_ID,
+          status: "in_progress",
+          output: { annotations_count: 0 },
+        },
+      },
+      {
+        label: "already completed with different output",
+        err: httpError(500),
+        run: {
+          id: 95,
+          external_id: CHECK_RUN_EXTERNAL_ID,
+          status: "completed",
+          conclusion: "neutral",
+          output: { annotations_count: 0, title: "Prior title" },
+        },
+      },
+      {
+        label: "in_progress with existing annotations",
+        err: httpError(500),
+        run: {
+          id: 95,
+          external_id: CHECK_RUN_EXTERNAL_ID,
+          status: "in_progress",
+          output: { annotations_count: 2 },
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const listForRef = vi.fn(async () => ({
+        data: { check_runs: [tc.run] },
+      }));
+      const update = vi.fn(async () => {
+        throw tc.err;
+      });
+      const create = vi.fn(async () => ({ data: { id: 96 } }));
+
+      const res = await publishReviewCheckRun(
+        asOctokit({ listForRef, update, create }),
+        ref,
+        [ok("a")],
+        { logger: makeLogger() as unknown as Logger, checkRunId: 95 },
+      );
+
+      expect(res, tc.label).toEqual({
+        published: false,
+        skippedReason: "api-error",
+        conclusion: "success",
+      });
+      expect(update, tc.label).toHaveBeenCalledTimes(1);
+      expect(create, tc.label).not.toHaveBeenCalled();
+    }
+  });
 });

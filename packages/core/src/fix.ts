@@ -22,7 +22,7 @@ import {
 } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
-import { verifyCommandEnv } from "./env";
+import { minimalToolEnv, verifyCommandEnv } from "./env";
 import { resolveWithin } from "./paths";
 import { buildFixSystemPrompt } from "./prompt";
 import { resolveEffectiveCacheRetention, type Severity } from "./types";
@@ -91,14 +91,32 @@ type GitExecResult = {
   readonly error?: Error;
 };
 
+const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
+
+const SAFE_GIT_CONFIG_ARGS = [
+  "-c",
+  `core.hooksPath=${NULL_DEVICE}`,
+  "-c",
+  "core.fsmonitor=false",
+] as const;
+
+function safeFixGitEnv(): Record<string, string> {
+  return {
+    ...minimalToolEnv(),
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: NULL_DEVICE,
+  };
+}
+
 function runGit(
   cwd: string,
   args: readonly string[],
   input?: string,
 ): GitExecResult {
-  const res = spawnSync("git", args, {
+  const res = spawnSync("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
     cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    env: safeFixGitEnv(),
     encoding: "utf8",
     input,
     timeout: GIT_TIMEOUT_MS,

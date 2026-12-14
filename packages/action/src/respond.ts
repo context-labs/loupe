@@ -1273,14 +1273,8 @@ export function checkoutPrHeadForRead(
   const current = git(cwd, ["rev-parse", "HEAD"]);
   if (current === headSha) return true;
   if (!current) return false;
-  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
   const runGit = (args: readonly string[]) =>
-    spawnSync("git", args, {
-      cwd,
-      env: gitEnv,
-      encoding: "utf8",
-      timeout: GIT_CHECKOUT_TIMEOUT_MS,
-    });
+    runSafeGit(cwd, args, { timeout: GIT_CHECKOUT_TIMEOUT_MS });
   let checkedOut: SpawnSyncReturns<string> | undefined;
   if (runGit(["cat-file", "-e", `${headSha}^{commit}`]).status === 0) {
     checkedOut = runGit(["checkout", "--detach", headSha]);
