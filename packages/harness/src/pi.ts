@@ -99,6 +99,11 @@ const DEFAULT_AGENTIC_MAX_TURNS = 20;
 const DEFAULT_HEADLESS_MAX_TURNS = 10;
 const DEFAULT_WALL_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
+/** Default max continuous thinking characters per turn attempt before aborting. */
+export const DEFAULT_PI_MAX_TURN_THINKING_CHARS = 60_000;
+/** Default max continuous thinking duration in ms per turn attempt before aborting. */
+export const DEFAULT_PI_MAX_TURN_THINKING_MS = 90_000;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 const MAX_TRACE_PAYLOAD_CHARS = 2000;
 
 const DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.65;
@@ -149,6 +154,18 @@ export type PiHarnessOptions = {
   readonly timeoutMs?: number;
   /** Override idle-activity timeout in ms. */
   readonly idleTimeoutMs?: number;
+  /**
+   * Max continuous thinking characters per turn attempt before aborting the
+   * attempt. Defaults to 60000 (`LOUPE_PI_MAX_TURN_THINKING_CHARS`). Set to 0
+   * to disable.
+   */
+  readonly maxTurnThinkingChars?: number;
+  /**
+   * Max continuous thinking duration in ms per turn attempt before aborting
+   * the attempt. Defaults to 90000 (`LOUPE_PI_MAX_TURN_THINKING_MS`). Set to 0
+   * to disable.
+   */
+  readonly maxTurnThinkingMs?: number;
   /** Explicit prompt-cache retention preference passed to pi-ai. Defaults to "short". */
   readonly cacheRetention?: PromptCacheRetention;
   /** Optional fallback model specs tried in order when the primary model fails. */
@@ -234,6 +251,30 @@ function positiveInt(value: number | undefined): number | undefined {
     return undefined;
   }
   return Math.floor(value);
+}
+
+function nonNegativeInt(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  if (value === 0) return 0;
+  const floored = Math.floor(value);
+  return floored >= 1 ? floored : undefined;
+}
+
+function resolveNonNegativeLimit(
+  optionValue: number | undefined,
+  envKey: string,
+  fallback: number,
+): number {
+  const fromOption = nonNegativeInt(optionValue);
+  if (fromOption !== undefined) return fromOption;
+  const rawEnv = process.env[envKey];
+  if (rawEnv !== undefined && rawEnv.trim() !== "") {
+    const fromEnv = nonNegativeInt(Number(rawEnv));
+    if (fromEnv !== undefined) return fromEnv;
+  }
+  return fallback;
 }
 
 function findModelOverride(
@@ -1607,6 +1648,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const getActiveResolved = (): ResolvedPiModel =>
         getActiveCandidate().resolved;
       const getActiveThinkingLevel = (model: Model<Api>): ThinkingLevel => {
+        if (turnThinkingOverride !== undefined) {
+          return clampThinkingLevel(model, turnThinkingOverride);
+        }
         const baseLevel: ThinkingLevel = ctx.reasoning
           ? clampThinkingLevel(model, ctx.reasoning)
           : "off";
@@ -1665,6 +1709,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const idleTimeoutMs =
         options?.idleTimeoutMs ??
         readTimeoutMs("LOUPE_HARNESS_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS);
+      const maxTurnThinkingChars = resolveNonNegativeLimit(
+        options?.maxTurnThinkingChars,
+        "LOUPE_PI_MAX_TURN_THINKING_CHARS",
+        DEFAULT_PI_MAX_TURN_THINKING_CHARS,
+      );
+      const maxTurnThinkingMs = Math.min(
+        resolveNonNegativeLimit(
+          options?.maxTurnThinkingMs,
+          "LOUPE_PI_MAX_TURN_THINKING_MS",
+          DEFAULT_PI_MAX_TURN_THINKING_MS,
+        ),
+        MAX_TIMER_DELAY_MS,
+      );
       const cacheRetention: CacheRetention =
         ctx.cacheRetention ?? options?.cacheRetention ?? "short";
       const maxTurnRetries = Math.max(
@@ -1750,11 +1807,13 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let inLengthRecoveryTurn = false;
       let lengthRecoveryFailed = false;
       let maxTurnsExceeded = false;
+      let turnThinkingOverride: ThinkingLevel | undefined;
       const initialThinkingLevel = getActiveThinkingLevel(primary.model);
       let totalRetriesUsed = 0;
       let turnStartMs = Date.now();
       let finalAssistant: AssistantMessage | undefined;
       let timeoutError: HarnessError | undefined;
+      let thinkingLimitError: HarnessError | undefined;
       let errorEmitted = false;
       let resetIdleTimer: (retryDelayMs?: number) => void = () => {};
 
@@ -1783,6 +1842,15 @@ export function piHarness(options?: PiHarnessOptions): Harness {
 
       const runAbortController = new AbortController();
 
+      const ATTEMPT_ABORT_SENTINEL = Symbol("attemptAbort");
+      type ThinkingGuardViolation = {
+        readonly reason: "timeout" | "chars";
+        readonly limit: number;
+        readonly thinkingChars: number;
+        readonly elapsedMs: number;
+        readonly message: string;
+      };
+
       const streamFn: StreamFn = (_model, context, streamOptions) => {
         const combinedSignal = streamOptions?.signal
           ? AbortSignal.any([streamOptions.signal, runAbortController.signal])
@@ -1791,14 +1859,77 @@ export function piHarness(options?: PiHarnessOptions): Harness {
 
         void (async () => {
           let turnRetriesForModel = 0;
+          let usedThinkingStepDownForCandidate = false;
+          turnThinkingOverride = undefined;
           let activeContext = context;
           let activeContextWindow = getActiveResolved().model.contextWindow;
+
+          const switchToFallbackModel = (
+            failedMessage: AssistantMessage | undefined,
+            errorText: string | undefined,
+          ): boolean => {
+            if (activeCandidateIndex + 1 >= candidates.length) {
+              return false;
+            }
+            if (failedMessage) {
+              recordFailedAttemptUsage(failedMessage);
+            }
+            const previousModel = getActiveTraceModel();
+            activeCandidateIndex += 1;
+            turnRetriesForModel = 0;
+            usedThinkingStepDownForCandidate = false;
+            turnThinkingOverride = undefined;
+            reportResolvedModel();
+            const nextModel = getActiveResolved().model;
+            if (nextModel.contextWindow < activeContextWindow) {
+              try {
+                const compacted = compactPiContextWithWatermark(
+                  activeContext.messages,
+                  {
+                    contextWindow: nextModel.contextWindow,
+                    thresholdRatio: compactionThresholdRatio,
+                    keepRecentTurns: compactionKeepRecentTurns,
+                    minCompactedUpToIndex: compactedUpToIndex,
+                    maxTokensThreshold: compactionMaxTokens,
+                  },
+                );
+                if (compacted.compactedUpToIndex > compactedUpToIndex) {
+                  readCacheEpoch += 1;
+                  sessionCompactions += 1;
+                }
+                compactedUpToIndex = compacted.compactedUpToIndex;
+                activeContext = normalizeContext({
+                  messages: compacted.messages as Message[],
+                });
+                activeContextWindow = nextModel.contextWindow;
+              } catch (err) {
+                log.warn(
+                  "fallback context compaction failed; keeping current messages",
+                  {
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                );
+              }
+            }
+            log.warn("switching pi harness to fallback model", {
+              from: previousModel,
+              to: getActiveTraceModel(),
+              error: scrub(errorText),
+            });
+            resetIdleTimer();
+            return true;
+          };
 
           while (true) {
             const currentResolved = getActiveResolved();
             const currentThinking = getActiveThinkingLevel(
               currentResolved.model,
             );
+            const attemptAbortController = new AbortController();
+            const attemptSignal = AbortSignal.any([
+              combinedSignal,
+              attemptAbortController.signal,
+            ]);
             const effectiveOptions: SimpleStreamOptions = {
               ...streamOptions,
               apiKey: currentResolved.apiKey,
@@ -1809,17 +1940,86 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               ...(inHardWrapUpTurn ? { toolChoice: "none" as const } : {}),
               reasoning:
                 currentThinking === "off" ? undefined : currentThinking,
-              signal: combinedSignal,
+              signal: attemptSignal,
             };
 
             // Buffer non-terminal events for this attempt until a terminal
             // `done` arrives. Tool calls only execute after `done`, so holding
             // attempt events lets mid-stream transient errors (e.g. UNAVAILABLE
-            // or ECONNRESET after thinking/text deltas) retry cleanly in-turn
-            // without duplicating events or discarding prior turns.
+            // or ECONNRESET after thinking/text deltas) or per-attempt thinking
+            // guard aborts retry cleanly in-turn without duplicating events or
+            // discarding prior turns.
             const attemptEvents: AssistantMessageEvent[] = [];
             let attemptError: AssistantMessage | undefined;
             let completed = false;
+            let thinkingViolation: ThinkingGuardViolation | undefined;
+            let attemptThinkingChars = 0;
+            let thinkingSegmentStartedAtMs: number | undefined;
+            let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
+
+            const {
+              promise: attemptAbortPromise,
+              resolve: resolveAttemptAbort,
+            } = Promise.withResolvers<typeof ATTEMPT_ABORT_SENTINEL>();
+            const onAttemptAbort = (): void => {
+              resolveAttemptAbort(ATTEMPT_ABORT_SENTINEL);
+            };
+            if (attemptSignal.aborted) {
+              resolveAttemptAbort(ATTEMPT_ABORT_SENTINEL);
+            } else {
+              attemptSignal.addEventListener("abort", onAttemptAbort, {
+                once: true,
+              });
+            }
+
+            const clearThinkingTimer = (): void => {
+              if (thinkingTimer !== undefined) {
+                clearTimeout(thinkingTimer);
+                thinkingTimer = undefined;
+              }
+            };
+
+            const resetAttemptThinking = (): void => {
+              attemptThinkingChars = 0;
+              thinkingSegmentStartedAtMs = undefined;
+              clearThinkingTimer();
+            };
+
+            const tripThinkingGuard = (
+              violation: ThinkingGuardViolation,
+            ): void => {
+              if (completed || thinkingViolation) return;
+              thinkingViolation = violation;
+              clearThinkingTimer();
+              attemptAbortController.abort(
+                new HarnessError(violation.message, "timeout"),
+              );
+            };
+
+            // Arm the per-segment thinking timer once on the first
+            // thinking_start/thinking_delta of a segment; never refresh on
+            // subsequent thinking_delta chunks (matches formal/whip-thinking).
+            const ensureThinkingTimerArmed = (): void => {
+              if (thinkingSegmentStartedAtMs === undefined) {
+                thinkingSegmentStartedAtMs = Date.now();
+              }
+              if (thinkingTimer !== undefined || maxTurnThinkingMs <= 0) return;
+              thinkingTimer = setTimeout(() => {
+                thinkingTimer = undefined;
+                const elapsedMs =
+                  thinkingSegmentStartedAtMs !== undefined
+                    ? Math.max(0, Date.now() - thinkingSegmentStartedAtMs)
+                    : maxTurnThinkingMs;
+                tripThinkingGuard({
+                  reason: "timeout",
+                  limit: maxTurnThinkingMs,
+                  thinkingChars: attemptThinkingChars,
+                  elapsedMs,
+                  message: `pi turn thinking timed out after ${maxTurnThinkingMs}ms`,
+                });
+              }, maxTurnThinkingMs);
+              thinkingTimer.unref?.();
+            };
 
             const flushAttemptEvents = (): void => {
               for (const ev of attemptEvents) {
@@ -1834,25 +2034,89 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 activeContext,
                 effectiveOptions,
               );
-              for await (const event of innerStream) {
-                resetIdleTimer();
-                if (event.type === "done") {
-                  flushAttemptEvents();
-                  outerStream.push(event);
-                  outerStream.end(event.message);
-                  completed = true;
-                  break;
+              const iterator = innerStream[Symbol.asyncIterator]();
+              try {
+                while (true) {
+                  if (attemptSignal.aborted) break;
+                  const nextPromise = iterator.next();
+                  void nextPromise.catch(() => {});
+                  const next = await Promise.race([
+                    nextPromise,
+                    attemptAbortPromise,
+                  ]);
+                  if (
+                    next === ATTEMPT_ABORT_SENTINEL ||
+                    next.done ||
+                    attemptSignal.aborted
+                  ) {
+                    break;
+                  }
+                  const event = next.value;
+                  resetIdleTimer();
+                  if (event.type === "thinking_start") {
+                    ensureThinkingTimerArmed();
+                  } else if (event.type === "thinking_delta") {
+                    if (thinkingSegmentStartedAtMs === undefined) {
+                      thinkingSegmentStartedAtMs = Date.now();
+                    }
+                    if (event.delta) {
+                      attemptThinkingChars += event.delta.length;
+                      if (
+                        maxTurnThinkingChars > 0 &&
+                        attemptThinkingChars > maxTurnThinkingChars
+                      ) {
+                        const elapsedMs = Math.max(
+                          0,
+                          Date.now() - thinkingSegmentStartedAtMs,
+                        );
+                        tripThinkingGuard({
+                          reason: "chars",
+                          limit: maxTurnThinkingChars,
+                          thinkingChars: attemptThinkingChars,
+                          elapsedMs,
+                          message: `pi turn thinking exceeded ${maxTurnThinkingChars} chars`,
+                        });
+                        break;
+                      }
+                    }
+                    ensureThinkingTimerArmed();
+                  } else if (
+                    (event.type === "text_delta" && event.delta.length > 0) ||
+                    (event.type === "text_end" && event.content.length > 0) ||
+                    event.type === "toolcall_start" ||
+                    event.type === "toolcall_delta" ||
+                    event.type === "toolcall_end"
+                  ) {
+                    resetAttemptThinking();
+                  }
+                  if (event.type === "done") {
+                    resetAttemptThinking();
+                    thinkingLimitError = undefined;
+                    flushAttemptEvents();
+                    outerStream.push(event);
+                    outerStream.end(event.message);
+                    completed = true;
+                    break;
+                  }
+                  if (event.type === "error") {
+                    resetAttemptThinking();
+                    attemptError = event.error;
+                    break;
+                  }
+                  attemptEvents.push(event);
                 }
-                if (event.type === "error") {
-                  attemptError = event.error;
-                  break;
-                }
-                attemptEvents.push(event);
+              } finally {
+                void iterator.return?.().catch(() => {});
               }
 
               if (completed) return;
 
-              if (!attemptError) {
+              if (
+                !attemptError &&
+                !thinkingViolation &&
+                !combinedSignal.aborted
+              ) {
+                clearThinkingTimer();
                 const settled = await innerStream.result();
                 if (settled.stopReason === "error") {
                   attemptError = settled;
@@ -1865,6 +2129,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                   outerStream.end(settled);
                   return;
                 } else {
+                  thinkingLimitError = undefined;
                   flushAttemptEvents();
                   outerStream.push({
                     type: "done",
@@ -1880,31 +2145,113 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 }
               }
             } catch (err) {
-              const errMsg = err instanceof Error ? err.message : String(err);
-              const stopReason = combinedSignal.aborted ? "aborted" : "error";
-              const synthetic = makeSyntheticErrorMessage(
-                currentResolved.model,
-                errMsg,
-                stopReason,
-              );
-              if (stopReason === "aborted") {
-                outerStream.push({
-                  type: "error",
-                  reason: stopReason,
-                  error: synthetic,
-                });
-                outerStream.end(synthetic);
-                return;
+              if (!thinkingViolation) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                const stopReason = combinedSignal.aborted ? "aborted" : "error";
+                const synthetic = makeSyntheticErrorMessage(
+                  currentResolved.model,
+                  errMsg,
+                  stopReason,
+                );
+                if (stopReason === "aborted") {
+                  outerStream.push({
+                    type: "error",
+                    reason: stopReason,
+                    error: synthetic,
+                  });
+                  outerStream.end(synthetic);
+                  return;
+                }
+                attemptError = synthetic;
               }
-              attemptError = synthetic;
+            } finally {
+              clearThinkingTimer();
+              attemptSignal.removeEventListener("abort", onAttemptAbort);
+            }
+
+            if (combinedSignal.aborted) {
+              const aborted =
+                attemptError ??
+                makeSyntheticErrorMessage(
+                  currentResolved.model,
+                  "pi request aborted",
+                  "aborted",
+                );
+              outerStream.push({
+                type: "error",
+                reason: "aborted",
+                error: aborted,
+              });
+              outerStream.end(aborted);
+              return;
+            }
+
+            if (thinkingViolation) {
+              const steppedDown = lengthRecoveryThinkingLevel(
+                currentResolved.model,
+                currentThinking,
+              );
+              if (
+                !usedThinkingStepDownForCandidate &&
+                steppedDown !== currentThinking
+              ) {
+                if (attemptError) {
+                  recordFailedAttemptUsage(attemptError);
+                }
+                usedThinkingStepDownForCandidate = true;
+                turnThinkingOverride = steppedDown;
+                log.warn(
+                  "pi turn thinking limit exceeded; retrying attempt with stepped-down reasoning",
+                  {
+                    model: getActiveTraceModel(),
+                    reason: thinkingViolation.reason,
+                    limit: thinkingViolation.limit,
+                    thinkingChars: thinkingViolation.thinkingChars,
+                    elapsedMs: thinkingViolation.elapsedMs,
+                    fromThinkingLevel: currentThinking,
+                    toThinkingLevel: steppedDown,
+                  },
+                );
+                resetIdleTimer();
+                continue;
+              }
+
+              log.warn("pi turn thinking limit exceeded", {
+                model: getActiveTraceModel(),
+                reason: thinkingViolation.reason,
+                limit: thinkingViolation.limit,
+                thinkingChars: thinkingViolation.thinkingChars,
+                elapsedMs: thinkingViolation.elapsedMs,
+                thinkingLevel: currentThinking,
+              });
+
+              if (
+                switchToFallbackModel(attemptError, thinkingViolation.message)
+              ) {
+                continue;
+              }
+
+              thinkingLimitError = new HarnessError(
+                thinkingViolation.message,
+                "timeout",
+              );
+              const terminalError = makeSyntheticErrorMessage(
+                currentResolved.model,
+                thinkingViolation.message,
+                "error",
+              );
+              outerStream.push({
+                type: "error",
+                reason: "error",
+                error: terminalError,
+              });
+              outerStream.end(terminalError);
+              return;
             }
 
             if (!attemptError) return;
 
-            if (
-              combinedSignal.aborted ||
-              attemptError.stopReason === "aborted"
-            ) {
+            if (attemptError.stopReason === "aborted") {
               outerStream.push({
                 type: "error",
                 reason: "aborted",
@@ -2021,51 +2368,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             }
 
             if (
-              activeCandidateIndex + 1 < candidates.length &&
-              isFallbackEligibleError(attemptError)
+              isFallbackEligibleError(attemptError) &&
+              switchToFallbackModel(attemptError, attemptError.errorMessage)
             ) {
-              recordFailedAttemptUsage(attemptError);
-              const previousModel = getActiveTraceModel();
-              activeCandidateIndex += 1;
-              turnRetriesForModel = 0;
-              reportResolvedModel();
-              const nextModel = getActiveResolved().model;
-              if (nextModel.contextWindow < activeContextWindow) {
-                try {
-                  const compacted = compactPiContextWithWatermark(
-                    activeContext.messages,
-                    {
-                      contextWindow: nextModel.contextWindow,
-                      thresholdRatio: compactionThresholdRatio,
-                      keepRecentTurns: compactionKeepRecentTurns,
-                      minCompactedUpToIndex: compactedUpToIndex,
-                      maxTokensThreshold: compactionMaxTokens,
-                    },
-                  );
-                  if (compacted.compactedUpToIndex > compactedUpToIndex) {
-                    readCacheEpoch += 1;
-                    sessionCompactions += 1;
-                  }
-                  compactedUpToIndex = compacted.compactedUpToIndex;
-                  activeContext = normalizeContext({
-                    messages: compacted.messages as Message[],
-                  });
-                  activeContextWindow = nextModel.contextWindow;
-                } catch (err) {
-                  log.warn(
-                    "fallback context compaction failed; keeping current messages",
-                    {
-                      error: err instanceof Error ? err.message : String(err),
-                    },
-                  );
-                }
-              }
-              log.warn("switching pi harness to fallback model", {
-                from: previousModel,
-                to: getActiveTraceModel(),
-                error: scrub(attemptError.errorMessage),
-              });
-              resetIdleTimer();
               continue;
             }
 
@@ -2463,6 +2768,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           case "turn_start": {
             turnStartMs = Date.now();
             turnToolCalls = 0;
+            turnThinkingOverride = undefined;
             blockedToolCallIds.clear();
             break;
           }
@@ -2599,6 +2905,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         readOnly,
         tools: tools.map((t) => t.name),
         maxTurns,
+        maxTurnThinkingChars,
+        maxTurnThinkingMs,
         thinkingLevel: initialThinkingLevel,
       });
 
@@ -2615,6 +2923,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             timeoutError.kind,
             timeoutError.status,
           );
+        }
+        if (thinkingLimitError) {
+          const scrubbed = redactSecrets(thinkingLimitError.message, secrets);
+          emitErrorOnce(scrubbed);
+          throw new HarnessError(scrubbed, thinkingLimitError.kind);
         }
         if (err instanceof HarnessError) {
           const scrubbed = redactSecrets(err.message, secrets);
@@ -2683,6 +2996,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           timeoutError.kind,
           timeoutError.status,
         );
+      }
+
+      if (thinkingLimitError) {
+        const scrubbed = redactSecrets(thinkingLimitError.message, secrets);
+        emitErrorOnce(scrubbed);
+        throw new HarnessError(scrubbed, thinkingLimitError.kind);
       }
 
       if (!finalAssistant) {

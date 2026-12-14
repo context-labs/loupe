@@ -1,6 +1,9 @@
 # GitHub Action
 
-`action.yml` is a composite action: it sets up Bun, installs loupe's production
+`action.yml` is a composite action: it checks for a compatible preinstalled
+Bun binary (`>= 1.4.0, < 2.0.0`) via `scripts/check-bun.sh` (skipping
+`oven-sh/setup-bun` when already available on `PATH`, and falling back to
+`oven-sh/setup-bun` otherwise), installs loupe's production
 deps, and runs the reviewer against the PR. The install
 (`scripts/install-deps.sh`) retries transient registry or cache failures up to
 3 attempts (2s, then 5s backoff); the third attempt targets
@@ -192,10 +195,17 @@ cross-model verification); when unset, verification uses the reviewer's
 ### Type-check ground truth (`verify-command`)
 
 Opt-in. Set `verify-command` to your project's type-check (e.g. `bunx tsc
---noEmit`) and loupe runs it once in the checkout before an agentic review,
-attaching the diagnostics for the changed files as ground truth. The model is
-told not to raise a type error the compiler doesn't report and to treat a
-reported error it missed as a finding. Your workflow must install the repo's
+--noEmit`) and loupe launches it eagerly once per checkout (memoized across
+reviewers). When verification is enabled (default), `verify-command` runs in
+parallel with prep and primary LLM reviewers so clean runs pay `max(tsc, llm)`
+instead of `tsc + llm`, and the verifier always receives the full compiler
+ground truth before judging findings. If `verify-command` finishes with real
+diagnostics on changed files or downstream callers, loupe runs a focused
+single-leg diagnostic follow-up pass before verification so compiler errors are
+never missed (with a fallback blocker concern if the follow-up pass fails on a
+non-zero exit). When `verify: false`, loupe awaits `verify-command` before
+primary review so the sole LLM pass receives compiler ground truth directly.
+Your workflow must install the repo's
 deps first (loupe does not), or the command skips silently. **Security:** this
 is read only from the base-controlled action input / `LOUPE_VERIFY_COMMAND`,
 never from a PR's `.loupe.json` (which is attacker-controlled on forks and
@@ -245,6 +255,8 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness run in ms, covering both CLI subprocesses and in-process `pi` runs; default 15 minutes),
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),
+`LOUPE_PI_MAX_TURN_THINKING_CHARS` (per-attempt continuous thinking character cap for in-process `pi`; default `60000`, set to `0` to disable),
+`LOUPE_PI_MAX_TURN_THINKING_MS` (per-attempt continuous thinking duration cap in ms for in-process `pi`; default `90000`, set to `0` to disable),
 `LOUPE_VERIFY_COMMAND` (base-controlled command for type-check ground truth),
 `LOUPE_VERIFY_COMMAND_GLOBS` (comma-separated globs gating which reviewers run `verify-command`; defaults to TS/JS files, `tsconfig*.json`, and `package.json`),
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes),
@@ -306,12 +318,14 @@ at least one reviewer is scheduled to run, the Action creates an `in_progress`
 `checks: write` is absent) and passes its `checkRunId` to
 `publishReviewCheckRun` so the same check run finalizes in place on completion.
 All-skipped runs (title rules, empty scope, or unmatched `whenChanged`) publish
-the completed check run directly without starting an `in_progress` run. If an
-uncaught error, abort, or mid-run PR close/merge/head move prevents normal
-publication after an `in_progress` run was created, a fail-open `finally`
-fallback closes that check run out of `in_progress` (`cancelled` on abort or PR
-state change, `failure` on uncaught crash) so no PR is left with a dangling
-pending check.
+the completed check run directly without starting an `in_progress` run. On
+`SIGINT` or `SIGTERM`, the Action aborts active reviewers, awaits best-effort
+`cancelled` check-run finalization under a 4-second cap, and exits with code
+`130` (`SIGINT`) or `143` (`SIGTERM`). If an uncaught error, abort, or mid-run
+PR close/merge/head move prevents normal publication after an `in_progress` run
+was created, a fail-open `finally` fallback closes that check run out of
+`in_progress` (`cancelled` on abort, termination signal, or PR state change;
+`failure` on uncaught crash) so no PR is left with a dangling pending check.
 
 Counts include blockers the combined summary carries from earlier runs (for
 example an unanchored blocker preserved across a delta review) and anything a

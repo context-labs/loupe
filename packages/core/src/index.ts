@@ -6,7 +6,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -110,6 +110,7 @@ import {
   buildJsonRepairSystemPrompt,
   buildJsonRepairUserPrompt,
   buildSystemPrompt,
+  buildTypeCheckFollowUpPrompt,
   buildUserPrompt,
   buildVerifyJsonRepairSystemPrompt,
   buildVerifyJsonRepairUserPrompt,
@@ -168,6 +169,8 @@ const TYPE_CHECK_MAX_BYTES = 16 * 1024 * 1024;
 type TypeCheckResult = {
   readonly report?: string;
   readonly status: "ran" | "skipped";
+  readonly hasDiagnostics?: boolean;
+  readonly exit?: number | null;
 };
 type RawTypeCheck =
   | { readonly status: "skipped" }
@@ -292,7 +295,11 @@ function execTypeCheckRaw(
 function formatTypeCheckReport(
   raw: Extract<RawTypeCheck, { status: "ran" }>,
   changedPaths: readonly string[],
-): { readonly report: string; readonly relevantCount: number } {
+): {
+  readonly report: string;
+  readonly relevantCount: number;
+  readonly hasDiagnostics: boolean;
+} {
   const relevant = raw.lines.filter((l) =>
     changedPaths.some((p) => l.includes(p)),
   );
@@ -301,7 +308,11 @@ function formatTypeCheckReport(
       relevant.length > 0
         ? relevant.join("\n").slice(0, TYPE_CHECK_MAX_CHARS)
         : "The type-check command reported no diagnostics on the changed files.";
-    return { report, relevantCount: relevant.length };
+    return {
+      report,
+      relevantCount: relevant.length,
+      hasDiagnostics: relevant.length > 0,
+    };
   }
   const downstream = raw.lines.filter(
     (l) => /\berror\b/i.test(l) && !changedPaths.some((p) => l.includes(p)),
@@ -316,12 +327,14 @@ function formatTypeCheckReport(
     return {
       report: combined.slice(0, TYPE_CHECK_MAX_CHARS),
       relevantCount: relevant.length + downstream.length,
+      hasDiagnostics: true,
     };
   }
   if (relevant.length > 0) {
     return {
       report: relevant.join("\n").slice(0, TYPE_CHECK_MAX_CHARS),
       relevantCount: relevant.length,
+      hasDiagnostics: true,
     };
   }
   if (downstream.length > 0) {
@@ -331,7 +344,7 @@ function formatTypeCheckReport(
     ]
       .join("\n")
       .slice(0, TYPE_CHECK_MAX_CHARS);
-    return { report, relevantCount: downstream.length };
+    return { report, relevantCount: downstream.length, hasDiagnostics: true };
   }
   const fallback = raw.lines.filter((l) => l.trim().length > 0).slice(0, 40);
   const report = [
@@ -340,7 +353,7 @@ function formatTypeCheckReport(
   ]
     .join("\n")
     .slice(0, TYPE_CHECK_MAX_CHARS);
-  return { report, relevantCount: fallback.length };
+  return { report, relevantCount: fallback.length, hasDiagnostics: true };
 }
 
 /**
@@ -462,13 +475,16 @@ export async function runTypeCheck(
   });
 
   if (signal?.aborted || raw.status === "skipped") return { status: "skipped" };
-  const { report, relevantCount } = formatTypeCheckReport(raw, changedPaths);
+  const { report, relevantCount, hasDiagnostics } = formatTypeCheckReport(
+    raw,
+    changedPaths,
+  );
   logger.info("Type-check context attached", {
     cmd,
     exit: raw.exit,
     diagnostics: relevantCount,
   });
-  return { report, status: "ran" };
+  return { report, status: "ran", hasDiagnostics, exit: raw.exit };
 }
 
 /** Parse a "retry after N" / "Retry-After: N" (seconds) hint from a provider
@@ -726,6 +742,7 @@ export function removeDiffFile(diffPath: string | undefined): void {
 export const MAX_SYNTHESIZED_PATCH_CHARS = 200_000;
 const GIT_DIFF_MAX_BUFFER = 4 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT_MS = 15_000;
+const DEFAULT_SYNTHESIZE_PATCH_CONCURRENCY = 8;
 const SAFE_GIT_REV_RE = /^[0-9a-zA-Z._/@^{}~-]+$/;
 
 function isSafeGitRev(rev: string | undefined): rev is string {
@@ -734,24 +751,32 @@ function isSafeGitRev(rev: string | undefined): rev is string {
   );
 }
 
-function runGitDiffSync(
+function runGitDiffAsync(
   args: readonly string[],
   cwd: string,
   maxBuffer = GIT_DIFF_MAX_BUFFER,
   token?: string,
-): string | undefined {
-  try {
-    return execFileSync("git", args, {
-      cwd,
-      env: minimalGitEnv(token),
-      encoding: "utf8",
-      maxBuffer,
-      timeout: GIT_DIFF_TIMEOUT_MS,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    return undefined;
-  }
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      args,
+      {
+        cwd,
+        env: minimalGitEnv(token),
+        encoding: "utf8",
+        maxBuffer,
+        timeout: GIT_DIFF_TIMEOUT_MS,
+      },
+      (err, stdout) => {
+        if (err) {
+          resolve(undefined);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
 }
 
 function selectTargetFileDiffSection(
@@ -796,15 +821,18 @@ function extractPatchFromGitDiff(
   return patch;
 }
 
-function resolveLocalBaseSha(
+async function resolveLocalBaseSha(
   workdir: string,
   baseSha: string | undefined,
   headSha: string,
-  runGit: (args: readonly string[], cwd: string) => string | undefined,
-): string | undefined {
+  runGit: (
+    args: readonly string[],
+    cwd: string,
+  ) => string | undefined | Promise<string | undefined>,
+): Promise<string | undefined> {
   if (baseSha !== undefined) {
     if (!isSafeGitRev(baseSha)) return undefined;
-    const out = runGit(["merge-base", baseSha, headSha], workdir);
+    const out = await runGit(["merge-base", baseSha, headSha], workdir);
     const sha = out?.trim();
     return isSafeGitRev(sha) && sha !== headSha ? sha : undefined;
   }
@@ -815,7 +843,7 @@ function resolveLocalBaseSha(
   for (const candidate of candidates) {
     if (!isSafeGitRev(candidate) || seen.has(candidate)) continue;
     seen.add(candidate);
-    const out = runGit(["merge-base", candidate, headSha], workdir);
+    const out = await runGit(["merge-base", candidate, headSha], workdir);
     const sha = out?.trim();
     if (isSafeGitRev(sha) && sha !== headSha) return sha;
   }
@@ -829,42 +857,74 @@ export type SynthesizeMissingPatchesOptions = {
   readonly token?: string;
   readonly maxPatchChars?: number;
   readonly logger?: Logger;
+  /** Bounded concurrency for local `git diff` subprocesses (default 8). */
+  readonly concurrency?: number;
+  /** Optional per-run memoization map shared across concurrent reviewers. */
+  readonly cache?: Map<string, Promise<string | undefined>>;
   /** Optional injectable git runner for unit testing. */
   readonly runGit?: (
     args: readonly string[],
     cwd: string,
-  ) => string | undefined;
+  ) => string | undefined | Promise<string | undefined>;
 };
 
 /**
- * Synthesize unified diff patches locally via `git diff` for changed files
- * where GitHub `pulls.listFiles` omitted `patch` (typically large text files).
+ * Synthesize unified diff patches locally via async `git diff` with bounded
+ * concurrency and per-path memoization for changed files where GitHub
+ * `pulls.listFiles` omitted `patch` (typically large text files).
  * Skips binary files, caps each synthesized patch at `maxPatchChars` (default
  * 200,000), and fails open on shallow clones or missing git history.
  */
-export function synthesizeMissingPatches(
+export async function synthesizeMissingPatches(
   files: readonly DiffFile[],
   opts: SynthesizeMissingPatchesOptions,
-): readonly DiffFile[] {
-  if (!files.some((f) => f.patch === undefined)) return files;
+): Promise<readonly DiffFile[]> {
+  const missingIndices: number[] = [];
+  for (let i = 0; i < files.length; i += 1) {
+    if (files[i]?.patch === undefined) missingIndices.push(i);
+  }
+  if (missingIndices.length === 0) return files;
   if (!isSafeGitRev(opts.headSha) || opts.headSha === "working-tree") {
     return files;
   }
   const runGit =
     opts.runGit ??
-    ((args, cwd) => runGitDiffSync(args, cwd, GIT_DIFF_MAX_BUFFER, opts.token));
-  const baseRef = resolveLocalBaseSha(
-    opts.workdir,
-    opts.baseSha,
-    opts.headSha,
-    runGit,
-  );
+    ((args, cwd) =>
+      runGitDiffAsync(args, cwd, GIT_DIFF_MAX_BUFFER, opts.token));
+  const memo = opts.cache ?? new Map<string, Promise<string | undefined>>();
+  const baseCacheKey = `${opts.workdir}\0merge-base\0${opts.baseSha ?? `env:${process.env["GITHUB_BASE_REF"]?.trim() ?? ""}`}\0${opts.headSha}`;
+  let basePromise = opts.runGit ? undefined : memo.get(baseCacheKey);
+  if (!basePromise) {
+    basePromise = resolveLocalBaseSha(
+      opts.workdir,
+      opts.baseSha,
+      opts.headSha,
+      runGit,
+    );
+    if (!opts.runGit) {
+      memo.set(baseCacheKey, basePromise);
+      const trackedBase = basePromise;
+      void trackedBase.catch(() => {
+        if (memo.get(baseCacheKey) === trackedBase) memo.delete(baseCacheKey);
+      });
+    }
+  }
+  const baseRef = await basePromise;
   if (!baseRef) return files;
 
   const maxPatchChars = opts.maxPatchChars ?? MAX_SYNTHESIZED_PATCH_CHARS;
+  const concurrency = Math.max(
+    1,
+    Math.floor(opts.concurrency ?? DEFAULT_SYNTHESIZE_PATCH_CONCURRENCY),
+  );
+  const out: DiffFile[] = [...files];
   let synthesized = 0;
-  const out = files.map((file): DiffFile => {
-    if (file.patch !== undefined) return file;
+  let cursor = 0;
+
+  const synthesizeFile = (file: DiffFile): Promise<string | undefined> => {
+    const key = `${opts.workdir}\0${baseRef}\0${opts.headSha}\0${file.previousPath ?? ""}\0${file.path}\0${maxPatchChars}`;
+    const cached = memo.get(key);
+    if (cached) return cached;
     const isRename = Boolean(
       file.previousPath && file.previousPath !== file.path,
     );
@@ -890,17 +950,39 @@ export function synthesizeMissingPatches(
             "--",
             file.path,
           ];
-    const raw = runGit(diffArgs, opts.workdir);
-    if (!raw) return file;
-    const patch = extractPatchFromGitDiff(raw, maxPatchChars, file.path);
-    if (!patch) return file;
-    synthesized += 1;
-    return {
-      path: file.path,
-      patch,
-      ...(file.previousPath ? { previousPath: file.previousPath } : {}),
-    };
-  });
+    const pending = Promise.resolve(runGit(diffArgs, opts.workdir)).then(
+      (raw) =>
+        raw
+          ? extractPatchFromGitDiff(raw, maxPatchChars, file.path)
+          : undefined,
+    );
+    memo.set(key, pending);
+    void pending.catch(() => {
+      if (memo.get(key) === pending) memo.delete(key);
+    });
+    return pending;
+  };
+
+  const workerCount = Math.min(concurrency, missingIndices.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < missingIndices.length) {
+        const idx = missingIndices[cursor];
+        cursor += 1;
+        if (idx === undefined) break;
+        const file = files[idx];
+        if (!file) continue;
+        const patch = await synthesizeFile(file);
+        if (!patch) continue;
+        synthesized += 1;
+        out[idx] = {
+          path: file.path,
+          patch,
+          ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+        };
+      }
+    }),
+  );
 
   if (synthesized > 0) {
     opts.logger?.info("Synthesized missing file patches from local git diff", {
@@ -910,13 +992,13 @@ export function synthesizeMissingPatches(
   return synthesized > 0 ? out : files;
 }
 
-function computeIncrementalDeltaDiff(
+async function computeIncrementalDeltaDiff(
   workdir: string,
   priorSha: string,
   headSha: string,
   focusPaths: readonly string[],
   opts?: { readonly token?: string; readonly pullNumber?: number },
-): string | undefined {
+): Promise<string | undefined> {
   if (
     !isSafeGitRev(priorSha) ||
     !isSafeGitRev(headSha) ||
@@ -935,7 +1017,7 @@ function computeIncrementalDeltaDiff(
   ) {
     return undefined;
   }
-  const raw = runGitDiffSync(
+  const raw = await runGitDiffAsync(
     [
       "--literal-pathspecs",
       "diff",
@@ -976,6 +1058,7 @@ export type ReviewRunCache = {
   readonly formalSpecs: Map<string, Promise<readonly FormalSpecHit[]>>;
   readonly everystateRuns?: Map<string, Promise<string | undefined>>;
   readonly typeChecks?: Map<string, Promise<RawTypeCheck>>;
+  readonly synthesizedPatches?: Map<string, Promise<string | undefined>>;
   readonly deltas: Map<string, Promise<Set<string>>>;
   readonly hotspots: Map<string, Promise<string>>;
   readonly hotspotsData?: Map<string, Promise<readonly FileHotspot[]>>;
@@ -1012,6 +1095,7 @@ export function createReviewRunCache(): ReviewRunCache {
     formalSpecs: new Map(),
     everystateRuns: new Map(),
     typeChecks: new Map(),
+    synthesizedPatches: new Map(),
     deltas: new Map(),
     hotspots: new Map(),
     hotspotsData: new Map(),
@@ -2801,6 +2885,7 @@ async function produceReviewCore(input: {
     checkoutValid && subdir ? resolveWithin(req.workdir, subdir) : req.workdir;
   const hasCheckout = checkoutValid && existsSync(scoped);
   const agentic = requestedAgentic && hasCheckout;
+  const treeMode = agentic && hasCheckout;
   const isolatedCwd = hasCheckout
     ? undefined
     : mkdtempSync(join(tmpdir(), "loupe-no-checkout-"));
@@ -2808,13 +2893,62 @@ async function produceReviewCore(input: {
   let diffLease: ReturnType<typeof acquireDiffFile> | undefined;
   let diffPath: string | undefined;
 
+  const rawScopedPaths = rawScopedFiles.map((f) => f.path);
+  const rawScopedCwdPaths = rawScopedFiles.map((f) =>
+    f.path.slice(prefix.length),
+  );
+  const runVerifyCmd =
+    treeMode &&
+    Boolean(req.verifyCommand) &&
+    shouldRunVerifyCommand(rawScopedPaths, req.verifyCommandGlobs);
+  const typeCheckAc = new AbortController();
+  const onTypeCheckSignalAbort = () => typeCheckAc.abort(req.signal?.reason);
+  if (req.signal?.aborted) {
+    typeCheckAc.abort(req.signal.reason);
+  } else if (req.signal) {
+    req.signal.addEventListener("abort", onTypeCheckSignalAbort, {
+      once: true,
+    });
+  }
+  let typeCheckSettled = false;
+
   try {
+    if (treeMode && req.verifyCommand && !runVerifyCmd) {
+      logger.info(
+        "Skipping verifyCommand; no scoped files match verifyCommandGlobs",
+        {
+          reviewer: req.reviewerName ?? "default",
+          scopedFiles: rawScopedPaths.length,
+        },
+      );
+    }
+    // Start verifyCommand eagerly before local git patch synthesis and context
+    // gathering so type-checking overlaps with prep and primary LLM passes.
+    const typeCheckPromise: Promise<TypeCheckResult> =
+      runVerifyCmd && req.verifyCommand
+        ? runTypeCheck(
+            harnessCwd,
+            req.verifyCommand,
+            rawScopedCwdPaths,
+            logger,
+            req.runCache?.typeChecks,
+            TYPE_CHECK_TIMEOUT_MS,
+            typeCheckAc.signal,
+          )
+        : Promise.resolve<TypeCheckResult>({ status: "skipped" });
+    void typeCheckPromise.finally(() => {
+      typeCheckSettled = true;
+    });
+
     const scopedFiles = hasCheckout
-      ? synthesizeMissingPatches(rawScopedFiles, {
+      ? await synthesizeMissingPatches(rawScopedFiles, {
           workdir: req.workdir,
           baseSha: pull.baseSha,
           headSha: pull.headSha,
           ...(gitToken ? { token: gitToken } : {}),
+          ...(req.runCache?.synthesizedPatches
+            ? { cache: req.runCache.synthesizedPatches }
+            : {}),
           logger,
         })
       : rawScopedFiles;
@@ -2841,7 +2975,6 @@ async function produceReviewCore(input: {
     // in-scope PR file plus a diff file holding all their patches, and a focus
     // list when only some are being reassessed. Headless reviews (and runs
     // without a valid checkout) inline only the files under review.
-    const treeMode = agentic && hasCheckout;
     const hasShell = req.harness.capabilities?.shell !== false;
     const hasSubagents = req.harness.capabilities?.subagents !== false;
     const everystateAvailable = hasCheckout && hasShell && hasEverystate();
@@ -3013,24 +3146,17 @@ async function produceReviewCore(input: {
       : Promise.resolve([]);
 
     const changedPaths = files.map((f) => f.path);
-    const scopedPaths = scopedFiles.map((f) => f.path);
-    const runVerifyCmd =
-      treeMode &&
-      Boolean(req.verifyCommand) &&
-      shouldRunVerifyCommand(scopedPaths, req.verifyCommandGlobs);
-    if (treeMode && req.verifyCommand && !runVerifyCmd) {
-      logger.info(
-        "Skipping verifyCommand; no scoped files match verifyCommandGlobs",
-        {
-          reviewer: req.reviewerName ?? "default",
-          scopedFiles: scopedPaths.length,
-        },
-      );
-    }
+    // When verification is enabled (default), overlap verifyCommand with the
+    // primary LLM reviewers so clean runs pay max(tsc, llm) instead of
+    // tsc + llm; typeCheckPromise is awaited before verification (and triggers
+    // a focused diagnostic follow-up pass if real compiler errors appear).
+    // When verification is disabled, await verifyCommand before primary so the
+    // sole LLM pass receives compiler ground truth directly.
+    const overlapTypeCheck = req.verify !== false;
 
-    // Opt-in type-check, async call sites, formal spec discovery, static
-    // everystate run on modified .tla/.cfg specs, and git churn hotspots run
-    // concurrently and non-blockingly (each memoized across reviewers).
+    // Async call sites, formal spec discovery, static everystate run on
+    // modified .tla/.cfg specs, and git churn hotspots run concurrently and
+    // non-blockingly (each memoized across reviewers).
     const hotspotsDataPromise = (() => {
       if (!hasCheckout || req.hotspots === false || changedPaths.length === 0) {
         return Promise.resolve<readonly FileHotspot[]>([]);
@@ -3058,7 +3184,7 @@ async function produceReviewCore(input: {
       callSites,
       callSiteData,
       formalSpecHits,
-      typeCheck,
+      primaryTypeCheck,
       everystateReport,
       hotspotsText,
       rawHotspots,
@@ -3066,17 +3192,9 @@ async function produceReviewCore(input: {
       callSitesPromise,
       callSiteDataPromise,
       formalSpecsPromise,
-      runVerifyCmd && req.verifyCommand
-        ? runTypeCheck(
-            harnessCwd,
-            req.verifyCommand,
-            scopedCwdPaths,
-            logger,
-            req.runCache?.typeChecks,
-            TYPE_CHECK_TIMEOUT_MS,
-            req.signal,
-          )
-        : Promise.resolve<TypeCheckResult>({ status: "skipped" }),
+      overlapTypeCheck
+        ? Promise.resolve<TypeCheckResult>({ status: "skipped" })
+        : typeCheckPromise,
       treeMode
         ? runEverystateOnChangedSpecs(harnessCwd, scopedCwdPaths, logger, {
             cache: req.runCache?.everystateRuns,
@@ -3131,7 +3249,7 @@ async function produceReviewCore(input: {
       priorSha &&
       focusPaths &&
       focusPaths.length > 0
-        ? computeIncrementalDeltaDiff(
+        ? await computeIncrementalDeltaDiff(
             req.workdir,
             priorSha,
             pull.headSha,
@@ -3164,7 +3282,7 @@ async function produceReviewCore(input: {
           callSites,
           formalSpecs,
           everystateReport,
-          typeCheckReport: typeCheck.report,
+          typeCheckReport: primaryTypeCheck.report,
           focusPaths,
           priorSha,
           headSha: pull.headSha,
@@ -3233,7 +3351,7 @@ async function produceReviewCore(input: {
               callSites,
               formalSpecs,
               everystateReport,
-              typeCheckReport: typeCheck.report,
+              typeCheckReport: primaryTypeCheck.report,
               focusPaths,
               priorSha,
               headSha: pull.headSha,
@@ -3257,6 +3375,12 @@ async function produceReviewCore(input: {
     const produceOne = async (
       leg: ResolvedLeg,
       tag = "primary",
+      runOpts?: {
+        readonly userPromptOverride?: string;
+        readonly maxTurnsOverride?: number;
+        readonly cacheKeySuffix?: string;
+        readonly disableFallback?: boolean;
+      },
     ): Promise<{
       inline: Finding[];
       review: ReviewOutput;
@@ -3266,11 +3390,16 @@ async function produceReviewCore(input: {
     }> => {
       const { model } = leg;
       const legPrompts = promptsForLeg(leg);
-      const legCacheKey = cacheKey
+      const baseLegCacheKey = cacheKey
         ? tag === "ensemble" && model
           ? `${cacheKey}/${leg.harness.name}/${model}${leg.reasoning ? `@reasoning=${leg.reasoning}` : ""}`
           : cacheKey
         : undefined;
+      const legCacheKey =
+        baseLegCacheKey && runOpts?.cacheKeySuffix
+          ? `${baseLegCacheKey}${runOpts.cacheKeySuffix}`
+          : baseLegCacheKey;
+      const effectiveMaxTurns = runOpts?.maxTurnsOverride ?? leg.maxTurns;
       logger.info("Running harness", {
         harness: leg.harness.name,
         model: model ?? "(harness default)",
@@ -3350,10 +3479,12 @@ async function produceReviewCore(input: {
       try {
         rawPrimary = await invokeRaw({
           systemPrompt: agentic ? legPrompts.system : legPrompts.headlessSystem,
-          userPrompt: agentic ? legPrompts.agenticUser : headlessUserPrompt,
+          userPrompt:
+            runOpts?.userPromptOverride ??
+            (agentic ? legPrompts.agenticUser : headlessUserPrompt),
           agentic,
           allowedReadPaths: agentic && diffPath ? [diffPath] : undefined,
-          maxTurns: leg.maxTurns,
+          maxTurns: effectiveMaxTurns,
           reasoning: leg.reasoning,
           cacheKey: legCacheKey,
           phase: model ? `${tag}:${model}` : tag,
@@ -3413,7 +3544,12 @@ async function produceReviewCore(input: {
                 model: model ?? "(harness default)",
               });
             } catch (repairErr) {
-              if (isNonRetryableHarnessError(repairErr)) throw repairErr;
+              if (
+                runOpts?.disableFallback ||
+                isNonRetryableHarnessError(repairErr)
+              ) {
+                throw repairErr;
+              }
               logger.warn(
                 "JSON repair failed; falling back to one-shot diff review",
                 {
@@ -3430,6 +3566,7 @@ async function produceReviewCore(input: {
               );
             }
           } else {
+            if (runOpts?.disableFallback) throw parseErr;
             logger.warn(
               "Agentic review returned empty output; falling back to one-shot diff review",
               {
@@ -3448,7 +3585,11 @@ async function produceReviewCore(input: {
         // A quota/rate-limit failure is not helped by switching modes (same
         // provider, same billing/throttle), so re-throw immediately instead of
         // spending a second doomed call per reviewer.
-        if (!agentic || isNonRetryableHarnessError(primaryErr)) {
+        if (
+          !agentic ||
+          runOpts?.disableFallback ||
+          isNonRetryableHarnessError(primaryErr)
+        ) {
           throw primaryErr;
         }
         logger.warn("Agentic review failed; retrying one-shot from the diff", {
@@ -3763,6 +3904,131 @@ async function produceReviewCore(input: {
       review = one.review;
       dropped = one.dropped;
       inline = one.inline;
+    }
+
+    // Complete any overlapped verifyCommand before dismissal and verification.
+    // On clean runs (no diagnostics), zero extra LLM calls occur and the
+    // verifier receives the full compiler ground truth. When real compiler
+    // diagnostics were reported while primary reviewers ran in parallel, run a
+    // focused single-leg diagnostic follow-up so zero type errors are missed.
+    const typeCheck: TypeCheckResult = overlapTypeCheck
+      ? await typeCheckPromise
+      : primaryTypeCheck;
+    if (req.signal?.aborted) {
+      throw new Error("Review aborted");
+    }
+
+    if (
+      overlapTypeCheck &&
+      typeCheck.status === "ran" &&
+      typeCheck.hasDiagnostics &&
+      typeCheck.report
+    ) {
+      const anchorLeg: ResolvedLeg = survivingLegs[0] ?? {
+        model: singleResolvedModel ?? req.model,
+        harness: req.harness,
+        harnessEnv: req.harnessEnv,
+        reasoning: req.reasoning,
+        maxTurns: req.maxTurns,
+        cacheRetention: req.cacheRetention,
+      };
+      const anchorHasShell = anchorLeg.harness.capabilities?.shell !== false;
+      const followUpPrompt = buildTypeCheckFollowUpPrompt({
+        title: pull.title,
+        description: pull.description,
+        files: scopedFiles,
+        typeCheckReport: typeCheck.report,
+        existingFindings: inline,
+        existingConcerns: review.concerns,
+        diffPath,
+        inlineDiffMaxChars: req.inlineDiffMaxChars,
+        shell: anchorHasShell,
+        cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+        timezone: req.timezone,
+        focusPaths,
+        callSites,
+      });
+      try {
+        const tc = await produceOne(anchorLeg, "typecheck", {
+          userPromptOverride: followUpPrompt,
+          maxTurnsOverride: Math.min(anchorLeg.maxTurns ?? 20, 8),
+          cacheKeySuffix: "/typecheck",
+          disableFallback: true,
+        });
+        let addedInline = 0;
+        for (const candidate of tc.inline) {
+          const dupIdx = inline.findIndex((existing) =>
+            isStrictDuplicateFinding(
+              existing,
+              candidate,
+              DEDUPE_TIGHT_PROXIMITY,
+            ),
+          );
+          if (dupIdx >= 0) {
+            const existing = inline[dupIdx];
+            if (
+              existing &&
+              severityRank(candidate.severity) < severityRank(existing.severity)
+            ) {
+              inline[dupIdx] = { ...existing, severity: candidate.severity };
+            }
+            continue;
+          }
+          inline.push(candidate);
+          addedInline += 1;
+          if (uncertain.length > 0) {
+            uncertain = uncertain.filter(
+              (u) =>
+                !isStrictDuplicateFinding(u, candidate, DEDUPE_TIGHT_PROXIMITY),
+            );
+          }
+        }
+        if (tc.dropped.length > 0) {
+          dropped = dedupeNotes([dropped, tc.dropped]);
+        }
+        const prevConcernCount = review.concerns.length;
+        if (tc.review.concerns.length > 0) {
+          review = {
+            ...review,
+            concerns: mergeEnsembleConcerns([
+              review.concerns,
+              tc.review.concerns,
+            ]),
+          };
+        }
+        logger.info("Type-check diagnostic follow-up completed", {
+          addedInline,
+          addedConcerns: Math.max(0, review.concerns.length - prevConcernCount),
+          addedDropped: tc.dropped.length,
+        });
+      } catch (err) {
+        if (req.signal?.aborted) throw err;
+        logger.warn(
+          "Type-check diagnostic follow-up failed; continuing with primary findings and verify ground truth",
+          {
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        if (
+          typeCheck.exit !== 0 &&
+          typeCheck.exit !== null &&
+          inline.length === 0 &&
+          review.concerns.length === 0 &&
+          keep.has("blocker")
+        ) {
+          review = {
+            ...review,
+            concerns: [
+              {
+                severity: "blocker",
+                title: "Type-check command failed",
+                detail: typeCheck.report,
+                ...(anchorLeg.model ? { model: anchorLeg.model } : {}),
+              },
+            ],
+          };
+        }
+      }
     }
 
     // Filter findings already resolved by a human BEFORE running the
@@ -5126,6 +5392,12 @@ async function produceReviewCore(input: {
 
     return produced;
   } finally {
+    if (!typeCheckSettled) {
+      typeCheckAc.abort();
+    }
+    if (req.signal) {
+      req.signal.removeEventListener("abort", onTypeCheckSignalAbort);
+    }
     diffLease?.release();
     if (isolatedCwd) {
       try {
