@@ -2442,6 +2442,8 @@ async function runReviewsInner(
       requestedChangesSubmitted: false,
     };
     let publishChain: Promise<void> = Promise.resolve();
+    let queuedPublishes = 0;
+    let summaryDirty = false;
 
     const enqueuePublish = (
       index: number,
@@ -2449,7 +2451,9 @@ async function runReviewsInner(
       input: RunInput,
       producedOutcome: ProducedOutcome,
     ): Promise<void> => {
+      queuedPublishes++;
       const next = publishChain.then(async () => {
+        queuedPublishes--;
         if (signal.aborted) {
           throw abortReasonAsError(signal.reason);
         }
@@ -3046,8 +3050,15 @@ async function runReviewsInner(
           (o.result.skipped === undefined &&
             (!isNotRunSummary(o.result.summary) ||
               Boolean(o.result.summaryBody)));
-        const hasPending = outcomeSlots.some((o) => o === undefined);
-        if (hasPending && isRealOutcome(finalOutcome)) {
+        // Drain already-produced reviews before spending GitHub round trips
+        // on a summary. Carry dirty state across empty/skipped queue entries.
+        summaryDirty ||= isRealOutcome(finalOutcome);
+        if (
+          summaryDirty &&
+          queuedPublishes === 0 &&
+          outcomeSlots.includes(undefined)
+        ) {
+          summaryDirty = false;
           const fresh = await checkSummaryFreshness(
             sharedOctokit,
             ref,

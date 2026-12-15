@@ -92,6 +92,8 @@ describe("buildWhipSystemPrompt", () => {
   });
 
   it("omits read-only policy when readOnly is explicitly false", () => {
+    expect(buildWhipSystemPrompt("Review.", false, 12)).toBe("Review.");
+    expect(buildWhipSystemPrompt("Review.", true)).not.toContain("tool rounds");
     expect(buildWhipSystemPrompt("You may edit files.", false)).toBe(
       "You may edit files.",
     );
@@ -383,6 +385,8 @@ process.stdin.on("end", () => {
     const ctx: HarnessContext = {
       systemPrompt: "Base review prompt.",
       userPrompt: "Review this PR.",
+      agentic: true,
+      maxTurns: 12,
       workdir: repo,
       immutableSnapshot: true,
       env: {},
@@ -395,6 +399,8 @@ process.stdin.on("end", () => {
     const sentPrompt = readFileSync(captureFile, "utf8");
     expect(sentPrompt).toContain("Base review prompt.");
     expect(sentPrompt).toContain(WHIP_READ_ONLY_POLICY);
+    expect(sentPrompt).toContain("12 tool rounds");
+    expect(sentPrompt).toContain("shallow");
 
     expect(readFileSync(join(repo, "clean.ts"), "utf8")).toBe(
       "export const clean = 1;\n",

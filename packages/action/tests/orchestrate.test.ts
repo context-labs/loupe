@@ -709,6 +709,70 @@ describe("runReviews per-reviewer skipTitlePatterns and onlyTitlePatterns", () =
 });
 
 describe("runReviews streamingPublication mode", () => {
+  it("flushes a queued result after an empty peer while another reviewer is still running", async () => {
+    reset();
+    const path = writeConfig([
+      { name: "fast" },
+      { name: "empty" },
+      { name: "slow" },
+    ]);
+    emptyScript = {
+      empty: { summary: "No in-scope changes since the last review." },
+    };
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    produceHook = async (name) => {
+      if (name === "slow") await slow;
+    };
+    const run = runReviews(
+      { ...baseConfig(path, true), streamingPublication: true },
+      logger as any,
+    );
+    try {
+      await vi.waitFor(() => expect(summaryCalls).toHaveLength(1));
+      expect(summaryCalls[0]).toContain("summary fast");
+      expect(summaryCalls[0]).toContain(
+        "No in-scope changes since the last review.",
+      );
+      expect(summaryCalls[0]).toContain("⏳ Running");
+    } finally {
+      release();
+      await run;
+    }
+    expect(summaryCalls).toHaveLength(2);
+    expect(summaryCalls[1]).not.toContain("⏳ Running");
+  });
+
+  it("coalesces queued summaries and only deduplicates against successful publications", async () => {
+    reset();
+    const names = ["failed", "winner", "duplicate"];
+    const finding = f(
+      "svc/billing.ts",
+      42,
+      "warning",
+      "existing duplicate rows break unique index creation",
+    );
+    findingsScript = Object.fromEntries(names.map((name) => [name, [finding]]));
+    publishHook = async (name) => {
+      if (name === "failed") throw new Error("publish failed");
+    };
+    const path = writeConfig(names.map((name) => ({ name })));
+    const outcomes = await runReviews(
+      { ...baseConfig(path, true), streamingPublication: true },
+      logger as any,
+    );
+    expect(outcomes.map((o) => o.ok)).toEqual([false, true, true]);
+    expect(publishCalls.map((c) => [c.reviewer, c.inline.length])).toEqual([
+      ["winner", 1],
+      ["duplicate", 0],
+    ]);
+    expect(summaryCalls).toHaveLength(1);
+    expect(summaryCalls[0]).toContain("publish failed");
+    expect(summaryCalls[0]).not.toContain("⏳ Running");
+  });
+
   it("publishes fast reviewer before slow reviewer finishes, deduplicates slow against published findings, and removes all pending rows in final summary", async () => {
     reset();
     mockPullTitle = "feat: streaming test";

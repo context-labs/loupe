@@ -1367,7 +1367,8 @@ function parseTsJsSource(
   const lineStarts = buildLineStarts(source);
   const { importLines, importedNames, topLevelAliases, namespaceBindings } =
     collectImportInfo(result.program, lineStarts);
-  const enclosingFns = collectEnclosingFunctions(result.program, lineStarts);
+  // Only callers selected for another hop or an anchor need function spans.
+  let enclosingFns: EnclosingSpan[] | undefined;
   return {
     program: result.program,
     lines,
@@ -1376,7 +1377,12 @@ function parseTsJsSource(
     importedNames,
     topLevelAliases,
     namespaceBindings,
-    enclosingFns,
+    get enclosingFns() {
+      return (enclosingFns ??= collectEnclosingFunctions(
+        result.program,
+        lineStarts,
+      ));
+    },
   };
 }
 
@@ -2022,6 +2028,16 @@ async function searchUncachedSymbols(
   }
 
   const targetNameSet = new Set(names);
+  // rg also returns substrings like "build" in "rebuild". Require a possible
+  // identifier before walking a TS/JS AST. Keep escapes (including imported
+  // string names) and non-identifier spellings on the full parser path.
+  const candidate = new RegExp(
+    [...searchNames]
+      .map((name) =>
+        /^[A-Za-z_]\w*$/.test(name) ? `\\b${name}\\b` : escapeRe(name),
+      )
+      .join("|"),
+  );
 
   const pushSite = (name: string, site: CallSite): void => {
     const list = out.get(name) ?? [];
@@ -2036,7 +2052,12 @@ async function searchUncachedSymbols(
   );
   for (const [absPath, rawHits] of sortedCandidates) {
     if (isTsJsFile(absPath)) {
-      const entry = fileEntryByAbsPath(parsedFiles, absPath);
+      const entry = fileEntryByAbsPath(
+        parsedFiles,
+        absPath,
+        undefined,
+        candidate,
+      );
       if (entry.parsed) {
         const refs = findAstReferences(
           entry.parsed,
@@ -2265,11 +2286,21 @@ function fileEntryByAbsPath(
   cache: Map<string, CachedFile>,
   absPath: string,
   checkoutRoot?: string,
+  candidate?: RegExp,
 ): CachedFile {
   let entry = cache.get(absPath);
   if (!entry) {
     try {
       const { source, truncated } = readCheckoutSource(absPath, checkoutRoot);
+      if (
+        candidate &&
+        !truncated &&
+        !source.includes("\\") &&
+        !candidate.test(source)
+      ) {
+        // This miss is specific to this search. Never cache it for other symbols.
+        return { lines: [], parsed: null };
+      }
       if (truncated) {
         // A prefix can end mid-expression. Parse through the last import only
         // and leave parsed null so raw hits beyond the prefix still count.

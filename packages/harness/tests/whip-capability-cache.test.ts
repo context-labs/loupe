@@ -182,6 +182,25 @@ describe("whip capability cache", () => {
     ]);
   });
 
+  it("lets a sibling proceed without a key while the first provider response stalls", async () => {
+    const { dir, review, spawns } = setup("accept");
+    const reviews = [review(), review()];
+    try {
+      // No activity until finish-probe. The sibling should finish first.
+      expect(await Promise.race(reviews)).toBe("review");
+      expect(spawns().map((args) => args.includes("-cache-key"))).toEqual([
+        true,
+        false,
+      ]);
+    } finally {
+      writeFileSync(join(dir, "finish-probe"), "");
+      await Promise.allSettled(reviews);
+    }
+    // A wait cap says nothing about support. The original success still counts.
+    expect(await review()).toBe("review");
+    expect(spawns().at(-1)).toContain("-cache-key");
+  });
+
   it.each(["transient", "transient-with-key"])(
     "releases waiters and preserves the cache key after a 503 (%s)",
     async (mode) => {
