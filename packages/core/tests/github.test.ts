@@ -5814,7 +5814,8 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
     });
     expect(rangePlan.kept[0]?.shouldUpdateInPlace).toBe(false);
 
-    // Outdated thread with viewerCanResolve:false -> kept, must NOT trigger suggestion edit.
+    // Outdated thread with viewerCanResolve:false -> still queued for resolution
+    // and live re-anchoring (GITHUB_TOKEN with contents: write can resolve it).
     const outdatedPlan = reconcilePriorThreads({
       inline: [baseFinding],
       fingerprints: new Map(),
@@ -5823,7 +5824,9 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
       ],
       headSha: sha,
     });
-    expect(outdatedPlan.kept[0]?.shouldUpdateInPlace).toBe(false);
+    expect(outdatedPlan.kept).toHaveLength(0);
+    expect(outdatedPlan.toResolveOutdated).toHaveLength(1);
+    expect(outdatedPlan.toPost).toHaveLength(1);
 
     // Even when severity escalates (triggering an in-place edit), a shifted line or
     // startLine suggestion MUST be stripped from the rendered body in postReview.

@@ -26,7 +26,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths: ["**"]
 permissions:
-  contents: read
+  contents: write # required by GitHub GraphQL resolveReviewThread to auto-resolve fixed threads
   pull-requests: write # required to post the review
   checks: write # optional: "Loupe Review" check run with line annotations
 jobs:
