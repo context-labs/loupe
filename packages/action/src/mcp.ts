@@ -1262,6 +1262,10 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                 maxTurns: reviewerProfile?.maxTurns ?? settings.maxTurns,
                 maxComments:
                   reviewerProfile?.maxComments ?? settings.maxComments,
+                inlineDiffMaxChars:
+                  reviewerProfile?.inlineDiffMaxChars ??
+                  settings.inlineDiffMaxChars,
+                sharding: reviewerProfile?.sharding ?? settings.sharding,
                 procedure: reviewerProfile?.procedure ?? settings.procedure,
                 promptCache:
                   reviewerProfile?.promptCache ?? settings.promptCache,

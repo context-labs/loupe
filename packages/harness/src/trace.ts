@@ -61,6 +61,8 @@ export type HarnessTraceEvent =
       readonly type: "done";
       /** The final assembled reply text (the review JSON). */
       readonly text: string;
+      /** True when the agentic loop entered a forced max-turns wrap-up turn before emitting its answer. */
+      readonly wrapUpHit?: boolean;
       readonly model?: string;
       readonly phase?: string;
     }

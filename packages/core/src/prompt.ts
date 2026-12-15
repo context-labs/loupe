@@ -20,7 +20,7 @@ import type { Concern, Finding, Profile } from "./types";
 export type { ReasoningEffort };
 
 /** Default max rendered diff length (chars) to inline directly into agentic prompts. */
-export const DEFAULT_INLINE_DIFF_MAX_CHARS = 30_000;
+export const DEFAULT_INLINE_DIFF_MAX_CHARS = 60_000;
 
 /** Max length (chars) of an incremental delta diff inlined into the user prompt. */
 export const DELTA_DIFF_MAX_CHARS = 20_000;
@@ -223,11 +223,12 @@ indexes/constraints the diff interacts with). Ground each finding in what you
 actually found, not a guess.
 
 Your tool budget is limited. Spend it on the change's callers and contracts
-first. Call independent read-only tools in parallel (or batch multi-file reads
-with read_files) when investigating multiple files or callers. Do not re-read
-a file range you already inspected. If you suspect a blocker and have budget
-left, get one independent confirmation before reporting it. When you have what
-you need, STOP and respond with ONLY the final JSON object.`.trim();
+first. Call independent read-only tools in parallel: batch 4-8 files per
+read_files call and issue multiple grep_files calls in the same turn instead of
+reading one file per turn. Do not re-read a file range you already inspected.
+If you suspect a blocker and have budget left, get one independent confirmation
+before reporting it. When you have what you need, STOP and respond with ONLY
+the final JSON object.`.trim();
 
 const REASONING_NOTE: Record<ReasoningEffort, string> = {
   low: "Reasoning effort: low. Do a quick pass; flag only obvious, high-confidence issues.",
@@ -407,7 +408,7 @@ export type UserPromptInput = {
   readonly diffPath?: string;
   /**
    * Max rendered unified diff length (chars) to inline in an agentic user
-   * prompt. Defaults to `DEFAULT_INLINE_DIFF_MAX_CHARS` (30,000). Set to `0`
+   * prompt. Defaults to `DEFAULT_INLINE_DIFF_MAX_CHARS` (60,000). Set to `0`
    * to disable inlining and always use the file-list + diff-file pointer mode.
    */
   readonly inlineDiffMaxChars?: number;
@@ -453,12 +454,62 @@ export type UserPromptInput = {
   readonly incidentMemory?: string;
   /** Prior resolved Loupe threads (with human replies) on this PR. */
   readonly priorDiscussions?: string;
+  /**
+   * Present when automatic file sharding splits a large PR into focused passes.
+   * Keeps the shared PR metadata and file tree at the start of the user prompt
+   * for prefix-cache reuse across shards while inlining only this shard's diff.
+   */
+  readonly shard?: {
+    readonly index: number;
+    readonly total: number;
+    readonly otherChangedExports?: string;
+  };
 };
 
 /** The per-PR user message: environment, metadata, per-path notes, and either
  * the full inline diff (headless) or a changed-file tree + a pointer to the
  * diff file the agent reads on demand (agentic). Repo conventions live in the
  * system prompt (stable/cacheable), not here. */
+/**
+ * Decide whether an agentic prompt will inline the unified diff for its target
+ * files (focus subset when `focusPaths` is set, otherwise all `files`), sharing
+ * the exact same cap accounting used by {@link buildUserPrompt}.
+ */
+export function willInlineAgenticDiff(input: {
+  readonly files: readonly DiffFile[];
+  readonly diffPath?: string;
+  readonly focusPaths?: readonly string[];
+  readonly deltaDiff?: string;
+  readonly inlineDiffMaxChars?: number;
+}): { readonly inlined: boolean; readonly targetUnifiedDiff: string } {
+  if (!input.diffPath) return { inlined: false, targetUnifiedDiff: "" };
+  const rawDeltaDiff = input.deltaDiff?.trim();
+  const boundedDeltaLen =
+    input.focusPaths?.length && rawDeltaDiff
+      ? Math.min(rawDeltaDiff.length, DELTA_DIFF_MAX_CHARS)
+      : 0;
+  const inlineLimit = input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  const effectiveInlineLimit =
+    inlineLimit > 0 ? Math.max(0, inlineLimit - boundedDeltaLen) : 0;
+  if (effectiveInlineLimit <= 0) {
+    return { inlined: false, targetUnifiedDiff: "" };
+  }
+  const focusSet = input.focusPaths?.length
+    ? new Set(input.focusPaths)
+    : undefined;
+  const inlineTargetFiles = focusSet
+    ? input.files.filter((f) => focusSet.has(f.path))
+    : input.files;
+  if (inlineTargetFiles.length === 0) {
+    return { inlined: false, targetUnifiedDiff: "" };
+  }
+  const targetUnifiedDiff = renderDiff(inlineTargetFiles);
+  return {
+    inlined: targetUnifiedDiff.length <= effectiveInlineLimit,
+    targetUnifiedDiff,
+  };
+}
+
 export function buildUserPrompt(input: UserPromptInput): string {
   const pathNotes = input.pathInstructions?.length
     ? `Extra instructions for some of the changed files:\n${input.pathInstructions
@@ -468,12 +519,24 @@ export function buildUserPrompt(input: UserPromptInput): string {
   const cwdNote = input.cwdSubdir
     ? `Your working directory is \`${input.cwdSubdir}/\` inside the repository. Listed source paths are repository-relative: when opening those files from this directory, remove the leading \`${input.cwdSubdir}/\`. Report finding paths exactly as listed. The absolute diff-file path is unchanged.`
     : "";
+  const focusSet = input.focusPaths?.length
+    ? new Set(input.focusPaths)
+    : undefined;
   const focusNote = input.focusPaths?.length
-    ? [
-        "Files to reassess (changed since this reviewer's last review):",
-        input.focusPaths.map((p) => `- ${p}`).join("\n"),
-        "The other listed files are context from the same PR. Anchor findings on the reassessed files; cite other files as supporting evidence.",
-      ].join("\n")
+    ? input.shard
+      ? [
+          `Review shard ${input.shard.index}/${input.shard.total} - focus files assigned to this pass:`,
+          input.focusPaths.map((p) => `- ${p}`).join("\n"),
+          "Inspect every assigned file thoroughly. The full PR file tree is listed above and the complete PR diff is available on disk for cross-file context. Anchor findings on the defective line in any changed PR file.",
+        ].join("\n")
+      : [
+          "Files to reassess (changed since this reviewer's last review):",
+          input.focusPaths.map((p) => `- ${p}`).join("\n"),
+          "The other listed files are context from the same PR. Anchor findings on the reassessed files; cite other files as supporting evidence.",
+        ].join("\n")
+    : "";
+  const otherShardExportsNote = input.shard?.otherChangedExports?.trim()
+    ? `Changed exports in other shards of this PR (for cross-file contract checks):\n\n${input.shard.otherChangedExports.trim()}`
     : "";
   const rawDeltaDiff = input.deltaDiff?.trim();
   const deltaNote =
@@ -527,36 +590,59 @@ export function buildUserPrompt(input: UserPromptInput): string {
         input.priorDiscussions.trim(),
       )
     : "";
-  const largePrNote =
-    input.diffPath && input.files.length > 40
-      ? `Large PR (${input.files.length} files in scope): triage by risk first — inspect runtime logic, data/schema migrations, concurrency/state transitions, security/auth, and config/topology before boilerplate or tests, and finish well within your turn budget.`
-      : "";
   const diffReadHint =
     input.shell === false
       ? "using read_files or read_file with the [diff L<start>-<end>] line ranges above (slice in ~400-line chunks for large sections, or grep_files by the `### <path>` header)"
       : "using the [diff L<start>-<end>] line ranges above (e.g. `sed -n '<start>,<end>p'` or grep by the `### <path>` header)";
-  const inlineLimit = input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
-  const fullUnifiedDiff =
-    input.diffPath && inlineLimit > 0 ? renderDiff(input.files) : "";
-  const inlineAgenticDiff =
-    Boolean(input.diffPath) &&
-    inlineLimit > 0 &&
-    fullUnifiedDiff.length <= inlineLimit;
-  const diffSection = input.diffPath
-    ? inlineAgenticDiff
+  const { inlined: inlineAgenticDiff, targetUnifiedDiff } =
+    willInlineAgenticDiff({
+      files: input.files,
+      diffPath: input.diffPath,
+      focusPaths: input.focusPaths,
+      deltaDiff: input.deltaDiff,
+      inlineDiffMaxChars: input.inlineDiffMaxChars,
+    });
+  const focusCount = input.focusPaths?.length ?? input.files.length;
+  const largePrNote =
+    input.diffPath && !input.shard && !inlineAgenticDiff && focusCount > 40
+      ? `Large PR (${focusCount} files in scope): triage by risk first: inspect runtime logic, data/schema migrations, concurrency/state transitions, security/auth, and config/topology before boilerplate or tests, and finish well within your turn budget.`
+      : "";
+  const diffLabel = focusSet
+    ? input.shard
+      ? "unified diff for this shard's assigned files"
+      : "unified diff for the reassessed focus files"
+    : "full scoped unified diff";
+  const sharedShardTree =
+    input.diffPath && input.shard
       ? [
-          "Changed files:",
-          renderFileTree(input.files),
-          `The full scoped unified diff is already included below (and also written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
-          fullUnifiedDiff,
-        ].join("\n\n")
-      : [
-          "Changed files (the full diff is NOT inlined; explore it yourself):",
+          "Changed files (full PR context):",
           renderFileTree(input.files, {
             diffLineRanges: diffLineRanges(input.files),
           }),
-          `The complete unified diff is written to \`${input.diffPath}\`. For each file you review, read its hunks from that file (${diffReadHint}) and inspect the surrounding code in the checkout. Read only what the change touches; do not read the whole diff up front.`,
         ].join("\n\n")
+      : "";
+  const diffSection = input.diffPath
+    ? input.shard
+      ? inlineAgenticDiff
+        ? [
+            `The ${diffLabel} is already included below (and the complete PR diff is written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file for this shard's changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
+            targetUnifiedDiff,
+          ].join("\n\n")
+        : `The complete unified diff is written to \`${input.diffPath}\`. For each file assigned to this shard, read its hunks from that file (${diffReadHint}) and inspect the surrounding code in the checkout.`
+      : inlineAgenticDiff
+        ? [
+            "Changed files:",
+            renderFileTree(input.files),
+            `The ${diffLabel} is already included below (and also written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
+            targetUnifiedDiff,
+          ].join("\n\n")
+        : [
+            "Changed files (the full diff is NOT inlined; explore it yourself):",
+            renderFileTree(input.files, {
+              diffLineRanges: diffLineRanges(input.files),
+            }),
+            `The complete unified diff is written to \`${input.diffPath}\`. For each file you review, read its hunks from that file (${diffReadHint}) and inspect the surrounding code in the checkout. Read only what the change touches; do not read the whole diff up front.`,
+          ].join("\n\n")
     : [
         "Diff under review:",
         renderDiff(input.files, { maxChars: 180_000 }),
@@ -571,6 +657,31 @@ export function buildUserPrompt(input: UserPromptInput): string {
     "Pull request metadata (title and description):",
     prMetadataBody,
   );
+  // For sharded reviews, place the shared PR prefix (metadata + full file tree)
+  // first so all shards share the longest possible KV prompt-cache prefix.
+  if (input.shard) {
+    return [
+      environmentLine(input.timezone),
+      cwdNote,
+      prMetadataNote,
+      sharedShardTree,
+      pathNotes,
+      focusNote,
+      otherShardExportsNote,
+      deltaNote,
+      callSitesNote,
+      formalSpecsNote,
+      everystateNote,
+      typeCheckNote,
+      precedentsNote,
+      hotspotsNote,
+      incidentMemoryNote,
+      priorDiscussionsNote,
+      diffSection,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
   return [
     environmentLine(input.timezone),
     cwdNote,
@@ -686,11 +797,20 @@ export function buildTypeCheckFollowUpPrompt(
       ? "use `read_file` with `offset` and `limit` on that file"
       : "e.g. `sed -n 'START,ENDp'`";
   const inlineLimit = input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  const focusSet = input.focusPaths?.length
+    ? new Set(input.focusPaths)
+    : undefined;
+  const inlineTargetFiles = focusSet
+    ? input.files.filter((f) => focusSet.has(f.path))
+    : input.files;
   const fullUnifiedDiff =
-    input.diffPath && inlineLimit > 0 ? renderDiff(input.files) : "";
+    input.diffPath && inlineLimit > 0 && inlineTargetFiles.length > 0
+      ? renderDiff(inlineTargetFiles)
+      : "";
   const inlineAgenticDiff =
     Boolean(input.diffPath) &&
     inlineLimit > 0 &&
+    inlineTargetFiles.length > 0 &&
     fullUnifiedDiff.length <= inlineLimit;
   const diffSection = input.diffPath
     ? inlineAgenticDiff

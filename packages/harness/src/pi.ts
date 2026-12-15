@@ -1796,6 +1796,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let turnToolCalls = 0;
       const blockedToolCallIds = new Set<string>();
       let inWrapUpTurn = false;
+      let turnLimitWrapUp = false;
       let promoteToHardWrapUp = false;
       let inHardWrapUpTurn = false;
       let pendingEmptyTextRecovery = false;
@@ -2502,6 +2503,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             turnCount >= maxTurns - 1
           ) {
             inWrapUpTurn = true;
+            turnLimitWrapUp = true;
             log.info("entering wrap-up turn", {
               turnCount,
               maxTurns,
@@ -3057,7 +3059,11 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         throw new HarnessError(msg, "unknown");
       }
       reportResolvedModel();
-      emit({ type: "done", text });
+      emit({
+        type: "done",
+        text,
+        ...(turnLimitWrapUp ? { wrapUpHit: true } : {}),
+      });
       return text;
     },
   };

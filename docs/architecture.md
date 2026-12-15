@@ -41,7 +41,18 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
    otherwise create and isolate the harness inside a fresh temporary empty
    directory (cleaned up in `finally`, never retaining `workdir` or
    `process.cwd()`, with a warning when `req.agentic ?? true` was requested).
-   Call `harness.review(ctx)`.
+   When agentic review exceeds the sharding threshold (`sharding`, default 12
+   files or 45,000 diff chars), `partitionFilesIntoShards` (`shard.ts`) splits
+   focus files deterministically by changed-export call-site edges, test/source
+   stem pairing, and parent directory (capped at `maxShards`), running each
+   shard with a content-addressed `/shard:<hash>` cache key under a shared
+   per-`(harness, model)` concurrency limiter. Each surviving leg collapses
+   cross-shard duplicates via `dedupeSingleVoterFindings` before ensemble
+   merging. Any focus file covered by zero surviving legs is excluded from
+   `refreshPaths` (preventing ghost resolution of prior open threads) and
+   recorded in `diagnostics.uncoveredFiles` (marking the run degraded so the
+   baseline SHA and stale `REQUEST_CHANGES` dismissal do not advance; modeled
+   in `formal/review-coverage/`). Call `harness.review(ctx)`.
 6. **Parse** - `parseReviewOutput` extracts the last JSON object and validates
    each finding independently (one malformed finding is dropped, not fatal).
 7. **Validate** - `validateFindings` splits findings into `inline` (their
@@ -107,6 +118,7 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
 - `diff.ts` - `commentableLines` parses hunk headers to the RIGHT-side line set
   GitHub will accept comments on; `renderDiff` formats the diff for the prompt.
 - `prompt.ts` - default guidance, the three system-prompt layers, user prompt.
+- `shard.ts` - deterministic feature-coherent review sharding, shared provider concurrency limiter, cross-shard export summary, and leg shard summary synthesis.
 - `parse.ts` - brace-depth JSON extraction + per-finding `safeParse`.
 - `validate.ts` - inline vs dropped split.
 - `github.ts` - Octokit factory, PR/convention fetch, `postReview` + comment

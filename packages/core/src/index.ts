@@ -74,6 +74,7 @@ import {
   bodySimilarity,
   DEDUPE_TIGHT_PROXIMITY,
   dedupeNotes,
+  dedupeSingleVoterFindings,
   isStrictDuplicateFinding,
   mergeConsensus,
   mergeEnsemble,
@@ -118,8 +119,20 @@ import {
   buildVerifySystemPrompt,
   buildVerifyUserPrompt,
   exportCallSiteKey,
+  willInlineAgenticDiff,
   type ReasoningEffort,
 } from "./prompt";
+import {
+  createConcurrencyLimiter,
+  formatOtherShardExports,
+  mergeLegShardSummaries,
+  partitionFilesIntoShards,
+  resolveShardingConfig,
+  shouldShardReview,
+  type ConcurrencyLimiter,
+  type ReviewShard,
+  type ShardingConfig,
+} from "./shard";
 import {
   changedExports,
   createCallSitesCache,
@@ -993,6 +1006,33 @@ export async function synthesizeMissingPatches(
   return synthesized > 0 ? out : files;
 }
 
+function filterDiffSectionsForPaths(
+  rawDiff: string,
+  paths: ReadonlySet<string>,
+): string | undefined {
+  if (!rawDiff || paths.size === 0) return undefined;
+  const sections = rawDiff.split(/(?=^diff --git )/m).filter(Boolean);
+  const kept: string[] = [];
+  for (const section of sections) {
+    let matched = false;
+    for (const p of paths) {
+      if (
+        section.includes(`\n+++ b/${p}\n`) ||
+        section.includes(`\n+++ "b/${p}"\n`) ||
+        section.includes(`\n--- a/${p}\n`) ||
+        section.includes(`\n--- "a/${p}"\n`) ||
+        section.includes(`\nrename to ${p}\n`)
+      ) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) kept.push(section);
+  }
+  const joined = kept.join("").trim();
+  return joined ? joined : undefined;
+}
+
 async function computeIncrementalDeltaDiff(
   workdir: string,
   priorSha: string,
@@ -1079,6 +1119,11 @@ export type ReviewRunCache = {
    */
   readonly resolvedThreads?: Map<string, Promise<OpenLoupeFinding[]>>;
   /**
+   * Shared per-(harness, model) concurrency limiters for sharded reviews so
+   * concurrent reviewers do not stampede a single model provider.
+   */
+  readonly shardLimiters?: Map<string, ConcurrencyLimiter>;
+  /**
    * Drop retained scan results and remove idle shared temp files. Never
    * deletes a `pr.diff` still leased by a running reviewer or verifier.
    */
@@ -1104,6 +1149,7 @@ export function createReviewRunCache(): ReviewRunCache {
     diffFiles,
     pendingDiffCleanup,
     resolvedThreads: new Map(),
+    shardLimiters: new Map(),
     // Removes only idle shared files: a sibling still holding a lease (for
     // example after an early Promise.all rejection) keeps its `pr.diff`, and
     // its own release() deletes the file once the last holder finishes.
@@ -1231,6 +1277,7 @@ export * from "./eval";
 export * from "./graduation";
 export * from "./hotspots";
 export * from "./check-run";
+export * from "./shard";
 
 export { resolveEffectiveCacheRetention };
 export type { PromptCacheRetention };
@@ -1290,9 +1337,14 @@ export type CommonReviewRequest = {
   readonly verifyCommandGlobs?: readonly string[];
   /**
    * Max rendered unified diff length (chars) to inline directly into agentic
-   * user prompts (default 30,000). Set to 0 to always use file-list + pointer.
+   * user prompts (default 60,000). Set to 0 to always use file-list + pointer.
    */
   readonly inlineDiffMaxChars?: number;
+  /**
+   * Automatic review sharding for large PRs (enabled by default). Set `false`
+   * to disable, or pass an options object to override thresholds/concurrency.
+   */
+  readonly sharding?: ShardingConfig;
   /** Custom reviewer guidance replacing the default; contract is still appended. */
   readonly guidance?: string;
   /** Named reviewer profile; labels the review (e.g. "migrations"). */
@@ -3291,6 +3343,163 @@ async function produceReviewCore(input: {
         })
       : headlessUserPrompt;
 
+    const enclosingSymbol = hasCheckout
+      ? createEnclosingSymbolResolver(
+          req.workdir,
+          files,
+          req.runCache?.callSitesCache,
+        )
+      : undefined;
+
+    const resolvedSharding = resolveShardingConfig(req.sharding);
+    const shardDecision =
+      agentic && hasCheckout && diffPath
+        ? shouldShardReview(files, resolvedSharding)
+        : { shouldShard: false, totalDiffChars: 0 };
+    const reviewShards: readonly ReviewShard[] = shardDecision.shouldShard
+      ? partitionFilesIntoShards(files, {
+          config: resolvedSharding,
+          changedExports: repoChangedExports,
+          callSites: repoCallSites,
+        })
+      : [];
+    const isSharded = reviewShards.length > 1;
+    if (isSharded) {
+      logger.info("Sharding large review", {
+        reviewer: req.reviewerName ?? "default",
+        shards: reviewShards.length,
+        focusFiles: files.length,
+        totalDiffChars: shardDecision.totalDiffChars,
+      });
+    }
+    const unshardedDiffInlined =
+      Boolean(diffPath) &&
+      willInlineAgenticDiff({
+        files: scopedFiles,
+        diffPath,
+        focusPaths,
+        deltaDiff,
+        inlineDiffMaxChars: req.inlineDiffMaxChars,
+      }).inlined;
+
+    type ShardPlan = {
+      readonly shard: ReviewShard;
+      readonly headlessUserPrompt: string;
+      readonly diffInlined: boolean;
+      readonly getAgenticPrompt: (legHasShell: boolean) => string;
+    };
+    const shardPlans: readonly ShardPlan[] = isSharded
+      ? reviewShards.map((shard) => {
+          const shardPathSet = new Set(shard.paths);
+          const shardPathInstructions = (req.pathInstructions ?? [])
+            .filter((pi) => {
+              const match = picomatch(pi.glob, { dot: true });
+              return shard.files.some((f) => match(f.path));
+            })
+            .map((pi) => `(${pi.glob}) ${pi.instruction}`);
+          const shardHotspots =
+            rawHotspots.length > 0
+              ? formatHotspotsForPrompt(
+                  rawHotspots.filter((h) => shardPathSet.has(h.path)),
+                )
+              : "";
+          const shardPrecedents =
+            req.precedentsText !== undefined
+              ? selectPrecedents(req.precedentsText, shard.paths)
+              : req.precedentsFile && checkoutValid
+                ? loadPrecedentsFile(
+                    req.workdir,
+                    req.precedentsFile,
+                    shard.paths,
+                  )
+                : "";
+          const shardIncidentMemory =
+            req.incidentMemoryText !== undefined
+              ? selectPrecedents(req.incidentMemoryText, shard.paths)
+              : req.incidentMemoryFile && checkoutValid
+                ? loadIncidentMemory(
+                    req.workdir,
+                    req.incidentMemoryFile,
+                    shard.paths,
+                  )
+                : "";
+          const shardPriorDiscussions = prefetchedResolved?.length
+            ? renderPriorDiscussions(prefetchedResolved, shardPathSet)
+            : "";
+          const shardOtherChangedExports = formatOtherShardExports(
+            shardPathSet,
+            repoChangedExports,
+          );
+          const shardDeltaDiff = deltaDiff
+            ? filterDiffSectionsForPaths(deltaDiff, shardPathSet)
+            : undefined;
+          const shardCommonPrompt = {
+            title: pull.title,
+            description: pull.description,
+            pathInstructions: shardPathInstructions,
+            timezone: req.timezone,
+            precedents: shardPrecedents || undefined,
+            hotspots: shardHotspots || undefined,
+            incidentMemory: shardIncidentMemory || undefined,
+            priorDiscussions: shardPriorDiscussions || undefined,
+          };
+          const shardHeadlessUserPrompt = buildUserPrompt({
+            ...shardCommonPrompt,
+            files: shard.files,
+          });
+          const shardDiffInlined =
+            Boolean(diffPath) &&
+            willInlineAgenticDiff({
+              files: scopedFiles,
+              diffPath,
+              focusPaths: shard.paths,
+              deltaDiff: shardDeltaDiff,
+              inlineDiffMaxChars: req.inlineDiffMaxChars,
+            }).inlined;
+          let cachedWithShell: string | undefined;
+          let cachedWithoutShell: string | undefined;
+          const buildShardAgenticPrompt = (legHasShell: boolean): string => {
+            if (!diffPath) return shardHeadlessUserPrompt;
+            return buildUserPrompt({
+              ...shardCommonPrompt,
+              files: scopedFiles,
+              diffPath,
+              inlineDiffMaxChars: req.inlineDiffMaxChars,
+              shell: legHasShell,
+              cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+              callSites,
+              formalSpecs,
+              everystateReport,
+              typeCheckReport: primaryTypeCheck.report,
+              focusPaths: shard.paths,
+              priorSha,
+              headSha: pull.headSha,
+              deltaDiff: shardDeltaDiff,
+              shard: {
+                index: shard.index,
+                total: shard.total,
+                ...(shardOtherChangedExports
+                  ? { otherChangedExports: shardOtherChangedExports }
+                  : {}),
+              },
+            });
+          };
+          return {
+            shard,
+            headlessUserPrompt: shardHeadlessUserPrompt,
+            diffInlined: shardDiffInlined,
+            getAgenticPrompt: (legHasShell: boolean): string => {
+              if (legHasShell) {
+                cachedWithShell ??= buildShardAgenticPrompt(true);
+                return cachedWithShell;
+              }
+              cachedWithoutShell ??= buildShardAgenticPrompt(false);
+              return cachedWithoutShell;
+            },
+          };
+        })
+      : [];
+
     // Stable prompt-cache key per repo+reviewer so whip reuses the cached system
     // prefix across runs (and its own turns within a run). Omitted when a
     // reviewer opted out of prompt caching (promptCache:false).
@@ -3373,22 +3582,29 @@ async function produceReviewCore(input: {
     // the fallback's own failure propagates. `tag` labels the provenance of the
     // pass on trace events ("primary" for the single/majority model, "ensemble"
     // for an ensemble leg); the model id is appended when known.
-    const produceOne = async (
-      leg: ResolvedLeg,
-      tag = "primary",
-      runOpts?: {
-        readonly userPromptOverride?: string;
-        readonly maxTurnsOverride?: number;
-        readonly cacheKeySuffix?: string;
-        readonly disableFallback?: boolean;
-      },
-    ): Promise<{
+    type ProduceOneResult = {
       inline: Finding[];
       review: ReviewOutput;
       dropped: Note[];
       resolvedModel: string | undefined;
       ranFallback: boolean;
-    }> => {
+      wrapUpHit: boolean;
+      diffInlined: boolean;
+    };
+
+    const produceOne = async (
+      leg: ResolvedLeg,
+      tag = "primary",
+      runOpts?: {
+        readonly userPromptOverride?: string;
+        readonly headlessUserPromptOverride?: string;
+        readonly maxTurnsOverride?: number;
+        readonly cacheKeySuffix?: string;
+        readonly phaseSuffix?: string;
+        readonly diffInlined?: boolean;
+        readonly disableFallback?: boolean;
+      },
+    ): Promise<ProduceOneResult> => {
       const { model } = leg;
       const legPrompts = promptsForLeg(leg);
       const baseLegCacheKey = cacheKey
@@ -3400,12 +3616,13 @@ async function produceReviewCore(input: {
         baseLegCacheKey && runOpts?.cacheKeySuffix
           ? `${baseLegCacheKey}${runOpts.cacheKeySuffix}`
           : baseLegCacheKey;
+      const phaseSuffix = runOpts?.phaseSuffix ?? "";
       const effectiveMaxTurns = runOpts?.maxTurnsOverride ?? leg.maxTurns;
       logger.info("Running harness", {
         harness: leg.harness.name,
         model: model ?? "(harness default)",
         agentic,
-        tag,
+        tag: `${tag}${phaseSuffix}`,
         filesInScope: files.length,
         cwd: harnessCwd,
       });
@@ -3421,6 +3638,7 @@ async function produceReviewCore(input: {
         readonly cacheKey?: string;
         readonly allowedReadPaths?: readonly string[];
         readonly onResolvedModel?: (resolved: string) => void;
+        readonly traceOverride?: (event: HarnessTraceEvent) => void;
       }): Promise<string> => {
         let retriesUsed = 0;
         try {
@@ -3445,7 +3663,7 @@ async function produceReviewCore(input: {
                   leg.cacheRetention,
                 ),
                 signal: req.signal,
-                trace: tapTrace,
+                trace: callOpts.traceOverride ?? tapTrace,
                 phase: callOpts.phase,
                 reviewer: req.reviewerName ?? "default",
                 onResolvedModel: callOpts.onResolvedModel,
@@ -3472,11 +3690,18 @@ async function produceReviewCore(input: {
       let parsed: ParsedReview | undefined;
       let ranAgentic = agentic;
       let ranFallback = false;
+      let primaryWrapUpHit = false;
       let resolvedPrimaryModel: string | undefined;
       let resolvedFallbackModel: string | undefined;
       let rawPrimary: string | undefined;
       let primaryFailed = false;
       let primaryErr: unknown;
+      const primaryTrace = (event: HarnessTraceEvent): void => {
+        if (event.type === "done" && event.wrapUpHit) {
+          primaryWrapUpHit = true;
+        }
+        tapTrace(event);
+      };
       try {
         rawPrimary = await invokeRaw({
           systemPrompt: agentic ? legPrompts.system : legPrompts.headlessSystem,
@@ -3488,7 +3713,10 @@ async function produceReviewCore(input: {
           maxTurns: effectiveMaxTurns,
           reasoning: leg.reasoning,
           cacheKey: legCacheKey,
-          phase: model ? `${tag}:${model}` : tag,
+          phase: model
+            ? `${tag}${phaseSuffix}:${model}`
+            : `${tag}${phaseSuffix}`,
+          traceOverride: primaryTrace,
           onResolvedModel: (resolved) => {
             const clean = resolved.trim();
             if (clean) resolvedPrimaryModel = clean;
@@ -3528,7 +3756,9 @@ async function produceReviewCore(input: {
                 maxTurns: 1,
                 reasoning: "low",
                 cacheKey: legCacheKey ? `${legCacheKey}/repair` : undefined,
-                phase: model ? `repair:${model}` : "repair",
+                phase: model
+                  ? `repair${phaseSuffix}:${model}`
+                  : `repair${phaseSuffix}`,
                 onResolvedModel: (resolved) => {
                   // Keep the primary model's attribution when known: this one-shot
                   // repair call only reformats JSON syntax from `rawPrimary` (it
@@ -3641,12 +3871,14 @@ async function produceReviewCore(input: {
               });
         const fallbackRaw = await invokeRaw({
           systemPrompt: fallbackSystemPrompt,
-          userPrompt: headlessUserPrompt,
+          userPrompt: runOpts?.headlessUserPromptOverride ?? headlessUserPrompt,
           agentic: false,
           maxTurns: leg.maxTurns,
           reasoning: fallbackReasoning,
           cacheKey: legCacheKey,
-          phase: model ? `fallback:${model}` : "fallback",
+          phase: model
+            ? `fallback${phaseSuffix}:${model}`
+            : `fallback${phaseSuffix}`,
           onResolvedModel: (resolved) => {
             const clean = resolved.trim();
             if (clean) resolvedFallbackModel = clean;
@@ -3713,6 +3945,166 @@ async function produceReviewCore(input: {
         dropped: stampedDropped,
         resolvedModel: actualModel,
         ranFallback,
+        wrapUpHit: ranAgentic && primaryWrapUpHit,
+        diffInlined: Boolean(runOpts?.diffInlined),
+      };
+    };
+
+    const localShardLimiters = new Map<string, ConcurrencyLimiter>();
+    const getShardLimiter = (leg: ResolvedLeg): ConcurrencyLimiter => {
+      const store = req.runCache?.shardLimiters ?? localShardLimiters;
+      const key = `${leg.harness.name}:${normalizeModelId(leg.model ?? req.model ?? "default")}`;
+      let limiter = store.get(key);
+      if (!limiter) {
+        limiter = createConcurrencyLimiter(resolvedSharding.concurrency);
+        store.set(key, limiter);
+      }
+      return limiter;
+    };
+
+    const produceLeg = async (
+      leg: ResolvedLeg,
+      tag = "primary",
+    ): Promise<{
+      inline: Finding[];
+      review: ReviewOutput;
+      dropped: Note[];
+      resolvedModel: string | undefined;
+      ranFallback: boolean;
+      truncated: boolean;
+      coveredPaths: ReadonlySet<string>;
+    }> => {
+      if (!isSharded) {
+        const res = await produceOne(leg, tag, {
+          diffInlined: unshardedDiffInlined,
+        });
+        return {
+          inline: res.inline,
+          review: res.review,
+          dropped: res.dropped,
+          resolvedModel: res.resolvedModel,
+          ranFallback: res.ranFallback,
+          truncated: res.wrapUpHit && !res.diffInlined,
+          coveredPaths: new Set(focus),
+        };
+      }
+      const limiter = getShardLimiter(leg);
+      const legHasShell = leg.harness.capabilities?.shell !== false;
+      const runShardOnce = (plan: ShardPlan) =>
+        limiter(() =>
+          produceOne(leg, tag, {
+            userPromptOverride: plan.getAgenticPrompt(legHasShell),
+            headlessUserPromptOverride: plan.headlessUserPrompt,
+            cacheKeySuffix: `/shard:${plan.shard.id}`,
+            phaseSuffix: `/s${plan.shard.index}`,
+            diffInlined: plan.diffInlined,
+          }),
+        );
+
+      const settled = await Promise.allSettled(
+        shardPlans.map(async (plan) => {
+          try {
+            return { plan, res: await runShardOnce(plan) };
+          } catch (firstErr) {
+            if (req.signal?.aborted || isNonRetryableHarnessError(firstErr)) {
+              throw firstErr;
+            }
+            logger.warn("Review shard failed; retrying once", {
+              shard: plan.shard.index,
+              totalShards: plan.shard.total,
+              model: leg.model ?? "(harness default)",
+              error:
+                firstErr instanceof Error ? firstErr.message : String(firstErr),
+            });
+            return { plan, res: await runShardOnce(plan) };
+          }
+        }),
+      );
+
+      const surviving: {
+        readonly plan: ShardPlan;
+        readonly res: ProduceOneResult;
+      }[] = [];
+      const failedShards: {
+        readonly index: number;
+        readonly error: unknown;
+      }[] = [];
+      settled.forEach((outcome, i) => {
+        const plan = shardPlans[i];
+        if (!plan) return;
+        if (outcome.status === "fulfilled") {
+          surviving.push(outcome.value);
+        } else {
+          failedShards.push({ index: plan.shard.index, error: outcome.reason });
+          logger.warn("Review shard failed after retry", {
+            shard: plan.shard.index,
+            totalShards: plan.shard.total,
+            model: leg.model ?? "(harness default)",
+            paths: plan.shard.paths.slice(0, 10),
+            error:
+              outcome.reason instanceof Error
+                ? outcome.reason.message
+                : String(outcome.reason),
+          });
+        }
+      });
+
+      if (surviving.length === 0) {
+        const firstErr = failedShards[0]?.error;
+        throw firstErr instanceof Error
+          ? firstErr
+          : new Error(
+              `all ${shardPlans.length} review shards failed: ${String(firstErr)}`,
+            );
+      }
+
+      const coveredPaths = new Set<string>();
+      for (const s of surviving) {
+        for (const p of s.plan.shard.paths) coveredPaths.add(p);
+      }
+      const dedupedInline = dedupeSingleVoterFindings(
+        surviving.flatMap((s) => s.res.inline),
+        enclosingSymbol,
+      );
+      const mergedDropped = dedupeNotes(surviving.map((s) => s.res.dropped));
+      const mergedConcerns = mergeEnsembleConcerns(
+        surviving.map((s) => s.res.review.concerns),
+      );
+      const mergedHighlights = mergeHighlights(
+        surviving.map((s) => s.res.review.highlights),
+      );
+      const mergedChecked = mergeHighlights(
+        surviving.map((s) => s.res.review.checked ?? []),
+      );
+      const mergedDiagram = surviving.find((s) => s.res.review.diagram)?.res
+        .review.diagram;
+      const mergedSummary = mergeLegShardSummaries(
+        surviving.map((s) => ({
+          shardIndex: s.plan.shard.index,
+          shardTotal: s.plan.shard.total,
+          summary: s.res.review.summary,
+          findingCount: s.res.inline.length,
+          concernCount: s.res.review.concerns.length,
+        })),
+      );
+      const resolvedModel =
+        surviving.find((s) => s.res.resolvedModel)?.res.resolvedModel ??
+        leg.model;
+      return {
+        inline: dedupedInline,
+        review: {
+          summary: mergedSummary,
+          findings: dedupedInline,
+          concerns: mergedConcerns,
+          highlights: mergedHighlights,
+          checked: mergedChecked,
+          ...(mergedDiagram ? { diagram: mergedDiagram } : {}),
+        },
+        dropped: mergedDropped,
+        resolvedModel,
+        ranFallback: surviving.some((s) => s.res.ranFallback),
+        truncated: surviving.some((s) => s.res.wrapUpHit && !s.res.diffInlined),
+        coveredPaths,
       };
     };
 
@@ -3773,6 +4165,8 @@ async function produceReviewCore(input: {
     // a degraded-run note so a lost leg never reads as silence.
     let failedLegs: string[] = [];
     let fallbackLegs: string[] = [];
+    let truncatedLegs: string[] = [];
+    const coveredByAnyLeg = new Set<string>();
     type SurvivingLeg = ResolvedLeg & {
       readonly model: string;
       readonly effectiveModel: string;
@@ -3794,7 +4188,7 @@ async function produceReviewCore(input: {
       // first configured leg that lived. A rejected leg degrades the ensemble
       // without taking down the survivors.
       const settled = await Promise.allSettled(
-        ensembleLegs.map((leg) => produceOne(leg, "ensemble")),
+        ensembleLegs.map((leg) => produceLeg(leg, "ensemble")),
       );
       const runs: {
         legIndex: number;
@@ -3803,6 +4197,8 @@ async function produceReviewCore(input: {
         review: ReviewOutput;
         dropped: Note[];
         ranFallback: boolean;
+        truncated: boolean;
+        coveredPaths: ReadonlySet<string>;
       }[] = [];
       const failedLegIndices: number[] = [];
       settled.forEach((result, i) => {
@@ -3814,6 +4210,7 @@ async function produceReviewCore(input: {
             effectiveModel: result.value.resolvedModel ?? leg.model,
           };
           survivingLegByConfig.set(leg, surviving);
+          for (const p of result.value.coveredPaths) coveredByAnyLeg.add(p);
           runs.push({
             legIndex: i,
             leg: surviving,
@@ -3821,6 +4218,8 @@ async function produceReviewCore(input: {
             review: result.value.review,
             dropped: result.value.dropped,
             ranFallback: result.value.ranFallback,
+            truncated: result.value.truncated,
+            coveredPaths: result.value.coveredPaths,
           });
           return;
         }
@@ -3879,6 +4278,11 @@ async function produceReviewCore(input: {
         .map(
           (r) => ensemblePanelVoterIds?.[r.legIndex] ?? r.leg.effectiveModel,
         );
+      truncatedLegs = runs
+        .filter((r) => r.truncated)
+        .map(
+          (r) => ensemblePanelVoterIds?.[r.legIndex] ?? r.leg.effectiveModel,
+        );
       counts.mode = !agentic
         ? "headless"
         : fallbackLegs.length === runs.length
@@ -3894,13 +4298,7 @@ async function produceReviewCore(input: {
         undefined,
         {
           panelModels: resolvedPanelMembers,
-          enclosingSymbol: hasCheckout
-            ? createEnclosingSymbolResolver(
-                req.workdir,
-                files,
-                req.runCache?.callSitesCache,
-              )
-            : undefined,
+          enclosingSymbol,
         },
       );
       inline = [...merged.confirmed];
@@ -3910,9 +4308,10 @@ async function produceReviewCore(input: {
         uncertain: uncertain.length,
         degradedLegs: failedLegs,
         fallbackLegs,
+        truncatedLegs,
       });
     } else {
-      const one = await produceOne({
+      const one = await produceLeg({
         model: req.model,
         harness: req.harness,
         harnessEnv: req.harnessEnv,
@@ -3920,7 +4319,11 @@ async function produceReviewCore(input: {
         maxTurns: req.maxTurns,
         cacheRetention: req.cacheRetention,
       });
+      for (const p of one.coveredPaths) coveredByAnyLeg.add(p);
       singleResolvedModel = one.resolvedModel ?? req.model;
+      if (one.truncated) {
+        truncatedLegs = [singleResolvedModel ?? req.harness.name];
+      }
       counts.mode = one.ranFallback
         ? "fallback"
         : agentic
@@ -3929,6 +4332,22 @@ async function produceReviewCore(input: {
       review = one.review;
       dropped = one.dropped;
       inline = one.inline;
+    }
+
+    const uncoveredPaths = [...focus].filter((p) => !coveredByAnyLeg.has(p));
+    const uncoveredSet = new Set(uncoveredPaths);
+    const effectiveRefreshPaths =
+      uncoveredSet.size > 0
+        ? new Set([...refreshPaths].filter((p) => !uncoveredSet.has(p)))
+        : refreshPaths;
+    if (uncoveredPaths.length > 0) {
+      logger.warn(
+        "Some focus files were not covered by any surviving shard; marking review degraded and preserving prior threads on uncovered files",
+        {
+          uncoveredCount: uncoveredPaths.length,
+          uncoveredPaths: uncoveredPaths.slice(0, 20),
+        },
+      );
     }
 
     // Complete any overlapped verifyCommand before dismissal and verification.
@@ -5334,6 +5753,11 @@ async function produceReviewCore(input: {
       salvagedFindings: counts.salvagedFindings,
       degradedLegs: combinedDegradedLegs,
       ...(fallbackLegs.length > 0 ? { fallbackLegs } : {}),
+      ...(isSharded ? { shardCount: reviewShards.length } : {}),
+      ...(uncoveredPaths.length > 0
+        ? { uncoveredFiles: uncoveredPaths.length }
+        : {}),
+      ...(truncatedLegs.length > 0 ? { truncatedLegs } : {}),
       durationMs,
       harness: req.harness.name,
       ...(resolvedSingleModel ? { model: resolvedSingleModel } : {}),
@@ -5383,7 +5807,7 @@ async function produceReviewCore(input: {
       diagnostics,
       headSha: pull.headSha,
       ...(priorSha ? { priorSha } : {}),
-      refreshPaths,
+      refreshPaths: effectiveRefreshPaths,
       headPaths: pull.headPaths,
       ...(pull.filesTruncated ? { headPathsTruncated: true } : {}),
       ...(input.preservePriorUnanchored

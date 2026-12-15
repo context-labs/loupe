@@ -15,6 +15,7 @@ import {
   buildJsonRepairSystemPrompt,
   buildJsonRepairUserPrompt,
   buildSystemPrompt,
+  buildTypeCheckFollowUpPrompt,
   buildUserPrompt,
   buildVerifyJsonRepairSystemPrompt,
   buildVerifyJsonRepairUserPrompt,
@@ -24,6 +25,7 @@ import {
   DELTA_DIFF_MAX_CHARS,
   exportCallSiteKey,
   fenceUntrusted,
+  willInlineAgenticDiff,
 } from "../src/prompt";
 
 const files: DiffFile[] = [
@@ -53,12 +55,97 @@ describe("buildUserPrompt", () => {
 
   it("agentic mode (diffPath) inlines small diffs up to inlineDiffMaxChars with a do-not-re-read note", () => {
     const p = buildUserPrompt({ ...base, diffPath: "/tmp/x/pr.diff" });
-    expect(DEFAULT_INLINE_DIFF_MAX_CHARS).toBe(30_000);
+    expect(DEFAULT_INLINE_DIFF_MAX_CHARS).toBe(60_000);
     expect(p).toContain("Changed files");
     expect(p).toContain("- src/a.ts (+1 −1)");
     expect(p).toContain("/tmp/x/pr.diff");
     expect(p).toContain("do NOT need to spend turns running `git diff`");
     expect(p).toContain("+added line");
+  });
+
+  it("inlines only focusPaths diff when full PR exceeds inlineDiffMaxChars on delta runs", () => {
+    const bigFiles: DiffFile[] = [
+      { path: "src/focus.ts", patch: "@@ -1,1 +1,2 @@\n+const ok = true;" },
+      {
+        path: "src/huge.ts",
+        patch: `@@ -1,1 +1,2 @@\n+${"z".repeat(4_000)}`,
+      },
+    ];
+    const check = willInlineAgenticDiff({
+      files: bigFiles,
+      diffPath: "/tmp/x/pr.diff",
+      focusPaths: ["src/focus.ts"],
+      inlineDiffMaxChars: 500,
+    });
+    expect(check.inlined).toBe(true);
+    const p = buildUserPrompt({
+      title: "delta",
+      description: "",
+      files: bigFiles,
+      diffPath: "/tmp/x/pr.diff",
+      focusPaths: ["src/focus.ts"],
+      inlineDiffMaxChars: 500,
+    });
+    expect(p).toContain("+const ok = true;");
+    expect(p).not.toContain("z".repeat(4_000));
+    expect(p).toContain("unified diff for the reassessed focus files");
+
+    const tc = buildTypeCheckFollowUpPrompt({
+      title: "delta",
+      description: "",
+      files: bigFiles,
+      typeCheckReport: "src/focus.ts(2,1): error TS2322",
+      existingFindings: [],
+      existingConcerns: [],
+      diffPath: "/tmp/x/pr.diff",
+      focusPaths: ["src/focus.ts"],
+      inlineDiffMaxChars: 500,
+    });
+    expect(tc).toContain("+const ok = true;");
+    expect(tc).not.toContain("z".repeat(4_000));
+  });
+
+  it("places shared PR tree before shard block for prompt-cache prefix reuse and suppresses largePrNote", () => {
+    const manyFiles: DiffFile[] = Array.from({ length: 45 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      patch: `@@ -1,1 +1,2 @@\n+export const v${i} = ${i};`,
+    }));
+    const p = buildUserPrompt({
+      title: "large feature",
+      description: "desc",
+      files: manyFiles,
+      diffPath: "/tmp/x/pr.diff",
+      focusPaths: ["src/f0.ts", "src/f1.ts"],
+      inlineDiffMaxChars: 100,
+      shard: {
+        index: 1,
+        total: 4,
+        otherChangedExports: "- `v2` (src/f2.ts)",
+      },
+    });
+    expect(p.indexOf("Changed files (full PR context):")).toBeGreaterThan(-1);
+    expect(p.indexOf("Review shard 1/4")).toBeGreaterThan(
+      p.indexOf("Changed files (full PR context):"),
+    );
+    expect(p).toContain("Changed exports in other shards of this PR");
+    expect(p).toContain("- `v2` (src/f2.ts)");
+    expect(p).not.toContain("triage by risk first");
+  });
+
+  it("suppresses largePrNote when full diff is inlined", () => {
+    const manySmallFiles: DiffFile[] = Array.from({ length: 42 }, (_, i) => ({
+      path: `src/s${i}.ts`,
+      patch: `@@ -1,1 +1,2 @@\n+export const x${i} = 1;`,
+    }));
+    const p = buildUserPrompt({
+      title: "many tiny files",
+      description: "",
+      files: manySmallFiles,
+      diffPath: "/tmp/x/pr.diff",
+      inlineDiffMaxChars: 60_000,
+    });
+    expect(p).toContain("+export const x0 = 1;");
+    expect(p).not.toContain("triage by risk first");
   });
 
   it("agentic mode (diffPath) falls back to tree + pointer when diff exceeds inlineDiffMaxChars or threshold is 0", () => {

@@ -23,6 +23,7 @@ import {
   type ReviewRequest,
   type ReviewResult,
   type ReviewRunCache,
+  type ShardingConfig,
 } from "@loupe/core";
 import {
   resolveCredentials,
@@ -86,6 +87,8 @@ export type RunInput = {
   readonly maxTurns?: number;
   readonly verifyCommand?: string;
   readonly verifyCommandGlobs?: readonly string[];
+  readonly inlineDiffMaxChars?: number;
+  readonly sharding?: ShardingConfig;
   readonly maxComments?: number;
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
@@ -296,6 +299,8 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     maxTurns: input.maxTurns,
     verifyCommand: input.verifyCommand,
     verifyCommandGlobs: input.verifyCommandGlobs,
+    inlineDiffMaxChars: input.inlineDiffMaxChars,
+    sharding: input.sharding,
     maxComments: input.maxComments,
     priorComments: input.priorComments,
     procedure: input.procedure,
@@ -397,6 +402,10 @@ export function formatResult(result: ReviewResult): string {
         }${
           d.fallbackLegs && d.fallbackLegs.length > 0
             ? `, fallbackLegs=${d.fallbackLegs.join("|")}`
+            : ""
+        }${
+          d.uncoveredFiles && d.uncoveredFiles > 0
+            ? `, uncoveredFiles=${d.uncoveredFiles}`
             : ""
         })`
       : "")
