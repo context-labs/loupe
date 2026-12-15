@@ -274,12 +274,14 @@ Two scopes:
   row when any ensemble leg failed and was dropped or a verifier failed (`degradedLegs`, with failed verifiers prefixed as `verify:<model>` or `verify:<harness>`) or when a leg fell back
   to diff-only (`fallbackLegs`), preserving `@harness`/`@reasoning` voter
   qualifiers on repeated-model panels, optional `Shards` (when a large PR was
-  automatically split into multiple shards), `Coverage` (when `uncoveredFiles`
-  is non-zero, which marks the run degraded and excludes uncovered paths from
-  prior-thread cleanup and baseline advancement), `Turn-capped` (when
-  `truncatedLegs` is non-empty after a non-inlined leg hit its turn-limit
-  wrap-up; observability-only and never degrades the run), and a conditional
-  `Runtime` row (duration plus token/cache usage when reported). In combined
+  automatically split into multiple shards, appending uncovered-file counts when
+  any focus file has zero surviving coverage, which marks the run degraded and
+  excludes uncovered paths from prior-thread cleanup and baseline advancement),
+  optional `Coverage` (non-sharded defensive case when `uncoveredFiles > 0`),
+  `Turn-capped` (when `truncatedLegs` is non-empty after a non-inlined leg hit
+  its turn-limit wrap-up; observability-only and never degrades the run), and a
+  conditional `Runtime` row (duration plus token/cache usage when reported). In
+  combined
   summaries, passed (clean) reviewers group into one shared collapsed `<details>`
   drawer that renders each reviewer's `Checked` notes and compact metadata line
   (`Model: ...`, `Mode: ...`, `Verification: ...`, `Scope: ...`, optional
