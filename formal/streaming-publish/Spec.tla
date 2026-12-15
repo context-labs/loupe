@@ -174,12 +174,13 @@ EnterPublishAndDedupe(r) ==
 
 NextSummaryAfterStep(nextState) ==
   LET anyPending == \E x \in Reviewers : nextState[x] \in {"producing", "produced", "upgrading", "ready_to_publish"}
+      queued == \E x \in Reviewers : nextState[x] = "produced"
       anyRealDone == \E x \in Reviewers : nextState[x] \in {"posted", "failed"}
       allSkipped == \A x \in Reviewers : nextState[x] = "skipped"
   IN IF ~prOpen
      THEN summaryState
      ELSE IF GuardProgressiveSummary
-          THEN IF anyRealDone
+          THEN IF anyRealDone /\ ~queued
                THEN (IF anyPending THEN "progressive_running" ELSE "fresh")
                ELSE summaryState
           ELSE IF anyPending

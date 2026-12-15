@@ -44,7 +44,8 @@ the same shared finding `F` and race to publish while external PR mutations
 | `UpgradeSucceed` | `updateReviewComment` succeeds, updating `dedupState.entries` and syncing the combined summary slot |
 | `UpgradeFail` | `updateReviewComment` fails; finding stays in `inline` so blocker escalation posts and requests changes |
 | `PublishSkipped` | `checkPublishable` returning `{ publishable: false }` |
-| `PublishSucceed` | `publishReviewPullRequest` resolving, then updating `dedupState.entries` and progressive `upsertCombinedSummary` |
+| `PublishSucceed` | `publishReviewPullRequest` resolving, then updating `dedupState.entries` |
+| `NextSummaryAfterStep` | Defer progressive updates while a produced reviewer is queued. Include all completed outcomes when the queue drains. |
 | `PublishFail` | `publishReviewPullRequest` rejecting without adding unposted findings to `dedupState.entries` (retaining only comments already accepted by GitHub and emitted via `onPublishMeta` before the failure) |
 | `FinalSummary` | Post-`Promise.all` final `upsertCombinedSummary` replacing any pending rows |
 

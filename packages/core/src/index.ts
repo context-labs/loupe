@@ -177,6 +177,7 @@ type RawTypeCheck =
   | { readonly status: "skipped" }
   | {
       readonly status: "ran";
+      readonly durationMs: number;
       readonly exit: number | null;
       readonly lines: readonly string[];
     };
@@ -215,6 +216,7 @@ function execTypeCheckRaw(
   }
   return new Promise((resolve) => {
     const detached = process.platform !== "win32";
+    const started = Date.now();
     const child = spawn(cmd, {
       cwd,
       env: verifyCommandEnv(),
@@ -286,6 +288,7 @@ function execTypeCheckRaw(
       }
       finish({
         status: "ran",
+        durationMs: Date.now() - started,
         exit: code,
         lines: out.split("\n"),
       });
@@ -482,6 +485,7 @@ export async function runTypeCheck(
   );
   logger.info("Type-check context attached", {
     cmd,
+    durationMs: raw.durationMs,
     exit: raw.exit,
     diagnostics: relevantCount,
   });
@@ -1061,6 +1065,7 @@ export type ReviewRunCache = {
   readonly typeChecks?: Map<string, Promise<RawTypeCheck>>;
   readonly synthesizedPatches?: Map<string, Promise<string | undefined>>;
   readonly deltas: Map<string, Promise<Set<string>>>;
+  readonly deltaDiffs?: Map<string, Promise<string | undefined>>;
   readonly hotspots: Map<string, Promise<string>>;
   readonly hotspotsData?: Map<string, Promise<readonly FileHotspot[]>>;
   /**
@@ -1098,6 +1103,7 @@ export function createReviewRunCache(): ReviewRunCache {
     typeChecks: new Map(),
     synthesizedPatches: new Map(),
     deltas: new Map(),
+    deltaDiffs: new Map(),
     hotspots: new Map(),
     hotspotsData: new Map(),
     piScanCache,
@@ -3181,7 +3187,42 @@ async function produceReviewCore(input: {
           .catch(() => ""),
       );
     })();
+    const focusPaths =
+      deltaSubset || incremental === "delta" ? [...focus] : undefined;
+    // The incremental patch depends only on the revisions and the exact focus
+    // set. Fetch it alongside call sites, hotspots and formal checks.
+    let deltaDiffPromise: Promise<string | undefined> | undefined;
+    if (
+      incremental === "delta" &&
+      hasCheckout &&
+      priorSha &&
+      focusPaths?.length
+    ) {
+      const key = JSON.stringify([
+        req.workdir,
+        priorSha,
+        pull.headSha,
+        focusPaths,
+      ]);
+      const cache = req.runCache?.deltaDiffs;
+      deltaDiffPromise = getOrCachePromise(cache, key, async () => {
+        const patch = await computeIncrementalDeltaDiff(
+          req.workdir,
+          priorSha,
+          pull.headSha,
+          focusPaths,
+          {
+            token: gitToken,
+            pullNumber,
+          },
+        );
+        // A transient git failure resolves undefined. Let later reviewers retry.
+        if (!patch && cache?.get(key) === deltaDiffPromise) cache?.delete(key);
+        return patch;
+      });
+    }
     const [
+      deltaDiff,
       callSites,
       callSiteData,
       formalSpecHits,
@@ -3190,6 +3231,7 @@ async function produceReviewCore(input: {
       hotspotsText,
       rawHotspots,
     ] = await Promise.all([
+      deltaDiffPromise,
       callSitesPromise,
       callSiteDataPromise,
       formalSpecsPromise,
@@ -3240,27 +3282,6 @@ async function produceReviewCore(input: {
               changedPaths,
             )
           : "";
-    const focusPaths =
-      files.length < scopedFiles.length || incremental === "delta"
-        ? [...focus]
-        : undefined;
-    const deltaDiff =
-      incremental === "delta" &&
-      hasCheckout &&
-      priorSha &&
-      focusPaths &&
-      focusPaths.length > 0
-        ? await computeIncrementalDeltaDiff(
-            req.workdir,
-            priorSha,
-            pull.headSha,
-            focusPaths,
-            {
-              ...(gitToken ? { token: gitToken } : {}),
-              ...(pullNumber !== undefined ? { pullNumber } : {}),
-            },
-          )
-        : undefined;
     const commonPrompt = {
       title: pull.title,
       description: pull.description,
@@ -3402,6 +3423,7 @@ async function produceReviewCore(input: {
           : baseLegCacheKey;
       const effectiveMaxTurns = runOpts?.maxTurnsOverride ?? leg.maxTurns;
       logger.info("Running harness", {
+        reviewer: req.reviewerName ?? "default",
         harness: leg.harness.name,
         model: model ?? "(harness default)",
         agentic,
@@ -5807,8 +5829,10 @@ type VerifyShardOutcome = {
 export function buildVerifyShards(
   findings: readonly Finding[],
   concerns: readonly Concern[],
+  separateSmallFiles = false,
 ): VerifyShard[] {
-  if (findings.length < VERIFY_SHARD_MIN_FINDINGS) {
+  const small = findings.length < VERIFY_SHARD_MIN_FINDINGS;
+  if (small && (!separateSmallFiles || findings.length < 2)) {
     return [
       {
         shardIdx: 0,
@@ -5848,9 +5872,9 @@ export function buildVerifyShards(
     Array<{ readonly globalIdx: number; readonly finding: Finding }>
   > = [];
   for (const chunk of chunks) {
-    const target = bins.find(
-      (bin) => bin.length + chunk.length <= VERIFY_SHARD_MAX_SIZE,
-    );
+    const target =
+      !small &&
+      bins.find((bin) => bin.length + chunk.length <= VERIFY_SHARD_MAX_SIZE);
     if (target) {
       target.push(...chunk);
     } else {
@@ -5895,8 +5919,8 @@ async function mapWithConcurrency<T, R>(
 
 /** Ask the harness to judge each finding real or not (and optionally calibrate
  * inflated severities down); drop the ones it rejects. Agentic whenever a real
- * checkout exists; one-shot from the diff otherwise. When there are 4+
- * findings, groups findings by file path into bounded-parallel shards that
+ * checkout exists; one-shot from the diff otherwise. Agentic minority batches
+ * and batches of 4+ findings use bounded parallel file groups that
  * share `baseVerifyCacheKey` on stateless `whip` (`-no-session -cache-key`)
  * for KV-cache reuse while keeping distinct `:verify:<idx>` keys on stateful
  * harnesses like `pi` and distinct per-shard telemetry phases. Fail-open: a
@@ -5995,16 +6019,23 @@ async function verifyInline(
     opts.cacheRetention ?? req.cacheRetention,
   );
   const confirmedPaths = new Set(opts.confirmedFindings?.map((f) => f.path));
+  // Small minority batches used to share one inspection budget across
+  // unrelated files. Keep the complete prompt for duplicate checks, but
+  // give each file its own bounded inspection and verdict assignment.
+  const separateSmallFiles =
+    verifyAgentic && opts.confirmedFindings !== undefined;
+  const shards = buildVerifyShards(findings, concerns, separateSmallFiles);
+  const sharded = shards.length > 1;
+  const shareCandidates =
+    sharded && findings.length < VERIFY_SHARD_MIN_FINDINGS;
   const systemPrompt = buildVerifySystemPrompt({
     agentic: verifyAgentic,
+    shareCandidates,
     shell: hasShell,
     everystateAvailable: verifyEverystateAvailable,
     conventions: opts.conventions,
     allowDuplicateReferences: findings.some((f) => confirmedPaths.has(f.path)),
   });
-
-  const shards = buildVerifyShards(findings, concerns);
-  const sharded = shards.length > 1;
 
   const keepAllInShard = (
     shard: VerifyShard,
@@ -6046,6 +6077,7 @@ async function verifyInline(
       (j) => findings.length + j,
     );
     const expectedGlobalIds = [...shard.findingIndices, ...concernGlobalIds];
+    const promptFindings = shareCandidates ? findings : shard.findings;
     // Only stateless `whip` (`-no-session -cache-key`) safely shares
     // `baseVerifyCacheKey` across concurrent shards so providers reuse the
     // identical system + PR prefix KV cache. Stateful harnesses like `pi`
@@ -6089,7 +6121,7 @@ async function verifyInline(
           () =>
             verifyHarness.review({
               systemPrompt,
-              userPrompt: buildVerifyUserPrompt(shard.findings, files, {
+              userPrompt: buildVerifyUserPrompt(promptFindings, files, {
                 cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
                 title: opts.title,
                 description: opts.description,
@@ -6107,7 +6139,12 @@ async function verifyInline(
                 changedExports: opts.changedExports,
                 concerns: shard.concerns,
                 confirmedFindings: opts.confirmedFindings,
-                findingIndices: shard.findingIndices,
+                findingIndices: shareCandidates
+                  ? undefined
+                  : shard.findingIndices,
+                assignedIndices: shareCandidates
+                  ? expectedGlobalIds
+                  : undefined,
                 concernIndices: concernGlobalIds,
               }),
               model: verifyModel,
