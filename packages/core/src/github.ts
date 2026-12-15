@@ -3738,6 +3738,12 @@ export type ReviewDiagnostics = {
    * in their configured mode.
    */
   readonly fallbackLegs?: readonly string[];
+  /** Number of primary review shards executed when automatic file sharding split a large PR. */
+  readonly shardCount?: number;
+  /** Focus files covered by zero surviving primary legs (triggers degraded state and protects prior threads). */
+  readonly uncoveredFiles?: number;
+  /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (observability only). */
+  readonly truncatedLegs?: readonly string[];
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
   readonly durationMs?: number;
   /** Primary model id for single-model reviews. */
@@ -3821,7 +3827,8 @@ export function isDegraded(d: ReviewDiagnostics): boolean {
     d.malformedDropped.findings + d.malformedDropped.concerns > 0 ||
     d.salvagedFindings > 0 ||
     d.degradedLegs.length > 0 ||
-    (d.fallbackLegs?.length ?? 0) > 0
+    (d.fallbackLegs?.length ?? 0) > 0 ||
+    (d.uncoveredFiles ?? 0) > 0
   );
 }
 
@@ -3892,7 +3899,7 @@ function formatDiagnosticsModelSummary(
   return primary;
 }
 
-function renderDiagnostics(
+export function renderDiagnostics(
   d: ReviewDiagnostics,
   checked: readonly string[] = [],
 ): string {
@@ -3938,6 +3945,23 @@ function renderDiagnostics(
   if (ensembleDegradedParts.length > 0) {
     rows.push(
       `- **Ensemble:** ⚠️ degraded (${ensembleDegradedParts.join("; ")})`,
+    );
+  }
+  if ((d.shardCount ?? 0) > 1) {
+    rows.push(
+      `- **Shards:** ${d.shardCount}${
+        (d.uncoveredFiles ?? 0) > 0
+          ? ` (⚠️ ${d.uncoveredFiles} uncovered file(s))`
+          : ""
+      }`,
+    );
+  } else if ((d.uncoveredFiles ?? 0) > 0) {
+    rows.push(`- **Coverage:** ⚠️ ${d.uncoveredFiles} uncovered file(s)`);
+  }
+  if (d.truncatedLegs && d.truncatedLegs.length > 0) {
+    const cleanTruncated = formatEnsembleLegIds(d.truncatedLegs);
+    rows.push(
+      `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up)`,
     );
   }
   const metrics = formatRunMetrics(d);

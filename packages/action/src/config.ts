@@ -9,6 +9,7 @@ import {
   type Profile,
   type PromptCacheRetention,
   type ReasoningEffort,
+  type ShardingConfig,
 } from "@loupe/core";
 import {
   dotenvProvider,
@@ -184,6 +185,8 @@ export type ExplicitConfigInputs = {
   readonly ensembleModels?: readonly EnsembleLegSpec[];
   readonly maxTurns?: number;
   readonly maxComments?: number;
+  readonly inlineDiffMaxChars?: number;
+  readonly sharding?: ShardingConfig;
   readonly priorComments?: PriorComments;
   readonly promptCache?: boolean;
   readonly cacheRetention?: PromptCacheRetention;
@@ -225,6 +228,8 @@ export type Config = {
   /** Optional glob list gating which reviewers await `verifyCommand`. */
   readonly verifyCommandGlobs?: readonly string[];
   readonly maxComments?: number;
+  readonly inlineDiffMaxChars?: number;
+  readonly sharding?: ShardingConfig;
   /** Explicit input/file value only; core defaults to "resolve". */
   readonly priorComments?: PriorComments;
   /** File value only; core defaults to true. */
@@ -432,6 +437,8 @@ export function loadConfig(
           .filter(Boolean)
       : undefined,
     maxComments: explicitMaxComments ?? file.maxComments,
+    inlineDiffMaxChars: file.inlineDiffMaxChars,
+    sharding: file.sharding,
     priorComments: explicitPriorComments ?? file.priorComments,
     procedure: file.procedure,
     crossReviewerDedup:

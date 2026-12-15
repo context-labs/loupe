@@ -1620,6 +1620,8 @@ async function runReviewsInner(
         ? undefined
         : config.verifyCommand,
     verifyCommandGlobs: config.verifyCommandGlobs,
+    inlineDiffMaxChars: config.inlineDiffMaxChars,
+    sharding: config.sharding,
     maxComments: config.maxComments,
     full,
     signal,
@@ -1767,6 +1769,8 @@ async function runReviewsInner(
           timezone: config.timezone,
           maxTurns: exp?.maxTurns ?? r.maxTurns ?? config.maxTurns,
           maxComments: exp?.maxComments ?? r.maxComments ?? config.maxComments,
+          inlineDiffMaxChars: r.inlineDiffMaxChars ?? config.inlineDiffMaxChars,
+          sharding: r.sharding ?? config.sharding,
           priorComments:
             exp?.priorComments ?? r.priorComments ?? config.priorComments,
           procedure: r.procedure ?? config.procedure,

@@ -10,6 +10,7 @@ import {
   type Profile,
   type PromptCacheRetention,
   type ReasoningEffort,
+  type ShardingConfig,
 } from "@loupe/core";
 import type { Logger } from "@loupe/logger";
 import { z } from "zod";
@@ -38,6 +39,17 @@ export type ReviewerHarness = HarnessName;
 
 const reviewerHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
 const cacheRetentionSchema = z.enum(["none", "short", "long"]);
+const shardingSchema = z.union([
+  z.literal(false),
+  z
+    .object({
+      maxFiles: z.number().int().positive().optional(),
+      maxDiffChars: z.number().int().positive().optional(),
+      maxShards: z.number().int().positive().optional(),
+      concurrency: z.number().int().positive().optional(),
+    })
+    .strict(),
+]);
 
 const ensembleLegObjectSchema = z
   .object({
@@ -120,6 +132,10 @@ const reviewerSchema = z
     maxTurns: z.number().int().positive().optional(),
     /** Max inline comments for this reviewer; extras go to the summary (default 10). */
     maxComments: z.number().int().positive().optional(),
+    /** Max unified diff chars to inline in agentic prompts (default 60,000; 0 disables inlining). */
+    inlineDiffMaxChars: z.number().int().nonnegative().optional(),
+    /** Automatic review sharding for large PRs (`false` disables, object overrides thresholds). */
+    sharding: shardingSchema.optional(),
     /** What to do with this reviewer's prior inline comments on a re-review. */
     priorComments: z.enum(["resolve", "delete", "keep"]).optional(),
     /** false = drop the always-on review procedure from this reviewer's prompt. */
@@ -555,6 +571,8 @@ const configSchema = z
     dir: z.union([z.string(), z.array(z.string())]).optional(),
     maxTurns: z.number().int().positive().optional(),
     maxComments: z.number().int().positive().optional(),
+    inlineDiffMaxChars: z.number().int().nonnegative().optional(),
+    sharding: shardingSchema.optional(),
     priorComments: z.enum(["resolve", "delete", "keep"]).optional(),
     procedure: z.boolean().optional(),
     /** false = let the same finding post from multiple reviewers (no dedup). */
@@ -621,6 +639,8 @@ export type LoupeSettings = {
   readonly dirs?: readonly string[];
   readonly maxTurns?: number;
   readonly maxComments?: number;
+  readonly inlineDiffMaxChars?: number;
+  readonly sharding?: ShardingConfig;
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly crossReviewerDedup?: boolean;
@@ -674,6 +694,8 @@ export function loadSettings(
     dirs: asDirs(c.dir),
     maxTurns: c.maxTurns,
     maxComments: c.maxComments,
+    inlineDiffMaxChars: c.inlineDiffMaxChars,
+    sharding: c.sharding,
     priorComments: c.priorComments,
     procedure: c.procedure,
     crossReviewerDedup: c.crossReviewerDedup,
@@ -718,6 +740,8 @@ export type Reviewer = {
   readonly skills?: readonly string[];
   readonly maxTurns?: number;
   readonly maxComments?: number;
+  readonly inlineDiffMaxChars?: number;
+  readonly sharding?: ShardingConfig;
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
@@ -847,6 +871,8 @@ export function loadReviewers(
       skills: [...new Set([...topSkills, ...(r.skills ?? [])])],
       maxTurns: r.maxTurns,
       maxComments: r.maxComments,
+      inlineDiffMaxChars: r.inlineDiffMaxChars,
+      sharding: r.sharding,
       priorComments: r.priorComments,
       procedure: r.procedure,
       promptCache: r.promptCache,

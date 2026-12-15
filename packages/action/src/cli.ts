@@ -486,6 +486,8 @@ export function resolveCliReviewerOptions({
     skills: mergedSkills.length > 0 ? mergedSkills : undefined,
     maxTurns: cli.maxTurns ?? r.maxTurns ?? base.maxTurns,
     maxComments: cli.maxComments ?? r.maxComments ?? base.maxComments,
+    inlineDiffMaxChars: r.inlineDiffMaxChars ?? settings.inlineDiffMaxChars,
+    sharding: r.sharding ?? settings.sharding,
     priorComments: cli.priorComments
       ? parsePriorComments(cli.priorComments)
       : (r.priorComments ?? base.priorComments),
@@ -941,6 +943,9 @@ export function buildLocalReviewerSpecs(params: {
           timezone: params.settings.timezone ?? "UTC",
           maxTurns: r.maxTurns ?? params.settings.maxTurns,
           maxComments: r.maxComments ?? params.settings.maxComments,
+          inlineDiffMaxChars:
+            r.inlineDiffMaxChars ?? params.settings.inlineDiffMaxChars,
+          sharding: r.sharding ?? params.settings.sharding,
           procedure: r.procedure ?? params.settings.procedure,
           promptCache: r.promptCache ?? params.settings.promptCache,
           cacheRetention:
@@ -1407,6 +1412,8 @@ program
                   precedentsText: settings.precedentsText,
                   hotspots: settings.hotspots,
                   incidentMemoryText: settings.incidentMemoryText,
+                  inlineDiffMaxChars: settings.inlineDiffMaxChars,
+                  sharding: settings.sharding,
                   ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
                 }),
@@ -1797,6 +1804,8 @@ program
                 precedentsText: settings.precedentsText,
                 hotspots: settings.hotspots,
                 incidentMemoryText: settings.incidentMemoryText,
+                inlineDiffMaxChars: settings.inlineDiffMaxChars,
+                sharding: settings.sharding,
                 promptCache: settings.promptCache,
                 cacheRetention,
                 runCache,

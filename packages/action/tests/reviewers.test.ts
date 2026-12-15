@@ -1461,3 +1461,48 @@ describe("heterogeneous ensemble v2 schema and verifyHarness", () => {
     }
   });
 });
+
+describe("sharding and inlineDiffMaxChars config", () => {
+  it("parses top-level and per-reviewer sharding and inlineDiffMaxChars", () => {
+    const p = config({
+      inlineDiffMaxChars: 80_000,
+      sharding: {
+        maxFiles: 10,
+        maxDiffChars: 40_000,
+        maxShards: 4,
+        concurrency: 2,
+      },
+      reviewers: [
+        { name: "code", prompt: "x" },
+        { name: "docs", prompt: "y", sharding: false, inlineDiffMaxChars: 0 },
+      ],
+    });
+    const settings = loadSettings(p);
+    expect(settings.inlineDiffMaxChars).toBe(80_000);
+    expect(settings.sharding).toEqual({
+      maxFiles: 10,
+      maxDiffChars: 40_000,
+      maxShards: 4,
+      concurrency: 2,
+    });
+    const [code, docs] = loadReviewers(p);
+    expect(code!.sharding).toBeUndefined();
+    expect(code!.inlineDiffMaxChars).toBeUndefined();
+    expect(docs!.sharding).toBe(false);
+    expect(docs!.inlineDiffMaxChars).toBe(0);
+  });
+
+  it("rejects invalid sharding keys or negative inlineDiffMaxChars", () => {
+    const badKey = config({
+      sharding: { maxFiles: 10, extra: true },
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(() => loadSettings(badKey)).toThrow();
+
+    const negativeInline = config({
+      inlineDiffMaxChars: -1,
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(() => loadSettings(negativeInline)).toThrow();
+  });
+});

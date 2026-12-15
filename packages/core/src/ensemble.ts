@@ -1720,3 +1720,45 @@ export function selectEnsembleSummary(
     ? (candidates[bestIdx]?.summary ?? first.summary)
     : first.summary;
 }
+
+/**
+ * Deduplicate findings emitted across multiple file shards of the SAME ensemble
+ * leg so that leg contributes at most one vote per distinct issue when passed
+ * to {@link mergeEnsemble}. Uses the same agreement and strength rules as
+ * cross-model clustering while preserving original leg model attribution.
+ */
+export function dedupeSingleVoterFindings(
+  findings: readonly Finding[],
+  enclosingSymbol?: MergeEnsembleOptions["enclosingSymbol"],
+): Finding[] {
+  if (findings.length <= 1) return [...findings];
+  const sorted = [...findings].sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line,
+  );
+  const maxProximity = enclosingSymbol
+    ? ENSEMBLE_SYMBOL_PROXIMITY
+    : ENSEMBLE_EXTENDED_PROXIMITY;
+  const clusters: { anchor: Finding; rep: Finding }[] = [];
+  for (const finding of sorted) {
+    let target: { anchor: Finding; rep: Finding } | undefined;
+    for (let i = clusters.length - 1; i >= 0; i--) {
+      const c = clusters[i];
+      if (!c) break;
+      if (c.anchor.path !== finding.path) break;
+      const lineDelta = finding.line - c.anchor.line;
+      if (lineDelta > maxProximity) break;
+      if (findingsAgree(c.anchor, finding, undefined, enclosingSymbol)) {
+        target = c;
+        break;
+      }
+    }
+    if (target) {
+      if (isStronger(finding, target.rep)) {
+        target.rep = finding;
+      }
+    } else {
+      clusters.push({ anchor: finding, rep: finding });
+    }
+  }
+  return clusters.map((c) => c.rep);
+}

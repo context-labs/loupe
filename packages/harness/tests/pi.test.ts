@@ -2245,10 +2245,12 @@ describe("Pi Harness v2", () => {
       };
 
       const harness = piHarness({ streamFn });
+      const traceEvents: HarnessTraceEvent[] = [];
       const text = await harness.review(
         makeHarnessContext(workdir, {
           agentic: true,
           maxTurns: 3,
+          trace: (event) => traceEvents.push(event),
         }),
       );
 
@@ -2258,6 +2260,8 @@ describe("Pi Harness v2", () => {
       expect(observedToolsRemoved).toEqual([0, 0, 0]);
       expect(observedToolsAdded[0]).toBeGreaterThan(0);
       expect(observedToolsAdded[2]).toBe(observedToolsAdded[0]);
+      const doneEvent = traceEvents.find((e) => e.type === "done");
+      expect(doneEvent).toMatchObject({ type: "done", wrapUpHit: true });
     });
 
     it("throws HarnessError if the reserved wrap-up turn produces empty text", async () => {
