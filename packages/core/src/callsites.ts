@@ -2282,6 +2282,12 @@ function checkoutFile(
   }
 }
 
+const UNICODE_ESCAPE_RE = /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})/;
+
+function hasUnicodeIdentifierEscape(source: string): boolean {
+  return source.includes("\\u") && UNICODE_ESCAPE_RE.test(source);
+}
+
 function fileEntryByAbsPath(
   cache: Map<string, CachedFile>,
   absPath: string,
@@ -2295,7 +2301,7 @@ function fileEntryByAbsPath(
       if (
         candidate &&
         !truncated &&
-        !source.includes("\\") &&
+        !hasUnicodeIdentifierEscape(source) &&
         !candidate.test(source)
       ) {
         // This miss is specific to this search. Never cache it for other symbols.

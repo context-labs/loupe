@@ -266,7 +266,12 @@ describe("findCallSites", () => {
     const cwd = mkdtempSync(join(tmpdir(), "loupe-callsite-filter-"));
     const cache = createCallSitesCache();
     const unrelated = join(cwd, "unrelated.ts");
+    const backslash = join(cwd, "backslash.ts");
     writeFileSync(unrelated, "rebuild(); buildPlan();");
+    writeFileSync(
+      backslash,
+      'const msg = "line1\\nline2\\\\path"; rebuild(); buildPlan();',
+    );
     writeFileSync(join(cwd, "escaped.ts"), "rebuild(); b\\u0075ild();");
     writeFileSync(join(cwd, "member.ts"), "client?.build();");
     const hits = await findCallSites(
@@ -283,6 +288,7 @@ describe("findCallSites", () => {
     ]);
     expect(hits.get("Client.build")?.map((s) => s.path)).toEqual(["member.ts"]);
     expect(cache.parsedFiles.has(unrelated)).toBe(false);
+    expect(cache.parsedFiles.has(backslash)).toBe(false);
     const later = await findCallSites(
       cwd,
       ["rebuild"],
@@ -292,6 +298,7 @@ describe("findCallSites", () => {
       cache,
     );
     expect(later.get("rebuild")?.map((s) => s.path)).toEqual([
+      "backslash.ts",
       "escaped.ts",
       "unrelated.ts",
     ]);
