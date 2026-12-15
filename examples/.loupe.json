@@ -9,6 +9,13 @@
   "precedentsFile": "precedents.md",
   "streamingPublication": true,
   "cacheRetention": "short",
+  "inlineDiffMaxChars": 60000,
+  "sharding": {
+    "maxFiles": 12,
+    "maxDiffChars": 45000,
+    "maxShards": 6,
+    "concurrency": 3
+  },
   "whip": {
     "provider": {
       "name": "inference-net",
@@ -91,6 +98,7 @@
       ],
       "skipTitlePatterns": ["^Promote development to main"],
       "reasoning": "high",
+      "sharding": false,
       "verifyCommand": false
     },
     {

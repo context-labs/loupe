@@ -124,6 +124,7 @@ import {
 } from "./prompt";
 import {
   createConcurrencyLimiter,
+  filterDiffSectionsForPaths,
   formatOtherShardExports,
   mergeLegShardSummaries,
   partitionFilesIntoShards,
@@ -1008,33 +1009,6 @@ export async function synthesizeMissingPatches(
     });
   }
   return synthesized > 0 ? out : files;
-}
-
-function filterDiffSectionsForPaths(
-  rawDiff: string,
-  paths: ReadonlySet<string>,
-): string | undefined {
-  if (!rawDiff || paths.size === 0) return undefined;
-  const sections = rawDiff.split(/(?=^diff --git )/m).filter(Boolean);
-  const kept: string[] = [];
-  for (const section of sections) {
-    let matched = false;
-    for (const p of paths) {
-      if (
-        section.includes(`\n+++ b/${p}\n`) ||
-        section.includes(`\n+++ "b/${p}"\n`) ||
-        section.includes(`\n--- a/${p}\n`) ||
-        section.includes(`\n--- "a/${p}"\n`) ||
-        section.includes(`\nrename to ${p}\n`)
-      ) {
-        matched = true;
-        break;
-      }
-    }
-    if (matched) kept.push(section);
-  }
-  const joined = kept.join("").trim();
-  return joined ? joined : undefined;
 }
 
 async function computeIncrementalDeltaDiff(

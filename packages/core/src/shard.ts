@@ -597,3 +597,192 @@ export function mergeLegShardSummaries(
   }
   return bullets.length > 0 ? `${headline}\n\n${bullets.join("\n")}` : headline;
 }
+
+const C_ESCAPES: Readonly<Record<string, number>> = {
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+  '"': 0x22,
+  "\\": 0x5c,
+};
+
+/**
+ * Decode a single Git diff path token (either bare or C-quoted with octal UTF-8
+ * byte escapes). Strips trailing tab padding added by Git for unquoted paths
+ * containing spaces.
+ */
+export function unescapeGitDiffPath(rawToken: string): string {
+  const token = rawToken.replace(/\r$/, "");
+  if (token.startsWith('"')) {
+    const closeIdx = findClosingQuote(token, 0);
+    if (closeIdx > 0) {
+      return decodeCQuotedBytes(token.slice(1, closeIdx));
+    }
+  }
+  // Unquoted `---`/`+++` headers may carry a trailing tab (or tab+timestamp).
+  const tabIdx = token.indexOf("\t");
+  return tabIdx >= 0 ? token.slice(0, tabIdx) : token;
+}
+
+function findClosingQuote(s: string, openIdx: number): number {
+  for (let i = openIdx + 1; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') return i;
+  }
+  return -1;
+}
+
+function decodeCQuotedBytes(inner: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "\\" && i + 1 < inner.length) {
+      const next = inner[i + 1] ?? "";
+      const c2 = inner[i + 2] ?? "";
+      const c3 = inner[i + 3] ?? "";
+      if (
+        next >= "0" &&
+        next <= "7" &&
+        i + 3 < inner.length &&
+        c2 >= "0" &&
+        c2 <= "7" &&
+        c3 >= "0" &&
+        c3 <= "7"
+      ) {
+        bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8) & 0xff);
+        i += 3;
+        continue;
+      }
+      const mapped = C_ESCAPES[next];
+      if (mapped !== undefined) {
+        bytes.push(mapped);
+        i += 1;
+        continue;
+      }
+    }
+    const encoded = Buffer.from(ch ?? "", "utf8");
+    for (const b of encoded) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function stripDiffPrefix(path: string, prefix: "a/" | "b/"): string {
+  return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
+function extractDiffGitLinePaths(line: string): readonly string[] {
+  const rest = line.slice("diff --git ".length).replace(/\r$/, "");
+  if (!rest) return [];
+  const out: string[] = [];
+  if (rest.startsWith('"')) {
+    const close1 = findClosingQuote(rest, 0);
+    if (close1 > 0) {
+      const p1 = stripDiffPrefix(
+        unescapeGitDiffPath(rest.slice(0, close1 + 1)),
+        "a/",
+      );
+      if (p1) out.push(p1);
+      const after = rest.slice(close1 + 1).trimStart();
+      if (after) {
+        const p2 = stripDiffPrefix(unescapeGitDiffPath(after), "b/");
+        if (p2) out.push(p2);
+      }
+      return out;
+    }
+  }
+  // Unquoted lhs/rhs: match `a/<lhs> b/<rhs>` (preferring identical lhs==rhs split,
+  // or a ` "b/` boundary when only rhs is quoted).
+  const quotedRhsIdx = rest.indexOf(' "');
+  if (quotedRhsIdx > 0) {
+    const p1 = stripDiffPrefix(rest.slice(0, quotedRhsIdx), "a/");
+    const p2 = stripDiffPrefix(
+      unescapeGitDiffPath(rest.slice(quotedRhsIdx + 1)),
+      "b/",
+    );
+    if (p1) out.push(p1);
+    if (p2) out.push(p2);
+    return out;
+  }
+  const sep = " b/";
+  const sepIdx = rest.indexOf(sep);
+  if (sepIdx > 0) {
+    // Handle paths containing " b/" by checking whether an exact symmetric split exists.
+    let splitAt = sepIdx;
+    let searchFrom = 0;
+    while (true) {
+      const idx = rest.indexOf(sep, searchFrom);
+      if (idx < 0) break;
+      const lhs = stripDiffPrefix(rest.slice(0, idx), "a/");
+      const rhs = rest.slice(idx + sep.length);
+      if (lhs === rhs) {
+        splitAt = idx;
+        break;
+      }
+      searchFrom = idx + 1;
+    }
+    const p1 = stripDiffPrefix(rest.slice(0, splitAt), "a/");
+    const p2 = rest.slice(splitAt + sep.length);
+    if (p1) out.push(p1);
+    if (p2) out.push(p2);
+  }
+  return out;
+}
+
+/**
+ * Filter a raw multi-file `git diff` string down to sections whose header paths
+ * (`+++`, `---`, `rename from/to`, or `diff --git`) match any path in `paths`,
+ * decoding Git C-quoted and octal-escaped paths.
+ */
+export function filterDiffSectionsForPaths(
+  rawDiff: string,
+  paths: ReadonlySet<string>,
+): string | undefined {
+  if (!rawDiff || paths.size === 0) return undefined;
+  const sections = rawDiff.split(/(?=^diff --git )/m).filter(Boolean);
+  const kept: string[] = [];
+  for (const section of sections) {
+    const sectionPaths = new Set<string>();
+    const lines = section.split("\n");
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/\r$/, "");
+      if (line.startsWith("@@ ")) break;
+      if (line.startsWith("diff --git ")) {
+        for (const p of extractDiffGitLinePaths(line)) sectionPaths.add(p);
+      } else if (line.startsWith("+++ ")) {
+        const raw = line.slice(4);
+        if (raw !== "/dev/null") {
+          sectionPaths.add(stripDiffPrefix(unescapeGitDiffPath(raw), "b/"));
+        }
+      } else if (line.startsWith("--- ")) {
+        const raw = line.slice(4);
+        if (raw !== "/dev/null") {
+          sectionPaths.add(stripDiffPrefix(unescapeGitDiffPath(raw), "a/"));
+        }
+      } else if (line.startsWith("rename to ")) {
+        sectionPaths.add(unescapeGitDiffPath(line.slice("rename to ".length)));
+      } else if (line.startsWith("rename from ")) {
+        sectionPaths.add(
+          unescapeGitDiffPath(line.slice("rename from ".length)),
+        );
+      }
+    }
+    let matched = false;
+    for (const p of sectionPaths) {
+      if (paths.has(p)) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) kept.push(section);
+  }
+  const joined = kept.join("").trim();
+  return joined ? joined : undefined;
+}

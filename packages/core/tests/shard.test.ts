@@ -18,6 +18,7 @@ import {
   DEFAULT_SHARD_MAX_DIFF_CHARS,
   DEFAULT_SHARD_MAX_FILES,
   DEFAULT_SHARD_MAX_SHARDS,
+  filterDiffSectionsForPaths,
   formatOtherShardExports,
   isDegraded,
   mergeEnsemble,
@@ -27,6 +28,7 @@ import {
   renderDiagnostics,
   resolveShardingConfig,
   shouldShardReview,
+  unescapeGitDiffPath,
   type Finding,
   type ReviewRequest,
 } from "../src/index";
@@ -573,5 +575,73 @@ describe("produceReview sharded execution, coverage & wrap-up diagnostics", () =
     } finally {
       rmSync(workdir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("filterDiffSectionsForPaths", () => {
+  it("matches C-quoted non-ASCII UTF-8 octal paths, spaces, quotes, renames, and mode-only diffs", () => {
+    const rawDiff = [
+      'diff --git "a/src/caf\\303\\251.ts" "b/src/caf\\303\\251.ts"',
+      "index 1111111..2222222 100644",
+      '--- "a/src/caf\\303\\251.ts"',
+      '+++ "b/src/caf\\303\\251.ts"',
+      "@@ -1,2 +1,2 @@",
+      "-const a = 1;",
+      "+const a = 2;",
+      'diff --git "a/src/say \\"hi\\".ts" "b/src/say \\"hi\\".ts"',
+      "index 1111111..2222222 100644",
+      '--- "a/src/say \\"hi\\".ts"',
+      '+++ "b/src/say \\"hi\\".ts"',
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+      "diff --git a/src/old name.ts b/src/new name.ts",
+      "similarity index 100%",
+      "rename from src/old name.ts",
+      "rename to src/new name.ts",
+      "diff --git a/src/unmatched.ts b/src/unmatched.ts",
+      "index 1111111..2222222 100644",
+      "--- a/src/unmatched.ts",
+      "+++ b/src/unmatched.ts",
+      "@@ -1 +1,2 @@",
+      "+// +++ b/src/café.ts",
+      "diff --git a/scripts/run.sh b/scripts/run.sh",
+      "old mode 100644",
+      "new mode 100755",
+      "",
+    ].join("\n");
+
+    expect(unescapeGitDiffPath('"b/src/caf\\303\\251.ts"')).toBe(
+      "b/src/café.ts",
+    );
+    const filtered = filterDiffSectionsForPaths(
+      rawDiff,
+      new Set([
+        "src/café.ts",
+        'src/say "hi".ts',
+        "src/new name.ts",
+        "scripts/run.sh",
+      ]),
+    );
+    expect(filtered).toBeDefined();
+    expect(filtered).toContain("caf\\303\\251.ts");
+    expect(filtered).toContain('say \\"hi\\".ts');
+    expect(filtered).toContain("rename to src/new name.ts");
+    expect(filtered).toContain("scripts/run.sh");
+    expect(filtered).not.toContain("src/unmatched.ts");
+  });
+
+  it("does not match paths mentioned only inside hunk bodies", () => {
+    const rawDiff = [
+      "diff --git a/src/other.ts b/src/other.ts",
+      "--- a/src/other.ts",
+      "+++ b/src/other.ts",
+      "@@ -1 +1,2 @@",
+      "+++ b/src/target.ts",
+      "",
+    ].join("\n");
+    expect(
+      filterDiffSectionsForPaths(rawDiff, new Set(["src/target.ts"])),
+    ).toBeUndefined();
   });
 });

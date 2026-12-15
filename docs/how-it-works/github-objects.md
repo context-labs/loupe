@@ -273,7 +273,7 @@ On incremental runs, unchanged reviewers' prior sections are preserved and the l
 
 <details><summary>Other notes (n)</summary> off-diff findings with clickable blob links </details>
 
-<details><summary>Run details · k checks</summary> checked callers/absence notes + model / mode / verification / scope / non-zero filtered counts / conditional Ensemble degradation row (naming dropped `degradedLegs` including failed verifiers prefixed with `verify:`, plus diff-only `fallbackLegs` with `@harness`/`@reasoning` voter qualifiers preserved) / optional runtime metrics </details>
+<details><summary>Run details · k checks</summary> checked callers/absence notes + model / mode / verification / scope / non-zero filtered counts / conditional Ensemble degradation row (naming dropped `degradedLegs` including failed verifiers prefixed with `verify:`, plus diff-only `fallbackLegs` with `@harness`/`@reasoning` voter qualifiers preserved) / optional `Shards` row (when sharded) / optional `Coverage` row (when `uncoveredFiles > 0`, which degrades the run and blocks baseline advancement) / optional `Turn-capped` row (observability-only when a non-inlined leg hit turn-limit wrap-up; does not degrade the run) / optional runtime metrics </details>
 
 <sub>Commit: [`abc1234`](link)</sub>
 
