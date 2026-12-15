@@ -2906,11 +2906,11 @@ export function reconcilePriorThreads(input: {
     // If GitHub collapsed the old thread as Outdated while the finding still
     // exists on a live diff line, resolve the outdated thread cleanly and post
     // the active finding on the live line so blockers never hide under Outdated.
-    // Always queue outdated threads for resolution even when GitHub reports
-    // viewerCanResolve: false (GITHUB_TOKEN with contents: write can still
-    // resolve them); postReview catches FORBIDDEN cleanly if the token lacks
-    // permission.
-    if (prior.isOutdated) {
+    // Keep the conservative viewerCanResolve guard here: unlike verified-fixed
+    // and stranded cleanup, re-anchoring posts a replacement comment BEFORE
+    // resolving the old thread, so a FORBIDDEN resolve would leave both open
+    // and violate NoDuplicateOpenThreads.
+    if (prior.isOutdated && prior.viewerCanResolve) {
       toResolveOutdated.push(prior);
       toPost.push(finding);
       continue;
