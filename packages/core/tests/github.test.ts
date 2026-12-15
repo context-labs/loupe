@@ -187,6 +187,7 @@ function octokit({
   threadPages = [[]],
   login = "loupe-bot",
   collaboratorPermissions,
+  allowResolveWhenViewerCanResolveFalse = false,
 }: {
   issueComments?: Comment[];
   reviewComments?: Comment[];
@@ -196,14 +197,22 @@ function octokit({
   login?: string;
   /** Optional map of username -> permission level (`admin`/`maintain`/`write`/`read`/`none`) or `"404"`. */
   collaboratorPermissions?: Record<string, string>;
+  /**
+   * When true, `resolveReviewThread` succeeds even for threads where GraphQL
+   * reports `viewerCanResolve: false` (matching `GITHUB_TOKEN` with
+   * `contents: write` + `pull-requests: write`).
+   */
+  allowResolveWhenViewerCanResolveFalse?: boolean;
 } = {}) {
   let page = 0;
   const extraRepliesByThread = new Map<
     string,
     NonNullable<Thread["extraReplyPages"]>
   >();
+  const viewerCanResolveByThread = new Map<string, boolean>();
   for (const p of threadPages) {
     for (const t of p) {
+      viewerCanResolveByThread.set(t.id, t.viewerCanResolve ?? true);
       if (t.extraReplyPages && t.extraReplyPages.length > 0) {
         extraRepliesByThread.set(t.id, t.extraReplyPages);
       }
@@ -211,7 +220,20 @@ function octokit({
   }
   return {
     graphql: vi.fn(async (query: string, vars?: Record<string, unknown>) => {
-      if (query.includes("resolveReviewThread")) return {};
+      if (query.includes("resolveReviewThread")) {
+        const threadId =
+          typeof vars?.threadId === "string" ? vars.threadId : "";
+        if (
+          !allowResolveWhenViewerCanResolveFalse &&
+          viewerCanResolveByThread.get(threadId) === false
+        ) {
+          throw Object.assign(
+            new Error("Resource not accessible by integration"),
+            { status: 403, errors: [{ type: "FORBIDDEN" }] },
+          );
+        }
+        return {};
+      }
       if (query.includes("LoupeReviewThreadComments")) {
         const threadId =
           typeof vars?.threadId === "string" ? vars.threadId : "";
@@ -833,7 +855,8 @@ describe("postReview resolve policy (default)", () => {
       fileCount: 2,
       refreshPaths: new Set(["src/a.ts", "src/b.ts"]),
     });
-    expect(resolveCalls()).toEqual(["t-mine", "t-page2"]);
+    // t-denied (viewerCanResolve: false) is attempted once and fails with FORBIDDEN without blocking t-page2.
+    expect(resolveCalls()).toEqual(["t-mine", "t-denied", "t-page2"]);
     expect(api.pulls.deleteReviewComment).not.toHaveBeenCalled();
   });
 
@@ -6120,13 +6143,13 @@ describe("v0.26.0 model attribution rendering and hidden markers", () => {
         (replyCalls[0]?.[0] as { body?: string } | undefined)?.body,
       ).toContain(`Verified fixed in \`${shaNew.slice(0, 7)}\``);
 
-      // Warning emitted at most ONCE per run with actionable guidance recommending pull-requests: write.
+      // Warning emitted at most ONCE per run with actionable guidance recommending pull-requests: write and contents: write.
       const resolveWarns = localLogger.warn.mock.calls.filter(([msg]) =>
         String(msg).includes("Cannot resolve"),
       );
       expect(resolveWarns).toHaveLength(1);
       expect(String(resolveWarns[0]?.[0])).toContain("pull-requests: write");
-      expect(String(resolveWarns[0]?.[0])).not.toContain("contents: write");
+      expect(String(resolveWarns[0]?.[0])).toContain("contents: write");
       expect(String(resolveWarns[0]?.[0])).toContain('priorComments: "delete"');
 
       // Kept-only run with viewerCanResolve: false emits ZERO resolve warnings.
@@ -7177,7 +7200,7 @@ describe("viewerCanResolve=false clearance replies", () => {
     expect(plan(true)?.shouldReplyVerifiedFixed).toBe(true);
   });
 
-  it("suppresses a duplicate Verified fixed reply on a consecutive push and never attempts resolve", async () => {
+  it("suppresses a duplicate Verified fixed reply on a consecutive push and latches FORBIDDEN after one resolve attempt", async () => {
     api = octokit({
       threadPages: [
         [
@@ -7203,7 +7226,7 @@ describe("viewerCanResolve=false clearance replies", () => {
       touchedLinesByPath: new Map([["src/a.ts", new Set([10])]]),
     });
     expect(replyBodies()).toEqual([]);
-    expect(resolveCount()).toBe(0);
+    expect(resolveCount()).toBe(1);
 
     let verifiedMeta: readonly string[] | undefined;
     // Without a prior Verified fixed reply the first push still posts one.
@@ -7234,8 +7257,108 @@ describe("viewerCanResolve=false clearance replies", () => {
     expect(replyBodies().map((r) => r.body)).toEqual([
       `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
     ]);
-    expect(resolveCount()).toBe(0);
+    expect(resolveCount()).toBe(1);
     expect(verifiedMeta).toEqual(["t-open"]);
+  });
+
+  it("resolves Verified fixed and stranded threads when viewerCanResolve is false but resolveReviewThread succeeds (GITHUB_TOKEN + contents: write)", async () => {
+    const localLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-fixed-1",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 701, body: rootBody, login: bot.login },
+          },
+          {
+            id: "t-fixed-already-replied",
+            path: "src/a.ts",
+            line: 20,
+            viewerCanResolve: false,
+            root: { id: 702, body: rootBody, login: bot.login },
+            replies: [
+              { body: "✅ Verified fixed in `3333333`.", login: bot.login },
+            ],
+          },
+          {
+            id: "t-stranded-1",
+            path: "gone.ts",
+            line: 5,
+            viewerCanResolve: false,
+            root: { id: 703, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], localLogger as never, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([10, 20])]]),
+    });
+
+    // Only t-fixed-1 gets a Verified fixed reply (t-fixed-already-replied skips duplicate, t-stranded-1 resolves directly without stranded-cleared).
+    expect(
+      replyBodies().map((r) => ({ id: r.comment_id, body: r.body })),
+    ).toEqual([
+      {
+        id: 701,
+        body: `✅ Verified fixed in \`${shaNew.slice(0, 7)}\`.`,
+      },
+    ]);
+    const resolvedIds = (
+      api.graphql.mock.calls as unknown as [string, { threadId?: string }][]
+    )
+      .filter(([q]) => q.includes("resolveReviewThread"))
+      .map(([, vars]) => vars?.threadId);
+    expect(resolvedIds).toEqual([
+      "t-fixed-1",
+      "t-fixed-already-replied",
+      "t-stranded-1",
+    ]);
+    expect(
+      localLogger.warn.mock.calls.filter(([m]) =>
+        String(m).includes("Cannot resolve"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("cleanupStrandedThreads resolves threads directly when viewerCanResolve is false but resolveReviewThread succeeds", async () => {
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-stranded-ok",
+            path: "gone.ts",
+            viewerCanResolve: false,
+            root: { id: 801, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const res = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      logger,
+      { reviewerName: "code", headSha: shaNew },
+    );
+    expect(res.sweptCount).toBe(1);
+    expect(res.clearedThreadIds).toEqual([]);
+    expect(replyBodies()).toEqual([]);
+    expect(resolveCount()).toBe(1);
   });
 
   it("marks unresolvable stranded threads cleared once during postReview", async () => {
@@ -7272,7 +7395,7 @@ describe("viewerCanResolve=false clearance replies", () => {
         ),
       }),
     ]);
-    expect(resolveCount()).toBe(0);
+    expect(resolveCount()).toBe(1);
   });
 
   it("cleanupStrandedThreads posts one idempotent stranded-cleared reply on unresolvable threads", async () => {
@@ -7336,7 +7459,8 @@ describe("viewerCanResolve=false clearance replies", () => {
         body: `✅ Cleared (file no longer changed in this PR). ${STRANDED_CLEARED_MARKER}`,
       },
     ]);
-    expect(resolveCount()).toBe(1);
+    // 1 FORBIDDEN attempt on t-unresolvable (latched for subsequent viewerCanResolve=false threads) + 1 successful resolve on t-resolvable.
+    expect(resolveCount()).toBe(2);
     expect(
       strandedLogger.warn.mock.calls.filter(([m]) =>
         String(m).includes("Cannot resolve"),
