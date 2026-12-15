@@ -41,18 +41,23 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
    otherwise create and isolate the harness inside a fresh temporary empty
    directory (cleaned up in `finally`, never retaining `workdir` or
    `process.cwd()`, with a warning when `req.agentic ?? true` was requested).
-   When agentic review exceeds the sharding threshold (`sharding`, default 12
-   files or 45,000 diff chars), `partitionFilesIntoShards` (`shard.ts`) splits
-   focus files deterministically by changed-export call-site edges, test/source
-   stem pairing, and parent directory (capped at `maxShards`), running each
-   shard with a content-addressed `/shard:<hash>` cache key under a shared
-   per-`(harness, model)` concurrency limiter. Each surviving leg collapses
-   cross-shard duplicates via `dedupeSingleVoterFindings` before ensemble
-   merging. Any focus file covered by zero surviving legs is excluded from
-   `refreshPaths` (preventing ghost resolution of prior open threads) and
-   recorded in `diagnostics.uncoveredFiles` (marking the run degraded so the
-   baseline SHA and stale `REQUEST_CHANGES` dismissal do not advance; modeled
-   in `formal/review-coverage/`). Call `harness.review(ctx)`.
+   Each reviewer prepares its incremental patch alongside call sites, churn
+   and formal checks. Reviewers with the same checkout, revisions and ordered
+   focus paths share the patch. When agentic review exceeds the sharding
+   threshold (`sharding`, default 12 files or 45,000 diff chars),
+   `partitionFilesIntoShards` (`shard.ts`) splits focus files deterministically
+   by changed-export call-site edges, test/source stem pairing, and parent
+   directory (capped at `maxShards`), running each shard with a
+   content-addressed `/shard:<hash>` cache key under a shared per-`(harness,
+   model)` concurrency limiter. Each surviving leg collapses cross-shard
+   duplicates via `dedupeSingleVoterFindings` before ensemble merging. Any focus
+   file covered by zero surviving legs is excluded from `refreshPaths`
+   (preventing ghost resolution of prior open threads) and recorded in
+   `diagnostics.uncoveredFiles` (marking the run degraded so the baseline SHA
+   and stale `REQUEST_CHANGES` dismissal do not advance; modeled in
+   `formal/review-coverage/`). During `harness.review(ctx)`, concurrent `whip`
+   sessions wait up to one second for cache-key support before proceeding
+   without the optional key.
 6. **Parse** - `parseReviewOutput` extracts the last JSON object and validates
    each finding independently (one malformed finding is dropped, not fatal).
 7. **Validate** - `validateFindings` splits findings into `inline` (their
@@ -61,6 +66,9 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
 8. **Merge and verify.** Ensemble findings cluster by semantic agreement and
    anchor proximity. Checkout context widens the range inside the same function
    or method. Majority and high-severity minority verifiers run concurrently.
+   Agentic minority batches of two or three findings run in parallel by file.
+   Every shard sees all candidates in that small batch for duplicate checks.
+   Only verdicts for its assigned indices count.
    Minority verifiers can cite same-file majority findings by index to suppress
    duplicates whose references survive verification.
 9. **Post** - dry-run logs and returns; otherwise a pre-publish freshness check
@@ -76,7 +84,9 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
    updates the reviewer's marker-identified summary issue comment with a protected
    `<!-- loupe:state:... -->` footer recording per-reviewer blocker state and
    created `REQUEST_CHANGES` review IDs. Blockers produce `REQUEST_CHANGES`;
-   other inline reviews use `COMMENT`. Before every progressive and final
+   other inline reviews use `COMMENT`. Streaming publication drains queued
+   reviewers before writing a progressive summary. Each reviewer retains
+   its own publication gate. Before every progressive and final
    combined-summary write, `checkSummaryFreshness` collects the run's anchor
    heads (`summaryAnchorShas`: the prefetched PR head plus each completed
    reviewer's `reviewedHeadSha`), skips the write as `head-moved` when they

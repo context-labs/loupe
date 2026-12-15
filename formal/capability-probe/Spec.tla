@@ -55,6 +55,13 @@ WaitForProbe(p) ==
   /\ caller' = [caller EXCEPT ![p] = "waiting"]
   /\ UNCHANGED <<capState, lastProbeOutcome, keyedSpawnAfterUnsupported>>
 
+\* A slow first response only costs a waiter its optional cache key.
+WaitCap(p) ==
+  /\ caller[p] = "waiting"
+  /\ capState = "probing"
+  /\ caller' = [caller EXCEPT ![p] = "withoutKey"]
+  /\ UNCHANGED <<capState, lastProbeOutcome, keyedSpawnAfterUnsupported>>
+
 \* Resolving the promise makes each waiter runnable to check the gate again.
 Release(p, capability, state, outcome) ==
   /\ capState' = capability
@@ -117,6 +124,7 @@ Next ==
   \/ \E p \in Procs:
        \/ StartProbe(p)
        \/ WaitForProbe(p)
+       \/ WaitCap(p)
        \/ FirstActivity(p)
        \/ CacheKeyRejection(p)
        \/ ProbeTransient(p)

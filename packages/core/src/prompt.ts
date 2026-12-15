@@ -203,10 +203,11 @@ code, and existing indexes/constraints the diff interacts with). Ground each
 finding in what you actually found, not a guess.
 
 Your tool budget is limited. Spend it on the change's callers and contracts
-first. Use subagents when several independent investigations would otherwise run
-serially; do not spawn them for a single grep. If you suspect a blocker and have
-budget left, get one independent confirmation before reporting it. When you have
-what you need, STOP and respond with ONLY the final JSON object.`.trim();
+first. Batch independent reads and searches. Use subagents only when permitted
+and several independent investigations would otherwise run serially.
+If you suspect a blocker and have budget left, get one independent
+confirmation before reporting it. When you have what you need, STOP and
+respond with ONLY the final JSON object.`.trim();
 
 const AGENTIC_DIRECTIVE_NO_SUBAGENTS = `
 You HAVE repository access: the full checkout is your working directory and you
@@ -896,6 +897,8 @@ export function buildVerifySystemPrompt(opts?: {
   shell?: boolean;
   everystateAvailable?: boolean;
   allowDuplicateReferences?: boolean;
+  /** The full candidate list is shared for cross-file duplicate checks. */
+  shareCandidates?: boolean;
   /** Repo convention docs (CLAUDE.md/AGENTS.md/.loupe.md). Stable per repo so
    * the verify system prompt remains KV-cacheable across shards and PRs. */
   conventions?: string;
@@ -935,7 +938,9 @@ export function buildVerifySystemPrompt(opts?: {
     proofGuidance,
     "Respond with ONE JSON object and nothing else:",
     schemaLine,
-    "Include a verdict for every finding index.",
+    opts?.shareCandidates
+      ? "Read the full list for context and duplicate checks. Perform all checks and return a verdict for every index assigned at the end of the message and only those indices. For duplicate claims, retain the strongest supported claim, breaking ties by lowest index."
+      : "Include a verdict for every finding index.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1509,6 +1514,8 @@ export function buildVerifyUserPrompt(
     confirmedFindings?: readonly Finding[];
     /** Global finding IDs to display (`#id`) when verifying a shard. */
     findingIndices?: readonly number[];
+    /** Subset to judge when the full list is included for context. */
+    assignedIndices?: readonly number[];
     /** Global concern IDs to display (`#id`) when verifying a shard. */
     concernIndices?: readonly number[];
   },
@@ -1663,6 +1670,9 @@ export function buildVerifyUserPrompt(
     proofHint,
     confirmedNote,
     list,
+    opts?.assignedIndices
+      ? `Assigned indices: ${opts.assignedIndices.map((id) => `#${id}`).join(", ")}.`
+      : "",
   ]
     .filter(Boolean)
     .join("\n\n");

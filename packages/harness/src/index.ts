@@ -873,10 +873,16 @@ export const WHIP_READ_ONLY_POLICY =
 export function buildWhipSystemPrompt(
   systemPrompt: string,
   readOnly?: boolean,
+  maxToolRounds?: number,
 ): string {
   if (readOnly === false) return systemPrompt;
-  if (!systemPrompt) return WHIP_READ_ONLY_POLICY;
-  return `${systemPrompt}\n\n${WHIP_READ_ONLY_POLICY}`;
+  const budget =
+    maxToolRounds && maxToolRounds > 0
+      ? `You have up to ${maxToolRounds} tool rounds. Batch independent reads and searches in the same round. The checkout may be shallow, so use the supplied diff for changes instead of assuming HEAD^ or remote branches exist. Complete all required checks and return the requested final answer without interim narration.`
+      : "";
+  return [systemPrompt, WHIP_READ_ONLY_POLICY, budget]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export type GitWorktreeSnapshot = {
@@ -2211,7 +2217,9 @@ function isMemoizableCacheKeyRejection(err: unknown): boolean {
   );
 }
 
-const DEFAULT_CACHE_KEY_PROBE_WAIT_MS = 30_000;
+// Coalesce fast flag/provider rejections without serializing siblings behind
+// a model's time to first token. The review deadline is independent.
+const DEFAULT_CACHE_KEY_PROBE_WAIT_MS = 1_000;
 
 async function waitForCacheKeyProbe(
   promise: Promise<CacheKeyProbeOutcome>,
@@ -2374,7 +2382,7 @@ export function whipHarness(options?: {
       // Agentic reviews need room to explore the checkout with tools; headless
       // diff-only reviews should answer in one turn, capped as a safety net.
       // The agentic cap is configurable (config.json maxTurns / --max-turns).
-      const maxTurns = ctx.agentic ? String(ctx.maxTurns ?? 20) : "10";
+      const maxTurns = ctx.agentic ? (ctx.maxTurns ?? 20) : 10;
       const whipEnv: Record<string, string> = ctx.whipConfig
         ? materializeWhipHome(ctx.whipConfig, ctx.reasoning)
         : {};
@@ -2395,6 +2403,7 @@ export function whipHarness(options?: {
       const effectiveSystemPrompt = buildWhipSystemPrompt(
         ctx.systemPrompt,
         ctx.readOnly,
+        ctx.agentic ? maxTurns : undefined,
       );
       const tempDir =
         whipEnv["WHIP_HOME"] ?? mkdtempSync(join(tmpdir(), "loupe-whip-"));
@@ -2465,15 +2474,17 @@ export function whipHarness(options?: {
                   "timeout",
                 );
               }
-              if (
-                waitOutcome === "inconclusive" ||
-                waitOutcome === "wait-cap"
-              ) {
-                // Probe failed transiently or exceeded the bounded wait cap;
-                // proceed concurrently within this caller's remaining budget
-                // rather than blocking or chaining another serial timeout.
+              if (waitOutcome === "wait-cap") {
+                // Leave the original probe in charge of the capability entry.
+                // A late rejection must not trigger a retry storm in siblings.
+                cacheKey = undefined;
+                harnessChildLogger(ctx, "whip").info(
+                  "Cache-key probe still pending, proceeding without the key",
+                  { waitMs: DEFAULT_CACHE_KEY_PROBE_WAIT_MS },
+                );
                 break;
               }
+              if (waitOutcome === "inconclusive") break;
               continue;
             }
             const { promise, resolve } =
@@ -2491,7 +2502,7 @@ export function whipHarness(options?: {
           }
           useSystemFile &&= !unsupportedSystemFileBinaries.has(binary);
           const args = buildWhipArgs({
-            maxTurns,
+            maxTurns: String(maxTurns),
             ...(useSystemFile
               ? { systemFile: systemFilePath }
               : { systemPrompt: effectiveSystemPrompt }),

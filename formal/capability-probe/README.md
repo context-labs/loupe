@@ -14,6 +14,7 @@ Three concurrent `whipHarness` callers share one capability entry for a binary, 
 | Model | `packages/harness/src/index.ts` |
 | --- | --- |
 | `StartProbe`, `WaitForProbe` | Install or await the in-flight promise in `cacheKeyCapabilities` |
+| `WaitCap` | After one second, a waiter proceeds without a key while the original probe continues |
 | `FirstActivity` | Mark the capability as supported and release waiters from `runWhipStreaming` |
 | `CacheKeyRejection` | Memoize the rejection and release waiters before retrying without the key |
 | `ProbeTransient` | Clear the probing entry and release waiters in the retry or `finally` path |
