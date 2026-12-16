@@ -1,9 +1,10 @@
 name: "loupe self-review"
 
 # loupe dogfooding loupe: reviews its own PRs with the config in .loupe/config.json
-# (whip, moonshotai/kimi-k3.1-pro, verifyModel gpt-5.6-luna, maxTurns 15,
-# streamingPublication true). Advisory and non-blocking: the required check is
-# CI (ci.yml); this never gates a merge. @loupe chat lives in loupe-chat.yml.
+# (pi harness via LiteLLM: gemini-4-neon + claude-opus-5-5 ensemble, verifyModel
+# gpt-6.3-astra, maxTurns 15, streamingPublication true). Advisory and non-blocking:
+# the required check is CI (ci.yml); this never gates a merge. @loupe chat lives in
+# loupe-chat.yml.
 #
 # loupe is PUBLIC: this job is gated to same-repo branch PRs (fork PRs get no
 # OIDC/secrets), so untrusted fork code never runs with the inference key.
@@ -72,4 +73,5 @@ jobs:
           config: .loupe/config.json
         env:
           INFERENCE_API_KEY: ${{ env.INFERENCE_NET_API_KEY }}
-          LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
+          LITELLM_API_KEY: ${{ env.LITELLM_API_KEY }}
+          LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net,lllm.inference.net
