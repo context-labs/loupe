@@ -328,4 +328,5 @@ jobs:
           LOUPE_EVENT_NAME: ${{ needs.verify.outputs.comment_event }}
           LOUPE_EVENT_PATH: ${{ steps.event.outputs.path }}
           INFERENCE_API_KEY: ${{ env.INFERENCE_NET_API_KEY }}
-          LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
+          LITELLM_API_KEY: ${{ env.LITELLM_API_KEY }}
+          LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net,lllm.inference.net
