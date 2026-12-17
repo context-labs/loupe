@@ -1077,6 +1077,177 @@ describe("evaluatePatchIdSkip semantic-conflict guard", () => {
         "patch_id_changed",
       );
 
+      // Deleted CommonJS module: if base deletes `helper.js` while
+      // `helper/index.js` exists in checkout, `require('./helper')` must still
+      // trigger `base_modified_dependency`.
+      writeRepoFile(
+        dir,
+        "cjs/app.js",
+        'const h = require("./helper");\nmodule.exports = () => h();\n',
+      );
+      writeRepoFile(dir, "cjs/helper/index.js", "module.exports = () => 2;\n");
+      const cjsFile: DiffFile = {
+        path: "cjs/app.js",
+        patch:
+          '@@ -1,2 +1,2 @@\n const h = require("./helper");\n-module.exports = () => h();\n+module.exports = () => h() + 1;',
+      };
+      const cjsEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [cjsFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: { "cjs/app.js": computeFileSkipFingerprint(cjsFile)! },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: { status: "ok", files: new Set(["cjs/helper.js"]) },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(cjsEval.wouldSkipFiles).toEqual([]);
+      expect(cjsEval.guardReasons["cjs/app.js"]).toContain(
+        "base_modified_dependency",
+      );
+
+      // Go module import path resolution via go.mod: base change to
+      // `internal/limits/rules.go` blocks skipping `cmd/server/main.go`.
+      writeRepoFile(dir, "go.mod", "module example.com/acme/app\n\ngo 1.23\n");
+      writeRepoFile(
+        dir,
+        "cmd/server/main.go",
+        [
+          "package main",
+          'import "example.com/acme/app/internal/limits"',
+          "func main() { limits.Check() }",
+          "",
+        ].join("\n"),
+      );
+      const goFile: DiffFile = {
+        path: "cmd/server/main.go",
+        patch:
+          '@@ -1,3 +1,3 @@\n package main\n import "example.com/acme/app/internal/limits"\n-func main() { limits.Check() }\n+func main() { limits.Check(); println("ok") }',
+      };
+      const goEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [goFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "cmd/server/main.go": computeFileSkipFingerprint(goFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["internal/limits/rules.go"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(goEval.wouldSkipFiles).toEqual([]);
+      expect(goEval.guardReasons["cmd/server/main.go"]).toContain(
+        "base_modified_dependency",
+      );
+
+      // Base-modified caller that is ALSO in the PR diff (`prDiffPaths`)
+      // must still trigger `base_modified_callsite` even when omitted from
+      // the prompt call-site map.
+      writeRepoFile(
+        dir,
+        "src/exporter.ts",
+        "export function computeLimit(n: number) { return n + 1; }\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/in-pr-caller.ts",
+        'import { computeLimit } from "./exporter";\nexport const v = computeLimit(5);\n',
+      );
+      const expFile: DiffFile = {
+        path: "src/exporter.ts",
+        patch:
+          "@@ -1,1 +1,1 @@\n-export function computeLimit(n: number) { return n; }\n+export function computeLimit(n: number) { return n + 1; }",
+      };
+      const inPrCallerEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [expFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/exporter.ts": computeFileSkipFingerprint(expFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/in-pr-caller.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+        changedExports: [
+          {
+            file: "src/exporter.ts",
+            name: "computeLimit",
+          },
+        ],
+        callSites: new Map(),
+        prDiffPaths: new Set(["src/exporter.ts", "src/in-pr-caller.ts"]),
+      });
+      expect(inPrCallerEval.wouldSkipFiles).toEqual([]);
+      expect(inPrCallerEval.guardReasons["src/exporter.ts"]).toContain(
+        "base_modified_callsite",
+      );
+
+      // Git tree mode changes (e.g. removing executable bit 100755 -> 100644)
+      // must produce distinct fingerprints, and unknown modes fail open when
+      // `requireFileMode` is enabled.
+      const execScript: DiffFile = {
+        path: "scripts/deploy.sh",
+        patch: "@@ -1,2 +1,2 @@\n #!/bin/sh\n-echo old\n+echo new",
+        mode: "100755",
+      };
+      const nonExecScript: DiffFile = {
+        ...execScript,
+        mode: "100644",
+      };
+      const modeChangedEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [nonExecScript],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "scripts/deploy.sh": computeFileSkipFingerprint(execScript)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_1,
+        mergeBaseDelta: { status: "same_base" },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        requireFileMode: true,
+      });
+      expect(modeChangedEval.wouldSkipFiles).toEqual([]);
+      expect(modeChangedEval.guardReasons["scripts/deploy.sh"]).toContain(
+        "patch_id_changed",
+      );
+
+      const unknownModeEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [
+          { path: "scripts/deploy.sh", patch: execScript.patch },
+        ],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "scripts/deploy.sh": computeFileSkipFingerprint(execScript)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_1,
+        mergeBaseDelta: { status: "same_base" },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        requireFileMode: true,
+      });
+      expect(unknownModeEval.wouldSkipFiles).toEqual([]);
+      expect(unknownModeEval.guardReasons["scripts/deploy.sh"]).toContain(
+        "file_mode_unknown",
+      );
+
       const unrelated = evaluatePatchIdSkip({
         mode: "on",
         candidateFiles: [pyFile],
@@ -1317,6 +1488,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base1,
@@ -1383,6 +1555,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base1,
@@ -1454,6 +1627,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base1,
@@ -1533,6 +1707,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base1,
@@ -1585,6 +1760,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base1,
@@ -1820,6 +1996,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base1,
@@ -1906,6 +2083,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base2,
@@ -2019,6 +2197,80 @@ describe("produceReview patch-id incremental skip integration", () => {
       );
       expect(renameDelta.has("src/helper-renamed.ts")).toBe(true);
       expect(renameDelta.has("src/helper.ts")).toBe(true);
+
+      // 4) REST fallback with omitted `data.files` must throw (fail open)
+      // rather than returning an empty Set.
+      const omittedFilesOctokit = {
+        repos: {
+          compareCommits: vi.fn().mockResolvedValue({
+            data: {
+              status: "ahead",
+              merge_base_commit: { sha: repo.base1 },
+            },
+          }),
+        },
+      } as unknown as ReviewRequest["octokit"];
+      await expect(
+        changedFilesBetweenTrees(
+          omittedFilesOctokit,
+          { owner: "o", repo: "r", pull_number: 1 },
+          repo.base1,
+          repo.base2,
+        ),
+      ).rejects.toThrow(/omitted files list/);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not persist patchState from turn-capped (truncated) reviews", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: "",
+        filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const truncatedHarness: Harness = {
+        name: "truncated-test",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          ctx.trace?.({
+            type: "done",
+            text: "",
+            wrapUpHit: true,
+          });
+          return JSON.stringify({
+            summary: "ok",
+            findings: [],
+            concerns: [],
+            checked: [],
+          });
+        },
+      };
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: truncatedHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(produced.diagnostics.truncatedLegs?.length).toBeGreaterThan(0);
+      expect(produced.patchState).toBeUndefined();
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
     }
@@ -2030,6 +2282,7 @@ describe("produceReview patch-id incremental skip integration", () => {
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
+        mode: "100644",
       })!;
       const priorMarker = encodePatchesMarker("code", {
         baseSha: repo.base2,

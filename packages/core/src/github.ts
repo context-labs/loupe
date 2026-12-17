@@ -1045,7 +1045,12 @@ export async function changedFilesBetweenTrees(
       `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} did not prove ${oldSha.slice(0, 7)} is an ancestor of ${newSha.slice(0, 7)}`,
     );
   }
-  const files = data.files ?? [];
+  if (!Array.isArray(data.files)) {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} omitted files list; merge-base delta may be incomplete`,
+    );
+  }
+  const files = data.files;
   if (files.length >= COMPARE_FILE_CAP) {
     throw new Error(
       `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} returned ${files.length} files (GitHub cap); merge-base delta may be incomplete`,
@@ -1062,6 +1067,50 @@ export async function changedFilesBetweenTrees(
     }
   }
   return paths;
+}
+
+/**
+ * Resolve exact Git tree modes (e.g. `"100644"`, `"100755"`, `"120000"`) at
+ * `rev` for a set of repo-relative paths via `git ls-tree -z`. Returns an
+ * empty map (or omits unresolved paths) when git or the revision is
+ * unavailable so callers fail open.
+ */
+export function resolveGitFileModes(
+  cwd: string,
+  rev: string,
+  paths: readonly string[],
+  token?: string,
+): Map<string, string> {
+  const modes = new Map<string, string>();
+  if (!cwd || !existsSync(cwd) || !GIT_SHA_RE.test(rev) || paths.length === 0) {
+    return modes;
+  }
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < paths.length; i += CHUNK_SIZE) {
+    const chunk = paths.slice(i, i + CHUNK_SIZE);
+    const res = spawnSync("git", ["ls-tree", "-z", rev, "--", ...chunk], {
+      cwd,
+      env: minimalGitEnv(token),
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (res.status !== 0 || res.error) {
+      return new Map();
+    }
+    for (const entry of res.stdout.split("\0")) {
+      if (!entry) continue;
+      const tab = entry.indexOf("\t");
+      if (tab <= 0) continue;
+      const meta = entry.slice(0, tab);
+      const filePath = entry.slice(tab + 1);
+      const mode = meta.split(" ", 1)[0];
+      if (mode && filePath) {
+        modes.set(filePath, mode);
+      }
+    }
+  }
+  return modes;
 }
 
 /**

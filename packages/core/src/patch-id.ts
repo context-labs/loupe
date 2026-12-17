@@ -24,6 +24,7 @@ export type PersistedPatchState = {
 
 /** Explicit fail-open guard reasons preventing a file from being skipped. */
 export type PatchIdGuardReason =
+  | "file_mode_unknown"
   | "patch_id_missing"
   | "patch_id_changed"
   | "missing_base_sha"
@@ -212,6 +213,9 @@ export function computeFileStrictPatchId(file: DiffFile): string | undefined {
   const oldPath = file.previousPath ?? file.path;
   const hash = createHash("sha256");
   hash.update(`diff --git a/${oldPath} b/${file.path}\n`, "utf8");
+  if (file.mode) {
+    hash.update(`mode ${file.mode}\n`, "utf8");
+  }
   hash.update(`--- a/${oldPath}\n`, "utf8");
   hash.update(`+++ b/${file.path}\n`, "utf8");
 
@@ -630,8 +634,39 @@ export type ExtractedDependencies = {
   readonly ok: boolean;
   readonly resolvedPaths: ReadonlySet<string>;
   readonly nonRelativeSpecifiers: readonly string[];
+  readonly resolvedDirs?: ReadonlySet<string>;
   readonly sameDirCoupled?: boolean;
 };
+
+function findGoModule(
+  workdir: string,
+  filePath: string,
+): { readonly modulePath: string; readonly moduleDir: string } | undefined {
+  let dir = posix.dirname(filePath);
+  for (let depth = 0; depth < 32; depth += 1) {
+    const modFile = dir === "." ? "go.mod" : `${dir}/go.mod`;
+    const content = readWorkdirFile(workdir, modFile);
+    if (content !== null) {
+      const lineMatch = /^\s*module\s+(.+)$/m.exec(content);
+      const rawModule = lineMatch?.[1]?.replace(/\/\/.*$/, "").trim() ?? "";
+      const modulePath = rawModule
+        .replace(/^"(.+)"$/, "$1")
+        .replace(/\/+$/, "");
+      if (modulePath) {
+        return {
+          modulePath,
+          moduleDir: dir === "." ? "" : dir,
+        };
+      }
+      return undefined;
+    }
+    if (dir === "." || dir === "/" || dir === "") break;
+    const parent = posix.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
 
 /**
  * Extract repo-relative dependency paths and non-relative import specifiers
@@ -677,7 +712,7 @@ export function extractFileDependencies(
             fromPath,
             spec,
           );
-          const targets = existing.length > 0 ? existing : candidates;
+          const targets = candidates;
           for (const target of targets) {
             resolvedPaths.add(target);
             if (
@@ -779,14 +814,35 @@ export function extractFileDependencies(
   }
 
   if (ext === ".go") {
+    const goMod = findGoModule(workdir, filePath);
+    const resolvedDirs = new Set<string>();
     for (const match of source.matchAll(/"([^"\n]+)"/g)) {
-      if (match[1]?.includes("/")) addNonRel(match[1]);
+      const imp = match[1];
+      if (!imp) continue;
+      if (
+        goMod &&
+        (imp === goMod.modulePath || imp.startsWith(`${goMod.modulePath}/`))
+      ) {
+        const subPkg =
+          imp === goMod.modulePath
+            ? ""
+            : imp.slice(goMod.modulePath.length + 1);
+        const pkgDir = goMod.moduleDir
+          ? subPkg
+            ? `${goMod.moduleDir}/${subPkg}`
+            : goMod.moduleDir
+          : subPkg;
+        resolvedDirs.add(pkgDir);
+      } else if (imp.includes("/")) {
+        addNonRel(imp);
+      }
     }
     // Go files in the same directory share one package namespace implicitly.
     return {
       ok: true,
       resolvedPaths,
       nonRelativeSpecifiers,
+      ...(resolvedDirs.size > 0 ? { resolvedDirs } : {}),
       sameDirCoupled: true,
     };
   }
@@ -941,28 +997,59 @@ function manifestAffectsFile(
   return false;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function callSitesIntersectDelta(
   filePath: string,
   mergeBaseDelta: ReadonlySet<string>,
   changedExports: readonly ChangedExport[] | undefined,
   callSites: ReadonlyMap<string, readonly CallSite[]> | undefined,
+  workdir?: string,
+  prDiffPaths?: ReadonlySet<string>,
+  fileContentCache?: Map<string, string | null>,
 ): boolean {
-  if (!changedExports || !callSites || changedExports.length === 0) {
+  if (!changedExports || changedExports.length === 0) {
     return false;
   }
+  const readCached = (relPath: string): string | null => {
+    if (!workdir) return null;
+    if (fileContentCache?.has(relPath)) {
+      return fileContentCache.get(relPath) ?? null;
+    }
+    const text = readWorkdirFile(workdir, relPath);
+    fileContentCache?.set(relPath, text);
+    return text;
+  };
   for (const exp of changedExports) {
     const keyed = `${exp.file}\0${exp.name}`;
-    const sites = callSites.get(keyed) ?? callSites.get(exp.name) ?? [];
+    const sites = callSites?.get(keyed) ?? callSites?.get(exp.name) ?? [];
     // Direction 1: `filePath` defines a changed export whose caller changed on base.
     if (exp.file === filePath) {
       for (const site of sites) {
         if (mergeBaseDelta.has(site.path)) return true;
       }
+      // Also check base-modified callers that are in the PR diff (excluded from
+      // the prompt call-site scan so prompt output stays focused on external callers).
+      if (prDiffPaths && workdir) {
+        const symRe = new RegExp(`\\b${escapeRegExp(exp.name)}\\b`);
+        for (const deltaPath of mergeBaseDelta) {
+          if (deltaPath === filePath || !prDiffPaths.has(deltaPath)) continue;
+          const text = readCached(deltaPath);
+          if (text === null || symRe.test(text)) return true;
+        }
+      }
     }
     // Direction 2: a base-modified file defines an export called by `filePath`.
-    if (mergeBaseDelta.has(exp.file)) {
+    if (exp.file !== filePath && mergeBaseDelta.has(exp.file)) {
       for (const site of sites) {
         if (site.path === filePath) return true;
+      }
+      if (prDiffPaths?.has(filePath) && workdir) {
+        const text = readCached(filePath);
+        const symRe = new RegExp(`\\b${escapeRegExp(exp.name)}\\b`);
+        if (text === null || symRe.test(text)) return true;
       }
     }
   }
@@ -979,6 +1066,10 @@ export type EvaluatePatchIdSkipInput = {
   readonly workdir?: string;
   readonly changedExports?: readonly ChangedExport[];
   readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
+  /** All repo-relative paths in the PR diff (for checking callers excluded from prompt call-site scans). */
+  readonly prDiffPaths?: ReadonlySet<string>;
+  /** Require a known Git tree mode on each candidate file (fail open if absent). */
+  readonly requireFileMode?: boolean;
   readonly typeCheckFailed?: boolean;
 };
 
@@ -1000,6 +1091,7 @@ export function evaluatePatchIdSkip(
   const guardReasons: Record<string, PatchIdGuardReason[]> = {};
 
   const depCache = new Map<string, ExtractedDependencies>();
+  const fileContentCache = new Map<string, string | null>();
   const getDeps = (filePath: string): ExtractedDependencies => {
     const cached = depCache.get(filePath);
     if (cached) return cached;
@@ -1019,7 +1111,9 @@ export function evaluatePatchIdSkip(
     const currentId = computeFileSkipFingerprint(file);
     const priorId = input.priorPatches?.filePatchIds[file.path];
 
-    if (!currentId) {
+    if (input.requireFileMode && !file.mode) {
+      reasons.push("file_mode_unknown");
+    } else if (!currentId) {
       reasons.push("patch_id_missing");
     } else if (!patchIdMatches(priorId, currentId)) {
       reasons.push("patch_id_changed");
@@ -1052,6 +1146,9 @@ export function evaluatePatchIdSkip(
               deltaFiles,
               input.changedExports,
               input.callSites,
+              input.workdir,
+              input.prDiffPaths,
+              fileContentCache,
             )
           ) {
             reasons.push("base_modified_callsite");
@@ -1068,6 +1165,16 @@ export function evaluatePatchIdSkip(
                 if (deltaFiles.has(depPath)) {
                   depHit = true;
                   break;
+                }
+              }
+              if (!depHit && deps.resolvedDirs && deps.resolvedDirs.size > 0) {
+                for (const deltaPath of deltaFiles) {
+                  const deltaDir = posix.dirname(deltaPath);
+                  const normalizedDir = deltaDir === "." ? "" : deltaDir;
+                  if (deps.resolvedDirs.has(normalizedDir)) {
+                    depHit = true;
+                    break;
+                  }
                 }
               }
               if (!depHit && deps.sameDirCoupled) {
@@ -1146,6 +1253,7 @@ export function applyTypeCheckFailureToShadowEvaluation(
   const nextGuardReasons: Record<string, PatchIdGuardReason[]> = {};
   for (const [path, reasons] of Object.entries(evaluation.guardReasons)) {
     const patchMatched =
+      !reasons.includes("file_mode_unknown") &&
       !reasons.includes("patch_id_missing") &&
       !reasons.includes("patch_id_changed");
     nextGuardReasons[path] =
@@ -1187,6 +1295,8 @@ export function buildNextPersistedPatchState(input: {
   readonly workdir?: string;
   readonly changedExports?: readonly ChangedExport[];
   readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
+  readonly prDiffPaths?: ReadonlySet<string>;
+  readonly requireFileMode?: boolean;
 }): PersistedPatchState | undefined {
   if (
     input.incremental === "unknown" ||
@@ -1200,6 +1310,7 @@ export function buildNextPersistedPatchState(input: {
   const carryCandidates: DiffFile[] = [];
 
   for (const file of input.scopedFiles) {
+    if (input.requireFileMode && !file.mode) continue;
     const id = computeFileSkipFingerprint(file);
     if (!id) continue;
     if (input.incremental === "full") {
@@ -1234,6 +1345,9 @@ export function buildNextPersistedPatchState(input: {
       workdir: input.workdir,
       changedExports: input.changedExports,
       callSites: input.callSites,
+      prDiffPaths:
+        input.prDiffPaths ?? new Set(input.scopedFiles.map((f) => f.path)),
+      requireFileMode: input.requireFileMode,
     });
     const carriedSet = new Set(carried.wouldSkipFiles);
     for (const file of carryCandidates) {

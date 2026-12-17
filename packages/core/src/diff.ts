@@ -7,6 +7,8 @@ export type DiffFile = {
   readonly patch: string | undefined;
   /** Prior path for renamed or copied files (from GitHub `previous_filename`). */
   readonly previousPath?: string;
+  /** Git tree mode at the PR head (e.g. `"100644"`, `"100755"`, `"120000"`). */
+  readonly mode?: string;
 };
 
 /**

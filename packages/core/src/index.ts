@@ -48,6 +48,7 @@ import {
   normalizeFindingBody,
   parseSummaryRow,
   postReview,
+  resolveGitFileModes,
   resolvePullMergeBaseSha,
   type Conventions,
   type OpenLoupeFinding,
@@ -3467,6 +3468,24 @@ async function produceReviewCore(input: {
       input.resolveMergeBaseSha
         ? await input.resolveMergeBaseSha()
         : undefined;
+    const headFileModes =
+      patchIdSkipMode !== "off" && !pull.filesTruncated && hasCheckout
+        ? resolveGitFileModes(
+            req.workdir,
+            pull.headSha,
+            scopedFiles.map((f) => f.path),
+            input.gitToken,
+          )
+        : new Map<string, string>();
+    const withFileMode = (file: DiffFile): DiffFile => {
+      const mode = file.mode ?? headFileModes.get(file.path);
+      return mode ? { ...file, mode } : file;
+    };
+    const scopedFilesWithModes =
+      patchIdSkipMode !== "off" ? scopedFiles.map(withFileMode) : scopedFiles;
+    const candidateFilesWithModes =
+      patchIdSkipMode !== "off" ? files.map(withFileMode) : files;
+    const prDiffPathSet = new Set(scopedFiles.map((f) => f.path));
     let mergeBaseDelta: MergeBaseDeltaResult | undefined;
     let patchIdSkippedCount = 0;
     let patchIdShadowWouldSkip = 0;
@@ -3489,17 +3508,21 @@ async function produceReviewCore(input: {
     ) {
       const oldBaseSha = priorPatches.baseSha?.toLowerCase();
       const currentBaseSha = currentMergeBaseSha?.toLowerCase();
-      const hasAnyScopedPatchMatch = scopedFiles.some((f) =>
-        patchIdMatches(
-          priorPatches.filePatchIds[f.path],
-          computeFileSkipFingerprint(f),
-        ),
+      const hasAnyScopedPatchMatch = scopedFilesWithModes.some(
+        (f) =>
+          Boolean(f.mode) &&
+          patchIdMatches(
+            priorPatches.filePatchIds[f.path],
+            computeFileSkipFingerprint(f),
+          ),
       );
-      const hasAnyCandidatePatchMatch = files.some((f) =>
-        patchIdMatches(
-          priorPatches.filePatchIds[f.path],
-          computeFileSkipFingerprint(f),
-        ),
+      const hasAnyCandidatePatchMatch = candidateFilesWithModes.some(
+        (f) =>
+          Boolean(f.mode) &&
+          patchIdMatches(
+            priorPatches.filePatchIds[f.path],
+            computeFileSkipFingerprint(f),
+          ),
       );
 
       const mergeBasePromise: Promise<MergeBaseDeltaResult | undefined> =
@@ -3532,7 +3555,7 @@ async function produceReviewCore(input: {
           : { status: "failed" });
       const evaluation = evaluatePatchIdSkip({
         mode: patchIdSkipMode,
-        candidateFiles: files,
+        candidateFiles: candidateFilesWithModes,
         priorPatches,
         currentBaseSha: currentMergeBaseSha,
         mergeBaseDelta: effectiveMergeBaseDelta,
@@ -3540,6 +3563,8 @@ async function produceReviewCore(input: {
         workdir: hasCheckout ? req.workdir : undefined,
         changedExports: repoChangedExports,
         callSites: repoCallSites,
+        prDiffPaths: prDiffPathSet,
+        requireFileMode: true,
         typeCheckFailed:
           !overlapTypeCheck && !isTypeCheckCleanForSkip(primaryTypeCheck),
       });
@@ -6226,18 +6251,21 @@ async function produceReviewCore(input: {
     const nextPatchState =
       patchIdSkipMode !== "off" &&
       !isDegraded(diagnostics) &&
+      truncatedLegs.length === 0 &&
       uncoveredPaths.length === 0 &&
       !pull.filesTruncated
         ? buildNextPersistedPatchState({
             incremental,
             currentBaseSha: currentMergeBaseSha,
-            scopedFiles,
+            scopedFiles: scopedFilesWithModes,
             coveredPaths: coveredByAnyLeg,
             priorPatches,
             mergeBaseDelta,
             workdir: hasCheckout ? req.workdir : undefined,
             changedExports: repoChangedExports,
             callSites: repoCallSites,
+            prDiffPaths: prDiffPathSet,
+            requireFileMode: true,
           })
         : undefined;
 
