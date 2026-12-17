@@ -1698,4 +1698,192 @@ describe("commentScope isolation", () => {
       parseLoupeReviewMarker(makeReviewMarker("blocker-upgrade", SHA_A)),
     ).toEqual({ reviewer: "blocker-upgrade", sha: SHA_A });
   });
+
+  it("retains newer baselines from duplicate same-scope combined summaries during partial upserts", async () => {
+    const comments: {
+      id: number;
+      node_id: string;
+      body: string;
+      created_at: string;
+      updated_at: string;
+      user: { login: string };
+    }[] = [
+      // Older-created combined comment for "frontend", updated MORE recently with security@SHA_B.
+      {
+        id: 30,
+        node_id: "IC_30",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:10:00Z",
+        user: { login: "loupe-bot[bot]" },
+        body: [
+          assembleCombinedSummary(
+            [
+              makeSection("code", SHA_A, { scope: "frontend" }),
+              makeSection("security", SHA_B, { scope: "frontend" }),
+            ],
+            REF,
+            { scope: "frontend" },
+          ),
+          makeCombinedSummaryMarker("frontend"),
+        ].join("\n\n"),
+      },
+      // Later-created duplicate combined comment for "frontend" (selected as `prior`) with older security@SHA_A.
+      {
+        id: 31,
+        node_id: "IC_31",
+        created_at: "2026-01-01T00:01:00Z",
+        updated_at: "2026-01-01T00:02:00Z",
+        user: { login: "loupe-bot[bot]" },
+        body: [
+          assembleCombinedSummary(
+            [
+              makeSection("code", SHA_A, { scope: "frontend" }),
+              makeSection("security", SHA_A, { scope: "frontend" }),
+            ],
+            REF,
+            { scope: "frontend" },
+          ),
+          makeCombinedSummaryMarker("frontend"),
+        ].join("\n\n"),
+      },
+    ];
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: comments.map((c) => ({ ...c })),
+        })),
+        updateComment: vi.fn(
+          async (params: { comment_id: number; body: string }) => {
+            const target = comments.find((c) => c.id === params.comment_id);
+            if (target) target.body = params.body;
+            return { data: { id: params.comment_id } };
+          },
+        ),
+        createComment: vi.fn(),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => {
+          const res = await fn(params);
+          return res.data;
+        },
+      ),
+      graphql: vi.fn(async () => ({})),
+    } as unknown as Octokit;
+
+    const updated = await upsertCombinedSummary(
+      octokit,
+      REF,
+      assembleCombinedSummary(
+        [makeSection("code", SHA_C, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend" },
+    );
+    expect(updated.body).toContain(
+      `<!-- loupe:summary:frontend:security sha=${SHA_B} -->`,
+    );
+    expect(updated.body).not.toContain(
+      `<!-- loupe:summary:frontend:security sha=${SHA_A} -->`,
+    );
+  });
+
+  it("prevents PR-wide dismissal from clearing an unrecorded same-head scoped blocker before its summary lands", async () => {
+    const logger = makeLogger();
+    const dismissedIds: number[] = [];
+    const oldCleanFeSummary = [
+      assembleCombinedSummary(
+        [makeSection("code", SHA_A, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      makeCombinedSummaryMarker("frontend"),
+    ].join("\n\n");
+
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: [
+            {
+              id: 1,
+              created_at: "2026-01-01T00:00:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: oldCleanFeSummary,
+            },
+          ],
+        })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: SHA_B } },
+        })),
+        listReviews: vi.fn(async () => ({
+          data: [
+            // Newly posted unanchored blocker from "frontend" at head SHA_B before summary updated.
+            {
+              id: 750,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_B,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_B, "frontend"),
+            },
+            // Superseded prior-head scoped review at SHA_A can still be dismissed.
+            {
+              id: 751,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_A,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_A, "frontend"),
+            },
+          ],
+        })),
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+        dismissReview: vi.fn(async (params: { review_id: number }) => {
+          dismissedIds.push(params.review_id);
+          return { data: { id: params.review_id } };
+        }),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => {
+          const res = await fn(params);
+          return res.data;
+        },
+      ),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    const result = await dismissStaleLoupeRequestChanges(octokit, REF, logger, {
+      runHeadSha: SHA_B,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+    });
+    expect(result).toEqual({ dismissedReviewIds: [751] });
+    expect(dismissedIds).toEqual([751]);
+  });
 });

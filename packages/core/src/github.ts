@@ -7030,7 +7030,9 @@ export async function upsertCombinedSummary(
     .reverse()
     .filter(
       (comment) =>
-        comment === prior || !isAnyCombinedSummaryMarker(comment.body),
+        comment === prior ||
+        !isAnyCombinedSummaryMarker(comment.body) ||
+        parseTrustedCombinedSummary(comment.body, scope) !== undefined,
     );
   const commentTimestamp = (
     comment: ListedIssueComment,
@@ -9835,7 +9837,20 @@ export async function dismissStaleLoupeRequestChanges(
       ? candidateReviews.filter(
           (r) => parseReviewBodyScope(r.body) === undefined,
         )
-      : candidateReviews;
+      : candidateReviews.filter((r) => {
+          const bodyScope = parseReviewBodyScope(r.body);
+          if (bodyScope === undefined) return true;
+          if (typeof r.id === "number" && recordedReviewIds.has(r.id)) {
+            return true;
+          }
+          if (!isBotLogin(self)) return false;
+          const parsedReviewMarker = parseLoupeReviewMarker(r.body);
+          const reviewSha =
+            (typeof r.commit_id === "string" && r.commit_id.length > 0
+              ? r.commit_id
+              : undefined) ?? parsedReviewMarker?.sha;
+          return reviewSha !== undefined && reviewSha !== opts.runHeadSha;
+        });
   if (
     (scope || expectedReviewScope === null) &&
     scopedCandidateReviews.length === 0
