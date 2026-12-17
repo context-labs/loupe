@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 
-import { DEFAULT_PREWARM_TIMEOUT_MS, HarnessError } from "@loupe/harness";
+import {
+  DEFAULT_PREWARM_TIMEOUT_MS,
+  HarnessError,
+  type HarnessPrewarmResult,
+} from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
 const DEFAULT_BARRIER_TIMEOUT_MS = 5_000;
@@ -59,7 +63,9 @@ export type PrewarmSessionPlan = {
    */
   readonly targetKey?: string;
   readonly sharedPrefixHash: string;
-  readonly prewarm: (signal: AbortSignal) => Promise<void>;
+  readonly prewarm: (
+    signal: AbortSignal,
+  ) => Promise<HarnessPrewarmResult | void>;
 };
 
 export type PrefixPrewarmCoordinator = {
@@ -129,6 +135,15 @@ async function runSinglePrewarm(
           timeoutMs,
         },
       );
+      return;
+    }
+    if (outcome && typeof outcome === "object" && outcome.skipped) {
+      logger.debug("Skipped shared prompt prefix cache pre-warm", {
+        harness: plan.harnessName,
+        model: plan.model,
+        sharedPrefixHash: plan.sharedPrefixHash.slice(0, 12),
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
+      });
       return;
     }
     logger.info("Warmed shared prompt prefix cache", {

@@ -118,6 +118,13 @@ Every review's system prompt is assembled from:
    a custom prompt can never break JSON parsing or change tool behavior. Write
    only persona/priorities in a custom prompt, never the JSON schema.
 
+Under `promptLayout: "shared-prefix"`, the system prompt holds only the shared
+static layers (review procedure, instruction hierarchy, tool directive, output
+contract, skills, and conventions) so concurrent reviewers and shards share an
+identical KV cache prefix. Reviewer guidance, reasoning note, noise profile,
+and path instructions move into the fenced `<reviewer-instructions>` block in
+the user prompt tail.
+
 ## Agentic vs one-shot
 
 - **Agentic (default):** the harness gets the checkout and uses tools to inspect

@@ -305,6 +305,12 @@ export type HarnessPrewarmContext = {
   readonly logger: Logger;
 };
 
+/** Result returned by {@link Harness.prewarm} when a warm-up is skipped. */
+export type HarnessPrewarmResult = {
+  readonly skipped?: boolean;
+  readonly reason?: string;
+};
+
 /** Context passed to {@link Harness.resolveCacheTarget} to identify the routed provider, endpoint, and model. */
 export type HarnessCacheTargetContext = {
   readonly model?: string;
@@ -445,7 +451,7 @@ export type Harness = {
    * prefix before launching concurrent fan-out legs. Callers must treat errors
    * as strictly non-fatal.
    */
-  prewarm?(ctx: HarnessPrewarmContext): Promise<void>;
+  prewarm?(ctx: HarnessPrewarmContext): Promise<HarnessPrewarmResult | void>;
   /**
    * Optional pure route-identity resolver returning a stable key for the
    * resolved `(provider, endpoint, model)` target so shared-prefix cache keys

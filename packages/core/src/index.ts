@@ -152,6 +152,7 @@ import {
   createEnclosingSymbolResolver,
   transitiveCallSites,
   renderCallSites,
+  renderCallSitesSelection,
   type CallSite,
   type CallSiteGroup,
   type CallSitesCache,
@@ -166,11 +167,14 @@ import {
   type DiffLineRangeMap,
 } from "./diff";
 import { resolveWithin } from "./paths";
-import { loadPrecedentsFile, selectPrecedents } from "./precedents";
+import {
+  readPrecedentsFile,
+  selectPrecedents,
+  selectPrecedentsSupplement,
+} from "./precedents";
 import {
   collectChurnHotspots,
   formatHotspotsForPrompt,
-  loadIncidentMemory,
   type FileHotspot,
 } from "./hotspots";
 import {
@@ -1082,6 +1086,8 @@ export type ReviewRunCache = {
     Promise<{
       readonly exports: readonly ChangedExport[];
       readonly sites: ReadonlyMap<string, readonly CallSite[]>;
+      readonly groups?: readonly CallSiteGroup[];
+      readonly includedCount?: number;
     }>
   >;
   /** Per-file and per-symbol callsite cache shared across reviewers with different file globs. */
@@ -3093,17 +3099,20 @@ async function produceReviewCore(input: {
     const scopedCwdPaths = scopedFiles.map((f) => f.path.slice(prefix.length));
     const scopeCacheKey = `${harnessCwd}\0${prefix}\0${scopedCwdPaths.join("\0")}`;
     // Delta runs put the newly changed files first so call-site caps
-    // (frontier size, rendered chars) never crowd them out on large PRs. The
-    // cache key carries the focus set because ordering changes the bundle.
+    // (frontier size, rendered chars) never crowd them out on large PRs. Under
+    // `shared-prefix`, keep the shared call-site block canonically ordered over
+    // `scopedFiles` so full and incremental sibling reviewers share identical
+    // prefix bytes, and append any omitted focus call sites in the tail.
     const deltaSubset = files.length < scopedFiles.length;
-    const callSiteFiles = deltaSubset
+    const prioritizeDeltaInSharedCallSites = deltaSubset && !isSharedPrefix;
+    const callSiteFiles = prioritizeDeltaInSharedCallSites
       ? prioritizeDeltaFiles(scopedFiles, focus)
       : scopedFiles;
     const bundleCacheKey = callSiteCacheKey(
       harnessCwd,
       prefix,
       scopedCwdPaths,
-      deltaSubset ? [...focus] : undefined,
+      prioritizeDeltaInSharedCallSites ? [...focus] : undefined,
     );
     const focusCwdPaths = new Set(
       [...focus].map((p) =>
@@ -3118,6 +3127,8 @@ async function produceReviewCore(input: {
       readonly text: string;
       readonly exports: readonly ChangedExport[];
       readonly sites: ReadonlyMap<string, readonly CallSite[]>;
+      readonly groups: readonly CallSiteGroup[];
+      readonly includedCount: number;
     }> => {
       const rawExports = changedExports(
         callSiteFiles,
@@ -3135,10 +3146,11 @@ async function produceReviewCore(input: {
         req.runCache?.callSitesCache,
       );
       // Keep delta exports first through grouping so the rendered cap keeps them.
-      const groups = deltaSubset
+      const groups = prioritizeDeltaInSharedCallSites
         ? prioritizeDeltaCallSiteGroups(rawGroups, focusCwdPaths)
         : rawGroups;
-      const text = renderCallSites(groups, prefix);
+      const renderedCallSites = renderCallSitesSelection(groups, prefix);
+      const text = renderedCallSites.text;
       const rootByName = new Map<string, ChangedExport>();
       const ambiguousNames = new Set<string>();
       for (const exp of rawExports) {
@@ -3186,7 +3198,13 @@ async function produceReviewCore(input: {
           exports: changed.map((c) => c.name),
         });
       }
-      return { text, exports: rawExports, sites: sitesByExport };
+      return {
+        text,
+        exports: rawExports,
+        sites: sitesByExport,
+        groups,
+        includedCount: renderedCallSites.includedCount,
+      };
     };
 
     let callSitesPromise: Promise<string>;
@@ -3194,6 +3212,8 @@ async function produceReviewCore(input: {
       | {
           readonly exports: readonly ChangedExport[];
           readonly sites: ReadonlyMap<string, readonly CallSite[]>;
+          readonly groups?: readonly CallSiteGroup[];
+          readonly includedCount?: number;
         }
       | undefined
     >;
@@ -3210,6 +3230,8 @@ async function produceReviewCore(input: {
         const dataPromise = bundlePromise.then((b) => ({
           exports: b.exports,
           sites: b.sites,
+          groups: b.groups,
+          includedCount: b.includedCount,
         }));
         if (req.runCache) {
           req.runCache.callSites.set(bundleCacheKey, textPromise);
@@ -3366,34 +3388,104 @@ async function produceReviewCore(input: {
       ? selectPriorDiscussions(prefetchedResolved, new Set(scopedPaths))
       : { text: "", included: new Set<OpenLoupeFinding>() };
     const priorDiscussions = priorDiscussionsSelection.text;
-    const precedents =
+    const precedentsMarkdown =
       req.precedentsText !== undefined
-        ? selectPrecedents(req.precedentsText, sharedContextPaths)
+        ? req.precedentsText
         : req.precedentsFile && checkoutValid
-          ? loadPrecedentsFile(
-              req.workdir,
-              req.precedentsFile,
-              sharedContextPaths,
-            )
+          ? readPrecedentsFile(req.workdir, req.precedentsFile)
           : "";
-    const incidentMemory =
+    const precedents = precedentsMarkdown
+      ? selectPrecedents(precedentsMarkdown, sharedContextPaths)
+      : "";
+    const incidentMemoryMarkdown =
       req.incidentMemoryText !== undefined
-        ? selectPrecedents(req.incidentMemoryText, sharedContextPaths)
+        ? req.incidentMemoryText
         : req.incidentMemoryFile && checkoutValid
-          ? loadIncidentMemory(
-              req.workdir,
-              req.incidentMemoryFile,
-              sharedContextPaths,
-            )
+          ? readPrecedentsFile(req.workdir, req.incidentMemoryFile)
           : "";
+    const incidentMemory = incidentMemoryMarkdown
+      ? selectPrecedents(incidentMemoryMarkdown, sharedContextPaths)
+      : "";
+    const computeCallSitesSupplement = (
+      targetCwdPaths: ReadonlySet<string>,
+    ): string => {
+      if (!isSharedPrefix || !callSiteData?.groups) return "";
+      const includedCount =
+        callSiteData.includedCount ?? callSiteData.groups.length;
+      if (includedCount >= callSiteData.groups.length) return "";
+      const omittedTargetGroups = callSiteData.groups
+        .slice(includedCount)
+        .filter((g) => g.root && targetCwdPaths.has(g.root.file));
+      return omittedTargetGroups.length > 0
+        ? renderCallSites(omittedTargetGroups, prefix)
+        : "";
+    };
+    let deltaCallSitesSupplement =
+      isSharedPrefix && deltaSubset
+        ? computeCallSitesSupplement(focusCwdPaths)
+        : "";
+    if (
+      treeMode &&
+      isSharedPrefix &&
+      deltaSubset &&
+      (callSiteData?.exports.length ?? 0) > 30
+    ) {
+      const includedCount =
+        callSiteData?.includedCount ?? callSiteData?.groups?.length ?? 0;
+      const includedKeys = new Set(
+        (callSiteData?.groups ?? [])
+          .slice(0, includedCount)
+          .flatMap((g) =>
+            !g.via && g.root ? [`${g.root.file}\0${g.root.name}`] : [],
+          ),
+      );
+      const missingFocusExports = (callSiteData?.exports ?? [])
+        .map((c) => ({ ...c, file: c.file.slice(prefix.length) }))
+        .filter(
+          (c) =>
+            focusCwdPaths.has(c.file) &&
+            !includedKeys.has(`${c.file}\0${c.name}`),
+        );
+      if (missingFocusExports.length > 0) {
+        const extraGroups = await transitiveCallSites(
+          harnessCwd,
+          missingFocusExports,
+          new Set(scopedCwdPaths),
+          req.runCache?.callSitesCache,
+        );
+        const renderedExtra = renderCallSites(extraGroups, prefix);
+        if (renderedExtra) deltaCallSitesSupplement = renderedExtra;
+      }
+    }
+    const focusPrecedentsSupplement =
+      isSharedPrefix && deltaSubset && precedentsMarkdown && focusPaths?.length
+        ? selectPrecedentsSupplement(
+            precedentsMarkdown,
+            sharedContextPaths,
+            focusPaths,
+          )
+        : "";
+    const focusIncidentMemorySupplement =
+      isSharedPrefix &&
+      deltaSubset &&
+      incidentMemoryMarkdown &&
+      focusPaths?.length
+        ? selectPrecedentsSupplement(
+            incidentMemoryMarkdown,
+            sharedContextPaths,
+            focusPaths,
+          )
+        : "";
     const commonPrompt = {
       title: pull.title,
       description: pull.description,
       pathInstructions,
       timezone: req.timezone,
       precedents: precedents || undefined,
+      precedentsSupplement: focusPrecedentsSupplement || undefined,
       hotspots: hotspotsText || undefined,
       incidentMemory: incidentMemory || undefined,
+      incidentMemorySupplement: focusIncidentMemorySupplement || undefined,
       priorDiscussions: priorDiscussions || undefined,
       promptLayout,
       ...(isSharedPrefix
@@ -3417,6 +3509,7 @@ async function produceReviewCore(input: {
           shell: hasShell,
           cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
           callSites,
+          callSitesSupplement: deltaCallSitesSupplement || undefined,
           formalSpecs,
           everystateReport,
           typeCheckReport: primaryTypeCheck.report,
@@ -3516,26 +3609,38 @@ async function produceReviewCore(input: {
               : "";
           const shardPrecedents = isSharedPrefix
             ? precedents
-            : req.precedentsText !== undefined
-              ? selectPrecedents(req.precedentsText, shard.paths)
-              : req.precedentsFile && checkoutValid
-                ? loadPrecedentsFile(
-                    req.workdir,
-                    req.precedentsFile,
-                    shard.paths,
-                  )
-                : "";
+            : precedentsMarkdown
+              ? selectPrecedents(precedentsMarkdown, shard.paths)
+              : "";
+          const shardPrecedentsSupplement =
+            isSharedPrefix && precedentsMarkdown
+              ? selectPrecedentsSupplement(
+                  precedentsMarkdown,
+                  sharedContextPaths,
+                  shard.paths,
+                )
+              : "";
           const shardIncidentMemory = isSharedPrefix
             ? incidentMemory
-            : req.incidentMemoryText !== undefined
-              ? selectPrecedents(req.incidentMemoryText, shard.paths)
-              : req.incidentMemoryFile && checkoutValid
-                ? loadIncidentMemory(
-                    req.workdir,
-                    req.incidentMemoryFile,
-                    shard.paths,
-                  )
-                : "";
+            : incidentMemoryMarkdown
+              ? selectPrecedents(incidentMemoryMarkdown, shard.paths)
+              : "";
+          const shardIncidentMemorySupplement =
+            isSharedPrefix && incidentMemoryMarkdown
+              ? selectPrecedentsSupplement(
+                  incidentMemoryMarkdown,
+                  sharedContextPaths,
+                  shard.paths,
+                )
+              : "";
+          const shardCwdPathSet = new Set(
+            shard.paths.map((p) =>
+              p.startsWith(prefix) ? p.slice(prefix.length) : p,
+            ),
+          );
+          const shardCallSitesSupplement = isSharedPrefix
+            ? computeCallSitesSupplement(shardCwdPathSet)
+            : "";
           const shardPriorDiscussions = isSharedPrefix
             ? priorDiscussions
             : prefetchedResolved?.length
@@ -3563,8 +3668,11 @@ async function produceReviewCore(input: {
             pathInstructions: shardPathInstructions,
             timezone: req.timezone,
             precedents: shardPrecedents || undefined,
+            precedentsSupplement: shardPrecedentsSupplement || undefined,
             hotspots: shardHotspots || undefined,
             incidentMemory: shardIncidentMemory || undefined,
+            incidentMemorySupplement:
+              shardIncidentMemorySupplement || undefined,
             priorDiscussions: shardPriorDiscussions || undefined,
             priorDiscussionsSupplement:
               shardPriorDiscussionsSupplement || undefined,
@@ -3618,6 +3726,7 @@ async function produceReviewCore(input: {
               shell: legHasShell,
               cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
               callSites,
+              callSitesSupplement: shardCallSitesSupplement || undefined,
               formalSpecs,
               everystateReport,
               typeCheckReport: primaryTypeCheck.report,
@@ -3728,6 +3837,7 @@ async function produceReviewCore(input: {
               shell: legHasShell,
               cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
               callSites,
+              callSitesSupplement: deltaCallSitesSupplement || undefined,
               formalSpecs,
               everystateReport,
               typeCheckReport: primaryTypeCheck.report,
@@ -4484,8 +4594,8 @@ async function produceReviewCore(input: {
               model: legModelKey,
               ...(legTargetKey ? { targetKey: legTargetKey } : {}),
               sharedPrefixHash,
-              prewarm: async (prewarmSignal) => {
-                await leg.harness.prewarm?.({
+              prewarm: async (prewarmSignal) =>
+                leg.harness.prewarm?.({
                   systemPrompt: legSystemPrompt,
                   sharedUserPrefix,
                   model: leg.model,
@@ -4503,13 +4613,21 @@ async function produceReviewCore(input: {
                   trace: tapTrace,
                   phase: leg.model ? `prewarm:${leg.model}` : "prewarm",
                   logger,
-                });
-              },
+                }),
             });
           };
 
           if (isSharded) {
-            for (const plan of shardPlans) {
+            // Only count up to `resolvedSharding.concurrency` concurrent shard
+            // sessions per leg: when shards execute serially (`concurrency: 1`),
+            // a single leg cannot race on a cold cache write and should not
+            // emit an extra warm-up call unless another reviewer or ensemble
+            // leg shares the same prefix concurrently.
+            const concurrentShardCount = Math.max(
+              1,
+              Math.min(shardPlans.length, resolvedSharding.concurrency),
+            );
+            for (const plan of shardPlans.slice(0, concurrentShardCount)) {
               const parts = agentic
                 ? plan.getAgenticPromptParts(legPrompts.hasShell, leg.reasoning)
                 : plan.getHeadlessPromptParts(leg.reasoning);

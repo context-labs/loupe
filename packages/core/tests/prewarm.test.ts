@@ -11,6 +11,7 @@ import {
 } from "@loupe/harness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { selectPrecedentsSupplement } from "../src/precedents";
 import {
   buildSharedCacheKey,
   computeSharedPrefixHash,
@@ -1226,5 +1227,364 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
       expect(fallback!.userPrompt).toContain("Reasoning effort: low.");
       expect(fallback!.userPrompt).not.toContain("Reasoning effort: high.");
     }
+  });
+
+  it("suppresses the warmed info log when a harness reports a skipped pre-warm", async () => {
+    const logger = makeLogger();
+    const skippedPrewarm = vi.fn(async () => ({
+      skipped: true as const,
+      reason: "budget-based-anthropic-thinking",
+    }));
+
+    await prewarmSharedPrefixes(
+      [
+        {
+          harnessName: "pi",
+          model: "anthropic/claude-sonnet-4-5",
+          sharedPrefixHash: "hash-skip",
+          prewarm: skippedPrewarm,
+        },
+        {
+          harnessName: "pi",
+          model: "anthropic/claude-sonnet-4-5",
+          sharedPrefixHash: "hash-skip",
+          prewarm: skippedPrewarm,
+        },
+      ],
+      { logger },
+    );
+
+    expect(skippedPrewarm).toHaveBeenCalledTimes(1);
+    expect(logger.info).not.toHaveBeenCalledWith(
+      "Warmed shared prompt prefix cache",
+      expect.anything(),
+    );
+    expect(logger.debug).toHaveBeenCalledWith(
+      "Skipped shared prompt prefix cache pre-warm",
+      expect.objectContaining({ reason: "budget-based-anthropic-thinking" }),
+    );
+  });
+
+  it("skips pre-warm for serial shards (concurrency: 1) on a single leg and pre-warms when shards run concurrently", async () => {
+    const workdir = makeWorkdir();
+    writeFileSync(join(workdir, "f1.ts"), "export const s1 = 1;\n");
+    writeFileSync(join(workdir, "f2.ts"), "export const s2 = 2;\n");
+
+    const runWithConcurrency = async (concurrency: number) => {
+      const prewarmCalls = vi.fn(async () => {});
+      const harness: Harness = {
+        name: "pi",
+        credentialKeys: [],
+        available: async () => true,
+        prewarm: prewarmCalls,
+        review: async () =>
+          JSON.stringify({
+            summary: "No issues found.",
+            findings: [],
+            concerns: [],
+          }),
+      };
+      await produceLocalReview({
+        diff: {
+          title: `serial-check-${concurrency}`,
+          description: "",
+          baseRef: "main",
+          headSha: "abc1234567890",
+          headPaths: new Set(["f1.ts", "f2.ts"]),
+          files: [
+            {
+              path: "f1.ts",
+              patch: "@@ -1,1 +1,2 @@\n+export const s1 = 1;\n",
+            },
+            {
+              path: "f2.ts",
+              patch: "@@ -1,1 +1,2 @@\n+export const s2 = 2;\n",
+            },
+          ],
+        },
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        model: "claude-opus-4-6",
+        reviewerName: "code",
+        verify: false,
+        hotspots: false,
+        promptLayout: "shared-prefix",
+        prewarmPrefix: true,
+        sharding: {
+          maxFiles: 1,
+          maxDiffChars: 10_000,
+          maxShards: 4,
+          concurrency,
+        },
+        logger: makeLogger(),
+      });
+      return prewarmCalls.mock.calls.length;
+    };
+
+    expect(await runWithConcurrency(1)).toBe(0);
+    expect(await runWithConcurrency(2)).toBe(1);
+  });
+
+  it("appends omitted shard-matching precedents and incident memory in the tail when PR-wide caps truncate", async () => {
+    const filler = "x".repeat(5_980);
+    const precedentsMd = [
+      "## f1.ts",
+      `- Accepted pattern for f1: ${filler}`,
+      "",
+      "## f2.ts",
+      "- Unique shard-2 precedent rule that must survive capping.",
+    ].join("\n");
+    const incidentMd = [
+      "## f1.ts",
+      `- Earlier incident for f1: ${filler}`,
+      "",
+      "## f2.ts",
+      "- Unique shard-2 incident postmortem rule that must survive capping.",
+    ].join("\n");
+
+    expect(
+      selectPrecedentsSupplement(precedentsMd, ["f1.ts", "f2.ts"], ["f2.ts"]),
+    ).toContain("Unique shard-2 precedent rule");
+    expect(
+      selectPrecedentsSupplement(
+        "## f2.ts\n- Fits easily.",
+        ["f1.ts", "f2.ts"],
+        ["f2.ts"],
+      ),
+    ).toBe("");
+
+    const workdir = makeWorkdir();
+    writeFileSync(join(workdir, "f1.ts"), "export const p1 = 1;\n");
+    writeFileSync(join(workdir, "f2.ts"), "export const p2 = 2;\n");
+
+    const reviewCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        reviewCalls.push(ctx);
+        return JSON.stringify({
+          summary: "No issues found.",
+          findings: [],
+          concerns: [],
+        });
+      },
+    };
+
+    await produceLocalReview({
+      diff: {
+        title: "capped precedents and incident memory",
+        description: "",
+        baseRef: "main",
+        headSha: "112233445566",
+        headPaths: new Set(["f1.ts", "f2.ts"]),
+        files: [
+          { path: "f1.ts", patch: "@@ -1,1 +1,2 @@\n+export const p1 = 1;\n" },
+          { path: "f2.ts", patch: "@@ -1,1 +1,2 @@\n+export const p2 = 2;\n" },
+        ],
+      },
+      harness,
+      harnessEnv: {},
+      conventionPaths: [],
+      workdir,
+      model: "claude-opus-4-6",
+      reviewerName: "code",
+      verify: false,
+      hotspots: false,
+      precedentsText: precedentsMd,
+      incidentMemoryText: incidentMd,
+      promptLayout: "shared-prefix",
+      prewarmPrefix: false,
+      sharding: { maxFiles: 1, maxDiffChars: 10_000, maxShards: 4 },
+      logger: makeLogger(),
+    });
+
+    expect(reviewCalls).toHaveLength(2);
+    const prefix0 = reviewCalls[0]!.userPrompt.slice(
+      0,
+      reviewCalls[0]!.sharedUserPrefixLength ?? 0,
+    );
+    const prefix1 = reviewCalls[1]!.userPrompt.slice(
+      0,
+      reviewCalls[1]!.sharedUserPrefixLength ?? 0,
+    );
+    expect(prefix0).toBe(prefix1);
+
+    const f2ShardCall = reviewCalls.find((c) =>
+      c.userPrompt.slice(c.sharedUserPrefixLength ?? 0).includes("- f2.ts"),
+    );
+    expect(f2ShardCall).toBeDefined();
+    const f2Tail = f2ShardCall!.userPrompt.slice(
+      f2ShardCall!.sharedUserPrefixLength ?? 0,
+    );
+    expect(f2Tail).toContain("Unique shard-2 precedent rule");
+    expect(f2Tail).toContain("Unique shard-2 incident postmortem rule");
+  });
+
+  it("keeps canonical call-site ordering in sharedPrefix so full and incremental peers with changed exports pre-warm together", async () => {
+    const workdir = makeWorkdir();
+    const git = (args: string[]) =>
+      execFileSync("git", args, { cwd: workdir, stdio: "pipe" });
+    git(["init"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+    writeFileSync(
+      join(workdir, "a.ts"),
+      "export function fnA() { return 1; }\n",
+    );
+    writeFileSync(
+      join(workdir, "b.ts"),
+      "export function fnB() { return 1; }\n",
+    );
+    writeFileSync(
+      join(workdir, "caller.ts"),
+      'import { fnA } from "./a";\nimport { fnB } from "./b";\nexport const run = () => fnA() + fnB();\n',
+    );
+    git(["add", "."]);
+    git(["commit", "-m", "init"]);
+    writeFileSync(
+      join(workdir, "a.ts"),
+      "export function fnA() { return 2; }\n",
+    );
+    git(["add", "a.ts"]);
+    git(["commit", "-m", "update a"]);
+    const priorSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: workdir,
+      encoding: "utf8",
+    }).trim();
+    writeFileSync(
+      join(workdir, "b.ts"),
+      "export function fnB() { return 2; }\n",
+    );
+    git(["add", "b.ts"]);
+    git(["commit", "-m", "update b"]);
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: workdir,
+      encoding: "utf8",
+    }).trim();
+
+    const logger = makeLogger();
+    const prewarmCalls: HarnessPrewarmContext[] = [];
+    const reviewCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      prewarm: async (ctx) => {
+        prewarmCalls.push(ctx);
+      },
+      review: async (ctx) => {
+        reviewCalls.push(ctx);
+        return JSON.stringify({
+          summary: "No issues found.",
+          findings: [],
+          concerns: [],
+        });
+      },
+    };
+
+    const prefetchedPull: PullContext = {
+      title: "canonical call sites shared prefix",
+      description: "",
+      baseSha: priorSha,
+      headSha,
+      headPaths: new Set(["a.ts", "b.ts", "caller.ts"]),
+      files: [
+        {
+          path: "a.ts",
+          patch:
+            "@@ -1,1 +1,1 @@\n-export function fnA() { return 1; }\n+export function fnA() { return 2; }\n",
+        },
+        {
+          path: "b.ts",
+          patch:
+            "@@ -1,1 +1,1 @@\n-export function fnB() { return 1; }\n+export function fnB() { return 2; }\n",
+        },
+      ],
+    };
+    const prefetchedHistory: PullHistory = {
+      self: "loupe[bot]",
+      issueComments: [
+        {
+          user: { login: "loupe[bot]" },
+          body: `<!-- loupe:summary:delta-rev sha=${priorSha} -->`,
+        },
+      ],
+      reviews: Promise.resolve([]),
+    };
+    const runCache = {
+      ...createReviewRunCache(),
+      prewarmCoordinator: createPrefixPrewarmCoordinator(
+        ["full-rev", "delta-rev"],
+        { logger },
+      ),
+    };
+    const stubOctokit = {} as never;
+    const ref = { owner: "o", repo: "r", pull_number: 2 };
+
+    await Promise.all([
+      produceReview({
+        octokit: stubOctokit,
+        ref,
+        prefetchedPull,
+        prefetchedHistory,
+        prefetchedResolved: [],
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        verifiedHeadSha: headSha,
+        model: "claude-opus-4-6",
+        reviewerName: "full-rev",
+        full: true,
+        verify: false,
+        hotspots: false,
+        promptLayout: "shared-prefix",
+        prewarmPrefix: true,
+        runCache,
+        prewarmParticipantId: "full-rev",
+        logger,
+      }),
+      produceReview({
+        octokit: stubOctokit,
+        ref,
+        prefetchedPull,
+        prefetchedHistory,
+        prefetchedResolved: [],
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        verifiedHeadSha: headSha,
+        model: "claude-opus-4-6",
+        reviewerName: "delta-rev",
+        verify: false,
+        hotspots: false,
+        promptLayout: "shared-prefix",
+        prewarmPrefix: true,
+        runCache,
+        prewarmParticipantId: "delta-rev",
+        logger,
+      }),
+    ]);
+
+    expect(prewarmCalls).toHaveLength(1);
+    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("fnA");
+    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("fnB");
+    expect(reviewCalls).toHaveLength(2);
+    expect(
+      reviewCalls[0]!.userPrompt.slice(
+        0,
+        reviewCalls[0]!.sharedUserPrefixLength ?? 0,
+      ),
+    ).toBe(
+      reviewCalls[1]!.userPrompt.slice(
+        0,
+        reviewCalls[1]!.sharedUserPrefixLength ?? 0,
+      ),
+    );
   });
 });

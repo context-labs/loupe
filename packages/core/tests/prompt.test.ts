@@ -1441,4 +1441,46 @@ describe("shared-prefix prompt layout", () => {
     expect(parts.tail).toContain("<reviewer-instructions>");
     expect(parts.tail).toContain("Trusted reviewer instructions only.");
   });
+
+  it("keeps total inlined diff characters within inlineDiffMaxChars on shared-prefix incremental runs while preserving sharedPrefix", () => {
+    const fullFiles: DiffFile[] = [
+      {
+        path: "src/a.ts",
+        patch: `@@ -1,1 +1,1 @@\n-const a = 0;\n+const a = "${"x".repeat(400)}";\n`,
+      },
+      {
+        path: "src/b.ts",
+        patch: `@@ -1,1 +1,1 @@\n-const b = 0;\n+const b = "${"y".repeat(400)}";\n`,
+      },
+    ];
+    const fullParts = buildUserPromptParts({
+      title: "Budgeted incremental PR",
+      description: "",
+      files: fullFiles,
+      diffPath: "/tmp/loupe/pr.diff",
+      inlineDiffMaxChars: 1_050,
+      timezone: "UTC",
+      promptLayout: "shared-prefix",
+      reviewerGuidance: "Full reviewer.",
+    });
+    const largeDelta = `diff --git a/src/b.ts b/src/b.ts\n+const delta = "${"z".repeat(400)}";\n`;
+    const incrementalParts = buildUserPromptParts({
+      title: "Budgeted incremental PR",
+      description: "",
+      files: fullFiles,
+      diffPath: "/tmp/loupe/pr.diff",
+      inlineDiffMaxChars: 1_050,
+      timezone: "UTC",
+      promptLayout: "shared-prefix",
+      reviewerGuidance: "Delta reviewer.",
+      focusPaths: ["src/b.ts"],
+      deltaDiff: largeDelta,
+    });
+
+    // Shared prefix remains byte-identical across full and incremental peers.
+    expect(incrementalParts.sharedPrefix).toBe(fullParts.sharedPrefix);
+    // Remaining budget after inlining the full scoped diff is < 200 chars, so
+    // the oversized delta diff is omitted rather than exceeding inlineDiffMaxChars.
+    expect(incrementalParts.tail).not.toContain("Changes since prior review");
+  });
 });

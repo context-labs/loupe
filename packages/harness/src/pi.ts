@@ -45,6 +45,7 @@ import {
   type HarnessCacheTargetContext,
   type HarnessContext,
   type HarnessPrewarmContext,
+  type HarnessPrewarmResult,
   type PromptCacheRetention,
   type ReasoningEffort,
   type WhipConfig,
@@ -1799,14 +1800,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         return ctx.model?.trim().toLowerCase() || "(default)";
       }
     },
-    prewarm: async (ctx: HarnessPrewarmContext): Promise<void> => {
+    prewarm: async (
+      ctx: HarnessPrewarmContext,
+    ): Promise<HarnessPrewarmResult | void> => {
       const cacheRetention: CacheRetention =
         ctx.cacheRetention ?? options?.cacheRetention ?? "short";
-      if (cacheRetention === "none" || !ctx.sharedUserPrefix.trim()) {
-        return;
+      if (cacheRetention === "none") {
+        return { skipped: true, reason: "cache-disabled" };
+      }
+      if (!ctx.sharedUserPrefix.trim()) {
+        return { skipped: true, reason: "empty-prefix" };
       }
       if (ctx.signal?.aborted) {
-        return;
+        return { skipped: true, reason: "aborted" };
       }
       const secrets: string[] = [
         ...envSecretValues(process.env),
@@ -1852,7 +1858,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               reasoning: prewarmReasoning,
             },
           );
-          return;
+          return { skipped: true, reason: "budget-based-anthropic-thinking" };
         }
         const prewarmMaxTokens = resolved.model.api.endsWith("-responses")
           ? 16
@@ -1960,6 +1966,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               if (next.done) break;
               const event = next.value;
               if (event.type === "error") {
+                const usageEvent = buildUsageEvent(
+                  event.error,
+                  Math.max(0, Date.now() - startedAt),
+                );
+                if (usageEvent && ctx.trace) {
+                  ctx.trace({
+                    ...usageEvent,
+                    model:
+                      ctx.model?.trim() ||
+                      `${resolved.model.provider}/${resolved.model.id}`,
+                    phase: ctx.phase ?? "prewarm",
+                  });
+                }
                 const rawMsg =
                   event.error.errorMessage ??
                   "pi shared-prefix pre-warm failed";

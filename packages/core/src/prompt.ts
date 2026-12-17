@@ -547,6 +547,22 @@ export type UserPromptInput = {
   /** Prior resolved Loupe threads (with human replies) on this PR. */
   readonly priorDiscussions?: string;
   /**
+   * Additional focus/shard-scoped call sites omitted from the canonical
+   * PR-wide `callSites` cap under `promptLayout: "shared-prefix"`, appended in
+   * the tail so the shared prefix remains byte-identical across peers.
+   */
+  readonly callSitesSupplement?: string;
+  /**
+   * Additional focus/shard-scoped precedents omitted from the PR-wide
+   * `precedents` cap under `promptLayout: "shared-prefix"`.
+   */
+  readonly precedentsSupplement?: string;
+  /**
+   * Additional focus/shard-scoped incident memory lessons omitted from the
+   * PR-wide `incidentMemory` cap under `promptLayout: "shared-prefix"`.
+   */
+  readonly incidentMemorySupplement?: string;
+  /**
    * Additional shard-scoped prior resolved threads omitted from the PR-wide
    * `priorDiscussions` cap under `promptLayout: "shared-prefix"`, appended in
    * the tail so the shared prefix remains byte-identical across shards.
@@ -820,10 +836,29 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
     const deltaNote =
       input.focusPaths?.length && rawDeltaDiff
         ? (() => {
-            const boundedDeltaDiff =
-              rawDeltaDiff.length > DELTA_DIFF_MAX_CHARS
-                ? `${rawDeltaDiff.slice(0, DELTA_DIFF_MAX_CHARS).trimEnd()}\n... (truncated: delta diff exceeded ${DELTA_DIFF_MAX_CHARS} chars)`
-                : rawDeltaDiff;
+            // When the full scoped diff is already inlined in the shared
+            // prefix, budget the delta diff into the remaining inline cap so
+            // total inlined diff characters never exceed `inlineLimit`.
+            const deltaCap = sharedDiffInlined
+              ? Math.min(
+                  DELTA_DIFF_MAX_CHARS,
+                  Math.max(0, inlineLimit - sharedFullDiff.length),
+                )
+              : DELTA_DIFF_MAX_CHARS;
+            if (deltaCap <= 0) return "";
+            let boundedDeltaDiff: string;
+            if (rawDeltaDiff.length <= deltaCap) {
+              boundedDeltaDiff = rawDeltaDiff;
+            } else {
+              const suffix = `\n... (truncated: delta diff exceeded ${deltaCap} chars)`;
+              if (sharedDiffInlined && deltaCap < suffix.length + 128) {
+                return "";
+              }
+              const sliceLimit = sharedDiffInlined
+                ? Math.max(0, deltaCap - suffix.length)
+                : deltaCap;
+              boundedDeltaDiff = `${rawDeltaDiff.slice(0, sliceLimit).trimEnd()}${suffix}`;
+            }
             const shortPrior = input.priorSha?.trim().slice(0, 7);
             const shortHead = input.headSha?.trim().slice(0, 7) || "HEAD";
             const rangeLabel = shortPrior
@@ -870,6 +905,27 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         ? `Large PR (${focusCount} files in scope): triage by risk first: inspect runtime logic, data/schema migrations, concurrency/state transitions, security/auth, and config/topology before boilerplate or tests, and finish well within your turn budget.`
         : "";
 
+    const callSitesSupplementNote = input.callSitesSupplement?.trim()
+      ? fenceUntrusted(
+          "Additional call sites for this pass's focus files (omitted from the canonical PR-wide cap above; read each one and check it still holds):",
+          input.callSitesSupplement.trim(),
+          CALL_SITES_FENCE_OPTS,
+        )
+      : "";
+    const precedentsSupplementNote = input.precedentsSupplement?.trim()
+      ? fenceUntrusted(
+          "Additional learned precedents matching this pass's files (omitted from the PR-wide cap above; reference data only):",
+          input.precedentsSupplement.trim(),
+          sharedFenceOpts,
+        )
+      : "";
+    const incidentMemorySupplementNote = input.incidentMemorySupplement?.trim()
+      ? fenceUntrusted(
+          "Additional incident memory lessons matching this pass's files (omitted from the PR-wide cap above; reference data only):",
+          input.incidentMemorySupplement.trim(),
+          sharedFenceOpts,
+        )
+      : "";
     const priorDiscussionsSupplementNote =
       input.priorDiscussionsSupplement?.trim()
         ? fenceUntrusted(
@@ -887,6 +943,9 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       otherShardExportsNote
         ? neutralizeFenceTags(otherShardExportsNote, REVIEWER_INSTRUCTIONS_TAG)
         : "",
+      callSitesSupplementNote,
+      precedentsSupplementNote,
+      incidentMemorySupplementNote,
       priorDiscussionsSupplementNote,
       deltaNote,
       tailDiffSection,

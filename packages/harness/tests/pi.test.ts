@@ -9114,9 +9114,9 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
     expect(anthropicAdaptiveCalls[0]!.maxTokens).toBe(1);
     expect(anthropicAdaptiveCalls[0]!.reasoning).toBe("high");
 
-    // 3. Budget-based Anthropic thinking model: skips warm-up cleanly.
+    // 3. Budget-based Anthropic thinking model: returns explicit skipped result without sending a request.
     const budgetStreamFn = vi.fn<StreamFn>();
-    await piHarness({
+    const skippedRes = await piHarness({
       streamFn: budgetStreamFn,
       modelOverrides: {
         "anthropic/claude-sonnet-4-5": {
@@ -9136,5 +9136,61 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
     });
 
     expect(budgetStreamFn).not.toHaveBeenCalled();
+    expect(skippedRes).toEqual({
+      skipped: true,
+      reason: "budget-based-anthropic-thinking",
+    });
+
+    // 4. Error event carrying billable partial usage emits a usage trace event before throwing.
+    const errTraceEvents: HarnessTraceEvent[] = [];
+    const errorWithUsageStreamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const errMsg = makeAssistantMessage(model, [], "error");
+        errMsg.errorMessage = "upstream error after prompt processing";
+        errMsg.usage = {
+          input: 900,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 900,
+          totalTokens: 1800,
+          cost: {
+            input: 0.001,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0.002,
+            total: 0.003,
+          },
+        };
+        stream.push({ type: "error", reason: "error", error: errMsg });
+      });
+      return stream;
+    };
+
+    await expect(
+      piHarness({ streamFn: errorWithUsageStreamFn }).prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "openai/gpt-5.4",
+        agentic: false,
+        workdir,
+        env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+        cacheRetention: "short",
+        trace: (ev) => errTraceEvents.push(ev),
+        phase: "prewarm:openai/gpt-5.4",
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow("upstream error after prompt processing");
+
+    const errUsageEvents = errTraceEvents.filter((e) => e.type === "usage");
+    expect(errUsageEvents).toHaveLength(1);
+    expect(errUsageEvents[0]).toMatchObject({
+      type: "usage",
+      inputTokens: 900,
+      cacheWriteTokens: 900,
+      costUsd: 0.003,
+      model: "openai/gpt-5.4",
+      phase: "prewarm:openai/gpt-5.4",
+    });
   });
 });
