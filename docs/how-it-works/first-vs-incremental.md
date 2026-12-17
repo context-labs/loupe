@@ -1,7 +1,7 @@
 # First run vs later runs
 
 
-The only state loupe keeps is a SHA inside its own comments. Each reviewer keeps its own.
+The only state loupe keeps is embedded inside its own comments: each reviewer's summary SHA marker (`<!-- loupe:summary:<reviewer> sha=<head> -->`) plus, on clean non-degraded runs when `incremental.patchIdSkip` is not `"off"`, an optional size-bounded `<!-- loupe:patches:<reviewer> ... -->` marker storing the PR merge-base SHA and per-file patch fingerprints. Each reviewer keeps its own.
 
 ## Decision
 
@@ -19,8 +19,8 @@ flowchart TD
     C -->|yes| FULL
     C -->|no| CMP[repos.compareCommits sha..head]
     CMP -->|error or 300-file cap, and local git fallback unavailable| UNK
-    CMP -->|delta| INC[Incremental run: reassess in-scope delta files, whole in-scope diff as context]
-    INC -->|0 files| KEEP[No review or summary checkpoint; sweep stranded threads and forward clearance IDs]
+    CMP -->|delta| INC[Incremental run: evaluate patchIdSkip, reassess in-scope delta files, whole in-scope diff as context]
+    INC -->|0 files or all patch-id skipped cleanly| KEEP[No review or summary checkpoint; sweep stranded threads and forward clearance IDs]
 ```
 
 The "sha equals head" case happens on `reopened` or `ready_for_review` with no new commits, and on a manual re-run. Treating it as a full run means the review is recomputed and replaced, not skipped.
@@ -44,6 +44,14 @@ This is the **next push** loop from the [overview](./README.md#30-second-picture
 ## Push that changes nothing in scope
 
 Head moves to C, `compareCommits B..C` returns only files outside this reviewer's globs. The reviewer logs "keeping prior comments" and writes no review or summary checkpoint (it may still sweep threads stranded on renamed or deleted paths, posting stranded-clearance replies when resolution fails and forwarding those cleared thread IDs to stale-review dismissal). The summary still says `sha=B`, so the next push compares from B, not C. This differs from a **scope-cleared** reviewer (no changed PR file left in its scope, or its `whenChanged` trigger stopped matching), which sweeps its stale threads, writes a clean `<!-- loupe:stub:scope-cleared -->` section, and advances its marker to C or writes `<!-- loupe:baseline-reset:<reviewer> -->`; see [A review run](./review-run.md#step-by-step).
+
+## Rebase-immune patch-id incremental skip (`incremental.patchIdSkip`)
+
+On incremental (`delta`) runs where a prior clean summary persisted `<!-- loupe:patches:<reviewer> ... -->` (bounded to 4,096 characters / 100 files), loupe compares each delta file's current composite fingerprint (`git patch-id --stable` paired with a rebase-immune, whitespace-preserving strict fingerprint) against the stored fingerprint before assembling prompts or sharding:
+
+- **Modes & kill switch:** `"shadow"` (default) computes and logs structured `patchIdSkipShadow` telemetry (`wouldSkipFiles`, `keptFiles`, `guardReasons`) without skipping any file; `"on"` skips eligible files; `"off"` disables both evaluation and patch marker persistence. Precedence: `LOUPE_PATCH_ID_SKIP` env (unconditional kill switch when set to `"off"`) > `patch-id-skip` Action input > per-reviewer `incremental.patchIdSkip` > top-level `incremental.patchIdSkip` > `"shadow"`.
+- **Fail-open semantic-conflict guards:** A matching file is skip-eligible only when: (1) both prior and current actual PR merge-base SHAs are known (via local `git merge-base` or GitHub `compareCommits` `merge_base_commit.sha`, never base branch tips), and if the merge base moved, `changedFilesBetween(oldMergeBase, newMergeBase)` succeeded below the 300-file cap without touching the file, a workspace manifest, an imported dependency, or a changed-export call site; (2) open Loupe thread lookup succeeded without pagination truncation and the file has no open Loupe review thread; and (3) any configured `verifyCommand` for the scope completed cleanly (`status === "ran"`, `exit === 0`, zero diagnostics).
+- **Thread safety:** Skipped files are excluded from `refreshPaths` so prior threads on skipped files are never auto-resolved; when all delta files skip cleanly, loupe still runs `verifyCommand` and sweeps stranded threads before returning early without posting a review.
 
 ## Forced full run
 

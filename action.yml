@@ -187,5 +187,6 @@ runs:
         LOUPE_STREAMING_PUBLICATION: ${{ inputs.streaming-publication }}
         LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache || env.LOUPE_PROMPT_CACHE }}
         LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}
-        LOUPE_PATCH_ID_SKIP: ${{ inputs.patch-id-skip || env.LOUPE_PATCH_ID_SKIP }}
+        LOUPE_PATCH_ID_SKIP_INPUT: ${{ inputs.patch-id-skip }}
+        LOUPE_PATCH_ID_SKIP: ${{ env.LOUPE_PATCH_ID_SKIP }}
       run: bun run packages/action/src/main.ts

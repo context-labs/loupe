@@ -149,14 +149,20 @@ describe("CLI helpers", () => {
     expect(resolved.dirs).toEqual(["packages/api"]);
 
     // Without explicit CLI overrides, reviewer and settings defaults apply.
+    // An empty reviewer `incremental: {}` must NOT erase top-level `patchIdSkip`.
     const fromConfig = resolveCliReviewerOptions({
       reviewer: {
         ...reviewer,
         verify: undefined,
         promptCache: undefined,
         cacheRetention: undefined,
+        incremental: {},
       },
-      settings: { verify: false, promptCache: false },
+      settings: {
+        verify: false,
+        promptCache: false,
+        incremental: { patchIdSkip: "on" },
+      },
       cli: {
         verify: true,
         verifyExplicit: false,
@@ -178,6 +184,7 @@ describe("CLI helpers", () => {
     expect(fromConfig.cacheRetention).toBe("long");
     expect(fromConfig.reasoning).toBe("low");
     expect(fromConfig.profile).toBe("quiet");
+    expect(fromConfig.incremental).toEqual({ patchIdSkip: "on" });
   });
 
   it("renders PR-level concerns in loupe local text output", () => {

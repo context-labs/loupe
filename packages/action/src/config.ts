@@ -107,6 +107,7 @@ const envSchema = z.object({
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
   LOUPE_CACHE_RETENTION: optionalInput,
+  LOUPE_PATCH_ID_SKIP_INPUT: optionalInput,
   LOUPE_PATCH_ID_SKIP: optionalInput,
 });
 
@@ -370,7 +371,11 @@ export function loadConfig(
   const explicitPriorComments = asPriorComments(env.LOUPE_PRIOR_COMMENTS);
   const explicitPromptCache = env.LOUPE_PROMPT_CACHE;
   const explicitCacheRetention = asCacheRetention(env.LOUPE_CACHE_RETENTION);
-  const explicitPatchIdSkip = asPatchIdSkipMode(env.LOUPE_PATCH_ID_SKIP);
+  const envPatchIdSkip = asPatchIdSkipMode(env.LOUPE_PATCH_ID_SKIP);
+  const inputPatchIdSkip = asPatchIdSkipMode(env.LOUPE_PATCH_ID_SKIP_INPUT);
+  // Workflow env `LOUPE_PATCH_ID_SKIP` takes precedence over `patch-id-skip`
+  // input so `LOUPE_PATCH_ID_SKIP=off` always works as an emergency kill switch.
+  const explicitPatchIdSkip = envPatchIdSkip ?? inputPatchIdSkip;
   const explicitIncremental: IncrementalConfig | undefined =
     explicitPatchIdSkip !== undefined
       ? { patchIdSkip: explicitPatchIdSkip }
@@ -465,7 +470,10 @@ export function loadConfig(
     maxComments: explicitMaxComments ?? file.maxComments,
     inlineDiffMaxChars: file.inlineDiffMaxChars,
     sharding: file.sharding,
-    incremental: explicitIncremental ?? file.incremental,
+    incremental: (() => {
+      const patchIdSkip = explicitPatchIdSkip ?? file.incremental?.patchIdSkip;
+      return patchIdSkip !== undefined ? { patchIdSkip } : undefined;
+    })(),
     priorComments: explicitPriorComments ?? file.priorComments,
     procedure: file.procedure,
     crossReviewerDedup:

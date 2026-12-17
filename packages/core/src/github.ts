@@ -980,6 +980,75 @@ export async function changedFilesBetween(
 }
 
 /**
+ * Resolve the actual merge-base commit SHA between a PR's base branch tip and
+ * its head commit. Prefers local `git merge-base` when both commits are
+ * present in `opts.workdir`, falling back to GitHub's `repos.compareCommits`
+ * `merge_base_commit.sha`. Returns `undefined` when the merge base cannot be
+ * established (fail open).
+ */
+export async function resolvePullMergeBaseSha(
+  octokit: Octokit,
+  ref: PullRef,
+  baseSha: string | undefined,
+  headSha: string | undefined,
+  opts?: {
+    readonly workdir?: string;
+    readonly token?: string;
+    readonly logger?: Logger;
+  },
+): Promise<string | undefined> {
+  if (
+    !baseSha ||
+    !headSha ||
+    !GIT_SHA_RE.test(baseSha) ||
+    !GIT_SHA_RE.test(headSha)
+  ) {
+    return undefined;
+  }
+  if (opts?.workdir && existsSync(opts.workdir)) {
+    const local = spawnSync("git", ["merge-base", baseSha, headSha], {
+      cwd: opts.workdir,
+      env: minimalGitEnv(opts.token),
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
+    const localSha = local.stdout?.trim().toLowerCase();
+    if (
+      local.status === 0 &&
+      !local.error &&
+      localSha &&
+      GIT_SHA_RE.test(localSha)
+    ) {
+      return localSha;
+    }
+  }
+  if (typeof octokit.repos?.compareCommits !== "function") {
+    return undefined;
+  }
+  try {
+    const { data } = await octokit.repos.compareCommits({
+      owner: ref.owner,
+      repo: ref.repo,
+      base: baseSha,
+      head: headSha,
+    });
+    const sha = data.merge_base_commit?.sha?.trim().toLowerCase();
+    return sha && GIT_SHA_RE.test(sha) ? sha : undefined;
+  } catch (err) {
+    opts?.logger?.warn(
+      "Merge-base SHA lookup failed for patch-id skip; failing open",
+      {
+        baseSha: baseSha.slice(0, 9),
+        headSha: headSha.slice(0, 9),
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return undefined;
+  }
+}
+
+/**
  * Fetch the target repo's own convention docs at the PR head, in priority
  * order. Concatenated so the reviewer enforces the repo's actual rules rather
  * than a vendored copy. Missing files are skipped silently.
@@ -2018,13 +2087,16 @@ async function isAuthorizedResolver(
 }
 
 /** Shared walker over this PR's loupe-authored review threads, selecting either
- * the resolved or the unresolved ones. */
+ * the resolved or the unresolved ones, along with whether pagination hit MAX_PAGES. */
 async function listLoupeFindingsByResolution(
   octokit: Octokit,
   ref: PullRef,
   resolved: boolean,
   reviewers?: ReadonlySet<string>,
-): Promise<OpenLoupeFinding[]> {
+): Promise<{
+  readonly findings: OpenLoupeFinding[];
+  readonly truncated: boolean;
+}> {
   const self = await getSelfLogin(octokit);
   const findings: OpenLoupeFinding[] = [];
   let after: string | null = null;
@@ -2166,33 +2238,51 @@ async function listLoupeFindingsByResolution(
     }
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (after && ++pages < MAX_PAGES);
-  return findings.sort(
+  const truncated = Boolean(after);
+  findings.sort(
     (a, b) =>
       a.path.localeCompare(b.path) ||
       (a.line ?? 0) - (b.line ?? 0) ||
       a.reviewer.localeCompare(b.reviewer),
   );
+  return { findings, truncated };
+}
+
+/** List unresolved findings across configured reviewers together with whether
+ * pagination hit the page cap (truncated scans fail open for skip guards). */
+export function listOpenLoupeFindingsDetailed(
+  octokit: Octokit,
+  ref: PullRef,
+  _headSha: string,
+  reviewers?: ReadonlySet<string>,
+): Promise<{
+  readonly findings: OpenLoupeFinding[];
+  readonly truncated: boolean;
+}> {
+  return listLoupeFindingsByResolution(octokit, ref, false, reviewers);
 }
 
 /** List unresolved findings across configured reviewers, including findings
  * retained by incremental reviews from an earlier head. */
-export function listOpenLoupeFindings(
+export async function listOpenLoupeFindings(
   octokit: Octokit,
   ref: PullRef,
   _headSha: string,
   reviewers?: ReadonlySet<string>,
 ): Promise<OpenLoupeFinding[]> {
-  return listLoupeFindingsByResolution(octokit, ref, false, reviewers);
+  return (await listLoupeFindingsByResolution(octokit, ref, false, reviewers))
+    .findings;
 }
 
 /** List findings whose thread a human has RESOLVED, i.e. dismissed as not-a-bug
  * or already fixed. These are the signal for not re-raising the same finding. */
-export function listResolvedLoupeFindings(
+export async function listResolvedLoupeFindings(
   octokit: Octokit,
   ref: PullRef,
   reviewers?: ReadonlySet<string>,
 ): Promise<OpenLoupeFinding[]> {
-  return listLoupeFindingsByResolution(octokit, ref, true, reviewers);
+  return (await listLoupeFindingsByResolution(octokit, ref, true, reviewers))
+    .findings;
 }
 
 const RESOLVE_THREAD_MUTATION = `

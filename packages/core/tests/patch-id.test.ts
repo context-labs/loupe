@@ -15,10 +15,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildNextPersistedPatchState,
   computeFilePatchId,
+  computeFileSkipFingerprint,
+  computeFileStrictPatchId,
   encodePatchesMarker,
   evaluatePatchIdSkip,
   formatCanonicalFileDiff,
   getLastReviewed,
+  listOpenLoupeFindingsDetailed,
   MAX_PATCH_MARKER_CHARS,
   MAX_PERSISTED_PATCH_FILES,
   MERGE_BASE_DELTA_CAP,
@@ -331,16 +334,98 @@ describe("computeFilePatchId (git patch-id --stable parity)", () => {
       computeFilePatchId({ path: "empty.ts", patch: "   " }),
     ).toBeUndefined();
   });
+
+  it("preserves whitespace, indentation, and line boundaries in strict skip fingerprints while staying rebase-immune", () => {
+    const beforeRebase: DiffFile = {
+      path: "src/auth.ts",
+      patch: [
+        "@@ -10,3 +10,3 @@ export function role() {",
+        " export function role() {",
+        '-  return "guest";',
+        '+  return "admin user";',
+        " }",
+      ].join("\n"),
+    };
+    const afterRebase: DiffFile = {
+      path: "src/auth.ts",
+      patch: [
+        "@@ -95,3 +102,3 @@ export function role() {",
+        " export function role() {",
+        '-  return "guest";',
+        '+  return "admin user";',
+        " }",
+      ].join("\n"),
+    };
+    const whitespaceEdit: DiffFile = {
+      path: "src/auth.ts",
+      patch: [
+        "@@ -10,3 +10,3 @@ export function role() {",
+        " export function role() {",
+        '-  return "guest";',
+        '+  return "adminuser";',
+        " }",
+      ].join("\n"),
+    };
+
+    // git patch-id --stable intentionally ignores whitespace, so both strings collide there.
+    expect(computeFilePatchId(beforeRebase)).toBe(
+      computeFilePatchId(whitespaceEdit),
+    );
+    // Strict fingerprint and composite skip fingerprint stay identical across rebase...
+    expect(computeFileStrictPatchId(beforeRebase)).toBe(
+      computeFileStrictPatchId(afterRebase),
+    );
+    expect(computeFileSkipFingerprint(beforeRebase)).toBe(
+      computeFileSkipFingerprint(afterRebase),
+    );
+    // ...but distinguish whitespace/string-literal edits so they never skip!
+    expect(computeFileStrictPatchId(beforeRebase)).not.toBe(
+      computeFileStrictPatchId(whitespaceEdit),
+    );
+    expect(computeFileSkipFingerprint(beforeRebase)).not.toBe(
+      computeFileSkipFingerprint(whitespaceEdit),
+    );
+    expect(
+      patchIdMatches(
+        computeFileSkipFingerprint(beforeRebase),
+        computeFileSkipFingerprint(whitespaceEdit),
+      ),
+    ).toBe(false);
+
+    // Python indentation change must also produce a distinct skip fingerprint.
+    const pyBefore: DiffFile = {
+      path: "pkg/guard.py",
+      patch: "@@ -1,2 +1,3 @@\n if ok:\n+    allow()\n     return True",
+    };
+    const pyAfter: DiffFile = {
+      path: "pkg/guard.py",
+      patch: "@@ -1,2 +1,3 @@\n if ok:\n+  allow()\n     return True",
+    };
+    expect(computeFileSkipFingerprint(pyBefore)).not.toBe(
+      computeFileSkipFingerprint(pyAfter),
+    );
+
+    // Legacy single-hash patch IDs fail open (never match composite tokens).
+    expect(
+      patchIdMatches(
+        "abcdef0123456789",
+        computeFileSkipFingerprint(beforeRebase),
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("patches marker persistence & parsing", () => {
   it("round-trips compact baseSha and filePatchIds and enforces caps", () => {
-    const patchId = "abcdef0123456789fedcba9876543210abcdef01";
+    const patchIdA =
+      "abcdef0123456789fedcba9876543210abcdef01.11223344556677889900aabbccddeeff";
+    const patchIdB =
+      "1234567890abcdef1234567890abcdef12345678.ffeeddccbbaa99887766554433221100";
     const marker = encodePatchesMarker("code", {
       baseSha: SHA_BASE_1,
       filePatchIds: {
-        "src/a.ts": patchId,
-        "src/b.ts": "1234567890abcdef1234567890abcdef12345678",
+        "src/a.ts": patchIdA,
+        "src/b.ts": patchIdB,
       },
     });
     expect(marker).toBeDefined();
@@ -354,25 +439,32 @@ describe("patches marker persistence & parsing", () => {
     expect(parsed).toEqual({
       baseSha: SHA_BASE_1,
       filePatchIds: {
-        "src/a.ts": patchId.slice(0, 16),
-        "src/b.ts": "1234567890abcdef",
+        "src/a.ts": "abcdef0123456789.1122334455667788",
+        "src/b.ts": "1234567890abcdef.ffeeddccbbaa9988",
       },
     });
-    expect(patchIdMatches(parsed!.filePatchIds["src/a.ts"], patchId)).toBe(
+    expect(patchIdMatches(parsed!.filePatchIds["src/a.ts"], patchIdA)).toBe(
       true,
     );
     expect(
       patchIdMatches(
         parsed!.filePatchIds["src/a.ts"],
-        "0000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000.11223344556677889900aabbccddeeff",
+      ),
+    ).toBe(false);
+    expect(
+      patchIdMatches(
+        parsed!.filePatchIds["src/a.ts"],
+        "abcdef0123456789fedcba9876543210abcdef01.00000000000000000000000000000000",
       ),
     ).toBe(false);
 
     // Bounded size and file count caps prevent PR comment bloat.
     const many: Record<string, string> = {};
     for (let i = 0; i < MAX_PERSISTED_PATCH_FILES + 80; i += 1) {
+      const hex = i.toString(16).padStart(16, "a");
       many[`packages/module-${i}/src/very-long-component-filename-${i}.ts`] =
-        `${i.toString(16).padStart(40, "a")}`;
+        `${hex}.${hex}`;
     }
     const capped = encodePatchesMarker("code", {
       baseSha: SHA_BASE_1,
@@ -388,9 +480,11 @@ describe("patches marker persistence & parsing", () => {
   });
 
   it("ignores inline spoofed patches markers and degraded comments in getLastReviewed", async () => {
+    const token =
+      "0123456789abcdef0123456789abcdef01234567.fedcba9876543210fedcba9876543210";
     const validMarker = encodePatchesMarker("code", {
       baseSha: SHA_BASE_1,
-      filePatchIds: { "src/a.ts": "0123456789abcdef0123456789abcdef01234567" },
+      filePatchIds: { "src/a.ts": token },
     })!;
     expect(
       parseLastPatchesMarker(`prose ${validMarker}`, "code"),
@@ -436,7 +530,7 @@ describe("patches marker persistence & parsing", () => {
       expect(clean.sha).toBe(SHA_HEAD_1);
       expect(clean.patches).toEqual({
         baseSha: SHA_BASE_1,
-        filePatchIds: { "src/a.ts": "0123456789abcdef" },
+        filePatchIds: { "src/a.ts": "0123456789abcdef.fedcba9876543210" },
       });
     }
 
@@ -510,7 +604,9 @@ describe("patches marker persistence & parsing", () => {
 
     const patchState: PersistedPatchState = {
       baseSha: SHA_BASE_1,
-      filePatchIds: { "src/a.ts": "abcdef0123456789abcdef0123456789abcdef01" },
+      filePatchIds: {
+        "src/a.ts": "abcdef0123456789.0123456789abcdef",
+      },
     };
 
     const body = await postReview(
@@ -530,7 +626,7 @@ describe("patches marker persistence & parsing", () => {
     );
     expect(parseLastPatchesMarker(body, "code")).toEqual({
       baseSha: SHA_BASE_1,
-      filePatchIds: { "src/a.ts": "abcdef0123456789" },
+      filePatchIds: { "src/a.ts": "abcdef0123456789.0123456789abcdef" },
     });
 
     // Combined summary posts it first, then retains it on a later update that omits "code".
@@ -543,7 +639,7 @@ describe("patches marker persistence & parsing", () => {
     expect(createdComments).toHaveLength(1);
     expect(parseLastPatchesMarker(createdComments[0]!, "code")).toEqual({
       baseSha: SHA_BASE_1,
-      filePatchIds: { "src/a.ts": "abcdef0123456789" },
+      filePatchIds: { "src/a.ts": "abcdef0123456789.0123456789abcdef" },
     });
 
     const existingList = [
@@ -572,7 +668,7 @@ describe("patches marker persistence & parsing", () => {
     expect(updatedComments).toHaveLength(1);
     expect(parseLastPatchesMarker(updatedComments[0]!, "code")).toEqual({
       baseSha: SHA_BASE_1,
-      filePatchIds: { "src/a.ts": "abcdef0123456789" },
+      filePatchIds: { "src/a.ts": "abcdef0123456789.0123456789abcdef" },
     });
   });
 });
@@ -596,10 +692,10 @@ describe("evaluatePatchIdSkip semantic-conflict guard", () => {
     patch:
       "@@ -1,2 +1,3 @@\n import { dep } from './dep';\n+export const x = dep();\n export {};",
   };
-  const fileAPatchId = computeFilePatchId(fileA)!;
+  const fileAPatchId = computeFileSkipFingerprint(fileA)!;
   const priorPatches: PersistedPatchState = {
     baseSha: SHA_BASE_1,
-    filePatchIds: { "src/a.ts": fileAPatchId.slice(0, 16) },
+    filePatchIds: { "src/a.ts": fileAPatchId },
   };
 
   it("skips when patch-id matches, base moved only unrelated files, and no open threads exist", () => {
@@ -765,6 +861,78 @@ describe("evaluatePatchIdSkip semantic-conflict guard", () => {
     );
   });
 
+  it("detects Python relative sibling module imports including parenthesized lists", () => {
+    const dir = makeTempDir("loupe-guard-py-");
+    try {
+      const pyFile: DiffFile = {
+        path: "pkg/service.py",
+        patch:
+          "@@ -1,2 +1,3 @@\n from . import helper\n+def run(): return helper.go()\n",
+      };
+      writeRepoFile(
+        dir,
+        "pkg/service.py",
+        [
+          "from . import helper",
+          "from . import (",
+          "    utils as u,  # trailing comment",
+          "    other_mod,",
+          ")",
+          "def run():",
+          "    return helper.go() + u.val() + other_mod.x()",
+          "",
+        ].join("\n"),
+      );
+      const pyPrior: PersistedPatchState = {
+        baseSha: SHA_BASE_1,
+        filePatchIds: {
+          "pkg/service.py": computeFileSkipFingerprint(pyFile)!,
+        },
+      };
+
+      const singleHit = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [pyFile],
+        priorPatches: pyPrior,
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: { status: "ok", files: new Set(["pkg/helper.py"]) },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(singleHit.wouldSkipFiles).toEqual([]);
+      expect(singleHit.guardReasons["pkg/service.py"]).toContain(
+        "base_modified_dependency",
+      );
+
+      const parenHit = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [pyFile],
+        priorPatches: pyPrior,
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: { status: "ok", files: new Set(["pkg/utils.py"]) },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(parenHit.wouldSkipFiles).toEqual([]);
+      expect(parenHit.guardReasons["pkg/service.py"]).toContain(
+        "base_modified_dependency",
+      );
+
+      const unrelated = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [pyFile],
+        priorPatches: pyPrior,
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: { status: "ok", files: new Set(["pkg/unrelated.py"]) },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(unrelated.wouldSkipFiles).toEqual(["pkg/service.py"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("carries forward only non-conflicting prior patch-ids in buildNextPersistedPatchState", () => {
     const fileB: DiffFile = {
       path: "src/b.ts",
@@ -782,7 +950,7 @@ describe("evaluatePatchIdSkip semantic-conflict guard", () => {
       baseSha: SHA_BASE_1,
       filePatchIds: {
         "src/a.ts": fileAPatchId,
-        "src/b.ts": computeFilePatchId(fileB)!,
+        "src/b.ts": computeFileSkipFingerprint(fileB)!,
       },
     });
   });
@@ -798,12 +966,15 @@ describe("produceReview patch-id incremental skip integration", () => {
     base2: string;
     head1: string;
     head2: string;
+    mergeBaseSha?: string;
+    omitMergeBase?: boolean;
     priorMarkerBody: string;
     filesAtHead2: readonly { filename: string; patch: string }[];
     deltaHead1ToHead2: readonly string[];
     mergeBaseDeltaFiles: readonly string[];
     mergeBaseError?: boolean;
     openThreads?: readonly { path: string; body: string }[];
+    truncateOpenThreads?: boolean;
   }): ReviewRequest["octokit"] {
     const restApi = {
       pulls: {
@@ -838,6 +1009,22 @@ describe("produceReview patch-id incremental skip integration", () => {
           .fn()
           .mockImplementation(
             async ({ base, head }: { base: string; head: string }) => {
+              if (base === opts.base2 && head === opts.head2) {
+                return {
+                  data: {
+                    ...(opts.omitMergeBase
+                      ? {}
+                      : {
+                          merge_base_commit: {
+                            sha: opts.mergeBaseSha ?? opts.base2,
+                          },
+                        }),
+                    files: opts.filesAtHead2.map((f) => ({
+                      filename: f.filename,
+                    })),
+                  },
+                };
+              }
               if (base === opts.head1 && head === opts.head2) {
                 return {
                   data: {
@@ -880,33 +1067,46 @@ describe("produceReview patch-id incremental skip integration", () => {
       }
       return [];
     });
-    const graphql = vi.fn().mockResolvedValue({
-      repository: {
-        pullRequest: {
-          reviewThreads: {
-            nodes: (opts.openThreads ?? []).map((t, i) => ({
-              id: `T_${i}`,
-              isResolved: false,
-              path: t.path,
-              line: 2,
-              originalLine: 2,
-              comments: {
-                nodes: [
-                  {
-                    id: `C_${i}`,
-                    databaseId: 100 + i,
-                    body: t.body,
-                    author: { login: "bot" },
-                    createdAt: "2026-01-01T00:00:00Z",
-                  },
-                ],
+    let gqlPage = 0;
+    const graphql = vi
+      .fn()
+      .mockImplementation(
+        async (_query: string, vars?: { after?: string | null }) => {
+          gqlPage += 1;
+          return {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes:
+                    vars?.after == null
+                      ? (opts.openThreads ?? []).map((t, i) => ({
+                          id: `T_${i}`,
+                          isResolved: false,
+                          path: t.path,
+                          line: 2,
+                          originalLine: 2,
+                          comments: {
+                            nodes: [
+                              {
+                                id: `C_${i}`,
+                                databaseId: 100 + i,
+                                body: t.body,
+                                author: { login: "bot" },
+                                createdAt: "2026-01-01T00:00:00Z",
+                              },
+                            ],
+                          },
+                        }))
+                      : [],
+                  pageInfo: opts.truncateOpenThreads
+                    ? { hasNextPage: true, endCursor: `cursor_${gqlPage}` }
+                    : { hasNextPage: false, endCursor: null },
+                },
               },
-            })),
-            pageInfo: { hasNextPage: false, endCursor: null },
-          },
+            },
+          };
         },
-      },
-    });
+      );
     return {
       ...restApi,
       rest: restApi,
@@ -939,7 +1139,7 @@ describe("produceReview patch-id incremental skip integration", () => {
   it("logs patchIdSkipShadow telemetry in shadow mode without skipping any file", async () => {
     const repo = makeGitRepoWithRebase();
     try {
-      const priorIdA = computeFilePatchId({
+      const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
       })!;
@@ -947,7 +1147,7 @@ describe("produceReview patch-id incremental skip integration", () => {
         baseSha: repo.base1,
         filePatchIds: {
           "src/a.ts": priorIdA,
-          "src/b.ts": "0".repeat(40),
+          "src/b.ts": "0".repeat(16) + "." + "0".repeat(16),
         },
       })!;
       const priorBody = `Prior review\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
@@ -1005,7 +1205,7 @@ describe("produceReview patch-id incremental skip integration", () => {
   it("skips matching rebased files in 'on' mode while keeping full pr.diff on disk and excluding skipped files from refreshPaths", async () => {
     const repo = makeGitRepoWithRebase();
     try {
-      const priorIdA = computeFilePatchId({
+      const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
       })!;
@@ -1013,7 +1213,7 @@ describe("produceReview patch-id incremental skip integration", () => {
         baseSha: repo.base1,
         filePatchIds: {
           "src/a.ts": priorIdA,
-          "src/b.ts": "0".repeat(40),
+          "src/b.ts": "0".repeat(16) + "." + "0".repeat(16),
         },
       })!;
       const priorBody = `Prior review\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
@@ -1076,7 +1276,7 @@ describe("produceReview patch-id incremental skip integration", () => {
   it("skips harness when all delta files match in 'on' mode while still running verifyCommand, and fails open if verifyCommand fails", async () => {
     const repo = makeGitRepoWithRebase();
     try {
-      const priorIdA = computeFilePatchId({
+      const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
       })!;
@@ -1155,7 +1355,7 @@ describe("produceReview patch-id incremental skip integration", () => {
     const repo = makeGitRepoWithRebase();
     try {
       vi.stubEnv("LOUPE_PATCH_ID_SKIP", "off");
-      const priorIdA = computeFilePatchId({
+      const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
       })!;
@@ -1207,7 +1407,7 @@ describe("produceReview patch-id incremental skip integration", () => {
   it("fails open in 'on' mode when open Loupe threads exist or mergeBaseDelta hits 300-file cap", async () => {
     const repo = makeGitRepoWithRebase();
     try {
-      const priorIdA = computeFilePatchId({
+      const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
       })!;
@@ -1295,6 +1495,281 @@ describe("produceReview patch-id incremental skip integration", () => {
       } finally {
         rmSync(plainDir, { recursive: true, force: true });
       }
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists actual merge-base SHA (not base branch tip) so rebasing onto an already-advanced main runs dependency checks", async () => {
+    const dir = makeTempDir("loupe-mergebase-rebase-");
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    try {
+      git(["init", "-b", "main"]);
+      writeRepoFile(
+        dir,
+        "src/helper.ts",
+        "export function helper(n: number) { return n + 1; }\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/a.ts",
+        'import { helper } from "./helper";\nexport const run = (n: number) => helper(n);\n',
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "base1"]);
+      const base1 = git(["rev-parse", "HEAD"]);
+
+      // PR branches from base1 and modifies src/a.ts.
+      git(["checkout", "-b", "feat"]);
+      writeRepoFile(
+        dir,
+        "src/a.ts",
+        'import { helper } from "./helper";\nexport const run = (n: number) => helper(n * 2);\n',
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "feat1"]);
+      const head1 = git(["rev-parse", "HEAD"]);
+
+      // BEFORE Review #1 runs, main already advances to base2 modifying src/helper.ts!
+      git(["checkout", "main"]);
+      writeRepoFile(
+        dir,
+        "src/helper.ts",
+        "export function helper(n: number) { return n === 0 ? 0 : 10 / n; }\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "main changes helper"]);
+      const base2 = git(["rev-parse", "HEAD"]);
+
+      // Checkout feat (still forked from base1 while pull.base.sha is already base2).
+      git(["checkout", "feat"]);
+      const rawDiff1 = git([
+        "diff",
+        "-U3",
+        `${base1}..${head1}`,
+        "--",
+        "src/a.ts",
+      ]);
+      const patchA1 = rawDiff1.slice(rawDiff1.indexOf("@@ "));
+
+      const octokitRun1 = makeOctokitForRebase({
+        base1,
+        base2,
+        head1: base1,
+        head2: head1,
+        mergeBaseSha: base1,
+        priorMarkerBody: "",
+        filesAtHead2: [{ filename: "src/a.ts", patch: patchA1 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const rec1 = makeRecordingHarness();
+      const produced1 = await produceReview({
+        octokit: octokitRun1,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: rec1.harness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+
+      // Review #1 MUST persist merge base `base1`, NOT the base branch tip `base2`!
+      expect(produced1.patchState?.baseSha).toBe(base1);
+
+      // Now rebase feat onto base2 (bringing in main's src/helper.ts change).
+      // pull.base.sha is STILL base2 on Review #2!
+      git(["rebase", "main"]);
+      const head2 = git(["rev-parse", "HEAD"]);
+      const rawDiff2 = git([
+        "diff",
+        "-U3",
+        `${base2}..${head2}`,
+        "--",
+        "src/a.ts",
+      ]);
+      const patchA2 = rawDiff2.slice(rawDiff2.indexOf("@@ "));
+      const marker1 = encodePatchesMarker("code", produced1.patchState!)!;
+
+      const octokitRun2 = makeOctokitForRebase({
+        base1,
+        base2,
+        head1,
+        head2,
+        mergeBaseSha: base2,
+        priorMarkerBody: `Prior\n\n${marker1}\n<!-- loupe:summary:code sha=${head1} -->`,
+        filesAtHead2: [{ filename: "src/a.ts", patch: patchA2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: ["src/helper.ts"],
+      });
+      const rec2 = makeRecordingHarness();
+      const produced2 = await produceReview({
+        octokit: octokitRun2,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: rec2.harness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+
+      // Must fail open and review src/a.ts because merge base moved base1 -> base2 touching src/helper.ts!
+      expect(rec2.contexts).toHaveLength(1);
+      expect(produced2.empty).toBeUndefined();
+      expect(produced2.diagnostics.patchIdSkipped).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open when open-thread GraphQL scan truncates at page cap or merge base cannot be established", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: repo.patchAHead1,
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha: repo.base1,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const priorBody = `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
+
+      // 1) Truncated open-thread pagination must report truncated: true and fail open.
+      const octokitTrunc = makeOctokitForRebase({
+        base1: repo.base1,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        priorMarkerBody: priorBody,
+        filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: ["src/unrelated.ts"],
+        truncateOpenThreads: true,
+      });
+      const detailed = await listOpenLoupeFindingsDetailed(
+        octokitTrunc,
+        { owner: "o", repo: "r", pull_number: 1 },
+        repo.head2,
+      );
+      expect(detailed.truncated).toBe(true);
+
+      const recTrunc = makeRecordingHarness();
+      const producedTrunc = await produceReview({
+        octokit: octokitTrunc,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: recTrunc.harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(recTrunc.contexts).toHaveLength(1);
+      expect(producedTrunc.empty).toBeUndefined();
+
+      // 2) Unresolvable merge-base SHA (no git checkout + compare omits merge_base_commit) fails open.
+      const plainDir = makeTempDir("loupe-no-mergebase-");
+      try {
+        writeRepoFile(plainDir, "src/a.ts", "export const a = 1;\n");
+        const octokitNoBase = makeOctokitForRebase({
+          base1: SHA_BASE_1,
+          base2: SHA_BASE_2,
+          head1: SHA_HEAD_1,
+          head2: SHA_HEAD_2,
+          omitMergeBase: true,
+          priorMarkerBody: `Prior\n\n${encodePatchesMarker("code", { baseSha: SHA_BASE_1, filePatchIds: { "src/a.ts": priorIdA } })!}\n<!-- loupe:summary:code sha=${SHA_HEAD_1} -->`,
+          filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+          deltaHead1ToHead2: ["src/a.ts"],
+          mergeBaseDeltaFiles: [],
+        });
+        const recNoBase = makeRecordingHarness();
+        const producedNoBase = await produceReview({
+          octokit: octokitNoBase,
+          ref: { owner: "o", repo: "r", pull_number: 1 },
+          harness: recNoBase.harness,
+          workdir: plainDir,
+          harnessEnv: {},
+          conventionPaths: [],
+          reviewerName: "code",
+          verify: false,
+          incremental: { patchIdSkip: "on" },
+          logger: makeLogger(),
+        });
+        expect(recNoBase.contexts).toHaveLength(1);
+        expect(producedNoBase.empty).toBeUndefined();
+      } finally {
+        rmSync(plainDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open when configured verifyCommand cannot complete (e.g. headless/no-checkout skipped status)", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: repo.patchAHead1,
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha: repo.base2,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const priorBody = `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
+
+      // With agentic: false (no verifyCommand execution -> status: "skipped") and
+      // verifyCommand configured for TS files, skip must fail open instead of
+      // treating status: "skipped" as a passing verification.
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: priorBody,
+        filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const rec = makeRecordingHarness();
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: rec.harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: false,
+        verify: true,
+        verifyCommand: "exit 0",
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(rec.contexts).toHaveLength(1);
+      expect(produced.empty).toBeUndefined();
+      expect(produced.diagnostics.patchIdSkipped).toBeUndefined();
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
     }

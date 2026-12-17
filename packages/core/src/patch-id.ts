@@ -70,7 +70,9 @@ export const MERGE_BASE_DELTA_CAP = 300;
 const C_ISSPACE_RE = /[ \t\n\r\v\f]+/g;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const PATCH_ID_HEX_RE = /^[0-9a-f]{16,40}$/i;
+const COMPOSITE_PATCH_TOKEN_RE = /^([0-9a-f]{16,40})\.([0-9a-f]{16,64})$/i;
+const PERSISTED_PATCH_VALUE_RE =
+  /^(?:[0-9a-f]{16,40}|[0-9a-f]{16,40}\.[0-9a-f]{16,64})$/i;
 const TS_JS_EXT_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const MAX_DEPENDENCY_FILE_BYTES = 512 * 1024;
 const MAX_REEXPORT_DEPTH = 2;
@@ -191,34 +193,134 @@ export function computeFilePatchId(file: DiffFile): string | undefined {
   return sawHunk ? hash.digest("hex") : undefined;
 }
 
-/** Compute stable patch IDs for all files that have textual unified patches. */
+/**
+ * Compute a rebase-immune, whitespace-preserving SHA-256 fingerprint for a
+ * single changed file.
+ *
+ * Like `git patch-id --stable`, hunk line-number offsets (`@@ -a,b +c,d @@`)
+ * and hunk heading context are ignored so clean rebases keep the exact same
+ * fingerprint. Unlike `git patch-id --stable`, every character of hunk content
+ * (spaces, indentation, string-literal whitespace, blank lines, line
+ * boundaries, hunk boundaries, and `\ No newline at end of file`) is preserved
+ * verbatim so semantic edits like `"admin user"` -> `"adminuser"` or Python
+ * indentation changes never collide.
+ */
+export function computeFileStrictPatchId(file: DiffFile): string | undefined {
+  if (!file.patch) return undefined;
+  const oldPath = file.previousPath ?? file.path;
+  const hash = createHash("sha256");
+  hash.update(`diff --git a/${oldPath} b/${file.path}\n`, "utf8");
+  hash.update(`--- a/${oldPath}\n`, "utf8");
+  hash.update(`+++ b/${file.path}\n`, "utf8");
+
+  let before = 0;
+  let after = 0;
+  let sawHunk = false;
+  for (const rawLine of file.patch.split("\n")) {
+    const headerLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (before === 0 && after === 0) {
+      const m = HUNK_HEADER_RE.exec(headerLine);
+      if (m) {
+        before = m[2] !== undefined ? Number(m[2]) : 1;
+        after = m[4] !== undefined ? Number(m[4]) : 1;
+        sawHunk = true;
+        hash.update("\0@@\0\n", "utf8");
+        continue;
+      }
+      if (!sawHunk) continue;
+      if (headerLine.startsWith("\\ ")) {
+        hash.update(`${rawLine}\n`, "utf8");
+        continue;
+      }
+    } else {
+      if (headerLine.startsWith("\\ ")) {
+        hash.update(`${rawLine}\n`, "utf8");
+        continue;
+      }
+      if (rawLine.startsWith("+")) {
+        if (after > 0) after -= 1;
+      } else if (rawLine.startsWith("-")) {
+        if (before > 0) before -= 1;
+      } else if (rawLine.startsWith(" ") || rawLine === "") {
+        if (before > 0) before -= 1;
+        if (after > 0) after -= 1;
+      } else {
+        const m = HUNK_HEADER_RE.exec(headerLine);
+        if (m) {
+          before = m[2] !== undefined ? Number(m[2]) : 1;
+          after = m[4] !== undefined ? Number(m[4]) : 1;
+          sawHunk = true;
+          hash.update("\0@@\0\n", "utf8");
+          continue;
+        }
+      }
+    }
+    hash.update(`${rawLine}\n`, "utf8");
+  }
+  return sawHunk ? hash.digest("hex") : undefined;
+}
+
+/**
+ * Compute the composite rebase-immune skip fingerprint combining the
+ * `git patch-id --stable` prefix with the whitespace-preserving strict
+ * fingerprint (`<16-hex-git>.<16-hex-strict>`).
+ */
+export function computeFileSkipFingerprint(file: DiffFile): string | undefined {
+  const gitPatchId = computeFilePatchId(file);
+  const strictPatchId = computeFileStrictPatchId(file);
+  if (!gitPatchId || !strictPatchId) return undefined;
+  return `${gitPatchId.slice(0, PATCH_ID_PREFIX_LEN)}.${strictPatchId.slice(0, PATCH_ID_PREFIX_LEN)}`;
+}
+
+/** Compute composite rebase-immune skip fingerprints for all files with patches. */
 export function computeFilesPatchIds(
   files: readonly DiffFile[],
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const file of files) {
-    const id = computeFilePatchId(file);
+    const id = computeFileSkipFingerprint(file);
     if (id) out[file.path] = id;
   }
   return out;
 }
 
+function compactPatchToken(token: string): string | undefined {
+  const m = COMPOSITE_PATCH_TOKEN_RE.exec(token);
+  if (!m?.[1] || !m[2]) return undefined;
+  return `${m[1].toLowerCase().slice(0, PATCH_ID_PREFIX_LEN)}.${m[2].toLowerCase().slice(0, PATCH_ID_PREFIX_LEN)}`;
+}
+
 /**
- * Compare a persisted (possibly truncated to 16 hex chars) patch ID against a
- * newly computed 40-char patch ID.
+ * Compare two composite patch fingerprints (`<gitPatchId>.<strictPatchId>`).
+ * Both the Git-compatible patch ID and the whitespace-preserving strict
+ * fingerprint must match; legacy single-hash values fail open (return `false`).
  */
 export function patchIdMatches(
   priorId: string | undefined,
   currentId: string | undefined,
 ): boolean {
   if (!priorId || !currentId) return false;
-  if (!PATCH_ID_HEX_RE.test(priorId) || !PATCH_ID_HEX_RE.test(currentId)) {
+  const a = COMPOSITE_PATCH_TOKEN_RE.exec(priorId);
+  const b = COMPOSITE_PATCH_TOKEN_RE.exec(currentId);
+  if (!a?.[1] || !a[2] || !b?.[1] || !b[2]) {
     return false;
   }
-  const a = priorId.toLowerCase();
-  const b = currentId.toLowerCase();
-  const n = Math.min(a.length, b.length);
-  return n >= PATCH_ID_PREFIX_LEN && a.slice(0, n) === b.slice(0, n);
+  const gitA = a[1].toLowerCase();
+  const gitB = b[1].toLowerCase();
+  const gitLen = Math.min(gitA.length, gitB.length);
+  if (
+    gitLen < PATCH_ID_PREFIX_LEN ||
+    gitA.slice(0, gitLen) !== gitB.slice(0, gitLen)
+  ) {
+    return false;
+  }
+  const strictA = a[2].toLowerCase();
+  const strictB = b[2].toLowerCase();
+  const strictLen = Math.min(strictA.length, strictB.length);
+  return (
+    strictLen >= PATCH_ID_PREFIX_LEN &&
+    strictA.slice(0, strictLen) === strictB.slice(0, strictLen)
+  );
 }
 
 /** Prefix of the per-reviewer persisted patch-id HTML comment marker. */
@@ -239,7 +341,7 @@ const persistedPatchPayloadSchema = z
         z.string().min(1),
         z
           .string()
-          .regex(PATCH_ID_HEX_RE)
+          .regex(PERSISTED_PATCH_VALUE_RE)
           .transform((s) => s.toLowerCase()),
       )
       .refine((rec) => Object.keys(rec).length <= MAX_PERSISTED_PATCH_FILES),
@@ -249,10 +351,11 @@ const persistedPatchPayloadSchema = z
 /**
  * Encode a compact, size-bounded `<!-- loupe:patches:<reviewer> ... -->` marker.
  *
- * Entries are sorted deterministically by path and truncated to 16-hex-char
- * patch-id prefixes. Any entries that would exceed `maxChars` (default 4,096)
- * or `maxFiles` (default 100) are omitted so comments never bloat; omitted
- * files fail open and are reviewed normally on the next push.
+ * Entries are sorted deterministically by path and stored as compact
+ * `<16-hex-git>.<16-hex-strict>` fingerprints. Any entries that would exceed
+ * `maxChars` (default 4,096) or `maxFiles` (default 100) are omitted so
+ * comments never bloat; omitted files fail open and are reviewed normally on
+ * the next push.
  */
 export function encodePatchesMarker(
   reviewerName: string | undefined,
@@ -269,7 +372,11 @@ export function encodePatchesMarker(
       ? state.baseSha.toLowerCase()
       : undefined;
   const entries = Object.entries(state.filePatchIds)
-    .filter(([path, id]) => path.length > 0 && PATCH_ID_HEX_RE.test(id))
+    .map(([path, id]) => {
+      const compact = compactPatchToken(id);
+      return compact && path.length > 0 ? ([path, compact] as const) : null;
+    })
+    .filter((entry): entry is readonly [string, string] => entry !== null)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (entries.length === 0) return undefined;
 
@@ -279,10 +386,9 @@ export function encodePatchesMarker(
   let count = 0;
   let lastValidMarker: string | undefined;
 
-  for (const [path, id] of entries) {
+  for (const [path, compactId] of entries) {
     if (count >= maxFiles) break;
-    const shortId = id.toLowerCase().slice(0, PATCH_ID_PREFIX_LEN);
-    packed[path] = shortId;
+    packed[path] = compactId;
     const payload = {
       v: 1 as const,
       ...(baseSha ? { b: baseSha } : {}),
@@ -607,29 +713,59 @@ export function extractFileDependencies(
   const ext = extname(filePath).toLowerCase();
   if (ext === ".py") {
     const dir = posix.dirname(filePath);
-    for (const line of source.split("\n")) {
-      const fromMatch = /^\s*from\s+(\.+)?([A-Za-z0-9_.]*)\s+import\b/.exec(
-        line,
-      );
+    const joinedLines = source.replace(/\\\r?\n/g, " ").split("\n");
+    for (let i = 0; i < joinedLines.length; i += 1) {
+      const rawLine = (joinedLines[i] ?? "").replace(/#.*$/, "");
+      const fromMatch =
+        /^\s*from\s+(\.+)?([A-Za-z0-9_.]*)\s+import\s+(.*)$/.exec(rawLine);
       if (fromMatch) {
         const dots = fromMatch[1] ?? "";
         const mod = fromMatch[2] ?? "";
+        let clause = fromMatch[3] ?? "";
+        if (clause.includes("(") && !clause.includes(")")) {
+          while (i + 1 < joinedLines.length) {
+            i += 1;
+            const nextLine = (joinedLines[i] ?? "").replace(/#.*$/, "");
+            clause += ` ${nextLine}`;
+            if (nextLine.includes(")")) break;
+          }
+        }
+        const importedNames: string[] = [];
+        const cleanedClause = clause.replace(/[()]/g, " ");
+        for (const rawItem of cleanedClause.split(",")) {
+          const symMatch = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(rawItem.trim());
+          if (symMatch?.[1]) importedNames.push(symMatch[1]);
+        }
         if (dots) {
           const ups = dots.length > 1 ? "../".repeat(dots.length - 1) : "./";
           const rel = mod ? `${ups}${mod.replace(/\./g, "/")}` : ups;
-          const base = posix.normalize(
-            dir === "." ? rel : posix.join(dir, rel),
-          );
+          const normalized = posix
+            .normalize(dir === "." ? rel : posix.join(dir, rel))
+            .replace(/\/+$/, "");
+          const base = normalized === "" ? "." : normalized;
           if (!base.startsWith("..")) {
-            resolvedPaths.add(`${base}.py`);
-            resolvedPaths.add(`${base}/__init__.py`);
+            if (mod && base !== ".") {
+              resolvedPaths.add(`${base}.py`);
+            }
+            resolvedPaths.add(
+              base === "." ? "__init__.py" : `${base}/__init__.py`,
+            );
+            for (const sym of importedNames) {
+              const subBase = base === "." ? sym : `${base}/${sym}`;
+              resolvedPaths.add(`${subBase}.py`);
+              resolvedPaths.add(`${subBase}/__init__.py`);
+            }
           }
         } else if (mod) {
-          addNonRel(mod.replace(/\./g, "/"));
+          const modPath = mod.replace(/\./g, "/");
+          addNonRel(modPath);
+          for (const sym of importedNames) {
+            addNonRel(`${modPath}/${sym}`);
+          }
         }
         continue;
       }
-      const impMatch = /^\s*import\s+([A-Za-z0-9_.,\s]+)/.exec(line);
+      const impMatch = /^\s*import\s+([A-Za-z0-9_.,\s]+)/.exec(rawLine);
       if (impMatch?.[1]) {
         for (const item of impMatch[1].split(",")) {
           const mod = item.trim().split(/\s+/)[0];
@@ -873,7 +1009,7 @@ export function evaluatePatchIdSkip(
 
   for (const file of input.candidateFiles) {
     const reasons: PatchIdGuardReason[] = [];
-    const currentId = computeFilePatchId(file);
+    const currentId = computeFileSkipFingerprint(file);
     const priorId = input.priorPatches?.filePatchIds[file.path];
 
     if (!currentId) {
@@ -1026,7 +1162,7 @@ export function buildNextPersistedPatchState(input: {
   const carryCandidates: DiffFile[] = [];
 
   for (const file of input.scopedFiles) {
-    const id = computeFilePatchId(file);
+    const id = computeFileSkipFingerprint(file);
     if (!id) continue;
     if (input.incremental === "full") {
       if (input.coveredPaths.has(file.path)) {
@@ -1064,7 +1200,7 @@ export function buildNextPersistedPatchState(input: {
     const carriedSet = new Set(carried.wouldSkipFiles);
     for (const file of carryCandidates) {
       if (!carriedSet.has(file.path)) continue;
-      const id = computeFilePatchId(file);
+      const id = computeFileSkipFingerprint(file);
       if (id) nextPatchIds[file.path] = id;
     }
   }

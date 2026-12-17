@@ -41,12 +41,13 @@ import {
   isBotLogin,
   isDegraded,
   isSemanticallyMatchingFinding,
-  listOpenLoupeFindings,
+  listOpenLoupeFindingsDetailed,
   listResolvedLoupeFindings,
   minimalGitEnv,
   normalizeFindingBody,
   parseSummaryRow,
   postReview,
+  resolvePullMergeBaseSha,
   type Conventions,
   type OpenLoupeFinding,
   type PostReviewPublishMeta,
@@ -171,7 +172,7 @@ import { validateFindings } from "./validate";
 import {
   MERGE_BASE_DELTA_CAP,
   buildNextPersistedPatchState,
-  computeFilePatchId,
+  computeFileSkipFingerprint,
   evaluatePatchIdSkip,
   patchIdMatches,
   resolvePatchIdSkipMode,
@@ -1112,10 +1113,23 @@ export type ReviewRunCache = {
   readonly resolvedThreads?: Map<string, Promise<OpenLoupeFinding[]>>;
   /**
    * Startup snapshot of open/unresolved Loupe threads per PR
-   * (`owner/repo#number`), used by the patch-id skip guard so files with open
-   * threads are never skipped.
+   * (`owner/repo#number`), including pagination truncation status, used by
+   * the patch-id skip guard so files with open threads (or truncated scans)
+   * are never skipped.
    */
-  readonly openThreads?: Map<string, Promise<OpenLoupeFinding[]>>;
+  readonly openThreads?: Map<
+    string,
+    Promise<{
+      readonly findings: readonly OpenLoupeFinding[];
+      readonly truncated: boolean;
+    }>
+  >;
+  /**
+   * Resolved PR merge-base SHAs (`owner/repo:baseSha:headSha`), memoized
+   * across reviewers in one run so patch-id skip compares actual merge bases
+   * rather than base branch tips.
+   */
+  readonly mergeBaseShas?: Map<string, Promise<string | undefined>>;
   /**
    * Shared per-(harness, model) concurrency limiters for sharded reviews so
    * concurrent reviewers do not stampede a single model provider.
@@ -1149,6 +1163,7 @@ export function createReviewRunCache(): ReviewRunCache {
     pendingDiffCleanup,
     resolvedThreads: new Map(),
     openThreads: new Map(),
+    mergeBaseShas: new Map(),
     shardLimiters: new Map(),
     // Removes only idle shared files: a sibling still holding a lease (for
     // example after an early Promise.all rejection) keeps its `pr.diff`, and
@@ -2737,6 +2752,19 @@ export async function produceReview(
     incremental,
     priorSha,
     priorPatches,
+    resolveMergeBaseSha: async (): Promise<string | undefined> => {
+      if (!pull.baseSha) return undefined;
+      const cacheKey = `${req.ref.owner}/${req.ref.repo}:${pull.baseSha.toLowerCase()}:${pull.headSha.toLowerCase()}`;
+      return getOrCachePromise(req.runCache?.mergeBaseShas, cacheKey, () =>
+        resolvePullMergeBaseSha(octokit, req.ref, pull.baseSha, pull.headSha, {
+          ...(isCheckoutValidForHead(req, pull.headSha)
+            ? { workdir: req.workdir }
+            : {}),
+          token: req.gitToken,
+          logger,
+        }),
+      );
+    },
     fetchMergeBaseDelta: async (
       oldBaseSha: string,
       newBaseSha: string,
@@ -2780,11 +2808,21 @@ export async function produceReview(
       }
       try {
         const ref = req.ref;
-        const openFindings = await getOrCachePromise(
+        const { findings: openFindings, truncated } = await getOrCachePromise(
           req.runCache?.openThreads,
           `${ref.owner}/${ref.repo}#${ref.pull_number}`,
-          () => listOpenLoupeFindings(octokit, ref, pull.headSha),
+          () => listOpenLoupeFindingsDetailed(octokit, ref, pull.headSha),
         );
+        if (truncated) {
+          logger.warn(
+            "Open Loupe thread scan truncated at page cap; failing open for patch-id skip",
+            {
+              reviewer: req.reviewerName ?? "default",
+              collectedFindings: openFindings.length,
+            },
+          );
+          return { status: "failed" };
+        }
         const reviewerKey = req.reviewerName ?? "default";
         const paths = new Set<string>();
         for (const finding of openFindings) {
@@ -2934,6 +2972,7 @@ async function produceReviewCore(input: {
   readonly incremental: ReviewDiagnostics["incremental"];
   readonly priorSha?: string;
   readonly priorPatches?: PersistedPatchState;
+  readonly resolveMergeBaseSha?: () => Promise<string | undefined>;
   readonly fetchMergeBaseDelta?: (
     oldBaseSha: string,
     newBaseSha: string,
@@ -3412,6 +3451,19 @@ async function produceReviewCore(input: {
     const repoCallSites = callSiteData?.sites;
 
     const patchIdSkipMode = resolvePatchIdSkipMode(req.incremental);
+    const verifyCommandExpected = Boolean(
+      req.verifyCommand &&
+      shouldRunVerifyCommand(rawScopedPaths, req.verifyCommandGlobs),
+    );
+    const isTypeCheckCleanForSkip = (tc: TypeCheckResult): boolean =>
+      !verifyCommandExpected ||
+      (tc.status === "ran" && tc.exit === 0 && !tc.hasDiagnostics);
+    const currentMergeBaseSha =
+      patchIdSkipMode !== "off" &&
+      !pull.filesTruncated &&
+      input.resolveMergeBaseSha
+        ? await input.resolveMergeBaseSha()
+        : undefined;
     let mergeBaseDelta: MergeBaseDeltaResult | undefined;
     let patchIdSkippedCount = 0;
     let patchIdShadowWouldSkip = 0;
@@ -3425,19 +3477,24 @@ async function produceReviewCore(input: {
     let activeFocusPaths: readonly string[] | undefined = focusPaths;
     let activeHotspotsText = hotspotsText;
 
-    if (incremental === "delta" && !pull.filesTruncated && priorPatches) {
+    if (
+      patchIdSkipMode !== "off" &&
+      incremental === "delta" &&
+      !pull.filesTruncated &&
+      priorPatches
+    ) {
       const oldBaseSha = priorPatches.baseSha?.toLowerCase();
-      const currentBaseSha = pull.baseSha?.toLowerCase();
+      const currentBaseSha = currentMergeBaseSha?.toLowerCase();
       const hasAnyScopedPatchMatch = scopedFiles.some((f) =>
         patchIdMatches(
           priorPatches.filePatchIds[f.path],
-          computeFilePatchId(f),
+          computeFileSkipFingerprint(f),
         ),
       );
       const hasAnyCandidatePatchMatch = files.some((f) =>
         patchIdMatches(
           priorPatches.filePatchIds[f.path],
-          computeFilePatchId(f),
+          computeFileSkipFingerprint(f),
         ),
       );
 
@@ -3451,9 +3508,7 @@ async function produceReviewCore(input: {
               : Promise.resolve(undefined);
 
       const openThreadsPromise: Promise<OpenThreadsLookupResult> =
-        patchIdSkipMode !== "off" &&
-        hasAnyCandidatePatchMatch &&
-        input.fetchOpenThreadPaths
+        hasAnyCandidatePatchMatch && input.fetchOpenThreadPaths
           ? input.fetchOpenThreadPaths()
           : Promise.resolve<OpenThreadsLookupResult>({
               status: "ok",
@@ -3466,119 +3521,128 @@ async function produceReviewCore(input: {
       ]);
       mergeBaseDelta = resolvedMergeBaseDelta;
 
-      if (patchIdSkipMode !== "off") {
-        const effectiveMergeBaseDelta: MergeBaseDeltaResult =
-          mergeBaseDelta ??
-          (currentBaseSha && oldBaseSha === currentBaseSha
-            ? { status: "same_base" }
-            : { status: "failed" });
-        const evaluation = evaluatePatchIdSkip({
-          mode: patchIdSkipMode,
-          candidateFiles: files,
-          priorPatches,
-          currentBaseSha: pull.baseSha,
-          mergeBaseDelta: effectiveMergeBaseDelta,
-          openThreadPaths,
-          workdir: hasCheckout ? req.workdir : undefined,
-          changedExports: repoChangedExports,
-          callSites: repoCallSites,
-          typeCheckFailed:
-            !overlapTypeCheck &&
-            primaryTypeCheck.status === "ran" &&
-            Boolean(primaryTypeCheck.hasDiagnostics),
-        });
+      const effectiveMergeBaseDelta: MergeBaseDeltaResult =
+        mergeBaseDelta ??
+        (currentBaseSha && oldBaseSha === currentBaseSha
+          ? { status: "same_base" }
+          : { status: "failed" });
+      const evaluation = evaluatePatchIdSkip({
+        mode: patchIdSkipMode,
+        candidateFiles: files,
+        priorPatches,
+        currentBaseSha: currentMergeBaseSha,
+        mergeBaseDelta: effectiveMergeBaseDelta,
+        openThreadPaths,
+        workdir: hasCheckout ? req.workdir : undefined,
+        changedExports: repoChangedExports,
+        callSites: repoCallSites,
+        typeCheckFailed:
+          !overlapTypeCheck && !isTypeCheckCleanForSkip(primaryTypeCheck),
+      });
 
-        if (patchIdSkipMode === "shadow") {
-          patchIdShadowWouldSkip = evaluation.wouldSkipFiles.length;
-          logger.info("Patch-id incremental skip shadow evaluation", {
-            reviewer: req.reviewerName ?? "default",
-            patchIdSkipShadow: evaluation,
-          });
-        } else if (evaluation.wouldSkipFiles.length > 0) {
-          if (evaluation.keptFiles.length === 0) {
-            // Always re-run verifyCommand even when every delta file matched
-            // its prior patch-id; fail open if the compiler reports errors.
-            const tc = overlapTypeCheck
-              ? await typeCheckPromise
-              : primaryTypeCheck;
-            if (req.signal?.aborted) {
-              throw new Error("Review aborted");
-            }
-            if (tc.status === "ran" && tc.hasDiagnostics) {
-              earlyTypeCheck = tc;
-              logger.warn(
-                "verifyCommand reported diagnostics on patch-id-matched push; failing open and reviewing all delta files",
-                {
-                  reviewer: req.reviewerName ?? "default",
-                  candidateFiles: files.length,
-                },
-              );
-            } else {
-              logger.info("Patch-id incremental skip skipped all delta files", {
+      if (patchIdSkipMode === "shadow") {
+        patchIdShadowWouldSkip = evaluation.wouldSkipFiles.length;
+        logger.info("Patch-id incremental skip shadow evaluation", {
+          reviewer: req.reviewerName ?? "default",
+          patchIdSkipShadow: evaluation,
+        });
+      } else if (evaluation.wouldSkipFiles.length > 0) {
+        // When verifyCommand is configured for this scope, always await its
+        // completion before skipping any file; timeouts, spawn errors, or
+        // diagnostics fail open and review all delta files.
+        let tcForSkip: TypeCheckResult | undefined;
+        let typeCheckBlocksSkip = false;
+        if (verifyCommandExpected) {
+          tcForSkip = overlapTypeCheck
+            ? await typeCheckPromise
+            : primaryTypeCheck;
+          if (req.signal?.aborted) {
+            throw new Error("Review aborted");
+          }
+          if (!isTypeCheckCleanForSkip(tcForSkip)) {
+            earlyTypeCheck = tcForSkip;
+            typeCheckBlocksSkip = true;
+            logger.warn(
+              "verifyCommand failed, timed out, or reported diagnostics on patch-id-matched push; failing open and reviewing all delta files",
+              {
                 reviewer: req.reviewerName ?? "default",
-                skippedCount: evaluation.wouldSkipFiles.length,
-                skippedFiles: evaluation.wouldSkipFiles,
-                baseMoved: evaluation.baseMoved,
-                ...(evaluation.mergeBaseDeltaCount !== undefined
-                  ? { mergeBaseDeltaCount: evaluation.mergeBaseDeltaCount }
+                candidateFiles: files.length,
+                verifyStatus: tcForSkip.status,
+                ...(tcForSkip.exit !== undefined
+                  ? { verifyExit: tcForSkip.exit }
                   : {}),
-              });
-              const swept =
-                !pull.filesTruncated && input.sweepOnAllSkipped
-                  ? await input.sweepOnAllSkipped()
-                  : {
-                      clearedThreadIds: [] as readonly string[],
-                      sweptCount: 0,
-                    };
-              return makeEmptyProduced(
-                req,
-                pull,
-                "All in-scope changes matched prior reviewed patch-ids; skipped reassessment.",
-                {
-                  incremental: "delta",
-                  ...(tc.status === "ran" ? { typeCheck: "ran" as const } : {}),
-                  patchIdSkipped: evaluation.wouldSkipFiles.length,
-                  clearedThreadIds: swept.clearedThreadIds,
-                  sweptStranded: swept.sweptCount > 0,
-                },
-              );
-            }
-          } else {
-            const skippedSet = new Set(evaluation.wouldSkipFiles);
-            patchIdSkippedCount = skippedSet.size;
-            activeFiles = files.filter((f) => !skippedSet.has(f.path));
-            activeFocus = new Set(activeFiles.map((f) => f.path));
-            activeRefreshPaths = new Set(
-              [...refreshPaths].filter((p) => !skippedSet.has(p)),
+              },
             );
-            activeDeltaDiff = deltaDiff
-              ? filterDiffSectionsForPaths(deltaDiff, activeFocus)
-              : undefined;
-            activeChangedPaths = activeFiles.map((f) => f.path);
-            activeFocusPaths =
-              activeFiles.length < scopedFiles.length || incremental === "delta"
-                ? [...activeFocus]
-                : undefined;
-            activePathInstructions = (req.pathInstructions ?? [])
-              .filter((pi) => {
-                const match = picomatch(pi.glob, { dot: true });
-                return activeFiles.some((f) => match(f.path));
-              })
-              .map((pi) => `(${pi.glob}) ${pi.instruction}`);
-            if (rawHotspots.length > 0) {
-              activeHotspotsText = formatHotspotsForPrompt(
-                rawHotspots.filter((h) => activeFocus.has(h.path)),
-              );
-            }
-            logger.info("Patch-id incremental skip applied", {
+          }
+        }
+
+        if (!typeCheckBlocksSkip) {
+          if (evaluation.keptFiles.length === 0) {
+            logger.info("Patch-id incremental skip skipped all delta files", {
               reviewer: req.reviewerName ?? "default",
               skippedCount: evaluation.wouldSkipFiles.length,
               skippedFiles: evaluation.wouldSkipFiles,
-              keptCount: evaluation.keptFiles.length,
-              keptFiles: evaluation.keptFiles,
-              guardReasons: evaluation.guardReasons,
+              baseMoved: evaluation.baseMoved,
+              ...(evaluation.mergeBaseDeltaCount !== undefined
+                ? { mergeBaseDeltaCount: evaluation.mergeBaseDeltaCount }
+                : {}),
             });
+            const swept =
+              !pull.filesTruncated && input.sweepOnAllSkipped
+                ? await input.sweepOnAllSkipped()
+                : {
+                    clearedThreadIds: [] as readonly string[],
+                    sweptCount: 0,
+                  };
+            return makeEmptyProduced(
+              req,
+              pull,
+              "All in-scope changes matched prior reviewed patch-ids; skipped reassessment.",
+              {
+                incremental: "delta",
+                ...(tcForSkip?.status === "ran"
+                  ? { typeCheck: "ran" as const }
+                  : {}),
+                patchIdSkipped: evaluation.wouldSkipFiles.length,
+                clearedThreadIds: swept.clearedThreadIds,
+                sweptStranded: swept.sweptCount > 0,
+              },
+            );
           }
+          const skippedSet = new Set(evaluation.wouldSkipFiles);
+          patchIdSkippedCount = skippedSet.size;
+          activeFiles = files.filter((f) => !skippedSet.has(f.path));
+          activeFocus = new Set(activeFiles.map((f) => f.path));
+          activeRefreshPaths = new Set(
+            [...refreshPaths].filter((p) => !skippedSet.has(p)),
+          );
+          activeDeltaDiff = deltaDiff
+            ? filterDiffSectionsForPaths(deltaDiff, activeFocus)
+            : undefined;
+          activeChangedPaths = activeFiles.map((f) => f.path);
+          activeFocusPaths =
+            activeFiles.length < scopedFiles.length || incremental === "delta"
+              ? [...activeFocus]
+              : undefined;
+          activePathInstructions = (req.pathInstructions ?? [])
+            .filter((pi) => {
+              const match = picomatch(pi.glob, { dot: true });
+              return activeFiles.some((f) => match(f.path));
+            })
+            .map((pi) => `(${pi.glob}) ${pi.instruction}`);
+          if (rawHotspots.length > 0) {
+            activeHotspotsText = formatHotspotsForPrompt(
+              rawHotspots.filter((h) => activeFocus.has(h.path)),
+            );
+          }
+          logger.info("Patch-id incremental skip applied", {
+            reviewer: req.reviewerName ?? "default",
+            skippedCount: evaluation.wouldSkipFiles.length,
+            skippedFiles: evaluation.wouldSkipFiles,
+            keptCount: evaluation.keptFiles.length,
+            keptFiles: evaluation.keptFiles,
+            guardReasons: evaluation.guardReasons,
+          });
         }
       }
     }
@@ -6135,12 +6199,13 @@ async function produceReviewCore(input: {
       : undefined;
 
     const nextPatchState =
+      patchIdSkipMode !== "off" &&
       !isDegraded(diagnostics) &&
       uncoveredPaths.length === 0 &&
       !pull.filesTruncated
         ? buildNextPersistedPatchState({
             incremental,
-            currentBaseSha: pull.baseSha,
+            currentBaseSha: currentMergeBaseSha,
             scopedFiles,
             coveredPaths: coveredByAnyLeg,
             priorPatches,

@@ -3409,6 +3409,54 @@ describe("streaming upgrade model and consensus threading", () => {
     }
   });
 
+  it("preserves top-level incremental.patchIdSkip when a reviewer specifies empty incremental: {}", async () => {
+    reset();
+    const dir = mkdtempSync(join(tmpdir(), "loupe-orch-inc-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          incremental: { patchIdSkip: "on" },
+          reviewers: [
+            { name: "alpha", prompt: "a", incremental: {} },
+            { name: "beta", prompt: "b", incremental: { patchIdSkip: "off" } },
+          ],
+        }),
+        "utf8",
+      );
+
+      const fileOnlyCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        incremental: { patchIdSkip: "on" },
+      };
+      await runReviews(fileOnlyCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.incremental,
+      ).toEqual({ patchIdSkip: "on" });
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.incremental,
+      ).toEqual({ patchIdSkip: "off" });
+
+      // Explicit override (e.g. kill switch) beats reviewer and top-level config.
+      reset();
+      const killCfg: Config = {
+        ...baseConfig(cfgPath, true),
+        incremental: { patchIdSkip: "off" },
+        explicitInputs: { incremental: { patchIdSkip: "off" } },
+      };
+      await runReviews(killCfg, logger as any);
+      expect(
+        producedCalls.find((c) => c.label === "alpha")?.input.incremental,
+      ).toEqual({ patchIdSkip: "off" });
+      expect(
+        producedCalls.find((c) => c.label === "beta")?.input.incremental,
+      ).toEqual({ patchIdSkip: "off" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("uses a non-checkpoint marker for blocker upgrade REQUEST_CHANGES reviews in streaming and batch modes", async () => {
     for (const streamingPublication of [false, true]) {
       reset();

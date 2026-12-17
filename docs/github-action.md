@@ -176,7 +176,7 @@ matches none), `dir`,
 `max-turns`, `verify-command`, `verify-command-globs`, `max-comments`, `cross-reviewer-dedup` (default
 `true`), `streaming-publication` (default empty / `false`; overrides
 `.loupe.json`, and when `true` publishes each reviewer as soon as it finishes
-and updates the combined summary progressively), `patch-id-skip` (`off` | `shadow` | `on`; overrides `.loupe.json` `incremental.patchIdSkip`, defaults to `shadow`, and serves as an env kill switch via `LOUPE_PATCH_ID_SKIP=off`), `prompt-cache` (default
+and updates the combined summary progressively), `patch-id-skip` (`off` | `shadow` | `on`; overrides `.loupe.json` `incremental.patchIdSkip`, defaults to `shadow`; workflow env `LOUPE_PATCH_ID_SKIP` takes highest precedence so `LOUPE_PATCH_ID_SKIP=off` always acts as an emergency kill switch even when `patch-id-skip: on` is set), `prompt-cache` (default
 `true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prior-comments` (default `resolve`),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
@@ -252,6 +252,8 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
 `.loupe.json` or `false`; `true` enables streaming publication),
 `LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`),
+`LOUPE_PATCH_ID_SKIP` (`off` | `shadow` | `on`; workflow env override and emergency kill switch taking precedence over `patch-id-skip` / `LOUPE_PATCH_ID_SKIP_INPUT` and `.loupe.json`),
+`LOUPE_PATCH_ID_SKIP_INPUT` (internal bridge for the `patch-id-skip` Action input so `LOUPE_PATCH_ID_SKIP=off` always wins),
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness run in ms, covering both CLI subprocesses and in-process `pi` runs; default 15 minutes),
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),

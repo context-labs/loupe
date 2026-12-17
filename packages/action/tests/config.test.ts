@@ -535,6 +535,16 @@ describe("loadConfig default model with whip provider", () => {
       expect(fromFile.incremental).toEqual({ patchIdSkip: "on" });
       expect(fromFile.explicitInputs?.incremental).toBeUndefined();
 
+      // Action input overrides .loupe.json when env kill switch is unset.
+      vi.stubEnv("LOUPE_PATCH_ID_SKIP_INPUT", "shadow");
+      const fromInput = loadConfig();
+      expect(fromInput.incremental).toEqual({ patchIdSkip: "shadow" });
+      expect(fromInput.explicitInputs?.incremental).toEqual({
+        patchIdSkip: "shadow",
+      });
+
+      // Emergency kill switch LOUPE_PATCH_ID_SKIP=off ALWAYS overrides explicit Action input!
+      vi.stubEnv("LOUPE_PATCH_ID_SKIP_INPUT", "on");
       vi.stubEnv("LOUPE_PATCH_ID_SKIP", "off");
       const killSwitched = loadConfig();
       expect(killSwitched.incremental).toEqual({ patchIdSkip: "off" });
