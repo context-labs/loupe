@@ -2605,6 +2605,11 @@ export type ReconciliationPlan = {
   readonly kept: readonly KeptPriorThread[];
   /** Matched prior threads that GitHub marked Outdated while the finding still exists on a live diff line (resolve silently and re-anchor). */
   readonly toResolveOutdated: readonly PriorThreadSnapshot[];
+  /** Paired finding + outdated prior thread for each entry in `toResolveOutdated`. */
+  readonly toReanchorOutdated?: readonly {
+    readonly finding: Finding;
+    readonly prior: PriorThreadSnapshot;
+  }[];
   /** Unmatched prior open threads on reassessed files that still exist at HEAD (reply verified-fixed when touched + resolve). */
   readonly toVerifyFixedAndResolve: readonly VerifiedFixedThread[];
   /** Unmatched prior open threads whose files vanished from HEAD (resolve without verified-fixed reply). */
@@ -2893,6 +2898,10 @@ export function reconcilePriorThreads(input: {
   const toPost: Finding[] = [];
   const kept: KeptPriorThread[] = [];
   const toResolveOutdated: PriorThreadSnapshot[] = [];
+  const toReanchorOutdated: {
+    readonly finding: Finding;
+    readonly prior: PriorThreadSnapshot;
+  }[] = [];
   let upgradedToBlocker = false;
   for (const finding of inline) {
     const prior = matchedByFinding.get(finding);
@@ -2909,6 +2918,7 @@ export function reconcilePriorThreads(input: {
     // and violate NoDuplicateOpenThreads.
     if (prior.isOutdated && prior.viewerCanResolve) {
       toResolveOutdated.push(prior);
+      toReanchorOutdated.push({ finding, prior });
       toPost.push(finding);
       continue;
     }
@@ -2980,6 +2990,7 @@ export function reconcilePriorThreads(input: {
     toPost,
     kept,
     toResolveOutdated,
+    toReanchorOutdated,
     toVerifyFixedAndResolve,
     toResolveStranded,
     toReflag,
@@ -7240,6 +7251,43 @@ export async function postReview(
     }
   }
 
+  // For reopened outdated threads that carry an older `@loupe dismiss` marker,
+  // post the supersede reply BEFORE publishing any replacement comment. If the
+  // supersede reply fails, keep the existing outdated thread and skip
+  // re-anchoring so we never leave duplicate open threads.
+  const supersededOutdatedIds = new Set<string>();
+  const skippedOutdatedIds = new Set<string>();
+  if (
+    reconciliation?.toReanchorOutdated &&
+    reconciliation.toReanchorOutdated.length > 0
+  ) {
+    for (const {
+      finding,
+      prior: outdatedPrior,
+    } of reconciliation.toReanchorOutdated) {
+      if (!outdatedPrior.hasPriorDismissalMarker) continue;
+      const supersede = await postReopenSupersedeReply(
+        octokit,
+        ref,
+        outdatedPrior,
+        logger,
+        opts.headSha,
+      );
+      if (supersede.ok) {
+        supersededOutdatedIds.add(outdatedPrior.threadId);
+      } else {
+        skippedOutdatedIds.add(outdatedPrior.threadId);
+        const idx = toPost.indexOf(finding);
+        if (idx !== -1) toPost.splice(idx, 1);
+        keptFindings.add(finding);
+        if (outdatedPrior.url) inlineUrls.set(finding, outdatedPrior.url);
+        if (outdatedPrior.rootCommentId !== undefined) {
+          inlineCommentIds.set(finding, outdatedPrior.rootCommentId);
+        }
+      }
+    }
+  }
+
   // Apply in-place updates for kept open threads on genuine upgrades (severity
   // escalation, new committable suggestion, or new verified repro proof).
   if (reconciliation) {
@@ -8218,7 +8266,9 @@ export async function postReview(
       ]),
     );
     const outdatedIds = new Set(
-      reconciliation.toResolveOutdated.map((t) => t.threadId),
+      reconciliation.toResolveOutdated
+        .map((t) => t.threadId)
+        .filter((id) => !skippedOutdatedIds.has(id)),
     );
     const strandedIds = new Set(
       reconciliation.toResolveStranded.map((t) => t.threadId),
@@ -8367,8 +8417,10 @@ export async function postReview(
         // Replacement inline comments were already posted for every thread in
         // `outdatedIds` (gated on `viewerCanResolve: true` in reconciliation),
         // so never skip resolving them due to an earlier forbidden latch.
-        const supersede = await postReopenSupersede(priorThread);
-        if (!supersede.ok) continue;
+        if (!supersededOutdatedIds.has(priorThread.threadId)) {
+          const supersede = await postReopenSupersede(priorThread);
+          if (!supersede.ok) continue;
+        }
         try {
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {

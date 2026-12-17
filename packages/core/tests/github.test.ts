@@ -7794,6 +7794,13 @@ describe("viewerCanResolve=false clearance replies", () => {
       },
     );
     expect(resolveCount()).toBe(0);
+    // Outdated re-anchor whose supersede reply failed must NOT post a duplicate replacement inline comment.
+    const reviewCalls = api.pulls.createReview.mock.calls as unknown as [
+      { comments?: readonly unknown[] },
+    ][];
+    expect(
+      reviewCalls.every(([arg]) => (arg.comments?.length ?? 0) === 0),
+    ).toBe(true);
 
     // 3. cleanupStrandedThreads also supersedes BEFORE resolving and skips resolve on supersede failure.
     const cleanupEvents: string[] = [];
