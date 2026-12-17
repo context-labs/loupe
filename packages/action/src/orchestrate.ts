@@ -37,6 +37,7 @@ import {
   isDismissedFinding,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
+  makeBlockerUpgradeMarker,
   makeMarker,
   makeOctokit,
   matchesReviewerScope,
@@ -95,8 +96,6 @@ import {
   writeReviewsTraceToSummary,
   type ReviewerTrace,
 } from "./trace";
-
-const BLOCKER_UPGRADE_REVIEW_MARKER = "<!-- loupe:blocker-upgrade -->";
 
 type StreamingDedupEntry = PublishedFindingRecord & {
   readonly ownerReviewer: string;
@@ -2345,6 +2344,10 @@ async function runReviewsInner(
             ref,
             prefetchedPull.headSha,
             eligibleNames,
+            {
+              ...(config.commentScope ? { scope: config.commentScope } : {}),
+              matchScopeExactly: true,
+            },
           );
           reviewersWithOpenThreads = new Set(
             openFindings.map((finding) => finding.reviewer),
@@ -2371,6 +2374,9 @@ async function runReviewsInner(
                   ? "reviewer no longer triggered by this PR's changes"
                   : "file no longer changed in this PR",
                 headSha: prefetchedPull.headSha,
+                ...(config.commentScope
+                  ? { commentScope: config.commentScope }
+                  : {}),
               },
             );
             sweptByIndex.set(index, swept);
@@ -2704,6 +2710,7 @@ async function runReviewsInner(
                   makeMarker(
                     liveEntry?.ownerReviewer ?? upgrade.existing.reviewer,
                     producedReview.headSha,
+                    config.commentScope,
                   ),
                   {
                     ref,
@@ -2805,11 +2812,12 @@ async function runReviewsInner(
                       sharedOctokit,
                       ref,
                       producedReview.headSha,
-                      BLOCKER_UPGRADE_REVIEW_MARKER,
+                      makeBlockerUpgradeMarker(config.commentScope),
                       logger,
                       (reviewId) => {
                         createdRequestChangesReviewIds.push(reviewId);
                       },
+                      config.commentScope,
                     );
                     if (sent) {
                       dedupState.requestedChangesSubmitted = true;
@@ -3832,6 +3840,7 @@ async function runReviewsInner(
               makeMarker(
                 liveEntry?.ownerReviewer ?? upgrade.existing.reviewer,
                 producedReview.headSha,
+                config.commentScope,
               ),
               {
                 ref,
@@ -3923,11 +3932,12 @@ async function runReviewsInner(
                   sharedOctokit,
                   ref,
                   producedReview.headSha,
-                  BLOCKER_UPGRADE_REVIEW_MARKER,
+                  makeBlockerUpgradeMarker(config.commentScope),
                   logger,
                   (reviewId) => {
                     createdRequestChangesReviewIds.push(reviewId);
                   },
+                  config.commentScope,
                 );
                 if (sent) {
                   batchDedupState.requestedChangesSubmitted = true;

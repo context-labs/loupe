@@ -342,6 +342,12 @@ export type HarnessContext = {
   /** Optional reviewer name (e.g. "code", "migrations") bound onto structured harness logs. */
   readonly reviewer?: string;
   /**
+   * Set to `true` when the caller expects a single raw JSON object response.
+   * Harnesses use this to append JSON-only reminders to wrap-up and empty-text
+   * recovery turns without affecting free-form prose callers (such as chat).
+   */
+  readonly expectJson?: boolean;
+  /**
    * Optional callback invoked with the actual resolved model identifier (and
    * again if the harness switches to a fallback model) so callers can record
    * which model actually produced the answer.

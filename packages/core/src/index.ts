@@ -2405,6 +2405,7 @@ async function sweepStrandedThreadsIfFresh(
     priorComments: req.priorComments,
     ...(opts.clearedReason ? { clearedReason: opts.clearedReason } : {}),
     headSha: pull.headSha,
+    ...(req.commentScope ? { commentScope: req.commentScope } : {}),
   });
 }
 
@@ -3675,6 +3676,7 @@ async function produceReviewCore(input: {
                 trace: callOpts.traceOverride ?? tapTrace,
                 phase: callOpts.phase,
                 reviewer: req.reviewerName ?? "default",
+                expectJson: true,
                 onResolvedModel: callOpts.onResolvedModel,
                 logger,
               }),
@@ -6582,6 +6584,7 @@ async function verifyInline(
               trace: verifyTrace,
               phase: shardPhase,
               reviewer: req.reviewerName ?? "default",
+              expectJson: true,
               logger: req.logger,
               onResolvedModel: (m) => {
                 shardResolvedModel = m;
@@ -6646,6 +6649,7 @@ async function verifyInline(
                   trace: verifyTrace,
                   phase: `${shardPhase}:repair`,
                   reviewer: req.reviewerName ?? "default",
+                  expectJson: true,
                   logger: req.logger,
                   onResolvedModel: (m) => {
                     repairResolvedModel = m;

@@ -228,19 +228,99 @@ const MAX_REPLIES_PER_THREAD = 50;
 const MAX_REPLY_BODY_CHARS = 4_000;
 const REPLY_TRUNCATION_SUFFIX = "... (truncated)";
 
+export const COMMENT_SCOPE_RE = /^[A-Za-z0-9._-]+$/;
+export const RESERVED_COMMENT_SCOPES: ReadonlySet<string> = new Set([
+  "combined",
+  "stale",
+  "summary",
+  "review",
+  "blocker-upgrade",
+  "baseline-reset",
+  "state",
+  "row",
+  "section",
+  "stub",
+  "fp",
+  "fid",
+  "model",
+]);
+
+/**
+ * Validate and normalize an optional `commentScope` slug. Empty/whitespace
+ * resolves to `undefined` (unscoped default). Rejects characters outside
+ * `[A-Za-z0-9._-]` and reserved internal marker namespaces (such as `"combined"`,
+ * `"stale"`, `"summary"`, or `"review"`).
+ */
+export function normalizeCommentScope(scope?: string): string | undefined {
+  const trimmed = scope?.trim();
+  if (!trimmed) return undefined;
+  if (
+    !COMMENT_SCOPE_RE.test(trimmed) ||
+    RESERVED_COMMENT_SCOPES.has(trimmed.toLowerCase())
+  ) {
+    throw new Error(
+      `Invalid commentScope "${scope}": must contain only letters, digits, '.', '_', or '-' and must not use a reserved marker keyword`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Parse a `<reviewer>` or `<scope>:<reviewer>` marker token while rejecting
+ * exact reserved tokens (`combined`, `stale`, and reserved scope namespaces).
+ */
+export function parseSummaryMarkerToken(
+  token: string,
+): { readonly scope?: string; readonly reviewer: string } | undefined {
+  if (
+    !token ||
+    token === "combined" ||
+    token === "stale" ||
+    token.startsWith("combined:") ||
+    token.startsWith("stale:")
+  ) {
+    return undefined;
+  }
+  const colonIdx = token.indexOf(":");
+  if (colonIdx < 0) {
+    return { reviewer: token };
+  }
+  const scope = token.slice(0, colonIdx);
+  const reviewer = token.slice(colonIdx + 1);
+  if (!scope || !reviewer || reviewer.includes(":")) return undefined;
+  if (
+    !COMMENT_SCOPE_RE.test(scope) ||
+    RESERVED_COMMENT_SCOPES.has(scope.toLowerCase())
+  ) {
+    return undefined;
+  }
+  return { scope, reviewer };
+}
+
 const FINDING_MARKER_RE =
-  /<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
+  /<!-- loupe:(?!summary:|review:|blocker-upgrade(?::|\s))([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
 const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
 const FINDING_MODEL_MARKER_RE = /\n*\s*<!-- loupe:model:[^\n]*? -->\s*/gi;
 
-export function parseFindingMarker(
-  body: string,
-): { readonly reviewer: string; readonly sha: string } | undefined {
+export function parseFindingMarker(body: string):
+  | {
+      readonly reviewer: string;
+      readonly sha: string;
+      readonly scope?: string;
+    }
+  | undefined {
   const match = FINDING_MARKER_RE.exec(body);
-  const reviewer = match?.[1];
+  const rawToken = match?.[1];
   const sha = match?.[2];
-  return reviewer && sha ? { reviewer, sha } : undefined;
+  if (!rawToken || !sha) return undefined;
+  const parsed = parseSummaryMarkerToken(rawToken);
+  if (!parsed) return undefined;
+  return {
+    reviewer: parsed.reviewer,
+    sha,
+    ...(parsed.scope ? { scope: parsed.scope } : {}),
+  };
 }
 
 function parseSeverityWord(raw: string | undefined): Severity | undefined {

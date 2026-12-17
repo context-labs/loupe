@@ -126,9 +126,15 @@ const MIN_RETRY_ATTEMPT_WINDOW_MS = 5_000;
 const DEFAULT_CUSTOM_MAX_TOKENS = 32_768;
 
 const WRAP_UP_PROMPT =
+  "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered, in the exact format originally requested.";
+
+const WRAP_UP_JSON_PROMPT =
   "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered. Respond with ONLY the single required JSON object (no prose or Markdown fences).";
 
 const EMPTY_TEXT_RECOVERY_PROMPT =
+  "Your previous response contained no final output text. Do not call any more tools. Synthesize and return your complete final answer now, in the exact format originally requested.";
+
+const EMPTY_TEXT_RECOVERY_JSON_PROMPT =
   "Your previous response contained no final output text. Do not call any more tools. Synthesize and return your complete final answer now. Respond with ONLY the single required JSON object (no prose or Markdown fences).";
 
 const LENGTH_RECOVERY_PROMPT =
@@ -2547,7 +2553,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               messages: [
                 {
                   role: "user",
-                  content: EMPTY_TEXT_RECOVERY_PROMPT,
+                  content: ctx.expectJson
+                    ? EMPTY_TEXT_RECOVERY_JSON_PROMPT
+                    : EMPTY_TEXT_RECOVERY_PROMPT,
                   timestamp: Date.now(),
                 },
               ],
@@ -2571,8 +2579,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 {
                   role: "user",
                   content: inEmptyTextRecoveryWrapUp
-                    ? EMPTY_TEXT_RECOVERY_PROMPT
-                    : WRAP_UP_PROMPT,
+                    ? ctx.expectJson
+                      ? EMPTY_TEXT_RECOVERY_JSON_PROMPT
+                      : EMPTY_TEXT_RECOVERY_PROMPT
+                    : ctx.expectJson
+                      ? WRAP_UP_JSON_PROMPT
+                      : WRAP_UP_PROMPT,
                   timestamp: Date.now(),
                 },
               ],

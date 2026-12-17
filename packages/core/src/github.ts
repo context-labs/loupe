@@ -52,7 +52,19 @@ import {
 } from "./markdown-enrich";
 import { neutralizeMarkers } from "./parse";
 import { resolveWithin } from "./paths";
-import { listLoupeThreadsWithMeta, type LoupeThread } from "./threads";
+import {
+  RESERVED_COMMENT_SCOPES,
+  listLoupeThreadsWithMeta,
+  normalizeCommentScope,
+  parseFindingMarker,
+  parseSummaryMarkerToken,
+  type LoupeThread,
+} from "./threads";
+export {
+  COMMENT_SCOPE_RE,
+  normalizeCommentScope,
+  parseSummaryMarkerToken,
+} from "./threads";
 import {
   anchorLabel,
   severityRank,
@@ -348,7 +360,7 @@ function orderSummaryCommentsByRecency<
   };
   return comments
     .map((comment, index) => ({ comment, index }))
-    .filter(({ comment }) => comment.user?.login === self)
+    .filter(({ comment }) => isExactActor(comment.user?.login, self))
     .sort((a, b) => {
       const staleA = a.comment.body?.includes("<!-- loupe:summary:stale -->")
         ? 1
@@ -1051,80 +1063,110 @@ export async function fetchConventions(
 }
 
 /** Per-reviewer marker prefixes for inline findings and the persistent summary. */
-function markerPrefix(reviewerName: string | undefined): string {
-  return `<!-- loupe:${reviewerName ?? "default"} `;
+function markerPrefix(
+  reviewerName: string | undefined,
+  scope?: string,
+): string {
+  return `<!-- loupe:${scopedReviewerKey(reviewerName, scope)} `;
 }
 
 /** Distinct review-body provenance marker that never matches `markerPrefix` / `getLastReviewed`. */
 export function makeReviewMarker(
   reviewerName: string | undefined,
   sha: string,
+  scope?: string,
 ): string {
-  return `<!-- loupe:review:${reviewerName ?? "default"} sha=${sha} -->`;
+  return `<!-- loupe:review:${scopedReviewerKey(reviewerName, scope)} sha=${sha} -->`;
 }
 
 /** Parse a review body that consists strictly of a single Loupe HTML marker (new `loupe:review:` or legacy `loupe:<reviewer>`). */
-export function parseLoupeReviewMarker(
-  body: string | null | undefined,
-): { readonly reviewer: string; readonly sha: string } | undefined {
+export function parseLoupeReviewMarker(body: string | null | undefined):
+  | {
+      readonly reviewer: string;
+      readonly sha: string;
+      readonly scope?: string;
+    }
+  | undefined {
   if (!body) return undefined;
   const trimmed = body.trim();
   if (!trimmed) return undefined;
   const reviewMatch =
     /^<!-- loupe:review:([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(trimmed);
   if (reviewMatch?.[1] && reviewMatch[2]) {
-    return { reviewer: reviewMatch[1], sha: reviewMatch[2] };
+    const parsed = parseSummaryMarkerToken(reviewMatch[1]);
+    if (!parsed) return undefined;
+    return {
+      reviewer: parsed.reviewer,
+      sha: reviewMatch[2],
+      ...(parsed.scope ? { scope: parsed.scope } : {}),
+    };
   }
   const legacyMatch =
-    /^<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(
+    /^<!-- loupe:(?!summary:|review:|blocker-upgrade(?::|\s))([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(
       trimmed,
     );
-  const reviewer = legacyMatch?.[1];
+  const rawToken = legacyMatch?.[1];
   const sha = legacyMatch?.[2];
-  return reviewer && sha ? { reviewer, sha } : undefined;
+  if (!rawToken || !sha) return undefined;
+  const parsed = parseSummaryMarkerToken(rawToken);
+  if (!parsed) return undefined;
+  return {
+    reviewer: parsed.reviewer,
+    sha,
+    ...(parsed.scope ? { scope: parsed.scope } : {}),
+  };
 }
 
 const BLOCKER_UPGRADE_REVIEW_MARKER = "<!-- loupe:blocker-upgrade -->";
+const BLOCKER_UPGRADE_REVIEW_MARKER_RE =
+  /^<!-- loupe:blocker-upgrade(?::([A-Za-z0-9._-]+))? -->$/;
 
-function isLoupeReviewMarkerBody(trimmed: string): boolean {
+/** Build the non-checkpoint blocker-upgrade review marker, optionally isolated to `scope`. */
+export function makeBlockerUpgradeMarker(scope?: string): string {
+  const normalized = normalizeCommentScope(scope);
+  return normalized
+    ? `<!-- loupe:blocker-upgrade:${normalized} -->`
+    : BLOCKER_UPGRADE_REVIEW_MARKER;
+}
+
+/** Parse a standalone blocker-upgrade review marker line, returning its optional scope. */
+export function parseBlockerUpgradeMarker(
+  body: string | null | undefined,
+): { readonly scope?: string } | undefined {
+  if (!body) return undefined;
+  const match = BLOCKER_UPGRADE_REVIEW_MARKER_RE.exec(body.trim());
+  if (!match) return undefined;
+  const rawScope = match[1];
+  if (rawScope === undefined) return {};
+  if (RESERVED_COMMENT_SCOPES.has(rawScope.toLowerCase())) return undefined;
+  return { scope: rawScope };
+}
+
+/** Extract the scope encoded in a Loupe review body marker (or trailing marker line), if any. */
+function parseReviewBodyScope(
+  body: string | null | undefined,
+): string | undefined {
+  if (!body) return undefined;
+  const trimmed = body.trim();
+  if (!trimmed) return undefined;
+  const direct =
+    parseBlockerUpgradeMarker(trimmed)?.scope ??
+    parseLoupeReviewMarker(trimmed)?.scope;
+  if (direct !== undefined) return direct;
+  const lines = trimmed.split(/\r?\n/);
+  const lastLine = lines[lines.length - 1]?.trim();
+  if (!lastLine || lastLine === trimmed) return undefined;
   return (
-    trimmed === BLOCKER_UPGRADE_REVIEW_MARKER ||
-    Boolean(parseLoupeReviewMarker(trimmed))
+    parseBlockerUpgradeMarker(lastLine)?.scope ??
+    parseLoupeReviewMarker(lastLine)?.scope
   );
 }
 
-/** Parse only inline-finding markers, never summary or review-body markers. */
-function parseFindingMarker(
-  body: string,
-): { reviewer: string; sha: string } | undefined {
-  const match =
-    /<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/.exec(
-      body,
-    );
-  const reviewer = match?.[1];
-  const sha = match?.[2];
-  return reviewer && sha ? { reviewer, sha } : undefined;
-}
-export const COMMENT_SCOPE_RE = /^[A-Za-z0-9._-]+$/;
-const RESERVED_COMMENT_SCOPES = new Set(["combined", "stale"]);
-
-/**
- * Validate and normalize an optional `commentScope` slug. Empty/whitespace
- * resolves to `undefined` (unscoped default). Rejects characters outside
- * `[A-Za-z0-9._-]` and reserved marker words `"combined"` / `"stale"`.
- */
-export function normalizeCommentScope(scope?: string): string | undefined {
-  const trimmed = scope?.trim();
-  if (!trimmed) return undefined;
-  if (
-    !COMMENT_SCOPE_RE.test(trimmed) ||
-    RESERVED_COMMENT_SCOPES.has(trimmed.toLowerCase())
-  ) {
-    throw new Error(
-      `Invalid commentScope "${scope}": must contain only letters, digits, '.', '_', or '-' and must not be "combined" or "stale"`,
-    );
-  }
-  return trimmed;
+function isLoupeReviewMarkerBody(trimmed: string): boolean {
+  return (
+    Boolean(parseBlockerUpgradeMarker(trimmed)) ||
+    Boolean(parseLoupeReviewMarker(trimmed))
+  );
 }
 
 function scopedReviewerKey(
@@ -1134,34 +1176,6 @@ function scopedReviewerKey(
   const reviewer = reviewerName ?? "default";
   const normalizedScope = normalizeCommentScope(scope);
   return normalizedScope ? `${normalizedScope}:${reviewer}` : reviewer;
-}
-
-function parseSummaryMarkerToken(
-  token: string,
-): { readonly scope?: string; readonly reviewer: string } | undefined {
-  if (
-    !token ||
-    token === "combined" ||
-    token === "stale" ||
-    token.startsWith("combined:") ||
-    token.startsWith("stale:")
-  ) {
-    return undefined;
-  }
-  const colonIdx = token.indexOf(":");
-  if (colonIdx < 0) {
-    return { reviewer: token };
-  }
-  const scope = token.slice(0, colonIdx);
-  const reviewer = token.slice(colonIdx + 1);
-  if (!scope || !reviewer || reviewer.includes(":")) return undefined;
-  if (
-    !COMMENT_SCOPE_RE.test(scope) ||
-    RESERVED_COMMENT_SCOPES.has(scope.toLowerCase())
-  ) {
-    return undefined;
-  }
-  return { scope, reviewer };
 }
 
 function summaryMarkerPrefix(
@@ -1207,8 +1221,9 @@ export function isAnyCombinedSummaryMarker(
 export function makeMarker(
   reviewerName: string | undefined,
   sha: string,
+  scope?: string,
 ): string {
-  return `${markerPrefix(reviewerName)}sha=${sha} -->`;
+  return `${markerPrefix(reviewerName, scope)}sha=${sha} -->`;
 }
 /**
  * Per-reviewer marker telling `getLastReviewed` this reviewer has no reviewed
@@ -2152,7 +2167,12 @@ async function listLoupeFindingsByResolution(
   ref: PullRef,
   resolved: boolean,
   reviewers?: ReadonlySet<string>,
+  opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
 ): Promise<OpenLoupeFinding[]> {
+  const normalizedScope =
+    opts?.scope !== undefined ? normalizeCommentScope(opts.scope) : undefined;
+  const filterByScope =
+    opts?.matchScopeExactly === true || normalizedScope !== undefined;
   const self = await getSelfLogin(octokit);
   const findings: OpenLoupeFinding[] = [];
   let after: string | null = null;
@@ -2176,6 +2196,7 @@ async function listLoupeFindingsByResolution(
 
       const marker = parseFindingMarker(root.body);
       if (!marker) continue;
+      if (filterByScope && marker.scope !== normalizedScope) continue;
       if (reviewers && !reviewers.has(marker.reviewer)) continue;
 
       const { comments: allComments, truncated: commentsTruncated } =
@@ -2309,8 +2330,9 @@ export function listOpenLoupeFindings(
   ref: PullRef,
   _headSha: string,
   reviewers?: ReadonlySet<string>,
+  opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
 ): Promise<OpenLoupeFinding[]> {
-  return listLoupeFindingsByResolution(octokit, ref, false, reviewers);
+  return listLoupeFindingsByResolution(octokit, ref, false, reviewers, opts);
 }
 
 /** List findings whose thread a human has RESOLVED, i.e. dismissed as not-a-bug
@@ -2439,7 +2461,9 @@ export async function submitRequestChangesReview(
   body: string,
   logger: Logger,
   onReviewCreated?: (reviewId: number) => void,
+  scope?: string,
 ): Promise<boolean> {
+  const normalizedScope = normalizeCommentScope(scope);
   const trimmed = body.trim();
   const hasMarker =
     isLoupeReviewMarkerBody(trimmed) ||
@@ -2448,8 +2472,8 @@ export async function submitRequestChangesReview(
   const stampedBody = trimmed
     ? hasMarker
       ? body
-      : `${trimmed}\n\n${makeReviewMarker(undefined, headSha)}`
-    : makeReviewMarker(undefined, headSha);
+      : `${trimmed}\n\n${makeReviewMarker(undefined, headSha, normalizedScope)}`
+    : makeReviewMarker(undefined, headSha, normalizedScope);
 
   const findLandedRequestChanges = async (): Promise<
     | { readonly found: true; readonly reviewId?: number }
@@ -2485,32 +2509,29 @@ export async function submitRequestChangesReview(
         r.state === "CHANGES_REQUESTED",
     );
     const normalizedStamped = stampedBody.trim();
-    const isBlockerUpgrade = normalizedStamped.includes(
-      BLOCKER_UPGRADE_REVIEW_MARKER,
-    );
+    const requestedUpgrade = parseBlockerUpgradeMarker(normalizedStamped);
     const requestedMarker = parseLoupeReviewMarker(normalizedStamped);
     const exact = matching.find(
       (r) => typeof r.body === "string" && r.body.trim() === normalizedStamped,
     );
     const markedForHead =
-      requestedMarker !== undefined
+      requestedUpgrade !== undefined
         ? matching.find((r) => {
-            if (
-              isBlockerUpgrade &&
-              !(
-                typeof r.body === "string" &&
-                r.body.includes(BLOCKER_UPGRADE_REVIEW_MARKER)
-              )
-            ) {
-              return false;
-            }
-            const parsed = parseLoupeReviewMarker(r.body);
+            const parsed = parseBlockerUpgradeMarker(r.body);
             return (
-              parsed?.sha === headSha &&
-              parsed.reviewer === requestedMarker.reviewer
+              parsed !== undefined && parsed.scope === requestedUpgrade.scope
             );
           })
-        : undefined;
+        : requestedMarker !== undefined
+          ? matching.find((r) => {
+              const parsed = parseLoupeReviewMarker(r.body);
+              return (
+                parsed?.sha === headSha &&
+                parsed.reviewer === requestedMarker.reviewer &&
+                parsed.scope === requestedMarker.scope
+              );
+            })
+          : undefined;
     const existing = exact ?? markedForHead;
     if (!existing) return { found: false };
     return {
@@ -2603,9 +2624,10 @@ async function snapshotPriorComments(
   policy: PriorComments,
   logger: Logger,
   scope?: (path: string) => boolean,
+  commentScope?: string,
 ): Promise<PriorSnapshot> {
   if (policy === "keep") return EMPTY_SNAPSHOT;
-  const prefix = markerPrefix(reviewerName);
+  const prefix = markerPrefix(reviewerName, commentScope);
   try {
     const self = await getSelfLogin(octokit);
     if (policy === "delete") {
@@ -6288,6 +6310,8 @@ export async function cleanupStrandedThreads(
     clearedReason?: StrandedClearedReason;
     /** Head SHA stamped on stranded-cleared replies (`sha=<headSha>`). */
     headSha?: string;
+    /** Optional comment scope isolating thread ownership across concurrent workflows. */
+    commentScope?: string;
   },
 ): Promise<CleanupPriorResult> {
   const policy = options?.priorComments ?? "resolve";
@@ -6299,6 +6323,7 @@ export async function cleanupStrandedThreads(
     policy,
     logger,
     (path) => !headPaths.has(path),
+    options?.commentScope,
   );
   return cleanupPriorComments(octokit, ref, snapshot, logger, {
     ...(options?.clearedReason ? { reason: options.clearedReason } : {}),
@@ -6829,40 +6854,27 @@ export async function upsertCombinedSummary(
     ].map((match) => match[1] ?? match[2]),
   );
   // Retain at most one marker per reviewer not present in this run, always
-  // keeping the most recent marker (preferring non-stale comments over stale
-  // legacy comments) so getLastReviewed never regresses to an older SHA.
-  // When scoped, restrict scanning strictly to this scope's `prior` comment so
-  // sibling workflows' markers never leak across scopes.
+  // keeping the most recent marker (preferring active comments over stale
+  // comments and newer update timestamps over older ones, matching
+  // `getLastReviewed` recency) so neither combined nor same-scope standalone
+  // summaries can roll back a newer baseline. Sibling scopes' combined and
+  // standalone comments are excluded so markers never leak across scopes.
   const latestRetainedByReviewer = new Map<string, string>();
   const selfComments = comments.filter((comment) =>
     isExactActor(comment.user?.login, self),
   );
-  const staleSelfComments = selfComments.filter((comment) =>
-    comment.body?.includes("<!-- loupe:summary:stale -->"),
-  );
   const activeSelfComments = selfComments.filter(
     (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
   );
-  const commentsForRetainedScan: readonly ListedIssueComment[] = scope
-    ? prior
-      ? [prior]
-      : []
-    : [...staleSelfComments, ...activeSelfComments].filter(
-        (comment) =>
-          !isAnyCombinedSummaryMarker(comment.body) ||
-          parseTrustedCombinedSummary(comment.body, undefined) !== undefined,
-      );
+  const commentsForRetainedScan: readonly ListedIssueComment[] = [
+    ...orderSummaryCommentsByRecency(selfComments, self),
+  ]
+    .reverse()
+    .filter(
+      (comment) =>
+        comment === prior || !isAnyCombinedSummaryMarker(comment.body),
+    );
   for (const comment of commentsForRetainedScan) {
-    for (const resetMatch of comment.body?.matchAll(
-      /<!-- loupe:baseline-reset:([^\s]+) -->/g,
-    ) ?? []) {
-      const resetToken = resetMatch[1];
-      if (!resetToken) continue;
-      const parsedReset = parseSummaryMarkerToken(resetToken);
-      if (parsedReset && parsedReset.scope === scope) {
-        latestRetainedByReviewer.delete(resetToken);
-      }
-    }
     for (const match of comment.body?.matchAll(
       /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
     ) ?? []) {
@@ -6879,6 +6891,16 @@ export async function upsertCombinedSummary(
         token,
         makeSummaryMarker(parsedToken.reviewer, sha, scope),
       );
+    }
+    for (const resetMatch of comment.body?.matchAll(
+      /<!-- loupe:baseline-reset:([^\s]+) -->/g,
+    ) ?? []) {
+      const resetToken = resetMatch[1];
+      if (!resetToken) continue;
+      const parsedReset = parseSummaryMarkerToken(resetToken);
+      if (parsedReset && parsedReset.scope === scope) {
+        latestRetainedByReviewer.delete(resetToken);
+      }
     }
   }
 
@@ -7159,6 +7181,7 @@ export async function postReview(
 ): Promise<string> {
   const policy = opts.priorComments ?? "resolve";
   const degraded = opts.diagnostics ? isDegraded(opts.diagnostics) : false;
+  const commentScope = normalizeCommentScope(opts.commentScope);
 
   // Snapshot first, reconcile/post second, clean up fixed/stale threads last:
   // a failed post must never leave the PR with its old comments gone and no
@@ -7174,6 +7197,7 @@ export async function postReview(
           policy,
           logger,
           scopeFor(opts.refreshPaths, opts.headPaths),
+          commentScope,
         );
 
   const overflow = opts.overflow ?? [];
@@ -7273,8 +7297,12 @@ export async function postReview(
   const title = opts.reviewerName
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
-  const tag = makeMarker(opts.reviewerName, opts.headSha);
-  const reviewTag = makeReviewMarker(opts.reviewerName, opts.headSha);
+  const tag = makeMarker(opts.reviewerName, opts.headSha, commentScope);
+  const reviewTag = makeReviewMarker(
+    opts.reviewerName,
+    opts.headSha,
+    commentScope,
+  );
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
   const scope = scopeLabel(opts.fileCount);
 
@@ -7748,6 +7776,7 @@ export async function postReview(
           return (
             parsed !== undefined &&
             parsed.reviewer === expectedReviewer &&
+            parsed.scope === commentScope &&
             parsed.sha === opts.headSha
           );
         });
@@ -8170,7 +8199,6 @@ export async function postReview(
   let carriedUnanchoredBlockers = 0;
   let standaloneStateMarker: string | undefined;
 
-  const commentScope = normalizeCommentScope(opts.commentScope);
   if (!opts.deferSummary) {
     const self = await getSelfLogin(octokit);
     const comments = await listIssueComments(octokit, ref);
@@ -8890,8 +8918,23 @@ async function checkLoupeReviewProvenance(
   self: string,
   recordedReviewIds: ReadonlySet<number>,
   logger: Logger,
+  expectedScope?: string | null,
 ): Promise<ProvenanceCheckResult> {
   if (typeof review.id !== "number") return { verdict: "not-loupe" };
+
+  // When scoped (`string`) or unscoped-only (`null`), reject any review whose
+  // body marker explicitly belongs to another scope.
+  const reviewBodyScope = parseReviewBodyScope(review.body);
+  if (
+    typeof expectedScope === "string" &&
+    reviewBodyScope !== undefined &&
+    reviewBodyScope !== expectedScope
+  ) {
+    return { verdict: "not-loupe" };
+  }
+  if (expectedScope === null && reviewBodyScope !== undefined) {
+    return { verdict: "not-loupe" };
+  }
 
   // Primary provenance: exact review ID recorded by Loupe in its own summary
   // state footer (authored by `self`). Immune to shared-PAT human spoofing
@@ -8947,12 +8990,18 @@ async function checkLoupeReviewProvenance(
     return { verdict: "not-loupe" };
   }
 
-  const allCommentsAreLoupe = reviewComments.every(
-    (c) =>
-      isExactActor(c.user?.login, self) &&
-      typeof c.body === "string" &&
-      Boolean(parseFindingMarker(c.body)),
-  );
+  const allCommentsAreLoupe = reviewComments.every((c) => {
+    if (!isExactActor(c.user?.login, self) || typeof c.body !== "string") {
+      return false;
+    }
+    const marker = parseFindingMarker(c.body);
+    if (!marker) return false;
+    if (expectedScope === null && marker.scope !== undefined) return false;
+    if (typeof expectedScope === "string" && marker.scope !== expectedScope) {
+      return false;
+    }
+    return true;
+  });
   if (!allCommentsAreLoupe) {
     return { verdict: "not-loupe" };
   }
@@ -9402,14 +9451,16 @@ export async function dismissStaleLoupeRequestChanges(
       ) {
         return false;
       }
-      const match =
-        /<!-- loupe:summary:(?!combined(?::|\b)|stale\b)([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/.exec(
-          c.body,
-        );
-      if (!match?.[1]) return false;
-      if (!scope) return true;
-      const parsed = parseSummaryMarkerToken(match[1]);
-      return parsed?.scope === scope;
+      for (const match of c.body.matchAll(
+        /<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
+      )) {
+        const token = match[1];
+        if (!token) continue;
+        const parsed = parseSummaryMarkerToken(token);
+        if (!parsed) continue;
+        if (!scope || parsed.scope === scope) return true;
+      }
+      return false;
     });
     for (const summary of standaloneSummaries) {
       if (typeof summary.body !== "string") continue;
@@ -9436,15 +9487,35 @@ export async function dismissStaleLoupeRequestChanges(
     }
   }
 
-  // When scoped, only consider candidate CHANGES_REQUESTED reviews explicitly
-  // recorded by this scope's summary so one workflow can never dismiss another
-  // scope's blocking review.
+  // Isolate dismissal by scope:
+  // - Scoped run (`scope` set): only consider CHANGES_REQUESTED reviews
+  //   explicitly recorded by this scope's summary (and never stamped with
+  //   another scope's marker).
+  // - Unscoped run supplying only its own `combinedSummaryBody`: restrict to
+  //   the unscoped namespace (`expectedScope = null`), excluding reviews
+  //   stamped with any scoped marker so an unscoped workflow never dismisses a
+  //   sibling scoped workflow's unanchored blocker.
+  // - PR-wide mode (`scope` unset and `combinedSummaryBody` omitted): every
+  //   scope's summary was checked above, so all Loupe reviews are eligible.
+  const expectedReviewScope: string | null | undefined =
+    scope ?? (opts.combinedSummaryBody !== undefined ? null : undefined);
   const scopedCandidateReviews = scope
-    ? candidateReviews.filter(
-        (r) => typeof r.id === "number" && recordedReviewIds.has(r.id),
-      )
-    : candidateReviews;
-  if (scope && scopedCandidateReviews.length === 0) {
+    ? candidateReviews.filter((r) => {
+        if (typeof r.id !== "number" || !recordedReviewIds.has(r.id)) {
+          return false;
+        }
+        const bodyScope = parseReviewBodyScope(r.body);
+        return bodyScope === undefined || bodyScope === scope;
+      })
+    : expectedReviewScope === null
+      ? candidateReviews.filter(
+          (r) => parseReviewBodyScope(r.body) === undefined,
+        )
+      : candidateReviews;
+  if (
+    (scope || expectedReviewScope === null) &&
+    scopedCandidateReviews.length === 0
+  ) {
     return {
       dismissedReviewIds: [],
       skippedReason: "no-scoped-loupe-reviews",
@@ -9463,6 +9534,7 @@ export async function dismissStaleLoupeRequestChanges(
       self,
       recordedReviewIds,
       logger,
+      expectedReviewScope,
     );
     if (provenance.verdict === "truncated") {
       return {

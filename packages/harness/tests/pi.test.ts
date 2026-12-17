@@ -4333,6 +4333,7 @@ process.exit(2);
       const wrapRes = await piHarness({ streamFn: wrapStreamFn }).review(
         makeHarnessContext(workdir, {
           agentic: true,
+          expectJson: true,
           maxTurns: 2,
           model: "anthropic/claude-opus-4-6",
           env: { ANTHROPIC_API_KEY: "sk-ant-test-1234" },
@@ -4346,7 +4347,7 @@ process.exit(2);
         "Respond with ONLY the single required JSON object (no prose or Markdown fences).",
       );
 
-      // 2. Empty-text recovery prompt includes the JSON-only reminder.
+      // 2. Empty-text recovery prompt includes the JSON-only reminder when expectJson is set.
       const emptyPrompts: string[] = [];
       let emptyCall = 0;
       const emptyStreamFn: StreamFn = (model, context) => {
@@ -4380,6 +4381,7 @@ process.exit(2);
       const emptyRes = await piHarness({ streamFn: emptyStreamFn }).review(
         makeHarnessContext(workdir, {
           agentic: true,
+          expectJson: true,
           maxTurns: 4,
           model: "anthropic/claude-opus-4-6",
           env: { ANTHROPIC_API_KEY: "sk-ant-test-1234" },
@@ -4392,6 +4394,105 @@ process.exit(2);
       expect(emptyRecoveryPrompt).toContain(
         "Respond with ONLY the single required JSON object (no prose or Markdown fences).",
       );
+
+      // 3. Prose callers (expectJson omitted, e.g. @loupe chat / fix) preserve
+      // original format instructions instead of demanding JSON.
+      const proseWrapPrompts: string[] = [];
+      let proseWrapCall = 0;
+      const proseWrapStreamFn: StreamFn = (model, context) => {
+        proseWrapCall += 1;
+        const last = extractLastUserPrompt(context.messages);
+        if (last) proseWrapPrompts.push(last);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (proseWrapCall === 1) {
+            const toolMsg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "tc-prose-wrap-1",
+                  name: "read_file",
+                  arguments: { path: "a.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: toolMsg });
+            stream.push({ type: "done", reason: "toolUse", message: toolMsg });
+            return;
+          }
+          const finalMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "Plain prose answer." }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+      const proseWrapRes = await piHarness({
+        streamFn: proseWrapStreamFn,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-1234" },
+        }),
+      );
+      expect(proseWrapRes).toBe("Plain prose answer.");
+      const proseWrapPrompt = proseWrapPrompts.find((p) =>
+        p.includes("You have reached the inspection turn limit."),
+      );
+      expect(proseWrapPrompt).toContain(
+        "in the exact format originally requested",
+      );
+      expect(proseWrapPrompt).not.toContain("JSON");
+
+      const proseEmptyPrompts: string[] = [];
+      let proseEmptyCall = 0;
+      const proseEmptyStreamFn: StreamFn = (model, context) => {
+        proseEmptyCall += 1;
+        const last = extractLastUserPrompt(context.messages);
+        if (last) proseEmptyPrompts.push(last);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (proseEmptyCall === 1) {
+            const emptyMsg = makeAssistantMessage(model, [], "stop");
+            stream.push({ type: "start", partial: emptyMsg });
+            stream.push({ type: "done", reason: "stop", message: emptyMsg });
+            return;
+          }
+          const finalMsg = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "Recovered prose answer." }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+      const proseEmptyRes = await piHarness({
+        streamFn: proseEmptyStreamFn,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 4,
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-1234" },
+        }),
+      );
+      expect(proseEmptyRes).toBe("Recovered prose answer.");
+      const proseEmptyPrompt = proseEmptyPrompts.find((p) =>
+        p.includes("Your previous response contained no final output text."),
+      );
+      expect(proseEmptyPrompt).toContain(
+        "in the exact format originally requested",
+      );
+      expect(proseEmptyPrompt).not.toContain("JSON");
     });
 
     it.each([false, true])(
