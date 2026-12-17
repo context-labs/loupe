@@ -2523,7 +2523,10 @@ async function snapshotPriorComments(
             }
             if (parseTrustedDismissalReply(reply.body)) {
               hasPriorDismissalMarker = true;
-            } else if (isLoupeClearanceReply(reply.body)) {
+            } else if (
+              isLoupeClearanceReply(reply.body) ||
+              reply.body.startsWith(REFLAG_MARKER)
+            ) {
               hasPriorDismissalMarker = false;
             }
           }
@@ -7252,19 +7255,24 @@ export async function postReview(
   }
 
   // For reopened outdated threads that carry an older `@loupe dismiss` marker,
-  // post the supersede reply BEFORE publishing any replacement comment.
-  // - If the active finding is a blocker and supersede fails, fail closed
-  //   (matching `toReflag` above) so we neither leave duplicate open threads
-  //   nor silently drop an upgraded/active blocker onto an outdated warning or
-  //   dismissed thread that stale-review dismissal could bypass.
+  // post `formatReflagReply(shortSha)` BEFORE publishing any replacement
+  // comment. Unlike `formatDismissalSupersededReply`, a re-flag reply is NOT a
+  // bot clearance reply, so if a later blocker re-flag or `pulls.createReview`
+  // fails, an earlier outdated blocker thread remains open and truthfully
+  // marked still-present while still invalidating the stale `@loupe dismiss`
+  // marker.
+  // - If the active finding is a blocker and the re-flag reply fails, fail
+  //   closed (matching `toReflag` above) so we neither leave duplicate open
+  //   threads nor silently drop an upgraded/active blocker onto an outdated
+  //   warning or dismissed thread that stale-review dismissal could bypass.
   // - For non-blockers, keep the existing outdated thread and skip re-anchoring
   //   so we never leave duplicate open threads.
-  const supersededOutdatedIds = new Set<string>();
   const skippedOutdatedIds = new Set<string>();
   if (
     reconciliation?.toReanchorOutdated &&
     reconciliation.toReanchorOutdated.length > 0
   ) {
+    const shortSha = opts.headSha.slice(0, 7).toLowerCase();
     const orderedReanchorOutdated = [...reconciliation.toReanchorOutdated].sort(
       (a, b) =>
         Number(b.finding.severity === "blocker") -
@@ -7272,16 +7280,41 @@ export async function postReview(
     );
     for (const { finding, prior: outdatedPrior } of orderedReanchorOutdated) {
       if (!outdatedPrior.hasPriorDismissalMarker) continue;
-      const supersede = await postReopenSupersedeReply(
-        octokit,
-        ref,
-        outdatedPrior,
-        logger,
-        opts.headSha,
-      );
-      if (supersede.ok) {
-        supersededOutdatedIds.add(outdatedPrior.threadId);
+      let reflagged = false;
+      if (
+        outdatedPrior.rootCommentId === undefined ||
+        typeof octokit.pulls?.createReplyForReviewComment !== "function"
+      ) {
+        logger.warn(
+          "Cannot re-flag reopened outdated thread carrying a prior dismissal marker; leaving thread open",
+          {
+            thread: outdatedPrior.threadId,
+            ...(outdatedPrior.rootCommentId !== undefined
+              ? { comment: outdatedPrior.rootCommentId }
+              : {}),
+          },
+        );
       } else {
+        try {
+          await replyToReviewComment(
+            octokit,
+            ref,
+            outdatedPrior.rootCommentId,
+            formatReflagReply(shortSha),
+          );
+          reflagged = true;
+        } catch (err) {
+          logger.warn(
+            "Could not re-flag reopened outdated thread carrying a prior dismissal marker; leaving thread open",
+            {
+              thread: outdatedPrior.threadId,
+              comment: outdatedPrior.rootCommentId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
+      }
+      if (!reflagged) {
         if (finding.severity === "blocker") {
           throw new Error(
             `Cannot supersede prior dismissal on reopened outdated blocker thread ${outdatedPrior.threadId}; failing publish closed`,
@@ -8427,11 +8460,9 @@ export async function postReview(
       } else if (outdatedIds.has(priorThread.threadId)) {
         // Replacement inline comments were already posted for every thread in
         // `outdatedIds` (gated on `viewerCanResolve: true` in reconciliation),
-        // so never skip resolving them due to an earlier forbidden latch.
-        if (!supersededOutdatedIds.has(priorThread.threadId)) {
-          const supersede = await postReopenSupersede(priorThread);
-          if (!supersede.ok) continue;
-        }
+        // and any prior dismissal marker was already invalidated via
+        // `formatReflagReply` before `pulls.createReview`, so resolve directly
+        // without consulting an earlier forbidden latch.
         try {
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {

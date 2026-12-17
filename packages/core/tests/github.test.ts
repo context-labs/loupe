@@ -26,6 +26,7 @@ import {
   cleanupStrandedThreads,
   compactPathLabels,
   DEFAULT_MAX_CONVENTIONS_CHARS,
+  DISMISSAL_SUPERSEDED_MARKER,
   dismissStaleLoupeRequestChanges,
   dismissalKey,
   encodeModelMeta,
@@ -42,8 +43,10 @@ import {
   formatModelDisplay,
   formatModelList,
   formatProofBlock,
+  formatReflagReply,
   getLastReviewed,
   isDegraded,
+  isLoupeClearanceReply,
   isResolveForbiddenError,
   isSameActor,
   listOpenLoupeFindings,
@@ -7857,6 +7860,263 @@ describe("viewerCanResolve=false clearance replies", () => {
     expect(api.issues.createComment).not.toHaveBeenCalled();
     expect(api.issues.updateComment).not.toHaveBeenCalled();
     expect(resolveCount()).toBe(0);
+
+    // 2c. Two reopened outdated blockers where the 2nd reply fails:
+    // Blocker 1 must receive formatReflagReply (NOT a clearance / dismissal-superseded reply)
+    // so aborting on Blocker 2 never marks Blocker 1 cleared/resolved for stale-review dismissal,
+    // and retrying does not double-post reflag on Blocker 1.
+    const postedReplies: { comment_id: number; body: string }[] = [];
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-outdated-b1",
+            path: "src/b1.ts",
+            line: 10,
+            isOutdated: true,
+            viewerCanResolve: true,
+            root: {
+              id: 921,
+              body: `🔴 **Blocker** · \`code\`\n\nBug one in b1.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+            replies: [{ id: 922, body: dismissedReply, login: bot.login }],
+          },
+          {
+            id: "t-outdated-b2",
+            path: "src/b2.ts",
+            line: 20,
+            isOutdated: true,
+            viewerCanResolve: true,
+            root: {
+              id: 923,
+              body: `🔴 **Blocker** · \`code\`\n\nBug two in b2.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+            replies: [{ id: 924, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    api.pulls.createReplyForReviewComment.mockImplementation(
+      async (...raw: unknown[]) => {
+        const args = raw[0] as { comment_id: number; body: string };
+        if (args.comment_id === 923) {
+          throw new Error("500 second reply failed");
+        }
+        postedReplies.push({ comment_id: args.comment_id, body: args.body });
+        return { data: { id: 999 } };
+      },
+    );
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        output,
+        [
+          {
+            path: "src/b1.ts",
+            line: 10,
+            severity: "blocker",
+            body: "Bug one in b1.",
+          },
+          {
+            path: "src/b2.ts",
+            line: 20,
+            severity: "blocker",
+            body: "Bug two in b2.",
+          },
+        ],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          priorSha: shaOld,
+          fileCount: 2,
+          headPaths: new Set(["src/b1.ts", "src/b2.ts"]),
+        },
+      ),
+    ).rejects.toThrow(/reopened outdated blocker thread/i);
+    expect(postedReplies).toHaveLength(1);
+    expect(postedReplies[0]).toEqual({
+      comment_id: 921,
+      body: formatReflagReply(shaNew.slice(0, 7)),
+    });
+    expect(postedReplies[0]?.body).not.toContain(DISMISSAL_SUPERSEDED_MARKER);
+    expect(isLoupeClearanceReply(postedReplies[0]?.body ?? "")).toBe(false);
+    expect(api.pulls.createReview).not.toHaveBeenCalled();
+    expect(resolveCount()).toBe(0);
+
+    // Even if a subsequent stale-review dismissal runs under a viewerCanResolve:false
+    // token with an active CHANGES_REQUESTED review and a clean summary, Blocker 1's
+    // re-flag reply must keep it open and block dismissal.
+    const dismissReview = vi.fn().mockResolvedValue({ data: {} });
+    const botActor = "github-actions[bot]";
+    api = octokit({
+      login: botActor,
+      collaboratorPermissions: { alice: "write" },
+      reviews: [
+        {
+          id: 500,
+          state: "CHANGES_REQUESTED",
+          user: { login: botActor },
+          body: `<!-- loupe:review:code sha=${shaOld} -->`,
+          commit_id: shaOld,
+        },
+      ],
+      threadPages: [
+        [
+          {
+            id: "t-outdated-b1",
+            path: "src/b1.ts",
+            line: 10,
+            isOutdated: true,
+            viewerCanResolve: false,
+            root: {
+              id: 921,
+              body: `🔴 **Blocker** · \`code\`\n\nBug one in b1.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: botActor,
+            },
+            replies: [
+              { id: 922, body: dismissedReply, login: botActor },
+              {
+                id: 999,
+                body: postedReplies[0]?.body ?? "",
+                login: botActor,
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const dismissApi = {
+      ...api,
+      pulls: {
+        ...api.pulls,
+        get: vi.fn().mockResolvedValue({
+          data: { state: "open", merged: false, head: { sha: shaNew } },
+        }),
+        dismissReview,
+      },
+    };
+    const cleanCombinedBody = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "1 file",
+            takeaway: "Clean.",
+            sha: shaNew,
+            commitUrl: `https://github.com/context-labs/loupe/commit/${shaNew}`,
+            blockers: 0,
+            warnings: 0,
+            nits: 0,
+            clean: true,
+          },
+          content: `#### **code** · 1 file\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"1 file","takeaway":"Clean.","sha":"${shaNew}","blockers":0,"warnings":0,"nits":0,"clean":true} -->\n<!-- loupe:summary:code sha=${shaNew} -->`,
+        },
+      ],
+      ref,
+    );
+    const dismissResult = await dismissStaleLoupeRequestChanges(
+      dismissApi as never,
+      ref,
+      logger as never,
+      {
+        hasActiveBlockers: false,
+        runHeadSha: shaNew,
+        combinedSummaryBody: cleanCombinedBody,
+        inRunClearedThreadIds: new Set(["t-outdated-b1"]),
+      },
+    );
+    expect(dismissResult.dismissedReviewIds).toEqual([]);
+    expect(dismissResult.skippedReason).toBe("open-blocker-threads");
+    expect(dismissReview).not.toHaveBeenCalled();
+
+    // Retry after Blocker 1 already received formatReflagReply: must NOT re-post
+    // re-flag on Blocker 1, must re-flag Blocker 2, post both replacements, and resolve both.
+    const retryReplies: { comment_id: number; body: string }[] = [];
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-outdated-b1",
+            path: "src/b1.ts",
+            line: 10,
+            isOutdated: true,
+            viewerCanResolve: true,
+            root: {
+              id: 921,
+              body: `🔴 **Blocker** · \`code\`\n\nBug one in b1.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+            replies: [
+              { id: 922, body: dismissedReply, login: bot.login },
+              {
+                id: 999,
+                body: formatReflagReply(shaNew.slice(0, 7)),
+                login: bot.login,
+              },
+            ],
+          },
+          {
+            id: "t-outdated-b2",
+            path: "src/b2.ts",
+            line: 20,
+            isOutdated: true,
+            viewerCanResolve: true,
+            root: {
+              id: 923,
+              body: `🔴 **Blocker** · \`code\`\n\nBug two in b2.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+            replies: [{ id: 924, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    api.pulls.createReplyForReviewComment.mockImplementation(
+      async (...raw: unknown[]) => {
+        const args = raw[0] as { comment_id: number; body: string };
+        retryReplies.push({ comment_id: args.comment_id, body: args.body });
+        return { data: { id: 1000 } };
+      },
+    );
+    await postReview(
+      api as never,
+      ref,
+      output,
+      [
+        {
+          path: "src/b1.ts",
+          line: 10,
+          severity: "blocker",
+          body: "Bug one in b1.",
+        },
+        {
+          path: "src/b2.ts",
+          line: 20,
+          severity: "blocker",
+          body: "Bug two in b2.",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNew,
+        priorSha: shaOld,
+        fileCount: 2,
+        headPaths: new Set(["src/b1.ts", "src/b2.ts"]),
+      },
+    );
+    expect(retryReplies).toEqual([
+      { comment_id: 923, body: formatReflagReply(shaNew.slice(0, 7)) },
+    ]);
+    expect(resolveCount()).toBe(2);
 
     // 3. cleanupStrandedThreads also supersedes BEFORE resolving and skips resolve on supersede failure.
     const cleanupEvents: string[] = [];
