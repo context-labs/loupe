@@ -1105,7 +1105,7 @@ export function parseLoupeReviewMarker(body: string | null | undefined):
     };
   }
   const legacyMatch =
-    /^<!-- loupe:(?!summary:|review:|blocker-upgrade(?::|\s))([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(
+    /^<!-- loupe:(?!summary:|review:|blocker-upgrade:)([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(
       trimmed,
     );
   const rawToken = legacyMatch?.[1];
@@ -7038,15 +7038,19 @@ export async function upsertCombinedSummary(
     const parsed = Date.parse(comment.updated_at ?? comment.created_at ?? "");
     return Number.isFinite(parsed) ? parsed : undefined;
   };
+  const commentIndexByRef = new Map(comments.map((c, idx) => [c, idx]));
   const priorTimestamp = prior ? commentTimestamp(prior) : undefined;
+  const priorCommentIndex = prior ? (commentIndexByRef.get(prior) ?? -1) : -1;
   for (const comment of commentsForRetainedScan) {
     const stamp = commentTimestamp(comment);
+    const commentIndex = commentIndexByRef.get(comment) ?? -1;
     const isStrictlyNewerThanPrior =
       comment !== prior &&
       !comment.body?.includes("<!-- loupe:summary:stale -->") &&
       priorTimestamp !== undefined &&
       stamp !== undefined &&
-      stamp > priorTimestamp;
+      (stamp > priorTimestamp ||
+        (stamp === priorTimestamp && commentIndex > priorCommentIndex));
     for (const match of comment.body?.matchAll(
       /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
     ) ?? []) {
@@ -9804,8 +9808,16 @@ export async function dismissStaleLoupeRequestChanges(
     scope ?? (opts.combinedSummaryBody !== undefined ? null : undefined);
   const scopedCandidateReviews = scope
     ? candidateReviews.filter((r) => {
+        const parsedReviewMarker = parseLoupeReviewMarker(r.body);
+        const reviewSha =
+          (typeof r.commit_id === "string" && r.commit_id.length > 0
+            ? r.commit_id
+            : undefined) ?? parsedReviewMarker?.sha;
+        const isSupersededPriorHead =
+          reviewSha !== undefined && reviewSha !== opts.runHeadSha;
         const isUnrecordedScopedBotReview =
           isBotLogin(self) &&
+          isSupersededPriorHead &&
           parseReviewBodyScope(r.body) === scope &&
           isLoupeReviewMarkerBody(
             typeof r.body === "string" ? r.body.trim() : "",

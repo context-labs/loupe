@@ -298,7 +298,7 @@ export function parseSummaryMarkerToken(
 }
 
 const FINDING_MARKER_RE =
-  /<!-- loupe:(?!summary:|review:|blocker-upgrade(?::|\s))([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
+  /<!-- loupe:(?!summary:|review:|blocker-upgrade:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
 const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
 const FINDING_MODEL_MARKER_RE = /\n*\s*<!-- loupe:model:[^\n]*? -->\s*/gi;

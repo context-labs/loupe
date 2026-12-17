@@ -1324,12 +1324,12 @@ describe("commentScope isolation", () => {
           makeCombinedSummaryMarker("frontend"),
         ].join("\n\n"),
       },
-      // Newer standalone CLI run reset "security"'s baseline after the combined blocker.
+      // Later-listed standalone CLI run with equal timestamp reset "security"'s baseline.
       {
         id: 21,
         node_id: "IC_21",
-        created_at: "2026-01-01T00:05:00Z",
-        updated_at: "2026-01-01T00:05:00Z",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
         user: { login: "loupe-bot[bot]" },
         body: [
           "## 🔍 Loupe review · ➖ Not run",
@@ -1594,17 +1594,27 @@ describe("commentScope isolation", () => {
           })),
           listReviews: vi.fn(async () => ({
             data: [
-              // Unrecorded review left behind when an earlier "frontend" run was canceled before summary publish.
+              // Unrecorded review from an older head SHA_A left behind when an earlier "frontend" run was canceled before summary publish.
               {
                 id: 601,
                 state: "CHANGES_REQUESTED",
+                commit_id: SHA_A,
                 user: { login: actorLogin },
                 body: makeReviewMarker("code", SHA_A, "frontend"),
+              },
+              // Unrecorded review on the SAME head SHA_B (e.g. concurrent run posting a fresh unanchored blocker) must NOT be dismissed.
+              {
+                id: 603,
+                state: "CHANGES_REQUESTED",
+                commit_id: SHA_B,
+                user: { login: actorLogin },
+                body: makeReviewMarker("code", SHA_B, "frontend"),
               },
               // Sibling "backend" review must never be touched.
               {
                 id: 602,
                 state: "CHANGES_REQUESTED",
+                commit_id: SHA_A,
                 user: { login: actorLogin },
                 body: makeReviewMarker("code", SHA_A, "backend"),
               },
@@ -1672,6 +1682,11 @@ describe("commentScope isolation", () => {
     expect(
       parseFindingMarker(`🔴 **Bug**: issue\n\n${makeMarker("stale", SHA_A)}`),
     ).toEqual({ reviewer: "stale", sha: SHA_A });
+    expect(
+      parseFindingMarker(
+        `🔴 **Bug**: issue\n\n${makeMarker("blocker-upgrade", SHA_A)}`,
+      ),
+    ).toEqual({ reviewer: "blocker-upgrade", sha: SHA_A });
     expect(parseLoupeReviewMarker(makeReviewMarker("combined", SHA_A))).toEqual(
       { reviewer: "combined", sha: SHA_A },
     );
@@ -1679,5 +1694,8 @@ describe("commentScope isolation", () => {
       reviewer: "stale",
       sha: SHA_A,
     });
+    expect(
+      parseLoupeReviewMarker(makeReviewMarker("blocker-upgrade", SHA_A)),
+    ).toEqual({ reviewer: "blocker-upgrade", sha: SHA_A });
   });
 });
