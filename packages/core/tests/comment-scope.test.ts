@@ -18,6 +18,7 @@ import {
   makeReviewMarker,
   makeSummaryMarker,
   normalizeCommentScope,
+  parseLoupeReviewMarker,
   parseTrustedCombinedSummary,
   postReview,
   submitRequestChangesReview,
@@ -25,6 +26,7 @@ import {
   type CombinedSectionEntry,
   type PullHistory,
 } from "../src/github";
+import { parseFindingMarker } from "../src/threads";
 import { harvestPullRequestOutcomes } from "../src/scorecard";
 
 const UNSCOPED_COMBINED_MARKER = "<!-- loupe:summary:combined -->";
@@ -1290,5 +1292,392 @@ describe("commentScope isolation", () => {
     expect(prs[0]?.degradedReviewers).toEqual(["docs"]);
     expect(prs[0]?.findings).toHaveLength(1);
     expect(prs[0]?.findings[0]?.reviewer).toBe("code");
+  });
+
+  it("carries newer standalone baseline-resets over preserved blocking sections and strips superseded SHAs", async () => {
+    const comments: {
+      id: number;
+      node_id: string;
+      body: string;
+      created_at: string;
+      updated_at: string;
+      user: { login: string };
+    }[] = [
+      {
+        id: 20,
+        node_id: "IC_20",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        user: { login: "loupe-bot[bot]" },
+        body: [
+          assembleCombinedSummary(
+            [
+              makeSection("code", SHA_A, { scope: "frontend" }),
+              makeSection("security", SHA_A, {
+                scope: "frontend",
+                blockers: 1,
+              }),
+            ],
+            REF,
+            { scope: "frontend" },
+          ),
+          makeCombinedSummaryMarker("frontend"),
+        ].join("\n\n"),
+      },
+      // Newer standalone CLI run reset "security"'s baseline after the combined blocker.
+      {
+        id: 21,
+        node_id: "IC_21",
+        created_at: "2026-01-01T00:05:00Z",
+        updated_at: "2026-01-01T00:05:00Z",
+        user: { login: "loupe-bot[bot]" },
+        body: [
+          "## 🔍 Loupe review · ➖ Not run",
+          makeBaselineResetMarker("security", "frontend"),
+        ].join("\n\n"),
+      },
+    ];
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: comments.map((c) => ({ ...c })),
+        })),
+        updateComment: vi.fn(
+          async (params: { comment_id: number; body: string }) => {
+            const target = comments.find((c) => c.id === params.comment_id);
+            if (target) {
+              target.body = params.body;
+              target.updated_at = "2026-01-01T00:10:00Z";
+            }
+            return { data: { id: params.comment_id } };
+          },
+        ),
+        createComment: vi.fn(),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => {
+          const res = await fn(params);
+          return res.data;
+        },
+      ),
+      graphql: vi.fn(async () => ({})),
+    } as unknown as Octokit;
+
+    const updated = await upsertCombinedSummary(
+      octokit,
+      REF,
+      assembleCombinedSummary(
+        [makeSection("code", SHA_B, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend" },
+    );
+
+    // Preserved blocking section stays visible, its stale SHA is stripped, and
+    // the reset marker is carried into the replacement summary.
+    expect(updated.body).toContain("### security");
+    expect(updated.body).not.toContain(
+      `<!-- loupe:summary:frontend:security sha=${SHA_A} -->`,
+    );
+    expect(updated.body).toContain(
+      makeBaselineResetMarker("security", "frontend"),
+    );
+
+    const last = await getLastReviewed(
+      octokit,
+      REF,
+      "security",
+      {
+        self: "loupe-bot[bot]",
+        issueComments: comments,
+        reviews: Promise.resolve([]),
+      },
+      "frontend",
+    );
+    expect(last).toEqual({ unknown: false });
+  });
+
+  it("prevents postReview timeout recovery from claiming a sibling scope's inline comment with the same finding ID", async () => {
+    const logger = makeLogger();
+    const finding = {
+      path: "src/shared.ts",
+      line: 12,
+      severity: "blocker" as const,
+      title: "Shared bug",
+      body: "Detailed explanation.",
+    };
+    let attempt = 0;
+    const postedBodies: string[] = [];
+    const createdReviewIds: number[] = [];
+    let capturedSiblingBody = "";
+
+    // Capture the exact body (including fid) that "backend" would post for the same finding.
+    const probeOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      pulls: {
+        createReview: vi.fn(
+          async (params: { comments?: { body: string }[] }) => {
+            capturedSiblingBody = params.comments?.[0]?.body ?? "";
+            return { data: { id: 910 } };
+          },
+        ),
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+      },
+      paginate: vi.fn(async () => []),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    await postReview(
+      probeOctokit,
+      REF,
+      { summary: "Bug", findings: [finding], concerns: [], highlights: [] },
+      [finding],
+      [],
+      logger,
+      {
+        headSha: SHA_B,
+        fileCount: 1,
+        reviewerName: "code",
+        commentScope: "backend",
+        deferSummary: true,
+      },
+    );
+    expect(capturedSiblingBody).toContain("<!-- loupe:fid:");
+    expect(capturedSiblingBody).toContain(makeMarker("code", SHA_B, "backend"));
+
+    // Now run "frontend" on the same finding and head SHA; attempt 1 times out
+    // while listReviewComments already contains "backend"'s comment with the
+    // identical fid. Recovery must ignore "backend"'s comment and repost for "frontend".
+    const feOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      pulls: {
+        createReview: vi.fn(
+          async (params: { body?: string; comments?: { body: string }[] }) => {
+            attempt += 1;
+            postedBodies.push(params.comments?.[0]?.body ?? "");
+            if (attempt === 1) {
+              throw Object.assign(new Error("502 Bad Gateway"), {
+                status: 502,
+              });
+            }
+            return { data: { id: 920 } };
+          },
+        ),
+        listReviews: vi.fn(async () => ({
+          data: [
+            {
+              id: 910,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_B,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_B, "backend"),
+            },
+          ],
+        })),
+        listReviewComments: vi.fn(async () => ({
+          data: [
+            {
+              id: 5001,
+              path: finding.path,
+              commit_id: SHA_B,
+              pull_request_review_id: 910,
+              user: { login: "loupe-bot[bot]" },
+              body: capturedSiblingBody,
+            },
+          ],
+        })),
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => {
+          const res = await fn(params);
+          return res.data;
+        },
+      ),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    await postReview(
+      feOctokit,
+      REF,
+      { summary: "Bug", findings: [finding], concerns: [], highlights: [] },
+      [finding],
+      [],
+      logger,
+      {
+        headSha: SHA_B,
+        fileCount: 1,
+        reviewerName: "code",
+        commentScope: "frontend",
+        deferSummary: true,
+        onPublishMeta: (meta) =>
+          createdReviewIds.push(...(meta.createdRequestChangesReviewIds ?? [])),
+      },
+    );
+    expect(attempt).toBe(2);
+    expect(createdReviewIds).toEqual([920]);
+    expect(postedBodies[1]).toContain(makeMarker("code", SHA_B, "frontend"));
+  });
+
+  it("auto-dismisses unrecorded scoped bot reviews on clean runs while keeping recorded-ID enforcement for shared PATs", async () => {
+    const logger = makeLogger();
+    const feCleanSummary = [
+      assembleCombinedSummary(
+        [makeSection("code", SHA_B, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      makeCombinedSummaryMarker("frontend"),
+    ].join("\n\n");
+
+    const runDismissalForActor = async (actorLogin: string) => {
+      const dismissedIds: number[] = [];
+      const octokit = {
+        users: {
+          getAuthenticated: vi.fn(async () => ({
+            data: { login: actorLogin },
+          })),
+        },
+        issues: {
+          listComments: vi.fn(async () => ({
+            data: [
+              {
+                id: 1,
+                created_at: "2026-01-01T00:00:00Z",
+                user: { login: actorLogin },
+                body: feCleanSummary,
+              },
+            ],
+          })),
+        },
+        pulls: {
+          get: vi.fn(async () => ({
+            data: { state: "open", merged: false, head: { sha: SHA_B } },
+          })),
+          listReviews: vi.fn(async () => ({
+            data: [
+              // Unrecorded review left behind when an earlier "frontend" run was canceled before summary publish.
+              {
+                id: 601,
+                state: "CHANGES_REQUESTED",
+                user: { login: actorLogin },
+                body: makeReviewMarker("code", SHA_A, "frontend"),
+              },
+              // Sibling "backend" review must never be touched.
+              {
+                id: 602,
+                state: "CHANGES_REQUESTED",
+                user: { login: actorLogin },
+                body: makeReviewMarker("code", SHA_A, "backend"),
+              },
+            ],
+          })),
+          listCommentsForReview: vi.fn(async () => ({ data: [] })),
+          dismissReview: vi.fn(async (params: { review_id: number }) => {
+            dismissedIds.push(params.review_id);
+            return { data: { id: params.review_id } };
+          }),
+        },
+        paginate: vi.fn(
+          async (
+            fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+            params: Record<string, unknown>,
+          ) => {
+            const res = await fn(params);
+            return res.data;
+          },
+        ),
+        graphql: vi.fn(async () => ({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+            },
+          },
+        })),
+      } as unknown as Octokit;
+
+      const res = await dismissStaleLoupeRequestChanges(octokit, REF, logger, {
+        runHeadSha: SHA_B,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        scope: "frontend",
+        combinedSummaryBody: feCleanSummary,
+        requireCombinedSummary: true,
+      });
+      return { res, dismissedIds };
+    };
+
+    // Bot actor: unrecorded "frontend" marker review 601 is auto-dismissed; "backend" 602 stays.
+    const botOutcome = await runDismissalForActor("loupe-bot[bot]");
+    expect(botOutcome.res).toEqual({ dismissedReviewIds: [601] });
+    expect(botOutcome.dismissedIds).toEqual([601]);
+
+    // Shared PAT (non-bot): recorded-ID requirement remains strict, so 601 is not dismissed.
+    const patOutcome = await runDismissalForActor("ci-human");
+    expect(patOutcome.res).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "no-scoped-loupe-reviews",
+    });
+    expect(patOutcome.dismissedIds).toEqual([]);
+  });
+
+  it("parses bare unscoped reviewer names that match reserved scope keywords in finding and review markers", () => {
+    expect(
+      parseFindingMarker(
+        `🔴 **Bug**: issue\n\n${makeMarker("combined", SHA_A)}`,
+      ),
+    ).toEqual({ reviewer: "combined", sha: SHA_A });
+    expect(
+      parseFindingMarker(`🔴 **Bug**: issue\n\n${makeMarker("stale", SHA_A)}`),
+    ).toEqual({ reviewer: "stale", sha: SHA_A });
+    expect(parseLoupeReviewMarker(makeReviewMarker("combined", SHA_A))).toEqual(
+      { reviewer: "combined", sha: SHA_A },
+    );
+    expect(parseLoupeReviewMarker(makeReviewMarker("stale", SHA_A))).toEqual({
+      reviewer: "stale",
+      sha: SHA_A,
+    });
   });
 });

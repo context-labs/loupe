@@ -1093,11 +1093,14 @@ export function parseLoupeReviewMarker(body: string | null | undefined):
   const reviewMatch =
     /^<!-- loupe:review:([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(trimmed);
   if (reviewMatch?.[1] && reviewMatch[2]) {
-    const parsed = parseSummaryMarkerToken(reviewMatch[1]);
+    const rawToken = reviewMatch[1];
+    const sha = reviewMatch[2];
+    if (!rawToken.includes(":")) return { reviewer: rawToken, sha };
+    const parsed = parseSummaryMarkerToken(rawToken);
     if (!parsed) return undefined;
     return {
       reviewer: parsed.reviewer,
-      sha: reviewMatch[2],
+      sha,
       ...(parsed.scope ? { scope: parsed.scope } : {}),
     };
   }
@@ -1108,6 +1111,7 @@ export function parseLoupeReviewMarker(body: string | null | undefined):
   const rawToken = legacyMatch?.[1];
   const sha = legacyMatch?.[2];
   if (!rawToken || !sha) return undefined;
+  if (!rawToken.includes(":")) return { reviewer: rawToken, sha };
   const parsed = parseSummaryMarkerToken(rawToken);
   if (!parsed) return undefined;
   return {
@@ -6799,6 +6803,8 @@ type ListedIssueComment = {
   readonly id: number;
   readonly node_id?: string | null;
   readonly body?: string | null;
+  readonly created_at?: string;
+  readonly updated_at?: string;
   readonly user?: { readonly login?: string | null } | null;
 };
 
@@ -6832,7 +6838,7 @@ export async function upsertCombinedSummary(
     priorTrusted = parseTrustedCombinedSummary(comment.body, scope);
     return priorTrusted !== undefined;
   });
-  const mergedBody = refreshCombinedOverview(
+  let mergedBody = refreshCombinedOverview(
     preserveSkippedSummarySections(
       body,
       prior?.body ?? undefined,
@@ -6842,10 +6848,18 @@ export async function upsertCombinedSummary(
     ref,
     scopeOpts,
   );
-  // A reviewer whose section resets its baseline counts as present: never
-  // retain an older `sha=` marker for it. A degraded section without a `sha=`
-  // baseline is intentionally omitted from `currentReviewers` so any prior
-  // complete `sha=` baseline is carried forward in the trailer.
+  // A reviewer whose section in this run's `body` sets a baseline or resets
+  // it always takes precedence. Preserved sections copied from `prior` can
+  // still be superseded by a newer same-scope standalone summary that is about
+  // to be marked stale. A degraded section without a `sha=` baseline is
+  // intentionally omitted so any prior complete `sha=` baseline carries over.
+  const newRunReviewers = new Set(
+    [
+      ...body.matchAll(
+        /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|<!-- loupe:baseline-reset:([^\s]+) -->/g,
+      ),
+    ].map((match) => match[1] ?? match[2]),
+  );
   const currentReviewers = new Set(
     [
       ...mergedBody.matchAll(
@@ -6857,9 +6871,10 @@ export async function upsertCombinedSummary(
   // keeping the most recent marker (preferring active comments over stale
   // comments and newer update timestamps over older ones, matching
   // `getLastReviewed` recency) so neither combined nor same-scope standalone
-  // summaries can roll back a newer baseline. Sibling scopes' combined and
-  // standalone comments are excluded so markers never leak across scopes.
+  // summaries can roll back a newer baseline or reset. Sibling scopes'
+  // combined and standalone comments are excluded so markers never leak.
   const latestRetainedByReviewer = new Map<string, string>();
+  const supersededPreservedTokens = new Set<string>();
   const selfComments = comments.filter((comment) =>
     isExactActor(comment.user?.login, self),
   );
@@ -6874,17 +6889,41 @@ export async function upsertCombinedSummary(
       (comment) =>
         comment === prior || !isAnyCombinedSummaryMarker(comment.body),
     );
+  const commentTimestamp = (
+    comment: ListedIssueComment,
+  ): number | undefined => {
+    const parsed = Date.parse(comment.updated_at ?? comment.created_at ?? "");
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  const priorTimestamp = prior ? commentTimestamp(prior) : undefined;
   for (const comment of commentsForRetainedScan) {
+    const stamp = commentTimestamp(comment);
+    const isStrictlyNewerThanPrior =
+      comment !== prior &&
+      !comment.body?.includes("<!-- loupe:summary:stale -->") &&
+      priorTimestamp !== undefined &&
+      stamp !== undefined &&
+      stamp > priorTimestamp;
     for (const match of comment.body?.matchAll(
       /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
     ) ?? []) {
       const token = match[1];
       const sha = match[2];
-      if (!token || !sha || currentReviewers.has(token)) {
+      if (!token || !sha || newRunReviewers.has(token)) {
         continue;
       }
       const parsedToken = parseSummaryMarkerToken(token);
       if (!parsedToken || parsedToken.scope !== scope) {
+        continue;
+      }
+      if (currentReviewers.has(token)) {
+        if (isStrictlyNewerThanPrior) {
+          supersededPreservedTokens.add(token);
+          latestRetainedByReviewer.set(
+            token,
+            makeSummaryMarker(parsedToken.reviewer, sha, scope),
+          );
+        }
         continue;
       }
       latestRetainedByReviewer.set(
@@ -6896,12 +6935,37 @@ export async function upsertCombinedSummary(
       /<!-- loupe:baseline-reset:([^\s]+) -->/g,
     ) ?? []) {
       const resetToken = resetMatch[1];
-      if (!resetToken) continue;
+      if (!resetToken || newRunReviewers.has(resetToken)) continue;
       const parsedReset = parseSummaryMarkerToken(resetToken);
-      if (parsedReset && parsedReset.scope === scope) {
-        latestRetainedByReviewer.delete(resetToken);
+      if (!parsedReset || parsedReset.scope !== scope) continue;
+      if (currentReviewers.has(resetToken)) {
+        if (isStrictlyNewerThanPrior) {
+          supersededPreservedTokens.add(resetToken);
+          latestRetainedByReviewer.set(
+            resetToken,
+            makeBaselineResetMarker(parsedReset.reviewer, scope),
+          );
+        }
+        continue;
       }
+      latestRetainedByReviewer.set(
+        resetToken,
+        makeBaselineResetMarker(parsedReset.reviewer, scope),
+      );
     }
+  }
+  if (supersededPreservedTokens.size > 0) {
+    mergedBody = mergedBody.replace(
+      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->/g,
+      (
+        full,
+        summaryToken: string | undefined,
+        resetToken: string | undefined,
+      ) => {
+        const token = summaryToken ?? resetToken;
+        return token && supersededPreservedTokens.has(token) ? "" : full;
+      },
+    );
   }
 
   const isLegacySummaryComment = (commentBody: string): boolean => {
@@ -7666,6 +7730,13 @@ export async function postReview(
             c.original_commit_id === opts.headSha ||
             (typeof c.body === "string" && c.body.includes(tag));
           if (!belongsToHead) return;
+          const parsedMarker =
+            typeof c.body === "string" ? parseFindingMarker(c.body) : undefined;
+          if (commentScope !== undefined) {
+            if (parsedMarker?.scope !== commentScope) return;
+          } else if (parsedMarker?.scope !== undefined) {
+            return;
+          }
           const key =
             typeof c.id === "number"
               ? `id:${c.id}`
@@ -9501,7 +9572,16 @@ export async function dismissStaleLoupeRequestChanges(
     scope ?? (opts.combinedSummaryBody !== undefined ? null : undefined);
   const scopedCandidateReviews = scope
     ? candidateReviews.filter((r) => {
-        if (typeof r.id !== "number" || !recordedReviewIds.has(r.id)) {
+        const isUnrecordedScopedBotReview =
+          isBotLogin(self) &&
+          parseReviewBodyScope(r.body) === scope &&
+          isLoupeReviewMarkerBody(
+            typeof r.body === "string" ? r.body.trim() : "",
+          );
+        if (
+          typeof r.id !== "number" ||
+          (!recordedReviewIds.has(r.id) && !isUnrecordedScopedBotReview)
+        ) {
           return false;
         }
         const bodyScope = parseReviewBodyScope(r.body);

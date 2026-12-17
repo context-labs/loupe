@@ -314,6 +314,7 @@ export function parseFindingMarker(body: string):
   const rawToken = match?.[1];
   const sha = match?.[2];
   if (!rawToken || !sha) return undefined;
+  if (!rawToken.includes(":")) return { reviewer: rawToken, sha };
   const parsed = parseSummaryMarkerToken(rawToken);
   if (!parsed) return undefined;
   return {
