@@ -8886,4 +8886,113 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
     );
     expect(typeof capturedOptions?.onPayload).toBe("function");
   });
+
+  it("piHarness.prewarm redacts resolved API keys and forwarded secrets from error events and thrown errors", async () => {
+    const workdir = makeTempDir();
+    const apiKey = "sk-ant-prewarm-secret-9876543210";
+    const extraSecret = "or-forwarded-secret-1234567890";
+
+    const errorEventStreamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "error",
+          reason: "error",
+          error: {
+            ...makeAssistantMessage(model, [], "error"),
+            errorMessage: `401 invalid_api_key: rejected ${apiKey} and ${extraSecret}`,
+          },
+        });
+      });
+      return stream;
+    };
+
+    const err1 = await piHarness({ streamFn: errorEventStreamFn })
+      .prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "claude-opus-4-6",
+        agentic: false,
+        workdir,
+        env: {
+          ANTHROPIC_API_KEY: apiKey,
+          OPENROUTER_API_KEY: extraSecret,
+        },
+        cacheRetention: "short",
+        logger: makeLogger(),
+      })
+      .catch((e: unknown) => e);
+
+    expect(err1).toBeInstanceOf(HarnessError);
+    expect((err1 as Error).message).not.toContain(apiKey);
+    expect((err1 as Error).message).not.toContain(extraSecret);
+    expect((err1 as Error).message).toContain("[REDACTED]");
+
+    const throwingStreamFn: StreamFn = () => {
+      throw new Error(`Authorization failed for key ${apiKey}`);
+    };
+
+    const err2 = await piHarness({ streamFn: throwingStreamFn })
+      .prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "claude-opus-4-6",
+        agentic: false,
+        workdir,
+        env: { ANTHROPIC_API_KEY: apiKey },
+        cacheRetention: "short",
+        logger: makeLogger(),
+      })
+      .catch((e: unknown) => e);
+
+    expect(err2).toBeInstanceOf(HarnessError);
+    expect((err2 as Error).message).not.toContain(apiKey);
+    expect((err2 as Error).message).toContain("[REDACTED]");
+  });
+
+  it("piHarness.resolveCacheTarget distinguishes direct, gateway, and custom provider endpoints while unifying aliases", () => {
+    const harness = piHarness();
+    const plain = harness.resolveCacheTarget?.({
+      model: "claude-opus-4-6",
+      env: { ANTHROPIC_API_KEY: "test-key" },
+    });
+    const direct = harness.resolveCacheTarget?.({
+      model: "anthropic/claude-opus-4-6",
+      env: { ANTHROPIC_API_KEY: "test-key" },
+    });
+    const gateway = harness.resolveCacheTarget?.({
+      model: "openrouter/anthropic/claude-opus-4-6",
+      env: { OPENROUTER_API_KEY: "test-key" },
+    });
+
+    expect(plain).toBeDefined();
+    expect(plain).toBe(direct);
+    expect(direct).not.toBe(gateway);
+
+    const customA = harness.resolveCacheTarget?.({
+      model: "moonshotai/kimi-k3.1-pro",
+      whipConfig: {
+        provider: {
+          name: "endpoint-a",
+          baseUrl: "https://a.example.com/v1",
+          apiKeyEnv: "KEY_A",
+        },
+        models: ["moonshotai/kimi-k3.1-pro"],
+      },
+    });
+    const customB = harness.resolveCacheTarget?.({
+      model: "moonshotai/kimi-k3.1-pro",
+      whipConfig: {
+        provider: {
+          name: "endpoint-b",
+          baseUrl: "https://b.example.com/v1",
+          apiKeyEnv: "KEY_B",
+        },
+        models: ["moonshotai/kimi-k3.1-pro"],
+      },
+    });
+    expect(customA).toBeDefined();
+    expect(customB).toBeDefined();
+    expect(customA).not.toBe(customB);
+  });
 });

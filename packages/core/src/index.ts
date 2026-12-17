@@ -2876,6 +2876,15 @@ async function produceReviewCore(input: {
   const prewarmEnabled =
     resolvePrewarmPrefix(promptLayout, req.prewarmPrefix) &&
     req.promptCache !== false;
+  if (req.prewarmPrefix === true && !isSharedPrefix) {
+    req.logger.warn(
+      "Ignoring prewarmPrefix because promptLayout is legacy; set promptLayout to shared-prefix to enable prefix pre-warming",
+      {
+        reviewer: req.reviewerName ?? "default",
+        promptLayout,
+      },
+    );
+  }
   const effectiveReviewerGuidance =
     req.guidance?.trim() || DEFAULT_REVIEW_GUIDANCE;
   const runStartMs = Date.now();
@@ -3687,6 +3696,13 @@ async function produceReviewCore(input: {
       };
     };
 
+    const resolveLegTargetKey = (leg: ResolvedLeg): string | undefined =>
+      leg.harness.resolveCacheTarget?.({
+        model: leg.model,
+        env: leg.harnessEnv,
+        whipConfig: req.whipConfig,
+      });
+
     const resolveLegCacheKey = (
       leg: ResolvedLeg,
       tag: string,
@@ -3698,6 +3714,7 @@ async function produceReviewCore(input: {
           repoKey,
           headSha: pull.headSha,
           model: leg.model,
+          targetKey: resolveLegTargetKey(leg),
         });
         // Preserve non-shard suffixes (e.g. `/typecheck`) while sharing the
         // exact same cache key across sibling reviewers and shards.
@@ -3735,6 +3752,8 @@ async function produceReviewCore(input: {
       leg: ResolvedLeg,
       tag = "primary",
       runOpts?: {
+        readonly systemPromptOverride?: string;
+        readonly sharedCacheKeyOverride?: boolean;
         readonly userPromptOverride?: string;
         readonly sharedUserPrefixLengthOverride?: number;
         readonly headlessUserPromptOverride?: string;
@@ -3852,12 +3871,17 @@ async function produceReviewCore(input: {
         runOpts?.userPromptOverride !== undefined
           ? runOpts.sharedUserPrefixLengthOverride
           : primaryUserParts.sharedPrefixLength;
+      const primarySharedCacheKey =
+        runOpts?.sharedCacheKeyOverride ??
+        (isSharedPrefix && legCacheKey !== undefined);
       try {
         rawPrimary = await invokeRaw({
-          systemPrompt: agentic ? legPrompts.system : legPrompts.headlessSystem,
+          systemPrompt:
+            runOpts?.systemPromptOverride ??
+            (agentic ? legPrompts.system : legPrompts.headlessSystem),
           userPrompt: runOpts?.userPromptOverride ?? primaryUserParts.prompt,
           sharedUserPrefixLength: primarySharedPrefixLength,
-          sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
+          sharedCacheKey: primarySharedCacheKey,
           agentic,
           allowedReadPaths: agentic && diffPath ? [diffPath] : undefined,
           maxTurns: effectiveMaxTurns,
@@ -4374,6 +4398,7 @@ async function produceReviewCore(input: {
             ? legPrompts.system
             : legPrompts.headlessSystem;
           const legModelKey = leg.model?.trim() || "(default)";
+          const legTargetKey = resolveLegTargetKey(leg);
           const legCacheKey = resolveLegCacheKey(leg, plannedTag);
 
           const addSessionPlan = (sharedUserPrefix: string): void => {
@@ -4386,6 +4411,7 @@ async function produceReviewCore(input: {
             prewarmPlans.push({
               harnessName: leg.harness.name,
               model: legModelKey,
+              ...(legTargetKey ? { targetKey: legTargetKey } : {}),
               sharedPrefixHash,
               prewarm: async (prewarmSignal) => {
                 await leg.harness.prewarm?.({
@@ -4648,8 +4674,31 @@ async function produceReviewCore(input: {
         focusPaths,
         callSites,
       });
+      // In shared-prefix mode the primary system prompt delegates authority to
+      // `<reviewer-instructions>` in the user tail, which the focused type-check
+      // follow-up prompt does not emit or fence against. Build a legacy system
+      // prompt so PR/compiler text can never masquerade as trusted instructions
+      // and the reviewer's guidance/profile/reasoning remain active.
+      const followUpSystemPrompt = isSharedPrefix
+        ? buildSystemPrompt({
+            ...promptOpts,
+            reasoning: anchorLeg.reasoning,
+            subagents: anchorLeg.harness.capabilities?.subagents !== false,
+            everystateAvailable:
+              hasCheckout && anchorHasShell && hasEverystate(),
+            promptLayout: "legacy",
+            guidanceInUserTail: false,
+            agentic,
+          })
+        : undefined;
       try {
         const tc = await produceOne(anchorLeg, "typecheck", {
+          ...(followUpSystemPrompt !== undefined
+            ? {
+                systemPromptOverride: followUpSystemPrompt,
+                sharedCacheKeyOverride: false,
+              }
+            : {}),
           userPromptOverride: followUpPrompt,
           sharedUserPrefixLengthOverride: 0,
           maxTurnsOverride: Math.min(anchorLeg.maxTurns ?? 20, 8),

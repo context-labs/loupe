@@ -34,6 +34,7 @@ import {
   formatInlineComment,
   formatModelDisplay,
   formatModelList,
+  hasCacheEnabledDetectorLeg,
   isDegraded,
   isDismissedFinding,
   listOpenLoupeFindings,
@@ -2419,8 +2420,14 @@ async function runReviewsInner(
       ({ input }) =>
         typeof resolvePrewarmPrefix === "function" &&
         resolvePrewarmPrefix(input.promptLayout, input.prewarmPrefix) &&
-        input.promptCache !== false &&
-        input.cacheRetention !== "none",
+        (typeof hasCacheEnabledDetectorLeg === "function"
+          ? hasCacheEnabledDetectorLeg({
+              promptCache: input.promptCache,
+              cacheRetention: input.cacheRetention,
+              cacheRetentionOverride: input.cacheRetentionOverride,
+              ensembleModels: input.ensembleModels,
+            })
+          : input.promptCache !== false && input.cacheRetention !== "none"),
     )
     .map(({ index }) => String(index));
   const prewarmParticipantSet = new Set(prewarmParticipantIds);

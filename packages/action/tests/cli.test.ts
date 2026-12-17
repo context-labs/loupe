@@ -1404,4 +1404,100 @@ describe("promptLayout and prewarmPrefix CLI wiring", () => {
         .sort((a, b) => a.localeCompare(b)),
     ).toEqual(["0", "1"]);
   });
+
+  it("buildLocalReviewerSpecs coordinates reviewers whose reviewer-level cacheRetention is none when an ensemble leg enables caching", async () => {
+    const seen: Array<{
+      reviewerName?: string;
+      prewarmParticipantId?: string;
+      hasCoordinator: boolean;
+    }> = [];
+    const runCache = createReviewRunCache();
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      child: vi.fn(),
+    } as unknown as Logger;
+    const mockHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () => '{"summary":"ok","findings":[]}',
+    };
+
+    const specs = buildLocalReviewerSpecs({
+      reviewers: [
+        {
+          name: "code",
+          cacheRetention: "none",
+          ensemble: [
+            { model: "anthropic/claude-opus-4-6", cacheRetention: "short" },
+            { model: "openai/gpt-5.4" },
+          ],
+        },
+        {
+          name: "side-effects",
+          cacheRetention: "none",
+          ensemble: [
+            { model: "anthropic/claude-opus-4-6", cacheRetention: "short" },
+            { model: "openai/gpt-5.4" },
+          ],
+        },
+      ],
+      settings: { promptLayout: "shared-prefix" },
+      diff: {
+        title: "local",
+        description: "",
+        baseRef: "main",
+        headSha: "a".repeat(40),
+        headPaths: new Set<string>(),
+        files: [],
+      },
+      workdir: "/tmp",
+      conventionPaths: [],
+      harnessName: "pi",
+      model: "claude-opus-4-6",
+      profile: "chill",
+      verify: false,
+      verifyExplicit: true,
+      agentic: true,
+      agenticExplicit: false,
+      runCache,
+      logger,
+      resolveOne: async () => ({ harness: mockHarness, harnessEnv: {} }),
+      produce: async (req) => {
+        seen.push({
+          reviewerName: req.reviewerName,
+          prewarmParticipantId: req.prewarmParticipantId,
+          hasCoordinator: Boolean(req.runCache?.prewarmCoordinator),
+        });
+        return {
+          inline: [],
+          overflow: [],
+          dropped: [],
+          concerns: [],
+          summary: "ok",
+          diagnostics: {} as never,
+          headSha: "a".repeat(40),
+          workdir: "/tmp",
+          files: [],
+        } as unknown as ProducedReview;
+      },
+    });
+
+    try {
+      await Promise.all(specs.map((s) => s.run()));
+    } finally {
+      runCache.dispose?.();
+    }
+
+    expect(seen).toHaveLength(2);
+    expect(seen.every((s) => s.hasCoordinator)).toBe(true);
+    expect(
+      seen
+        .map((s) => s.prewarmParticipantId ?? "")
+        .sort((a, b) => a.localeCompare(b)),
+    ).toEqual(["0", "1"]);
+  });
 });

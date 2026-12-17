@@ -25,6 +25,7 @@ import {
   findDuplicateEnsembleLeg,
   formatThreadsText,
   harvestPullRequestOutcomes,
+  hasCacheEnabledDetectorLeg,
   isDegraded,
   listLoupeThreads,
   makeOctokit,
@@ -923,10 +924,18 @@ export function buildLocalReviewerSpecs(params: {
       params.explicitCacheRetention ??
       r.cacheRetention ??
       params.settings.cacheRetention;
+    const ensembleModels =
+      params.explicitModel === undefined
+        ? (r.ensemble ?? params.settings.ensemble)
+        : undefined;
     const prewarmEnabled =
       resolvePrewarmPrefix(promptLayout, prewarmPrefix) &&
-      promptCache !== false &&
-      cacheRetention !== "none";
+      hasCacheEnabledDetectorLeg({
+        promptCache,
+        cacheRetention,
+        cacheRetentionOverride: params.explicitCacheRetention,
+        ensembleModels,
+      });
     return {
       r,
       participantId: String(index),

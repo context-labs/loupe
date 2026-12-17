@@ -299,6 +299,13 @@ export type HarnessPrewarmContext = {
   readonly logger: Logger;
 };
 
+/** Context passed to {@link Harness.resolveCacheTarget} to identify the routed provider, endpoint, and model. */
+export type HarnessCacheTargetContext = {
+  readonly model?: string;
+  readonly env?: Record<string, string>;
+  readonly whipConfig?: WhipConfig;
+};
+
 export type HarnessContext = {
   readonly systemPrompt: string;
   readonly userPrompt: string;
@@ -433,6 +440,12 @@ export type Harness = {
    * as strictly non-fatal.
    */
   prewarm?(ctx: HarnessPrewarmContext): Promise<void>;
+  /**
+   * Optional pure route-identity resolver returning a stable key for the
+   * resolved `(provider, endpoint, model)` target so shared-prefix cache keys
+   * and pre-warm groups never conflate direct and gateway routes.
+   */
+  resolveCacheTarget?(ctx: HarnessCacheTargetContext): string;
 };
 
 /**

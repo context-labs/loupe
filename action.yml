@@ -112,7 +112,7 @@ inputs:
     required: false
     default: ""
   prewarm-prefix:
-    description: "Send one non-fatal warm-up request before parallel fan-out when 2+ sessions share a prompt prefix (true/false). Defaults to true when prompt-layout is shared-prefix and false otherwise. Overrides per-reviewer and top-level .loupe.json."
+    description: "Send one non-fatal warm-up request before parallel fan-out when 2+ sessions share a prompt prefix (true/false). Requires prompt-layout: shared-prefix (defaults to true there; ignored under legacy). Overrides per-reviewer and top-level .loupe.json."
     required: false
     default: ""
   prior-comments:

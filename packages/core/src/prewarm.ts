@@ -1,17 +1,15 @@
 import { createHash } from "node:crypto";
 
-import { DEFAULT_PREWARM_TIMEOUT_MS } from "@loupe/harness";
+import { DEFAULT_PREWARM_TIMEOUT_MS, HarnessError } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
-
-import { normalizeModelId } from "./ensemble";
 
 const DEFAULT_BARRIER_TIMEOUT_MS = 5_000;
 
 /**
  * Deterministic SHA-256 digest of the cache-shared prompt prefix (`agentic`
  * tool-mode flag, `systemPrompt`, and `sharedUserPrefix`). Sessions with the
- * same `(harnessName, normalizedModel, sharedPrefixHash)` can reuse a single
- * KV prompt cache write.
+ * same `(harnessName, targetRoute, sharedPrefixHash)` can reuse a single KV
+ * prompt cache write.
  */
 export function computeSharedPrefixHash(parts: {
   readonly systemPrompt: string;
@@ -29,24 +27,33 @@ export function computeSharedPrefixHash(parts: {
 
 /**
  * Stable prompt-cache key shared across concurrent reviewers and shards under
- * `promptLayout: "shared-prefix"`, keyed by `(repo, headSha, model)` instead of
- * fragmenting by reviewer name or shard index.
+ * `promptLayout: "shared-prefix"`, keyed by `(repo, headSha, targetRoute)`
+ * instead of fragmenting by reviewer name or shard index. Preserves explicit
+ * provider/gateway prefixes (or a harness-resolved `targetKey`) so direct and
+ * gateway routes never collide.
  */
 export function buildSharedCacheKey(opts: {
   readonly repoKey: string;
   readonly headSha: string;
   readonly model?: string;
+  readonly targetKey?: string;
 }): string {
   const shortSha = opts.headSha.trim().slice(0, 12) || "head";
-  const modelPart = opts.model?.trim()
-    ? `/${normalizeModelId(opts.model)}`
-    : "";
+  const route =
+    opts.targetKey?.trim() || opts.model?.trim().toLowerCase() || "";
+  const modelPart = route ? `/${route}` : "";
   return `loupe/${opts.repoKey}/${shortSha}${modelPart}`;
 }
 
 export type PrewarmSessionPlan = {
   readonly harnessName: string;
   readonly model: string;
+  /**
+   * Harness-resolved `(provider, endpoint, model)` route key when available,
+   * preventing direct and gateway routes to the same canonical model ID from
+   * being grouped into a single warm-up.
+   */
+  readonly targetKey?: string;
   readonly sharedPrefixHash: string;
   readonly prewarm: (signal: AbortSignal) => Promise<void>;
 };
@@ -81,7 +88,8 @@ export type PrefixPrewarmCoordinatorOptions = {
 };
 
 function prewarmGroupKey(session: PrewarmSessionPlan): string {
-  return `${session.harnessName}\0${normalizeModelId(session.model)}\0${session.sharedPrefixHash}`;
+  const route = session.targetKey?.trim() || session.model.trim().toLowerCase();
+  return `${session.harnessName}\0${route}\0${session.sharedPrefixHash}`;
 }
 
 async function runSinglePrewarm(
@@ -134,7 +142,13 @@ async function runSinglePrewarm(
         model: plan.model,
         sharedPrefixHash: plan.sharedPrefixHash.slice(0, 12),
         durationMs: Math.max(0, Date.now() - startedAt),
-        error: err instanceof Error ? err.message : String(err),
+        errorName: err instanceof Error ? err.name : typeof err,
+        ...(err instanceof HarnessError
+          ? {
+              errorKind: err.kind,
+              ...(err.status !== undefined ? { errorStatus: err.status } : {}),
+            }
+          : {}),
       },
     );
   } finally {

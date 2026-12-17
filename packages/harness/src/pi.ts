@@ -40,6 +40,7 @@ import {
   normalizePromptCacheKey,
   whipProviderModels,
   type Harness,
+  type HarnessCacheTargetContext,
   type HarnessContext,
   type HarnessPrewarmContext,
   type PromptCacheRetention,
@@ -1771,6 +1772,23 @@ export function piHarness(options?: PiHarnessOptions): Harness {
     capabilities: { shell: false, subagents: false },
     handlesTransientRetries: true,
     available: () => Promise.resolve(true),
+    resolveCacheTarget: (ctx: HarnessCacheTargetContext): string => {
+      try {
+        const resolved = resolvePiModel(
+          ctx.model,
+          {
+            env: ctx.env,
+            whipConfig: ctx.whipConfig,
+          },
+          options?.modelOverrides,
+        );
+        const baseUrl =
+          resolved.model.baseUrl?.trim().replace(/\/+$/, "") || "";
+        return `${resolved.model.provider}|${baseUrl}|${resolved.model.id}`;
+      } catch {
+        return ctx.model?.trim().toLowerCase() || "(default)";
+      }
+    },
     prewarm: async (ctx: HarnessPrewarmContext): Promise<void> => {
       const cacheRetention: CacheRetention =
         ctx.cacheRetention ?? options?.cacheRetention ?? "short";
@@ -1780,128 +1798,159 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       if (ctx.signal?.aborted) {
         return;
       }
-      const resolved = applyPiCacheKeyCompat(
-        resolvePiModel(
-          ctx.model,
-          {
-            env: ctx.env,
-            whipConfig: ctx.whipConfig,
-          },
-          options?.modelOverrides,
-        ),
-        ctx.cacheKey !== undefined,
-      );
-      const agentic = Boolean(ctx.agentic);
-      const readOnly = ctx.readOnly !== false;
-      const tools = createPiTools({
-        workdir: ctx.workdir,
-        agentic,
-        readOnly,
-        immutableSnapshot: true,
-        secrets: [],
-      });
-      const toolDefs = tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters,
-      }));
-      const prewarmContext = normalizeContext({
-        systemPrompt: ctx.systemPrompt,
-        ...(toolDefs.length > 0 ? { tools: toolDefs } : {}),
-        messages: [
-          {
-            role: "user",
-            content: ctx.sharedUserPrefix,
-            timestamp: Date.now(),
-          },
-        ],
-      });
-      const baseStreamFn =
-        options?.streamFn ?? createDefaultStreamFn([resolved], ctx.env);
-      const timeoutMs = Math.max(
-        1,
-        Math.min(
-          ctx.timeoutMs ?? DEFAULT_PREWARM_TIMEOUT_MS,
-          MAX_TIMER_DELAY_MS,
-        ),
-      );
-      const timeoutController = new AbortController();
-      const timeoutHandle = setTimeout(() => {
-        timeoutController.abort(
-          new HarnessError(
-            `pi shared-prefix pre-warm timed out after ${timeoutMs}ms`,
-            "timeout",
+      const secrets: string[] = [
+        ...envSecretValues(process.env),
+        ...forwardedSecretValues(ctx.env),
+      ];
+      try {
+        const resolved = applyPiCacheKeyCompat(
+          resolvePiModel(
+            ctx.model,
+            {
+              env: ctx.env,
+              whipConfig: ctx.whipConfig,
+            },
+            options?.modelOverrides,
+          ),
+          ctx.cacheKey !== undefined,
+        );
+        if (
+          resolved.apiKey &&
+          resolved.apiKey.length >= MIN_SECRET_LENGTH &&
+          !secrets.includes(resolved.apiKey)
+        ) {
+          secrets.push(resolved.apiKey);
+        }
+        const agentic = Boolean(ctx.agentic);
+        const readOnly = ctx.readOnly !== false;
+        const tools = createPiTools({
+          workdir: ctx.workdir,
+          agentic,
+          readOnly,
+          immutableSnapshot: true,
+          secrets,
+        });
+        const toolDefs = tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        }));
+        const prewarmContext = normalizeContext({
+          systemPrompt: ctx.systemPrompt,
+          ...(toolDefs.length > 0 ? { tools: toolDefs } : {}),
+          messages: [
+            {
+              role: "user",
+              content: ctx.sharedUserPrefix,
+              timestamp: Date.now(),
+            },
+          ],
+        });
+        const baseStreamFn =
+          options?.streamFn ?? createDefaultStreamFn([resolved], ctx.env);
+        const timeoutMs = Math.max(
+          1,
+          Math.min(
+            ctx.timeoutMs ?? DEFAULT_PREWARM_TIMEOUT_MS,
+            MAX_TIMER_DELAY_MS,
           ),
         );
-      }, timeoutMs);
-      timeoutHandle.unref?.();
-      const prewarmSignal = ctx.signal
-        ? AbortSignal.any([ctx.signal, timeoutController.signal])
-        : timeoutController.signal;
-      const PREWARM_ABORT_SENTINEL = Symbol("prewarmAbort");
-      const { promise: abortPromise, resolve: resolveAbort } =
-        Promise.withResolvers<typeof PREWARM_ABORT_SENTINEL>();
-      const onPrewarmAbort = (): void => {
-        resolveAbort(PREWARM_ABORT_SENTINEL);
-      };
-      if (prewarmSignal.aborted) {
-        resolveAbort(PREWARM_ABORT_SENTINEL);
-      } else {
-        prewarmSignal.addEventListener("abort", onPrewarmAbort, { once: true });
-      }
-      try {
-        const stream = await Promise.race([
-          Promise.resolve(
-            baseStreamFn(resolved.model, prewarmContext, {
-              apiKey: resolved.apiKey,
-              cacheRetention,
-              sessionId: ctx.cacheKey
-                ? normalizePromptCacheKey(ctx.cacheKey)
-                : undefined,
-              disableContinuation: true,
-              maxTokens: 1,
-              maxRetries: 0,
-              signal: prewarmSignal,
-            }),
-          ),
-          abortPromise,
-        ]);
-        if (stream === PREWARM_ABORT_SENTINEL) {
-          throw prewarmSignal.reason instanceof Error
-            ? prewarmSignal.reason
-            : new HarnessError("pi shared-prefix pre-warm aborted", "timeout");
+        const timeoutController = new AbortController();
+        const timeoutHandle = setTimeout(() => {
+          timeoutController.abort(
+            new HarnessError(
+              `pi shared-prefix pre-warm timed out after ${timeoutMs}ms`,
+              "timeout",
+            ),
+          );
+        }, timeoutMs);
+        timeoutHandle.unref?.();
+        const prewarmSignal = ctx.signal
+          ? AbortSignal.any([ctx.signal, timeoutController.signal])
+          : timeoutController.signal;
+        const PREWARM_ABORT_SENTINEL = Symbol("prewarmAbort");
+        const { promise: abortPromise, resolve: resolveAbort } =
+          Promise.withResolvers<typeof PREWARM_ABORT_SENTINEL>();
+        const onPrewarmAbort = (): void => {
+          resolveAbort(PREWARM_ABORT_SENTINEL);
+        };
+        if (prewarmSignal.aborted) {
+          resolveAbort(PREWARM_ABORT_SENTINEL);
+        } else {
+          prewarmSignal.addEventListener("abort", onPrewarmAbort, {
+            once: true,
+          });
         }
-        const iterator = stream[Symbol.asyncIterator]();
         try {
-          while (true) {
-            const nextPromise = iterator.next();
-            void nextPromise.catch(() => {});
-            const next = await Promise.race([nextPromise, abortPromise]);
-            if (next === PREWARM_ABORT_SENTINEL) {
-              throw prewarmSignal.reason instanceof Error
-                ? prewarmSignal.reason
-                : new HarnessError(
-                    "pi shared-prefix pre-warm aborted",
-                    "timeout",
-                  );
+          const stream = await Promise.race([
+            Promise.resolve(
+              baseStreamFn(resolved.model, prewarmContext, {
+                apiKey: resolved.apiKey,
+                cacheRetention,
+                sessionId: ctx.cacheKey
+                  ? normalizePromptCacheKey(ctx.cacheKey)
+                  : undefined,
+                disableContinuation: true,
+                maxTokens: 1,
+                maxRetries: 0,
+                signal: prewarmSignal,
+              }),
+            ),
+            abortPromise,
+          ]);
+          if (stream === PREWARM_ABORT_SENTINEL) {
+            throw prewarmSignal.reason instanceof Error
+              ? prewarmSignal.reason
+              : new HarnessError(
+                  "pi shared-prefix pre-warm aborted",
+                  "timeout",
+                );
+          }
+          const iterator = stream[Symbol.asyncIterator]();
+          try {
+            while (true) {
+              const nextPromise = iterator.next();
+              void nextPromise.catch(() => {});
+              const next = await Promise.race([nextPromise, abortPromise]);
+              if (next === PREWARM_ABORT_SENTINEL) {
+                throw prewarmSignal.reason instanceof Error
+                  ? prewarmSignal.reason
+                  : new HarnessError(
+                      "pi shared-prefix pre-warm aborted",
+                      "timeout",
+                    );
+              }
+              if (next.done) break;
+              const event = next.value;
+              if (event.type === "error") {
+                const rawMsg =
+                  event.error.errorMessage ??
+                  "pi shared-prefix pre-warm failed";
+                const scrubbed = redactSecrets(rawMsg, secrets);
+                throw new HarnessError(
+                  scrubbed,
+                  classifyHarnessError(scrubbed),
+                );
+              }
+              if (event.type === "done") {
+                break;
+              }
             }
-            if (next.done) break;
-            const event = next.value;
-            if (event.type === "error") {
-              const msg =
-                event.error.errorMessage ?? "pi shared-prefix pre-warm failed";
-              throw new HarnessError(msg, classifyHarnessError(msg));
-            }
-            if (event.type === "done") {
-              break;
-            }
+          } finally {
+            void iterator.return?.().catch(() => {});
           }
         } finally {
-          void iterator.return?.().catch(() => {});
+          prewarmSignal.removeEventListener("abort", onPrewarmAbort);
+          clearTimeout(timeoutHandle);
         }
-      } finally {
-        prewarmSignal.removeEventListener("abort", onPrewarmAbort);
-        clearTimeout(timeoutHandle);
+      } catch (err: unknown) {
+        if (err instanceof HarnessError) {
+          const scrubbed = redactSecrets(err.message, secrets);
+          throw new HarnessError(scrubbed, err.kind, err.status);
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const scrubbed = redactSecrets(rawMsg, secrets);
+        throw new HarnessError(scrubbed, classifyHarnessError(scrubbed));
       }
     },
     review: async (ctx: HarnessContext): Promise<string> => {

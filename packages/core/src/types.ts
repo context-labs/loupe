@@ -19,14 +19,17 @@ export const DEFAULT_PROMPT_LAYOUT: PromptLayout = "legacy";
 
 /**
  * Resolve whether shared-prefix cache pre-warming is enabled.
- * Defaults to `true` when `promptLayout === "shared-prefix"`, `false` otherwise.
+ * Requires `promptLayout === "shared-prefix"`; defaults to `true` there and
+ * returns `false` under `promptLayout: "legacy"`.
  */
 export function resolvePrewarmPrefix(
   promptLayout: PromptLayout | undefined,
   prewarmPrefix: boolean | undefined,
 ): boolean {
-  if (prewarmPrefix !== undefined) return prewarmPrefix;
-  return promptLayout === "shared-prefix";
+  if ((promptLayout ?? DEFAULT_PROMPT_LAYOUT) !== "shared-prefix") {
+    return false;
+  }
+  return prewarmPrefix ?? true;
 }
 
 /**
@@ -41,6 +44,40 @@ export function resolveEffectiveCacheRetention(
 ): PromptCacheRetention | undefined {
   if (promptCache === false) return "none";
   return cacheRetention;
+}
+
+/**
+ * Determine whether a reviewer configuration has at least one detector leg
+ * whose effective prompt-cache retention is not `"none"`. Accounts for
+ * per-leg ensemble `cacheRetention` overrides (which can enable caching even
+ * when the reviewer-level default is `"none"`) while respecting `promptCache:
+ * false` and invocation-level `cacheRetentionOverride: "none"`.
+ */
+export function hasCacheEnabledDetectorLeg(opts: {
+  readonly promptCache?: boolean;
+  readonly cacheRetention?: PromptCacheRetention;
+  readonly cacheRetentionOverride?: PromptCacheRetention;
+  readonly ensembleModels?: readonly (
+    | string
+    | {
+        readonly model?: string;
+        readonly cacheRetention?: PromptCacheRetention;
+      }
+  )[];
+}): boolean {
+  if (opts.promptCache === false) return false;
+  if (opts.cacheRetentionOverride === "none") return false;
+  if (opts.ensembleModels && opts.ensembleModels.length >= 2) {
+    return opts.ensembleModels.some((entry) => {
+      const legRetention =
+        opts.cacheRetentionOverride ??
+        (typeof entry === "string"
+          ? opts.cacheRetention
+          : (entry.cacheRetention ?? opts.cacheRetention));
+      return legRetention !== "none";
+    });
+  }
+  return (opts.cacheRetentionOverride ?? opts.cacheRetention) !== "none";
 }
 
 export type EnsembleLegConfig = {
