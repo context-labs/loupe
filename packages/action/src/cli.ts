@@ -488,6 +488,7 @@ export function resolveCliReviewerOptions({
     maxComments: cli.maxComments ?? r.maxComments ?? base.maxComments,
     inlineDiffMaxChars: r.inlineDiffMaxChars ?? settings.inlineDiffMaxChars,
     sharding: r.sharding ?? settings.sharding,
+    incremental: r.incremental ?? settings.incremental,
     priorComments: cli.priorComments
       ? parsePriorComments(cli.priorComments)
       : (r.priorComments ?? base.priorComments),
@@ -1414,6 +1415,7 @@ program
                   incidentMemoryText: settings.incidentMemoryText,
                   inlineDiffMaxChars: settings.inlineDiffMaxChars,
                   sharding: settings.sharding,
+                  incremental: settings.incremental,
                   ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
                 }),

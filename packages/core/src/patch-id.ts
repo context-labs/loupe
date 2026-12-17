@@ -1,0 +1,1077 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, posix, resolve } from "node:path";
+
+import { parseSync, visitorKeys } from "oxc-parser";
+import { z } from "zod";
+
+import type { CallSite, ChangedExport } from "./callsites";
+import type { DiffFile } from "./diff";
+
+/** Mode for rebase-immune `git patch-id --stable` incremental file skipping. */
+export type PatchIdSkipMode = "off" | "shadow" | "on";
+
+/** Incremental review configuration under `.loupe.json` `incremental`. */
+export type IncrementalConfig = {
+  readonly patchIdSkip?: PatchIdSkipMode;
+};
+
+/** Persisted per-reviewer patch-id snapshot embedded in summary HTML comments. */
+export type PersistedPatchState = {
+  readonly baseSha?: string;
+  readonly filePatchIds: Readonly<Record<string, string>>;
+};
+
+/** Explicit fail-open guard reasons preventing a file from being skipped. */
+export type PatchIdGuardReason =
+  | "patch_id_missing"
+  | "patch_id_changed"
+  | "missing_base_sha"
+  | "merge_base_delta_failed"
+  | "merge_base_delta_truncated"
+  | "no_checkout_for_dependency_check"
+  | "dependency_parse_failed"
+  | "base_modified_file"
+  | "base_modified_dependency"
+  | "base_modified_manifest"
+  | "base_modified_callsite"
+  | "open_threads_lookup_failed"
+  | "open_loupe_thread"
+  | "type_check_failed";
+
+export type MergeBaseDeltaResult =
+  | { readonly status: "same_base" }
+  | { readonly status: "ok"; readonly files: ReadonlySet<string> }
+  | { readonly status: "failed" }
+  | { readonly status: "truncated" };
+
+export type OpenThreadsLookupResult =
+  | { readonly status: "ok"; readonly paths: ReadonlySet<string> }
+  | { readonly status: "failed" };
+
+export type PatchIdSkipEvaluation = {
+  readonly mode: PatchIdSkipMode;
+  readonly oldBaseSha?: string;
+  readonly currentBaseSha?: string;
+  readonly baseMoved: boolean;
+  readonly mergeBaseDeltaCount?: number;
+  readonly wouldSkipFiles: readonly string[];
+  readonly keptFiles: readonly string[];
+  readonly guardReasons: Readonly<
+    Record<string, readonly PatchIdGuardReason[]>
+  >;
+};
+
+export const PATCH_ID_PREFIX_LEN = 16;
+export const MAX_PATCH_MARKER_CHARS = 4_096;
+export const MAX_PERSISTED_PATCH_FILES = 100;
+export const MERGE_BASE_DELTA_CAP = 300;
+
+const C_ISSPACE_RE = /[ \t\n\r\v\f]+/g;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const PATCH_ID_HEX_RE = /^[0-9a-f]{16,40}$/i;
+const TS_JS_EXT_RE = /\.(?:[cm]?[jt]sx?)$/i;
+const MAX_DEPENDENCY_FILE_BYTES = 512 * 1024;
+const MAX_REEXPORT_DEPTH = 2;
+const MAX_REEXPORT_VISITED = 50;
+
+const TS_JS_RESOLVE_EXTS = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".d.ts",
+  ".json",
+] as const;
+
+const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
+  ".js": [".ts", ".tsx", ".d.ts", ".js", ".jsx"],
+  ".jsx": [".tsx", ".ts", ".jsx", ".js"],
+  ".mjs": [".mts", ".d.mts", ".mjs"],
+  ".cjs": [".cts", ".d.cts", ".cjs"],
+};
+
+const MANIFEST_BASENAME_RE = /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json)$/i;
+
+/**
+ * Resolve the effective `patchIdSkip` mode, honoring `LOUPE_PATCH_ID_SKIP=off`
+ * as an unconditional kill switch that overrides `"on"` and `"shadow"`.
+ */
+export function resolvePatchIdSkipMode(
+  config?: IncrementalConfig,
+  envOverride?: string,
+): PatchIdSkipMode {
+  const rawEnv = (
+    envOverride !== undefined ? envOverride : process.env["LOUPE_PATCH_ID_SKIP"]
+  )
+    ?.trim()
+    .toLowerCase();
+  if (rawEnv === "off" || rawEnv === "shadow" || rawEnv === "on") {
+    return rawEnv;
+  }
+  return config?.patchIdSkip ?? "shadow";
+}
+
+/**
+ * Render a canonical single-file unified diff matching the format hashed by
+ * `git patch-id --stable`. Returns `undefined` when `file.patch` is absent.
+ */
+export function formatCanonicalFileDiff(file: DiffFile): string | undefined {
+  if (!file.patch) return undefined;
+  const oldPath = file.previousPath ?? file.path;
+  return `diff --git a/${oldPath} b/${file.path}\n--- a/${oldPath}\n+++ b/${file.path}\n${file.patch}\n`;
+}
+
+/**
+ * Compute a deterministic 40-char SHA-1 patch ID for a single changed file,
+ * matching `git patch-id --stable` semantics on {@link formatCanonicalFileDiff}.
+ *
+ * Line-number offsets in `@@ -old,count +new,count @@` hunk headers, index
+ * headers, and `\ No newline at end of file` markers are ignored, so rebasing
+ * a file cleanly onto a moved base produces the exact same patch ID while any
+ * real content edit produces a different patch ID.
+ *
+ * Returns `undefined` when the file has no textual patch or no valid hunk
+ * headers (fail open).
+ */
+export function computeFilePatchId(file: DiffFile): string | undefined {
+  if (!file.patch) return undefined;
+  const oldPath = file.previousPath ?? file.path;
+  const hash = createHash("sha1");
+  const feed = (line: string): void => {
+    const stripped = line.replace(C_ISSPACE_RE, "");
+    if (stripped.length > 0) hash.update(stripped, "utf8");
+  };
+
+  feed(`diff --git a/${oldPath} b/${file.path}`);
+  feed(`--- a/${oldPath}`);
+  feed(`+++ b/${file.path}`);
+
+  let before = 0;
+  let after = 0;
+  let sawHunk = false;
+  for (const rawLine of file.patch.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (before === 0 && after === 0) {
+      const m = HUNK_HEADER_RE.exec(line);
+      if (m) {
+        before = m[2] !== undefined ? Number(m[2]) : 1;
+        after = m[4] !== undefined ? Number(m[4]) : 1;
+        sawHunk = true;
+        continue;
+      }
+      if (line.startsWith("\\ ")) continue;
+      if (!sawHunk) continue;
+    } else {
+      if (line.startsWith("\\ ")) continue;
+      if (line.startsWith("+")) {
+        if (after > 0) after -= 1;
+      } else if (line.startsWith("-")) {
+        if (before > 0) before -= 1;
+      } else if (line.startsWith(" ") || line === "") {
+        if (before > 0) before -= 1;
+        if (after > 0) after -= 1;
+      } else {
+        const m = HUNK_HEADER_RE.exec(line);
+        if (m) {
+          before = m[2] !== undefined ? Number(m[2]) : 1;
+          after = m[4] !== undefined ? Number(m[4]) : 1;
+          sawHunk = true;
+          continue;
+        }
+      }
+    }
+    feed(line);
+  }
+  return sawHunk ? hash.digest("hex") : undefined;
+}
+
+/** Compute stable patch IDs for all files that have textual unified patches. */
+export function computeFilesPatchIds(
+  files: readonly DiffFile[],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const file of files) {
+    const id = computeFilePatchId(file);
+    if (id) out[file.path] = id;
+  }
+  return out;
+}
+
+/**
+ * Compare a persisted (possibly truncated to 16 hex chars) patch ID against a
+ * newly computed 40-char patch ID.
+ */
+export function patchIdMatches(
+  priorId: string | undefined,
+  currentId: string | undefined,
+): boolean {
+  if (!priorId || !currentId) return false;
+  if (!PATCH_ID_HEX_RE.test(priorId) || !PATCH_ID_HEX_RE.test(currentId)) {
+    return false;
+  }
+  const a = priorId.toLowerCase();
+  const b = currentId.toLowerCase();
+  const n = Math.min(a.length, b.length);
+  return n >= PATCH_ID_PREFIX_LEN && a.slice(0, n) === b.slice(0, n);
+}
+
+/** Prefix of the per-reviewer persisted patch-id HTML comment marker. */
+export function patchesMarkerPrefix(reviewerName: string | undefined): string {
+  return `<!-- loupe:patches:${reviewerName ?? "default"} `;
+}
+
+const persistedPatchPayloadSchema = z
+  .object({
+    v: z.literal(1),
+    b: z
+      .string()
+      .regex(FULL_SHA_RE)
+      .transform((s) => s.toLowerCase())
+      .optional(),
+    p: z
+      .record(
+        z.string().min(1),
+        z
+          .string()
+          .regex(PATCH_ID_HEX_RE)
+          .transform((s) => s.toLowerCase()),
+      )
+      .refine((rec) => Object.keys(rec).length <= MAX_PERSISTED_PATCH_FILES),
+  })
+  .strict();
+
+/**
+ * Encode a compact, size-bounded `<!-- loupe:patches:<reviewer> ... -->` marker.
+ *
+ * Entries are sorted deterministically by path and truncated to 16-hex-char
+ * patch-id prefixes. Any entries that would exceed `maxChars` (default 4,096)
+ * or `maxFiles` (default 100) are omitted so comments never bloat; omitted
+ * files fail open and are reviewed normally on the next push.
+ */
+export function encodePatchesMarker(
+  reviewerName: string | undefined,
+  state: PersistedPatchState,
+  opts?: {
+    readonly maxChars?: number;
+    readonly maxFiles?: number;
+  },
+): string | undefined {
+  const maxChars = opts?.maxChars ?? MAX_PATCH_MARKER_CHARS;
+  const maxFiles = opts?.maxFiles ?? MAX_PERSISTED_PATCH_FILES;
+  const baseSha =
+    state.baseSha && FULL_SHA_RE.test(state.baseSha)
+      ? state.baseSha.toLowerCase()
+      : undefined;
+  const entries = Object.entries(state.filePatchIds)
+    .filter(([path, id]) => path.length > 0 && PATCH_ID_HEX_RE.test(id))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) return undefined;
+
+  const prefix = patchesMarkerPrefix(reviewerName);
+  const suffix = " -->";
+  const packed: Record<string, string> = {};
+  let count = 0;
+  let lastValidMarker: string | undefined;
+
+  for (const [path, id] of entries) {
+    if (count >= maxFiles) break;
+    const shortId = id.toLowerCase().slice(0, PATCH_ID_PREFIX_LEN);
+    packed[path] = shortId;
+    const payload = {
+      v: 1 as const,
+      ...(baseSha ? { b: baseSha } : {}),
+      p: packed,
+    };
+    const serialized = `${prefix}${JSON.stringify(payload).replace(/-->/g, "--\\u003e")}${suffix}`;
+    if (serialized.length > maxChars) {
+      delete packed[path];
+      break;
+    }
+    lastValidMarker = serialized;
+    count += 1;
+  }
+
+  return lastValidMarker;
+}
+
+/**
+ * Parse the last standalone `<!-- loupe:patches:<reviewer> ... -->` marker
+ * line from a comment body. Ignores inline quotes and malformed payloads.
+ */
+export function parseLastPatchesMarker(
+  body: string | null | undefined,
+  reviewerName: string | undefined,
+): PersistedPatchState | undefined {
+  if (!body) return undefined;
+  const prefix = patchesMarkerPrefix(reviewerName);
+  const suffix = " -->";
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (!trimmed.startsWith(prefix) || !trimmed.endsWith(suffix)) continue;
+    const rawJson = trimmed.slice(
+      prefix.length,
+      trimmed.length - suffix.length,
+    );
+    try {
+      const parsed = persistedPatchPayloadSchema.safeParse(JSON.parse(rawJson));
+      if (!parsed.success) continue;
+      return {
+        ...(parsed.data.b ? { baseSha: parsed.data.b } : {}),
+        filePatchIds: parsed.data.p,
+      };
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+type AstNode = {
+  readonly type: string;
+  readonly [key: string]: unknown;
+};
+
+function isAstNode(value: unknown): value is AstNode {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { type?: unknown }).type === "string"
+  );
+}
+
+function stringLiteralValue(node: unknown): string | undefined {
+  if (!isAstNode(node)) return undefined;
+  if (node.type === "Literal" && typeof node["value"] === "string") {
+    return node["value"];
+  }
+  if (
+    node.type === "TemplateLiteral" &&
+    Array.isArray(node["expressions"]) &&
+    node["expressions"].length === 0 &&
+    Array.isArray(node["quasis"]) &&
+    node["quasis"].length === 1
+  ) {
+    const quasi = node["quasis"][0] as AstNode | undefined;
+    const val = quasi?.["value"] as { cooked?: unknown } | undefined;
+    if (typeof val?.cooked === "string") return val.cooked;
+  }
+  return undefined;
+}
+
+function readWorkdirFile(workdir: string, repoPath: string): string | null {
+  const root = resolve(workdir);
+  const abs = resolve(root, repoPath);
+  if (
+    abs !== root &&
+    !abs.startsWith(`${root}/`) &&
+    !abs.startsWith(`${root}\\`)
+  ) {
+    return null;
+  }
+  try {
+    const st = statSync(abs);
+    if (!st.isFile() || st.size > MAX_DEPENDENCY_FILE_BYTES) return null;
+    return readFileSync(abs, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function resolveRelativeTsJsSpecifiers(
+  workdir: string,
+  fromRepoPath: string,
+  specifier: string,
+): {
+  readonly existing: readonly string[];
+  readonly candidates: readonly string[];
+} {
+  const fromDir = posix.dirname(fromRepoPath);
+  const joined = posix.normalize(
+    fromDir === "." ? specifier : posix.join(fromDir, specifier),
+  );
+  if (joined.startsWith("..") || joined.startsWith("/")) {
+    return { existing: [], candidates: [] };
+  }
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string): void => {
+    const clean = p.replace(/^\.\//, "");
+    if (!clean || clean.startsWith("..") || seen.has(clean)) return;
+    seen.add(clean);
+    candidates.push(clean);
+  };
+
+  const ext = posix.extname(joined).toLowerCase();
+  const mappedExts = ESM_JS_TO_TS_EXTS[ext];
+  if (mappedExts) {
+    const stem = joined.slice(0, -ext.length);
+    for (const replacement of mappedExts) {
+      add(`${stem}${replacement}`);
+    }
+    add(joined);
+  } else if (ext) {
+    add(joined);
+  } else {
+    for (const candidateExt of TS_JS_RESOLVE_EXTS) {
+      add(`${joined}${candidateExt}`);
+    }
+    for (const candidateExt of TS_JS_RESOLVE_EXTS) {
+      add(`${joined}/index${candidateExt}`);
+    }
+  }
+
+  const root = resolve(workdir);
+  const existing: string[] = [];
+  for (const candidate of candidates) {
+    const abs = resolve(root, candidate);
+    if (
+      abs !== root &&
+      !abs.startsWith(`${root}/`) &&
+      !abs.startsWith(`${root}\\`)
+    ) {
+      continue;
+    }
+    if (existsSync(abs)) {
+      try {
+        if (statSync(abs).isFile()) existing.push(candidate);
+      } catch {
+        // Ignore transient stat error.
+      }
+    }
+  }
+  return { existing, candidates };
+}
+
+function collectTsJsSpecifiers(
+  filePath: string,
+  source: string,
+  reexportsOnly = false,
+): { readonly ok: boolean; readonly specifiers: readonly string[] } {
+  const parsed = parseSync(filePath, source);
+  if (parsed.errors.length > 0) {
+    return { ok: false, specifiers: [] };
+  }
+  const specifiers: string[] = [];
+  const seen = new Set<string>();
+  const record = (spec: string | undefined): void => {
+    if (!spec || seen.has(spec)) return;
+    seen.add(spec);
+    specifiers.push(spec);
+  };
+
+  for (const stmt of parsed.program.body) {
+    if (stmt.type === "ExportNamedDeclaration" && stmt.source?.value) {
+      record(stmt.source.value);
+    } else if (stmt.type === "ExportAllDeclaration" && stmt.source?.value) {
+      record(stmt.source.value);
+    } else if (!reexportsOnly && stmt.type === "ImportDeclaration") {
+      record(stmt.source.value);
+    } else if (!reexportsOnly && stmt.type === "TSImportEqualsDeclaration") {
+      const ref = (stmt as unknown as AstNode)["moduleReference"];
+      if (isAstNode(ref) && ref.type === "TSExternalModuleReference") {
+        record(stringLiteralValue(ref["expression"]));
+      }
+    }
+  }
+
+  if (!reexportsOnly) {
+    const visit = (node: AstNode): void => {
+      if (node.type === "ImportExpression") {
+        record(stringLiteralValue(node["source"]));
+      } else if (node.type === "CallExpression") {
+        const callee = node["callee"];
+        const args = node["arguments"];
+        if (
+          isAstNode(callee) &&
+          callee.type === "Identifier" &&
+          callee["name"] === "require" &&
+          Array.isArray(args) &&
+          args.length === 1
+        ) {
+          record(stringLiteralValue(args[0]));
+        }
+      }
+      const keys = visitorKeys[node.type];
+      if (!keys) return;
+      for (const key of keys) {
+        const child = node[key];
+        if (Array.isArray(child)) {
+          for (const elem of child) {
+            if (isAstNode(elem)) visit(elem);
+          }
+        } else if (isAstNode(child)) {
+          visit(child);
+        }
+      }
+    };
+    visit(parsed.program as unknown as AstNode);
+  }
+
+  return { ok: true, specifiers };
+}
+
+export type ExtractedDependencies = {
+  readonly ok: boolean;
+  readonly resolvedPaths: ReadonlySet<string>;
+  readonly nonRelativeSpecifiers: readonly string[];
+  readonly sameDirCoupled?: boolean;
+};
+
+/**
+ * Extract repo-relative dependency paths and non-relative import specifiers
+ * for a file in `workdir`, following barrel re-exports up to 2 hops for TS/JS
+ * files so base-branch changes behind barrel modules still fail open.
+ */
+export function extractFileDependencies(
+  workdir: string,
+  filePath: string,
+): ExtractedDependencies {
+  const source = readWorkdirFile(workdir, filePath);
+  if (source === null) {
+    return { ok: false, resolvedPaths: new Set(), nonRelativeSpecifiers: [] };
+  }
+
+  const resolvedPaths = new Set<string>();
+  const nonRelativeSpecifiers: string[] = [];
+  const seenNonRel = new Set<string>();
+  const addNonRel = (spec: string): void => {
+    if (!spec || seenNonRel.has(spec)) return;
+    seenNonRel.add(spec);
+    nonRelativeSpecifiers.push(spec);
+  };
+
+  if (TS_JS_EXT_RE.test(filePath)) {
+    const rootParsed = collectTsJsSpecifiers(filePath, source, false);
+    if (!rootParsed.ok) {
+      return { ok: false, resolvedPaths: new Set(), nonRelativeSpecifiers: [] };
+    }
+
+    const queue: Array<{ readonly path: string; readonly depth: number }> = [];
+    const visited = new Set<string>([filePath]);
+
+    const handleSpecifiers = (
+      fromPath: string,
+      specs: readonly string[],
+      depth: number,
+    ): void => {
+      for (const spec of specs) {
+        if (spec.startsWith("./") || spec.startsWith("../")) {
+          const { existing, candidates } = resolveRelativeTsJsSpecifiers(
+            workdir,
+            fromPath,
+            spec,
+          );
+          const targets = existing.length > 0 ? existing : candidates;
+          for (const target of targets) {
+            resolvedPaths.add(target);
+            if (
+              depth < MAX_REEXPORT_DEPTH &&
+              existing.includes(target) &&
+              TS_JS_EXT_RE.test(target) &&
+              !visited.has(target) &&
+              visited.size < MAX_REEXPORT_VISITED
+            ) {
+              visited.add(target);
+              queue.push({ path: target, depth: depth + 1 });
+            }
+          }
+        } else {
+          addNonRel(spec);
+        }
+      }
+    };
+
+    handleSpecifiers(filePath, rootParsed.specifiers, 0);
+
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (!next) break;
+      const depSource = readWorkdirFile(workdir, next.path);
+      if (depSource === null) continue;
+      const reexports = collectTsJsSpecifiers(next.path, depSource, true);
+      if (!reexports.ok) continue;
+      handleSpecifiers(next.path, reexports.specifiers, next.depth);
+    }
+
+    return { ok: true, resolvedPaths, nonRelativeSpecifiers };
+  }
+
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".py") {
+    const dir = posix.dirname(filePath);
+    for (const line of source.split("\n")) {
+      const fromMatch = /^\s*from\s+(\.+)?([A-Za-z0-9_.]*)\s+import\b/.exec(
+        line,
+      );
+      if (fromMatch) {
+        const dots = fromMatch[1] ?? "";
+        const mod = fromMatch[2] ?? "";
+        if (dots) {
+          const ups = dots.length > 1 ? "../".repeat(dots.length - 1) : "./";
+          const rel = mod ? `${ups}${mod.replace(/\./g, "/")}` : ups;
+          const base = posix.normalize(
+            dir === "." ? rel : posix.join(dir, rel),
+          );
+          if (!base.startsWith("..")) {
+            resolvedPaths.add(`${base}.py`);
+            resolvedPaths.add(`${base}/__init__.py`);
+          }
+        } else if (mod) {
+          addNonRel(mod.replace(/\./g, "/"));
+        }
+        continue;
+      }
+      const impMatch = /^\s*import\s+([A-Za-z0-9_.,\s]+)/.exec(line);
+      if (impMatch?.[1]) {
+        for (const item of impMatch[1].split(",")) {
+          const mod = item.trim().split(/\s+/)[0];
+          if (mod) addNonRel(mod.replace(/\./g, "/"));
+        }
+      }
+    }
+    return { ok: true, resolvedPaths, nonRelativeSpecifiers };
+  }
+
+  if (ext === ".go") {
+    for (const match of source.matchAll(/"([^"\n]+)"/g)) {
+      if (match[1]?.includes("/")) addNonRel(match[1]);
+    }
+    // Go files in the same directory share one package namespace implicitly.
+    return {
+      ok: true,
+      resolvedPaths,
+      nonRelativeSpecifiers,
+      sameDirCoupled: true,
+    };
+  }
+
+  if (ext === ".rs") {
+    const dir = posix.dirname(filePath);
+    for (const match of source.matchAll(
+      /\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
+    )) {
+      const name = match[1];
+      if (!name) continue;
+      const base = dir === "." ? name : `${dir}/${name}`;
+      resolvedPaths.add(`${base}.rs`);
+      resolvedPaths.add(`${base}/mod.rs`);
+    }
+    for (const match of source.matchAll(
+      /\buse\s+(?:crate|super)::([A-Za-z0-9_:]+)/g,
+    )) {
+      const segs = match[1]?.split("::").filter(Boolean);
+      if (segs && segs.length > 0) addNonRel(segs.join("/"));
+    }
+    return { ok: true, resolvedPaths, nonRelativeSpecifiers };
+  }
+
+  if (ext === ".ex" || ext === ".exs") {
+    for (const match of source.matchAll(
+      /\b(?:alias|import|use|require)\s+([A-Z][A-Za-z0-9_.]+)/g,
+    )) {
+      const mod = match[1];
+      if (mod) {
+        const snake = mod
+          .split(".")
+          .map((seg) =>
+            seg.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase(),
+          )
+          .join("/");
+        addNonRel(snake);
+      }
+    }
+    return { ok: true, resolvedPaths, nonRelativeSpecifiers };
+  }
+
+  return { ok: true, resolvedPaths, nonRelativeSpecifiers };
+}
+
+function nonRelativeSpecifierMatchesDelta(
+  specifier: string,
+  mergeBaseDelta: ReadonlySet<string>,
+): boolean {
+  const clean = specifier.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!clean) return false;
+
+  // Path aliases (`~/foo/bar`, `@/foo/bar`, `#foo/bar`) or module paths (`a/b/c`).
+  const aliasStripped = clean.startsWith("~/")
+    ? clean.slice(2)
+    : clean.startsWith("@/")
+      ? clean.slice(2)
+      : clean.startsWith("#")
+        ? clean.slice(1)
+        : undefined;
+
+  const suffixTargets: string[] = [];
+  if (aliasStripped) {
+    const ext = posix.extname(aliasStripped).toLowerCase();
+    const stem = ESM_JS_TO_TS_EXTS[ext]
+      ? aliasStripped.slice(0, -ext.length)
+      : aliasStripped;
+    suffixTargets.push(stem);
+  } else if (clean.startsWith("@")) {
+    // Workspace package import like `@scope/pkg` or `@scope/pkg/subpath`.
+    const parts = clean.split("/");
+    const pkg = parts[1];
+    const sub = parts.slice(2).join("/");
+    if (pkg) {
+      for (const deltaPath of mergeBaseDelta) {
+        const pkgMarkers = [
+          `packages/${pkg}/`,
+          `apps/${pkg}/`,
+          `libs/${pkg}/`,
+          `/${pkg}/`,
+        ];
+        const inPkg =
+          deltaPath.startsWith(`${pkg}/`) ||
+          pkgMarkers.some(
+            (m) => deltaPath.startsWith(m) || deltaPath.includes(m),
+          );
+        if (!inPkg) continue;
+        if (!sub) return true;
+        const subStem = sub.replace(/\.[a-z]+$/i, "");
+        if (
+          deltaPath.includes(`/${subStem}.`) ||
+          deltaPath.includes(`/${subStem}/`) ||
+          deltaPath.endsWith(`/${sub}`)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } else if (clean.includes("/")) {
+    suffixTargets.push(clean.replace(/\.[a-z]+$/i, ""));
+  } else {
+    // Bare single-segment import (e.g. `vitest`, `zod`, `react`): check workspace package dirs only.
+    for (const deltaPath of mergeBaseDelta) {
+      if (
+        deltaPath.startsWith(`packages/${clean}/`) ||
+        deltaPath.startsWith(`libs/${clean}/`)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  for (const target of suffixTargets) {
+    if (!target) continue;
+    for (const deltaPath of mergeBaseDelta) {
+      const noExt = deltaPath.replace(/\.(?:d\.ts|[a-z0-9]+)$/i, "");
+      if (
+        noExt === target ||
+        noExt.endsWith(`/${target}`) ||
+        noExt === `${target}/index` ||
+        noExt.endsWith(`/${target}/index`) ||
+        noExt === `${target}/__init__` ||
+        noExt.endsWith(`/${target}/__init__`) ||
+        noExt === `${target}/mod` ||
+        noExt.endsWith(`/${target}/mod`)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function manifestAffectsFile(
+  filePath: string,
+  mergeBaseDelta: ReadonlySet<string>,
+): boolean {
+  for (const deltaPath of mergeBaseDelta) {
+    const base = posix.basename(deltaPath);
+    if (!MANIFEST_BASENAME_RE.test(base)) continue;
+    const manifestDir = posix.dirname(deltaPath);
+    if (manifestDir === ".") return true;
+    if (filePath.startsWith(`${manifestDir}/`)) return true;
+  }
+  return false;
+}
+
+function callSitesIntersectDelta(
+  filePath: string,
+  mergeBaseDelta: ReadonlySet<string>,
+  changedExports: readonly ChangedExport[] | undefined,
+  callSites: ReadonlyMap<string, readonly CallSite[]> | undefined,
+): boolean {
+  if (!changedExports || !callSites || changedExports.length === 0) {
+    return false;
+  }
+  for (const exp of changedExports) {
+    const keyed = `${exp.file}\0${exp.name}`;
+    const sites = callSites.get(keyed) ?? callSites.get(exp.name) ?? [];
+    // Direction 1: `filePath` defines a changed export whose caller changed on base.
+    if (exp.file === filePath) {
+      for (const site of sites) {
+        if (mergeBaseDelta.has(site.path)) return true;
+      }
+    }
+    // Direction 2: a base-modified file defines an export called by `filePath`.
+    if (mergeBaseDelta.has(exp.file)) {
+      for (const site of sites) {
+        if (site.path === filePath) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export type EvaluatePatchIdSkipInput = {
+  readonly mode: PatchIdSkipMode;
+  readonly candidateFiles: readonly DiffFile[];
+  readonly priorPatches: PersistedPatchState | undefined;
+  readonly currentBaseSha: string | undefined;
+  readonly mergeBaseDelta: MergeBaseDeltaResult;
+  readonly openThreadPaths: OpenThreadsLookupResult;
+  readonly workdir?: string;
+  readonly changedExports?: readonly ChangedExport[];
+  readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
+  readonly typeCheckFailed?: boolean;
+};
+
+/**
+ * Evaluate which candidate delta files are eligible to skip via rebase-immune
+ * `git patch-id --stable` matching, enforcing all fail-open semantic-conflict
+ * and open-thread guards.
+ */
+export function evaluatePatchIdSkip(
+  input: EvaluatePatchIdSkipInput,
+): PatchIdSkipEvaluation {
+  const oldBaseSha = input.priorPatches?.baseSha?.toLowerCase();
+  const currentBaseSha = input.currentBaseSha?.toLowerCase();
+  const baseMoved = Boolean(
+    oldBaseSha && currentBaseSha && oldBaseSha !== currentBaseSha,
+  );
+  const wouldSkipFiles: string[] = [];
+  const keptFiles: string[] = [];
+  const guardReasons: Record<string, PatchIdGuardReason[]> = {};
+
+  const depCache = new Map<string, ExtractedDependencies>();
+  const getDeps = (filePath: string): ExtractedDependencies => {
+    const cached = depCache.get(filePath);
+    if (cached) return cached;
+    const computed = input.workdir
+      ? extractFileDependencies(input.workdir, filePath)
+      : {
+          ok: false,
+          resolvedPaths: new Set<string>(),
+          nonRelativeSpecifiers: [],
+        };
+    depCache.set(filePath, computed);
+    return computed;
+  };
+
+  for (const file of input.candidateFiles) {
+    const reasons: PatchIdGuardReason[] = [];
+    const currentId = computeFilePatchId(file);
+    const priorId = input.priorPatches?.filePatchIds[file.path];
+
+    if (!currentId) {
+      reasons.push("patch_id_missing");
+    } else if (!patchIdMatches(priorId, currentId)) {
+      reasons.push("patch_id_changed");
+    } else {
+      // Patch ID matches: enforce all fail-open semantic-conflict guards.
+      if (!oldBaseSha || !currentBaseSha) {
+        reasons.push("missing_base_sha");
+      } else if (baseMoved) {
+        if (input.mergeBaseDelta.status === "failed") {
+          reasons.push("merge_base_delta_failed");
+        } else if (input.mergeBaseDelta.status === "truncated") {
+          reasons.push("merge_base_delta_truncated");
+        } else if (
+          input.mergeBaseDelta.status === "ok" &&
+          input.mergeBaseDelta.files.size > 0
+        ) {
+          const deltaFiles = input.mergeBaseDelta.files;
+          if (
+            deltaFiles.has(file.path) ||
+            (file.previousPath && deltaFiles.has(file.previousPath))
+          ) {
+            reasons.push("base_modified_file");
+          }
+          if (manifestAffectsFile(file.path, deltaFiles)) {
+            reasons.push("base_modified_manifest");
+          }
+          if (
+            callSitesIntersectDelta(
+              file.path,
+              deltaFiles,
+              input.changedExports,
+              input.callSites,
+            )
+          ) {
+            reasons.push("base_modified_callsite");
+          }
+          if (!input.workdir) {
+            reasons.push("no_checkout_for_dependency_check");
+          } else {
+            const deps = getDeps(file.path);
+            if (!deps.ok) {
+              reasons.push("dependency_parse_failed");
+            } else {
+              let depHit = false;
+              for (const depPath of deps.resolvedPaths) {
+                if (deltaFiles.has(depPath)) {
+                  depHit = true;
+                  break;
+                }
+              }
+              if (!depHit && deps.sameDirCoupled) {
+                const fileDir = posix.dirname(file.path);
+                for (const deltaPath of deltaFiles) {
+                  if (posix.dirname(deltaPath) === fileDir) {
+                    depHit = true;
+                    break;
+                  }
+                }
+              }
+              if (!depHit) {
+                for (const spec of deps.nonRelativeSpecifiers) {
+                  if (nonRelativeSpecifierMatchesDelta(spec, deltaFiles)) {
+                    depHit = true;
+                    break;
+                  }
+                }
+              }
+              if (depHit) {
+                reasons.push("base_modified_dependency");
+              }
+            }
+          }
+        }
+      }
+
+      // Guard 3: never skip a file with open/unresolved Loupe review threads.
+      if (input.openThreadPaths.status === "failed") {
+        reasons.push("open_threads_lookup_failed");
+      } else if (
+        input.openThreadPaths.paths.has(file.path) ||
+        (file.previousPath &&
+          input.openThreadPaths.paths.has(file.previousPath))
+      ) {
+        reasons.push("open_loupe_thread");
+      }
+
+      if (input.typeCheckFailed) {
+        reasons.push("type_check_failed");
+      }
+    }
+
+    if (reasons.length === 0) {
+      wouldSkipFiles.push(file.path);
+    } else {
+      keptFiles.push(file.path);
+      guardReasons[file.path] = reasons;
+    }
+  }
+
+  return {
+    mode: input.mode,
+    ...(oldBaseSha ? { oldBaseSha } : {}),
+    ...(currentBaseSha ? { currentBaseSha } : {}),
+    baseMoved,
+    ...(input.mergeBaseDelta.status === "ok"
+      ? { mergeBaseDeltaCount: input.mergeBaseDelta.files.size }
+      : {}),
+    wouldSkipFiles,
+    keptFiles,
+    guardReasons,
+  };
+}
+
+/**
+ * Build the next persisted patch-id state after a clean, non-degraded review.
+ *
+ * Inductively guarantees every recorded `(path -> patchId)` is valid against
+ * `currentBaseSha`:
+ * - On `"full"` runs, every covered scoped file is recorded at `currentBaseSha`.
+ * - On `"delta"` runs:
+ *   - Every file reviewed and covered in this run is recorded at `currentBaseSha`.
+ *   - Unreviewed files (either not in `delta` or legitimately skipped by
+ *     patch-id) are carried forward ONLY when their prior patch-id matches AND
+ *     either `baseSha` did not move or `mergeBaseDelta` succeeded without
+ *     semantically conflicting with that file.
+ */
+export function buildNextPersistedPatchState(input: {
+  readonly incremental: "full" | "delta" | "unknown";
+  readonly currentBaseSha: string | undefined;
+  readonly scopedFiles: readonly DiffFile[];
+  readonly coveredPaths: ReadonlySet<string>;
+  readonly priorPatches?: PersistedPatchState;
+  readonly mergeBaseDelta?: MergeBaseDeltaResult;
+  readonly workdir?: string;
+  readonly changedExports?: readonly ChangedExport[];
+  readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
+}): PersistedPatchState | undefined {
+  if (
+    input.incremental === "unknown" ||
+    !input.currentBaseSha ||
+    !FULL_SHA_RE.test(input.currentBaseSha)
+  ) {
+    return undefined;
+  }
+
+  const nextPatchIds: Record<string, string> = {};
+  const carryCandidates: DiffFile[] = [];
+
+  for (const file of input.scopedFiles) {
+    const id = computeFilePatchId(file);
+    if (!id) continue;
+    if (input.incremental === "full") {
+      if (input.coveredPaths.has(file.path)) {
+        nextPatchIds[file.path] = id;
+      }
+    } else if (input.coveredPaths.has(file.path)) {
+      nextPatchIds[file.path] = id;
+    } else if (
+      patchIdMatches(input.priorPatches?.filePatchIds[file.path], id)
+    ) {
+      carryCandidates.push(file);
+    }
+  }
+
+  if (input.incremental === "delta" && carryCandidates.length > 0) {
+    const mergeBaseDelta: MergeBaseDeltaResult =
+      input.mergeBaseDelta ??
+      (input.priorPatches?.baseSha === input.currentBaseSha
+        ? { status: "same_base" }
+        : { status: "failed" });
+    const carried = evaluatePatchIdSkip({
+      mode: "shadow",
+      candidateFiles: carryCandidates,
+      priorPatches: input.priorPatches,
+      currentBaseSha: input.currentBaseSha,
+      mergeBaseDelta,
+      // Open threads do not invalidate the stored patch-id of a file that
+      // wasn't modified in this push; open threads are re-checked live on any
+      // future skip attempt.
+      openThreadPaths: { status: "ok", paths: new Set() },
+      workdir: input.workdir,
+      changedExports: input.changedExports,
+      callSites: input.callSites,
+    });
+    const carriedSet = new Set(carried.wouldSkipFiles);
+    for (const file of carryCandidates) {
+      if (!carriedSet.has(file.path)) continue;
+      const id = computeFilePatchId(file);
+      if (id) nextPatchIds[file.path] = id;
+    }
+  }
+
+  if (Object.keys(nextPatchIds).length === 0) return undefined;
+  return {
+    baseSha: input.currentBaseSha.toLowerCase(),
+    filePatchIds: nextPatchIds,
+  };
+}

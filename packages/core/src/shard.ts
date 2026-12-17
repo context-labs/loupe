@@ -75,21 +75,100 @@ export function resolveShardingConfig(
 }
 
 /**
+ * Lockfiles and generated artifacts excluded from shard diff-size measurement
+ * so a large lockfile or snapshot diff does not split a small code review into
+ * unnecessary shards.
+ */
+const SHARD_EXCLUDED_DIFF_PATH_RE =
+  /(?:^|\/)(?:bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|mix\.lock|Cargo\.lock|routeTree\.gen\.ts)$|\.lock$|\.generated\.[^/]+$|\.snap$/i;
+
+/** True when `filePath` is a lockfile or generated file excluded from shard `diffChars`. */
+export function isShardExcludedDiffPath(filePath: string): boolean {
+  return SHARD_EXCLUDED_DIFF_PATH_RE.test(filePath);
+}
+
+export type ShouldShardOptions = {
+  /**
+   * Optional incremental `priorSha..headSha` unified diff. When available and
+   * smaller than the full `base..head` diff (excluding lockfiles/generated
+   * files), shard sizing measures the delta diff instead of the cumulative PR
+   * diff while keeping the full `pr.diff` on disk for cross-hunk context.
+   */
+  readonly deltaDiff?: string;
+};
+
+function measureFilteredDeltaChars(
+  deltaDiff: string,
+  sizedPathSet: ReadonlySet<string>,
+): number | undefined {
+  if (!/^diff --git /m.test(deltaDiff)) {
+    return sizedPathSet.size > 0 ? deltaDiff.length : 0;
+  }
+  if (sizedPathSet.size === 0) return 0;
+  const filtered = filterDiffSectionsForPaths(deltaDiff, sizedPathSet);
+  if (filtered !== undefined) return filtered.length;
+  const sections = deltaDiff.split(/(?=^diff --git )/m).filter(Boolean);
+  const allExcluded =
+    sections.length > 0 &&
+    sections.every((sec) => {
+      const paths = extractDiffSectionPaths(sec);
+      return (
+        paths.size > 0 && [...paths].every((p) => isShardExcludedDiffPath(p))
+      );
+    });
+  return allExcluded ? 0 : undefined;
+}
+
+function measureDeltaCharsByPath(
+  deltaDiff: string,
+): ReadonlyMap<string, number> {
+  const byPath = new Map<string, number>();
+  if (!deltaDiff || !/^diff --git /m.test(deltaDiff)) return byPath;
+  const sections = deltaDiff.split(/(?=^diff --git )/m).filter(Boolean);
+  for (const section of sections) {
+    const len = section.trim().length;
+    for (const p of extractDiffSectionPaths(section)) {
+      byPath.set(p, (byPath.get(p) ?? 0) + len);
+    }
+  }
+  return byPath;
+}
+
+/**
  * Decide whether `focusFiles` should be partitioned into focused shards.
- * Uses the exact same {@link renderDiff} measurement that prompt inlining uses
- * so trigger and inline-diff thresholds never disagree.
+ * Excludes lockfiles and generated files from `diffChars`, and on incremental
+ * runs prefers the smaller `deltaDiff` size when available so small follow-up
+ * pushes on large PRs do not over-shard.
  */
 export function shouldShardReview(
   focusFiles: readonly DiffFile[],
   config: ResolvedShardingConfig,
-): { readonly shouldShard: boolean; readonly totalDiffChars: number } {
+  opts?: ShouldShardOptions,
+): {
+  readonly shouldShard: boolean;
+  readonly totalDiffChars: number;
+  readonly measuredSource?: "full" | "delta";
+} {
   if (!config.enabled || focusFiles.length <= 1) {
     return { shouldShard: false, totalDiffChars: 0 };
   }
-  const totalDiffChars = renderDiff(focusFiles).length;
+  const sizedFiles = focusFiles.filter((f) => !isShardExcludedDiffPath(f.path));
+  const fullDiffChars =
+    sizedFiles.length > 0 ? renderDiff(sizedFiles).length : 0;
+  const sizedPathSet = new Set(sizedFiles.map((f) => f.path));
+  const deltaChars =
+    opts?.deltaDiff !== undefined
+      ? measureFilteredDeltaChars(opts.deltaDiff, sizedPathSet)
+      : undefined;
+  const useDelta = deltaChars !== undefined && deltaChars < fullDiffChars;
+  const totalDiffChars = useDelta ? deltaChars : fullDiffChars;
   const shouldShard =
     focusFiles.length > config.maxFiles || totalDiffChars > config.maxDiffChars;
-  return { shouldShard, totalDiffChars };
+  return {
+    shouldShard,
+    totalDiffChars,
+    measuredSource: useDelta ? "delta" : "full",
+  };
 }
 
 class UnionFind {
@@ -208,6 +287,7 @@ export function partitionFilesIntoShards(
     readonly config: ResolvedShardingConfig;
     readonly changedExports?: readonly ChangedExport[];
     readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
+    readonly deltaDiff?: string;
   },
 ): readonly ReviewShard[] {
   if (focusFiles.length === 0) return [];
@@ -230,11 +310,22 @@ export function partitionFilesIntoShards(
     ];
   }
 
+  const deltaByPath = opts.deltaDiff
+    ? measureDeltaCharsByPath(opts.deltaDiff)
+    : undefined;
   const indexByPath = new Map<string, number>();
   const charsByIndex: number[] = [];
   sortedFiles.forEach((f, i) => {
     indexByPath.set(f.path, i);
-    charsByIndex.push(fileDiffChars(f));
+    if (isShardExcludedDiffPath(f.path)) {
+      charsByIndex.push(0);
+    } else {
+      const fullChars = fileDiffChars(f);
+      const deltaChars = deltaByPath?.get(f.path);
+      charsByIndex.push(
+        deltaChars !== undefined ? Math.min(fullChars, deltaChars) : fullChars,
+      );
+    }
   });
 
   const uf = new UnionFind(sortedFiles.length);
@@ -736,6 +827,33 @@ function extractDiffGitLinePaths(line: string): readonly string[] {
   return out;
 }
 
+function extractDiffSectionPaths(section: string): Set<string> {
+  const sectionPaths = new Set<string>();
+  const lines = section.split("\n");
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, "");
+    if (line.startsWith("@@ ")) break;
+    if (line.startsWith("diff --git ")) {
+      for (const p of extractDiffGitLinePaths(line)) sectionPaths.add(p);
+    } else if (line.startsWith("+++ ")) {
+      const raw = line.slice(4);
+      if (raw !== "/dev/null") {
+        sectionPaths.add(stripDiffPrefix(unescapeGitDiffPath(raw), "b/"));
+      }
+    } else if (line.startsWith("--- ")) {
+      const raw = line.slice(4);
+      if (raw !== "/dev/null") {
+        sectionPaths.add(stripDiffPrefix(unescapeGitDiffPath(raw), "a/"));
+      }
+    } else if (line.startsWith("rename to ")) {
+      sectionPaths.add(unescapeGitDiffPath(line.slice("rename to ".length)));
+    } else if (line.startsWith("rename from ")) {
+      sectionPaths.add(unescapeGitDiffPath(line.slice("rename from ".length)));
+    }
+  }
+  return sectionPaths;
+}
+
 /**
  * Filter a raw multi-file `git diff` string down to sections whose header paths
  * (`+++`, `---`, `rename from/to`, or `diff --git`) match any path in `paths`,
@@ -749,31 +867,7 @@ export function filterDiffSectionsForPaths(
   const sections = rawDiff.split(/(?=^diff --git )/m).filter(Boolean);
   const kept: string[] = [];
   for (const section of sections) {
-    const sectionPaths = new Set<string>();
-    const lines = section.split("\n");
-    for (const rawLine of lines) {
-      const line = rawLine.replace(/\r$/, "");
-      if (line.startsWith("@@ ")) break;
-      if (line.startsWith("diff --git ")) {
-        for (const p of extractDiffGitLinePaths(line)) sectionPaths.add(p);
-      } else if (line.startsWith("+++ ")) {
-        const raw = line.slice(4);
-        if (raw !== "/dev/null") {
-          sectionPaths.add(stripDiffPrefix(unescapeGitDiffPath(raw), "b/"));
-        }
-      } else if (line.startsWith("--- ")) {
-        const raw = line.slice(4);
-        if (raw !== "/dev/null") {
-          sectionPaths.add(stripDiffPrefix(unescapeGitDiffPath(raw), "a/"));
-        }
-      } else if (line.startsWith("rename to ")) {
-        sectionPaths.add(unescapeGitDiffPath(line.slice("rename to ".length)));
-      } else if (line.startsWith("rename from ")) {
-        sectionPaths.add(
-          unescapeGitDiffPath(line.slice("rename from ".length)),
-        );
-      }
-    }
+    const sectionPaths = extractDiffSectionPaths(section);
     let matched = false;
     for (const p of sectionPaths) {
       if (paths.has(p)) {

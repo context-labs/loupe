@@ -6,6 +6,7 @@ import {
   resolveWithin,
   type EnsembleLegSpec,
   type HarnessName,
+  type IncrementalConfig,
   type PriorComments,
   type Profile,
   type PromptCacheRetention,
@@ -50,6 +51,11 @@ const shardingSchema = z.union([
     })
     .strict(),
 ]);
+const incrementalSchema = z
+  .object({
+    patchIdSkip: z.enum(["off", "shadow", "on"]).optional(),
+  })
+  .strict();
 
 const ensembleLegObjectSchema = z
   .object({
@@ -136,6 +142,8 @@ const reviewerSchema = z
     inlineDiffMaxChars: z.number().int().nonnegative().optional(),
     /** Automatic review sharding for large PRs (`false` disables, object overrides thresholds). */
     sharding: shardingSchema.optional(),
+    /** Incremental review settings (e.g. rebase-immune `patchIdSkip`: `"off" | "shadow" | "on"`). */
+    incremental: incrementalSchema.optional(),
     /** What to do with this reviewer's prior inline comments on a re-review. */
     priorComments: z.enum(["resolve", "delete", "keep"]).optional(),
     /** false = drop the always-on review procedure from this reviewer's prompt. */
@@ -573,6 +581,7 @@ const configSchema = z
     maxComments: z.number().int().positive().optional(),
     inlineDiffMaxChars: z.number().int().nonnegative().optional(),
     sharding: shardingSchema.optional(),
+    incremental: incrementalSchema.optional(),
     priorComments: z.enum(["resolve", "delete", "keep"]).optional(),
     procedure: z.boolean().optional(),
     /** false = let the same finding post from multiple reviewers (no dedup). */
@@ -641,6 +650,7 @@ export type LoupeSettings = {
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
+  readonly incremental?: IncrementalConfig;
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly crossReviewerDedup?: boolean;
@@ -696,6 +706,7 @@ export function loadSettings(
     maxComments: c.maxComments,
     inlineDiffMaxChars: c.inlineDiffMaxChars,
     sharding: c.sharding,
+    incremental: c.incremental,
     priorComments: c.priorComments,
     procedure: c.procedure,
     crossReviewerDedup: c.crossReviewerDedup,
@@ -742,6 +753,7 @@ export type Reviewer = {
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
+  readonly incremental?: IncrementalConfig;
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
@@ -873,6 +885,7 @@ export function loadReviewers(
       maxComments: r.maxComments,
       inlineDiffMaxChars: r.inlineDiffMaxChars,
       sharding: r.sharding,
+      incremental: r.incremental,
       priorComments: r.priorComments,
       procedure: r.procedure,
       promptCache: r.promptCache,

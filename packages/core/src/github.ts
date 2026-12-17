@@ -43,6 +43,11 @@ export {
 } from "./github-actor";
 import { stripDiffPrefix } from "./local";
 import {
+  encodePatchesMarker,
+  parseLastPatchesMarker,
+  type PersistedPatchState,
+} from "./patch-id";
+import {
   enrichMarkdownCitations,
   formatAggregateAiAgentPromptDrawer,
   formatAiAgentPromptDrawer,
@@ -371,7 +376,11 @@ function orderSummaryCommentsByRecency<
  * the caller must then do a full review without touching prior comments.
  */
 export type LastReviewed =
-  | { readonly unknown: false; readonly sha?: string }
+  | {
+      readonly unknown: false;
+      readonly sha?: string;
+      readonly patches?: PersistedPatchState;
+    }
   | { readonly unknown: true; readonly reason: string };
 
 /**
@@ -397,7 +406,17 @@ export async function getLastReviewed(
       if (hasMarkerLine(comment.body, reset)) return { unknown: false };
       const parsed = parseLastMarker(comment.body, summaryPrefix);
       if (parsed.found) {
-        if (parsed.sha) return { unknown: false, sha: parsed.sha };
+        if (parsed.sha) {
+          // Never trust persisted patch IDs from a degraded summary comment.
+          const patches = parsed.degraded
+            ? undefined
+            : parseLastPatchesMarker(comment.body, reviewerName);
+          return {
+            unknown: false,
+            sha: parsed.sha,
+            ...(patches ? { patches } : {}),
+          };
+        }
         // A sha-less degraded summary marker means no complete baseline exists:
         // stop here rather than fall back to older summaries or review bodies.
         if (parsed.degraded) return { unknown: false };
@@ -3742,6 +3761,10 @@ export type ReviewDiagnostics = {
   readonly shardCount?: number;
   /** Focus files covered by zero surviving primary legs (triggers degraded state and protects prior threads). */
   readonly uncoveredFiles?: number;
+  /** Number of delta files skipped via rebase-immune `git patch-id --stable` matching (`patchIdSkip: "on"`). */
+  readonly patchIdSkipped?: number;
+  /** Number of delta files that would have been skipped in `patchIdSkip: "shadow"` mode. */
+  readonly patchIdShadowWouldSkip?: number;
   /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (observability only). */
   readonly truncatedLegs?: readonly string[];
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
@@ -5427,9 +5450,15 @@ function compactOversizedSections(body: string, maxChars: number): string {
           (overflow + 512),
       );
       const targetLen = Math.max(perSectionMin, sec.content.length - share);
-      const rawMarkers = [...sec.content.matchAll(/<!-- loupe:[^>]*-->/g)].map(
-        (m) => (stripRowFindings ? stripFindingsFromRowMarker(m[0]) : m[0]),
-      );
+      const rawMarkers = [...sec.content.matchAll(/<!-- loupe:[^>]*-->/g)]
+        .map((m) => m[0])
+        .filter(
+          (marker) =>
+            !stripRowFindings || !marker.startsWith("<!-- loupe:patches:"),
+        )
+        .map((marker) =>
+          stripRowFindings ? stripFindingsFromRowMarker(marker) : marker,
+        );
       const markerTail =
         rawMarkers.length > 0 ? `\n\n${rawMarkers.join("\n")}` : "";
       const strippedProse = sec.content
@@ -5602,6 +5631,8 @@ type RenderReviewBodyInput = {
   readonly carriedUnanchoredBlockers?: number;
   /** Protected state marker appended in the standalone footer (survives 65k cap). */
   readonly standaloneStateMarker?: string;
+  /** Compact persisted per-file patch-id marker (omitted on degraded runs). */
+  readonly patchesMarker?: string;
   readonly diagnostics: ReviewDiagnostics | undefined;
   readonly degraded: boolean;
   readonly headSha: string;
@@ -5654,6 +5685,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     demotedBy422 = [],
     carriedUnanchoredBlockers = 0,
     standaloneStateMarker,
+    patchesMarker,
     diagnostics,
     degraded,
     headSha,
@@ -5828,7 +5860,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     }
     inner.push(renderCompactMetaLine(diagnostics, commitLink));
     inner.push(
-      [rowMarker, ...(deltaMarker ? [deltaMarker] : []), summaryTag].join("\n"),
+      [
+        rowMarker,
+        ...(deltaMarker ? [deltaMarker] : []),
+        ...(patchesMarker ? [patchesMarker] : []),
+        summaryTag,
+      ].join("\n"),
     );
     return inner.join("\n\n");
   }
@@ -6031,7 +6068,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   if (combined) {
     parts.push(`<sub>Commit: ${commitLink}</sub>`);
     parts.push(
-      [rowMarker, ...(deltaMarker ? [deltaMarker] : []), summaryTag].join("\n"),
+      [
+        rowMarker,
+        ...(deltaMarker ? [deltaMarker] : []),
+        ...(patchesMarker ? [patchesMarker] : []),
+        summaryTag,
+      ].join("\n"),
     );
     return parts.join("\n\n");
   }
@@ -6044,6 +6086,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const protectedMarkers = [
     rowMarker,
     ...(deltaMarker ? [deltaMarker] : []),
+    ...(patchesMarker ? [patchesMarker] : []),
     ...(standaloneStateMarker ? [standaloneStateMarker] : []),
     summaryTag,
   ].join("\n");
@@ -6321,6 +6364,8 @@ export type PostReviewOptions = {
   readonly touchedLinesByPath?: ReadonlyMap<string, ReadonlySet<number>>;
   /** Optional GitHub token used for shallow-clone fetches of priorSha when computing incremental touched lines. */
   readonly gitToken?: string;
+  /** Compact per-file patch-id snapshot persisted for rebase-immune incremental skipping (omitted on degraded runs). */
+  readonly patchState?: PersistedPatchState;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /**
@@ -6630,6 +6675,7 @@ export async function upsertCombinedSummary(
   // keeping the most recent marker (preferring non-stale comments over stale
   // legacy comments) so getLastReviewed never regresses to an older SHA.
   const latestRetainedByReviewer = new Map<string, string>();
+  const latestRetainedPatchesByReviewer = new Map<string, string>();
   const selfComments = comments.filter((comment) =>
     isExactActor(comment.user?.login, self),
   );
@@ -6644,7 +6690,10 @@ export async function upsertCombinedSummary(
       /<!-- loupe:baseline-reset:([^\s]+) -->/g,
     ) ?? []) {
       const resetReviewer = resetMatch[1];
-      if (resetReviewer) latestRetainedByReviewer.delete(resetReviewer);
+      if (resetReviewer) {
+        latestRetainedByReviewer.delete(resetReviewer);
+        latestRetainedPatchesByReviewer.delete(resetReviewer);
+      }
     }
     for (const match of comment.body?.matchAll(
       /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
@@ -6661,6 +6710,19 @@ export async function upsertCombinedSummary(
         continue;
       }
       latestRetainedByReviewer.set(reviewer, makeSummaryMarker(reviewer, sha));
+      const priorPatches = parseLastPatchesMarker(
+        comment.body,
+        reviewer === "default" ? undefined : reviewer,
+      );
+      if (priorPatches) {
+        const encoded = encodePatchesMarker(
+          reviewer === "default" ? undefined : reviewer,
+          priorPatches,
+        );
+        if (encoded) latestRetainedPatchesByReviewer.set(reviewer, encoded);
+      } else {
+        latestRetainedPatchesByReviewer.delete(reviewer);
+      }
     }
   }
 
@@ -6767,7 +6829,10 @@ export async function upsertCombinedSummary(
       })
     : "";
 
-  const retainedUnique = [...latestRetainedByReviewer.values()];
+  const retainedUnique = [
+    ...latestRetainedPatchesByReviewer.values(),
+    ...latestRetainedByReviewer.values(),
+  ];
   const mandatoryTrailer = [
     ...(stateMarker ? [stateMarker] : []),
     COMBINED_SUMMARY_MARKER,
@@ -8025,6 +8090,10 @@ export async function postReview(
         priorCompleteSha,
       )
     : makeSummaryMarker(opts.reviewerName, opts.headSha);
+  const patchesMarker =
+    !degraded && opts.patchState
+      ? encodePatchesMarker(opts.reviewerName, opts.patchState)
+      : undefined;
 
   const summaryBody = renderReviewBody({
     ref,
@@ -8045,6 +8114,7 @@ export async function postReview(
     ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     ...(carriedUnanchoredBlockers > 0 ? { carriedUnanchoredBlockers } : {}),
     ...(standaloneStateMarker ? { standaloneStateMarker } : {}),
+    ...(patchesMarker ? { patchesMarker } : {}),
     diagnostics: effectiveDiagnostics,
     degraded,
     headSha: opts.headSha,

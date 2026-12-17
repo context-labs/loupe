@@ -176,13 +176,13 @@ matches none), `dir`,
 `max-turns`, `verify-command`, `verify-command-globs`, `max-comments`, `cross-reviewer-dedup` (default
 `true`), `streaming-publication` (default empty / `false`; overrides
 `.loupe.json`, and when `true` publishes each reviewer as soon as it finishes
-and updates the combined summary progressively), `prompt-cache` (default
+and updates the combined summary progressively), `patch-id-skip` (`off` | `shadow` | `on`; overrides `.loupe.json` `incremental.patchIdSkip`, defaults to `shadow`, and serves as an env kill switch via `LOUPE_PATCH_ID_SKIP=off`), `prompt-cache` (default
 `true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prior-comments` (default `resolve`),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
 directory. Explicit Action inputs (`harness`, `dir`, `model`, `reasoning`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `profile`, `ensemble`,
-`max-turns`, `max-comments`, `prior-comments`, `prompt-cache`) follow
+`max-turns`, `max-comments`, `prior-comments`, `prompt-cache`, `patch-id-skip`) follow
 **explicit Action input / `LOUPE_*` env -> per-reviewer `.loupe.json` ->
 top-level `.loupe.json` -> built-in default**; `verify` is the intentional
 exception where per-reviewer `verify` still wins over the Action input. Setting

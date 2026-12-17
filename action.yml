@@ -119,6 +119,10 @@ inputs:
     description: "true publishes each reviewer as soon as it finishes with post-publish dedup and progressive combined summary updates. Overrides .loupe.json; default false (empty = use .loupe.json or false)."
     required: false
     default: ""
+  patch-id-skip:
+    description: "Rebase-immune git patch-id incremental skip mode: off, shadow (default: logs telemetry without skipping), or on. Overrides .loupe.json and serves as a kill switch when set to off."
+    required: false
+    default: ""
 outputs:
   status:
     description: "Review outcome a workflow can branch on: ok | degraded | quota | rate-limit | failed."
@@ -183,4 +187,5 @@ runs:
         LOUPE_STREAMING_PUBLICATION: ${{ inputs.streaming-publication }}
         LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache || env.LOUPE_PROMPT_CACHE }}
         LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}
+        LOUPE_PATCH_ID_SKIP: ${{ inputs.patch-id-skip || env.LOUPE_PATCH_ID_SKIP }}
       run: bun run packages/action/src/main.ts

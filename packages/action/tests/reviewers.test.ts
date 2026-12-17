@@ -1505,4 +1505,24 @@ describe("sharding and inlineDiffMaxChars config", () => {
     });
     expect(() => loadSettings(negativeInline)).toThrow();
   });
+
+  it("parses top-level and per-reviewer incremental.patchIdSkip and rejects invalid modes", () => {
+    const p = config({
+      incremental: { patchIdSkip: "shadow" },
+      reviewers: [
+        { name: "code", prompt: "x", incremental: { patchIdSkip: "on" } },
+        { name: "docs", prompt: "y" },
+      ],
+    });
+    expect(loadSettings(p).incremental).toEqual({ patchIdSkip: "shadow" });
+    const [code, docs] = loadReviewers(p);
+    expect(code!.incremental).toEqual({ patchIdSkip: "on" });
+    expect(docs!.incremental).toBeUndefined();
+
+    const bad = config({
+      incremental: { patchIdSkip: "always" },
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(() => loadSettings(bad)).toThrow();
+  });
 });

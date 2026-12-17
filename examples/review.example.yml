@@ -74,6 +74,7 @@ jobs:
         with:
           config: .loupe.json # harness/model/timezone/dir/whip all live here
           # streaming-publication: true # optional: publish each reviewer as it finishes and update the combined summary progressively
+          # patch-id-skip: shadow # optional: off | shadow (default) | on (LOUPE_PATCH_ID_SKIP=off kill switch)
           # verify-command: "bunx tsc --noEmit" # optional: run typecheck before review and after @loupe fix
           # verify-command-globs: "**/*.ts,**/*.tsx,tsconfig*.json,package.json" # optional: limit which reviewers wait on verify-command
           # cache-retention: short # optional: none | short | long (overrides .loupe.json; forced to none when prompt-cache is false)

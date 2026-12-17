@@ -1,4 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,6 +28,7 @@ import {
   filterDiffSectionsForPaths,
   formatOtherShardExports,
   isDegraded,
+  isShardExcludedDiffPath,
   mergeEnsemble,
   mergeLegShardSummaries,
   partitionFilesIntoShards,
@@ -643,5 +651,247 @@ describe("filterDiffSectionsForPaths", () => {
     expect(
       filterDiffSectionsForPaths(rawDiff, new Set(["src/target.ts"])),
     ).toBeUndefined();
+  });
+});
+
+describe("delta-measured sharding & lockfile/generated exclusion", () => {
+  it("excludes lockfiles, generated files, snapshots, and routeTree.gen.ts from shard diffChars", () => {
+    const excluded = [
+      "bun.lock",
+      "packages/app/bun.lock",
+      "package-lock.json",
+      "pnpm-lock.yaml",
+      "yarn.lock",
+      "mix.lock",
+      "Cargo.lock",
+      "poetry.lock",
+      "src/schema.generated.ts",
+      "src/__snapshots__/app.test.tsx.snap",
+      "apps/web/src/routeTree.gen.ts",
+    ];
+    for (const p of excluded) {
+      expect(isShardExcludedDiffPath(p)).toBe(true);
+    }
+    for (const p of [
+      "src/lock.ts",
+      "src/snapshot.ts",
+      "src/routeTree.ts",
+      "package.json",
+    ]) {
+      expect(isShardExcludedDiffPath(p)).toBe(false);
+    }
+
+    const cfg = resolveShardingConfig({ maxFiles: 10, maxDiffChars: 1_000 });
+    const files: DiffFile[] = [
+      { path: "src/a.ts", patch: makePatch("export const a = 1;") },
+      { path: "src/b.ts", patch: makePatch("export const b = 2;") },
+      { path: "bun.lock", patch: makePatch("x".repeat(50_000)) },
+      {
+        path: "apps/web/src/routeTree.gen.ts",
+        patch: makePatch("y".repeat(50_000)),
+      },
+      {
+        path: "src/api.generated.ts",
+        patch: makePatch("z".repeat(50_000)),
+      },
+      { path: "tests/ui.snap", patch: makePatch("s".repeat(50_000)) },
+    ];
+    const decision = shouldShardReview(files, cfg);
+    expect(decision.shouldShard).toBe(false);
+    expect(decision.totalDiffChars).toBeLessThan(1_000);
+    expect(decision.measuredSource).toBe("full");
+  });
+
+  it("uses smaller deltaDiff size on incremental pushes instead of exploding on full base..head size", () => {
+    const cfg = resolveShardingConfig({ maxFiles: 10, maxDiffChars: 2_000 });
+    const hugeBaseHeadFiles: DiffFile[] = [
+      { path: "src/a.ts", patch: makePatch("a".repeat(3_000)) },
+      { path: "src/b.ts", patch: makePatch("b".repeat(3_000)) },
+      { path: "src/c.ts", patch: makePatch("c".repeat(3_000)) },
+    ];
+
+    const fullDecision = shouldShardReview(hugeBaseHeadFiles, cfg);
+    expect(fullDecision.shouldShard).toBe(true);
+    expect(fullDecision.measuredSource).toBe("full");
+
+    const tinyDeltaDiff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1 +1,2 @@",
+      "+const fix = 1;",
+      "diff --git a/bun.lock b/bun.lock",
+      "--- a/bun.lock",
+      "+++ b/bun.lock",
+      "@@ -1 +1,2 @@",
+      `+${"l".repeat(10_000)}`,
+      "",
+    ].join("\n");
+    const deltaDecision = shouldShardReview(hugeBaseHeadFiles, cfg, {
+      deltaDiff: tinyDeltaDiff,
+    });
+    expect(deltaDecision.shouldShard).toBe(false);
+    expect(deltaDecision.measuredSource).toBe("delta");
+    expect(deltaDecision.totalDiffChars).toBeLessThan(500);
+  });
+
+  it("produceReview avoids sharding a tiny incremental push on a large PR while keeping full pr.diff on disk", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-delta-shard-e2e-"));
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    try {
+      git(["init", "-b", "main"]);
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/a.ts"), "export const a0 = 0;\n");
+      writeFileSync(join(dir, "src/b.ts"), "export const b0 = 0;\n");
+      git(["add", "."]);
+      git(["commit", "-m", "base"]);
+      const baseSha = git(["rev-parse", "HEAD"]);
+
+      const bigBodyA = Array.from(
+        { length: 80 },
+        (_, i) => `export const a${i} = ${i};`,
+      ).join("\n");
+      const bigBodyB = Array.from(
+        { length: 80 },
+        (_, i) => `export const b${i} = ${i};`,
+      ).join("\n");
+      writeFileSync(join(dir, "src/a.ts"), `${bigBodyA}\n`);
+      writeFileSync(join(dir, "src/b.ts"), `${bigBodyB}\n`);
+      git(["add", "."]);
+      git(["commit", "-m", "push 1"]);
+      const head1 = git(["rev-parse", "HEAD"]);
+
+      writeFileSync(
+        join(dir, "src/a.ts"),
+        `${bigBodyA}\nexport const aFix = 1;\n`,
+      );
+      writeFileSync(
+        join(dir, "src/b.ts"),
+        `${bigBodyB}\nexport const bFix = 1;\n`,
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "push 2"]);
+      const head2 = git(["rev-parse", "HEAD"]);
+
+      const extractHunks = (file: string) => {
+        const raw = git(["diff", "-U3", `${baseSha}..${head2}`, "--", file]);
+        return raw.slice(raw.indexOf("@@ "));
+      };
+      const fullPatchA = extractHunks("src/a.ts");
+      const fullPatchB = extractHunks("src/b.ts");
+      expect(fullPatchA.length + fullPatchB.length).toBeGreaterThan(2_500);
+
+      const restApi = {
+        pulls: {
+          get: vi.fn().mockResolvedValue({
+            data: {
+              title: "Large PR with small push 2",
+              body: "",
+              head: { sha: head2 },
+              base: { sha: baseSha },
+              state: "open",
+              merged: false,
+            },
+          }),
+          listFiles: vi.fn(),
+          listReviews: vi.fn().mockResolvedValue({ data: [] }),
+          listReviewComments: vi.fn().mockResolvedValue({ data: [] }),
+        },
+        issues: {
+          listComments: vi.fn(),
+        },
+        repos: {
+          getContent: vi.fn().mockRejectedValue({ status: 404 }),
+          compareCommits: vi.fn().mockResolvedValue({
+            data: {
+              files: [{ filename: "src/a.ts" }, { filename: "src/b.ts" }],
+            },
+          }),
+        },
+        users: {
+          getAuthenticated: vi
+            .fn()
+            .mockResolvedValue({ data: { login: "bot" } }),
+        },
+      };
+      const octokit = {
+        ...restApi,
+        rest: restApi,
+        paginate: vi.fn().mockImplementation(async (endpoint: unknown) => {
+          if (endpoint === restApi.pulls.listFiles) {
+            return [
+              { filename: "src/a.ts", status: "modified", patch: fullPatchA },
+              { filename: "src/b.ts", status: "modified", patch: fullPatchB },
+            ];
+          }
+          if (endpoint === restApi.issues.listComments) {
+            return [
+              {
+                id: 1,
+                body: `Prior\n<!-- loupe:summary:code sha=${head1} -->`,
+                user: { login: "bot" },
+              },
+            ];
+          }
+          return [];
+        }),
+        graphql: vi.fn().mockResolvedValue({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        }),
+      } as unknown as ReviewRequest["octokit"];
+
+      let harnessCalls = 0;
+      let fullDiffDiskText = "";
+      const harness: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          harnessCalls += 1;
+          const p = ctx.allowedReadPaths?.[0];
+          if (p) fullDiffDiskText = readFileSync(p, "utf8");
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        verify: false,
+        sharding: { maxFiles: 10, maxDiffChars: 1_500 },
+        incremental: { patchIdSkip: "off" },
+        logger,
+      });
+
+      expect(harnessCalls).toBe(1);
+      expect(produced.diagnostics.shardCount).toBeUndefined();
+      expect(fullDiffDiskText).toContain("export const a0 = 0;");
+      expect(fullDiffDiskText).toContain("export const b79 = 79;");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
