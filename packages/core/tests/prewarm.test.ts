@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +19,11 @@ import {
   hasCacheEnabledDetectorLeg,
   prewarmSharedPrefixes,
   produceLocalReview,
+  produceReview,
   resolvePrewarmPrefix,
+  type OpenLoupeFinding,
+  type PullContext,
+  type PullHistory,
 } from "../src/index";
 
 function makeLogger() {
@@ -855,5 +860,371 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
     expect(repairCalls[0]!.cacheKey).not.toBe(repairCalls[1]!.cacheKey);
     expect(repairCalls[0]!.cacheKey).toContain("/repair");
     expect(repairCalls[1]!.cacheKey).toContain("/repair");
+  });
+
+  it("separates computeSharedPrefixHash by reasoning effort so different thinking modes do not share one warm-up", () => {
+    const hOff = computeSharedPrefixHash({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      agentic: true,
+    });
+    const hHigh = computeSharedPrefixHash({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      agentic: true,
+      reasoning: "high",
+    });
+    const hLow = computeSharedPrefixHash({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      agentic: true,
+      reasoning: "low",
+    });
+    expect(hOff).not.toBe(hHigh);
+    expect(hHigh).not.toBe(hLow);
+  });
+
+  it("collects shared-prefix hotspots from scopedFiles so full and incremental peers pre-warm together and attributes warm-up usage", async () => {
+    const workdir = makeWorkdir();
+    const git = (args: string[]) =>
+      execFileSync("git", args, { cwd: workdir, stdio: "pipe" });
+    git(["init"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+    writeFileSync(join(workdir, "a.ts"), "export const a = 0;\n");
+    writeFileSync(join(workdir, "b.ts"), "export const b = 0;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "init"]);
+    // Create churn hotspot commits ONLY on a.ts (which is outside the delta focus b.ts).
+    for (let i = 1; i <= 5; i += 1) {
+      writeFileSync(join(workdir, "a.ts"), `export const a = ${i};\n`);
+      git(["add", "a.ts"]);
+      git(["commit", "-m", `fix: hotfix a.ts #${i}`]);
+    }
+    const priorSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: workdir,
+      encoding: "utf8",
+    }).trim();
+    writeFileSync(join(workdir, "b.ts"), "export const b = 1;\n");
+    git(["add", "b.ts"]);
+    git(["commit", "-m", "feat: update b.ts"]);
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: workdir,
+      encoding: "utf8",
+    }).trim();
+
+    const logger = makeLogger();
+    const prewarmCalls: HarnessPrewarmContext[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      prewarm: async (ctx) => {
+        prewarmCalls.push(ctx);
+        ctx.trace?.({
+          type: "usage",
+          inputTokens: 500,
+          outputTokens: 1,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 500,
+          totalTokens: 1001,
+          costUsd: 0.01,
+          durationMs: 25,
+          turns: 1,
+          model: ctx.model,
+          phase: ctx.phase,
+        });
+      },
+      review: async () =>
+        JSON.stringify({
+          summary: "No issues found.",
+          findings: [],
+          concerns: [],
+        }),
+    };
+
+    const prefetchedPull: PullContext = {
+      title: "hotspot shared prefix",
+      description: "",
+      baseSha: priorSha,
+      headSha,
+      headPaths: new Set(["a.ts", "b.ts"]),
+      files: [
+        {
+          path: "a.ts",
+          patch:
+            "@@ -1,1 +1,1 @@\n-export const a = 0;\n+export const a = 5;\n",
+        },
+        {
+          path: "b.ts",
+          patch:
+            "@@ -1,1 +1,1 @@\n-export const b = 0;\n+export const b = 1;\n",
+        },
+      ],
+    };
+    const prefetchedHistory: PullHistory = {
+      self: "loupe[bot]",
+      issueComments: [
+        {
+          user: { login: "loupe[bot]" },
+          body: `<!-- loupe:summary:delta-rev sha=${priorSha} -->`,
+        },
+      ],
+      reviews: Promise.resolve([]),
+    };
+
+    const runCache = {
+      ...createReviewRunCache(),
+      prewarmCoordinator: createPrefixPrewarmCoordinator(
+        ["full-rev", "delta-rev"],
+        { logger },
+      ),
+    };
+    const stubOctokit = {} as never;
+    const ref = { owner: "o", repo: "r", pull_number: 1 };
+
+    const [fullRes, deltaRes] = await Promise.all([
+      produceReview({
+        octokit: stubOctokit,
+        ref,
+        prefetchedPull,
+        prefetchedHistory,
+        prefetchedResolved: [],
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        verifiedHeadSha: headSha,
+        model: "claude-opus-4-6",
+        reasoning: "high",
+        reviewerName: "full-rev",
+        full: true,
+        verify: false,
+        promptLayout: "shared-prefix",
+        prewarmPrefix: true,
+        runCache,
+        prewarmParticipantId: "full-rev",
+        logger,
+      }),
+      produceReview({
+        octokit: stubOctokit,
+        ref,
+        prefetchedPull,
+        prefetchedHistory,
+        prefetchedResolved: [],
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        verifiedHeadSha: headSha,
+        model: "claude-opus-4-6",
+        reasoning: "high",
+        reviewerName: "delta-rev",
+        verify: false,
+        promptLayout: "shared-prefix",
+        prewarmPrefix: true,
+        runCache,
+        prewarmParticipantId: "delta-rev",
+        logger,
+      }),
+    ]);
+
+    // Full and delta peers must share the exact same prefix hash and fire ONE pre-warm.
+    expect(prewarmCalls).toHaveLength(1);
+    expect(prewarmCalls[0]!.reasoning).toBe("high");
+    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("a.ts");
+
+    // Warm-up usage is attributed once across the two sessions.
+    const totalCacheWrite =
+      (fullRes.diagnostics.usage?.cacheWriteTokens ?? 0) +
+      (deltaRes.diagnostics.usage?.cacheWriteTokens ?? 0);
+    expect(totalCacheWrite).toBe(500);
+  });
+
+  it("preserves shard-scoped prior resolved discussions in the tail when other shards fill the PR-wide cap", async () => {
+    const workdir = makeWorkdir();
+    writeFileSync(join(workdir, "f1.ts"), "export const x1 = 1;\n");
+    writeFileSync(join(workdir, "f2.ts"), "export const x2 = 2;\n");
+
+    const logger = makeLogger();
+    const reviewCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        reviewCalls.push(ctx);
+        return JSON.stringify({
+          summary: "No issues found.",
+          findings: [],
+          concerns: [],
+        });
+      },
+    };
+
+    // 15 resolved threads with replies on f1.ts fill MAX_PRIOR_DISCUSSIONS (12),
+    // crowding out f2.ts's resolved thread from the PR-wide shared block.
+    const prefetchedResolved: OpenLoupeFinding[] = [
+      ...Array.from({ length: 15 }, (_, idx) => ({
+        path: "f1.ts",
+        line: 1,
+        reviewer: "code",
+        sha: "1122334455667788",
+        body: `Prior resolved discussion #${idx} on f1.ts`,
+        resolvedBy: "maintainer",
+        replies: [
+          {
+            author: "maintainer",
+            body: `Accepted tradeoff #${idx}`,
+          },
+        ],
+      })),
+      {
+        path: "f2.ts",
+        line: 1,
+        reviewer: "code",
+        sha: "1122334455667788",
+        body: "Unique resolved explanation on f2.ts that must survive sharding",
+        resolvedBy: "maintainer",
+        replies: [],
+      },
+    ];
+
+    const prefetchedPull: PullContext = {
+      title: "sharded prior discussions",
+      description: "",
+      baseSha: "0000000000000000",
+      headSha: "1122334455667788",
+      headPaths: new Set(["f1.ts", "f2.ts"]),
+      files: [
+        { path: "f1.ts", patch: "@@ -1,1 +1,2 @@\n+export const x1 = 1;\n" },
+        { path: "f2.ts", patch: "@@ -1,1 +1,2 @@\n+export const x2 = 2;\n" },
+      ],
+    };
+    const prefetchedHistory: PullHistory = {
+      self: "loupe[bot]",
+      issueComments: [],
+      reviews: Promise.resolve([]),
+    };
+
+    await produceReview({
+      octokit: {} as never,
+      ref: { owner: "o", repo: "r", pull_number: 2 },
+      prefetchedPull,
+      prefetchedHistory,
+      prefetchedResolved,
+      harness,
+      harnessEnv: {},
+      conventionPaths: [],
+      workdir,
+      verifiedHeadSha: "1122334455667788",
+      model: "claude-opus-4-6",
+      reviewerName: "code",
+      verify: false,
+      hotspots: false,
+      promptLayout: "shared-prefix",
+      prewarmPrefix: false,
+      sharding: { maxFiles: 1, maxDiffChars: 10_000, maxShards: 4 },
+      logger,
+    });
+
+    expect(reviewCalls).toHaveLength(2);
+    // Shared prefix remains byte-identical across both shards.
+    const prefix0 = reviewCalls[0]!.userPrompt.slice(
+      0,
+      reviewCalls[0]!.sharedUserPrefixLength ?? 0,
+    );
+    const prefix1 = reviewCalls[1]!.userPrompt.slice(
+      0,
+      reviewCalls[1]!.sharedUserPrefixLength ?? 0,
+    );
+    expect(prefix0).toBe(prefix1);
+    expect(prefix0).not.toContain("Unique resolved explanation on f2.ts");
+
+    // The shard assigned f2.ts receives its omitted resolved thread in its tail.
+    const f2ShardCall = reviewCalls.find((c) =>
+      c.userPrompt.slice(c.sharedUserPrefixLength ?? 0).includes("- f2.ts"),
+    );
+    expect(f2ShardCall).toBeDefined();
+    expect(
+      f2ShardCall!.userPrompt.slice(f2ShardCall!.sharedUserPrefixLength ?? 0),
+    ).toContain(
+      "Unique resolved explanation on f2.ts that must survive sharding",
+    );
+  });
+
+  it("updates the user-tail reasoning directive on timeout fallback for both unsharded and sharded shared-prefix reviews", async () => {
+    const workdir = makeWorkdir();
+    writeFileSync(join(workdir, "f1.ts"), "export const x1 = 1;\n");
+    writeFileSync(join(workdir, "f2.ts"), "export const x2 = 2;\n");
+
+    const logger = makeLogger();
+    const runCase = async (sharded: boolean) => {
+      const calls: HarnessContext[] = [];
+      const harness: Harness = {
+        name: "pi",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          calls.push(ctx);
+          if (ctx.agentic) {
+            throw new HarnessError("timed out", "timeout");
+          }
+          return JSON.stringify({
+            summary: "No issues found.",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+      await produceLocalReview({
+        diff: {
+          title: sharded ? "sharded timeout" : "unsharded timeout",
+          description: "",
+          baseRef: "main",
+          headSha: "deadbeef12345678",
+          headPaths: new Set(["f1.ts", "f2.ts"]),
+          files: [
+            {
+              path: "f1.ts",
+              patch: "@@ -1,1 +1,2 @@\n+export const x1 = 1;\n",
+            },
+            {
+              path: "f2.ts",
+              patch: "@@ -1,1 +1,2 @@\n+export const x2 = 2;\n",
+            },
+          ],
+        },
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        model: "claude-opus-4-6",
+        reasoning: "high",
+        reviewerName: "code",
+        verify: false,
+        hotspots: false,
+        promptLayout: "shared-prefix",
+        prewarmPrefix: false,
+        sharding: sharded
+          ? { maxFiles: 1, maxDiffChars: 10_000, maxShards: 4 }
+          : false,
+        logger,
+      });
+      return calls;
+    };
+
+    for (const sharded of [false, true]) {
+      const calls = await runCase(sharded);
+      const primary = calls.find((c) => c.phase?.startsWith("primary"));
+      const fallback = calls.find((c) => c.phase?.startsWith("fallback"));
+      expect(primary).toBeDefined();
+      expect(fallback).toBeDefined();
+      expect(primary!.reasoning).toBe("high");
+      expect(fallback!.reasoning).toBe("low");
+      expect(primary!.userPrompt).toContain("Reasoning effort: high.");
+      expect(fallback!.userPrompt).toContain("Reasoning effort: low.");
+      expect(fallback!.userPrompt).not.toContain("Reasoning effort: high.");
+    }
   });
 });

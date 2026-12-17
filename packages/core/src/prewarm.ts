@@ -7,17 +7,21 @@ const DEFAULT_BARRIER_TIMEOUT_MS = 5_000;
 
 /**
  * Deterministic SHA-256 digest of the cache-shared prompt prefix (`agentic`
- * tool-mode flag, `systemPrompt`, and `sharedUserPrefix`). Sessions with the
- * same `(harnessName, targetRoute, sharedPrefixHash)` can reuse a single KV
- * prompt cache write.
+ * tool-mode flag, effective `reasoning`, `systemPrompt`, and
+ * `sharedUserPrefix`). Sessions with the same
+ * `(harnessName, targetRoute, sharedPrefixHash)` can reuse a single KV prompt
+ * cache write.
  */
 export function computeSharedPrefixHash(parts: {
   readonly systemPrompt: string;
   readonly sharedUserPrefix: string;
   readonly agentic: boolean;
+  readonly reasoning?: string;
 }): string {
   return createHash("sha256")
     .update(parts.agentic ? "agentic" : "headless")
+    .update("\0")
+    .update(parts.reasoning?.trim() ?? "")
     .update("\0")
     .update(parts.systemPrompt)
     .update("\0")

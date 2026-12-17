@@ -8999,4 +8999,142 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
     expect(customB).not.toContain("sk-url-token-999");
     expect(customB).not.toContain("b.example.com");
   });
+
+  it("piHarness.prewarm sets maxTokens to 16 for *-responses APIs, forwards reasoning on adaptive Anthropic models, skips budget-based Anthropic thinking, and emits usage trace events", async () => {
+    const workdir = makeTempDir();
+
+    // 1. OpenAI Responses route: maxTokens must be 16 (API minimum) and usage emitted.
+    const responsesCalls: {
+      maxTokens?: number;
+      reasoning?: string;
+    }[] = [];
+    const responsesStreamFn: StreamFn = (model, _context, options) => {
+      responsesCalls.push({
+        maxTokens: options?.maxTokens,
+        reasoning: options?.reasoning,
+      });
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: "." }],
+          "length",
+        );
+        msg.usage = {
+          input: 1200,
+          output: 16,
+          cacheRead: 0,
+          cacheWrite: 1200,
+          totalTokens: 2416,
+          cost: {
+            input: 0.002,
+            output: 0.0001,
+            cacheRead: 0,
+            cacheWrite: 0.003,
+            total: 0.0051,
+          },
+        };
+        stream.push({ type: "done", reason: "length", message: msg });
+      });
+      return stream;
+    };
+
+    const traceEvents: HarnessTraceEvent[] = [];
+    await piHarness({ streamFn: responsesStreamFn }).prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "openai/gpt-5.4",
+      agentic: false,
+      reasoning: "high",
+      workdir,
+      env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+      cacheKey: "loupe/owner/repo/abc123",
+      cacheRetention: "short",
+      trace: (ev) => traceEvents.push(ev),
+      phase: "prewarm:openai/gpt-5.4",
+      logger: makeLogger(),
+    });
+
+    expect(responsesCalls).toHaveLength(1);
+    expect(responsesCalls[0]!.maxTokens).toBe(16);
+    expect(responsesCalls[0]!.reasoning).toBe("high");
+    const usageEvents = traceEvents.filter((e) => e.type === "usage");
+    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents[0]).toMatchObject({
+      type: "usage",
+      inputTokens: 1200,
+      outputTokens: 16,
+      cacheWriteTokens: 1200,
+      costUsd: 0.0051,
+      model: "openai/gpt-5.4",
+      phase: "prewarm:openai/gpt-5.4",
+    });
+
+    // 2. Adaptive Anthropic model: forwards reasoning with maxTokens: 1.
+    const anthropicAdaptiveCalls: {
+      maxTokens?: number;
+      reasoning?: string;
+    }[] = [];
+    const anthropicStreamFn: StreamFn = (model, _context, options) => {
+      anthropicAdaptiveCalls.push({
+        maxTokens: options?.maxTokens,
+        reasoning: options?.reasoning,
+      });
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "done",
+          reason: "length",
+          message: makeAssistantMessage(model, [], "length"),
+        });
+      });
+      return stream;
+    };
+
+    await piHarness({
+      streamFn: anthropicStreamFn,
+      modelOverrides: {
+        "anthropic/claude-opus-4-6": {
+          compat: { forceAdaptiveThinking: true } as never,
+        },
+      },
+    }).prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "anthropic/claude-opus-4-6",
+      agentic: false,
+      reasoning: "high",
+      workdir,
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+
+    expect(anthropicAdaptiveCalls).toHaveLength(1);
+    expect(anthropicAdaptiveCalls[0]!.maxTokens).toBe(1);
+    expect(anthropicAdaptiveCalls[0]!.reasoning).toBe("high");
+
+    // 3. Budget-based Anthropic thinking model: skips warm-up cleanly.
+    const budgetStreamFn = vi.fn<StreamFn>();
+    await piHarness({
+      streamFn: budgetStreamFn,
+      modelOverrides: {
+        "anthropic/claude-sonnet-4-5": {
+          compat: { forceAdaptiveThinking: false } as never,
+        },
+      },
+    }).prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "anthropic/claude-sonnet-4-5",
+      agentic: false,
+      reasoning: "high",
+      workdir,
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+
+    expect(budgetStreamFn).not.toHaveBeenCalled();
+  });
 });

@@ -16,6 +16,7 @@ import {
   createProvider,
   envApiKeyAuth,
   getSupportedThinkingLevels,
+  isCacheWarmingReplayable,
   isRetryableAssistantError,
   normalizeContext,
   type Api,
@@ -1830,6 +1831,32 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         ) {
           secrets.push(resolved.apiKey);
         }
+        const prewarmThinking: ThinkingLevel = ctx.reasoning
+          ? clampThinkingLevel(resolved.model, ctx.reasoning)
+          : "off";
+        const prewarmReasoning =
+          prewarmThinking === "off" ? undefined : prewarmThinking;
+        // Budget-based Anthropic thinking derives `budget_tokens` from
+        // `max_tokens`, so a minimal-output warm-up either changes the cache
+        // key or risks spending a full thinking budget. Skip cleanly instead.
+        if (
+          !isCacheWarmingReplayable(resolved.model, {
+            reasoning: prewarmReasoning,
+          })
+        ) {
+          ctx.logger.debug(
+            "Skipping shared-prefix pre-warm for budget-based Anthropic thinking model",
+            {
+              provider: resolved.model.provider,
+              model: resolved.model.id,
+              reasoning: prewarmReasoning,
+            },
+          );
+          return;
+        }
+        const prewarmMaxTokens = resolved.model.api.endsWith("-responses")
+          ? 16
+          : 1;
         const agentic = Boolean(ctx.agentic);
         const readOnly = ctx.readOnly !== false;
         const tools = createPiTools({
@@ -1889,6 +1916,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             once: true,
           });
         }
+        const startedAt = Date.now();
         try {
           const stream = await Promise.race([
             Promise.resolve(
@@ -1899,7 +1927,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                   ? normalizePromptCacheKey(ctx.cacheKey)
                   : undefined,
                 disableContinuation: true,
-                maxTokens: 1,
+                reasoning: prewarmReasoning,
+                maxTokens: prewarmMaxTokens,
                 maxRetries: 0,
                 signal: prewarmSignal,
               }),
@@ -1941,6 +1970,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 );
               }
               if (event.type === "done") {
+                const usageEvent = buildUsageEvent(
+                  event.message,
+                  Math.max(0, Date.now() - startedAt),
+                );
+                if (usageEvent && ctx.trace) {
+                  ctx.trace({
+                    ...usageEvent,
+                    model:
+                      ctx.model?.trim() ||
+                      `${resolved.model.provider}/${resolved.model.id}`,
+                    phase: ctx.phase ?? "prewarm",
+                  });
+                }
                 break;
               }
             }

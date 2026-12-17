@@ -547,6 +547,12 @@ export type UserPromptInput = {
   /** Prior resolved Loupe threads (with human replies) on this PR. */
   readonly priorDiscussions?: string;
   /**
+   * Additional shard-scoped prior resolved threads omitted from the PR-wide
+   * `priorDiscussions` cap under `promptLayout: "shared-prefix"`, appended in
+   * the tail so the shared prefix remains byte-identical across shards.
+   */
+  readonly priorDiscussionsSupplement?: string;
+  /**
    * Present when automatic file sharding splits a large PR into focused passes.
    * Keeps the shared PR metadata and file tree at the start of the user prompt
    * for prefix-cache reuse across shards while inlining only this shard's diff.
@@ -864,6 +870,15 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         ? `Large PR (${focusCount} files in scope): triage by risk first: inspect runtime logic, data/schema migrations, concurrency/state transitions, security/auth, and config/topology before boilerplate or tests, and finish well within your turn budget.`
         : "";
 
+    const priorDiscussionsSupplementNote =
+      input.priorDiscussionsSupplement?.trim()
+        ? fenceUntrusted(
+            "Additional prior resolved review threads for this shard's files (omitted from the PR-wide cap above; do NOT re-raise a finding a human already explained and resolved unless a newer commit re-introduced or broke it):",
+            input.priorDiscussionsSupplement.trim(),
+            sharedFenceOpts,
+          )
+        : "";
+
     const tail = [
       reviewerInstructionsBlock,
       focusNote
@@ -872,6 +887,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       otherShardExportsNote
         ? neutralizeFenceTags(otherShardExportsNote, REVIEWER_INSTRUCTIONS_TAG)
         : "",
+      priorDiscussionsSupplementNote,
       deltaNote,
       tailDiffSection,
       largePrNote,

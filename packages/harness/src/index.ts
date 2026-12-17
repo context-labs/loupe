@@ -288,6 +288,8 @@ export type HarnessPrewarmContext = {
   readonly model?: string;
   readonly agentic?: boolean;
   readonly readOnly?: boolean;
+  /** Reasoning effort matched against the detector leg so thinking settings align. */
+  readonly reasoning?: ReasoningEffort;
   readonly workdir: string;
   readonly env: Record<string, string>;
   readonly whipConfig?: WhipConfig;
@@ -296,6 +298,10 @@ export type HarnessPrewarmContext = {
   /** Short timeout in ms (defaults to {@link DEFAULT_PREWARM_TIMEOUT_MS}). */
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  /** Optional trace sink so warm-up token usage and cost roll into review totals. */
+  readonly trace?: (event: HarnessTraceEvent) => void;
+  /** Phase label attached to emitted warm-up trace events (defaults to `"prewarm"`). */
+  readonly phase?: string;
   readonly logger: Logger;
 };
 
