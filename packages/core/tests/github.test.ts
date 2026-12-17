@@ -7708,6 +7708,7 @@ describe("viewerCanResolve=false clearance replies", () => {
       },
     );
 
+    let resolvedMeta: readonly string[] | undefined;
     await postReview(api as never, ref, output, [], [], logger, {
       reviewerName: "code",
       headSha: shaNew,
@@ -7715,6 +7716,9 @@ describe("viewerCanResolve=false clearance replies", () => {
       fileCount: 1,
       headPaths: new Set(["src/a.ts"]),
       touchedLinesByPath: new Map([["src/a.ts", new Set([1])]]),
+      onPublishMeta: (meta) => {
+        resolvedMeta = meta.clearedThreadIds;
+      },
     });
     expect(events).toEqual([
       "reply:901",
@@ -7722,6 +7726,9 @@ describe("viewerCanResolve=false clearance replies", () => {
       "reply:903",
       "resolve:t-reopened-stranded",
     ]);
+    // Successfully resolved threads must NOT be recorded in clearedThreadIds
+    // (otherwise a maintainer reopening them before dismissal could be bypassed).
+    expect(resolvedMeta).toBeUndefined();
 
     // 2. Failure check: if supersede reply throws, resolveReviewThread must NOT run (verified, outdated, and stranded).
     api = octokit({
@@ -7840,7 +7847,7 @@ describe("viewerCanResolve=false clearance replies", () => {
       "resolve:t-cleanup-reopened-ok",
     ]);
     expect(cleanupRes.sweptCount).toBe(1);
-    expect(cleanupRes.clearedThreadIds).toEqual(["t-cleanup-reopened-ok"]);
+    expect(cleanupRes.clearedThreadIds).toEqual([]);
   });
 
   it("does not post dismissal-superseded on already-latched unresolvable verified threads", async () => {

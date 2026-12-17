@@ -3297,7 +3297,6 @@ async function cleanupPriorComments(
       }
       if (supersede.posted) {
         postedSupersede = true;
-        clearedThreadIds.push(snap.threadId);
       }
       try {
         await octokit.graphql(RESOLVE_THREAD_MUTATION, {
@@ -3324,6 +3323,9 @@ async function cleanupPriorComments(
       }
     }
     if (!resolved && forbiddenThisThread) {
+      if (postedSupersede) {
+        clearedThreadIds.push(snap.threadId);
+      }
       if (strandedCleared) {
         if (
           !postedSupersede &&
@@ -8242,21 +8244,10 @@ export async function postReview(
         },
       );
     };
-    const postReopenSupersede = async (
+    const postReopenSupersede = (
       t: PriorThreadSnapshot,
-    ): Promise<{ readonly ok: boolean; readonly posted: boolean }> => {
-      const res = await postReopenSupersedeReply(
-        octokit,
-        ref,
-        t,
-        logger,
-        opts.headSha,
-      );
-      if (res.posted) {
-        clearedThreadIds.push(t.threadId);
-      }
-      return res;
-    };
+    ): Promise<{ readonly ok: boolean; readonly posted: boolean }> =>
+      postReopenSupersedeReply(octokit, ref, t, logger, opts.headSha);
 
     let activeRequestChangesPromise: Promise<boolean> | undefined;
     const checkActiveRequestChanges = (): Promise<boolean> =>
@@ -8297,7 +8288,6 @@ export async function postReview(
               verified.prior.rootCommentId,
               `✅ Verified fixed in \`${shortSha}\`.`,
             );
-            clearedThreadIds.push(verified.prior.threadId);
             repliedVerified = true;
           } catch (err) {
             logger.warn(
@@ -8342,35 +8332,35 @@ export async function postReview(
         } else {
           warnCannotResolveOnce(verified.prior.threadId);
         }
-        if (
-          !resolved &&
-          forbiddenThisThread &&
-          !repliedVerified &&
-          !postedSupersede &&
-          !verified.prior.viewerCanResolve &&
-          verified.prior.lastSelfReplyBotClearance &&
-          isBlockingPriorThread(verified.prior) &&
-          verified.prior.rootCommentId !== undefined &&
-          typeof octokit.pulls?.createReplyForReviewComment === "function" &&
-          (await checkActiveRequestChanges())
-        ) {
-          try {
-            await replyToReviewComment(
-              octokit,
-              ref,
-              verified.prior.rootCommentId,
-              `✅ Verified fixed in \`${shortSha}\`.`,
-            );
+        if (!resolved && forbiddenThisThread) {
+          if (repliedVerified || postedSupersede) {
             clearedThreadIds.push(verified.prior.threadId);
-          } catch (err) {
-            logger.warn(
-              "Could not refresh verified-fixed reply on unresolvable thread",
-              {
-                thread: verified.prior.threadId,
-                comment: verified.prior.rootCommentId,
-                error: err instanceof Error ? err.message : String(err),
-              },
-            );
+          } else if (
+            !verified.prior.viewerCanResolve &&
+            verified.prior.lastSelfReplyBotClearance &&
+            isBlockingPriorThread(verified.prior) &&
+            verified.prior.rootCommentId !== undefined &&
+            typeof octokit.pulls?.createReplyForReviewComment === "function" &&
+            (await checkActiveRequestChanges())
+          ) {
+            try {
+              await replyToReviewComment(
+                octokit,
+                ref,
+                verified.prior.rootCommentId,
+                `✅ Verified fixed in \`${shortSha}\`.`,
+              );
+              clearedThreadIds.push(verified.prior.threadId);
+            } catch (err) {
+              logger.warn(
+                "Could not refresh verified-fixed reply on unresolvable thread",
+                {
+                  thread: verified.prior.threadId,
+                  comment: verified.prior.rootCommentId,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+            }
           }
         }
       } else if (outdatedIds.has(priorThread.threadId)) {
@@ -8424,9 +8414,10 @@ export async function postReview(
           }
         }
         if (!resolved && forbiddenThisThread) {
-          if (
-            !postedSupersede &&
-            (await postStrandedClearedReply(
+          if (postedSupersede) {
+            clearedThreadIds.push(priorThread.threadId);
+          } else if (
+            await postStrandedClearedReply(
               octokit,
               ref,
               priorThread,
@@ -8434,7 +8425,7 @@ export async function postReview(
               undefined,
               opts.headSha,
               checkActiveRequestChanges,
-            ))
+            )
           ) {
             clearedThreadIds.push(priorThread.threadId);
           }
