@@ -36,6 +36,7 @@ export {
   DEFAULT_PI_MAX_TURN_THINKING_CHARS,
   DEFAULT_PI_MAX_TURN_THINKING_MS,
   PI_CREDENTIAL_KEYS,
+  applySharedPrefixCacheControl,
   clearPiPromptCacheKeyMemo,
   compactPiContext,
   compactPiContextWithWatermark,
@@ -273,9 +274,68 @@ export type ReasoningEffort = "low" | "medium" | "high";
 /** Prompt-cache retention tier forwarded to providers that support it. */
 export type PromptCacheRetention = "none" | "short" | "long";
 
+/** Default timeout (ms) for an optional shared-prefix cache pre-warm call. */
+export const DEFAULT_PREWARM_TIMEOUT_MS = 15_000;
+
+/**
+ * Context passed to {@link Harness.prewarm} to warm a shared prompt prefix in
+ * provider KV cache before concurrent reviewers or shards fan out.
+ */
+export type HarnessPrewarmContext = {
+  readonly systemPrompt: string;
+  /** Exact PR-shared prefix of the initial user prompt to cache-warm. */
+  readonly sharedUserPrefix: string;
+  readonly model?: string;
+  readonly agentic?: boolean;
+  readonly readOnly?: boolean;
+  /** Reasoning effort matched against the detector leg so thinking settings align. */
+  readonly reasoning?: ReasoningEffort;
+  readonly workdir: string;
+  readonly env: Record<string, string>;
+  readonly whipConfig?: WhipConfig;
+  readonly cacheKey?: string;
+  readonly cacheRetention?: PromptCacheRetention;
+  /** Short timeout in ms (defaults to {@link DEFAULT_PREWARM_TIMEOUT_MS}). */
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  /** Optional trace sink so warm-up token usage and cost roll into review totals. */
+  readonly trace?: (event: HarnessTraceEvent) => void;
+  /** Phase label attached to emitted warm-up trace events (defaults to `"prewarm"`). */
+  readonly phase?: string;
+  readonly logger: Logger;
+};
+
+/** Result returned by {@link Harness.prewarm} when a warm-up is skipped. */
+export type HarnessPrewarmResult = {
+  readonly skipped?: boolean;
+  readonly reason?: string;
+};
+
+/** Context passed to {@link Harness.resolveCacheTarget} to identify the routed provider, endpoint, and model. */
+export type HarnessCacheTargetContext = {
+  readonly model?: string;
+  readonly env?: Record<string, string>;
+  readonly whipConfig?: WhipConfig;
+};
+
 export type HarnessContext = {
   readonly systemPrompt: string;
   readonly userPrompt: string;
+  /**
+   * Character length of the PR-shared prefix at the start of `userPrompt`
+   * under `promptLayout: "shared-prefix"`. Harnesses that support explicit
+   * prefix cache breakpoints (for example `pi` on Anthropic or
+   * `cacheControlFormat: "anthropic"` endpoints) split the initial user message
+   * at this offset so sibling reviewers and shards hit the cached prefix.
+   */
+  readonly sharedUserPrefixLength?: number;
+  /**
+   * True when `cacheKey` is intentionally shared across concurrent sibling
+   * sessions (reviewers or shards). Harnesses that attach stateful thread
+   * continuations to `sessionId` disable thread continuation while keeping
+   * prompt-cache routing keys and cache breakpoints active.
+   */
+  readonly sharedCacheKey?: boolean;
   /** Model id, harness-specific (e.g. "moonshotai/kimi-k3.1-pro", "claude-opus-4-8"). */
   readonly model?: string;
   /** Optional fallback model specs tried in order when the primary model fails. */
@@ -386,6 +446,18 @@ export type Harness = {
   /** Is the harness installed and runnable? */
   available(): Promise<boolean>;
   review(ctx: HarnessContext): Promise<string>;
+  /**
+   * Optional minimal warm-up call for a shared `[tools, systemPrompt, sharedUserPrefix]`
+   * prefix before launching concurrent fan-out legs. Callers must treat errors
+   * as strictly non-fatal.
+   */
+  prewarm?(ctx: HarnessPrewarmContext): Promise<HarnessPrewarmResult | void>;
+  /**
+   * Optional pure route-identity resolver returning a stable key for the
+   * resolved `(provider, endpoint, model)` target so shared-prefix cache keys
+   * and pre-warm groups never conflate direct and gateway routes.
+   */
+  resolveCacheTarget?(ctx: HarnessCacheTargetContext): string;
 };
 
 /**

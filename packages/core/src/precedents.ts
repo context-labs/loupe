@@ -155,6 +155,79 @@ function truncateCleanly(text: string, budget: number): string {
   return `${base.trimEnd()}${TRUNCATION_SUFFIX}`;
 }
 
+function renderMatchedPrecedents(
+  matched: readonly PrecedentSection[],
+  maxChars: number,
+): {
+  readonly text: string;
+  readonly includedIndices: ReadonlySet<number>;
+  readonly truncated: boolean;
+} {
+  if (maxChars <= 0 || matched.length === 0) {
+    return {
+      text: "",
+      includedIndices: new Set<number>(),
+      truncated: matched.length > 0,
+    };
+  }
+
+  const rendered = matched.map(
+    (section) => `## ${section.scope}\n${section.body}`,
+  );
+  const parts: string[] = [];
+  const includedIndices = new Set<number>();
+  let used = 0;
+
+  for (let i = 0; i < rendered.length; i++) {
+    const block = rendered[i] ?? "";
+    const sep = parts.length > 0 ? "\n\n" : "";
+    if (used + sep.length + block.length <= maxChars) {
+      parts.push(block);
+      includedIndices.add(i);
+      used += sep.length + block.length;
+      continue;
+    }
+
+    const remaining = maxChars - used - sep.length;
+    if (parts.length === 0) {
+      return {
+        text: truncateCleanly(block, maxChars),
+        includedIndices,
+        truncated: true,
+      };
+    }
+    if (remaining > TRUNCATION_SUFFIX.length + 20) {
+      const partial = truncateCleanly(block, remaining);
+      if (partial.includes("\n")) {
+        parts.push(partial);
+      }
+    } else if (used + TRUNCATION_SUFFIX.length <= maxChars) {
+      return {
+        text: `${parts.join("\n\n")}${TRUNCATION_SUFFIX}`,
+        includedIndices,
+        truncated: true,
+      };
+    } else {
+      return {
+        text: truncateCleanly(parts.join("\n\n"), maxChars),
+        includedIndices,
+        truncated: true,
+      };
+    }
+    return {
+      text: parts.join("\n\n"),
+      includedIndices,
+      truncated: true,
+    };
+  }
+
+  return {
+    text: parts.join("\n\n"),
+    includedIndices,
+    truncated: false,
+  };
+}
+
 /**
  * Filter a precedents Markdown document to only `global`/`*` sections plus
  * sections whose globs match at least one path in `changedPaths`, bounded
@@ -169,40 +242,53 @@ export function selectPrecedents(
   const matched = parsePrecedents(markdown).filter((section) =>
     sectionMatchesPaths(section, changedPaths),
   );
-  if (matched.length === 0) return "";
+  return renderMatchedPrecedents(matched, maxChars).text;
+}
 
-  const rendered = matched.map(
-    (section) => `## ${section.scope}\n${section.body}`,
+/**
+ * Render only the `targetPaths`-matching precedent sections that were omitted
+ * (or truncated) when rendering the PR-wide `sharedPaths` selection under
+ * `maxChars`. Returns `""` when every target section already fit in full.
+ */
+export function selectPrecedentsSupplement(
+  markdown: string,
+  sharedPaths: readonly string[],
+  targetPaths: readonly string[],
+  maxChars = DEFAULT_PRECEDENTS_MAX_CHARS,
+): string {
+  if (maxChars <= 0 || !markdown.trim() || targetPaths.length === 0) return "";
+  const allSections = parsePrecedents(markdown);
+  const sharedMatched = allSections.filter((section) =>
+    sectionMatchesPaths(section, sharedPaths),
   );
-  const parts: string[] = [];
-  let used = 0;
+  const sharedResult = renderMatchedPrecedents(sharedMatched, maxChars);
+  if (!sharedResult.truncated) return "";
 
-  for (const block of rendered) {
-    const sep = parts.length > 0 ? "\n\n" : "";
-    if (used + sep.length + block.length <= maxChars) {
-      parts.push(block);
-      used += sep.length + block.length;
-      continue;
-    }
-
-    const remaining = maxChars - used - sep.length;
-    if (parts.length === 0) {
-      return truncateCleanly(block, maxChars);
-    }
-    if (remaining > TRUNCATION_SUFFIX.length + 20) {
-      const partial = truncateCleanly(block, remaining);
-      if (partial.includes("\n")) {
-        parts.push(partial);
-      }
-    } else if (used + TRUNCATION_SUFFIX.length <= maxChars) {
-      return `${parts.join("\n\n")}${TRUNCATION_SUFFIX}`;
-    } else {
-      return truncateCleanly(parts.join("\n\n"), maxChars);
-    }
-    break;
+  const fullyIncluded = new Set<PrecedentSection>();
+  for (const idx of sharedResult.includedIndices) {
+    const sec = sharedMatched[idx];
+    if (sec) fullyIncluded.add(sec);
   }
+  const omittedTarget = allSections.filter(
+    (section) =>
+      !fullyIncluded.has(section) && sectionMatchesPaths(section, targetPaths),
+  );
+  return renderMatchedPrecedents(omittedTarget, maxChars).text;
+}
 
-  return parts.join("\n\n");
+/**
+ * Safely read a precedents Markdown file within `workdir`. Returns `""` when
+ * the file is missing, unreadable, or outside `workdir`.
+ */
+export function readPrecedentsFile(workdir: string, filePath: string): string {
+  if (!filePath.trim()) return "";
+  try {
+    const abs = resolveWithin(workdir, filePath);
+    if (!existsSync(abs) || !statSync(abs).isFile()) return "";
+    return readFileSync(abs, "utf8");
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -216,12 +302,7 @@ export function loadPrecedentsFile(
   changedPaths: readonly string[],
   maxChars = DEFAULT_PRECEDENTS_MAX_CHARS,
 ): string {
-  try {
-    const abs = resolveWithin(workdir, filePath);
-    if (!existsSync(abs) || !statSync(abs).isFile()) return "";
-    const markdown = readFileSync(abs, "utf8");
-    return selectPrecedents(markdown, changedPaths, maxChars);
-  } catch {
-    return "";
-  }
+  const markdown = readPrecedentsFile(workdir, filePath);
+  if (!markdown) return "";
+  return selectPrecedents(markdown, changedPaths, maxChars);
 }

@@ -5391,4 +5391,134 @@ describe("static scope pre-filtering and summary upsert coalescing", () => {
     await runPromise;
     expect(summaryCalls).toHaveLength(2);
   });
+
+  it("wires a shared PrefixPrewarmCoordinator across concurrent shared-prefix reviewers and releases on early failure", async () => {
+    reset();
+    mockPullTitle = "feat: shared prefix coordination";
+    const cfgPath = writeConfig([
+      { name: "code" },
+      { name: "side-effects" },
+      { name: "docs", promptLayout: "legacy" },
+    ]);
+
+    const seenInputs: RunInput[] = [];
+    const origImpl = mockProduce.getMockImplementation();
+    mockProduce.mockImplementation(async (input: RunInput) => {
+      seenInputs.push(input);
+      if (input.reviewerName === "side-effects") {
+        throw new Error("simulated early harness error");
+      }
+      if (
+        input.reviewerName === "code" &&
+        input.runCache?.prewarmCoordinator &&
+        input.prewarmParticipantId
+      ) {
+        await input.runCache.prewarmCoordinator.register(
+          input.prewarmParticipantId,
+          [],
+        );
+      }
+      return origImpl!(input);
+    });
+
+    try {
+      const outcomes = await runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          promptLayout: "shared-prefix",
+        },
+        logger as any,
+      );
+
+      expect(outcomes.find((o) => o.name === "code")?.ok).toBe(true);
+      expect(outcomes.find((o) => o.name === "side-effects")?.ok).toBe(false);
+      expect(outcomes.find((o) => o.name === "docs")?.ok).toBe(true);
+
+      const codeInput = seenInputs.find((i) => i.reviewerName === "code");
+      const sideInput = seenInputs.find(
+        (i) => i.reviewerName === "side-effects",
+      );
+      const docsInput = seenInputs.find((i) => i.reviewerName === "docs");
+
+      expect(codeInput?.promptLayout).toBe("shared-prefix");
+      expect(sideInput?.promptLayout).toBe("shared-prefix");
+      expect(docsInput?.promptLayout).toBe("legacy");
+
+      expect(codeInput?.prewarmParticipantId).toBeDefined();
+      expect(sideInput?.prewarmParticipantId).toBeDefined();
+      expect(codeInput?.prewarmParticipantId).not.toBe(
+        sideInput?.prewarmParticipantId,
+      );
+      expect(docsInput?.prewarmParticipantId).toBeUndefined();
+      expect(codeInput?.runCache?.prewarmCoordinator).toBeDefined();
+      expect(codeInput?.runCache?.prewarmCoordinator).toBe(
+        sideInput?.runCache?.prewarmCoordinator,
+      );
+    } finally {
+      if (origImpl) mockProduce.mockImplementation(origImpl);
+    }
+  });
+
+  it("coordinates shared-prefix pre-warming when reviewers inherit cacheRetention none but ensemble legs enable caching", async () => {
+    reset();
+    mockPullTitle = "feat: ensemble per-leg cache retention";
+    const cfgPath = writeConfig([
+      {
+        name: "code",
+        cacheRetention: "none",
+        ensemble: [
+          { model: "anthropic/claude-opus-4-6", cacheRetention: "short" },
+          { model: "openai/gpt-5.4" },
+        ],
+      },
+      {
+        name: "side-effects",
+        cacheRetention: "none",
+        ensemble: [
+          { model: "anthropic/claude-opus-4-6", cacheRetention: "short" },
+          { model: "openai/gpt-5.4" },
+        ],
+      },
+    ]);
+
+    const seenInputs: RunInput[] = [];
+    const origImpl = mockProduce.getMockImplementation();
+    mockProduce.mockImplementation(async (input: RunInput) => {
+      seenInputs.push(input);
+      if (
+        input.runCache?.prewarmCoordinator &&
+        input.prewarmParticipantId !== undefined
+      ) {
+        await input.runCache.prewarmCoordinator.register(
+          input.prewarmParticipantId,
+          [],
+        );
+      }
+      return origImpl!(input);
+    });
+
+    try {
+      const outcomes = await runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          promptLayout: "shared-prefix",
+        },
+        logger as any,
+      );
+
+      expect(outcomes.every((o) => o.ok)).toBe(true);
+      const codeInput = seenInputs.find((i) => i.reviewerName === "code");
+      const sideInput = seenInputs.find(
+        (i) => i.reviewerName === "side-effects",
+      );
+      expect(codeInput?.prewarmParticipantId).toBeDefined();
+      expect(sideInput?.prewarmParticipantId).toBeDefined();
+      expect(codeInput?.runCache?.prewarmCoordinator).toBeDefined();
+      expect(codeInput?.runCache?.prewarmCoordinator).toBe(
+        sideInput?.runCache?.prewarmCoordinator,
+      );
+    } finally {
+      if (origImpl) mockProduce.mockImplementation(origImpl);
+    }
+  });
 });
