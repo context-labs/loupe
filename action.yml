@@ -107,6 +107,14 @@ inputs:
     description: "Prompt cache retention policy for harnesses that support it (none, short, or long). Overrides top-level, per-reviewer, and per-leg .loupe.json settings; always forced to none when prompt-cache is false."
     required: false
     default: ""
+  prompt-layout:
+    description: "Prompt layout strategy: legacy (default) or shared-prefix (places PR-shared context ahead of reviewer/shard instructions and shares cache keys across concurrent reviewers and shards). Overrides per-reviewer and top-level .loupe.json."
+    required: false
+    default: ""
+  prewarm-prefix:
+    description: "Send one non-fatal warm-up request before parallel fan-out when 2+ sessions share a prompt prefix (true/false). Defaults to true when prompt-layout is shared-prefix and false otherwise. Overrides per-reviewer and top-level .loupe.json."
+    required: false
+    default: ""
   prior-comments:
     description: "What to do with loupe's prior inline comments on a re-review: resolve (default), delete, or keep. Overrides per-reviewer and top-level .loupe.json."
     required: false
@@ -183,4 +191,6 @@ runs:
         LOUPE_STREAMING_PUBLICATION: ${{ inputs.streaming-publication }}
         LOUPE_PROMPT_CACHE: ${{ inputs.prompt-cache || env.LOUPE_PROMPT_CACHE }}
         LOUPE_CACHE_RETENTION: ${{ inputs.cache-retention || env.LOUPE_CACHE_RETENTION }}
+        LOUPE_PROMPT_LAYOUT: ${{ inputs.prompt-layout || env.LOUPE_PROMPT_LAYOUT }}
+        LOUPE_PREWARM_PREFIX: ${{ inputs.prewarm-prefix || env.LOUPE_PREWARM_PREFIX }}
       run: bun run packages/action/src/main.ts

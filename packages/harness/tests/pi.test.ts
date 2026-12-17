@@ -32,6 +32,7 @@ import {
   DEFAULT_PI_MAX_TURN_THINKING_CHARS,
   DEFAULT_PI_MAX_TURN_THINKING_MS,
   PI_CREDENTIAL_KEYS,
+  applySharedPrefixCacheControl,
   claudeHarness,
   clearGitNeutralizerCache,
   codexHarness,
@@ -8606,5 +8607,283 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
 
       expect(activeThinkingTimers.size).toBe(0);
     });
+  });
+});
+
+describe("shared-prefix cache_control and piHarness.prewarm", () => {
+  const anthropicModel: Model<"anthropic-messages"> = {
+    id: "claude-opus-4-6",
+    name: "Claude Opus 4.6",
+    api: "anthropic-messages",
+    provider: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 16_384,
+  };
+
+  const openaiAnthropicCompatModel: Model<"openai-completions"> = {
+    id: "anthropic/claude-opus-4-6",
+    name: "Claude Opus 4.6 via proxy",
+    api: "openai-completions",
+    provider: "openrouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 16_384,
+    compat: { cacheControlFormat: "anthropic" },
+  };
+
+  it("splits first user message at sharedPrefixLength and caps Anthropic cache_control markers at 4", () => {
+    const shared = "SHARED PR CONTEXT";
+    const tail =
+      "\n\n<reviewer-instructions>Check bugs</reviewer-instructions>";
+
+    // Standard Anthropic payload: tools (1) + system (1) + user (1) = 3 markers.
+    // Splitting at shared.length adds 1 marker on prefix and keeps tail marker -> 4 total.
+    const standardPayload = {
+      tools: [{ name: "read_file", cache_control: { type: "ephemeral" } }],
+      system: [
+        { type: "text", text: "sys", cache_control: { type: "ephemeral" } },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${shared}${tail}`,
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+      ],
+    };
+
+    const mutated = applySharedPrefixCacheControl(
+      standardPayload,
+      anthropicModel,
+      shared.length,
+      "short",
+    ) as typeof standardPayload;
+    expect(mutated).toBeDefined();
+    expect(mutated.messages[0]!.content).toEqual([
+      { type: "text", text: shared, cache_control: { type: "ephemeral" } },
+      { type: "text", text: tail, cache_control: { type: "ephemeral" } },
+    ]);
+
+    // OAuth-style payload already at 4 markers: tools (1) + system (2) + user (1) = 4.
+    // Moves the single user breakpoint onto the shared prefix block so total stays 4.
+    const oauthPayload = {
+      tools: [{ name: "read_file", cache_control: { type: "ephemeral" } }],
+      system: [
+        { type: "text", text: "oauth", cache_control: { type: "ephemeral" } },
+        { type: "text", text: "sys", cache_control: { type: "ephemeral" } },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${shared}${tail}`,
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+      ],
+    };
+    const mutatedOauth = applySharedPrefixCacheControl(
+      oauthPayload,
+      anthropicModel,
+      shared.length,
+      "short",
+    ) as typeof oauthPayload;
+    expect(mutatedOauth.messages[0]!.content).toEqual([
+      { type: "text", text: shared, cache_control: { type: "ephemeral" } },
+      { type: "text", text: tail },
+    ]);
+
+    // Multi-turn OAuth payload where a later message holds the 4th marker:
+    // leaves payload untouched rather than exceeding Anthropic's 4-block limit.
+    const multiTurnOauthPayload = {
+      tools: [{ name: "read_file", cache_control: { type: "ephemeral" } }],
+      system: [
+        { type: "text", text: "oauth", cache_control: { type: "ephemeral" } },
+        { type: "text", text: "sys", cache_control: { type: "ephemeral" } },
+      ],
+      messages: [
+        { role: "user", content: [{ type: "text", text: `${shared}${tail}` }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "tool output",
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+      ],
+    };
+    expect(
+      applySharedPrefixCacheControl(
+        multiTurnOauthPayload,
+        anthropicModel,
+        shared.length,
+        "short",
+      ),
+    ).toBeUndefined();
+
+    // OpenAI-compatible proxy with Anthropic cacheControlFormat: string user content splits cleanly.
+    const proxyPayload = {
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: `${shared}${tail}` },
+      ],
+    };
+    const mutatedProxy = applySharedPrefixCacheControl(
+      proxyPayload,
+      openaiAnthropicCompatModel,
+      shared.length,
+      "short",
+    ) as { messages: Array<{ role: string; content: unknown }> };
+    expect(mutatedProxy.messages[1]!.content).toEqual([
+      { type: "text", text: shared, cache_control: { type: "ephemeral" } },
+      { type: "text", text: tail },
+    ]);
+
+    // cacheRetention "none" disables mutation.
+    expect(
+      applySharedPrefixCacheControl(
+        standardPayload,
+        anthropicModel,
+        shared.length,
+        "none",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("piHarness.prewarm sends a minimal 1-token warm-up with matching tools/system/shared prefix and honors timeout", async () => {
+    const workdir = makeTempDir();
+    const seen: Array<{
+      context: TranscriptContext;
+      options: SimpleStreamOptions | undefined;
+    }> = [];
+
+    const streamFn: StreamFn = (model, context, options) => {
+      seen.push({ context, options });
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "done",
+          reason: "length",
+          message: makeAssistantMessage(
+            model,
+            [{ type: "text", text: "{" }],
+            "length",
+          ),
+        });
+      });
+      return stream;
+    };
+
+    const harness = piHarness({ streamFn });
+    await harness.prewarm?.({
+      systemPrompt: "GLOBAL SYSTEM PROMPT",
+      sharedUserPrefix: "SHARED PR DIFF PREFIX",
+      model: "claude-opus-4-6",
+      agentic: true,
+      readOnly: true,
+      workdir,
+      env: { ANTHROPIC_API_KEY: "test-key" },
+      cacheKey: "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+
+    expect(seen).toHaveLength(1);
+    const call = seen[0]!;
+    expect(call.options?.maxTokens).toBe(1);
+    expect(call.options?.maxRetries).toBe(0);
+    expect(call.options?.disableContinuation).toBe(true);
+    expect(call.options?.sessionId).toBe(
+      "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+    );
+    expect(declaredTools(call.context)).toContain("read_file");
+    const userMsg = call.context.messages.find((m) => m.role === "user");
+    expect(userMsg?.content).toBe("SHARED PR DIFF PREFIX");
+
+    // Skips when cacheRetention is "none".
+    await harness.prewarm?.({
+      systemPrompt: "GLOBAL SYSTEM PROMPT",
+      sharedUserPrefix: "SHARED PR DIFF PREFIX",
+      model: "claude-opus-4-6",
+      agentic: false,
+      workdir,
+      env: { ANTHROPIC_API_KEY: "test-key" },
+      cacheRetention: "none",
+      logger: makeLogger(),
+    });
+    expect(seen).toHaveLength(1);
+
+    // Honors short timeout even on a stalled stream.
+    const hangingStreamFn: StreamFn = () => createAssistantMessageEventStream();
+    await expect(
+      piHarness({ streamFn: hangingStreamFn }).prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "claude-opus-4-6",
+        agentic: false,
+        workdir,
+        env: { ANTHROPIC_API_KEY: "test-key" },
+        cacheRetention: "short",
+        timeoutMs: 30,
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow(/timed out/i);
+  });
+
+  it("piHarness.review passes disableContinuation: true when sharedCacheKey is true", async () => {
+    const workdir = makeTempDir();
+    let capturedOptions: SimpleStreamOptions | undefined;
+    const streamFn: StreamFn = (model, _context, options) => {
+      capturedOptions = options;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "done",
+          reason: "stop",
+          message: makeAssistantMessage(
+            model,
+            [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+            "stop",
+          ),
+        });
+      });
+      return stream;
+    };
+
+    await piHarness({ streamFn }).review(
+      makeHarnessContext(workdir, {
+        agentic: false,
+        model: "claude-opus-4-6",
+        env: { ANTHROPIC_API_KEY: "test-key" },
+        cacheKey: "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+        sharedCacheKey: true,
+        sharedUserPrefixLength: 10,
+      }),
+    );
+
+    expect(capturedOptions?.disableContinuation).toBe(true);
+    expect(capturedOptions?.sessionId).toBe(
+      "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+    );
+    expect(typeof capturedOptions?.onPayload).toBe("function");
   });
 });

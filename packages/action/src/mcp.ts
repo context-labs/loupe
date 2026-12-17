@@ -1273,6 +1273,10 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   input.cacheRetention ??
                   reviewerProfile?.cacheRetention ??
                   settings.cacheRetention,
+                promptLayout:
+                  reviewerProfile?.promptLayout ?? settings.promptLayout,
+                prewarmPrefix:
+                  reviewerProfile?.prewarmPrefix ?? settings.prewarmPrefix,
                 signal,
                 runCache,
                 logger,

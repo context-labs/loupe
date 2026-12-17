@@ -16,6 +16,7 @@ import {
   type ProducedReview,
   type Profile,
   type PromptCacheRetention,
+  type PromptLayout,
   type PullContext,
   type PullHistory,
   type ReasoningEffort,
@@ -96,6 +97,9 @@ export type RunInput = {
   readonly cacheRetention?: PromptCacheRetention;
   /** Explicit invocation-level cacheRetention override (wins over per-leg config). */
   readonly cacheRetentionOverride?: PromptCacheRetention;
+  readonly promptLayout?: PromptLayout;
+  readonly prewarmPrefix?: boolean;
+  readonly prewarmParticipantId?: string;
   readonly deferSummary?: boolean;
   /** Never dismiss stale `CHANGES_REQUESTED` reviews (reviewer-filtered or partial runs). */
   readonly skipStaleReviewDismissal?: boolean;
@@ -306,6 +310,9 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     procedure: input.procedure,
     promptCache: input.promptCache,
     cacheRetention: input.cacheRetention,
+    promptLayout: input.promptLayout,
+    prewarmPrefix: input.prewarmPrefix,
+    prewarmParticipantId: input.prewarmParticipantId,
     deferSummary: input.deferSummary,
     ...(input.skipStaleReviewDismissal
       ? { skipStaleReviewDismissal: true }

@@ -28,6 +28,7 @@ import {
   loadCliSettings,
   parseCliEnsemble,
   parsePr,
+  parsePromptLayout,
   readPackageVersion,
   resolveCliReviewerOptions,
   resolveEvalConfigPath,
@@ -1253,5 +1254,154 @@ describe("cliStaleDismissalPlan", () => {
         scopeFiltered: true,
       }).filtered,
     ).toBe(true);
+  });
+});
+
+describe("promptLayout and prewarmPrefix CLI wiring", () => {
+  it("parsePromptLayout accepts legacy and shared-prefix and rejects invalid values", () => {
+    expect(parsePromptLayout(undefined)).toBeUndefined();
+    expect(parsePromptLayout("legacy")).toBe("legacy");
+    expect(parsePromptLayout("shared-prefix")).toBe("shared-prefix");
+    expect(() => parsePromptLayout("invalid")).toThrow(
+      /Invalid --prompt-layout/,
+    );
+  });
+
+  it("resolveCliReviewerOptions applies CLI -> reviewer -> base precedence for promptLayout and prewarmPrefix", () => {
+    const reviewer: Reviewer = {
+      name: "code",
+      promptLayout: "shared-prefix",
+      prewarmPrefix: false,
+    };
+    const settings: LoupeSettings = {
+      promptLayout: "legacy",
+      prewarmPrefix: true,
+    };
+    const base = {
+      harnessName: "pi",
+      model: "claude-opus-4-6",
+      profile: "chill" as const,
+      promptLayout: "legacy" as const,
+      prewarmPrefix: true,
+    };
+
+    const fromReviewer = resolveCliReviewerOptions({
+      reviewer,
+      settings,
+      cli: {
+        verify: true,
+        verifyExplicit: false,
+        agentic: true,
+        agenticExplicit: false,
+        promptCache: true,
+        promptCacheExplicit: false,
+      },
+      base,
+    });
+    expect(fromReviewer.promptLayout).toBe("shared-prefix");
+    expect(fromReviewer.prewarmPrefix).toBe(false);
+
+    const fromCli = resolveCliReviewerOptions({
+      reviewer,
+      settings,
+      cli: {
+        verify: true,
+        verifyExplicit: false,
+        agentic: true,
+        agenticExplicit: false,
+        promptCache: true,
+        promptCacheExplicit: false,
+        promptLayout: "legacy",
+        prewarmPrefix: true,
+        prewarmPrefixExplicit: true,
+      },
+      base,
+    });
+    expect(fromCli.promptLayout).toBe("legacy");
+    expect(fromCli.prewarmPrefix).toBe(true);
+  });
+
+  it("buildLocalReviewerSpecs attaches a shared prewarmCoordinator when >= 2 reviewers use shared-prefix", async () => {
+    const seen: Array<{
+      reviewerName?: string;
+      promptLayout?: string;
+      prewarmParticipantId?: string;
+      hasCoordinator: boolean;
+    }> = [];
+    const runCache = createReviewRunCache();
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      child: vi.fn(),
+    } as unknown as Logger;
+    const mockHarness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () => '{"summary":"ok","findings":[]}',
+    };
+    const specs = buildLocalReviewerSpecs({
+      reviewers: [
+        { name: "code", guidance: "Check code." },
+        { name: "side-effects", guidance: "Check side effects." },
+      ],
+      settings: { promptLayout: "shared-prefix" },
+      diff: {
+        title: "local",
+        description: "",
+        baseRef: "main",
+        headSha: "a".repeat(40),
+        headPaths: new Set<string>(),
+        files: [],
+      },
+      workdir: "/tmp",
+      conventionPaths: [],
+      harnessName: "pi",
+      model: "claude-opus-4-6",
+      profile: "chill",
+      verify: false,
+      verifyExplicit: true,
+      agentic: true,
+      agenticExplicit: false,
+      runCache,
+      logger,
+      resolveOne: async () => ({ harness: mockHarness, harnessEnv: {} }),
+      produce: async (req) => {
+        seen.push({
+          reviewerName: req.reviewerName,
+          promptLayout: req.promptLayout,
+          prewarmParticipantId: req.prewarmParticipantId,
+          hasCoordinator: Boolean(req.runCache?.prewarmCoordinator),
+        });
+        return {
+          inline: [],
+          overflow: [],
+          dropped: [],
+          concerns: [],
+          summary: "ok",
+          diagnostics: {} as never,
+          headSha: "a".repeat(40),
+          workdir: "/tmp",
+          files: [],
+        } as unknown as ProducedReview;
+      },
+    });
+
+    try {
+      await Promise.all(specs.map((s) => s.run()));
+    } finally {
+      runCache.dispose?.();
+    }
+
+    expect(seen).toHaveLength(2);
+    expect(seen.every((s) => s.promptLayout === "shared-prefix")).toBe(true);
+    expect(seen.every((s) => s.hasCoordinator)).toBe(true);
+    expect(
+      seen
+        .map((s) => s.prewarmParticipantId ?? "")
+        .sort((a, b) => a.localeCompare(b)),
+    ).toEqual(["0", "1"]);
   });
 });

@@ -1,0 +1,337 @@
+import { createHash } from "node:crypto";
+
+import { DEFAULT_PREWARM_TIMEOUT_MS } from "@loupe/harness";
+import type { Logger } from "@loupe/logger";
+
+import { normalizeModelId } from "./ensemble";
+
+const DEFAULT_BARRIER_TIMEOUT_MS = 5_000;
+
+/**
+ * Deterministic SHA-256 digest of the cache-shared prompt prefix (`agentic`
+ * tool-mode flag, `systemPrompt`, and `sharedUserPrefix`). Sessions with the
+ * same `(harnessName, normalizedModel, sharedPrefixHash)` can reuse a single
+ * KV prompt cache write.
+ */
+export function computeSharedPrefixHash(parts: {
+  readonly systemPrompt: string;
+  readonly sharedUserPrefix: string;
+  readonly agentic: boolean;
+}): string {
+  return createHash("sha256")
+    .update(parts.agentic ? "agentic" : "headless")
+    .update("\0")
+    .update(parts.systemPrompt)
+    .update("\0")
+    .update(parts.sharedUserPrefix)
+    .digest("hex");
+}
+
+/**
+ * Stable prompt-cache key shared across concurrent reviewers and shards under
+ * `promptLayout: "shared-prefix"`, keyed by `(repo, headSha, model)` instead of
+ * fragmenting by reviewer name or shard index.
+ */
+export function buildSharedCacheKey(opts: {
+  readonly repoKey: string;
+  readonly headSha: string;
+  readonly model?: string;
+}): string {
+  const shortSha = opts.headSha.trim().slice(0, 12) || "head";
+  const modelPart = opts.model?.trim()
+    ? `/${normalizeModelId(opts.model)}`
+    : "";
+  return `loupe/${opts.repoKey}/${shortSha}${modelPart}`;
+}
+
+export type PrewarmSessionPlan = {
+  readonly harnessName: string;
+  readonly model: string;
+  readonly sharedPrefixHash: string;
+  readonly prewarm: (signal: AbortSignal) => Promise<void>;
+};
+
+export type PrefixPrewarmCoordinator = {
+  /**
+   * Register this participant's planned detector sessions and wait for a single
+   * non-fatal warm-up per `(harnessName, normalizedModel, sharedPrefixHash)`
+   * group shared by `>= 2` sessions. Never throws.
+   */
+  register(
+    participantId: string,
+    sessions: readonly PrewarmSessionPlan[],
+    opts?: { readonly signal?: AbortSignal },
+  ): Promise<void>;
+  /**
+   * Mark a participant as finished/exited without registering (for example
+   * empty scope or early error) so sibling participants never wait for it.
+   */
+  leave(participantId: string): void;
+};
+
+export type PrefixPrewarmCoordinatorOptions = {
+  readonly logger: Logger;
+  /** Max duration (ms) for a single pre-warm call (default 15_000). */
+  readonly prewarmTimeoutMs?: number;
+  /**
+   * Max duration (ms) to wait for sibling participants to reach detector launch
+   * after the first participant arrives (default 5_000).
+   */
+  readonly barrierTimeoutMs?: number;
+};
+
+function prewarmGroupKey(session: PrewarmSessionPlan): string {
+  return `${session.harnessName}\0${normalizeModelId(session.model)}\0${session.sharedPrefixHash}`;
+}
+
+async function runSinglePrewarm(
+  plan: PrewarmSessionPlan,
+  timeoutMs: number,
+  logger: Logger,
+): Promise<void> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const PREWARM_TIMEOUT = Symbol("prewarmTimeout");
+  const { promise: timeoutPromise, resolve: resolveTimeout } =
+    Promise.withResolvers<typeof PREWARM_TIMEOUT>();
+  const timer = setTimeout(() => {
+    controller.abort(
+      new Error(`Shared-prefix pre-warm timed out after ${timeoutMs}ms`),
+    );
+    resolveTimeout(PREWARM_TIMEOUT);
+  }, timeoutMs);
+  timer.unref?.();
+
+  try {
+    const task = Promise.resolve().then(() => plan.prewarm(controller.signal));
+    // Attach a rejection handler in case the timeout wins the race and `task`
+    // rejects asynchronously afterwards.
+    void task.catch(() => {});
+    const outcome = await Promise.race([task, timeoutPromise]);
+    if (outcome === PREWARM_TIMEOUT) {
+      logger.warn(
+        "Shared-prefix cache pre-warm timed out; continuing without warm cache",
+        {
+          harness: plan.harnessName,
+          model: plan.model,
+          sharedPrefixHash: plan.sharedPrefixHash.slice(0, 12),
+          timeoutMs,
+        },
+      );
+      return;
+    }
+    logger.info("Warmed shared prompt prefix cache", {
+      harness: plan.harnessName,
+      model: plan.model,
+      sharedPrefixHash: plan.sharedPrefixHash.slice(0, 12),
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
+  } catch (err: unknown) {
+    logger.warn(
+      "Shared-prefix cache pre-warm failed; continuing without warm cache",
+      {
+        harness: plan.harnessName,
+        model: plan.model,
+        sharedPrefixHash: plan.sharedPrefixHash.slice(0, 12),
+        durationMs: Math.max(0, Date.now() - startedAt),
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function awaitWithSignal(
+  promise: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (!signal) {
+    await promise;
+    return;
+  }
+  if (signal.aborted) return;
+  const ABORTED = Symbol("aborted");
+  const { promise: abortPromise, resolve: resolveAbort } =
+    Promise.withResolvers<typeof ABORTED>();
+  const onAbort = (): void => {
+    resolveAbort(ABORTED);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([promise, abortPromise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Coordinate shared-prefix pre-warming across a known set of concurrent
+ * participants (such as active reviewers in multi-reviewer orchestration).
+ * Fires at most ONE non-fatal warm-up call per unique
+ * `(harnessName, normalizedModel, sharedPrefixHash)` shared by `>= 2` sessions
+ * before letting sibling legs fan out in parallel.
+ */
+export function createPrefixPrewarmCoordinator(
+  participantIds: readonly string[],
+  opts: PrefixPrewarmCoordinatorOptions,
+): PrefixPrewarmCoordinator {
+  const expected = new Set(participantIds);
+  const arrived = new Map<string, readonly PrewarmSessionPlan[]>();
+  const left = new Set<string>();
+  const startedGroups = new Map<string, Promise<void>>();
+  const prewarmTimeoutMs = Math.max(
+    1,
+    opts.prewarmTimeoutMs ?? DEFAULT_PREWARM_TIMEOUT_MS,
+  );
+  const barrierTimeoutMs = Math.max(
+    1,
+    opts.barrierTimeoutMs ?? DEFAULT_BARRIER_TIMEOUT_MS,
+  );
+
+  let barrierOpened = expected.size === 0;
+  let barrierTimer: ReturnType<typeof setTimeout> | undefined;
+  const { promise: barrierPromise, resolve: resolveBarrier } =
+    Promise.withResolvers<void>();
+  if (barrierOpened) {
+    resolveBarrier();
+  }
+
+  const startQualifiedGroups = (
+    sessions: readonly PrewarmSessionPlan[],
+  ): void => {
+    const counts = new Map<
+      string,
+      { count: number; first: PrewarmSessionPlan }
+    >();
+    for (const session of sessions) {
+      const key = prewarmGroupKey(session);
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(key, { count: 1, first: session });
+      }
+    }
+    for (const [key, entry] of counts) {
+      if (entry.count < 2 || startedGroups.has(key)) continue;
+      startedGroups.set(
+        key,
+        runSinglePrewarm(entry.first, prewarmTimeoutMs, opts.logger),
+      );
+    }
+  };
+
+  const openBarrier = (): void => {
+    if (barrierOpened) return;
+    barrierOpened = true;
+    if (barrierTimer !== undefined) {
+      clearTimeout(barrierTimer);
+      barrierTimer = undefined;
+    }
+    const allSessions: PrewarmSessionPlan[] = [];
+    for (const list of arrived.values()) {
+      for (const session of list) {
+        allSessions.push(session);
+      }
+    }
+    startQualifiedGroups(allSessions);
+    resolveBarrier();
+  };
+
+  const maybeOpenBarrier = (): void => {
+    if (barrierOpened) return;
+    if (arrived.size + left.size >= expected.size) {
+      openBarrier();
+    }
+  };
+
+  const armBarrierTimer = (): void => {
+    if (barrierOpened || barrierTimer !== undefined) return;
+    barrierTimer = setTimeout(() => {
+      barrierTimer = undefined;
+      openBarrier();
+    }, barrierTimeoutMs);
+    barrierTimer.unref?.();
+  };
+
+  const awaitOwnedGroups = async (
+    sessions: readonly PrewarmSessionPlan[],
+    signal: AbortSignal | undefined,
+  ): Promise<void> => {
+    const groupPromises = new Set<Promise<void>>();
+    for (const session of sessions) {
+      const p = startedGroups.get(prewarmGroupKey(session));
+      if (p) groupPromises.add(p);
+    }
+    if (groupPromises.size === 0) return;
+    await awaitWithSignal(
+      Promise.all([...groupPromises]).then(() => {}),
+      signal,
+    );
+  };
+
+  return {
+    register: async (participantId, sessions, regOpts) => {
+      if (regOpts?.signal?.aborted) {
+        if (expected.has(participantId) && !arrived.has(participantId)) {
+          left.add(participantId);
+          maybeOpenBarrier();
+        }
+        return;
+      }
+
+      if (!expected.has(participantId)) {
+        startQualifiedGroups(sessions);
+        await awaitOwnedGroups(sessions, regOpts?.signal);
+        return;
+      }
+
+      if (!arrived.has(participantId)) {
+        left.delete(participantId);
+        arrived.set(participantId, sessions);
+      }
+
+      if (barrierOpened) {
+        // Late arrival after barrier timeout: still warm if this single
+        // participant itself fans out >= 2 sessions on an unwarmed group.
+        startQualifiedGroups(sessions);
+      } else {
+        maybeOpenBarrier();
+        if (!barrierOpened) {
+          armBarrierTimer();
+          await awaitWithSignal(barrierPromise, regOpts?.signal);
+        }
+      }
+
+      await awaitOwnedGroups(sessions, regOpts?.signal);
+    },
+    leave: (participantId) => {
+      if (!expected.has(participantId) || arrived.has(participantId)) return;
+      left.add(participantId);
+      maybeOpenBarrier();
+    },
+  };
+}
+
+/**
+ * Pre-warm shared prefixes for a standalone set of planned sessions (for
+ * example sharded passes of a single reviewer without a multi-reviewer
+ * coordinator). Fires at most once per unique `(harnessName, model, sharedPrefixHash)`
+ * group with `>= 2` sessions and degrades gracefully on error or timeout.
+ */
+export async function prewarmSharedPrefixes(
+  sessions: readonly PrewarmSessionPlan[],
+  opts: {
+    readonly logger: Logger;
+    readonly prewarmTimeoutMs?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<void> {
+  if (sessions.length < 2) return;
+  const coordinator = createPrefixPrewarmCoordinator(["single"], {
+    logger: opts.logger,
+    prewarmTimeoutMs: opts.prewarmTimeoutMs,
+  });
+  await coordinator.register("single", sessions, { signal: opts.signal });
+}

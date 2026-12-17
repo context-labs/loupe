@@ -19,6 +19,7 @@ import {
   computeFindingFingerprint,
   countSeverities,
   createInProgressCheckRun,
+  createPrefixPrewarmCoordinator,
   createReviewRunCache,
   DEFAULT_CHECK_RUN_NAME,
   dedupeFindings,
@@ -45,6 +46,7 @@ import {
   postIssueComment,
   publishReviewCheckRun,
   resolveEnsembleVoterIds,
+  resolvePrewarmPrefix,
   resolveWithin,
   makeBaselineResetMarker,
   makeSummaryMarker,
@@ -1784,6 +1786,10 @@ async function runReviewsInner(
             config.cacheRetention,
           cacheRetentionOverride:
             exp?.cacheRetention ?? config.cacheRetentionOverride,
+          promptLayout:
+            exp?.promptLayout ?? r.promptLayout ?? config.promptLayout,
+          prewarmPrefix:
+            exp?.prewarmPrefix ?? r.prewarmPrefix ?? config.prewarmPrefix,
           deferSummary: true,
           logger,
         },
@@ -1820,6 +1826,8 @@ async function runReviewsInner(
         cacheRetentionOverride:
           config.explicitInputs?.cacheRetention ??
           config.cacheRetentionOverride,
+        promptLayout: config.promptLayout,
+        prewarmPrefix: config.prewarmPrefix,
         deferSummary: true,
         logger,
       },
@@ -2405,6 +2413,42 @@ async function runReviewsInner(
       collector: createTraceCollector(entry.label, entry.input.harnessName),
     }))
     .filter(({ index }) => !preSkippedOutcomes.has(index));
+
+  const prewarmParticipantIds = activeCollectors
+    .filter(
+      ({ input }) =>
+        typeof resolvePrewarmPrefix === "function" &&
+        resolvePrewarmPrefix(input.promptLayout, input.prewarmPrefix) &&
+        input.promptCache !== false &&
+        input.cacheRetention !== "none",
+    )
+    .map(({ index }) => String(index));
+  const prewarmParticipantSet = new Set(prewarmParticipantIds);
+  const prewarmCoordinator =
+    prewarmParticipantIds.length >= 2 &&
+    typeof createPrefixPrewarmCoordinator === "function"
+      ? createPrefixPrewarmCoordinator(prewarmParticipantIds, { logger })
+      : undefined;
+  const coordinatedRunCache =
+    prewarmCoordinator && runCache
+      ? { ...runCache, prewarmCoordinator }
+      : runCache;
+  const scheduledCollectors = prewarmCoordinator
+    ? activeCollectors.map((entry) =>
+        prewarmParticipantSet.has(String(entry.index))
+          ? {
+              ...entry,
+              input: {
+                ...entry.input,
+                ...(coordinatedRunCache
+                  ? { runCache: coordinatedRunCache }
+                  : {}),
+                prewarmParticipantId: String(entry.index),
+              },
+            }
+          : entry,
+      )
+    : activeCollectors;
 
   const nonDryRunActiveNames = activeCollectors
     .filter(({ input }) => !input.dryRun)
@@ -3100,7 +3144,7 @@ async function runReviewsInner(
 
     try {
       await Promise.all(
-        activeCollectors.map(({ index, label, input, collector }) =>
+        scheduledCollectors.map(({ index, label, input, collector }) =>
           produceOne(
             config,
             input,
@@ -3108,10 +3152,16 @@ async function runReviewsInner(
             label,
             logger,
             collector.emit,
-          ).then((producedOutcome) => {
-            traceSlots[index] = collector.read();
-            return enqueuePublish(index, label, input, producedOutcome);
-          }),
+          )
+            .finally(() => {
+              if (input.prewarmParticipantId) {
+                prewarmCoordinator?.leave(input.prewarmParticipantId);
+              }
+            })
+            .then((producedOutcome) => {
+              traceSlots[index] = collector.read();
+              return enqueuePublish(index, label, input, producedOutcome);
+            }),
         ),
       );
     } finally {
@@ -3166,7 +3216,7 @@ async function runReviewsInner(
     }[];
     try {
       settled = await Promise.all(
-        activeCollectors.map(({ index, label, input, collector }) =>
+        scheduledCollectors.map(({ index, label, input, collector }) =>
           produceOne(
             config,
             input,
@@ -3174,13 +3224,19 @@ async function runReviewsInner(
             label,
             logger,
             collector.emit,
-          ).then((outcome) => ({
-            index,
-            label,
-            input,
-            outcome,
-            readTrace: collector.read,
-          })),
+          )
+            .finally(() => {
+              if (input.prewarmParticipantId) {
+                prewarmCoordinator?.leave(input.prewarmParticipantId);
+              }
+            })
+            .then((outcome) => ({
+              index,
+              label,
+              input,
+              outcome,
+              readTrace: collector.read,
+            })),
         ),
       );
     } finally {

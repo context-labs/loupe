@@ -8,6 +8,28 @@ import { z } from "zod";
 export type HarnessName = "whip" | "pi" | "claude" | "codex";
 
 /**
+ * Prompt section layout mode.
+ * - `"legacy"` (default): original ordering (reviewer guidance first in system prompt).
+ * - `"shared-prefix"`: repo-global static blocks first in system prompt and PR-shared
+ *   context first in user prompt so concurrent reviewers and shards share a KV cache prefix.
+ */
+export type PromptLayout = "legacy" | "shared-prefix";
+
+export const DEFAULT_PROMPT_LAYOUT: PromptLayout = "legacy";
+
+/**
+ * Resolve whether shared-prefix cache pre-warming is enabled.
+ * Defaults to `true` when `promptLayout === "shared-prefix"`, `false` otherwise.
+ */
+export function resolvePrewarmPrefix(
+  promptLayout: PromptLayout | undefined,
+  prewarmPrefix: boolean | undefined,
+): boolean {
+  if (prewarmPrefix !== undefined) return prewarmPrefix;
+  return promptLayout === "shared-prefix";
+}
+
+/**
  * Resolve the effective prompt-cache retention to forward to a harness.
  * When `promptCache` is explicitly disabled (`false`), always force `"none"`
  * so harnesses like `pi` do not fall back to `"short"` and inject provider
