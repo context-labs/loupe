@@ -6559,6 +6559,12 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     const baseGraphql = api.graphql.getMockImplementation();
     api.graphql.mockImplementation(
       async (query: string, vars?: Record<string, unknown>) => {
+        if (query.includes("resolveReviewThread")) {
+          throw Object.assign(
+            new Error("Resource not accessible by integration"),
+            { status: 403, errors: [{ type: "FORBIDDEN" }] },
+          );
+        }
         if (query.includes("reviewThreads(")) {
           return {
             repository: {
