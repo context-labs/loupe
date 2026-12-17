@@ -1,8 +1,8 @@
 {
   "harness": "pi",
-  "model": "litellm:claude-opus-5-5",
+  "model": "litellm:claude-sonnet-5-5",
   "verifyHarness": "pi",
-  "verifyModel": "litellm:gpt-6.3-astra",
+  "verifyModel": "litellm:gemini-4-neon",
   "verifyReasoning": "high",
   "timezone": "PST",
   "maxTurns": 15,
@@ -13,29 +13,40 @@
       "label": "LiteLLM",
       "baseUrl": "https://lllm.inference.net/v1",
       "apiKeyEnv": "LITELLM_API_KEY",
-      "models": ["gemini-4-neon", "claude-opus-5-5", "gpt-6.3-astra"],
+      "models": [
+        "gpt-6.2-sol",
+        "claude-sonnet-5-5",
+        "gemini-4-neon",
+        "gemini-4-hydrogen"
+      ],
       "contextWindow": 1000000,
       "maxTokens": 65536,
       "compat": {
         "promptCacheKeyMode": "disabled"
       }
     },
-    "defaultModel": "claude-opus-5-5",
-    "models": ["gemini-4-neon", "claude-opus-5-5", "gpt-6.3-astra"],
+    "defaultModel": "claude-sonnet-5-5",
+    "models": [
+      "gpt-6.2-sol",
+      "claude-sonnet-5-5",
+      "gemini-4-neon",
+      "gemini-4-hydrogen"
+    ],
     "fallbackModels": [
       "litellm:gemini-4-neon",
-      "litellm:claude-opus-5-5",
-      "litellm:gpt-6.3-astra"
+      "litellm:claude-sonnet-5-5",
+      "litellm:gpt-6.2-sol",
+      "litellm:gemini-4-hydrogen"
     ],
     "modelOverrides": {
-      "gpt-6.3-astra": {
+      "gpt-6.2-sol": {
         "contextWindow": 922000,
         "maxTokens": 65536,
         "compat": {
           "promptCacheKeyMode": "enabled"
         }
       },
-      "claude-opus-5-5": {
+      "claude-sonnet-5-5": {
         "contextWindow": 1000000,
         "maxTokens": 65536,
         "compat": {
@@ -61,15 +72,17 @@
         "**/dist/**"
       ],
       "reasoning": "medium",
+      "verifyHarness": "pi",
+      "verifyModel": "litellm:gemini-4-neon",
       "ensemble": [
         {
-          "model": "litellm:gemini-4-neon",
+          "model": "litellm:gpt-6.2-sol",
           "harness": "pi",
           "reasoning": "medium",
           "maxTurns": 14
         },
         {
-          "model": "litellm:claude-opus-5-5",
+          "model": "litellm:claude-sonnet-5-5",
           "harness": "pi",
           "reasoning": "medium",
           "maxTurns": 14
@@ -93,21 +106,12 @@
         "**/tests/**",
         "**/dist/**"
       ],
+      "harness": "pi",
+      "model": "litellm:gemini-4-hydrogen",
       "reasoning": "medium",
-      "ensemble": [
-        {
-          "model": "litellm:gemini-4-neon",
-          "harness": "pi",
-          "reasoning": "medium",
-          "maxTurns": 12
-        },
-        {
-          "model": "litellm:claude-opus-5-5",
-          "harness": "pi",
-          "reasoning": "medium",
-          "maxTurns": 12
-        }
-      ],
+      "maxTurns": 12,
+      "verifyHarness": "pi",
+      "verifyModel": "litellm:claude-sonnet-5-5",
       "pathInstructions": [
         {
           "glob": "action.yml",
