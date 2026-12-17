@@ -8985,7 +8985,8 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
       whipConfig: {
         provider: {
           name: "endpoint-b",
-          baseUrl: "https://b.example.com/v1",
+          baseUrl:
+            "https://user:secret-pass@b.example.com/v1?api_key=sk-url-token-999",
           apiKeyEnv: "KEY_B",
         },
         models: ["moonshotai/kimi-k3.1-pro"],
@@ -8994,5 +8995,8 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
     expect(customA).toBeDefined();
     expect(customB).toBeDefined();
     expect(customA).not.toBe(customB);
+    expect(customB).not.toContain("secret-pass");
+    expect(customB).not.toContain("sk-url-token-999");
+    expect(customB).not.toContain("b.example.com");
   });
 });

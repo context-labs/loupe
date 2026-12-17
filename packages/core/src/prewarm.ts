@@ -108,7 +108,6 @@ async function runSinglePrewarm(
     );
     resolveTimeout(PREWARM_TIMEOUT);
   }, timeoutMs);
-  timer.unref?.();
 
   try {
     const task = Promise.resolve().then(() => plan.prewarm(controller.signal));
@@ -266,7 +265,6 @@ export function createPrefixPrewarmCoordinator(
       barrierTimer = undefined;
       openBarrier();
     }, barrierTimeoutMs);
-    barrierTimer.unref?.();
   };
 
   const awaitOwnedGroups = async (

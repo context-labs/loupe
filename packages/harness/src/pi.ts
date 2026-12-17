@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -1784,7 +1785,15 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         );
         const baseUrl =
           resolved.model.baseUrl?.trim().replace(/\/+$/, "") || "";
-        return `${resolved.model.provider}|${baseUrl}|${resolved.model.id}`;
+        const routeHash = createHash("sha256")
+          .update(resolved.model.provider)
+          .update("\0")
+          .update(baseUrl)
+          .update("\0")
+          .update(resolved.model.id)
+          .digest("hex")
+          .slice(0, 16);
+        return `${resolved.model.provider}/${routeHash}`;
       } catch {
         return ctx.model?.trim().toLowerCase() || "(default)";
       }
@@ -1864,7 +1873,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             ),
           );
         }, timeoutMs);
-        timeoutHandle.unref?.();
         const prewarmSignal = ctx.signal
           ? AbortSignal.any([ctx.signal, timeoutController.signal])
           : timeoutController.signal;

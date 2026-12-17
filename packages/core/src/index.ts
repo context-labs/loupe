@@ -3703,26 +3703,12 @@ async function produceReviewCore(input: {
         whipConfig: req.whipConfig,
       });
 
-    const resolveLegCacheKey = (
+    const resolveIsolatedLegCacheKey = (
       leg: ResolvedLeg,
       tag: string,
       cacheKeySuffix?: string,
     ): string | undefined => {
       if (!cacheKey) return undefined;
-      if (isSharedPrefix) {
-        const sharedKey = buildSharedCacheKey({
-          repoKey,
-          headSha: pull.headSha,
-          model: leg.model,
-          targetKey: resolveLegTargetKey(leg),
-        });
-        // Preserve non-shard suffixes (e.g. `/typecheck`) while sharing the
-        // exact same cache key across sibling reviewers and shards.
-        if (cacheKeySuffix && !cacheKeySuffix.startsWith("/shard:")) {
-          return `${sharedKey}${cacheKeySuffix}`;
-        }
-        return sharedKey;
-      }
       const baseLegCacheKey =
         tag === "ensemble" && leg.model
           ? `${cacheKey}/${leg.harness.name}/${leg.model}${leg.reasoning ? `@reasoning=${leg.reasoning}` : ""}`
@@ -3730,6 +3716,29 @@ async function produceReviewCore(input: {
       return cacheKeySuffix
         ? `${baseLegCacheKey}${cacheKeySuffix}`
         : baseLegCacheKey;
+    };
+
+    const resolveLegCacheKey = (
+      leg: ResolvedLeg,
+      tag: string,
+      cacheKeySuffix?: string,
+    ): string | undefined => {
+      if (!cacheKey) return undefined;
+      if (isSharedPrefix) {
+        // Non-shard follow-up passes (e.g. `/typecheck`) run standalone without
+        // shared-prefix continuation suppression, so keep reviewer/leg identity
+        // isolated instead of sharing a key across concurrent reviewers.
+        if (cacheKeySuffix && !cacheKeySuffix.startsWith("/shard:")) {
+          return resolveIsolatedLegCacheKey(leg, tag, cacheKeySuffix);
+        }
+        return buildSharedCacheKey({
+          repoKey,
+          headSha: pull.headSha,
+          model: leg.model,
+          targetKey: resolveLegTargetKey(leg),
+        });
+      }
+      return resolveIsolatedLegCacheKey(leg, tag, cacheKeySuffix);
     };
 
     // Run one model leg and return its (scope-, profile-filtered, diff-anchored)
@@ -3768,6 +3777,11 @@ async function produceReviewCore(input: {
       const { model } = leg;
       const legPrompts = promptsForLeg(leg);
       const legCacheKey = resolveLegCacheKey(leg, tag, runOpts?.cacheKeySuffix);
+      const isolatedLegCacheKey = resolveIsolatedLegCacheKey(
+        leg,
+        tag,
+        runOpts?.cacheKeySuffix,
+      );
       const phaseSuffix = runOpts?.phaseSuffix ?? "";
       const effectiveMaxTurns = runOpts?.maxTurnsOverride ?? leg.maxTurns;
       logger.info("Running harness", {
@@ -3929,7 +3943,9 @@ async function produceReviewCore(input: {
                 agentic: false,
                 maxTurns: 1,
                 reasoning: "low",
-                cacheKey: legCacheKey ? `${legCacheKey}/repair` : undefined,
+                cacheKey: isolatedLegCacheKey
+                  ? `${isolatedLegCacheKey}/repair`
+                  : undefined,
                 phase: model
                   ? `repair${phaseSuffix}:${model}`
                   : `repair${phaseSuffix}`,

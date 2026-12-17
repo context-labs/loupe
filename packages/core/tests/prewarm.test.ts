@@ -373,6 +373,55 @@ describe("prewarmSharedPrefixes and PrefixPrewarmCoordinator", () => {
     expect(prewarmAlias).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps pre-warm and barrier deadline timers referenced while awaiting so Node cannot exit early", async () => {
+    const logger = makeLogger();
+    const unrefCalls: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = vi
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((
+        handler: (...a: unknown[]) => void,
+        timeout?: number,
+        ...args: unknown[]
+      ) => {
+        const handle = origSetTimeout(handler, timeout, ...args);
+        const origUnref = handle.unref?.bind(handle);
+        if (origUnref) {
+          handle.unref = () => {
+            unrefCalls.push(timeout ?? 0);
+            return origUnref();
+          };
+        }
+        return handle;
+      }) as typeof setTimeout);
+
+    try {
+      const neverSettling = () => new Promise<void>(() => {});
+      const coordinator = createPrefixPrewarmCoordinator(["a", "b"], {
+        logger,
+        barrierTimeoutMs: 25,
+        prewarmTimeoutMs: 25,
+      });
+      await coordinator.register("a", [
+        {
+          harnessName: "pi",
+          model: "anthropic/claude-opus-4-6",
+          sharedPrefixHash: "hash-ref",
+          prewarm: neverSettling,
+        },
+        {
+          harnessName: "pi",
+          model: "anthropic/claude-opus-4-6",
+          sharedPrefixHash: "hash-ref",
+          prewarm: neverSettling,
+        },
+      ]);
+      expect(unrefCalls).toEqual([]);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
   it("coordinates concurrent reviewers so one pre-warm finishes before either proceeds, and never deadlocks on leave()", async () => {
     const logger = makeLogger();
     const events: string[] = [];
@@ -739,5 +788,72 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
     );
     expect(tcCall!.sharedCacheKey).toBeUndefined();
     expect(tcCall!.sharedUserPrefixLength).toBeUndefined();
+    expect(tcCall!.cacheKey).toContain("/code/typecheck");
+  });
+
+  it("isolates /typecheck and /repair cache keys per reviewer and shard under shared-prefix layout", async () => {
+    const workdir = makeWorkdir();
+    writeFileSync(join(workdir, "f1.ts"), "export const x1 = 1;\n");
+    writeFileSync(join(workdir, "f2.ts"), "export const x2 = 2;\n");
+
+    const logger = makeLogger();
+    const reviewCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        reviewCalls.push(ctx);
+        if (ctx.phase?.startsWith("primary/s")) {
+          // Trigger one-shot JSON repair on each shard.
+          return "not valid json output";
+        }
+        return JSON.stringify({
+          summary: "No issues found.",
+          findings: [],
+          concerns: [],
+        });
+      },
+    };
+    const diff = {
+      title: "local sharded repair",
+      description: "",
+      baseRef: "main",
+      headSha: "1234567890abcdef",
+      headPaths: new Set(["f1.ts", "f2.ts"]),
+      files: [
+        { path: "f1.ts", patch: "@@ -1,1 +1,2 @@\n+export const x1 = 1;\n" },
+        { path: "f2.ts", patch: "@@ -1,1 +1,2 @@\n+export const x2 = 2;\n" },
+      ],
+    };
+
+    await produceLocalReview({
+      diff,
+      harness,
+      harnessEnv: {},
+      conventionPaths: [],
+      workdir,
+      model: "claude-opus-4-6",
+      reviewerName: "code",
+      verify: false,
+      hotspots: false,
+      promptLayout: "shared-prefix",
+      prewarmPrefix: false,
+      sharding: { maxFiles: 1, maxDiffChars: 10_000, maxShards: 4 },
+      logger,
+    });
+
+    const primaryCalls = reviewCalls.filter((c) =>
+      c.phase?.startsWith("primary/s"),
+    );
+    const repairCalls = reviewCalls.filter((c) =>
+      c.phase?.startsWith("repair/s"),
+    );
+    expect(primaryCalls).toHaveLength(2);
+    expect(primaryCalls[0]!.cacheKey).toBe(primaryCalls[1]!.cacheKey);
+    expect(repairCalls).toHaveLength(2);
+    expect(repairCalls[0]!.cacheKey).not.toBe(repairCalls[1]!.cacheKey);
+    expect(repairCalls[0]!.cacheKey).toContain("/repair");
+    expect(repairCalls[1]!.cacheKey).toContain("/repair");
   });
 });
