@@ -3455,6 +3455,13 @@ async function produceReviewCore(input: {
     const repoCallSites = callSiteData?.sites;
 
     const patchIdSkipMode = resolvePatchIdSkipMode(req.incremental);
+    const guardChangedExports =
+      repoChangedExports ??
+      (patchIdSkipMode !== "off" && !pull.filesTruncated
+        ? changedExports(scopedFiles, req.runCache?.callSitesCache, {
+            workdir: hasCheckout ? req.workdir : undefined,
+          })
+        : undefined);
     const verifyCommandExpected = Boolean(
       req.verifyCommand &&
       shouldRunVerifyCommand(rawScopedPaths, req.verifyCommandGlobs),
@@ -3485,7 +3492,6 @@ async function produceReviewCore(input: {
       patchIdSkipMode !== "off" ? scopedFiles.map(withFileMode) : scopedFiles;
     const candidateFilesWithModes =
       patchIdSkipMode !== "off" ? files.map(withFileMode) : files;
-    const prDiffPathSet = new Set(scopedFiles.map((f) => f.path));
     let mergeBaseDelta: MergeBaseDeltaResult | undefined;
     let patchIdSkippedCount = 0;
     let patchIdShadowWouldSkip = 0;
@@ -3561,9 +3567,8 @@ async function produceReviewCore(input: {
         mergeBaseDelta: effectiveMergeBaseDelta,
         openThreadPaths,
         workdir: hasCheckout ? req.workdir : undefined,
-        changedExports: repoChangedExports,
+        changedExports: guardChangedExports,
         callSites: repoCallSites,
-        prDiffPaths: prDiffPathSet,
         requireFileMode: true,
         typeCheckFailed:
           !overlapTypeCheck && !isTypeCheckCleanForSkip(primaryTypeCheck),
@@ -3731,6 +3736,7 @@ async function produceReviewCore(input: {
     const headlessUserPrompt = buildUserPrompt({
       ...commonPrompt,
       files: activeFiles,
+      typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
     });
     const agenticUserPrompt = diffPath
       ? buildUserPrompt({
@@ -3862,6 +3868,7 @@ async function produceReviewCore(input: {
           const shardHeadlessUserPrompt = buildUserPrompt({
             ...shardCommonPrompt,
             files: shard.files,
+            typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
           });
           const shardDiffInlined =
             Boolean(diffPath) &&
@@ -6262,9 +6269,8 @@ async function produceReviewCore(input: {
             priorPatches,
             mergeBaseDelta,
             workdir: hasCheckout ? req.workdir : undefined,
-            changedExports: repoChangedExports,
+            changedExports: guardChangedExports,
             callSites: repoCallSites,
-            prDiffPaths: prDiffPathSet,
             requireFileMode: true,
           })
         : undefined;

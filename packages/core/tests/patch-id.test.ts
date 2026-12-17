@@ -12,6 +12,7 @@ import { join } from "node:path";
 import type { Harness, HarnessContext } from "@loupe/harness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resolveGitFileModes } from "../src/github";
 import {
   buildNextPersistedPatchState,
   changedFilesBetweenTrees,
@@ -1148,23 +1149,32 @@ describe("evaluatePatchIdSkip semantic-conflict guard", () => {
         "base_modified_dependency",
       );
 
-      // Base-modified caller that is ALSO in the PR diff (`prDiffPaths`)
-      // must still trigger `base_modified_callsite` even when omitted from
-      // the prompt call-site map.
+      // Base-modified callers (both in-PR and external callers omitted from the
+      // bounded prompt call-site map) must trigger `base_modified_callsite`.
       writeRepoFile(
         dir,
         "src/exporter.ts",
-        "export function computeLimit(n: number) { return n + 1; }\n",
+        "export function computeLimit(n: number) { return n + 1; }\nexport function $computeLimit(n: number) { return n + 2; }\n",
       );
       writeRepoFile(
         dir,
         "src/in-pr-caller.ts",
         'import { computeLimit } from "./exporter";\nexport const v = computeLimit(5);\n',
       );
+      writeRepoFile(
+        dir,
+        "src/capped-external-caller.ts",
+        'import { computeLimit } from "./exporter";\nexport const w = computeLimit(9);\n',
+      );
+      writeRepoFile(
+        dir,
+        "src/dollar-caller.ts",
+        'import { $computeLimit } from "./exporter";\nexport const d = $computeLimit(3);\n',
+      );
       const expFile: DiffFile = {
         path: "src/exporter.ts",
         patch:
-          "@@ -1,1 +1,1 @@\n-export function computeLimit(n: number) { return n; }\n+export function computeLimit(n: number) { return n + 1; }",
+          "@@ -1,2 +1,2 @@\n-export function computeLimit(n: number) { return n; }\n-export function $computeLimit(n: number) { return n; }\n+export function computeLimit(n: number) { return n + 1; }\n+export function $computeLimit(n: number) { return n + 2; }",
       };
       const inPrCallerEval = evaluatePatchIdSkip({
         mode: "on",
@@ -1189,11 +1199,88 @@ describe("evaluatePatchIdSkip semantic-conflict guard", () => {
           },
         ],
         callSites: new Map(),
-        prDiffPaths: new Set(["src/exporter.ts", "src/in-pr-caller.ts"]),
       });
       expect(inPrCallerEval.wouldSkipFiles).toEqual([]);
       expect(inPrCallerEval.guardReasons["src/exporter.ts"]).toContain(
         "base_modified_callsite",
+      );
+
+      // External caller omitted from `callSites` (e.g. beyond prompt cap) AND
+      // omitted `changedExports` (auto-extracted for headless reviews).
+      const cappedCallerEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [expFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/exporter.ts": computeFileSkipFingerprint(expFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/capped-external-caller.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+        callSites: new Map(),
+      });
+      expect(cappedCallerEval.wouldSkipFiles).toEqual([]);
+      expect(cappedCallerEval.guardReasons["src/exporter.ts"]).toContain(
+        "base_modified_callsite",
+      );
+
+      // Dollar-prefixed export caller (`$computeLimit`) must not be missed by `\b`.
+      const dollarCallerEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [expFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/exporter.ts": computeFileSkipFingerprint(expFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/dollar-caller.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+        changedExports: [
+          {
+            file: "src/exporter.ts",
+            name: "$computeLimit",
+          },
+        ],
+        callSites: new Map(),
+      });
+      expect(dollarCallerEval.wouldSkipFiles).toEqual([]);
+      expect(dollarCallerEval.guardReasons["src/exporter.ts"]).toContain(
+        "base_modified_callsite",
+      );
+
+      // Base-modified `go.mod` must trigger `base_modified_manifest`.
+      const goModEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [goFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "cmd/server/main.go": computeFileSkipFingerprint(goFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["go.mod"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(goModEval.wouldSkipFiles).toEqual([]);
+      expect(goModEval.guardReasons["cmd/server/main.go"]).toContain(
+        "base_modified_manifest",
       );
 
       // Git tree mode changes (e.g. removing executable bit 100755 -> 100644)
@@ -2380,6 +2467,144 @@ describe("produceReview patch-id incremental skip integration", () => {
         }
       ).patchIdSkipShadow;
       expect(shadowEvalPass.wouldSkipFiles).toEqual(["src/a.ts"]);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves repository-root-relative Git file modes from a nested checkout subdirectory", () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const nestedDir = join(repo.dir, "src");
+      const modes = resolveGitFileModes(nestedDir, repo.head2, [
+        "src/a.ts",
+        "src/b.ts",
+      ]);
+      expect(modes.get("src/a.ts")).toBe("100644");
+      expect(modes.get("src/b.ts")).toBe("100644");
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces the changed-caller guard in headless reviews (agentic: false)", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      // Make the base-modified file (`src/unrelated.ts` in base1..base2) call
+      // the exported `alpha` function from `src/a.ts`.
+      writeRepoFile(
+        repo.dir,
+        "src/unrelated.ts",
+        'import { alpha } from "./a";\nexport const used = alpha(1);\n',
+      );
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: repo.patchAHead1,
+        mode: "100644",
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha: repo.base1,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const priorBody = `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
+
+      const octokit = makeOctokitForRebase({
+        base1: repo.base1,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        priorMarkerBody: priorBody,
+        filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: ["src/unrelated.ts"],
+      });
+      const rec = makeRecordingHarness();
+      const logger = makeLogger();
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: rec.harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: false,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger,
+      });
+      expect(rec.contexts).toHaveLength(1);
+      expect(produced.diagnostics.patchIdSkipped).toBeUndefined();
+      expect(produced.refreshPaths.has("src/a.ts")).toBe(true);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves early verifyCommand diagnostics when an agentic leg falls back to headless review", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: repo.patchAHead1,
+        mode: "100644",
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha: repo.base2,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const priorBody = `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: priorBody,
+        filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+
+      const prompts: string[] = [];
+      let callNum = 0;
+      const fallbackHarness: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          callNum += 1;
+          prompts.push(ctx.userPrompt);
+          if (callNum === 1) {
+            // Trigger headless fallback on the primary agentic call.
+            throw new Error("simulated agentic failure");
+          }
+          return JSON.stringify({
+            summary: "ok",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: fallbackHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        verify: true,
+        verifyCommand:
+          "echo 'src/a.ts(1,1): error TS2304: Cannot find name boom' && exit 1",
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(prompts.length).toBeGreaterThanOrEqual(2);
+      expect(prompts[1]).toContain("Cannot find name boom");
+      expect(produced.diagnostics.patchIdSkipped).toBeUndefined();
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
     }

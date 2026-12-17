@@ -1088,13 +1088,25 @@ export function resolveGitFileModes(
   const CHUNK_SIZE = 200;
   for (let i = 0; i < paths.length; i += CHUNK_SIZE) {
     const chunk = paths.slice(i, i + CHUNK_SIZE);
-    const res = spawnSync("git", ["ls-tree", "-z", rev, "--", ...chunk], {
-      cwd,
-      env: minimalGitEnv(token),
-      encoding: "utf8",
-      timeout: GIT_COMPARE_TIMEOUT_MS,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    const res = spawnSync(
+      "git",
+      [
+        "--literal-pathspecs",
+        "ls-tree",
+        "--full-tree",
+        "-z",
+        rev,
+        "--",
+        ...chunk,
+      ],
+      {
+        cwd,
+        env: minimalGitEnv(token),
+        encoding: "utf8",
+        timeout: GIT_COMPARE_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
     if (res.status !== 0 || res.error) {
       return new Map();
     }

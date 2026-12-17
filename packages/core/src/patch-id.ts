@@ -5,7 +5,7 @@ import { extname, posix, resolve } from "node:path";
 import { parseSync, visitorKeys } from "oxc-parser";
 import { z } from "zod";
 
-import type { CallSite, ChangedExport } from "./callsites";
+import { changedExports, type CallSite, type ChangedExport } from "./callsites";
 import type { DiffFile } from "./diff";
 
 /** Mode for rebase-immune `git patch-id --stable` incremental file skipping. */
@@ -99,7 +99,8 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
   ".cjs": [".cts", ".d.cts", ".cjs"],
 };
 
-const MANIFEST_BASENAME_RE = /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json)$/i;
+const MANIFEST_BASENAME_RE =
+  /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|go\.mod)$/i;
 
 /**
  * Resolve the effective `patchIdSkip` mode, honoring `LOUPE_PATCH_ID_SKIP=off`
@@ -477,7 +478,15 @@ function stringLiteralValue(node: unknown): string | undefined {
   return undefined;
 }
 
-function readWorkdirFile(workdir: string, repoPath: string): string | null {
+type WorkdirReadResult =
+  | { readonly status: "ok"; readonly text: string }
+  | { readonly status: "missing" }
+  | { readonly status: "unreadable" };
+
+function readWorkdirFileStatus(
+  workdir: string,
+  repoPath: string,
+): WorkdirReadResult {
   const root = resolve(workdir);
   const abs = resolve(root, repoPath);
   if (
@@ -485,15 +494,26 @@ function readWorkdirFile(workdir: string, repoPath: string): string | null {
     !abs.startsWith(`${root}/`) &&
     !abs.startsWith(`${root}\\`)
   ) {
-    return null;
+    return { status: "unreadable" };
   }
   try {
     const st = statSync(abs);
-    if (!st.isFile() || st.size > MAX_DEPENDENCY_FILE_BYTES) return null;
-    return readFileSync(abs, "utf8");
-  } catch {
-    return null;
+    if (!st.isFile() || st.size > MAX_DEPENDENCY_FILE_BYTES) {
+      return { status: "unreadable" };
+    }
+    return { status: "ok", text: readFileSync(abs, "utf8") };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { status: "missing" };
+    }
+    return { status: "unreadable" };
   }
+}
+
+function readWorkdirFile(workdir: string, repoPath: string): string | null {
+  const res = readWorkdirFileStatus(workdir, repoPath);
+  return res.status === "ok" ? res.text : null;
 }
 
 function resolveRelativeTsJsSpecifiers(
@@ -1001,43 +1021,51 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function makeIdentifierRegex(name: string): RegExp {
+  const dotIdx = name.lastIndexOf(".");
+  const token = dotIdx >= 0 ? name.slice(dotIdx + 1) : name;
+  return new RegExp(
+    `(?<![A-Za-z0-9_$])${escapeRegExp(token)}(?![A-Za-z0-9_$])`,
+  );
+}
+
 function callSitesIntersectDelta(
   filePath: string,
   mergeBaseDelta: ReadonlySet<string>,
-  changedExports: readonly ChangedExport[] | undefined,
+  changedExportsList: readonly ChangedExport[] | undefined,
   callSites: ReadonlyMap<string, readonly CallSite[]> | undefined,
   workdir?: string,
-  prDiffPaths?: ReadonlySet<string>,
-  fileContentCache?: Map<string, string | null>,
+  fileContentCache?: Map<string, WorkdirReadResult>,
 ): boolean {
-  if (!changedExports || changedExports.length === 0) {
+  if (!changedExportsList || changedExportsList.length === 0) {
     return false;
   }
-  const readCached = (relPath: string): string | null => {
-    if (!workdir) return null;
-    if (fileContentCache?.has(relPath)) {
-      return fileContentCache.get(relPath) ?? null;
-    }
-    const text = readWorkdirFile(workdir, relPath);
-    fileContentCache?.set(relPath, text);
-    return text;
+  const readCached = (relPath: string): WorkdirReadResult => {
+    if (!workdir) return { status: "unreadable" };
+    const cached = fileContentCache?.get(relPath);
+    if (cached) return cached;
+    const res = readWorkdirFileStatus(workdir, relPath);
+    fileContentCache?.set(relPath, res);
+    return res;
   };
-  for (const exp of changedExports) {
+  for (const exp of changedExportsList) {
     const keyed = `${exp.file}\0${exp.name}`;
     const sites = callSites?.get(keyed) ?? callSites?.get(exp.name) ?? [];
+    const symRe = makeIdentifierRegex(exp.name);
     // Direction 1: `filePath` defines a changed export whose caller changed on base.
     if (exp.file === filePath) {
       for (const site of sites) {
         if (mergeBaseDelta.has(site.path)) return true;
       }
-      // Also check base-modified callers that are in the PR diff (excluded from
-      // the prompt call-site scan so prompt output stays focused on external callers).
-      if (prDiffPaths && workdir) {
-        const symRe = new RegExp(`\\b${escapeRegExp(exp.name)}\\b`);
+      // Scan every base-modified file directly on disk so callers beyond the
+      // prompt call-site cap (and in-PR callers excluded from prompt scans)
+      // are never missed.
+      if (workdir) {
         for (const deltaPath of mergeBaseDelta) {
-          if (deltaPath === filePath || !prDiffPaths.has(deltaPath)) continue;
-          const text = readCached(deltaPath);
-          if (text === null || symRe.test(text)) return true;
+          if (deltaPath === filePath) continue;
+          const res = readCached(deltaPath);
+          if (res.status === "missing") continue;
+          if (res.status === "unreadable" || symRe.test(res.text)) return true;
         }
       }
     }
@@ -1046,10 +1074,9 @@ function callSitesIntersectDelta(
       for (const site of sites) {
         if (site.path === filePath) return true;
       }
-      if (prDiffPaths?.has(filePath) && workdir) {
-        const text = readCached(filePath);
-        const symRe = new RegExp(`\\b${escapeRegExp(exp.name)}\\b`);
-        if (text === null || symRe.test(text)) return true;
+      if (workdir) {
+        const res = readCached(filePath);
+        if (res.status !== "ok" || symRe.test(res.text)) return true;
       }
     }
   }
@@ -1066,8 +1093,6 @@ export type EvaluatePatchIdSkipInput = {
   readonly workdir?: string;
   readonly changedExports?: readonly ChangedExport[];
   readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
-  /** All repo-relative paths in the PR diff (for checking callers excluded from prompt call-site scans). */
-  readonly prDiffPaths?: ReadonlySet<string>;
   /** Require a known Git tree mode on each candidate file (fail open if absent). */
   readonly requireFileMode?: boolean;
   readonly typeCheckFailed?: boolean;
@@ -1091,7 +1116,16 @@ export function evaluatePatchIdSkip(
   const guardReasons: Record<string, PatchIdGuardReason[]> = {};
 
   const depCache = new Map<string, ExtractedDependencies>();
-  const fileContentCache = new Map<string, string | null>();
+  const fileContentCache = new Map<string, WorkdirReadResult>();
+  const effectiveChangedExports =
+    input.changedExports ??
+    (baseMoved &&
+    input.mergeBaseDelta.status === "ok" &&
+    input.mergeBaseDelta.files.size > 0
+      ? changedExports(input.candidateFiles, undefined, {
+          workdir: input.workdir,
+        })
+      : undefined);
   const getDeps = (filePath: string): ExtractedDependencies => {
     const cached = depCache.get(filePath);
     if (cached) return cached;
@@ -1144,10 +1178,9 @@ export function evaluatePatchIdSkip(
             callSitesIntersectDelta(
               file.path,
               deltaFiles,
-              input.changedExports,
+              effectiveChangedExports,
               input.callSites,
               input.workdir,
-              input.prDiffPaths,
               fileContentCache,
             )
           ) {
@@ -1295,7 +1328,6 @@ export function buildNextPersistedPatchState(input: {
   readonly workdir?: string;
   readonly changedExports?: readonly ChangedExport[];
   readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
-  readonly prDiffPaths?: ReadonlySet<string>;
   readonly requireFileMode?: boolean;
 }): PersistedPatchState | undefined {
   if (
@@ -1345,8 +1377,6 @@ export function buildNextPersistedPatchState(input: {
       workdir: input.workdir,
       changedExports: input.changedExports,
       callSites: input.callSites,
-      prDiffPaths:
-        input.prDiffPaths ?? new Set(input.scopedFiles.map((f) => f.path)),
       requireFileMode: input.requireFileMode,
     });
     const carriedSet = new Set(carried.wouldSkipFiles);
