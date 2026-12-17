@@ -44,6 +44,7 @@ import {
   formatProofBlock,
   getLastReviewed,
   isDegraded,
+  isResolveForbiddenError,
   isSameActor,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
@@ -7661,6 +7662,524 @@ describe("viewerCanResolve=false clearance replies", () => {
       clearedThreadIds: ["t-stranded-stale", "t-stranded-superseded"],
       sweptCount: 0,
     });
+  });
+
+  it("posts dismissal-superseded BEFORE resolving reopened viewerCanResolve:false threads and skips resolve if supersede fails", async () => {
+    const marker = formatDismissalMarker("alice", "initially accepted");
+    const dismissedReply = `✅ Dismissed by @alice (initially accepted). Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+
+    // 1. Order check: supersede reply must run BEFORE resolveReviewThread on both verified and stranded viewerCanResolve:false threads.
+    const events: string[] = [];
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-reopened-verified",
+            path: "src/a.ts",
+            line: 50,
+            viewerCanResolve: false,
+            root: { id: 901, body: rootBody, login: bot.login },
+            replies: [{ id: 902, body: dismissedReply, login: bot.login }],
+          },
+          {
+            id: "t-reopened-stranded",
+            path: "gone.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 903, body: rootBody, login: bot.login },
+            replies: [{ id: 904, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        events.push(`resolve:${String(vars?.threadId)}`);
+      }
+      return baseGraphql(query, vars);
+    });
+    api.pulls.createReplyForReviewComment.mockImplementation(
+      async (...raw: unknown[]) => {
+        const args = raw[0] as { comment_id: number; body: string };
+        events.push(`reply:${args.comment_id}`);
+        return { data: { id: 999 } };
+      },
+    );
+
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([1])]]),
+    });
+    expect(events).toEqual([
+      "reply:901",
+      "resolve:t-reopened-verified",
+      "reply:903",
+      "resolve:t-reopened-stranded",
+    ]);
+
+    // 2. Failure check: if supersede reply throws, resolveReviewThread must NOT run (verified, outdated, and stranded).
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-reopened-fail-verified",
+            path: "src/a.ts",
+            line: 50,
+            viewerCanResolve: false,
+            root: { id: 911, body: rootBody, login: bot.login },
+            replies: [{ id: 912, body: dismissedReply, login: bot.login }],
+          },
+          {
+            id: "t-reopened-fail-stranded",
+            path: "gone.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 913, body: rootBody, login: bot.login },
+            replies: [{ id: 914, body: dismissedReply, login: bot.login }],
+          },
+          {
+            id: "t-reopened-fail-outdated",
+            path: "src/b.ts",
+            line: 10,
+            isOutdated: true,
+            viewerCanResolve: true,
+            root: {
+              id: 915,
+              body: `🔴 **Blocker** · \`code\`\n\nNull deref in b.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+            replies: [{ id: 916, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    api.pulls.createReplyForReviewComment.mockRejectedValue(
+      new Error("500 reply failed"),
+    );
+    await postReview(
+      api as never,
+      ref,
+      output,
+      [
+        {
+          path: "src/b.ts",
+          line: 10,
+          severity: "blocker",
+          body: "Null deref in b.",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNew,
+        priorSha: shaOld,
+        fileCount: 2,
+        headPaths: new Set(["src/a.ts", "src/b.ts"]),
+        touchedLinesByPath: new Map([["src/a.ts", new Set([1])]]),
+      },
+    );
+    expect(resolveCount()).toBe(0);
+
+    // 3. cleanupStrandedThreads also supersedes BEFORE resolving and skips resolve on supersede failure.
+    const cleanupEvents: string[] = [];
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-cleanup-reopened-ok",
+            path: "gone.ts",
+            viewerCanResolve: false,
+            root: { id: 921, body: rootBody, login: bot.login },
+            replies: [{ id: 922, body: dismissedReply, login: bot.login }],
+          },
+          {
+            id: "t-cleanup-reopened-fail",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 923, body: rootBody, login: bot.login },
+            replies: [{ id: 924, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    const baseCleanupGraphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        cleanupEvents.push(`resolve:${String(vars?.threadId)}`);
+      }
+      return baseCleanupGraphql(query, vars);
+    });
+    api.pulls.createReplyForReviewComment.mockImplementation(
+      async (...raw: unknown[]) => {
+        const args = raw[0] as { comment_id: number; body: string };
+        if (args.comment_id === 923) {
+          throw new Error("500 supersede reply failed");
+        }
+        cleanupEvents.push(`reply:${args.comment_id}`);
+        return { data: { id: 999 } };
+      },
+    );
+    const cleanupRes = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      logger,
+      { reviewerName: "code", headSha: shaNew },
+    );
+    expect(cleanupEvents).toEqual([
+      "reply:921",
+      "resolve:t-cleanup-reopened-ok",
+    ]);
+    expect(cleanupRes.sweptCount).toBe(1);
+    expect(cleanupRes.clearedThreadIds).toEqual(["t-cleanup-reopened-ok"]);
+  });
+
+  it("does not post dismissal-superseded on already-latched unresolvable verified threads", async () => {
+    const marker = formatDismissalMarker("alice", "accepted");
+    const dismissedReply = `✅ Dismissed by @alice (accepted). Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-first-forbidden",
+            path: "src/a.ts",
+            line: 10,
+            viewerCanResolve: false,
+            root: { id: 931, body: rootBody, login: bot.login },
+          },
+          {
+            id: "t-second-reopened",
+            path: "src/a.ts",
+            line: 50,
+            viewerCanResolve: false,
+            root: { id: 932, body: rootBody, login: bot.login },
+            replies: [{ id: 933, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      priorSha: shaOld,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([["src/a.ts", new Set([1])]]),
+    });
+    expect(resolveCount()).toBe(1);
+    expect(replyBodies()).toEqual([]);
+  });
+
+  it("does not classify HTTP 403 secondary/primary rate limits as FORBIDDEN or latch on them", async () => {
+    expect(
+      isResolveForbiddenError(
+        Object.assign(
+          new Error(
+            "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+          ),
+          { status: 403 },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isResolveForbiddenError(
+        Object.assign(new Error("API rate limit exceeded for installation"), {
+          status: 403,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isResolveForbiddenError(
+        Object.assign(new Error("Forbidden"), {
+          status: 403,
+          response: { headers: { "Retry-After": "60" } },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isResolveForbiddenError(
+        Object.assign(new Error("Request failed"), {
+          status: 403,
+          headers: { "x-ratelimit-remaining": "0" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isResolveForbiddenError(
+        Object.assign(new Error("GraphQL error"), {
+          status: 403,
+          errors: [
+            { type: "RATE_LIMITED", message: "API rate limit exceeded" },
+          ],
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isResolveForbiddenError(
+        Object.assign(new Error("Resource not accessible by integration"), {
+          status: 403,
+          errors: [{ type: "FORBIDDEN" }],
+        }),
+      ),
+    ).toBe(true);
+
+    // A transient 403 secondary rate limit on thread 1 must NOT latch forbidden or skip thread 2.
+    const localLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-rl-1",
+            path: "gone1.ts",
+            viewerCanResolve: false,
+            root: { id: 941, body: rootBody, login: bot.login },
+          },
+          {
+            id: "t-rl-2",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 942, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (
+        query.includes("resolveReviewThread") &&
+        vars?.threadId === "t-rl-1"
+      ) {
+        throw Object.assign(
+          new Error("You have exceeded a secondary rate limit"),
+          { status: 403, response: { headers: { "retry-after": "60" } } },
+        );
+      }
+      return baseGraphql(query, vars);
+    });
+    const res = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      localLogger as never,
+      { reviewerName: "code", headSha: shaNew },
+    );
+    expect(resolveCount()).toBe(2);
+    expect(res.sweptCount).toBe(1);
+    expect(res.clearedThreadIds).toEqual([]);
+    expect(replyBodies()).toEqual([]);
+    expect(
+      localLogger.warn.mock.calls.filter(([m]) =>
+        String(m).includes("Cannot resolve"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("never skips outdated re-anchored or viewerCanResolve:true threads after a FORBIDDEN response", async () => {
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-vtrue-forbidden",
+            path: "src/a.ts",
+            line: 50,
+            viewerCanResolve: true,
+            root: { id: 951, body: rootBody, login: bot.login },
+          },
+          {
+            id: "t-vtrue-outdated",
+            path: "src/b.ts",
+            line: 10,
+            isOutdated: true,
+            viewerCanResolve: true,
+            root: {
+              id: 952,
+              body: `🔴 **Blocker** · \`code\`\n\nNull deref in b.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-vtrue-ok",
+            path: "src/a.ts",
+            line: 60,
+            viewerCanResolve: true,
+            root: { id: 953, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const resolvedIds: string[] = [];
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        const id = String(vars?.threadId);
+        resolvedIds.push(id);
+        if (id === "t-vtrue-forbidden") {
+          throw Object.assign(
+            new Error("Resource not accessible by integration"),
+            { status: 403, errors: [{ type: "FORBIDDEN" }] },
+          );
+        }
+        return {};
+      }
+      return baseGraphql(query, vars);
+    });
+    await postReview(
+      api as never,
+      ref,
+      output,
+      [
+        {
+          path: "src/b.ts",
+          line: 10,
+          severity: "blocker",
+          body: "Null deref in b.",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNew,
+        priorSha: shaOld,
+        fileCount: 2,
+        headPaths: new Set(["src/a.ts", "src/b.ts"]),
+        touchedLinesByPath: new Map([["src/a.ts", new Set([1])]]),
+      },
+    );
+    expect(resolvedIds).toEqual([
+      "t-vtrue-forbidden",
+      "t-vtrue-outdated",
+      "t-vtrue-ok",
+    ]);
+  });
+
+  it("does not emit stranded-cleared info log when postStrandedClearedReply fails and avoids duplicate replies on reopened viewerCanResolve:true FORBIDDEN threads", async () => {
+    // 1. When postStrandedClearedReply fails (returns false), do NOT log "marked them cleared instead".
+    const failLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-reply-fails",
+            path: "gone.ts",
+            viewerCanResolve: false,
+            root: { id: 961, body: rootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    api.pulls.createReplyForReviewComment.mockRejectedValue(
+      new Error("500 reply failed"),
+    );
+    const failRes = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      failLogger as never,
+      { reviewerName: "code", headSha: shaNew },
+    );
+    expect(failRes.clearedThreadIds).toEqual([]);
+    expect(
+      failLogger.info.mock.calls.filter(([m]) =>
+        String(m).includes("marked them cleared instead"),
+      ),
+    ).toHaveLength(0);
+
+    // 2. Reopened viewerCanResolve:true stranded thread whose resolve fails with FORBIDDEN:
+    //    only the supersede reply is posted (no duplicate stranded-cleared reply or duplicate clearedThreadIds).
+    const marker = formatDismissalMarker("alice", "accepted");
+    const dismissedReply = `✅ Dismissed by @alice (accepted). Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-reopened-vtrue-forbid",
+            path: "gone.ts",
+            viewerCanResolve: true,
+            root: { id: 962, body: rootBody, login: bot.login },
+            replies: [{ id: 963, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(
+          new Error("Resource not accessible by integration"),
+          { status: 403, errors: [{ type: "FORBIDDEN" }] },
+        );
+      }
+      return baseGraphql(query, vars);
+    });
+    const cleanupRes = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(["kept.ts"]),
+      logger,
+      { reviewerName: "code", headSha: shaNew },
+    );
+    expect(replyBodies()).toHaveLength(1);
+    expect(replyBodies()[0]?.body).toContain("<!-- loupe:dismissal-superseded");
+    expect(cleanupRes.clearedThreadIds).toEqual(["t-reopened-vtrue-forbid"]);
+
+    // Same check in postReview for strandedIds:
+    let postMeta: readonly string[] | undefined;
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-reopened-vtrue-forbid-pr",
+            path: "gone.ts",
+            viewerCanResolve: true,
+            root: { id: 964, body: rootBody, login: bot.login },
+            replies: [{ id: 965, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    const baseGraphql2 = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(
+          new Error("Resource not accessible by integration"),
+          { status: 403, errors: [{ type: "FORBIDDEN" }] },
+        );
+      }
+      return baseGraphql2(query, vars);
+    });
+    await postReview(api as never, ref, output, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNew,
+      fileCount: 1,
+      headPaths: new Set(["src/a.ts"]),
+      onPublishMeta: (meta) => {
+        postMeta = meta.clearedThreadIds;
+      },
+    });
+    expect(replyBodies()).toHaveLength(1);
+    expect(replyBodies()[0]?.body).toContain("<!-- loupe:dismissal-superseded");
+    expect(postMeta).toEqual(["t-reopened-vtrue-forbid-pr"]);
   });
 });
 

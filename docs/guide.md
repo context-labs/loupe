@@ -172,8 +172,10 @@ Exposed tools:
 ## GitHub token
 
 Resolved in order: `--token` -> `GITHUB_TOKEN` -> `GH_TOKEN` -> `gh auth token`. Needs
-`pull-requests: write` to post, plus `contents: write` for GitHub's GraphQL
-`resolveReviewThread` mutation when using the default `priorComments: "resolve"`.
+`pull-requests: write` to post. When using `GITHUB_TOKEN`, granting optional
+`contents: write` also lets GitHub's GraphQL `resolveReviewThread` mutation
+auto-resolve fixed threads under the default `priorComments: "resolve"`
+(otherwise Loupe posts `Verified fixed` or clearance replies on open threads).
 In the Action, `checks: write` is optional and enables the fail-open Loupe Review
 check run.
 

@@ -5,7 +5,7 @@ Two workflows, one action. They are separate files so neither shows as a perpetu
 
 | Workflow | Event | Runs when | Permissions |
 | --- | --- | --- | --- |
-| review | `pull_request`: opened, synchronize, reopened, ready_for_review | PR is not a draft, its branch belongs to this repository, and any optional `paths` filter matches | `id-token: write`, `pull-requests: write`, `contents: write` (for `resolveReviewThread`; `contents: read` is enough only if automatic thread resolution is not wanted), optional `checks: write` ([Check run](./github-objects.md#check-run)) |
+| review | `pull_request`: opened, synchronize, reopened, ready_for_review | PR is not a draft, its branch belongs to this repository, and any optional `paths` filter matches | `id-token: write`, `pull-requests: write`, `contents: read` (optional `contents: write` if you want `GITHUB_TOKEN` to auto-resolve threads via GraphQL `resolveReviewThread`), optional `checks: write` ([Check run](./github-objects.md#check-run)) |
 | chat | `issue_comment`, `pull_request_review_comment` (created) | Comment is on a PR, contains `@loupe`, and its author is an owner, member, or collaborator | `id-token: write`, `pull-requests: write`, `contents: write` (for `@loupe fix`), optional `checks: write` ([Check run](./github-objects.md#check-run)) |
 
 ## Decision flow

@@ -1380,13 +1380,11 @@ export type PriorThreadSnapshot = {
 /** Prior loupe comments selected for cleanup or reconciliation, captured before the new review posts. */
 type PriorSnapshot = {
   readonly commentIds: readonly number[];
-  readonly threadIds: readonly string[];
   readonly threads: readonly PriorThreadSnapshot[];
 };
 
 const EMPTY_SNAPSHOT: PriorSnapshot = {
   commentIds: [],
-  threadIds: [],
   threads: [],
 };
 
@@ -2481,11 +2479,9 @@ async function snapshotPriorComments(
               (!scope || (c.path !== undefined && scope(c.path))),
           )
           .map((c) => c.id),
-        threadIds: [],
         threads: [],
       };
     }
-    const threadIds: string[] = [];
     const threads: PriorThreadSnapshot[] = [];
     let after: string | null = null;
     let pages = 0;
@@ -2527,6 +2523,8 @@ async function snapshotPriorComments(
             }
             if (parseTrustedDismissalReply(reply.body)) {
               hasPriorDismissalMarker = true;
+            } else if (isLoupeClearanceReply(reply.body)) {
+              hasPriorDismissalMarker = false;
             }
           }
         }
@@ -2571,11 +2569,10 @@ async function snapshotPriorComments(
             : {}),
         };
         threads.push(snap);
-        threadIds.push(t.id);
       }
       after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
     } while (after && ++pages < MAX_PAGES);
-    return { commentIds: [], threadIds, threads };
+    return { commentIds: [], threads };
   } catch (err) {
     logger.warn(
       "Could not look up prior loupe comments; leaving them in place",
@@ -2960,7 +2957,6 @@ export function reconcilePriorThreads(input: {
         prior: t,
         shouldReplyVerifiedFixed,
         needsReopenSupersede:
-          t.viewerCanResolve &&
           !shouldReplyVerifiedFixed &&
           t.hasPriorDismissalMarker &&
           t.rootCommentId !== undefined,
@@ -2991,18 +2987,76 @@ export function reconcilePriorThreads(input: {
   };
 }
 
-/** True when GitHub refused a thread resolve for lack of permission (403 / `FORBIDDEN`). */
-export function isResolveForbiddenError(err: unknown): boolean {
-  const status = (err as { status?: unknown } | null)?.status;
-  if (status === 403) return true;
-  const errors = (err as { errors?: ReadonlyArray<{ type?: unknown }> } | null)
-    ?.errors;
+const RATE_LIMIT_MSG_RE =
+  /secondary rate limit|api rate limit exceeded|rate limit exceeded|abuse detection/i;
+
+function isRateLimitError(err: unknown): boolean {
+  const rec = err as {
+    headers?: Record<string, unknown>;
+    response?: {
+      headers?: Record<string, unknown>;
+      data?: { message?: unknown };
+    };
+    errors?: ReadonlyArray<{ type?: unknown; message?: unknown }>;
+  } | null;
+  for (const headers of [rec?.response?.headers, rec?.headers]) {
+    if (!headers || typeof headers !== "object") continue;
+    for (const [k, v] of Object.entries(headers)) {
+      const lower = k.toLowerCase();
+      const val =
+        typeof v === "string"
+          ? v.trim()
+          : typeof v === "number"
+            ? String(v)
+            : "";
+      if (lower === "retry-after" && val !== "") {
+        return true;
+      }
+      if (lower === "x-ratelimit-remaining" && val === "0") {
+        return true;
+      }
+    }
+  }
+  if (Array.isArray(rec?.errors)) {
+    for (const e of rec.errors) {
+      if (
+        String(e?.type ?? "")
+          .toUpperCase()
+          .includes("RATE_LIMIT")
+      ) {
+        return true;
+      }
+      if (typeof e?.message === "string" && RATE_LIMIT_MSG_RE.test(e.message)) {
+        return true;
+      }
+    }
+  }
   if (
-    Array.isArray(errors) &&
-    errors.some((e) => String(e?.type ?? "").toUpperCase() === "FORBIDDEN")
+    typeof rec?.response?.data?.message === "string" &&
+    RATE_LIMIT_MSG_RE.test(rec.response.data.message)
   ) {
     return true;
   }
+  const msg = err instanceof Error ? err.message : String(err);
+  return RATE_LIMIT_MSG_RE.test(msg);
+}
+
+/** True when GitHub refused a thread resolve for lack of permission (403 / `FORBIDDEN`), excluding rate limits. */
+export function isResolveForbiddenError(err: unknown): boolean {
+  if (isRateLimitError(err)) return false;
+  const rec = err as {
+    status?: unknown;
+    response?: { status?: unknown };
+    errors?: ReadonlyArray<{ type?: unknown }>;
+  } | null;
+  if (
+    Array.isArray(rec?.errors) &&
+    rec.errors.some((e) => String(e?.type ?? "").toUpperCase() === "FORBIDDEN")
+  ) {
+    return true;
+  }
+  const status = rec?.status ?? rec?.response?.status;
+  if (status === 403) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return /forbidden|resource not accessible|viewer does not have permission|not allowed to resolve/i.test(
     msg,
@@ -3104,6 +3158,56 @@ async function postStrandedClearedReply(
 }
 
 /**
+ * Post a dismissal-superseded reply on a reopened thread that carries an
+ * unsuperseded `@loupe dismiss` marker BEFORE resolving it so bot resolution
+ * never leaves the old dismissal marker as the final reply. Returns `ok: false`
+ * if invalidation cannot be posted so callers skip resolving the thread.
+ */
+async function postReopenSupersedeReply(
+  octokit: Octokit,
+  ref: PullRef,
+  t: PriorThreadSnapshot,
+  logger: Logger,
+  headSha?: string,
+): Promise<{ readonly ok: boolean; readonly posted: boolean }> {
+  if (!t.hasPriorDismissalMarker) {
+    return { ok: true, posted: false };
+  }
+  if (
+    t.rootCommentId === undefined ||
+    typeof octokit.pulls?.createReplyForReviewComment !== "function"
+  ) {
+    logger.warn(
+      "Cannot post dismissal-superseded note on reopened thread; leaving thread open",
+      {
+        thread: t.threadId,
+        ...(t.rootCommentId !== undefined ? { comment: t.rootCommentId } : {}),
+      },
+    );
+    return { ok: false, posted: false };
+  }
+  try {
+    await replyToReviewComment(
+      octokit,
+      ref,
+      t.rootCommentId,
+      formatDismissalSupersededReply(headSha),
+    );
+    return { ok: true, posted: true };
+  } catch (err) {
+    logger.warn(
+      "Could not post dismissal-superseded note on reopened thread; leaving thread open",
+      {
+        thread: t.threadId,
+        comment: t.rootCommentId,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return { ok: false, posted: false };
+  }
+}
+
+/**
  * Apply the cleanup policy to a snapshot taken before posting. Each deletion
  * or resolution fails independently; a failure never blocks the others and
  * never touches anything outside the snapshot. With `strandedCleared`, threads
@@ -3164,7 +3268,6 @@ async function cleanupPriorComments(
       },
     );
   };
-  const snapshotById = new Map(snapshot.threads.map((t) => [t.threadId, t]));
   let activeRequestChangesPromise: Promise<boolean> | undefined;
   const checkActiveRequestChanges = (): Promise<boolean> =>
     (activeRequestChangesPromise ??= hasActiveSelfRequestChanges(
@@ -3172,64 +3275,78 @@ async function cleanupPriorComments(
       ref,
       logger,
     ));
-  let resolveForbidden = false;
   let resolveForbiddenWhenViewerFalse = false;
   let strandedFallbackCount = 0;
   let firstStrandedFallbackThreadId: string | undefined;
-  const resolveTargets =
-    snapshot.threadIds.length > 0
-      ? snapshot.threadIds
-      : snapshot.threads.map((t) => t.threadId);
-  for (const threadId of resolveTargets) {
-    const snap = snapshotById.get(threadId);
-    const viewerFalse = snap !== undefined && !snap.viewerCanResolve;
+  for (const snap of snapshot.threads) {
+    const viewerFalse = !snap.viewerCanResolve;
+    let forbiddenThisThread = viewerFalse && resolveForbiddenWhenViewerFalse;
     let forbiddenMsg: string | undefined;
-    const skipMutation =
-      resolveForbidden || (viewerFalse && resolveForbiddenWhenViewerFalse);
-    if (!skipMutation) {
+    let postedSupersede = false;
+    let resolved = false;
+    if (!forbiddenThisThread) {
+      const supersede = await postReopenSupersedeReply(
+        octokit,
+        ref,
+        snap,
+        logger,
+        strandedCleared?.headSha,
+      );
+      if (!supersede.ok) {
+        continue;
+      }
+      if (supersede.posted) {
+        postedSupersede = true;
+        clearedThreadIds.push(snap.threadId);
+      }
       try {
-        await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
+        await octokit.graphql(RESOLVE_THREAD_MUTATION, {
+          threadId: snap.threadId,
+        });
         sweptCount += 1;
+        resolved = true;
         continue;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (isResolveForbiddenError(err)) {
           if (viewerFalse) {
             resolveForbiddenWhenViewerFalse = true;
-          } else {
-            resolveForbidden = true;
           }
+          forbiddenThisThread = true;
           forbiddenMsg = msg;
         } else {
           logger.warn("Could not resolve a prior loupe thread", {
-            thread: threadId,
+            thread: snap.threadId,
             error: msg,
           });
           continue;
         }
       }
     }
-    if (strandedCleared && snap) {
-      if (
-        await postStrandedClearedReply(
-          octokit,
-          ref,
-          snap,
-          logger,
-          strandedCleared.reason,
-          strandedCleared.headSha,
-          checkActiveRequestChanges,
-        )
-      ) {
-        clearedThreadIds.push(threadId);
+    if (!resolved && forbiddenThisThread) {
+      if (strandedCleared) {
+        if (
+          !postedSupersede &&
+          (await postStrandedClearedReply(
+            octokit,
+            ref,
+            snap,
+            logger,
+            strandedCleared.reason,
+            strandedCleared.headSha,
+            checkActiveRequestChanges,
+          ))
+        ) {
+          clearedThreadIds.push(snap.threadId);
+          strandedFallbackCount += 1;
+          firstStrandedFallbackThreadId ??= snap.threadId;
+        }
+        if (snap.viewerCanResolve) {
+          warnCannotResolveOnce(snap.threadId, snap.path, forbiddenMsg);
+        }
+      } else {
+        warnCannotResolveOnce(snap.threadId, snap.path, forbiddenMsg);
       }
-      strandedFallbackCount += 1;
-      firstStrandedFallbackThreadId ??= threadId;
-      if (snap.viewerCanResolve) {
-        warnCannotResolveOnce(threadId, snap.path, forbiddenMsg);
-      }
-    } else {
-      warnCannotResolveOnce(threadId, snap?.path, forbiddenMsg);
     }
   }
   if (strandedCleared && strandedFallbackCount > 0 && !warnedCannotResolve) {
@@ -3238,7 +3355,7 @@ async function cleanupPriorComments(
       { count: strandedFallbackCount, thread: firstStrandedFallbackThreadId },
     );
   }
-  const n = snapshot.commentIds.length + resolveTargets.length;
+  const n = snapshot.commentIds.length + snapshot.threads.length;
   if (n > 0) logger.debug("Cleaned up prior loupe comments", { count: n });
   return { clearedThreadIds, sweptCount };
 }
@@ -8127,32 +8244,18 @@ export async function postReview(
     };
     const postReopenSupersede = async (
       t: PriorThreadSnapshot,
-    ): Promise<void> => {
-      if (
-        !t.hasPriorDismissalMarker ||
-        t.rootCommentId === undefined ||
-        typeof octokit.pulls?.createReplyForReviewComment !== "function"
-      ) {
-        return;
-      }
-      try {
-        await replyToReviewComment(
-          octokit,
-          ref,
-          t.rootCommentId,
-          formatDismissalSupersededReply(opts.headSha),
-        );
+    ): Promise<{ readonly ok: boolean; readonly posted: boolean }> => {
+      const res = await postReopenSupersedeReply(
+        octokit,
+        ref,
+        t,
+        logger,
+        opts.headSha,
+      );
+      if (res.posted) {
         clearedThreadIds.push(t.threadId);
-      } catch (err) {
-        logger.warn(
-          "Could not post dismissal-superseded note on reopened thread",
-          {
-            thread: t.threadId,
-            comment: t.rootCommentId,
-            error: err instanceof Error ? err.message : String(err),
-          },
-        );
       }
+      return res;
     };
 
     let activeRequestChangesPromise: Promise<boolean> | undefined;
@@ -8165,18 +8268,15 @@ export async function postReview(
 
     // GitHub reports `viewerCanResolve: false` on `GITHUB_TOKEN` even when
     // `contents: write` + `pull-requests: write` allow `resolveReviewThread`
-    // to succeed. Attempt the mutation directly and latch forbidden state
-    // after the first FORBIDDEN response so genuinely restricted tokens pay at
-    // most one failed mutation per run.
-    let resolveForbidden = false;
+    // to succeed. Probe `resolveReviewThread` on `!viewerCanResolve` threads
+    // and latch forbidden state after the first genuine permission FORBIDDEN
+    // so restricted tokens pay at most one failed mutation per run without
+    // suppressing genuinely resolvable `viewerCanResolve: true` threads.
     let resolveForbiddenWhenViewerFalse = false;
     const shouldSkipResolve = (viewerCanResolve: boolean): boolean =>
-      resolveForbidden ||
-      (!viewerCanResolve && resolveForbiddenWhenViewerFalse);
+      !viewerCanResolve && resolveForbiddenWhenViewerFalse;
     const markResolveForbidden = (viewerCanResolve: boolean): void => {
-      if (viewerCanResolve) {
-        resolveForbidden = true;
-      } else {
+      if (!viewerCanResolve) {
         resolveForbiddenWhenViewerFalse = true;
       }
     };
@@ -8209,43 +8309,44 @@ export async function postReview(
               },
             );
           }
-        } else if (verified.needsReopenSupersede) {
-          await postReopenSupersede(verified.prior);
         }
         let resolved = false;
+        let postedSupersede = false;
         let forbiddenThisThread = shouldSkipResolve(
           verified.prior.viewerCanResolve,
         );
         if (!forbiddenThisThread) {
-          try {
-            await resolveReviewThread(octokit, verified.prior.threadId);
-            resolved = true;
-          } catch (err) {
-            if (isResolveForbiddenError(err)) {
-              markResolveForbidden(verified.prior.viewerCanResolve);
-              forbiddenThisThread = true;
-              warnCannotResolveOnce(verified.prior.threadId, err);
-            } else {
-              logger.warn("Could not resolve a verified-fixed loupe thread", {
-                thread: verified.prior.threadId,
-                error: err instanceof Error ? err.message : String(err),
-              });
+          let canResolve = true;
+          if (!repliedVerified && verified.prior.hasPriorDismissalMarker) {
+            const supersede = await postReopenSupersede(verified.prior);
+            canResolve = supersede.ok;
+            postedSupersede = supersede.posted;
+          }
+          if (canResolve) {
+            try {
+              await resolveReviewThread(octokit, verified.prior.threadId);
+              resolved = true;
+            } catch (err) {
+              if (isResolveForbiddenError(err)) {
+                markResolveForbidden(verified.prior.viewerCanResolve);
+                forbiddenThisThread = true;
+                warnCannotResolveOnce(verified.prior.threadId, err);
+              } else {
+                logger.warn("Could not resolve a verified-fixed loupe thread", {
+                  thread: verified.prior.threadId,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
             }
           }
         } else {
           warnCannotResolveOnce(verified.prior.threadId);
         }
-        if (resolved) {
-          if (
-            !repliedVerified &&
-            !verified.needsReopenSupersede &&
-            verified.prior.hasPriorDismissalMarker
-          ) {
-            await postReopenSupersede(verified.prior);
-          }
-        } else if (
+        if (
+          !resolved &&
           forbiddenThisThread &&
           !repliedVerified &&
+          !postedSupersede &&
           !verified.prior.viewerCanResolve &&
           verified.prior.lastSelfReplyBotClearance &&
           isBlockingPriorThread(verified.prior) &&
@@ -8273,16 +8374,15 @@ export async function postReview(
           }
         }
       } else if (outdatedIds.has(priorThread.threadId)) {
-        if (shouldSkipResolve(priorThread.viewerCanResolve)) {
-          warnCannotResolveOnce(priorThread.threadId);
-          continue;
-        }
-        await postReopenSupersede(priorThread);
+        // Replacement inline comments were already posted for every thread in
+        // `outdatedIds` (gated on `viewerCanResolve: true` in reconciliation),
+        // so never skip resolving them due to an earlier forbidden latch.
+        const supersede = await postReopenSupersede(priorThread);
+        if (!supersede.ok) continue;
         try {
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {
           if (isResolveForbiddenError(err)) {
-            markResolveForbidden(priorThread.viewerCanResolve);
             warnCannotResolveOnce(priorThread.threadId, err);
           } else {
             logger.warn(
@@ -8298,12 +8398,15 @@ export async function postReview(
         let forbiddenThisThread = shouldSkipResolve(
           priorThread.viewerCanResolve,
         );
-        if (priorThread.viewerCanResolve && !forbiddenThisThread) {
-          await postReopenSupersede(priorThread);
-        }
         let resolved = false;
+        let postedSupersede = false;
         let forbiddenErr: unknown;
         if (!forbiddenThisThread) {
+          const supersede = await postReopenSupersede(priorThread);
+          if (!supersede.ok) {
+            continue;
+          }
+          postedSupersede = supersede.posted;
           try {
             await resolveReviewThread(octokit, priorThread.threadId);
             resolved = true;
@@ -8320,13 +8423,10 @@ export async function postReview(
             }
           }
         }
-        if (resolved) {
-          if (!priorThread.viewerCanResolve) {
-            await postReopenSupersede(priorThread);
-          }
-        } else if (forbiddenThisThread) {
+        if (!resolved && forbiddenThisThread) {
           if (
-            await postStrandedClearedReply(
+            !postedSupersede &&
+            (await postStrandedClearedReply(
               octokit,
               ref,
               priorThread,
@@ -8334,7 +8434,7 @@ export async function postReview(
               undefined,
               opts.headSha,
               checkActiveRequestChanges,
-            )
+            ))
           ) {
             clearedThreadIds.push(priorThread.threadId);
           }
