@@ -6972,12 +6972,18 @@ export async function upsertCombinedSummary(
         per_page: 100,
       },
     );
+  const selfComments = comments.filter((comment) =>
+    isExactActor(comment.user?.login, self),
+  );
+  const orderedSelfComments = orderSummaryCommentsByRecency(selfComments, self);
   // Only a comment with Loupe's own combined-summary structure (heading first,
-  // matching scope marker as the last line) is the prior summary. A shared-PAT
-  // comment that merely quotes the marker is neither overwritten nor trusted.
+  // matching scope marker as the last line) is the prior summary. Choose the
+  // most recently updated same-scope summary (matching `getLastReviewed`) so
+  // preserved sections, blocker state, and baselines stay consistent when
+  // concurrent runs created duplicate combined comments. A shared-PAT comment
+  // that merely quotes the marker is neither overwritten nor trusted.
   let priorTrusted: ReturnType<typeof parseTrustedCombinedSummary>;
-  const prior = [...comments].reverse().find((comment) => {
-    if (!isExactActor(comment.user?.login, self)) return false;
+  const prior = orderedSelfComments.find((comment) => {
     priorTrusted = parseTrustedCombinedSummary(comment.body, scope);
     return priorTrusted !== undefined;
   });
@@ -7018,14 +7024,11 @@ export async function upsertCombinedSummary(
   // combined and standalone comments are excluded so markers never leak.
   const latestRetainedByReviewer = new Map<string, string>();
   const supersededPreservedTokens = new Set<string>();
-  const selfComments = comments.filter((comment) =>
-    isExactActor(comment.user?.login, self),
-  );
   const activeSelfComments = selfComments.filter(
     (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
   );
   const commentsForRetainedScan: readonly ListedIssueComment[] = [
-    ...orderSummaryCommentsByRecency(selfComments, self),
+    ...orderedSelfComments,
   ]
     .reverse()
     .filter(

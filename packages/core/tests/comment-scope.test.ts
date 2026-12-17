@@ -1708,7 +1708,7 @@ describe("commentScope isolation", () => {
       updated_at: string;
       user: { login: string };
     }[] = [
-      // Older-created combined comment for "frontend", updated MORE recently with security@SHA_B.
+      // Older-created combined comment for "frontend", updated MORE recently with blocking security@SHA_B.
       {
         id: 30,
         node_id: "IC_30",
@@ -1719,7 +1719,10 @@ describe("commentScope isolation", () => {
           assembleCombinedSummary(
             [
               makeSection("code", SHA_A, { scope: "frontend" }),
-              makeSection("security", SHA_B, { scope: "frontend" }),
+              makeSection("security", SHA_B, {
+                scope: "frontend",
+                blockers: 1,
+              }),
             ],
             REF,
             { scope: "frontend" },
@@ -1727,7 +1730,7 @@ describe("commentScope isolation", () => {
           makeCombinedSummaryMarker("frontend"),
         ].join("\n\n"),
       },
-      // Later-created duplicate combined comment for "frontend" (selected as `prior`) with older security@SHA_A.
+      // Later-created duplicate combined comment for "frontend" with older clean security@SHA_A.
       {
         id: 31,
         node_id: "IC_31",
@@ -1747,6 +1750,7 @@ describe("commentScope isolation", () => {
         ].join("\n\n"),
       },
     ];
+    let updatedCommentId: number | undefined;
     const octokit = {
       users: {
         getAuthenticated: vi.fn(async () => ({
@@ -1759,6 +1763,7 @@ describe("commentScope isolation", () => {
         })),
         updateComment: vi.fn(
           async (params: { comment_id: number; body: string }) => {
+            updatedCommentId = params.comment_id;
             const target = comments.find((c) => c.id === params.comment_id);
             if (target) target.body = params.body;
             return { data: { id: params.comment_id } };
@@ -1788,6 +1793,9 @@ describe("commentScope isolation", () => {
       ),
       { scope: "frontend" },
     );
+    expect(updatedCommentId).toBe(30);
+    expect(updated.body).toContain("### security");
+    expect(updated.body).toContain('"security":{"b":1');
     expect(updated.body).toContain(
       `<!-- loupe:summary:frontend:security sha=${SHA_B} -->`,
     );
