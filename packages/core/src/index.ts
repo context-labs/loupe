@@ -29,6 +29,7 @@ import picomatch from "picomatch";
 
 import {
   changedFilesBetween,
+  changedFilesBetweenTrees,
   checkPublishable,
   cleanupStrandedThreads,
   clearScopeClearedStandaloneSummary,
@@ -171,6 +172,7 @@ import {
 import { validateFindings } from "./validate";
 import {
   MERGE_BASE_DELTA_CAP,
+  applyTypeCheckFailureToShadowEvaluation,
   buildNextPersistedPatchState,
   computeFileSkipFingerprint,
   evaluatePatchIdSkip,
@@ -179,6 +181,7 @@ import {
   type IncrementalConfig,
   type MergeBaseDeltaResult,
   type OpenThreadsLookupResult,
+  type PatchIdSkipEvaluation,
   type PersistedPatchState,
 } from "./patch-id";
 
@@ -2778,7 +2781,7 @@ export async function produceReview(
           req.runCache?.deltas,
           deltaKey,
           () =>
-            changedFilesBetween(octokit, req.ref, oldBaseSha, newBaseSha, {
+            changedFilesBetweenTrees(octokit, req.ref, oldBaseSha, newBaseSha, {
               ...(isCheckoutValidForHead(req, pull.headSha)
                 ? { workdir: req.workdir }
                 : {}),
@@ -3467,6 +3470,7 @@ async function produceReviewCore(input: {
     let mergeBaseDelta: MergeBaseDeltaResult | undefined;
     let patchIdSkippedCount = 0;
     let patchIdShadowWouldSkip = 0;
+    let pendingShadowEvaluation: PatchIdSkipEvaluation | undefined;
     let earlyTypeCheck: TypeCheckResult | undefined;
     let activeFiles: readonly DiffFile[] = files;
     let activeFocus: ReadonlySet<string> = focus;
@@ -3541,11 +3545,18 @@ async function produceReviewCore(input: {
       });
 
       if (patchIdSkipMode === "shadow") {
-        patchIdShadowWouldSkip = evaluation.wouldSkipFiles.length;
-        logger.info("Patch-id incremental skip shadow evaluation", {
-          reviewer: req.reviewerName ?? "default",
-          patchIdSkipShadow: evaluation,
-        });
+        if (verifyCommandExpected && overlapTypeCheck) {
+          // Keep primary review concurrent with verifyCommand and emit shadow
+          // telemetry once verification settles using the exact same clean
+          // predicate as `on` mode.
+          pendingShadowEvaluation = evaluation;
+        } else {
+          patchIdShadowWouldSkip = evaluation.wouldSkipFiles.length;
+          logger.info("Patch-id incremental skip shadow evaluation", {
+            reviewer: req.reviewerName ?? "default",
+            patchIdSkipShadow: evaluation,
+          });
+        }
       } else if (evaluation.wouldSkipFiles.length > 0) {
         // When verifyCommand is configured for this scope, always await its
         // completion before skipping any file; timeouts, spawn errors, or
@@ -4754,6 +4765,20 @@ async function produceReviewCore(input: {
         : primaryTypeCheck;
     if (req.signal?.aborted) {
       throw new Error("Review aborted");
+    }
+
+    if (pendingShadowEvaluation) {
+      const finalShadowEvaluation = isTypeCheckCleanForSkip(typeCheck)
+        ? pendingShadowEvaluation
+        : applyTypeCheckFailureToShadowEvaluation(
+            pendingShadowEvaluation,
+            files.map((f) => f.path),
+          );
+      patchIdShadowWouldSkip = finalShadowEvaluation.wouldSkipFiles.length;
+      logger.info("Patch-id incremental skip shadow evaluation", {
+        reviewer: req.reviewerName ?? "default",
+        patchIdSkipShadow: finalShadowEvaluation,
+      });
     }
 
     if (

@@ -194,16 +194,18 @@ export function computeFilePatchId(file: DiffFile): string | undefined {
 }
 
 /**
- * Compute a rebase-immune, whitespace-preserving SHA-256 fingerprint for a
+ * Compute a whitespace- and hunk-location-preserving SHA-256 fingerprint for a
  * single changed file.
  *
- * Like `git patch-id --stable`, hunk line-number offsets (`@@ -a,b +c,d @@`)
- * and hunk heading context are ignored so clean rebases keep the exact same
- * fingerprint. Unlike `git patch-id --stable`, every character of hunk content
+ * Unlike `git patch-id --stable`, every character of hunk headers
+ * (`@@ -oldStart,oldCount +newStart,newCount @@ <heading>`) and hunk content
  * (spaces, indentation, string-literal whitespace, blank lines, line
  * boundaries, hunk boundaries, and `\ No newline at end of file`) is preserved
- * verbatim so semantic edits like `"admin user"` -> `"adminuser"` or Python
- * indentation changes never collide.
+ * verbatim. Because the skip guard already blocks skipping whenever the merge
+ * base modified the file itself, an untouched base blob keeps identical hunk
+ * coordinates across clean rebases while rejecting both whitespace edits
+ * (`"admin user"` -> `"adminuser"`, Python indentation) and moving an edit
+ * between identical code blocks or functions.
  */
 export function computeFileStrictPatchId(file: DiffFile): string | undefined {
   if (!file.patch) return undefined;
@@ -224,7 +226,7 @@ export function computeFileStrictPatchId(file: DiffFile): string | undefined {
         before = m[2] !== undefined ? Number(m[2]) : 1;
         after = m[4] !== undefined ? Number(m[4]) : 1;
         sawHunk = true;
-        hash.update("\0@@\0\n", "utf8");
+        hash.update(`\0@@\0${rawLine}\n`, "utf8");
         continue;
       }
       if (!sawHunk) continue;
@@ -250,7 +252,7 @@ export function computeFileStrictPatchId(file: DiffFile): string | undefined {
           before = m[2] !== undefined ? Number(m[2]) : 1;
           after = m[4] !== undefined ? Number(m[4]) : 1;
           sawHunk = true;
-          hash.update("\0@@\0\n", "utf8");
+          hash.update(`\0@@\0${rawLine}\n`, "utf8");
           continue;
         }
       }
@@ -887,11 +889,16 @@ function nonRelativeSpecifierMatchesDelta(
   } else if (clean.includes("/")) {
     suffixTargets.push(clean.replace(/\.[a-z]+$/i, ""));
   } else {
-    // Bare single-segment import (e.g. `vitest`, `zod`, `react`): check workspace package dirs only.
+    // Bare single-segment import (e.g. `vitest`, `zod`, `react`, or Python `import helper`):
+    // check workspace package dirs and local Python module/package paths.
     for (const deltaPath of mergeBaseDelta) {
       if (
         deltaPath.startsWith(`packages/${clean}/`) ||
-        deltaPath.startsWith(`libs/${clean}/`)
+        deltaPath.startsWith(`libs/${clean}/`) ||
+        deltaPath === `${clean}.py` ||
+        deltaPath === `${clean}/__init__.py` ||
+        deltaPath.endsWith(`/${clean}.py`) ||
+        deltaPath.endsWith(`/${clean}/__init__.py`)
       ) {
         return true;
       }
@@ -1123,6 +1130,37 @@ export function evaluatePatchIdSkip(
     wouldSkipFiles,
     keptFiles,
     guardReasons,
+  };
+}
+
+/**
+ * Apply an unclean `verifyCommand` outcome (failed exit, timeout, skipped, or
+ * diagnostics) to an already-computed shadow evaluation so shadow telemetry
+ * reports the exact same skip count as `on` mode after overlapped verification
+ * settles.
+ */
+export function applyTypeCheckFailureToShadowEvaluation(
+  evaluation: PatchIdSkipEvaluation,
+  candidateOrder: readonly string[],
+): PatchIdSkipEvaluation {
+  const nextGuardReasons: Record<string, PatchIdGuardReason[]> = {};
+  for (const [path, reasons] of Object.entries(evaluation.guardReasons)) {
+    const patchMatched =
+      !reasons.includes("patch_id_missing") &&
+      !reasons.includes("patch_id_changed");
+    nextGuardReasons[path] =
+      patchMatched && !reasons.includes("type_check_failed")
+        ? [...reasons, "type_check_failed"]
+        : [...reasons];
+  }
+  for (const path of evaluation.wouldSkipFiles) {
+    nextGuardReasons[path] = ["type_check_failed"];
+  }
+  return {
+    ...evaluation,
+    wouldSkipFiles: [],
+    keptFiles: [...candidateOrder],
+    guardReasons: nextGuardReasons,
   };
 }
 

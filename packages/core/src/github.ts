@@ -980,6 +980,91 @@ export async function changedFilesBetween(
 }
 
 /**
+ * Exact two-tree changed file set between `oldSha` and `newSha` (used by the
+ * patch-id semantic-conflict guard across merge-base moves).
+ *
+ * Prefers local `git diff --name-only --no-renames` because it computes an
+ * exact two-tree diff (capturing rollbacks and diverged retargets as well as
+ * both old and new paths on renames, with no 300-file cap). Falls back to
+ * GitHub's three-dot `repos.compareCommits` only when the response proves
+ * `oldSha` is an ancestor of `newSha` (`status === "ahead"` or `"identical"`
+ * with matching `merge_base_commit.sha`) so three-dot compare equals the exact
+ * two-tree diff; rollbacks (`"behind"`), diverged bases (`"diverged"`),
+ * unproven ancestry, or >=300 files throw so callers fail open.
+ */
+export async function changedFilesBetweenTrees(
+  octokit: Octokit,
+  ref: PullRef,
+  oldSha: string,
+  newSha: string,
+  opts?: {
+    readonly workdir?: string;
+    readonly token?: string;
+    readonly logger?: Logger;
+  },
+): Promise<Set<string>> {
+  const normOld = oldSha.toLowerCase();
+  const normNew = newSha.toLowerCase();
+  if (normOld === normNew) return new Set();
+
+  if (opts?.workdir) {
+    const gitDelta = changedFilesBetweenViaGit(
+      opts.workdir,
+      oldSha,
+      newSha,
+      ref.pull_number,
+      opts.token,
+    );
+    if (gitDelta) {
+      return gitDelta;
+    }
+  }
+
+  const { data } = await octokit.repos.compareCommits({
+    owner: ref.owner,
+    repo: ref.repo,
+    base: oldSha,
+    head: newSha,
+  });
+  const status = typeof data.status === "string" ? data.status : undefined;
+  const mergeBaseSha =
+    typeof data.merge_base_commit?.sha === "string"
+      ? data.merge_base_commit.sha.toLowerCase()
+      : undefined;
+  if (status === "behind" || status === "diverged") {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} has status "${status}"; three-dot REST compare cannot prove exact two-tree delta`,
+    );
+  }
+  const ancestryProven =
+    ((status === "identical" || status === "ahead") &&
+      (!mergeBaseSha || mergeBaseSha === normOld)) ||
+    (!status && mergeBaseSha === normOld);
+  if (!ancestryProven) {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} did not prove ${oldSha.slice(0, 7)} is an ancestor of ${newSha.slice(0, 7)}`,
+    );
+  }
+  const files = data.files ?? [];
+  if (files.length >= COMPARE_FILE_CAP) {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} returned ${files.length} files (GitHub cap); merge-base delta may be incomplete`,
+    );
+  }
+  const paths = new Set<string>();
+  for (const file of files) {
+    paths.add(file.filename);
+    if (
+      typeof file.previous_filename === "string" &&
+      file.previous_filename.length > 0
+    ) {
+      paths.add(file.previous_filename);
+    }
+  }
+  return paths;
+}
+
+/**
  * Resolve the actual merge-base commit SHA between a PR's base branch tip and
  * its head commit. Prefers local `git merge-base` when both commits are
  * present in `opts.workdir`, falling back to GitHub's `repos.compareCommits`
@@ -6919,35 +7004,85 @@ export async function upsertCombinedSummary(
       })
     : "";
 
-  const retainedUnique = [
-    ...latestRetainedPatchesByReviewer.values(),
-    ...latestRetainedByReviewer.values(),
-  ];
+  const retainedShaMarkers = [...latestRetainedByReviewer.values()];
+  const retainedPatchMarkers = [...latestRetainedPatchesByReviewer.values()];
   const mandatoryTrailer = [
     ...(stateMarker ? [stateMarker] : []),
     COMBINED_SUMMARY_MARKER,
   ].join("\n\n");
-  const trailer = [...retainedUnique, mandatoryTrailer].join("\n\n");
   const FINAL_COMBINED_CAP = 65_000;
-  const maxMergedChars = Math.max(0, FINAL_COMBINED_CAP - trailer.length - 2);
+  const trimNote = "\n\n_(summary trimmed to fit GitHub comment limit)_";
   const trimmedMerged = mergedBody.trim();
-  const boundedMerged =
-    trimmedMerged.length > maxMergedChars
-      ? compactOversizedSections(trimmedMerged, maxMergedChars)
-      : trimmedMerged;
-  let markedBody = boundedMerged
-    ? [boundedMerged, trailer].join("\n\n")
-    : trailer;
+
+  // Reserve budget for retained reviewer SHA checkpoints before packing
+  // optional patch-id snapshots so optional patch markers never evict a
+  // reviewer's incremental SHA baseline.
+  const maxCriticalChars =
+    trimmedMerged.length > 0
+      ? Math.max(
+          mandatoryTrailer.length,
+          FINAL_COMBINED_CAP - trimNote.length - 2,
+        )
+      : FINAL_COMBINED_CAP;
+  const packedShaMarkers: string[] = [];
+  let criticalTrailer = mandatoryTrailer;
+  for (const shaMarker of retainedShaMarkers) {
+    const candidate = [...packedShaMarkers, shaMarker, mandatoryTrailer].join(
+      "\n\n",
+    );
+    if (candidate.length <= maxCriticalChars) {
+      packedShaMarkers.push(shaMarker);
+      criticalTrailer = candidate;
+    }
+  }
+
+  // Greedily pack optional patch markers only while leaving room for the
+  // summary body and critical trailer.
+  const MIN_BODY_HEADROOM = 4_096;
+  const patchBudgetFloor = trimmedMerged.length > 0 ? MIN_BODY_HEADROOM : 0;
+  const packedPatchMarkers: string[] = [];
+  let trailerWithPatches = criticalTrailer;
+  for (const patchMarker of retainedPatchMarkers) {
+    const candidate = [
+      ...packedPatchMarkers,
+      patchMarker,
+      criticalTrailer,
+    ].join("\n\n");
+    if (candidate.length + patchBudgetFloor + 2 <= FINAL_COMBINED_CAP) {
+      packedPatchMarkers.push(patchMarker);
+      trailerWithPatches = candidate;
+    }
+  }
+
+  const buildWithTrailer = (activeTrailer: string): string => {
+    const maxMergedChars = Math.max(
+      0,
+      FINAL_COMBINED_CAP - activeTrailer.length - 2,
+    );
+    const boundedMerged =
+      trimmedMerged.length > maxMergedChars
+        ? compactOversizedSections(trimmedMerged, maxMergedChars)
+        : trimmedMerged;
+    return boundedMerged
+      ? [boundedMerged, activeTrailer].join("\n\n")
+      : activeTrailer;
+  };
+
+  let markedBody = buildWithTrailer(trailerWithPatches);
+  // If compacted body + optional patch markers still exceed the comment cap,
+  // evict optional patch markers first while preserving retained SHA markers.
+  if (markedBody.length > FINAL_COMBINED_CAP && packedPatchMarkers.length > 0) {
+    markedBody = buildWithTrailer(criticalTrailer);
+  }
   if (markedBody.length > FINAL_COMBINED_CAP) {
-    const trimNote = "\n\n_(summary trimmed to fit GitHub comment limit)_";
     const allowedMerged = Math.max(
       0,
-      FINAL_COMBINED_CAP - mandatoryTrailer.length - trimNote.length - 2,
+      FINAL_COMBINED_CAP - criticalTrailer.length - trimNote.length - 2,
     );
     const compactBody = compactOversizedSections(trimmedMerged, allowedMerged);
     markedBody = [
       `${compactBody.slice(0, allowedMerged).trimEnd()}${trimNote}`,
-      mandatoryTrailer,
+      criticalTrailer,
     ]
       .filter(Boolean)
       .join("\n\n");
