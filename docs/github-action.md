@@ -171,7 +171,9 @@ and only works on same-repo branches, not forks.
 `harness`, `model`, `reasoning`, `verify-harness`, `verify-model`, `verify-reasoning`, `profile`,
 `verify`, `full`, `prompt-file`, `config`, `reviewer` (runs only the named
 reviewer from `config`; fails with an error listing available reviewers if it
-matches none), `dir`,
+matches none), `comment-scope` (optional slug isolating combined summaries,
+incremental reviewer baselines, check runs, and stale-review dismissal across
+concurrent workflows on the same PR; overrides `.loupe.json`), `dir`,
 `convention-paths`, `credential-providers`, `ensemble`, `skills`, `timezone`,
 `max-turns`, `verify-command`, `verify-command-globs`, `max-comments`, `cross-reviewer-dedup` (default
 `true`), `streaming-publication` (default empty / `false`; overrides
@@ -244,7 +246,7 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_PR_NUMBER`, `LOUPE_HARNESS`, `LOUPE_MODEL`, `LOUPE_REASONING`,
 `LOUPE_VERIFY_HARNESS`, `LOUPE_VERIFY_MODEL`, `LOUPE_VERIFY_REASONING`,
 `LOUPE_PROMPT_FILE`,
-`LOUPE_CONFIG`, `LOUPE_REVIEWER`, `LOUPE_DIR`, `LOUPE_CONVENTION_PATHS`,
+`LOUPE_CONFIG`, `LOUPE_REVIEWER`, `LOUPE_COMMENT_SCOPE` (optional scope slug matching `^[A-Za-z0-9._-]+$`, excluding `"combined"` and `"stale"`, isolating summaries, baselines, check runs, and stale-review dismissal across concurrent workflows on the same PR), `LOUPE_DIR`, `LOUPE_CONVENTION_PATHS`,
 `LOUPE_CREDENTIAL_PROVIDERS`, `LOUPE_INFISICAL_ENV`,
 `LOUPE_INFISICAL_PROJECT_ID`, `LOUPE_PROFILE`, `LOUPE_VERIFY`, `LOUPE_FULL`,
 `LOUPE_ENSEMBLE`, `LOUPE_SKILLS`, `LOUPE_TIMEZONE`, `LOUPE_MAX_TURNS`,

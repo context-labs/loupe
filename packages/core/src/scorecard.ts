@@ -9,6 +9,7 @@ import {
   type DismissalMarker,
   VERIFIED_FIXED_LINE_RE,
   getSelfLogin,
+  isAnyCombinedSummaryMarker,
   isBotLogin,
   isSameActor,
   parseFindingModelMarker,
@@ -1512,7 +1513,7 @@ function parseIssueCommentsForStatus(
     if (!body) continue;
     if (!isLoupeActor(comment.author, selfLogin)) continue;
 
-    if (body.includes("<!-- loupe:summary:combined -->")) {
+    if (isAnyCombinedSummaryMarker(body)) {
       loupeReviewed = true;
       const sectionRe =
         /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g;
@@ -1538,10 +1539,13 @@ function parseIssueCommentsForStatus(
     }
 
     const standaloneMatch =
-      /<!-- loupe:summary:(?!combined\b|stale\b)([^\s]+) sha=[0-9a-f]{7,40} -->/.exec(
+      /<!-- loupe:summary:(?!combined(?::|\b)|stale\b)([^\s]+) sha=[0-9a-f]{7,40} -->/.exec(
         body,
       );
-    const reviewer = standaloneMatch?.[1];
+    const rawToken = standaloneMatch?.[1];
+    const reviewer = rawToken?.includes(":")
+      ? rawToken.slice(rawToken.indexOf(":") + 1)
+      : rawToken;
     if (reviewer) {
       loupeReviewed = true;
       if (body.includes("<!-- loupe:summary:stale -->")) {

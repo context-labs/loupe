@@ -5391,4 +5391,48 @@ describe("static scope pre-filtering and summary upsert coalescing", () => {
     await runPromise;
     expect(summaryCalls).toHaveLength(2);
   });
+
+  it("wires commentScope end-to-end through reviewer inputs, check runs, combined summary, and stale-review dismissal", async () => {
+    reset();
+    mockPullTitle = "feat: scoped subrepo review";
+    const create = vi.fn(async () => ({ data: { id: 811 } }));
+    const update = vi.fn(async () => ({ data: { id: 811 } }));
+    mockChecks = { create, update };
+    const cfgPath = writeConfig([{ name: "code" }, { name: "security" }]);
+
+    await runReviews(
+      { ...baseConfig(cfgPath, true), commentScope: "api-subrepo" },
+      logger as any,
+    );
+
+    expect(producedCalls.map((c) => c.input.commentScope)).toEqual([
+      "api-subrepo",
+      "api-subrepo",
+    ]);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Loupe Review (api-subrepo)",
+        external_id: "loupe-review:api-subrepo",
+      }),
+    );
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 811,
+        name: "Loupe Review (api-subrepo)",
+        external_id: "loupe-review:api-subrepo",
+      }),
+    );
+    expect(mockUpsertCombinedSummary).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.stringContaining("## 🔍 Loupe review (api-subrepo)"),
+      expect.objectContaining({ scope: "api-subrepo" }),
+    );
+    expect(mockDismissStaleLoupeRequestChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ scope: "api-subrepo" }),
+    );
+  });
 });

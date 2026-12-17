@@ -47,6 +47,10 @@ inputs:
     description: "Run only this named reviewer from the config."
     required: false
     default: ""
+  comment-scope:
+    description: "Optional scope slug (letters, digits, '.', '_', '-') isolating combined summary comments, incremental reviewer baselines, check runs, and stale-review dismissal across concurrent workflows on the same PR. Overrides .loupe.json; unset = shared unscoped behavior."
+    required: false
+    default: ""
   profile:
     description: "Noise profile: quiet | chill | assertive. Overrides per-reviewer and top-level .loupe.json; default chill."
     required: false
@@ -165,6 +169,7 @@ runs:
         LOUPE_DIR: ${{ inputs.dir }}
         LOUPE_CONFIG: ${{ inputs.config }}
         LOUPE_REVIEWER: ${{ inputs.reviewer }}
+        LOUPE_COMMENT_SCOPE: ${{ inputs.comment-scope || env.LOUPE_COMMENT_SCOPE }}
         LOUPE_PROFILE: ${{ inputs.profile }}
         LOUPE_VERIFY: ${{ inputs.verify }}
         LOUPE_VERIFY_HARNESS: ${{ inputs.verify-harness }}

@@ -2,7 +2,9 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import {
+  COMMENT_SCOPE_RE,
   findDuplicateEnsembleLeg,
+  normalizeCommentScope,
   resolveWithin,
   type EnsembleLegSpec,
   type HarnessName,
@@ -81,6 +83,23 @@ const ensembleSchema = z
   });
 
 const REVIEWER_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const commentScopeSchema = z
+  .string()
+  .min(1)
+  .regex(
+    COMMENT_SCOPE_RE,
+    "commentScope must contain only letters, digits, '.', '_', or '-'",
+  )
+  .superRefine((value, ctx) => {
+    try {
+      normalizeCommentScope(value);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
 
 const reviewerSchema = z
   .object({
@@ -569,6 +588,8 @@ const configSchema = z
     timezone: z.string().optional(),
     /** One directory or several; several are reviewed together from the repo root. */
     dir: z.union([z.string(), z.array(z.string())]).optional(),
+    /** Optional scope slug isolating summary comments, baselines, check runs, and stale-review dismissal. */
+    commentScope: commentScopeSchema.optional(),
     maxTurns: z.number().int().positive().optional(),
     maxComments: z.number().int().positive().optional(),
     inlineDiffMaxChars: z.number().int().nonnegative().optional(),
@@ -637,6 +658,7 @@ export type LoupeSettings = {
   readonly profile?: Profile;
   readonly timezone?: string;
   readonly dirs?: readonly string[];
+  readonly commentScope?: string;
   readonly maxTurns?: number;
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
@@ -692,6 +714,7 @@ export function loadSettings(
     profile: c.profile,
     timezone: c.timezone,
     dirs: asDirs(c.dir),
+    commentScope: c.commentScope,
     maxTurns: c.maxTurns,
     maxComments: c.maxComments,
     inlineDiffMaxChars: c.inlineDiffMaxChars,
@@ -747,6 +770,7 @@ export type Reviewer = {
   readonly promptCache?: boolean;
   readonly cacheRetention?: PromptCacheRetention;
   readonly dirs?: readonly string[];
+  readonly commentScope?: string;
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
   readonly hotspots?: boolean;

@@ -12,9 +12,9 @@ import {
   aggregateReviewOutcomes,
   applyCarriedSummaryCounts,
   assembleCombinedSummary,
-  CHECK_RUN_EXTERNAL_ID,
   checkPrOpen,
   checkPublishable,
+  checkRunExternalId,
   cleanupStrandedThreads,
   computeFindingFingerprint,
   countSeverities,
@@ -766,6 +766,7 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
 function outcomeToSection(
   outcome: ReviewerOutcome,
   configured?: RowModelConfig,
+  scope?: string,
 ): CombinedSectionEntry {
   let content: string;
   let row: CombinedSummaryRow;
@@ -846,9 +847,9 @@ function outcomeToSection(
       encodeSummaryRow(row),
       SCOPE_CLEARED_STUB_MARKER,
       ...(outcome.result.resetBaseline
-        ? [makeBaselineResetMarker(outcome.name)]
+        ? [makeBaselineResetMarker(outcome.name, scope)]
         : sha && /^[0-9a-f]{40}$/.test(sha)
-          ? [makeSummaryMarker(outcome.name, sha)]
+          ? [makeSummaryMarker(outcome.name, sha, scope)]
           : []),
     ].join("\n");
   } else if (!outcome.result.summaryBody) {
@@ -925,23 +926,32 @@ export function renderProgressiveCombinedSummary(
   }[],
   outcomeSlots: readonly (ReviewerOutcome | undefined)[],
   ref?: PullRef,
+  opts?: { readonly scope?: string },
 ): string {
   const sections: CombinedSectionEntry[] = entries.map((entry, idx) => {
     const outcome = outcomeSlots[idx];
     return outcome
-      ? outcomeToSection(outcome, entry.input)
+      ? outcomeToSection(outcome, entry.input, opts?.scope)
       : pendingSection(entry.label, entry.input);
   });
-  return assembleCombinedSummary(sections, ref);
+  return assembleCombinedSummary(
+    sections,
+    ref,
+    opts?.scope ? { scope: opts.scope } : undefined,
+  );
 }
 
 export function renderCombinedSummary(
   outcomes: readonly ReviewerOutcome[],
   ref?: PullRef,
+  opts?: { readonly scope?: string },
 ): string {
   return assembleCombinedSummary(
-    outcomes.map((outcome) => outcomeToSection(outcome)),
+    outcomes.map((outcome) =>
+      outcomeToSection(outcome, undefined, opts?.scope),
+    ),
     ref,
+    opts?.scope ? { scope: opts.scope } : undefined,
   );
 }
 
@@ -1103,8 +1113,11 @@ function getChecksApi(
 }
 
 function checkRunNameForConfig(config: Config): string | undefined {
-  return config.reviewerFilter
-    ? `${DEFAULT_CHECK_RUN_NAME} (${config.reviewerFilter})`
+  const parts = [config.commentScope, config.reviewerFilter].filter(
+    (part): part is string => Boolean(part),
+  );
+  return parts.length > 0
+    ? `${DEFAULT_CHECK_RUN_NAME} (${parts.join(" / ")})`
     : undefined;
 }
 
@@ -1373,6 +1386,7 @@ async function startInProgressCheckRunFailOpen(
           headSha,
           logger,
           ...(checkName ? { name: checkName } : {}),
+          ...(config.commentScope ? { scope: config.commentScope } : {}),
           summary,
         },
       );
@@ -1461,7 +1475,7 @@ async function finalizeDanglingCheckRunFailOpen(
       status: "completed",
       conclusion,
       completed_at: new Date().toISOString(),
-      external_id: CHECK_RUN_EXTERNAL_ID,
+      external_id: checkRunExternalId(config.commentScope),
       output: { title, summary },
       request: { retries: 0 },
     });
@@ -1546,6 +1560,7 @@ async function publishCheckRunFailOpen(
         ...(ctx.prOpen === false ? { prOpen: false } : {}),
         ...(summaryFailed ? { summaryFailed: true } : {}),
         ...(checkName ? { name: checkName } : {}),
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
       },
     );
     if (checkRunIdForPublish !== undefined) {
@@ -1623,6 +1638,7 @@ async function runReviewsInner(
     inlineDiffMaxChars: config.inlineDiffMaxChars,
     sharding: config.sharding,
     maxComments: config.maxComments,
+    ...(config.commentScope ? { commentScope: config.commentScope } : {}),
     full,
     signal,
   };
@@ -3077,13 +3093,29 @@ async function runReviewsInner(
             });
           } else {
             try {
+              const progressiveOpts =
+                createdRequestChangesReviewIds.length > 0 || config.commentScope
+                  ? {
+                      ...(createdRequestChangesReviewIds.length > 0
+                        ? { createdReviewIds: createdRequestChangesReviewIds }
+                        : {}),
+                      ...(config.commentScope
+                        ? { scope: config.commentScope }
+                        : {}),
+                    }
+                  : undefined;
               await upsertCombinedSummary(
                 sharedOctokit,
                 ref,
-                renderProgressiveCombinedSummary(inputs, outcomeSlots, ref),
-                ...(createdRequestChangesReviewIds.length > 0
-                  ? [{ createdReviewIds: createdRequestChangesReviewIds }]
-                  : []),
+                renderProgressiveCombinedSummary(
+                  inputs,
+                  outcomeSlots,
+                  ref,
+                  config.commentScope
+                    ? { scope: config.commentScope }
+                    : undefined,
+                ),
+                ...(progressiveOpts ? [progressiveOpts] : []),
               );
             } catch (err: unknown) {
               logger.warn("Progressive combined summary upsert failed", {
@@ -4042,9 +4074,14 @@ async function runReviewsInner(
     const upserted = await upsertCombinedSummary(
       sharedOctokit,
       ref,
-      renderCombinedSummary(outcomes, ref),
+      renderCombinedSummary(
+        outcomes,
+        ref,
+        config.commentScope ? { scope: config.commentScope } : undefined,
+      ),
       {
         createdReviewIds: createdRequestChangesReviewIds,
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
         onPreparedBody: (body) => {
           combinedSummaryBody = body;
         },
@@ -4149,6 +4186,7 @@ async function runReviewsInner(
         hasActiveBlockers,
         degraded,
         incomplete,
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
         ...(typeof combinedSummaryBody === "string"
           ? { combinedSummaryBody }
           : {}),

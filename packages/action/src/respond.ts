@@ -2953,6 +2953,7 @@ export async function handleComment(
           runHeadSha: initialPr.head.sha,
           allowAnchoredInlineBlockers: true,
           requireSummary: true,
+          ...(config.commentScope ? { scope: config.commentScope } : {}),
         });
       }
     };

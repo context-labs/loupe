@@ -41,6 +41,7 @@ import {
   getHarness,
   isRetryableTurnError,
   piHarness,
+  quotaScopeKey,
   resolvePiModel,
   whipHarness,
   type HarnessContext,
@@ -3962,6 +3963,435 @@ process.exit(2);
         "anthropic/claude-opus-4-6",
         "openai/gpt-5.4",
       ]);
+    });
+
+    it("normalizes quotaScopeKey by (baseUrl, apiKeyEnv) for custom providers and provider id for built-in models", () => {
+      const workdir = makeTempDir("loupe-pi-quota-key-");
+      const whipConfig = {
+        provider: {
+          name: "proxy-a",
+          baseUrl: "https://API.Example.test/v1/",
+          apiKeyEnv: "PROXY_KEY_A",
+        },
+        providers: [
+          {
+            name: "proxy-a-dup",
+            baseUrl: "https://api.example.test/v1",
+            apiKeyEnv: "PROXY_KEY_A",
+            models: ["model-sibling"],
+          },
+          {
+            name: "proxy-a-other-key",
+            baseUrl: "https://api.example.test/v1",
+            apiKeyEnv: "PROXY_KEY_B",
+            models: ["model-other-key"],
+          },
+          {
+            name: "proxy-b",
+            baseUrl: "https://backup.example.test/v1",
+            apiKeyEnv: "PROXY_KEY_A",
+            models: ["model-other-host"],
+          },
+        ],
+        models: ["model-primary", "model-same-provider"],
+      };
+      const ctx = makeHarnessContext(workdir, {
+        whipConfig,
+        env: {
+          PROXY_KEY_A: "sk-key-a-1234567890",
+          PROXY_KEY_B: "sk-key-b-1234567890",
+          ANTHROPIC_API_KEY: "sk-ant-1234567890",
+          OPENAI_API_KEY: "sk-oai-1234567890",
+        },
+      });
+      const rPrimary = resolvePiModel("model-primary", ctx);
+      const rSameProv = resolvePiModel("model-same-provider", ctx);
+      const rDupHostKey = resolvePiModel("model-sibling", ctx);
+      const rOtherKey = resolvePiModel("model-other-key", ctx);
+      const rOtherHost = resolvePiModel("model-other-host", ctx);
+      const rAntOpus = resolvePiModel("anthropic/claude-opus-4-6", ctx);
+      const rAntSonnet = resolvePiModel("anthropic/claude-sonnet-4-6", ctx);
+      const rOpenAi = resolvePiModel("openai/gpt-5.4", ctx);
+
+      expect(quotaScopeKey(rPrimary)).toBe(quotaScopeKey(rSameProv));
+      expect(quotaScopeKey(rPrimary)).toBe(quotaScopeKey(rDupHostKey));
+      expect(quotaScopeKey(rPrimary)).not.toBe(quotaScopeKey(rOtherKey));
+      expect(quotaScopeKey(rPrimary)).not.toBe(quotaScopeKey(rOtherHost));
+      expect(quotaScopeKey(rAntOpus)).toBe(quotaScopeKey(rAntSonnet));
+      expect(quotaScopeKey(rAntOpus)).not.toBe(quotaScopeKey(rOpenAi));
+    });
+
+    it("skips same-(baseUrl, apiKeyEnv) siblings on quota errors (e.g. BudgetExceededError) while falling back to a different endpoint or key", async () => {
+      const workdir = makeTempDir("loupe-pi-quota-skip-");
+      const whipConfig = {
+        provider: {
+          name: "primary-gw",
+          baseUrl: "https://gw.example.test/v1/",
+          apiKeyEnv: "GW_KEY_1",
+        },
+        providers: [
+          {
+            name: "same-gw-same-key",
+            baseUrl: "https://gw.example.test/v1",
+            apiKeyEnv: "GW_KEY_1",
+            models: ["sibling-c"],
+          },
+          {
+            name: "same-gw-alt-key",
+            baseUrl: "https://gw.example.test/v1",
+            apiKeyEnv: "GW_KEY_2",
+            models: ["alt-key-model"],
+          },
+          {
+            name: "backup-gw",
+            baseUrl: "https://backup.example.test/v1",
+            apiKeyEnv: "GW_KEY_1",
+            models: ["backup-host-model"],
+          },
+        ],
+        models: ["primary-a", "sibling-b"],
+      };
+
+      // Case 1: BudgetExceededError on primary-a skips sibling-b and sibling-c
+      // (same baseUrl + apiKeyEnv), jumping straight to alt-key-model (different apiKeyEnv).
+      const seen1: string[] = [];
+      const streamFn1: StreamFn = (model) => {
+        seen1.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.id === "primary-a") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "BudgetExceededError: API key monthly spend limit exceeded",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const res1 = await piHarness({
+        streamFn: streamFn1,
+        maxTurnRetries: 1,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "primary-a",
+          whipConfig,
+          fallbackModels: ["sibling-b", "sibling-c", "alt-key-model"],
+          env: {
+            GW_KEY_1: "sk-gw-key-1-exhausted",
+            GW_KEY_2: "sk-gw-key-2-healthy",
+          },
+        }),
+      );
+      expect(res1).toBe('{"summary":"ok","findings":[]}');
+      expect(seen1).toEqual([
+        "primary-gw/primary-a",
+        "same-gw-alt-key/alt-key-model",
+      ]);
+
+      // Case 2: All fallbacks share the exhausted (baseUrl, apiKeyEnv) bucket -> fail immediately with 0 fallback attempts.
+      const seen2: string[] = [];
+      const streamFn2: StreamFn = (model) => {
+        seen2.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const err = makeAssistantMessage(
+            model,
+            [],
+            "error",
+            "BudgetExceededError: budget exhausted",
+          );
+          stream.push({ type: "error", reason: "error", error: err });
+        });
+        return stream;
+      };
+
+      await expect(
+        piHarness({
+          streamFn: streamFn2,
+          maxTurnRetries: 1,
+          retryBaseDelayMs: 1,
+        }).review(
+          makeHarnessContext(workdir, {
+            agentic: false,
+            model: "primary-a",
+            whipConfig,
+            fallbackModels: ["sibling-b", "sibling-c"],
+            env: { GW_KEY_1: "sk-gw-key-1-exhausted" },
+          }),
+        ),
+      ).rejects.toMatchObject({ kind: "quota" });
+      expect(seen2).toEqual(["primary-gw/primary-a"]);
+
+      // Case 3: Quota error on primary-a falls back to backup-host-model (different baseUrl).
+      const seen3: string[] = [];
+      const streamFn3: StreamFn = (model) => {
+        seen3.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.id === "primary-a") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 insufficient_quota",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "served by backup host" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+      const res3 = await piHarness({
+        streamFn: streamFn3,
+        maxTurnRetries: 1,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "primary-a",
+          whipConfig,
+          fallbackModels: ["sibling-b", "backup-host-model"],
+          env: { GW_KEY_1: "sk-gw-key-1-shared" },
+        }),
+      );
+      expect(res3).toBe("served by backup host");
+      expect(seen3).toEqual([
+        "primary-gw/primary-a",
+        "backup-gw/backup-host-model",
+      ]);
+
+      // Case 4: Built-in provider quota skips sibling on same provider and falls back to another provider.
+      const seen4: string[] = [];
+      const streamFn4: StreamFn = (model) => {
+        seen4.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 402 credit balance is too low",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "served by openai" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+      const res4 = await piHarness({
+        streamFn: streamFn4,
+        maxTurnRetries: 1,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          fallbackModels: ["anthropic/claude-sonnet-4-6", "openai/gpt-5.4"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-exhausted",
+            OPENAI_API_KEY: "sk-openai-healthy",
+          },
+        }),
+      );
+      expect(res4).toBe("served by openai");
+      expect(seen4).toEqual(["anthropic/claude-opus-4-6", "openai/gpt-5.4"]);
+
+      // Case 5: Non-quota error (503) still falls back to sibling model on same provider/key.
+      const seen5: string[] = [];
+      const streamFn5: StreamFn = (model) => {
+        seen5.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.id === "primary-a") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 503 overloaded",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: "served by sibling on 503" }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+      const res5 = await piHarness({
+        streamFn: streamFn5,
+        maxTurnRetries: 0,
+        retryBaseDelayMs: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "primary-a",
+          whipConfig,
+          fallbackModels: ["sibling-b"],
+          env: { GW_KEY_1: "sk-gw-key-1-healthy" },
+        }),
+      );
+      expect(res5).toBe("served by sibling on 503");
+      expect(seen5).toEqual(["primary-gw/primary-a", "primary-gw/sibling-b"]);
+    });
+
+    it("appends JSON-only output instruction to wrap-up and empty-text recovery prompts", async () => {
+      const workdir = makeTempDir("loupe-pi-json-recovery-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+
+      const extractLastUserPrompt = (
+        messages: TranscriptContext["messages"],
+      ): string | undefined => {
+        const userTexts = messages
+          .filter((m) => m.role === "user")
+          .map((m) =>
+            typeof m.content === "string"
+              ? m.content
+              : m.content
+                  .filter((b) => b.type === "text")
+                  .map((b) => b.text)
+                  .join("\n"),
+          );
+        return userTexts[userTexts.length - 1];
+      };
+
+      // 1. maxTurns wrap-up prompt includes the JSON-only reminder.
+      const wrapUpPrompts: string[] = [];
+      let wrapCall = 0;
+      const wrapStreamFn: StreamFn = (model, context) => {
+        wrapCall += 1;
+        const last = extractLastUserPrompt(context.messages);
+        if (last) wrapUpPrompts.push(last);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (wrapCall === 1) {
+            const toolMsg = makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "tc-wrap-1",
+                  name: "read_file",
+                  arguments: { path: "a.ts" },
+                },
+              ],
+              "toolUse",
+            );
+            stream.push({ type: "start", partial: toolMsg });
+            stream.push({ type: "done", reason: "toolUse", message: toolMsg });
+            return;
+          }
+          const finalMsg = makeAssistantMessage(
+            model,
+            [
+              {
+                type: "text",
+                text: '{"summary":"No issues found.","findings":[]}',
+              },
+            ],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const wrapRes = await piHarness({ streamFn: wrapStreamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-1234" },
+        }),
+      );
+      expect(wrapRes).toBe('{"summary":"No issues found.","findings":[]}');
+      const wrapUpPrompt = wrapUpPrompts.find((p) =>
+        p.includes("You have reached the inspection turn limit."),
+      );
+      expect(wrapUpPrompt).toContain(
+        "Respond with ONLY the single required JSON object (no prose or Markdown fences).",
+      );
+
+      // 2. Empty-text recovery prompt includes the JSON-only reminder.
+      const emptyPrompts: string[] = [];
+      let emptyCall = 0;
+      const emptyStreamFn: StreamFn = (model, context) => {
+        emptyCall += 1;
+        const last = extractLastUserPrompt(context.messages);
+        if (last) emptyPrompts.push(last);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (emptyCall === 1) {
+            const emptyMsg = makeAssistantMessage(model, [], "stop");
+            stream.push({ type: "start", partial: emptyMsg });
+            stream.push({ type: "done", reason: "stop", message: emptyMsg });
+            return;
+          }
+          const finalMsg = makeAssistantMessage(
+            model,
+            [
+              {
+                type: "text",
+                text: '{"summary":"No issues found.","findings":[]}',
+              },
+            ],
+            "stop",
+          );
+          stream.push({ type: "start", partial: finalMsg });
+          stream.push({ type: "done", reason: "stop", message: finalMsg });
+        });
+        return stream;
+      };
+
+      const emptyRes = await piHarness({ streamFn: emptyStreamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 4,
+          model: "anthropic/claude-opus-4-6",
+          env: { ANTHROPIC_API_KEY: "sk-ant-test-1234" },
+        }),
+      );
+      expect(emptyRes).toBe('{"summary":"No issues found.","findings":[]}');
+      const emptyRecoveryPrompt = emptyPrompts.find((p) =>
+        p.includes("Your previous response contained no final output text."),
+      );
+      expect(emptyRecoveryPrompt).toContain(
+        "Respond with ONLY the single required JSON object (no prose or Markdown fences).",
+      );
     });
 
     it.each([false, true])(

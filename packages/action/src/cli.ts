@@ -188,7 +188,9 @@ export async function runCliAggregateStaleDismissal(
   octokit: Parameters<typeof dismissStaleLoupeRequestChanges>[0],
   ref: PullRef,
   logger: Logger,
-  input: Parameters<typeof cliAggregateDismissalHeadSha>[0],
+  input: Parameters<typeof cliAggregateDismissalHeadSha>[0] & {
+    readonly scope?: string;
+  },
   dismiss: typeof dismissStaleLoupeRequestChanges = dismissStaleLoupeRequestChanges,
 ): Promise<boolean> {
   const runHeadSha = cliAggregateDismissalHeadSha(input);
@@ -204,6 +206,7 @@ export async function runCliAggregateStaleDismissal(
     degraded: false,
     incomplete: false,
     requireSummary: true,
+    ...(input.scope ? { scope: input.scope } : {}),
     inRunClearedThreadIds: new Set(
       input.results.flatMap((r) => r.clearedThreadIds ?? []),
     ),
@@ -1260,6 +1263,9 @@ program
           maxComments,
           priorComments,
           whipConfig: settings.whip,
+          ...(settings.commentScope
+            ? { commentScope: settings.commentScope }
+            : {}),
         };
 
         if (opts.config) {
@@ -1382,6 +1388,9 @@ program
                 failed,
                 filtered: dismissalPlan.filtered,
                 dryRun: opts.dryRun,
+                ...(settings.commentScope
+                  ? { scope: settings.commentScope }
+                  : {}),
               },
             );
           }

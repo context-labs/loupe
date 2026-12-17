@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 import {
   findDuplicateEnsembleLeg,
+  normalizeCommentScope,
   type EnsembleLegSpec,
   type HarnessName,
   type PriorComments,
@@ -77,6 +78,7 @@ const envSchema = z.object({
   LOUPE_DIR: optionalInput,
   LOUPE_CONFIG: z.string().optional(),
   LOUPE_REVIEWER: z.string().optional(),
+  LOUPE_COMMENT_SCOPE: optionalInput,
   LOUPE_PROFILE: optionalInput,
   LOUPE_VERIFY: optionalInput
     .pipe(z.enum(["true", "false"]).optional())
@@ -215,6 +217,8 @@ export type Config = {
   readonly guidance?: string;
   readonly configPath?: string;
   readonly reviewerFilter?: string;
+  /** Optional scope slug isolating combined summaries, baselines, check runs, and stale-review dismissal. */
+  readonly commentScope?: string;
   readonly profile: Profile;
   readonly verify: boolean;
   readonly full: boolean;
@@ -416,6 +420,8 @@ export function loadConfig(
       : undefined,
     configPath,
     reviewerFilter: env.LOUPE_REVIEWER,
+    commentScope:
+      normalizeCommentScope(env.LOUPE_COMMENT_SCOPE) ?? file.commentScope,
     profile: explicitProfile ?? file.profile ?? "chill",
     verify: env.LOUPE_VERIFY ?? file.verify ?? true,
     full: env.LOUPE_FULL,

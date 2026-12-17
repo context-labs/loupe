@@ -3,6 +3,7 @@ import type { Octokit } from "@octokit/rest";
 
 import {
   countSeverities,
+  normalizeCommentScope,
   parseSummaryRow,
   type CombinedSummaryRow,
   type ReviewDiagnostics,
@@ -24,6 +25,18 @@ export const MAX_CHECK_RUN_ANNOTATIONS = 50;
  * owned by something else (e.g. a workflow job literally named "Loupe Review").
  */
 export const CHECK_RUN_EXTERNAL_ID = "loupe-review";
+
+/**
+ * Compute the GitHub Check Run `external_id` for an optional `commentScope`,
+ * isolating concurrent workflows on the same PR while keeping unscoped runs
+ * byte-identical to `CHECK_RUN_EXTERNAL_ID`.
+ */
+export function checkRunExternalId(scope?: string): string {
+  const normalized = normalizeCommentScope(scope);
+  return normalized
+    ? `${CHECK_RUN_EXTERNAL_ID}:${normalized}`
+    : CHECK_RUN_EXTERNAL_ID;
+}
 
 const MAX_ANNOTATION_TITLE = 255;
 const MAX_ANNOTATION_MESSAGE = 4_000;
@@ -650,6 +663,8 @@ export type CreateInProgressCheckRunOptions = {
   readonly headSha: string;
   readonly logger: Logger;
   readonly name?: string;
+  /** Optional `commentScope` isolating check-run name and `external_id`. */
+  readonly scope?: string;
   readonly detailsUrl?: string;
   readonly title?: string;
   readonly summary?: string;
@@ -684,6 +699,8 @@ export type PublishCheckRunOptions = {
   /** Optional explicit coverage diagnostics shown in the check summary when degraded. */
   readonly degradedReason?: string;
   readonly name?: string;
+  /** Optional `commentScope` isolating check-run name and `external_id`. */
+  readonly scope?: string;
   readonly detailsUrl?: string;
   /**
    * Final freshness gate run on the resolved head right before writing. A
@@ -787,7 +804,11 @@ export async function createInProgressCheckRun(
   opts: CreateInProgressCheckRunOptions,
 ): Promise<CreateInProgressCheckRunResult> {
   const { logger } = opts;
-  const name = opts.name?.trim() || DEFAULT_CHECK_RUN_NAME;
+  const scope = normalizeCommentScope(opts.scope);
+  const externalId = checkRunExternalId(scope);
+  const name =
+    opts.name?.trim() ||
+    (scope ? `${DEFAULT_CHECK_RUN_NAME} (${scope})` : DEFAULT_CHECK_RUN_NAME);
   try {
     const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
       ?.checks;
@@ -804,7 +825,7 @@ export async function createInProgressCheckRun(
       head_sha: opts.headSha,
       status: "in_progress",
       started_at: new Date().toISOString(),
-      external_id: CHECK_RUN_EXTERNAL_ID,
+      external_id: externalId,
       ...(opts.detailsUrl ? { details_url: opts.detailsUrl } : {}),
       output: {
         title: truncate(
@@ -866,7 +887,11 @@ export async function publishReviewCheckRun(
   opts: PublishCheckRunOptions,
 ): Promise<CheckRunPublishResult> {
   const { logger } = opts;
-  const name = opts.name?.trim() || DEFAULT_CHECK_RUN_NAME;
+  const scope = normalizeCommentScope(opts.scope);
+  const externalId = checkRunExternalId(scope);
+  const name =
+    opts.name?.trim() ||
+    (scope ? `${DEFAULT_CHECK_RUN_NAME} (${scope})` : DEFAULT_CHECK_RUN_NAME);
   try {
     const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
       ?.checks;
@@ -910,7 +935,7 @@ export async function publishReviewCheckRun(
       status: "completed",
       conclusion,
       completed_at: new Date().toISOString(),
-      external_id: CHECK_RUN_EXTERNAL_ID,
+      external_id: externalId,
       ...(opts.detailsUrl ? { details_url: opts.detailsUrl } : {}),
       // Check run writes are not idempotent (create duplicates the run, update
       // appends annotations), so never let the shared Octokit blindly retry.
@@ -934,7 +959,7 @@ export async function publishReviewCheckRun(
           per_page: 100,
         });
         const own = (data.check_runs ?? [])
-          .filter((r) => r.external_id === CHECK_RUN_EXTERNAL_ID)
+          .filter((r) => r.external_id === externalId)
           .sort((a, b) => b.id - a.id)[0];
         if (own && (own.output?.annotations_count ?? 0) === 0) {
           existingId = own.id;

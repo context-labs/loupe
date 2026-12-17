@@ -192,7 +192,7 @@ specific edit and push it), `@loupe dismiss [reason]` (inside a Loupe review
 thread, record a permanent dismissal and resolve it), `@loupe <question>` (Q&A
 grounded in the diff and thread context), and `@loupe help`. Inputs mirror
 the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
-`prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`,
+`comment-scope`, `prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `full`, `max-turns`,
 `verify-command`, `verify-command-globs`, `max-comments`, `prompt-cache`,
 `cache-retention`, `prior-comments`,

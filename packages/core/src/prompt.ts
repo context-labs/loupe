@@ -173,7 +173,8 @@ with the diff line number (it becomes an inline comment). Reserve "concerns" for
 truly PR-wide issues with no line to point at. Keep every text field crisp and
 scannable (avoid em dashes); put caller and absence-verification lists in
 "checked", not "summary". Empty arrays when nothing to say. "highlights" usually
-empty.`.trim();
+empty. Even when no issues are found, NEVER reply in plain prose. Always emit a
+valid JSON object, e.g. {"summary":"No issues found.","checked":[],"findings":[],"concerns":[]}.`.trim();
 
 const PROFILE_DIRECTIVE: Record<Profile, string> = {
   quiet:
@@ -658,6 +659,9 @@ export function buildUserPrompt(input: UserPromptInput): string {
     "Pull request metadata (title and description):",
     prMetadataBody,
   );
+  const closingJsonReminder =
+    "Return ONLY one raw JSON object matching the required review schema (no prose outside JSON, no Markdown fences), even when no issues are found.";
+
   // For sharded reviews, place the shared PR prefix (metadata + full file tree)
   // first so all shards share the longest possible KV prompt-cache prefix.
   if (input.shard) {
@@ -679,6 +683,7 @@ export function buildUserPrompt(input: UserPromptInput): string {
       incidentMemoryNote,
       priorDiscussionsNote,
       diffSection,
+      closingJsonReminder,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -700,6 +705,7 @@ export function buildUserPrompt(input: UserPromptInput): string {
     priorDiscussionsNote,
     largePrNote,
     diffSection,
+    closingJsonReminder,
   ]
     .filter(Boolean)
     .join("\n\n");

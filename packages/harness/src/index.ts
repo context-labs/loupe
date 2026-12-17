@@ -44,6 +44,7 @@ export {
   isRetryableTurnError,
   lengthRecoveryThinkingLevel,
   piHarness,
+  quotaScopeKey,
   resolvePiModel,
   wrapUpThinkingLevel,
   type CompactPiContextOptions,
