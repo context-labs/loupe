@@ -1380,13 +1380,11 @@ export type PriorThreadSnapshot = {
 /** Prior loupe comments selected for cleanup or reconciliation, captured before the new review posts. */
 type PriorSnapshot = {
   readonly commentIds: readonly number[];
-  readonly threadIds: readonly string[];
   readonly threads: readonly PriorThreadSnapshot[];
 };
 
 const EMPTY_SNAPSHOT: PriorSnapshot = {
   commentIds: [],
-  threadIds: [],
   threads: [],
 };
 
@@ -2481,11 +2479,9 @@ async function snapshotPriorComments(
               (!scope || (c.path !== undefined && scope(c.path))),
           )
           .map((c) => c.id),
-        threadIds: [],
         threads: [],
       };
     }
-    const threadIds: string[] = [];
     const threads: PriorThreadSnapshot[] = [];
     let after: string | null = null;
     let pages = 0;
@@ -2527,6 +2523,11 @@ async function snapshotPriorComments(
             }
             if (parseTrustedDismissalReply(reply.body)) {
               hasPriorDismissalMarker = true;
+            } else if (
+              isLoupeClearanceReply(reply.body) ||
+              reply.body.startsWith(REFLAG_MARKER)
+            ) {
+              hasPriorDismissalMarker = false;
             }
           }
         }
@@ -2571,13 +2572,10 @@ async function snapshotPriorComments(
             : {}),
         };
         threads.push(snap);
-        if (t.viewerCanResolve) {
-          threadIds.push(t.id);
-        }
       }
       after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
     } while (after && ++pages < MAX_PAGES);
-    return { commentIds: [], threadIds, threads };
+    return { commentIds: [], threads };
   } catch (err) {
     logger.warn(
       "Could not look up prior loupe comments; leaving them in place",
@@ -2610,6 +2608,11 @@ export type ReconciliationPlan = {
   readonly kept: readonly KeptPriorThread[];
   /** Matched prior threads that GitHub marked Outdated while the finding still exists on a live diff line (resolve silently and re-anchor). */
   readonly toResolveOutdated: readonly PriorThreadSnapshot[];
+  /** Paired finding + outdated prior thread for each entry in `toResolveOutdated`. */
+  readonly toReanchorOutdated?: readonly {
+    readonly finding: Finding;
+    readonly prior: PriorThreadSnapshot;
+  }[];
   /** Unmatched prior open threads on reassessed files that still exist at HEAD (reply verified-fixed when touched + resolve). */
   readonly toVerifyFixedAndResolve: readonly VerifiedFixedThread[];
   /** Unmatched prior open threads whose files vanished from HEAD (resolve without verified-fixed reply). */
@@ -2898,6 +2901,10 @@ export function reconcilePriorThreads(input: {
   const toPost: Finding[] = [];
   const kept: KeptPriorThread[] = [];
   const toResolveOutdated: PriorThreadSnapshot[] = [];
+  const toReanchorOutdated: {
+    readonly finding: Finding;
+    readonly prior: PriorThreadSnapshot;
+  }[] = [];
   let upgradedToBlocker = false;
   for (const finding of inline) {
     const prior = matchedByFinding.get(finding);
@@ -2908,8 +2915,13 @@ export function reconcilePriorThreads(input: {
     // If GitHub collapsed the old thread as Outdated while the finding still
     // exists on a live diff line, resolve the outdated thread cleanly and post
     // the active finding on the live line so blockers never hide under Outdated.
+    // Keep the conservative viewerCanResolve guard here: unlike verified-fixed
+    // and stranded cleanup, re-anchoring posts a replacement comment BEFORE
+    // resolving the old thread, so a FORBIDDEN resolve would leave both open
+    // and violate NoDuplicateOpenThreads.
     if (prior.isOutdated && prior.viewerCanResolve) {
       toResolveOutdated.push(prior);
+      toReanchorOutdated.push({ finding, prior });
       toPost.push(finding);
       continue;
     }
@@ -2958,7 +2970,6 @@ export function reconcilePriorThreads(input: {
         prior: t,
         shouldReplyVerifiedFixed,
         needsReopenSupersede:
-          t.viewerCanResolve &&
           !shouldReplyVerifiedFixed &&
           t.hasPriorDismissalMarker &&
           t.rootCommentId !== undefined,
@@ -2982,6 +2993,7 @@ export function reconcilePriorThreads(input: {
     toPost,
     kept,
     toResolveOutdated,
+    toReanchorOutdated,
     toVerifyFixedAndResolve,
     toResolveStranded,
     toReflag,
@@ -2989,18 +3001,76 @@ export function reconcilePriorThreads(input: {
   };
 }
 
-/** True when GitHub refused a thread resolve for lack of permission (403 / `FORBIDDEN`). */
-export function isResolveForbiddenError(err: unknown): boolean {
-  const status = (err as { status?: unknown } | null)?.status;
-  if (status === 403) return true;
-  const errors = (err as { errors?: ReadonlyArray<{ type?: unknown }> } | null)
-    ?.errors;
+const RATE_LIMIT_MSG_RE =
+  /secondary rate limit|api rate limit exceeded|rate limit exceeded|abuse detection/i;
+
+function isRateLimitError(err: unknown): boolean {
+  const rec = err as {
+    headers?: Record<string, unknown>;
+    response?: {
+      headers?: Record<string, unknown>;
+      data?: { message?: unknown };
+    };
+    errors?: ReadonlyArray<{ type?: unknown; message?: unknown }>;
+  } | null;
+  for (const headers of [rec?.response?.headers, rec?.headers]) {
+    if (!headers || typeof headers !== "object") continue;
+    for (const [k, v] of Object.entries(headers)) {
+      const lower = k.toLowerCase();
+      const val =
+        typeof v === "string"
+          ? v.trim()
+          : typeof v === "number"
+            ? String(v)
+            : "";
+      if (lower === "retry-after" && val !== "") {
+        return true;
+      }
+      if (lower === "x-ratelimit-remaining" && val === "0") {
+        return true;
+      }
+    }
+  }
+  if (Array.isArray(rec?.errors)) {
+    for (const e of rec.errors) {
+      if (
+        String(e?.type ?? "")
+          .toUpperCase()
+          .includes("RATE_LIMIT")
+      ) {
+        return true;
+      }
+      if (typeof e?.message === "string" && RATE_LIMIT_MSG_RE.test(e.message)) {
+        return true;
+      }
+    }
+  }
   if (
-    Array.isArray(errors) &&
-    errors.some((e) => String(e?.type ?? "").toUpperCase() === "FORBIDDEN")
+    typeof rec?.response?.data?.message === "string" &&
+    RATE_LIMIT_MSG_RE.test(rec.response.data.message)
   ) {
     return true;
   }
+  const msg = err instanceof Error ? err.message : String(err);
+  return RATE_LIMIT_MSG_RE.test(msg);
+}
+
+/** True when GitHub refused a thread resolve for lack of permission (403 / `FORBIDDEN`), excluding rate limits. */
+export function isResolveForbiddenError(err: unknown): boolean {
+  if (isRateLimitError(err)) return false;
+  const rec = err as {
+    status?: unknown;
+    response?: { status?: unknown };
+    errors?: ReadonlyArray<{ type?: unknown }>;
+  } | null;
+  if (
+    Array.isArray(rec?.errors) &&
+    rec.errors.some((e) => String(e?.type ?? "").toUpperCase() === "FORBIDDEN")
+  ) {
+    return true;
+  }
+  const status = rec?.status ?? rec?.response?.status;
+  if (status === 403) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return /forbidden|resource not accessible|viewer does not have permission|not allowed to resolve/i.test(
     msg,
@@ -3102,6 +3172,56 @@ async function postStrandedClearedReply(
 }
 
 /**
+ * Post a dismissal-superseded reply on a reopened thread that carries an
+ * unsuperseded `@loupe dismiss` marker BEFORE resolving it so bot resolution
+ * never leaves the old dismissal marker as the final reply. Returns `ok: false`
+ * if invalidation cannot be posted so callers skip resolving the thread.
+ */
+async function postReopenSupersedeReply(
+  octokit: Octokit,
+  ref: PullRef,
+  t: PriorThreadSnapshot,
+  logger: Logger,
+  headSha?: string,
+): Promise<{ readonly ok: boolean; readonly posted: boolean }> {
+  if (!t.hasPriorDismissalMarker) {
+    return { ok: true, posted: false };
+  }
+  if (
+    t.rootCommentId === undefined ||
+    typeof octokit.pulls?.createReplyForReviewComment !== "function"
+  ) {
+    logger.warn(
+      "Cannot post dismissal-superseded note on reopened thread; leaving thread open",
+      {
+        thread: t.threadId,
+        ...(t.rootCommentId !== undefined ? { comment: t.rootCommentId } : {}),
+      },
+    );
+    return { ok: false, posted: false };
+  }
+  try {
+    await replyToReviewComment(
+      octokit,
+      ref,
+      t.rootCommentId,
+      formatDismissalSupersededReply(headSha),
+    );
+    return { ok: true, posted: true };
+  } catch (err) {
+    logger.warn(
+      "Could not post dismissal-superseded note on reopened thread; leaving thread open",
+      {
+        thread: t.threadId,
+        comment: t.rootCommentId,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return { ok: false, posted: false };
+  }
+}
+
+/**
  * Apply the cleanup policy to a snapshot taken before posting. Each deletion
  * or resolution fails independently; a failure never blocks the others and
  * never touches anything outside the snapshot. With `strandedCleared`, threads
@@ -3154,7 +3274,7 @@ async function cleanupPriorComments(
     if (warnedCannotResolve) return;
     warnedCannotResolve = true;
     logger.warn(
-      'Cannot resolve prior loupe review threads; leaving them open. Grant `pull-requests: write` or set `priorComments: "delete"` to enable cleanup.',
+      'Cannot resolve prior loupe review threads; leaving them open. Grant `pull-requests: write` and `contents: write`, or set `priorComments: "delete"` to enable cleanup.',
       {
         thread: threadId,
         ...(path ? { path } : {}),
@@ -3162,7 +3282,6 @@ async function cleanupPriorComments(
       },
     );
   };
-  const snapshotById = new Map(snapshot.threads.map((t) => [t.threadId, t]));
   let activeRequestChangesPromise: Promise<boolean> | undefined;
   const checkActiveRequestChanges = (): Promise<boolean> =>
     (activeRequestChangesPromise ??= hasActiveSelfRequestChanges(
@@ -3170,42 +3289,61 @@ async function cleanupPriorComments(
       ref,
       logger,
     ));
-  const unresolvable = snapshot.threads.filter((t) => !t.viewerCanResolve);
-  if (strandedCleared) {
-    for (const t of unresolvable) {
-      if (
-        await postStrandedClearedReply(
-          octokit,
-          ref,
-          t,
-          logger,
-          strandedCleared.reason,
-          strandedCleared.headSha,
-          checkActiveRequestChanges,
-        )
-      ) {
-        clearedThreadIds.push(t.threadId);
+  let resolveForbiddenWhenViewerFalse = false;
+  let strandedFallbackCount = 0;
+  let firstStrandedFallbackThreadId: string | undefined;
+  for (const snap of snapshot.threads) {
+    const viewerFalse = !snap.viewerCanResolve;
+    let forbiddenThisThread = viewerFalse && resolveForbiddenWhenViewerFalse;
+    let forbiddenMsg: string | undefined;
+    let postedSupersede = false;
+    let resolved = false;
+    if (!forbiddenThisThread) {
+      const supersede = await postReopenSupersedeReply(
+        octokit,
+        ref,
+        snap,
+        logger,
+        strandedCleared?.headSha,
+      );
+      if (!supersede.ok) {
+        continue;
+      }
+      if (supersede.posted) {
+        postedSupersede = true;
+      }
+      try {
+        await octokit.graphql(RESOLVE_THREAD_MUTATION, {
+          threadId: snap.threadId,
+        });
+        sweptCount += 1;
+        resolved = true;
+        continue;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isResolveForbiddenError(err)) {
+          if (viewerFalse) {
+            resolveForbiddenWhenViewerFalse = true;
+          }
+          forbiddenThisThread = true;
+          forbiddenMsg = msg;
+        } else {
+          logger.warn("Could not resolve a prior loupe thread", {
+            thread: snap.threadId,
+            error: msg,
+          });
+          continue;
+        }
       }
     }
-    if (unresolvable[0]) {
-      logger.info(
-        "Cannot resolve stranded loupe review threads; marked them cleared instead",
-        { count: unresolvable.length, thread: unresolvable[0].threadId },
-      );
-    }
-  } else if (unresolvable[0]) {
-    warnCannotResolveOnce(unresolvable[0].threadId, unresolvable[0].path);
-  }
-  for (const threadId of snapshot.threadIds) {
-    try {
-      await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
-      sweptCount += 1;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const snap = snapshotById.get(threadId);
-      if (isResolveForbiddenError(err) && strandedCleared && snap) {
+    if (!resolved && forbiddenThisThread) {
+      if (postedSupersede) {
+        clearedThreadIds.push(snap.threadId);
+      }
+      if (strandedCleared) {
         if (
-          await postStrandedClearedReply(
+          !postedSupersede &&
+          (await postStrandedClearedReply(
             octokit,
             ref,
             snap,
@@ -3213,22 +3351,27 @@ async function cleanupPriorComments(
             strandedCleared.reason,
             strandedCleared.headSha,
             checkActiveRequestChanges,
-          )
+          ))
         ) {
-          clearedThreadIds.push(threadId);
+          clearedThreadIds.push(snap.threadId);
+          strandedFallbackCount += 1;
+          firstStrandedFallbackThreadId ??= snap.threadId;
         }
-        warnCannotResolveOnce(threadId, snap.path, msg);
-      } else if (isResolveForbiddenError(err)) {
-        warnCannotResolveOnce(threadId, undefined, msg);
+        if (snap.viewerCanResolve) {
+          warnCannotResolveOnce(snap.threadId, snap.path, forbiddenMsg);
+        }
       } else {
-        logger.warn("Could not resolve a prior loupe thread", {
-          thread: threadId,
-          error: msg,
-        });
+        warnCannotResolveOnce(snap.threadId, snap.path, forbiddenMsg);
       }
     }
   }
-  const n = snapshot.commentIds.length + snapshot.threadIds.length;
+  if (strandedCleared && strandedFallbackCount > 0 && !warnedCannotResolve) {
+    logger.info(
+      "Cannot resolve stranded loupe review threads; marked them cleared instead",
+      { count: strandedFallbackCount, thread: firstStrandedFallbackThreadId },
+    );
+  }
+  const n = snapshot.commentIds.length + snapshot.threads.length;
   if (n > 0) logger.debug("Cleaned up prior loupe comments", { count: n });
   return { clearedThreadIds, sweptCount };
 }
@@ -7111,6 +7254,84 @@ export async function postReview(
     }
   }
 
+  // For reopened outdated threads that carry an older `@loupe dismiss` marker,
+  // post `formatReflagReply(shortSha)` BEFORE publishing any replacement
+  // comment. Unlike `formatDismissalSupersededReply`, a re-flag reply is NOT a
+  // bot clearance reply, so if a later blocker re-flag or `pulls.createReview`
+  // fails, an earlier outdated blocker thread remains open and truthfully
+  // marked still-present while still invalidating the stale `@loupe dismiss`
+  // marker.
+  // - If the active finding is a blocker and the re-flag reply fails, fail
+  //   closed (matching `toReflag` above) so we neither leave duplicate open
+  //   threads nor silently drop an upgraded/active blocker onto an outdated
+  //   warning or dismissed thread that stale-review dismissal could bypass.
+  // - For non-blockers, keep the existing outdated thread and skip re-anchoring
+  //   so we never leave duplicate open threads.
+  const skippedOutdatedIds = new Set<string>();
+  if (
+    reconciliation?.toReanchorOutdated &&
+    reconciliation.toReanchorOutdated.length > 0
+  ) {
+    const shortSha = opts.headSha.slice(0, 7).toLowerCase();
+    const orderedReanchorOutdated = [...reconciliation.toReanchorOutdated].sort(
+      (a, b) =>
+        Number(b.finding.severity === "blocker") -
+        Number(a.finding.severity === "blocker"),
+    );
+    for (const { finding, prior: outdatedPrior } of orderedReanchorOutdated) {
+      if (!outdatedPrior.hasPriorDismissalMarker) continue;
+      let reflagged = false;
+      if (
+        outdatedPrior.rootCommentId === undefined ||
+        typeof octokit.pulls?.createReplyForReviewComment !== "function"
+      ) {
+        logger.warn(
+          "Cannot re-flag reopened outdated thread carrying a prior dismissal marker; leaving thread open",
+          {
+            thread: outdatedPrior.threadId,
+            ...(outdatedPrior.rootCommentId !== undefined
+              ? { comment: outdatedPrior.rootCommentId }
+              : {}),
+          },
+        );
+      } else {
+        try {
+          await replyToReviewComment(
+            octokit,
+            ref,
+            outdatedPrior.rootCommentId,
+            formatReflagReply(shortSha),
+          );
+          reflagged = true;
+        } catch (err) {
+          logger.warn(
+            "Could not re-flag reopened outdated thread carrying a prior dismissal marker; leaving thread open",
+            {
+              thread: outdatedPrior.threadId,
+              comment: outdatedPrior.rootCommentId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
+      }
+      if (!reflagged) {
+        if (finding.severity === "blocker") {
+          throw new Error(
+            `Cannot supersede prior dismissal on reopened outdated blocker thread ${outdatedPrior.threadId}; failing publish closed`,
+          );
+        }
+        skippedOutdatedIds.add(outdatedPrior.threadId);
+        const idx = toPost.indexOf(finding);
+        if (idx !== -1) toPost.splice(idx, 1);
+        keptFindings.add(finding);
+        if (outdatedPrior.url) inlineUrls.set(finding, outdatedPrior.url);
+        if (outdatedPrior.rootCommentId !== undefined) {
+          inlineCommentIds.set(finding, outdatedPrior.rootCommentId);
+        }
+      }
+    }
+  }
+
   // Apply in-place updates for kept open threads on genuine upgrades (severity
   // escalation, new committable suggestion, or new verified repro proof).
   if (reconciliation) {
@@ -8089,7 +8310,9 @@ export async function postReview(
       ]),
     );
     const outdatedIds = new Set(
-      reconciliation.toResolveOutdated.map((t) => t.threadId),
+      reconciliation.toResolveOutdated
+        .map((t) => t.threadId)
+        .filter((id) => !skippedOutdatedIds.has(id)),
     );
     const strandedIds = new Set(
       reconciliation.toResolveStranded.map((t) => t.threadId),
@@ -8099,7 +8322,7 @@ export async function postReview(
       if (warnedCannotResolve) return;
       warnedCannotResolve = true;
       logger.warn(
-        'Cannot resolve a prior loupe thread; leaving it open. Grant `pull-requests: write` to allow resolving review threads, or set `priorComments: "delete"`.',
+        'Cannot resolve a prior loupe thread; leaving it open. Grant `pull-requests: write` and `contents: write` to allow resolving review threads, or set `priorComments: "delete"`.',
         {
           thread: threadId,
           ...(err !== undefined
@@ -8115,35 +8338,10 @@ export async function postReview(
         },
       );
     };
-    const postReopenSupersede = async (
+    const postReopenSupersede = (
       t: PriorThreadSnapshot,
-    ): Promise<void> => {
-      if (
-        !t.hasPriorDismissalMarker ||
-        t.rootCommentId === undefined ||
-        typeof octokit.pulls?.createReplyForReviewComment !== "function"
-      ) {
-        return;
-      }
-      try {
-        await replyToReviewComment(
-          octokit,
-          ref,
-          t.rootCommentId,
-          formatDismissalSupersededReply(opts.headSha),
-        );
-        clearedThreadIds.push(t.threadId);
-      } catch (err) {
-        logger.warn(
-          "Could not post dismissal-superseded note on reopened thread",
-          {
-            thread: t.threadId,
-            comment: t.rootCommentId,
-            error: err instanceof Error ? err.message : String(err),
-          },
-        );
-      }
-    };
+    ): Promise<{ readonly ok: boolean; readonly posted: boolean }> =>
+      postReopenSupersedeReply(octokit, ref, t, logger, opts.headSha);
 
     let activeRequestChangesPromise: Promise<boolean> | undefined;
     const checkActiveRequestChanges = (): Promise<boolean> =>
@@ -8152,6 +8350,21 @@ export async function postReview(
         ref,
         logger,
       ));
+
+    // GitHub reports `viewerCanResolve: false` on `GITHUB_TOKEN` even when
+    // `contents: write` + `pull-requests: write` allow `resolveReviewThread`
+    // to succeed. Probe `resolveReviewThread` on `!viewerCanResolve` threads
+    // and latch forbidden state after the first genuine permission FORBIDDEN
+    // so restricted tokens pay at most one failed mutation per run without
+    // suppressing genuinely resolvable `viewerCanResolve: true` threads.
+    let resolveForbiddenWhenViewerFalse = false;
+    const shouldSkipResolve = (viewerCanResolve: boolean): boolean =>
+      !viewerCanResolve && resolveForbiddenWhenViewerFalse;
+    const markResolveForbidden = (viewerCanResolve: boolean): void => {
+      if (!viewerCanResolve) {
+        resolveForbiddenWhenViewerFalse = true;
+      }
+    };
 
     for (const priorThread of prior.threads) {
       const verified = verifiedById.get(priorThread.threadId);
@@ -8169,7 +8382,6 @@ export async function postReview(
               verified.prior.rootCommentId,
               `✅ Verified fixed in \`${shortSha}\`.`,
             );
-            clearedThreadIds.push(verified.prior.threadId);
             repliedVerified = true;
           } catch (err) {
             logger.warn(
@@ -8181,59 +8393,76 @@ export async function postReview(
               },
             );
           }
-        } else if (verified.needsReopenSupersede) {
-          await postReopenSupersede(verified.prior);
         }
-        if (
-          !repliedVerified &&
-          !verified.prior.viewerCanResolve &&
-          verified.prior.lastSelfReplyBotClearance &&
-          isBlockingPriorThread(verified.prior) &&
-          verified.prior.rootCommentId !== undefined &&
-          typeof octokit.pulls?.createReplyForReviewComment === "function" &&
-          (await checkActiveRequestChanges())
-        ) {
-          try {
-            await replyToReviewComment(
-              octokit,
-              ref,
-              verified.prior.rootCommentId,
-              `✅ Verified fixed in \`${shortSha}\`.`,
-            );
-            clearedThreadIds.push(verified.prior.threadId);
-          } catch (err) {
-            logger.warn(
-              "Could not refresh verified-fixed reply on unresolvable thread",
-              {
-                thread: verified.prior.threadId,
-                comment: verified.prior.rootCommentId,
-                error: err instanceof Error ? err.message : String(err),
-              },
-            );
+        let resolved = false;
+        let postedSupersede = false;
+        let forbiddenThisThread = shouldSkipResolve(
+          verified.prior.viewerCanResolve,
+        );
+        if (!forbiddenThisThread) {
+          let canResolve = true;
+          if (!repliedVerified && verified.prior.hasPriorDismissalMarker) {
+            const supersede = await postReopenSupersede(verified.prior);
+            canResolve = supersede.ok;
+            postedSupersede = supersede.posted;
           }
-        }
-        if (!verified.prior.viewerCanResolve) {
+          if (canResolve) {
+            try {
+              await resolveReviewThread(octokit, verified.prior.threadId);
+              resolved = true;
+            } catch (err) {
+              if (isResolveForbiddenError(err)) {
+                markResolveForbidden(verified.prior.viewerCanResolve);
+                forbiddenThisThread = true;
+                warnCannotResolveOnce(verified.prior.threadId, err);
+              } else {
+                logger.warn("Could not resolve a verified-fixed loupe thread", {
+                  thread: verified.prior.threadId,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          }
+        } else {
           warnCannotResolveOnce(verified.prior.threadId);
-          continue;
         }
-        try {
-          await resolveReviewThread(octokit, verified.prior.threadId);
-        } catch (err) {
-          if (isResolveForbiddenError(err)) {
-            warnCannotResolveOnce(verified.prior.threadId, err);
-          } else {
-            logger.warn("Could not resolve a verified-fixed loupe thread", {
-              thread: verified.prior.threadId,
-              error: err instanceof Error ? err.message : String(err),
-            });
+        if (!resolved && forbiddenThisThread) {
+          if (repliedVerified || postedSupersede) {
+            clearedThreadIds.push(verified.prior.threadId);
+          } else if (
+            !verified.prior.viewerCanResolve &&
+            verified.prior.lastSelfReplyBotClearance &&
+            isBlockingPriorThread(verified.prior) &&
+            verified.prior.rootCommentId !== undefined &&
+            typeof octokit.pulls?.createReplyForReviewComment === "function" &&
+            (await checkActiveRequestChanges())
+          ) {
+            try {
+              await replyToReviewComment(
+                octokit,
+                ref,
+                verified.prior.rootCommentId,
+                `✅ Verified fixed in \`${shortSha}\`.`,
+              );
+              clearedThreadIds.push(verified.prior.threadId);
+            } catch (err) {
+              logger.warn(
+                "Could not refresh verified-fixed reply on unresolvable thread",
+                {
+                  thread: verified.prior.threadId,
+                  comment: verified.prior.rootCommentId,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+            }
           }
         }
       } else if (outdatedIds.has(priorThread.threadId)) {
-        if (!priorThread.viewerCanResolve) {
-          warnCannotResolveOnce(priorThread.threadId);
-          continue;
-        }
-        await postReopenSupersede(priorThread);
+        // Replacement inline comments were already posted for every thread in
+        // `outdatedIds` (gated on `viewerCanResolve: true` in reconciliation),
+        // and any prior dismissal marker was already invalidated via
+        // `formatReflagReply` before `pulls.createReview`, so resolve directly
+        // without consulting an earlier forbidden latch.
         try {
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {
@@ -8250,8 +8479,38 @@ export async function postReview(
           }
         }
       } else if (strandedIds.has(priorThread.threadId)) {
-        if (!priorThread.viewerCanResolve) {
-          if (
+        let forbiddenThisThread = shouldSkipResolve(
+          priorThread.viewerCanResolve,
+        );
+        let resolved = false;
+        let postedSupersede = false;
+        let forbiddenErr: unknown;
+        if (!forbiddenThisThread) {
+          const supersede = await postReopenSupersede(priorThread);
+          if (!supersede.ok) {
+            continue;
+          }
+          postedSupersede = supersede.posted;
+          try {
+            await resolveReviewThread(octokit, priorThread.threadId);
+            resolved = true;
+          } catch (err) {
+            if (isResolveForbiddenError(err)) {
+              markResolveForbidden(priorThread.viewerCanResolve);
+              forbiddenThisThread = true;
+              forbiddenErr = err;
+            } else {
+              logger.warn("Could not resolve a stranded loupe thread", {
+                thread: priorThread.threadId,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        }
+        if (!resolved && forbiddenThisThread) {
+          if (postedSupersede) {
+            clearedThreadIds.push(priorThread.threadId);
+          } else if (
             await postStrandedClearedReply(
               octokit,
               ref,
@@ -8264,34 +8523,7 @@ export async function postReview(
           ) {
             clearedThreadIds.push(priorThread.threadId);
           }
-          warnCannotResolveOnce(priorThread.threadId);
-          continue;
-        }
-        await postReopenSupersede(priorThread);
-        try {
-          await resolveReviewThread(octokit, priorThread.threadId);
-        } catch (err) {
-          if (isResolveForbiddenError(err)) {
-            if (
-              await postStrandedClearedReply(
-                octokit,
-                ref,
-                priorThread,
-                logger,
-                undefined,
-                opts.headSha,
-                checkActiveRequestChanges,
-              )
-            ) {
-              clearedThreadIds.push(priorThread.threadId);
-            }
-            warnCannotResolveOnce(priorThread.threadId, err);
-          } else {
-            logger.warn("Could not resolve a stranded loupe thread", {
-              thread: priorThread.threadId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
+          warnCannotResolveOnce(priorThread.threadId, forbiddenErr);
         }
       }
     }

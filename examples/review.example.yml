@@ -6,7 +6,7 @@ on:
     types: [opened, synchronize, reopened]
 
 permissions:
-  contents: read
+  contents: read # optional: set contents: write if you want GITHUB_TOKEN to auto-resolve fixed threads via GraphQL
   pull-requests: write # required to post the inline review
   checks: write # optional: "Loupe Review" check run with line annotations
 
@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       id-token: write # if you fetch the key from an OIDC secrets manager
-      contents: read
+      contents: read # optional: set contents: write if you want GITHUB_TOKEN to auto-resolve fixed threads via GraphQL
       pull-requests: write
       checks: write # optional: "Loupe Review" check run with line annotations
     steps:
