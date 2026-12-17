@@ -7252,19 +7252,25 @@ export async function postReview(
   }
 
   // For reopened outdated threads that carry an older `@loupe dismiss` marker,
-  // post the supersede reply BEFORE publishing any replacement comment. If the
-  // supersede reply fails, keep the existing outdated thread and skip
-  // re-anchoring so we never leave duplicate open threads.
+  // post the supersede reply BEFORE publishing any replacement comment.
+  // - If the active finding is a blocker and supersede fails, fail closed
+  //   (matching `toReflag` above) so we neither leave duplicate open threads
+  //   nor silently drop an upgraded/active blocker onto an outdated warning or
+  //   dismissed thread that stale-review dismissal could bypass.
+  // - For non-blockers, keep the existing outdated thread and skip re-anchoring
+  //   so we never leave duplicate open threads.
   const supersededOutdatedIds = new Set<string>();
   const skippedOutdatedIds = new Set<string>();
   if (
     reconciliation?.toReanchorOutdated &&
     reconciliation.toReanchorOutdated.length > 0
   ) {
-    for (const {
-      finding,
-      prior: outdatedPrior,
-    } of reconciliation.toReanchorOutdated) {
+    const orderedReanchorOutdated = [...reconciliation.toReanchorOutdated].sort(
+      (a, b) =>
+        Number(b.finding.severity === "blocker") -
+        Number(a.finding.severity === "blocker"),
+    );
+    for (const { finding, prior: outdatedPrior } of orderedReanchorOutdated) {
       if (!outdatedPrior.hasPriorDismissalMarker) continue;
       const supersede = await postReopenSupersedeReply(
         octokit,
@@ -7276,6 +7282,11 @@ export async function postReview(
       if (supersede.ok) {
         supersededOutdatedIds.add(outdatedPrior.threadId);
       } else {
+        if (finding.severity === "blocker") {
+          throw new Error(
+            `Cannot supersede prior dismissal on reopened outdated blocker thread ${outdatedPrior.threadId}; failing publish closed`,
+          );
+        }
         skippedOutdatedIds.add(outdatedPrior.threadId);
         const idx = toPost.indexOf(finding);
         if (idx !== -1) toPost.splice(idx, 1);

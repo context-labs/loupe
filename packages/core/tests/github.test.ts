@@ -7759,7 +7759,7 @@ describe("viewerCanResolve=false clearance replies", () => {
             viewerCanResolve: true,
             root: {
               id: 915,
-              body: `🔴 **Blocker** · \`code\`\n\nNull deref in b.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              body: `🟡 **Warning** · \`code\`\n\nNull deref in b.\n\n<!-- loupe:code sha=${shaOld} -->`,
               login: bot.login,
             },
             replies: [{ id: 916, body: dismissedReply, login: bot.login }],
@@ -7778,7 +7778,7 @@ describe("viewerCanResolve=false clearance replies", () => {
         {
           path: "src/b.ts",
           line: 10,
-          severity: "blocker",
+          severity: "warning",
           body: "Null deref in b.",
         },
       ],
@@ -7794,13 +7794,69 @@ describe("viewerCanResolve=false clearance replies", () => {
       },
     );
     expect(resolveCount()).toBe(0);
-    // Outdated re-anchor whose supersede reply failed must NOT post a duplicate replacement inline comment.
+    // Outdated non-blocker re-anchor whose supersede reply failed must NOT post a duplicate replacement inline comment.
     const reviewCalls = api.pulls.createReview.mock.calls as unknown as [
       { comments?: readonly unknown[] },
     ][];
     expect(
       reviewCalls.every(([arg]) => (arg.comments?.length ?? 0) === 0),
     ).toBe(true);
+
+    // 2b. Upgraded blocker on a reopened outdated warning thread: failed supersede
+    // must fail publish closed (throw before posting review or advancing summary)
+    // so the upgraded blocker is never silently left on a warning thread that
+    // stale-review dismissal would ignore.
+    api = octokit({
+      allowResolveWhenViewerCanResolveFalse: true,
+      threadPages: [
+        [
+          {
+            id: "t-reopened-upgraded-blocker",
+            path: "src/b.ts",
+            line: 10,
+            isOutdated: true,
+            viewerCanResolve: true,
+            root: {
+              id: 917,
+              body: `🟡 **Warning** · \`code\`\n\nNull deref in b.\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: bot.login,
+            },
+            replies: [{ id: 918, body: dismissedReply, login: bot.login }],
+          },
+        ],
+      ],
+    });
+    api.pulls.createReplyForReviewComment.mockRejectedValue(
+      new Error("500 reply failed"),
+    );
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        output,
+        [
+          {
+            path: "src/b.ts",
+            line: 10,
+            severity: "blocker",
+            body: "Null deref in b.",
+          },
+        ],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          priorSha: shaOld,
+          fileCount: 1,
+          headPaths: new Set(["src/b.ts"]),
+        },
+      ),
+    ).rejects.toThrow(/reopened outdated blocker thread/i);
+    expect(api.pulls.createReview).not.toHaveBeenCalled();
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
+    expect(resolveCount()).toBe(0);
 
     // 3. cleanupStrandedThreads also supersedes BEFORE resolving and skips resolve on supersede failure.
     const cleanupEvents: string[] = [];
