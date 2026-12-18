@@ -219,13 +219,6 @@ export function shouldShardReview(
     ? Math.min(deltaChars, fullDiffChars)
     : fullDiffChars;
   const measuredSource = hasDelta ? "delta" : "full";
-  if (sizedFiles.length <= 1 && excludedCount <= maxExcludedPerShard) {
-    return {
-      shouldShard: false,
-      totalDiffChars,
-      measuredSource,
-    };
-  }
   const shouldShard =
     sizedFiles.length > config.maxFiles ||
     excludedCount > maxExcludedPerShard ||
@@ -376,10 +369,32 @@ export function partitionFilesIntoShards(
     config.maxFiles * 3,
     DEFAULT_SHARD_MAX_EXCLUDED_FILES,
   );
+  const deltaByPath = opts.deltaDiff
+    ? measureDeltaCharsByPath(opts.deltaDiff)
+    : undefined;
+  const indexByPath = new Map<string, number>();
+  const charsByIndex: number[] = [];
+  let totalMeasuredChars = 0;
+  sortedFiles.forEach((f, i) => {
+    indexByPath.set(f.path, i);
+    if (isShardExcludedDiffPath(f.path)) {
+      charsByIndex.push(0);
+    } else {
+      const fullChars = fileDiffChars(f);
+      const deltaChars = deltaByPath?.get(f.path);
+      const measured =
+        deltaChars !== undefined ? Math.min(fullChars, deltaChars) : fullChars;
+      charsByIndex.push(measured);
+      totalMeasuredChars += measured;
+    }
+  });
+
   if (
     !config.enabled ||
     sortedFiles.length <= 1 ||
-    (totalSizedCount <= 1 && totalExcludedCount <= maxExcludedPerShard) ||
+    (totalSizedCount <= 1 &&
+      totalExcludedCount <= maxExcludedPerShard &&
+      totalMeasuredChars <= config.maxDiffChars) ||
     config.maxShards <= 1
   ) {
     const paths = sortedFiles.map((f) => f.path);
@@ -394,24 +409,6 @@ export function partitionFilesIntoShards(
       },
     ];
   }
-
-  const deltaByPath = opts.deltaDiff
-    ? measureDeltaCharsByPath(opts.deltaDiff)
-    : undefined;
-  const indexByPath = new Map<string, number>();
-  const charsByIndex: number[] = [];
-  sortedFiles.forEach((f, i) => {
-    indexByPath.set(f.path, i);
-    if (isShardExcludedDiffPath(f.path)) {
-      charsByIndex.push(0);
-    } else {
-      const fullChars = fileDiffChars(f);
-      const deltaChars = deltaByPath?.get(f.path);
-      charsByIndex.push(
-        deltaChars !== undefined ? Math.min(fullChars, deltaChars) : fullChars,
-      );
-    }
-  });
 
   const uf = new UnionFind(sortedFiles.length);
 
@@ -496,9 +493,9 @@ export function partitionFilesIntoShards(
     const totalExcluded = memberIndices.length - totalSized;
     if (
       memberIndices.length <= 1 ||
-      ((totalSized <= 1 ||
-        (totalSized <= config.maxFiles && totalChars <= config.maxDiffChars)) &&
-        totalExcluded <= maxExcludedPerShard)
+      (totalSized <= config.maxFiles &&
+        totalExcluded <= maxExcludedPerShard &&
+        totalChars <= config.maxDiffChars)
     ) {
       const files = memberIndices
         .map((idx) => sortedFiles[idx])
@@ -530,9 +527,7 @@ export function partitionFilesIntoShards(
           (fExcluded > 0 &&
             curExcluded > 0 &&
             curExcluded + fExcluded > maxExcludedPerShard) ||
-          (fChars > 0 &&
-            curChars > 0 &&
-            curChars + fChars > config.maxDiffChars));
+          curChars + fChars > config.maxDiffChars);
       if (wouldExceed) {
         chunks.push({
           files: curFiles,
@@ -595,10 +590,7 @@ export function partitionFilesIntoShards(
       ) {
         continue;
       }
-      if (
-        chunk.diffChars > 0 &&
-        bin.diffChars + chunk.diffChars > config.maxDiffChars
-      ) {
+      if (bin.diffChars + chunk.diffChars > config.maxDiffChars) {
         continue;
       }
       const prefixDepth = commonPrefixDepth(bin.primaryDir, chunk.primaryDir);

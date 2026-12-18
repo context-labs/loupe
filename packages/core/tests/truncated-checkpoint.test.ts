@@ -790,16 +790,29 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     if (!betaCp.unknown) expect(betaCp.truncatedStreak).toBeUndefined();
   });
 
-  it("supersedes a prior baseline-reset marker in combined summaries when a SHA-less degraded attempt runs", async () => {
+  it("supersedes a prior baseline-reset marker in combined summaries without resurrecting an older SHA", async () => {
+    const oldSha = "0".repeat(40);
     const head1 = "1".repeat(40);
     const issueComments: Array<{
       id: number;
       body: string;
       user: { login: string };
+      updated_at?: string;
     }> = [
+      {
+        id: 19,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T10:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · ✅ No issues",
+          `<!-- loupe:summary:code sha=${oldSha} -->`,
+          "<!-- loupe:summary:stale -->",
+        ].join("\n"),
+      },
       {
         id: 20,
         user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
         body: [
           "## 🔍 Loupe review",
           "<!-- loupe:section:code:start -->",
@@ -845,6 +858,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       nextCombined,
     );
     expect(upserted.body).not.toContain(makeBaselineResetMarker("code"));
+    expect(upserted.body).not.toContain(`sha=${oldSha}`);
     const cp = await getLastReviewedCheckpoint(
       octokit,
       { owner: "o", repo: "r", pull_number: 13 },
@@ -852,6 +866,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     );
     expect(cp.unknown).toBe(false);
     if (!cp.unknown) {
+      expect(cp.sha).toBeUndefined();
       expect(cp.truncatedStreak).toBe(1);
       expect(cp.degradedAttemptSha).toBe(head1);
     }
@@ -1014,6 +1029,69 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       );
       expect(summary2).toContain("<!-- loupe:delta -->");
       expect(summary2).toContain('"u":1');
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("records files in partialPatchState only when all configured ensemble voters completed them cleanly", async () => {
+    const repo = initMultiCommitRepo();
+    const logger = makeLogger();
+    const allPaths = [
+      "pkg-a/one.ts",
+      "pkg-a/two.ts",
+      "pkg-b/three.ts",
+      "pkg-b/four.ts",
+    ];
+    try {
+      repo.git(["checkout", repo.head1]);
+      const filesAtHead1 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head1, p),
+      }));
+      const octokit = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head1,
+        files: filesAtHead1,
+        issueComments: [],
+      });
+      // Model A finishes both shards cleanly; Model B finishes shard 1 (pkg-a)
+      // cleanly and turn-caps on shard 2 (pkg-b). Only pkg-a/* (completed by
+      // BOTH voters) may be persisted in partialPatchState.
+      const ensembleHarness: Harness = {
+        name: "fake-ensemble-trunc",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.model === "model-b" && ctx.phase?.includes("/s2")) {
+            ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          }
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 15 },
+        harness: ensembleHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        ensembleModels: ["model-a", "model-b"],
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
+        logger,
+      });
+
+      expect(produced.diagnostics.truncatedLegs).toEqual(["model-b"]);
+      expect(produced.diagnostics.truncatedFiles).toBe(2);
+      expect(
+        Object.keys(produced.partialPatchState?.filePatchIds ?? {}).sort(),
+      ).toEqual(["pkg-a/one.ts", "pkg-a/two.ts"]);
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
     }

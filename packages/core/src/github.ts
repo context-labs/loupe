@@ -4615,6 +4615,8 @@ export type ReviewDiagnostics = {
   readonly patchIdShadowWouldSkip?: number;
   /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (degrades coverage). */
   readonly truncatedLegs?: readonly string[];
+  /** Count of active focus files not cleanly covered by all legs on a turn-capped run. */
+  readonly truncatedFiles?: number;
   /** True when the incremental checkpoint advanced after repeated turn-capped runs on the same baseline. */
   readonly truncatedCheckpointAdvanced?: boolean;
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
@@ -4899,11 +4901,15 @@ export function renderDiagnostics(
   }
   if (d.truncatedLegs && d.truncatedLegs.length > 0) {
     const cleanTruncated = formatEnsembleLegIds(d.truncatedLegs);
+    const incompleteFilesNote =
+      (d.truncatedFiles ?? 0) > 0
+        ? `; ${d.truncatedFiles} incomplete file(s)`
+        : "";
     const checkpointNote = d.truncatedCheckpointAdvanced
-      ? "; checkpoint advanced after repeated turn-capped runs so subsequent pushes only review new changes"
+      ? "; checkpoint advanced after repeated turn-capped runs so subsequent pushes only review new changes (run `@loupe review` for a full re-review)"
       : "";
     rows.push(
-      `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up${checkpointNote})`,
+      `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up${incompleteFilesNote}${checkpointNote})`,
     );
   }
   const metrics = formatRunMetrics(d);
@@ -7990,15 +7996,19 @@ export async function upsertCombinedSummary(
       /<!-- loupe:baseline-reset:([^\s]+) -->/g,
     ) ?? []) {
       const resetToken = resetMatch[1];
-      if (
-        !resetToken ||
-        newRunReviewers.has(resetToken) ||
-        newRunDegradedShalessReviewers.has(resetToken)
-      ) {
+      if (!resetToken || newRunReviewers.has(resetToken)) {
         continue;
       }
       const parsedReset = parseSummaryMarkerToken(resetToken);
       if (!parsedReset || parsedReset.scope !== scope) continue;
+      if (newRunDegradedShalessReviewers.has(resetToken)) {
+        // A newer baseline-reset invalidates any older retained `sha=` from
+        // earlier comments, without appending a stale baseline-reset marker
+        // that would mask this run's SHA-less degraded streak/partial patches.
+        latestRetainedByReviewer.delete(resetToken);
+        latestRetainedPatchesByReviewer.delete(resetToken);
+        continue;
+      }
       if (currentReviewers.has(resetToken)) {
         if (isStrictlyNewerThanPrior) {
           supersededPreservedTokens.add(resetToken);

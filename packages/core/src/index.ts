@@ -5405,6 +5405,7 @@ async function produceReviewCore(input: {
     let truncatedLegs: string[] = [];
     const coveredByAnyLeg = new Set<string>();
     const patchCoveredByAnyLeg = new Set<string>();
+    const patchCoveredByAllLegs = new Set<string>();
     type SurvivingLeg = ResolvedLeg & {
       readonly model: string;
       readonly effectiveModel: string;
@@ -5547,6 +5548,7 @@ async function produceReviewCore(input: {
         ranFallback: boolean;
         truncated: boolean;
         coveredPaths: ReadonlySet<string>;
+        patchCoveredPaths: ReadonlySet<string>;
       }[] = [];
       const failedLegIndices: number[] = [];
       settled.forEach((result, i) => {
@@ -5571,6 +5573,7 @@ async function produceReviewCore(input: {
             ranFallback: result.value.ranFallback,
             truncated: result.value.truncated,
             coveredPaths: result.value.coveredPaths,
+            patchCoveredPaths: result.value.patchCoveredPaths,
           });
           return;
         }
@@ -5634,6 +5637,19 @@ async function produceReviewCore(input: {
         .map(
           (r) => ensemblePanelVoterIds?.[r.legIndex] ?? r.leg.effectiveModel,
         );
+      // Only files cleanly covered by EVERY configured panel voter may enter
+      // `partialPatchState`, so partial-patch skip on retry never bypasses
+      // ensemble quorum for a file where one voter truncated.
+      if (failedLegIndices.length === 0 && runs.length > 0) {
+        const firstRunCovered = runs[0]?.patchCoveredPaths;
+        if (firstRunCovered) {
+          for (const p of firstRunCovered) {
+            if (runs.every((r) => r.patchCoveredPaths.has(p))) {
+              patchCoveredByAllLegs.add(p);
+            }
+          }
+        }
+      }
       counts.mode = !agentic
         ? "headless"
         : fallbackLegs.length === runs.length
@@ -5664,7 +5680,10 @@ async function produceReviewCore(input: {
     } else {
       const one = await produceLeg(singleLeg);
       for (const p of one.coveredPaths) coveredByAnyLeg.add(p);
-      for (const p of one.patchCoveredPaths) patchCoveredByAnyLeg.add(p);
+      for (const p of one.patchCoveredPaths) {
+        patchCoveredByAnyLeg.add(p);
+        patchCoveredByAllLegs.add(p);
+      }
       singleResolvedModel = one.resolvedModel ?? req.model;
       if (one.truncated) {
         truncatedLegs = [singleResolvedModel ?? req.harness.name];
@@ -7121,6 +7140,10 @@ async function produceReviewCore(input: {
       ...verifyDegradedLegs.filter((leg) => !failedLegs.includes(leg)),
     ];
 
+    const truncatedIncompletePaths =
+      truncatedLegs.length > 0
+        ? [...activeFocus].filter((p) => !patchCoveredByAllLegs.has(p))
+        : [];
     const baseDiagnostics: ReviewDiagnostics = {
       mode: counts.mode,
       verify,
@@ -7153,6 +7176,9 @@ async function produceReviewCore(input: {
         ? { uncoveredFiles: uncoveredPaths.length }
         : {}),
       ...(truncatedLegs.length > 0 ? { truncatedLegs } : {}),
+      ...(truncatedIncompletePaths.length > 0
+        ? { truncatedFiles: truncatedIncompletePaths.length }
+        : {}),
       durationMs,
       harness: req.harness.name,
       ...(resolvedSingleModel ? { model: resolvedSingleModel } : {}),
@@ -7229,15 +7255,15 @@ async function produceReviewCore(input: {
       patchIdSkipMode !== "off" &&
       isTruncatedOnlyDegraded(diagnostics) &&
       !truncatedCheckpointDecision.advanceCheckpoint &&
-      patchCoveredByAnyLeg.size > 0 &&
+      patchCoveredByAllLegs.size > 0 &&
       !pull.filesTruncated
         ? buildNextPersistedPatchState({
             incremental: patchStateIncremental,
             currentBaseSha: currentMergeBaseSha,
             scopedFiles: scopedFilesWithModes,
-            coveredPaths: patchCoveredByAnyLeg,
+            coveredPaths: patchCoveredByAllLegs,
             omittedPaths: new Set(
-              [...activeFocus].filter((p) => !patchCoveredByAnyLeg.has(p)),
+              [...activeFocus].filter((p) => !patchCoveredByAllLegs.has(p)),
             ),
             priorPatches: effectivePriorPatches,
             mergeBaseDelta,

@@ -932,16 +932,34 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     const mixedDecision = shouldShardReview(mixedFiles, cfg);
     expect(mixedDecision.shouldShard).toBe(false);
 
-    // 1 huge code file + 2 lockfiles/snapshots never spawns a dedicated shard for generated files.
-    const singleCodePlusGen: DiffFile[] = [
-      { path: "src/big.ts", patch: makePatch("x".repeat(60_000)) },
+    // 1 normal code file + lockfiles/snapshots stays in 1 shard.
+    const normalCodePlusGen: DiffFile[] = [
+      { path: "src/normal.ts", patch: makePatch("x".repeat(10_000)) },
       { path: "bun.lock", patch: makePatch("l".repeat(60_000)) },
-      { path: "src/big.test.ts.snap", patch: makePatch("s".repeat(60_000)) },
+      { path: "src/normal.test.ts.snap", patch: makePatch("s".repeat(60_000)) },
     ];
-    expect(shouldShardReview(singleCodePlusGen, cfg).shouldShard).toBe(false);
+    expect(shouldShardReview(normalCodePlusGen, cfg).shouldShard).toBe(false);
     expect(
-      partitionFilesIntoShards(singleCodePlusGen, { config: cfg }),
+      partitionFilesIntoShards(normalCodePlusGen, { config: cfg }),
     ).toHaveLength(1);
+
+    // 1 oversized code file (> maxDiffChars 45k) + snapshot splits away the
+    // snapshot so the code file stays eligible for inline diff (<= 60k).
+    const oversizedCodePlusSnap: DiffFile[] = [
+      { path: "src/a.test.ts.snap", patch: makePatch("s".repeat(10_000)) },
+      { path: "src/big.ts", patch: makePatch("x".repeat(55_000)) },
+    ];
+    expect(shouldShardReview(oversizedCodePlusSnap, cfg).shouldShard).toBe(
+      true,
+    );
+    const splitShards = partitionFilesIntoShards(oversizedCodePlusSnap, {
+      config: cfg,
+    });
+    expect(splitShards).toHaveLength(2);
+    expect(splitShards.map((s) => s.paths)).toEqual([
+      ["src/a.test.ts.snap"],
+      ["src/big.ts"],
+    ]);
 
     // When sharding IS triggered by code files, generated files piggyback on sibling bins without spawning extra shards.
     const shardedCodePlusGen: DiffFile[] = [
