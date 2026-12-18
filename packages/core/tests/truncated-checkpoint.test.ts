@@ -1108,4 +1108,105 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       rmSync(repo.dir, { recursive: true, force: true });
     }
   });
+
+  it("consolidates a newer standalone SHA-less hard-degraded run over an older preserved SHA-less turn-cap streak", async () => {
+    const head1 = "1".repeat(40);
+    const head2 = "2".repeat(40);
+    const partialMarker = encodePartialPatchesMarker("code", {
+      baseSha: "0".repeat(40),
+      filePatchIds: { "src/a.ts": "0123456789abcdef.fedcba9876543210" },
+    })!;
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 30,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe review",
+          "<!-- loupe:section:code:start -->",
+          "### code · ⚠️ degraded run",
+          encodeSummaryRow({
+            verdict: "⚠️ degraded run",
+            scope: "4 files",
+            degraded: true,
+            truncatedStreak: 1,
+          }),
+          partialMarker,
+          `<!-- loupe:summary:code degraded=1 attemptedSha=${head1} -->`,
+          "<!-- loupe:section:code:end -->",
+          makeCombinedSummaryMarker(),
+        ].join("\n"),
+      },
+      {
+        id: 31,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T12:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · ⚠️ degraded run",
+          "- **Verification:** failed",
+          encodeSummaryRow({
+            verdict: "⚠️ degraded run",
+            scope: "4 files",
+            degraded: true,
+            truncatedStreak: 0,
+          }),
+          `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
+        ].join("\n"),
+      },
+    ];
+    const octokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments,
+    });
+    // Another reviewer (`docs`) updates the combined summary while `code` is
+    // unchanged/not-run, preserving `code`'s section and marking standalone #31 stale.
+    const docsOnlyCombined = [
+      "## 🔍 Loupe review",
+      "<!-- loupe:section:code:start -->",
+      "### code",
+      "<!-- loupe:stub:not-run -->",
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:section:docs:start -->",
+      "### docs · ✅ No issues",
+      encodeSummaryRow({
+        verdict: "✅ No issues",
+        scope: "1 file",
+        clean: true,
+      }),
+      `<!-- loupe:summary:docs sha=${head2} -->`,
+      "<!-- loupe:section:docs:end -->",
+      makeCombinedSummaryMarker(),
+    ].join("\n");
+
+    const upserted = await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 16 },
+      docsOnlyCombined,
+    );
+    expect(upserted.body).toContain(
+      `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
+    );
+    expect(upserted.body).not.toContain(`attemptedSha=${head1}`);
+    expect(upserted.body).not.toContain("<!-- loupe:partial-patches:code ");
+
+    const cp = await getLastReviewedCheckpoint(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 16 },
+      "code",
+    );
+    expect(cp.unknown).toBe(false);
+    if (!cp.unknown) {
+      expect(cp.sha).toBeUndefined();
+      expect(cp.degradedAttemptSha).toBe(head2);
+      expect(cp.truncatedStreak).toBeUndefined();
+      expect(cp.partialPatches).toBeUndefined();
+    }
+  });
 });

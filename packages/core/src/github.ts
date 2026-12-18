@@ -5591,6 +5591,22 @@ function injectCarriedUnanchoredIntoSection(
   return `${content.slice(0, start)}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
 }
 
+function replaceLastSummaryRow(
+  content: string,
+  updatedRow: CombinedSummaryRow,
+): string {
+  const re = /<!-- loupe:row:\{[^\n]*?\} -->/g;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(content)) !== null) {
+    lastMatch = match;
+  }
+  if (!lastMatch) return content;
+  const start = lastMatch.index;
+  const end = start + lastMatch[0].length;
+  return `${content.slice(0, start)}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
+}
+
 /** Encode overview-table row metadata inside a hidden HTML comment. */
 export function encodeSummaryRow(row: CombinedSummaryRow): string {
   const json = JSON.stringify(row).replace(/-->/g, "--\\u003e");
@@ -7881,6 +7897,20 @@ export async function upsertCombinedSummary(
       ),
     ].map((match) => match[1] ?? match[2]),
   );
+  const preservedShalessDegradedTokens = new Set(
+    [
+      ...mergedBody.matchAll(
+        /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=[0-9a-f]{7,40} -->/g,
+      ),
+    ]
+      .map((match) => match[1])
+      .filter(
+        (token): token is string =>
+          Boolean(token) &&
+          !newRunReviewers.has(token) &&
+          !newRunDegradedShalessReviewers.has(token),
+      ),
+  );
   // Retain at most one marker per reviewer not present in this run, always
   // keeping the most recent marker (preferring active comments over stale
   // comments and newer update timestamps over older ones, matching
@@ -7890,6 +7920,15 @@ export async function upsertCombinedSummary(
   const latestRetainedByReviewer = new Map<string, string>();
   const latestRetainedPatchesByReviewer = new Map<string, string>();
   const supersededPreservedTokens = new Set<string>();
+  const supersededShalessDegradedUpdates = new Map<
+    string,
+    {
+      readonly reviewer: string;
+      readonly marker: string;
+      readonly truncatedStreak: number;
+      readonly partialPatchesMarker?: string;
+    }
+  >();
   const activeSelfComments = selfComments.filter(
     (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
   );
@@ -7965,9 +8004,13 @@ export async function upsertCombinedSummary(
         continue;
       }
       const isDegraded = match[0].includes("degraded=1");
-      if (currentReviewers.has(token)) {
+      if (
+        currentReviewers.has(token) ||
+        preservedShalessDegradedTokens.has(token)
+      ) {
         if (isStrictlyNewerThanPrior) {
           supersededPreservedTokens.add(token);
+          supersededShalessDegradedUpdates.delete(token);
           latestRetainedByReviewer.set(
             token,
             makeSummaryMarker(parsedToken.reviewer, sha, scope),
@@ -7981,6 +8024,7 @@ export async function upsertCombinedSummary(
         }
         continue;
       }
+      supersededShalessDegradedUpdates.delete(token);
       latestRetainedByReviewer.set(
         token,
         makeSummaryMarker(parsedToken.reviewer, sha, scope),
@@ -8009,9 +8053,13 @@ export async function upsertCombinedSummary(
         latestRetainedPatchesByReviewer.delete(resetToken);
         continue;
       }
-      if (currentReviewers.has(resetToken)) {
+      if (
+        currentReviewers.has(resetToken) ||
+        preservedShalessDegradedTokens.has(resetToken)
+      ) {
         if (isStrictlyNewerThanPrior) {
           supersededPreservedTokens.add(resetToken);
+          supersededShalessDegradedUpdates.delete(resetToken);
           latestRetainedByReviewer.set(
             resetToken,
             makeBaselineResetMarker(parsedReset.reviewer, scope),
@@ -8020,6 +8068,7 @@ export async function upsertCombinedSummary(
         }
         continue;
       }
+      supersededShalessDegradedUpdates.delete(resetToken);
       latestRetainedByReviewer.set(
         resetToken,
         makeBaselineResetMarker(parsedReset.reviewer, scope),
@@ -8027,17 +8076,50 @@ export async function upsertCombinedSummary(
       latestRetainedPatchesByReviewer.delete(resetToken);
     }
     for (const degMatch of comment.body?.matchAll(
-      /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=[0-9a-f]{7,40} -->/g,
+      /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=([0-9a-f]{7,40}) -->/g,
     ) ?? []) {
       const degToken = degMatch[1];
-      if (!degToken || newRunReviewers.has(degToken)) continue;
+      const attemptedSha = degMatch[2];
+      if (!degToken || !attemptedSha || newRunReviewers.has(degToken)) continue;
       const parsedDeg = parseSummaryMarkerToken(degToken);
       if (!parsedDeg || parsedDeg.scope !== scope) continue;
-      if (currentReviewers.has(degToken)) {
-        if (isStrictlyNewerThanPrior) {
+      if (
+        currentReviewers.has(degToken) ||
+        preservedShalessDegradedTokens.has(degToken)
+      ) {
+        if (
+          isStrictlyNewerThanPrior &&
+          !newRunDegradedShalessReviewers.has(degToken)
+        ) {
           supersededPreservedTokens.add(degToken);
           latestRetainedByReviewer.delete(degToken);
           latestRetainedPatchesByReviewer.delete(degToken);
+          const normalizedRev =
+            parsedDeg.reviewer === "default" ? undefined : parsedDeg.reviewer;
+          const meta = readDegradedTruncatedMetadata(
+            comment.body,
+            normalizedRev,
+            scope,
+            attemptedSha,
+          );
+          const partialPatchesMarker = meta.partialPatches
+            ? encodePartialPatchesMarker(
+                normalizedRev,
+                meta.partialPatches,
+                scope ? { scope } : undefined,
+              )
+            : undefined;
+          supersededShalessDegradedUpdates.set(degToken, {
+            reviewer: parsedDeg.reviewer,
+            marker: makeDegradedSummaryMarker(
+              normalizedRev,
+              attemptedSha,
+              undefined,
+              scope,
+            ),
+            truncatedStreak: meta.truncatedStreak,
+            ...(partialPatchesMarker ? { partialPatchesMarker } : {}),
+          });
         }
         continue;
       }
@@ -8050,7 +8132,7 @@ export async function upsertCombinedSummary(
   }
   if (supersededPreservedTokens.size > 0) {
     mergedBody = mergedBody.replace(
-      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->|\n?<!-- loupe:(?:partial-)?patches:([^\s]+) [^\n]*-->/g,
+      /\n?<!-- loupe:summary:([^\s]+) (?:sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->|\n?<!-- loupe:(?:partial-)?patches:([^\s]+) [^\n]*-->/g,
       (
         full,
         summaryToken: string | undefined,
@@ -8061,6 +8143,40 @@ export async function upsertCombinedSummary(
         return token && supersededPreservedTokens.has(token) ? "" : full;
       },
     );
+  }
+  for (const [token, update] of supersededShalessDegradedUpdates) {
+    const escapedRev = update.reviewer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const sectionRe = new RegExp(
+      `(<!-- loupe:section:${escapedRev}:start -->\\n)([\\s\\S]*?)(\\n<!-- loupe:section:${escapedRev}:end -->)`,
+    );
+    const sectionMatch = sectionRe.exec(mergedBody);
+    if (sectionMatch && sectionMatch[2] !== undefined) {
+      let sectionContent = sectionMatch[2];
+      const existingRow = parseSummaryRow(sectionContent);
+      if (existingRow) {
+        const { truncatedCheckpointAdvanced: _droppedAdvanced, ...restRow } =
+          existingRow;
+        sectionContent = replaceLastSummaryRow(sectionContent, {
+          ...restRow,
+          degraded: true,
+          truncatedStreak: update.truncatedStreak,
+        });
+      }
+      const trailingMarkers = [
+        ...(update.partialPatchesMarker ? [update.partialPatchesMarker] : []),
+        update.marker,
+      ].join("\n");
+      sectionContent = `${sectionContent.trimEnd()}\n${trailingMarkers}`;
+      mergedBody = mergedBody.replace(
+        sectionRe,
+        `$1${sectionContent.replace(/\$/g, "$$$$")}$3`,
+      );
+    } else {
+      latestRetainedByReviewer.set(token, update.marker);
+      if (update.partialPatchesMarker) {
+        latestRetainedPatchesByReviewer.set(token, update.partialPatchesMarker);
+      }
+    }
   }
 
   const isLegacySummaryComment = (commentBody: string): boolean => {
