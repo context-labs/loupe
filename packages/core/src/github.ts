@@ -617,7 +617,16 @@ export function changedFilesBetweenViaGit(
   }
   const diff = spawnSync(
     "git",
-    ["diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", base, head],
+    [
+      "diff",
+      "--no-relative",
+      "--no-ext-diff",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      base,
+      head,
+    ],
     {
       cwd,
       env: minimalGitEnv(token),
@@ -7240,44 +7249,39 @@ export async function upsertCombinedSummary(
     }
   }
 
-  // Greedily pack optional patch markers only while leaving room for the
-  // summary body and critical trailer.
-  const MIN_BODY_HEADROOM = 4_096;
-  const patchBudgetFloor = trimmedMerged.length > 0 ? MIN_BODY_HEADROOM : 0;
+  // Fit the current review summary and critical trailer first so retained
+  // patch markers from other reviewers can never crowd out or force compaction
+  // of the current run's review data.
+  const maxMergedForCritical = Math.max(
+    0,
+    FINAL_COMBINED_CAP - criticalTrailer.length - 2,
+  );
+  const boundedMerged =
+    trimmedMerged.length > maxMergedForCritical
+      ? compactOversizedSections(trimmedMerged, maxMergedForCritical)
+      : trimmedMerged;
+  const bodyCharsWithSep =
+    boundedMerged.length > 0 ? boundedMerged.length + 2 : 0;
+
+  // Greedily pack optional retained patch markers only into whatever budget
+  // remains after the current summary body and critical trailer.
   const packedPatchMarkers: string[] = [];
-  let trailerWithPatches = criticalTrailer;
+  let activeTrailer = criticalTrailer;
   for (const patchMarker of retainedPatchMarkers) {
     const candidate = [
       ...packedPatchMarkers,
       patchMarker,
       criticalTrailer,
     ].join("\n\n");
-    if (candidate.length + patchBudgetFloor + 2 <= FINAL_COMBINED_CAP) {
+    if (bodyCharsWithSep + candidate.length <= FINAL_COMBINED_CAP) {
       packedPatchMarkers.push(patchMarker);
-      trailerWithPatches = candidate;
+      activeTrailer = candidate;
     }
   }
 
-  const buildWithTrailer = (activeTrailer: string): string => {
-    const maxMergedChars = Math.max(
-      0,
-      FINAL_COMBINED_CAP - activeTrailer.length - 2,
-    );
-    const boundedMerged =
-      trimmedMerged.length > maxMergedChars
-        ? compactOversizedSections(trimmedMerged, maxMergedChars)
-        : trimmedMerged;
-    return boundedMerged
-      ? [boundedMerged, activeTrailer].join("\n\n")
-      : activeTrailer;
-  };
-
-  let markedBody = buildWithTrailer(trailerWithPatches);
-  // If compacted body + optional patch markers still exceed the comment cap,
-  // evict optional patch markers first while preserving retained SHA markers.
-  if (markedBody.length > FINAL_COMBINED_CAP && packedPatchMarkers.length > 0) {
-    markedBody = buildWithTrailer(criticalTrailer);
-  }
+  let markedBody = boundedMerged
+    ? [boundedMerged, activeTrailer].join("\n\n")
+    : activeTrailer;
   if (markedBody.length > FINAL_COMBINED_CAP) {
     const allowedMerged = Math.max(
       0,

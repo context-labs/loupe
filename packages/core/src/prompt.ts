@@ -5,6 +5,7 @@ import type { ReasoningEffort } from "@loupe/harness";
 import type { CallSite, ChangedExport } from "./callsites";
 import {
   diffLineRanges,
+  HEADLESS_DIFF_MAX_CHARS,
   renderDiff,
   renderFileTree,
   type DiffFile,
@@ -722,7 +723,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
     const sharedDiffSection = !input.diffPath
       ? fenceUntrusted(
           "Diff under review:",
-          renderDiff(input.files, { maxChars: 180_000 }),
+          renderDiff(input.files, { maxChars: HEADLESS_DIFF_MAX_CHARS }),
           PR_DIFF_FENCE_OPTS,
         )
       : sharedDiffInlined
@@ -1066,7 +1067,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
           ].join("\n\n")
     : [
         "Diff under review:",
-        renderDiff(input.files, { maxChars: 180_000 }),
+        renderDiff(input.files, { maxChars: HEADLESS_DIFF_MAX_CHARS }),
       ].join("\n\n");
   const typeCheckNote = input.typeCheckReport?.trim()
     ? `Type-checker output for this checkout — GROUND TRUTH (the project's own type-check command ran here). Treat it as authoritative: do NOT raise a type error it does not report, and an error it reports on a changed file or downstream caller that you would otherwise miss IS a finding:\n\n${input.typeCheckReport.trim()}`
@@ -1259,7 +1260,7 @@ export function buildTypeCheckFollowUpPrompt(
         ].join("\n\n")
     : [
         "Diff under review:",
-        renderDiff(input.files, { maxChars: 180_000 }),
+        renderDiff(input.files, { maxChars: HEADLESS_DIFF_MAX_CHARS }),
       ].join("\n\n");
   return [
     environmentLine(input.timezone),

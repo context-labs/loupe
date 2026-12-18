@@ -100,7 +100,9 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MANIFEST_BASENAME_RE =
-  /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|go\.mod)$/i;
+  /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work)|Cargo\.toml|pyproject\.toml|mix\.exs)$/i;
+const NON_SOURCE_CALLER_RE =
+  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
 
 /**
  * Resolve the effective `patchIdSkip` mode, honoring `LOUPE_PATCH_ID_SKIP=off`
@@ -869,6 +871,11 @@ export function extractFileDependencies(
 
   if (ext === ".rs") {
     const dir = posix.dirname(filePath);
+    const crateSrcDir = filePath.startsWith("src/")
+      ? "src"
+      : filePath.includes("/src/")
+        ? filePath.slice(0, filePath.indexOf("/src/") + 4)
+        : undefined;
     for (const match of source.matchAll(
       /\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
     )) {
@@ -879,10 +886,27 @@ export function extractFileDependencies(
       resolvedPaths.add(`${base}/mod.rs`);
     }
     for (const match of source.matchAll(
-      /\buse\s+(?:crate|super)::([A-Za-z0-9_:]+)/g,
+      /\buse\s+(crate|super|self)::([A-Za-z0-9_:]+)/g,
     )) {
-      const segs = match[1]?.split("::").filter(Boolean);
-      if (segs && segs.length > 0) addNonRel(segs.join("/"));
+      const rootKw = match[1];
+      const segs = match[2]?.split("::").filter(Boolean);
+      if (segs && segs.length > 0) {
+        if (rootKw === "crate" && crateSrcDir) {
+          resolvedPaths.add(`${crateSrcDir}/lib.rs`);
+          resolvedPaths.add(`${crateSrcDir}/main.rs`);
+        }
+        // Record every module prefix (e.g. `crate::limits::check` -> `limits`
+        // and `limits/check`) so edits to defining modules like `src/limits.rs`
+        // or `src/limits/mod.rs` are caught alongside nested submodules.
+        for (let i = 1; i <= segs.length; i++) {
+          const prefix = segs.slice(0, i).join("/");
+          addNonRel(prefix);
+          if (rootKw === "crate" && crateSrcDir) {
+            resolvedPaths.add(`${crateSrcDir}/${prefix}.rs`);
+            resolvedPaths.add(`${crateSrcDir}/${prefix}/mod.rs`);
+          }
+        }
+      }
     }
     return { ok: true, resolvedPaths, nonRelativeSpecifiers };
   }
@@ -965,8 +989,9 @@ function nonRelativeSpecifierMatchesDelta(
   } else if (clean.includes("/")) {
     suffixTargets.push(clean.replace(/\.[a-z]+$/i, ""));
   } else {
-    // Bare single-segment import (e.g. `vitest`, `zod`, `react`, or Python `import helper`):
-    // check workspace package dirs and local Python module/package paths.
+    // Bare single-segment import (e.g. `vitest`, `zod`, `react`, Python `import helper`,
+    // or Rust `use crate::limits::check` prefix `limits`):
+    // check workspace package dirs and local Python/Rust/Elixir module paths.
     for (const deltaPath of mergeBaseDelta) {
       if (
         deltaPath.startsWith(`packages/${clean}/`) ||
@@ -974,7 +999,13 @@ function nonRelativeSpecifierMatchesDelta(
         deltaPath === `${clean}.py` ||
         deltaPath === `${clean}/__init__.py` ||
         deltaPath.endsWith(`/${clean}.py`) ||
-        deltaPath.endsWith(`/${clean}/__init__.py`)
+        deltaPath.endsWith(`/${clean}/__init__.py`) ||
+        deltaPath === `${clean}.rs` ||
+        deltaPath === `${clean}/mod.rs` ||
+        deltaPath.endsWith(`/${clean}.rs`) ||
+        deltaPath.endsWith(`/${clean}/mod.rs`) ||
+        deltaPath === `${clean}.ex` ||
+        deltaPath.endsWith(`/${clean}.ex`)
       ) {
         return true;
       }
@@ -1029,6 +1060,33 @@ function makeIdentifierRegex(name: string): RegExp {
   );
 }
 
+function depsIntersectPaths(
+  deps: ExtractedDependencies,
+  targetPaths: ReadonlySet<string>,
+  ownerPath: string,
+): boolean {
+  for (const depPath of deps.resolvedPaths) {
+    if (targetPaths.has(depPath)) return true;
+  }
+  if (deps.resolvedDirs && deps.resolvedDirs.size > 0) {
+    for (const targetPath of targetPaths) {
+      const targetDir = posix.dirname(targetPath);
+      const normalizedDir = targetDir === "." ? "" : targetDir;
+      if (deps.resolvedDirs.has(normalizedDir)) return true;
+    }
+  }
+  if (deps.sameDirCoupled) {
+    const ownerDir = posix.dirname(ownerPath);
+    for (const targetPath of targetPaths) {
+      if (posix.dirname(targetPath) === ownerDir) return true;
+    }
+  }
+  for (const spec of deps.nonRelativeSpecifiers) {
+    if (nonRelativeSpecifierMatchesDelta(spec, targetPaths)) return true;
+  }
+  return false;
+}
+
 function callSitesIntersectDelta(
   filePath: string,
   mergeBaseDelta: ReadonlySet<string>,
@@ -1036,10 +1094,8 @@ function callSitesIntersectDelta(
   callSites: ReadonlyMap<string, readonly CallSite[]> | undefined,
   workdir?: string,
   fileContentCache?: Map<string, WorkdirReadResult>,
+  getDeps?: (relPath: string) => ExtractedDependencies,
 ): boolean {
-  if (!changedExportsList || changedExportsList.length === 0) {
-    return false;
-  }
   const readCached = (relPath: string): WorkdirReadResult => {
     if (!workdir) return { status: "unreadable" };
     const cached = fileContentCache?.get(relPath);
@@ -1048,6 +1104,29 @@ function callSitesIntersectDelta(
     fileContentCache?.set(relPath, res);
     return res;
   };
+  // Reverse-dependency check: if any base-modified source file imports
+  // `filePath` (including aliased default imports like `import clean from
+  // "./normalize"`, aliased named imports, namespace imports, or barrel
+  // re-exports), treat it as a base-modified caller even in headless mode or
+  // when the export is anonymous.
+  if (workdir && getDeps) {
+    const selfSet = new Set([filePath]);
+    for (const deltaPath of mergeBaseDelta) {
+      if (deltaPath === filePath || NON_SOURCE_CALLER_RE.test(deltaPath)) {
+        continue;
+      }
+      const res = readCached(deltaPath);
+      if (res.status === "missing") continue;
+      if (res.status === "unreadable") return true;
+      const deltaDeps = getDeps(deltaPath);
+      if (!deltaDeps.ok || depsIntersectPaths(deltaDeps, selfSet, deltaPath)) {
+        return true;
+      }
+    }
+  }
+  if (!changedExportsList || changedExportsList.length === 0) {
+    return false;
+  }
   for (const exp of changedExportsList) {
     const keyed = `${exp.file}\0${exp.name}`;
     const sites = callSites?.get(keyed) ?? callSites?.get(exp.name) ?? [];
@@ -1062,7 +1141,9 @@ function callSitesIntersectDelta(
       // are never missed.
       if (workdir) {
         for (const deltaPath of mergeBaseDelta) {
-          if (deltaPath === filePath) continue;
+          if (deltaPath === filePath || NON_SOURCE_CALLER_RE.test(deltaPath)) {
+            continue;
+          }
           const res = readCached(deltaPath);
           if (res.status === "missing") continue;
           if (res.status === "unreadable" || symRe.test(res.text)) return true;
@@ -1182,6 +1263,7 @@ export function evaluatePatchIdSkip(
               input.callSites,
               input.workdir,
               fileContentCache,
+              getDeps,
             )
           ) {
             reasons.push("base_modified_callsite");
@@ -1192,44 +1274,8 @@ export function evaluatePatchIdSkip(
             const deps = getDeps(file.path);
             if (!deps.ok) {
               reasons.push("dependency_parse_failed");
-            } else {
-              let depHit = false;
-              for (const depPath of deps.resolvedPaths) {
-                if (deltaFiles.has(depPath)) {
-                  depHit = true;
-                  break;
-                }
-              }
-              if (!depHit && deps.resolvedDirs && deps.resolvedDirs.size > 0) {
-                for (const deltaPath of deltaFiles) {
-                  const deltaDir = posix.dirname(deltaPath);
-                  const normalizedDir = deltaDir === "." ? "" : deltaDir;
-                  if (deps.resolvedDirs.has(normalizedDir)) {
-                    depHit = true;
-                    break;
-                  }
-                }
-              }
-              if (!depHit && deps.sameDirCoupled) {
-                const fileDir = posix.dirname(file.path);
-                for (const deltaPath of deltaFiles) {
-                  if (posix.dirname(deltaPath) === fileDir) {
-                    depHit = true;
-                    break;
-                  }
-                }
-              }
-              if (!depHit) {
-                for (const spec of deps.nonRelativeSpecifiers) {
-                  if (nonRelativeSpecifierMatchesDelta(spec, deltaFiles)) {
-                    depHit = true;
-                    break;
-                  }
-                }
-              }
-              if (depHit) {
-                reasons.push("base_modified_dependency");
-              }
+            } else if (depsIntersectPaths(deps, deltaFiles, file.path)) {
+              reasons.push("base_modified_dependency");
             }
           }
         }
@@ -1323,6 +1369,8 @@ export function buildNextPersistedPatchState(input: {
   readonly currentBaseSha: string | undefined;
   readonly scopedFiles: readonly DiffFile[];
   readonly coveredPaths: ReadonlySet<string>;
+  /** Focus files whose complete patches were omitted (e.g. headless 180k diff cap); never persisted or carried forward. */
+  readonly omittedPaths?: ReadonlySet<string>;
   readonly priorPatches?: PersistedPatchState;
   readonly mergeBaseDelta?: MergeBaseDeltaResult;
   readonly workdir?: string;
@@ -1342,6 +1390,7 @@ export function buildNextPersistedPatchState(input: {
   const carryCandidates: DiffFile[] = [];
 
   for (const file of input.scopedFiles) {
+    if (input.omittedPaths?.has(file.path)) continue;
     if (input.requireFileMode && !file.mode) continue;
     const id = computeFileSkipFingerprint(file);
     if (!id) continue;

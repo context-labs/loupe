@@ -165,7 +165,9 @@ import {
 import { buildBlastRadiusDiagram, type BlastRadiusDiagram } from "./diagram";
 import { verifyCommandEnv } from "./env";
 import {
+  diffFilesIncludedInBudget,
   diffLineRanges,
+  HEADLESS_DIFF_MAX_CHARS,
   renderDiff,
   type DiffFile,
   type DiffLineRangeMap,
@@ -2480,7 +2482,13 @@ async function sweepStrandedThreadsIfFresh(
   readonly sweptCount: number;
 }> {
   const empty = { clearedThreadIds: [] as readonly string[], sweptCount: 0 };
-  if (req.dryRun || (req.priorComments ?? "resolve") === "keep") return empty;
+  if (
+    req.signal?.aborted ||
+    req.dryRun ||
+    (req.priorComments ?? "resolve") === "keep"
+  ) {
+    return empty;
+  }
   const { logger } = req;
   try {
     const publishable = await checkPublishable(
@@ -2488,6 +2496,7 @@ async function sweepStrandedThreadsIfFresh(
       req.ref,
       pull.headSha,
     );
+    if (req.signal?.aborted) return empty;
     if (!publishable.publishable) {
       logger.info(`Skipping ${opts.label} thread sweep; PR moved on`, {
         reviewer: req.reviewerName ?? "default",
@@ -3726,6 +3735,9 @@ async function produceReviewCore(input: {
                 ? { mergeBaseDeltaCount: evaluation.mergeBaseDeltaCount }
                 : {}),
             });
+            if (req.signal?.aborted) {
+              throw new Error("Review aborted");
+            }
             const swept =
               !pull.filesTruncated && input.sweepOnAllSkipped
                 ? await input.sweepOnAllSkipped()
@@ -3733,6 +3745,9 @@ async function produceReviewCore(input: {
                     clearedThreadIds: [] as readonly string[],
                     sweptCount: 0,
                   };
+            if (req.signal?.aborted) {
+              throw new Error("Review aborted");
+            }
             return makeEmptyProduced(
               req,
               pull,
@@ -4775,11 +4790,13 @@ async function produceReviewCore(input: {
       ranFallback: boolean;
       truncated: boolean;
       coveredPaths: ReadonlySet<string>;
+      patchCoveredPaths: ReadonlySet<string>;
     }> => {
       if (!isSharded) {
         const res = await produceOne(leg, tag, {
           diffInlined: unshardedDiffInlined,
         });
+        const usedHeadless = !agentic || !diffPath || res.ranFallback;
         return {
           inline: res.inline,
           review: res.review,
@@ -4788,6 +4805,9 @@ async function produceReviewCore(input: {
           ranFallback: res.ranFallback,
           truncated: res.wrapUpHit && !res.diffInlined,
           coveredPaths: new Set(activeFocus),
+          patchCoveredPaths: usedHeadless
+            ? diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS)
+            : new Set(activeFocus),
         };
       }
       const limiter = getShardLimiter(leg);
@@ -4867,8 +4887,17 @@ async function produceReviewCore(input: {
       }
 
       const coveredPaths = new Set<string>();
+      const patchCoveredPaths = new Set<string>();
       for (const s of surviving) {
         for (const p of s.plan.shard.paths) coveredPaths.add(p);
+        const shardUsedHeadless = !agentic || !diffPath || s.res.ranFallback;
+        const shownPaths = shardUsedHeadless
+          ? diffFilesIncludedInBudget(
+              s.plan.shard.files,
+              HEADLESS_DIFF_MAX_CHARS,
+            )
+          : s.plan.shard.paths;
+        for (const p of shownPaths) patchCoveredPaths.add(p);
       }
       const dedupedInline = dedupeSingleVoterFindings(
         surviving.flatMap((s) => s.res.inline),
@@ -4913,6 +4942,7 @@ async function produceReviewCore(input: {
         ranFallback: surviving.some((s) => s.res.ranFallback),
         truncated: surviving.some((s) => s.res.wrapUpHit && !s.res.diffInlined),
         coveredPaths,
+        patchCoveredPaths,
       };
     };
 
@@ -4975,6 +5005,7 @@ async function produceReviewCore(input: {
     let fallbackLegs: string[] = [];
     let truncatedLegs: string[] = [];
     const coveredByAnyLeg = new Set<string>();
+    const patchCoveredByAnyLeg = new Set<string>();
     type SurvivingLeg = ResolvedLeg & {
       readonly model: string;
       readonly effectiveModel: string;
@@ -5129,6 +5160,9 @@ async function produceReviewCore(input: {
           };
           survivingLegByConfig.set(leg, surviving);
           for (const p of result.value.coveredPaths) coveredByAnyLeg.add(p);
+          for (const p of result.value.patchCoveredPaths) {
+            patchCoveredByAnyLeg.add(p);
+          }
           runs.push({
             legIndex: i,
             leg: surviving,
@@ -5231,6 +5265,7 @@ async function produceReviewCore(input: {
     } else {
       const one = await produceLeg(singleLeg);
       for (const p of one.coveredPaths) coveredByAnyLeg.add(p);
+      for (const p of one.patchCoveredPaths) patchCoveredByAnyLeg.add(p);
       singleResolvedModel = one.resolvedModel ?? req.model;
       if (one.truncated) {
         truncatedLegs = [singleResolvedModel ?? req.harness.name];
@@ -6767,7 +6802,10 @@ async function produceReviewCore(input: {
             incremental,
             currentBaseSha: currentMergeBaseSha,
             scopedFiles: scopedFilesWithModes,
-            coveredPaths: coveredByAnyLeg,
+            coveredPaths: patchCoveredByAnyLeg,
+            omittedPaths: new Set(
+              [...activeFocus].filter((p) => !patchCoveredByAnyLeg.has(p)),
+            ),
             priorPatches,
             mergeBaseDelta,
             workdir: hasCheckout ? req.workdir : undefined,

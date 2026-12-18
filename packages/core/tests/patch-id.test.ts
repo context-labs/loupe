@@ -12,7 +12,7 @@ import { join } from "node:path";
 import type { Harness, HarnessContext } from "@loupe/harness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { resolveGitFileModes } from "../src/github";
+import { changedFilesBetweenViaGit, resolveGitFileModes } from "../src/github";
 import {
   buildNextPersistedPatchState,
   changedFilesBetweenTrees,
@@ -2607,6 +2607,347 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(produced.diagnostics.patchIdSkipped).toBeUndefined();
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("includes root manifest changes from nested workdirs even when git diff.relative=true", () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const git = (args: string[]) =>
+        execFileSync("git", args, {
+          cwd: repo.dir,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        }).trim();
+      git(["config", "diff.relative", "true"]);
+      git(["checkout", "main"]);
+      writeRepoFile(
+        repo.dir,
+        "package.json",
+        '{"name":"app","version":"1.0.1"}\n',
+      );
+      git(["add", "package.json"]);
+      git(["commit", "-m", "bump root manifest"]);
+      const base3 = git(["rev-parse", "HEAD"]);
+
+      const nestedDir = join(repo.dir, "src");
+      const delta = changedFilesBetweenViaGit(nestedDir, repo.base2, base3);
+      expect(delta).toBeDefined();
+      expect(delta?.has("package.json")).toBe(true);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fits current review summary without compaction before packing retained patch markers", async () => {
+    const retainedPatchMarkers: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const entries: Record<string, string> = {};
+      for (let j = 0; j < 80; j++) {
+        entries[`packages/pkg-${i}/src/file-${j}.ts`] =
+          `${"a".repeat(16)}.${"b".repeat(16)}`;
+      }
+      const m = encodePatchesMarker(`rev${i}`, {
+        baseSha: SHA_BASE_1,
+        filePatchIds: entries,
+      });
+      if (m) retainedPatchMarkers.push(m);
+    }
+    const existingBody = [
+      "## 🔍 Loupe review",
+      ...retainedPatchMarkers,
+      "<!-- loupe:summary:rev0 sha=" + SHA_HEAD_1 + " -->",
+      "<!-- loupe:summary:combined -->",
+    ].join("\n\n");
+
+    // Current review body fits comfortably under 65,000 chars on its own (~52k)
+    // but would exceed 65,000 if all ~24k of retained patch markers were packed first.
+    const currentMarker = encodePatchesMarker("code", {
+      baseSha: SHA_BASE_2,
+      filePatchIds: { "src/app.ts": `${"c".repeat(16)}.${"d".repeat(16)}` },
+    })!;
+    const currentDetails = "x".repeat(52_000);
+    const currentBody = [
+      "## Loupe Review",
+      "### code",
+      `<details><summary>Details</summary>\n\n${currentDetails}\n\n</details>`,
+      currentMarker,
+      `<!-- loupe:summary:code sha=${SHA_HEAD_2} -->`,
+    ].join("\n\n");
+
+    let postedBody = "";
+    const restApi = {
+      issues: {
+        listComments: vi.fn().mockResolvedValue({
+          data: [{ id: 10, body: existingBody, user: { login: "bot" } }],
+        }),
+        updateComment: vi
+          .fn()
+          .mockImplementation(async ({ body }: { body: string }) => {
+            postedBody = body;
+            return { data: { id: 10 } };
+          }),
+        createComment: vi.fn(),
+      },
+      users: {
+        getAuthenticated: vi.fn().mockResolvedValue({ data: { login: "bot" } }),
+      },
+    };
+    const paginate = vi.fn().mockImplementation(async (endpoint: unknown) => {
+      if (endpoint === restApi.issues.listComments) {
+        return [{ id: 10, body: existingBody, user: { login: "bot" } }];
+      }
+      return [];
+    });
+    const octokit = {
+      ...restApi,
+      rest: restApi,
+      paginate,
+    } as unknown as ReviewRequest["octokit"];
+
+    await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 1 },
+      currentBody,
+    );
+
+    expect(postedBody.length).toBeLessThanOrEqual(65_000);
+    // Current run's uncompacted body and patch marker must remain intact.
+    expect(postedBody).toContain(currentDetails);
+    expect(postedBody).toContain(currentMarker);
+    // Required SHA marker from other reviewer must also survive.
+    expect(postedBody).toContain(
+      `<!-- loupe:summary:rev0 sha=${SHA_HEAD_1} -->`,
+    );
+  });
+
+  it("does not sweep review threads when the run is aborted during an all-matched patch-id skip", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: repo.patchAHead1,
+        mode: "100644",
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha: repo.base2,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const priorBody = `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
+
+      const controller = new AbortController();
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: priorBody,
+        filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      // Abort right when open-thread lookup runs (while merge-base/open-thread
+      // lookup is in flight before the all-matched sweep).
+      const origGraphql = octokit.graphql as unknown as (
+        query: string,
+        vars?: Record<string, unknown>,
+      ) => Promise<unknown>;
+      let mutatedThreads = false;
+      (octokit as unknown as { graphql: ReturnType<typeof vi.fn> }).graphql = vi
+        .fn()
+        .mockImplementation(
+          async (query: string, vars?: Record<string, unknown>) => {
+            if (query.includes("resolveReviewThread")) {
+              mutatedThreads = true;
+            }
+            controller.abort();
+            return origGraphql(query, vars);
+          },
+        );
+
+      const rec = makeRecordingHarness();
+      await expect(
+        produceReview({
+          octokit,
+          ref: { owner: "o", repo: "r", pull_number: 1 },
+          harness: rec.harness,
+          workdir: repo.dir,
+          harnessEnv: {},
+          conventionPaths: [],
+          reviewerName: "code",
+          verify: false,
+          signal: controller.signal,
+          incremental: { patchIdSkip: "on" },
+          logger: makeLogger(),
+        }),
+      ).rejects.toThrow(/Review aborted/);
+      expect(mutatedThreads).toBe(false);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not persist patch fingerprints for files omitted by the 180k headless diff budget", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const hugePatchLines = [
+        "@@ -1,1 +1,4501 @@",
+        " export const beta = 1;",
+        ...Array.from(
+          { length: 4500 },
+          (_, i) => `+export const v${i} = "${"x".repeat(40)}";`,
+        ),
+      ].join("\n");
+      const octokit = makeOctokitForRebase({
+        base1: repo.base1,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        priorMarkerBody: "",
+        filesAtHead2: [
+          { filename: "src/a.ts", patch: repo.patchAHead2 },
+          { filename: "src/b.ts", patch: hugePatchLines },
+        ],
+        deltaHead1ToHead2: ["src/a.ts", "src/b.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const rec = makeRecordingHarness();
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: rec.harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: false,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(rec.contexts).toHaveLength(1);
+      // Small file shown completely in the headless prompt is persisted;
+      // oversized file omitted from the 180k headless prompt is NOT persisted.
+      expect(produced.patchState?.filePatchIds["src/a.ts"]).toBeDefined();
+      expect(produced.patchState?.filePatchIds["src/b.ts"]).toBeUndefined();
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("catches go.work manifests, Rust defining modules, and aliased default imports in headless runs", () => {
+    const dir = makeTempDir("loupe-patchid-r5-");
+    try {
+      // 1) go.work manifest invalidates matching Go patches.
+      writeRepoFile(dir, "go.work", "go 1.22\nuse ./app\n");
+      writeRepoFile(
+        dir,
+        "app/main.go",
+        'package main\nimport "example.com/lib"\nfunc main() { _ = lib.Run }\n',
+      );
+      const goFile: DiffFile = {
+        path: "app/main.go",
+        patch:
+          '@@ -1,3 +1,3 @@\n package main\n-import "example.com/lib"\n+import "example.com/lib"\n func main() { _ = lib.Run }',
+      };
+      const goWorkEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [goFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: { "app/main.go": computeFileSkipFingerprint(goFile)! },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: { status: "ok", files: new Set(["go.work"]) },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(goWorkEval.wouldSkipFiles).toEqual([]);
+      expect(goWorkEval.guardReasons["app/main.go"]).toContain(
+        "base_modified_manifest",
+      );
+
+      // 2) Rust `use crate::limits::check;` catches edits to `src/limits.rs`.
+      writeRepoFile(
+        dir,
+        "crates/api/src/handler.rs",
+        "use crate::limits::check;\npub fn handle() { check(); }\n",
+      );
+      const rsFile: DiffFile = {
+        path: "crates/api/src/handler.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n use crate::limits::check;\n-pub fn handle() {}\n+pub fn handle() { check(); }",
+      };
+      const rsEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/handler.rs": computeFileSkipFingerprint(rsFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/limits.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsEval.wouldSkipFiles).toEqual([]);
+      expect(rsEval.guardReasons["crates/api/src/handler.rs"]).toContain(
+        "base_modified_dependency",
+      );
+
+      // 3) Aliased default import (`import clean from "./normalize"`) in a
+      // base-modified caller triggers `base_modified_callsite` even with no
+      // callSites map (headless mode).
+      writeRepoFile(
+        dir,
+        "src/normalize.ts",
+        "export default function normalize(s: string) { return s.trim(); }\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/consumer.ts",
+        'import clean from "./normalize";\nexport const out = clean(" hi ");\n',
+      );
+      const normFile: DiffFile = {
+        path: "src/normalize.ts",
+        patch:
+          "@@ -1,1 +1,1 @@\n-export default function normalize(s: string) { return s; }\n+export default function normalize(s: string) { return s.trim(); }",
+      };
+      const aliasedEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [normFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/normalize.ts": computeFileSkipFingerprint(normFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/consumer.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(aliasedEval.wouldSkipFiles).toEqual([]);
+      expect(aliasedEval.guardReasons["src/normalize.ts"]).toContain(
+        "base_modified_callsite",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

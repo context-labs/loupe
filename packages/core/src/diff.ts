@@ -197,6 +197,41 @@ export function renderFileTree(
 const LOW_PRIORITY_DIFF_PATH =
   /(^|\/)(tests?|__tests__|__snapshots__|fixtures?|mocks?|e2e)\/|\.(test|spec|snap|lock|generated\.[a-z]+)\b|\.d\.ts$|\b(package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock)$/i;
 
+/** Max rendered diff length (chars) included in headless/fallback prompts. */
+export const HEADLESS_DIFF_MAX_CHARS = 180_000;
+
+/**
+ * Return the set of file paths whose complete patch fits inside
+ * `renderDiff(files, { maxChars })` without truncation or omission.
+ */
+export function diffFilesIncludedInBudget(
+  files: readonly DiffFile[],
+  maxChars: number,
+): ReadonlySet<string> {
+  if (maxChars <= 0) return new Set(files.map((f) => f.path));
+  const ordered = [
+    ...files.filter((f) => !LOW_PRIORITY_DIFF_PATH.test(f.path)),
+    ...files.filter((f) => LOW_PRIORITY_DIFF_PATH.test(f.path)),
+  ];
+  const complete = new Set<string>();
+  let includedCount = 0;
+  let used = 0;
+  for (const f of ordered) {
+    const block = formatDiffFile(f);
+    const sepLen = includedCount > 0 ? 2 : 0;
+    if (used + sepLen + block.length <= maxChars) {
+      complete.add(f.path);
+      includedCount += 1;
+      used += sepLen + block.length;
+    } else if (includedCount === 0) {
+      // Single oversized file is truncated to a prefix, not completely shown.
+      includedCount += 1;
+      used = maxChars;
+    }
+  }
+  return complete;
+}
+
 /** Compact text of the diff for the prompt: path headers + patches.
  * When `opts.maxChars` is supplied (inline/fallback prompts), prioritizes
  * non-test, non-generated files first and appends a concise list of omitted
