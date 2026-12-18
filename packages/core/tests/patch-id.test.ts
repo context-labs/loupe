@@ -3190,6 +3190,40 @@ describe("produceReview patch-id incremental skip integration", () => {
         rsPathAttrEval.guardReasons["crates/api/src/path_attr.rs"],
       ).toContain("dependency_parse_failed");
 
+      // 10b) Rust conditional `#[cfg_attr(unix, path = "impls/unix.rs")] mod policy;` also fails open.
+      writeRepoFile(
+        dir,
+        "crates/api/src/cfg_path_attr.rs",
+        '#[cfg_attr(unix, path = "impls/unix.rs")]\nmod policy;\npub fn run() { policy::check(); }\n',
+      );
+      const rsCfgPathAttrFile: DiffFile = {
+        path: "crates/api/src/cfg_path_attr.rs",
+        patch:
+          '@@ -1,3 +1,3 @@\n #[cfg_attr(unix, path = "impls/unix.rs")]\n mod policy;\n-pub fn run() {}\n+pub fn run() { policy::check(); }',
+      };
+      const rsCfgPathAttrEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsCfgPathAttrFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/cfg_path_attr.rs":
+              computeFileSkipFingerprint(rsCfgPathAttrFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/impls/unix.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsCfgPathAttrEval.wouldSkipFiles).toEqual([]);
+      expect(
+        rsCfgPathAttrEval.guardReasons["crates/api/src/cfg_path_attr.rs"],
+      ).toContain("dependency_parse_failed");
+
       // 11) Same-base force push: unchanged consumer `src/consumer.ts` must NOT skip when
       //     its dependency `src/helper.ts` changed in `headDelta` (or when `headDelta` fails).
       writeRepoFile(
@@ -3506,6 +3540,155 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(produced.fileCount).toBe(2);
       expect(produced.refreshPaths.has("src/a.ts")).toBe(true);
       expect(produced.refreshPaths.has("src/helper.ts")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("partitions unsharded delta-sized headless fallback into budget-sized batches so large cumulative files are not omitted", async () => {
+    const dir = makeTempDir("loupe-delta-fallback-batch-");
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    try {
+      git(["init", "-b", "main"]);
+      writeRepoFile(dir, "src/big1.ts", "export const init1 = 0;\n");
+      writeRepoFile(dir, "src/big2.ts", "export const init2 = 0;\n");
+      git(["add", "."]);
+      git(["commit", "-m", "base"]);
+      const baseSha = git(["rev-parse", "HEAD"]);
+
+      // Push 1: adds ~100 KB to both src/big1.ts and src/big2.ts (>180 KB combined).
+      git(["checkout", "-b", "feat"]);
+      const bigBody1 = Array.from(
+        { length: 2_600 },
+        (_, i) => `export const a_${i} = "${"x".repeat(25)}";`,
+      ).join("\n");
+      const bigBody2 = Array.from(
+        { length: 2_600 },
+        (_, i) => `export const b_${i} = "${"y".repeat(25)}";`,
+      ).join("\n");
+      writeRepoFile(
+        dir,
+        "src/big1.ts",
+        `${bigBody1}\nexport const tail1 = 1;\n`,
+      );
+      writeRepoFile(
+        dir,
+        "src/big2.ts",
+        `${bigBody2}\nexport const tail2 = 1;\n`,
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "push 1"]);
+      const head1 = git(["rev-parse", "HEAD"]);
+
+      // Push 2: tiny 1-line delta edit to each file so delta sizing picks 1 agentic pass.
+      writeRepoFile(
+        dir,
+        "src/big1.ts",
+        `${bigBody1}\nexport const tail1 = 2;\n`,
+      );
+      writeRepoFile(
+        dir,
+        "src/big2.ts",
+        `${bigBody2}\nexport const tail2 = 2;\n`,
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "push 2"]);
+      const head2 = git(["rev-parse", "HEAD"]);
+
+      const rawBig1 = git([
+        "diff",
+        "-U3",
+        `${baseSha}..${head2}`,
+        "--",
+        "src/big1.ts",
+      ]);
+      const patchBig1 = rawBig1.slice(rawBig1.indexOf("@@ "));
+      const rawBig2 = git([
+        "diff",
+        "-U3",
+        `${baseSha}..${head2}`,
+        "--",
+        "src/big2.ts",
+      ]);
+      const patchBig2 = rawBig2.slice(rawBig2.indexOf("@@ "));
+      expect(patchBig1.length).toBeGreaterThan(100_000);
+      expect(patchBig2.length).toBeGreaterThan(100_000);
+
+      const octokit = makeOctokitForRebase({
+        base1: baseSha,
+        base2: baseSha,
+        head1,
+        head2,
+        mergeBaseSha: baseSha,
+        priorMarkerBody: `Prior\n\n<!-- loupe:summary:code sha=${head1} -->`,
+        filesAtHead2: [
+          { filename: "src/big1.ts", patch: patchBig1 },
+          { filename: "src/big2.ts", patch: patchBig2 },
+        ],
+        deltaHead1ToHead2: ["src/big1.ts", "src/big2.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+
+      const fallbackContexts: HarnessContext[] = [];
+      let calls = 0;
+      const timeoutThenBatchHarness: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          calls += 1;
+          if (calls === 1) {
+            throw new HarnessError("primary agentic pass timed out", "timeout");
+          }
+          fallbackContexts.push(ctx);
+          return JSON.stringify({
+            summary: `batch ${fallbackContexts.length} ok`,
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: timeoutThenBatchHarness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+
+      // Fallback splits the two ~100 KB files into 2 headless batches so neither is starved.
+      expect(fallbackContexts).toHaveLength(2);
+      const joinedFallbackPrompts = fallbackContexts
+        .map((c) => c.userPrompt)
+        .join("\n");
+      expect(joinedFallbackPrompts).toContain("### src/big1.ts");
+      expect(joinedFallbackPrompts).toContain("### src/big2.ts");
+      for (const ctx of fallbackContexts) {
+        expect(ctx.userPrompt).not.toContain(
+          "omitted to stay within prompt budget",
+        );
+      }
+      expect(produced.diagnostics.mode).toBe("fallback");
+      // Fallback runs are degraded and intentionally do not advance persisted patchState.
+      expect(produced.patchState).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

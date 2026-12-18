@@ -232,6 +232,41 @@ export function diffFilesIncludedInBudget(
   return complete;
 }
 
+/**
+ * Partition `files` into headless diff batches that each fit inside
+ * `maxChars` when rendered via `renderDiff(batch, { maxChars })`. Files that
+ * individually exceed `maxChars` get their own single-file batch.
+ */
+export function partitionFilesForDiffBudget(
+  files: readonly DiffFile[],
+  maxChars: number,
+): readonly (readonly DiffFile[])[] {
+  if (files.length <= 1 || maxChars <= 0) {
+    return files.length === 0 ? [] : [files];
+  }
+  const ordered = [
+    ...files.filter((f) => !LOW_PRIORITY_DIFF_PATH.test(f.path)),
+    ...files.filter((f) => LOW_PRIORITY_DIFF_PATH.test(f.path)),
+  ];
+  const batches: DiffFile[][] = [];
+  let current: DiffFile[] = [];
+  let used = 0;
+  for (const f of ordered) {
+    const blockLen = formatDiffFile(f).length;
+    const sepLen = current.length > 0 ? 2 : 0;
+    if (current.length > 0 && used + sepLen + blockLen > maxChars) {
+      batches.push(current);
+      current = [f];
+      used = blockLen;
+    } else {
+      current.push(f);
+      used += sepLen + blockLen;
+    }
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
 /** Compact text of the diff for the prompt: path headers + patches.
  * When `opts.maxChars` is supplied (inline/fallback prompts), prioritizes
  * non-test, non-generated files first and appends a concise list of omitted

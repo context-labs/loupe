@@ -1030,9 +1030,9 @@ export function extractFileDependencies(
     if (strippedSource === null) {
       return { ok: false, resolvedPaths, nonRelativeSpecifiers };
     }
-    // Fail open when `#[path = "..."]` / `#![path = "..."]` overrides module file
-    // lookup (its target string was stripped, so guessing `<mod>.rs` would miss edits).
-    if (/#\s*!?\s*\[\s*path\s*=/.test(strippedSource)) {
+    // Fail open when `#[path = "..."]`, `#![path = "..."]`, or `#[cfg_attr(..., path = "...")]`
+    // overrides module file lookup (its target string was stripped, so guessing `<mod>.rs` would miss edits).
+    if (/#\s*!?\s*\[[^\]]*\bpath\s*=/.test(strippedSource)) {
       return { ok: false, resolvedPaths, nonRelativeSpecifiers };
     }
     for (const match of strippedSource.matchAll(

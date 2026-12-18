@@ -168,6 +168,7 @@ import {
   diffFilesIncludedInBudget,
   diffLineRanges,
   HEADLESS_DIFF_MAX_CHARS,
+  partitionFilesForDiffBudget,
   renderDiff,
   type DiffFile,
   type DiffLineRangeMap,
@@ -3943,11 +3944,12 @@ async function produceReviewCore(input: {
     };
     const buildHeadlessUserPromptParts = (
       legReasoning?: ReasoningEffort,
+      overrideFiles?: readonly DiffFile[],
     ): UserPromptParts =>
       buildUserPromptParts({
         ...commonPrompt,
         ...(isSharedPrefix ? { reviewerReasoning: legReasoning } : {}),
-        files: activeFiles,
+        files: overrideFiles ?? activeFiles,
         typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
       });
     const headlessUserPromptParts = buildHeadlessUserPromptParts(req.reasoning);
@@ -4368,6 +4370,18 @@ async function produceReviewCore(input: {
     // the fallback's own failure propagates. `tag` labels the provenance of the
     // pass on trace events ("primary" for the single/majority model, "ensemble"
     // for an ensemble leg); the model id is appended when known.
+    const localShardLimiters = new Map<string, ConcurrencyLimiter>();
+    const getShardLimiter = (leg: ResolvedLeg): ConcurrencyLimiter => {
+      const store = req.runCache?.shardLimiters ?? localShardLimiters;
+      const key = `${leg.harness.name}:${normalizeModelId(leg.model ?? req.model ?? "default")}`;
+      let limiter = store.get(key);
+      if (!limiter) {
+        limiter = createConcurrencyLimiter(resolvedSharding.concurrency);
+        store.set(key, limiter);
+      }
+      return limiter;
+    };
+
     type ProduceOneResult = {
       inline: Finding[];
       review: ReviewOutput;
@@ -4376,6 +4390,7 @@ async function produceReviewCore(input: {
       ranFallback: boolean;
       wrapUpHit: boolean;
       diffInlined: boolean;
+      fallbackPatchCoveredPaths?: ReadonlySet<string>;
     };
 
     const produceOne = async (
@@ -4496,6 +4511,7 @@ async function produceReviewCore(input: {
       let primaryWrapUpHit = false;
       let resolvedPrimaryModel: string | undefined;
       let resolvedFallbackModel: string | undefined;
+      let fallbackPatchCoveredPaths: ReadonlySet<string> | undefined;
       let rawPrimary: string | undefined;
       let primaryFailed = false;
       let primaryErr: unknown;
@@ -4686,31 +4702,116 @@ async function produceReviewCore(input: {
                   hasCheckout && legPrompts.hasShell && hasEverystate(),
                 agentic: false,
               });
-        const fallbackUserParts = runOpts?.getHeadlessUserPromptParts
-          ? runOpts.getHeadlessUserPromptParts(fallbackReasoning)
-          : isSharedPrefix && fallbackReasoning !== leg.reasoning
-            ? buildHeadlessUserPromptParts(fallbackReasoning)
-            : legPrompts.headlessUserParts;
-        const fallbackUserPrompt = fallbackUserParts.prompt;
-        const fallbackSharedPrefixLength = fallbackUserParts.sharedPrefixLength;
-        const fallbackRaw = await invokeRaw({
-          systemPrompt: fallbackSystemPrompt,
-          userPrompt: fallbackUserPrompt,
-          sharedUserPrefixLength: fallbackSharedPrefixLength,
-          sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
-          agentic: false,
-          maxTurns: leg.maxTurns,
-          reasoning: fallbackReasoning,
-          cacheKey: legCacheKey,
-          phase: model
-            ? `fallback${phaseSuffix}:${model}`
-            : `fallback${phaseSuffix}`,
-          onResolvedModel: (resolved) => {
-            const clean = resolved.trim();
-            if (clean) resolvedFallbackModel = clean;
-          },
-        });
-        parsed = parseReviewOutput(fallbackRaw);
+        const fallbackBatches =
+          !runOpts?.getHeadlessUserPromptParts &&
+          shardDecision.measuredSource === "delta" &&
+          activeFiles.length > 1
+            ? partitionFilesForDiffBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS)
+            : [];
+        if (fallbackBatches.length > 1) {
+          const fallbackLimiter = getShardLimiter(leg);
+          const batchParsed = await Promise.all(
+            fallbackBatches.map((batch, idx) =>
+              fallbackLimiter(async () => {
+                const batchParts = buildHeadlessUserPromptParts(
+                  fallbackReasoning,
+                  batch,
+                );
+                const batchRaw = await invokeRaw({
+                  systemPrompt: fallbackSystemPrompt,
+                  userPrompt: batchParts.prompt,
+                  sharedUserPrefixLength: batchParts.sharedPrefixLength,
+                  sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
+                  agentic: false,
+                  maxTurns: leg.maxTurns,
+                  reasoning: fallbackReasoning,
+                  cacheKey: resolveLegCacheKey(
+                    leg,
+                    tag,
+                    `${runOpts?.cacheKeySuffix ?? ""}/fb:${idx + 1}`,
+                  ),
+                  phase: model
+                    ? `fallback${phaseSuffix}/b${idx + 1}:${model}`
+                    : `fallback${phaseSuffix}/b${idx + 1}`,
+                  onResolvedModel: (resolved) => {
+                    const clean = resolved.trim();
+                    if (clean) resolvedFallbackModel = clean;
+                  },
+                });
+                return parseReviewOutput(batchRaw);
+              }),
+            ),
+          );
+          const mergedHighlights = mergeHighlights(
+            batchParsed.map((b) => b.review.highlights),
+          );
+          const mergedChecked = mergeHighlights(
+            batchParsed.map((b) => b.review.checked ?? []),
+          );
+          const mergedConcerns = mergeEnsembleConcerns(
+            batchParsed.map((b) => b.review.concerns),
+          );
+          const mergedSummary = batchParsed
+            .map((b) => b.review.summary.trim())
+            .filter(Boolean)
+            .join("\n\n");
+          parsed = {
+            review: {
+              summary:
+                mergedSummary || "Reviewed across headless fallback batches.",
+              findings: batchParsed.flatMap((b) => b.review.findings),
+              concerns: mergedConcerns,
+              highlights: mergedHighlights,
+              ...(mergedChecked.length > 0 ? { checked: mergedChecked } : {}),
+            },
+            malformedFindings: batchParsed.reduce(
+              (sum, b) => sum + b.malformedFindings,
+              0,
+            ),
+            malformedConcerns: batchParsed.reduce(
+              (sum, b) => sum + b.malformedConcerns,
+              0,
+            ),
+            salvagedFindings: batchParsed.flatMap((b) => b.salvagedFindings),
+          };
+          const covered = new Set<string>();
+          for (const batch of fallbackBatches) {
+            for (const p of diffFilesIncludedInBudget(
+              batch,
+              HEADLESS_DIFF_MAX_CHARS,
+            )) {
+              covered.add(p);
+            }
+          }
+          fallbackPatchCoveredPaths = covered;
+        } else {
+          const fallbackUserParts = runOpts?.getHeadlessUserPromptParts
+            ? runOpts.getHeadlessUserPromptParts(fallbackReasoning)
+            : isSharedPrefix && fallbackReasoning !== leg.reasoning
+              ? buildHeadlessUserPromptParts(fallbackReasoning)
+              : legPrompts.headlessUserParts;
+          const fallbackUserPrompt = fallbackUserParts.prompt;
+          const fallbackSharedPrefixLength =
+            fallbackUserParts.sharedPrefixLength;
+          const fallbackRaw = await invokeRaw({
+            systemPrompt: fallbackSystemPrompt,
+            userPrompt: fallbackUserPrompt,
+            sharedUserPrefixLength: fallbackSharedPrefixLength,
+            sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
+            agentic: false,
+            maxTurns: leg.maxTurns,
+            reasoning: fallbackReasoning,
+            cacheKey: legCacheKey,
+            phase: model
+              ? `fallback${phaseSuffix}:${model}`
+              : `fallback${phaseSuffix}`,
+            onResolvedModel: (resolved) => {
+              const clean = resolved.trim();
+              if (clean) resolvedFallbackModel = clean;
+            },
+          });
+          parsed = parseReviewOutput(fallbackRaw);
+        }
         ranAgentic = false;
         ranFallback = true;
       }
@@ -4777,19 +4878,8 @@ async function produceReviewCore(input: {
         ranFallback,
         wrapUpHit: ranAgentic && primaryWrapUpHit,
         diffInlined: Boolean(runOpts?.diffInlined),
+        ...(fallbackPatchCoveredPaths ? { fallbackPatchCoveredPaths } : {}),
       };
-    };
-
-    const localShardLimiters = new Map<string, ConcurrencyLimiter>();
-    const getShardLimiter = (leg: ResolvedLeg): ConcurrencyLimiter => {
-      const store = req.runCache?.shardLimiters ?? localShardLimiters;
-      const key = `${leg.harness.name}:${normalizeModelId(leg.model ?? req.model ?? "default")}`;
-      let limiter = store.get(key);
-      if (!limiter) {
-        limiter = createConcurrencyLimiter(resolvedSharding.concurrency);
-        store.set(key, limiter);
-      }
-      return limiter;
     };
 
     const produceLeg = async (
@@ -4819,7 +4909,8 @@ async function produceReviewCore(input: {
           truncated: res.wrapUpHit && !res.diffInlined,
           coveredPaths: new Set(activeFocus),
           patchCoveredPaths: usedHeadless
-            ? diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS)
+            ? (res.fallbackPatchCoveredPaths ??
+              diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS))
             : new Set(activeFocus),
         };
       }
