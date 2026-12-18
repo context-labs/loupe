@@ -3775,6 +3775,59 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(partialProduced.diagnostics.uncoveredFiles).toBe(1);
       expect(partialProduced.refreshPaths.has("src/big1.ts")).toBe(true);
       expect(partialProduced.refreshPaths.has("src/big2.ts")).toBe(false);
+
+      // Full-sized review of two ~100 KB generated files stays unsharded (generated
+      // files are excluded from sharding), and still budget-batches on fallback.
+      const fullFallbackPrompts: string[] = [];
+      let fullCalls = 0;
+      const fullFallbackHarness: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          fullCalls += 1;
+          if (fullCalls === 1) {
+            throw new HarnessError("primary agentic pass timed out", "timeout");
+          }
+          fullFallbackPrompts.push(ctx.userPrompt);
+          return JSON.stringify({
+            summary: `gen batch ${fullFallbackPrompts.length} ok`,
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+      const fullProduced = await produceReview({
+        octokit: makeOctokitForRebase({
+          base1: baseSha,
+          base2: baseSha,
+          head1,
+          head2,
+          mergeBaseSha: baseSha,
+          priorMarkerBody: "",
+          filesAtHead2: [
+            { filename: "src/gen1.generated.ts", patch: patchBig1 },
+            { filename: "src/gen2.generated.ts", patch: patchBig2 },
+          ],
+          deltaHead1ToHead2: ["src/gen1.generated.ts", "src/gen2.generated.ts"],
+          mergeBaseDeltaFiles: [],
+        }),
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: fullFallbackHarness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(fullFallbackPrompts).toHaveLength(2);
+      const joinedFull = fullFallbackPrompts.join("\n");
+      expect(joinedFull).toContain("### src/gen1.generated.ts");
+      expect(joinedFull).toContain("### src/gen2.generated.ts");
+      expect(fullProduced.diagnostics.uncoveredFiles).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

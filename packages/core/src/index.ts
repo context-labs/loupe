@@ -4715,7 +4715,7 @@ async function produceReviewCore(input: {
                 agentic: false,
               });
         const fallbackBatches =
-          shardDecision.measuredSource === "delta" && passFiles.length > 1
+          passFiles.length > 1
             ? partitionFilesForDiffBudget(passFiles, HEADLESS_DIFF_MAX_CHARS)
             : [];
         if (fallbackBatches.length > 1) {
@@ -4884,6 +4884,12 @@ async function produceReviewCore(input: {
             },
           });
           parsed = parseReviewOutput(fallbackRaw);
+          const shown = diffFilesIncludedInBudget(
+            passFiles,
+            HEADLESS_DIFF_MAX_CHARS,
+          );
+          fallbackCoveredPaths = shown;
+          fallbackPatchCoveredPaths = shown;
         }
         ranAgentic = false;
         ranFallback = true;
