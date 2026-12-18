@@ -864,8 +864,8 @@ function summarizePathRange(args: Record<string, unknown>): string | undefined {
           ? startLine + args["limit"] - 1
           : undefined;
 
-  if (startLine !== undefined && endLine !== undefined) {
-    return `${path}:${startLine}-${endLine}`;
+  if (endLine !== undefined) {
+    return `${path}:${startLine ?? 1}-${endLine}`;
   }
   if (startLine !== undefined) return `${path}:${startLine}+`;
   return path;
@@ -1342,22 +1342,41 @@ function supportsOffThinking(model: Model<Api>): boolean {
   return true;
 }
 
-/**
- * Next reasoning level to retry with after a client-side thinking-limit abort,
- * on the same model. First drops to at most `"low"` (like length recovery),
- * then to the lowest supported level (respecting thinking-only models whose
- * floor is `"minimal"`). Returns `undefined` when no strictly lower supported
- * level exists, so the caller surfaces the limit instead of switching to a
- * cold fallback model.
- */
-export function thinkingLimitStepDownLevel(
+function usesTokenBudgetThinking(model: Model<Api>): boolean {
+  if (!model.reasoning) return false;
+  if (model.api === "anthropic-messages") {
+    return (
+      (model as Model<"anthropic-messages">).compat?.forceAdaptiveThinking !==
+      true
+    );
+  }
+  if (model.api === "google-generative-ai" || model.api === "google-vertex") {
+    const id = model.id.toLowerCase();
+    return (
+      id.includes("2.5-pro") ||
+      id.includes("2.5-flash-lite") ||
+      id.includes("2.5-flash")
+    );
+  }
+  return false;
+}
+
+function effectiveTokenBudgetForLevel(
   model: Model<Api>,
+  level: ThinkingLevel,
+  thinkingBudgets?: ThinkingBudgets,
+): number | undefined {
+  if (level === "off" || !usesTokenBudgetThinking(model)) return undefined;
+  const native = nativeThinkingBudgetsForModel(model);
+  const key = level === "xhigh" || level === "max" ? "high" : level;
+  return thinkingBudgets?.[key] ?? native[key];
+}
+
+function rawThinkingLimitStepDown(
+  model: Model<Api>,
+  supported: readonly ThinkingLevel[],
   current: ThinkingLevel,
 ): ThinkingLevel | undefined {
-  const allowOff = supportsOffThinking(model);
-  const supported = getSupportedThinkingLevels(model).filter(
-    (level) => allowOff || level !== "off",
-  );
   const currentIdx = THINKING_LEVEL_ORDER.indexOf(current);
   const first = lengthRecoveryThinkingLevel(model, current);
   const firstIdx = THINKING_LEVEL_ORDER.indexOf(first);
@@ -1372,6 +1391,46 @@ export function thinkingLimitStepDownLevel(
     if (currentIdx !== -1 && i >= currentIdx) break;
     const candidate = THINKING_LEVEL_ORDER[i];
     if (candidate && supported.includes(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Next reasoning level to retry with after a client-side thinking-limit abort,
+ * on the same model. First drops to at most `"low"` (like length recovery),
+ * then to the lowest supported level (respecting thinking-only models whose
+ * floor is `"minimal"`). When `thinkingBudgets` is provided on a token-budget
+ * model, skips lower levels that serialize to the exact same token budget as
+ * `current` so tight guards never repeat identical paid requests. Returns
+ * `undefined` when no strictly lower effective level exists, so the caller
+ * surfaces the limit instead of switching to a cold fallback model.
+ */
+export function thinkingLimitStepDownLevel(
+  model: Model<Api>,
+  current: ThinkingLevel,
+  thinkingBudgets?: ThinkingBudgets,
+): ThinkingLevel | undefined {
+  const allowOff = supportsOffThinking(model);
+  const supported = getSupportedThinkingLevels(model).filter(
+    (level) => allowOff || level !== "off",
+  );
+  const currentBudget = effectiveTokenBudgetForLevel(
+    model,
+    current,
+    thinkingBudgets,
+  );
+  let candidate = rawThinkingLimitStepDown(model, supported, current);
+  while (candidate !== undefined) {
+    if (currentBudget === undefined) return candidate;
+    const nextBudget = effectiveTokenBudgetForLevel(
+      model,
+      candidate,
+      thinkingBudgets,
+    );
+    if (nextBudget === undefined || nextBudget < currentBudget) {
+      return candidate;
+    }
+    candidate = rawThinkingLimitStepDown(model, supported, candidate);
   }
   return undefined;
 }
@@ -2615,6 +2674,13 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               maxTurnThinkingChars,
               currentResolved.model,
             );
+            const effectiveThinkingBudgets =
+              currentThinkingBudgets || streamOptions?.thinkingBudgets
+                ? {
+                    ...currentThinkingBudgets,
+                    ...streamOptions?.thinkingBudgets,
+                  }
+                : undefined;
             const attemptAbortController = new AbortController();
             const attemptSignal = AbortSignal.any([
               combinedSignal,
@@ -2648,13 +2714,8 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               ...(inHardWrapUpTurn ? { toolChoice: "none" as const } : {}),
               reasoning:
                 currentThinking === "off" ? undefined : currentThinking,
-              ...(currentThinking !== "off" && currentThinkingBudgets
-                ? {
-                    thinkingBudgets: {
-                      ...currentThinkingBudgets,
-                      ...streamOptions?.thinkingBudgets,
-                    },
-                  }
+              ...(currentThinking !== "off" && effectiveThinkingBudgets
+                ? { thinkingBudgets: effectiveThinkingBudgets }
                 : {}),
               signal: attemptSignal,
             };
@@ -2910,6 +2971,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               const steppedDown = thinkingLimitStepDownLevel(
                 currentResolved.model,
                 currentThinking,
+                effectiveThinkingBudgets,
               );
               if (steppedDown !== undefined) {
                 if (attemptError) {

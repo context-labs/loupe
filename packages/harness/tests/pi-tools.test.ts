@@ -397,6 +397,67 @@ describe("read_files batch tool", () => {
     );
     expect(singleAgain).toContain(UNCHANGED_MARKER);
   });
+
+  it("dedups a clipped read_files entry when an earlier read_file already read that line unclipped", async () => {
+    const workdir = makeTempDir();
+    // f1 uses ~40 KiB of the 48 KiB batch cap, leaving ~7 KiB for med.ts.
+    const fillerLine = "a".repeat(97);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => fillerLine).join("\n"),
+    );
+    // med.ts has one 12 KiB line (fits unclipped in read_file, clipped in the remaining batch budget).
+    writeFileSync(join(workdir, "med.ts"), "m".repeat(12_000));
+    writeFileSync(join(workdir, "tail.ts"), "export const tail = 'KEPT';\n");
+
+    const tools = toolsFor(workdir);
+    const full = textOf(
+      await getTool(tools, "read_file").execute("c1", { path: "med.ts" }),
+    );
+    expect(full).toContain("m".repeat(100));
+
+    // In the batch, med.ts should dedup to a short stub so tail.ts fits!
+    const batch = textOf(
+      await getTool(tools, "read_files").execute("c2", {
+        files: [{ path: "f1.ts" }, { path: "med.ts" }, { path: "tail.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(batch).toContain("File: med.ts (lines 1-1 of 1)");
+    expect(batch).toContain(UNCHANGED_MARKER);
+    expect(batch).not.toContain("exceeded");
+    expect(batch).toContain("File: tail.ts");
+    expect(batch).toContain("KEPT");
+  });
+
+  it("redacts secrets before truncating a long line at the byte cap", async () => {
+    const workdir = makeTempDir();
+    const secret = "sk-boundary-secret-9876543210";
+    // f1 leaves a smaller budget for secret.ts; place secret across the exact cut point.
+    const fillerLine = "a".repeat(97);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => fillerLine).join("\n"),
+    );
+    // Repeat the secret every 500 bytes across 16 KiB so one instance is guaranteed to cross the cut.
+    const segment = `${"p".repeat(471)}${secret}`;
+    writeFileSync(join(workdir, "secret.ts"), segment.repeat(35));
+
+    const tools = toolsFor(workdir, { secrets: [secret] });
+    const batch = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [
+          { path: "f1.ts" },
+          { path: "secret.ts", startLine: 1, endLine: 1 },
+        ],
+      }),
+    );
+    expect(batch).toContain("[REDACTED]");
+    // Not even a partial prefix of the secret may survive across the truncation cut.
+    expect(batch).not.toContain("sk-boundary-secret");
+  });
 });
 
 describe("per-session identical-read dedup", () => {

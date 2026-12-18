@@ -4081,7 +4081,7 @@ function findCoveringReadRange(
       }
       continue;
     }
-    if (!clipped && r.start <= start && end <= r.end) {
+    if (r.start <= start && end <= r.end) {
       return r;
     }
   }
@@ -4917,7 +4917,12 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       let lineClipped = false;
       let clippedBytes: number | undefined;
       for (let lineNum = start; lineNum <= cappedEnd; lineNum++) {
-        const formatted = `${lineNum}: ${lines[lineNum - 1] ?? ""}`;
+        // Redact secrets before measuring or truncating so a secret crossing
+        // `maxBytes` can never leak a partial prefix.
+        const formatted = redactSecrets(
+          `${lineNum}: ${lines[lineNum - 1] ?? ""}`,
+          secrets,
+        );
         const nextBytes = Buffer.byteLength(formatted, "utf8") + 1;
         if (bytes + nextBytes > maxBytes) {
           if (out.length === 0) {
@@ -4981,9 +4986,18 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           const coverageNote = isExact
             ? "[unchanged; already read earlier in this session. Reuse the earlier content instead of re-reading.]"
             : `[unchanged; already read earlier in this session (covered by lines ${covering.start}-${covering.end}). Reuse the earlier content instead of re-reading.]`;
+          // If an earlier unclipped read already delivered the entire line,
+          // do not claim the line was clipped at this batch's smaller cap;
+          // only keep the remaining-lines notice when more lines were requested.
+          const effectiveDedupFooter =
+            !covering.clipped && lineClipped
+              ? clippedBeforeRequestedEnd
+                ? `\n... [truncated; ${remaining} line(s) remaining; if needed, read a narrow range starting at startLine=${lastLine + 1}]`
+                : ""
+              : dedupFooter;
           return {
             text: redactSecrets(
-              `File: ${cached.displayPath} (lines ${start}-${lastLine} of ${cached.totalLines}) ${coverageNote}${dedupFooter}`,
+              `File: ${cached.displayPath} (lines ${start}-${lastLine} of ${cached.totalLines}) ${coverageNote}${effectiveDedupFooter}`,
               secrets,
             ),
             isError: false,

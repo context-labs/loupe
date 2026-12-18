@@ -238,6 +238,7 @@ describe("pi compaction defaults", () => {
           { path: `src/a-${i}.ts`, startLine: 10, endLine: 60 },
           { path: `src/b-${i}.ts` },
           { path: `src/c-${i}.ts`, startLine: 5 },
+          { path: `src/d-${i}.ts`, endLine: 15 },
         ] as ToolCall["arguments"][],
       },
     }));
@@ -248,7 +249,7 @@ describe("pi compaction defaults", () => {
     });
     const folded = textOfToolResult(compacted.messages[2]);
     expect(folded).toContain(
-      "[compacted tool_result read_files (src/a-1.ts:10-60, src/b-1.ts, src/c-1.ts:5+):",
+      "[compacted tool_result read_files (src/a-1.ts:10-60, src/b-1.ts, src/c-1.ts:5+, src/d-1.ts:1-15):",
     );
   });
 
@@ -555,6 +556,34 @@ describe("pi thinking-limit recovery stays on the same model", () => {
     expect(thinkingLimitStepDownLevel(gemini25Pro, "high")).toBe("low");
     expect(thinkingLimitStepDownLevel(gemini25Pro, "low")).toBe("minimal");
     expect(thinkingLimitStepDownLevel(gemini25Pro, "minimal")).toBeUndefined();
+
+    // Tight char guard (512 chars -> 128 tokens) caps high/low/minimal identically
+    // on Gemini 2.5 Pro, so step-down skips duplicate budgets and stops immediately.
+    const tightGeminiBudgets = thinkingBudgetsForCharLimit(512, gemini25Pro);
+    expect(
+      thinkingLimitStepDownLevel(gemini25Pro, "high", tightGeminiBudgets),
+    ).toBeUndefined();
+    // Default 60k char guard leaves distinct budgets (15000 -> 2048 -> 128).
+    const defaultGeminiBudgets = thinkingBudgetsForCharLimit(
+      60_000,
+      gemini25Pro,
+    );
+    expect(
+      thinkingLimitStepDownLevel(gemini25Pro, "high", defaultGeminiBudgets),
+    ).toBe("low");
+    expect(
+      thinkingLimitStepDownLevel(gemini25Pro, "low", defaultGeminiBudgets),
+    ).toBe("minimal");
+
+    // Non-adaptive budget-based Anthropic model skips identical 1024-token
+    // low/minimal levels and jumps straight to "off" under a tight char guard.
+    const budgetClaude = resolvePiModel("anthropic/claude-sonnet-4-5", {
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+    }).model;
+    const tightClaudeBudgets = thinkingBudgetsForCharLimit(512, budgetClaude);
+    expect(
+      thinkingLimitStepDownLevel(budgetClaude, "high", tightClaudeBudgets),
+    ).toBe("off");
   });
 
   it("derives per-model provider-native thinking budgets without cutting generous guards", () => {
