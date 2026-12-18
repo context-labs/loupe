@@ -1197,6 +1197,55 @@ describe("review procedure and call sites", () => {
     expect(repair.match(/<\/untrusted-pr-comment>/gi)).toHaveLength(2);
     expect(repair).toContain("&lt;/untrusted-pr-comment&gt;");
   });
+
+  it("includes explicit clean-review JSON example in system prompt and appends constant closing JSON reminder after diffSection", () => {
+    const sys = buildSystemPrompt({ conventions: "" });
+    expect(sys.replace(/\s+/g, " ")).toContain(
+      'Even when no issues are found, NEVER reply in plain prose. Always emit a valid JSON object, e.g. {"summary":"No issues found.","checked":[],"findings":[],"concerns":[]}.',
+    );
+
+    const reminder =
+      "Return ONLY one raw JSON object matching the required review schema (no prose outside JSON, no Markdown fences), even when no issues are found.";
+
+    const nonSharded = buildUserPrompt({
+      title: "chore: clean refactor",
+      description: "No bugs here.",
+      files,
+    });
+    expect(nonSharded.endsWith(reminder)).toBe(true);
+    expect(nonSharded.indexOf(reminder)).toBeGreaterThan(
+      nonSharded.indexOf("src/a.ts"),
+    );
+
+    const shardFiles = [
+      { path: "src/a.ts", patch: "@@ -1,1 +1,1 @@\n-old\n+new" },
+      { path: "src/b.ts", patch: "@@ -1,1 +1,1 @@\n-foo\n+bar" },
+    ];
+    const shard1 = buildUserPrompt({
+      title: "feat: sharded",
+      description: "Two shards.",
+      files: shardFiles,
+      focusPaths: ["src/a.ts"],
+      shard: { index: 1, total: 2 },
+    });
+    const shard2 = buildUserPrompt({
+      title: "feat: sharded",
+      description: "Two shards.",
+      files: shardFiles,
+      focusPaths: ["src/b.ts"],
+      shard: { index: 2, total: 2 },
+    });
+    expect(shard1.endsWith(reminder)).toBe(true);
+    expect(shard2.endsWith(reminder)).toBe(true);
+    expect(shard1.indexOf(reminder)).toBeGreaterThan(
+      shard1.indexOf("@@ -1,1 +1,1 @@"),
+    );
+    // Shared prefix before per-shard focus/diff stays byte-identical across shards.
+    const shardMarker = "\nReview shard ";
+    expect(shard1.slice(0, shard1.indexOf(shardMarker))).toBe(
+      shard2.slice(0, shard2.indexOf(shardMarker)),
+    );
+  });
 });
 
 describe("shared-prefix prompt layout", () => {

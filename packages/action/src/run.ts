@@ -107,6 +107,8 @@ export type RunInput = {
   readonly skipStaleReviewDismissal?: boolean;
   /** Ad-hoc scope narrowing (CLI `--dir`): never scope-clear, carry prior blockers, never dismiss. */
   readonly scopeFiltered?: boolean;
+  /** Optional scope slug isolating summary markers, incremental baselines, and stale-review dismissal. */
+  readonly commentScope?: string;
   /** Active findings suppressed from inline posting (e.g. cross-reviewer deduped) so prior threads are not falsely marked fixed. */
   readonly suppressedFindings?: readonly Finding[];
   /** Findings that must be posted inline without being collapsed into `kept` prior threads (e.g. failed streaming upgrade fallbacks). */
@@ -321,6 +323,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
       ? { skipStaleReviewDismissal: true }
       : {}),
     ...(input.scopeFiltered ? { scopeFiltered: true } : {}),
+    ...(input.commentScope ? { commentScope: input.commentScope } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
     trace: input.trace,
     logger,

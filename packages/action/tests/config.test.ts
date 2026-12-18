@@ -559,6 +559,83 @@ describe("loadConfig default model with whip provider", () => {
     }
   });
 
+  it("exposes comment-scope in action.yml, applies LOUPE_COMMENT_SCOPE > file.commentScope > undefined precedence, and validates slug rules", () => {
+    const actionYml = readFileSync(
+      join(__dirname, "..", "..", "..", "action.yml"),
+      "utf8",
+    );
+    expect(actionYml).toContain("comment-scope:");
+    expect(actionYml).toContain(
+      "LOUPE_COMMENT_SCOPE: ${{ inputs.comment-scope || env.LOUPE_COMMENT_SCOPE }}",
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-scope-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_COMMENT_SCOPE", "");
+
+      // Default undefined when neither env nor file sets commentScope.
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({ reviewers: [{ name: "code", prompt: "x" }] }),
+        "utf8",
+      );
+      expect(loadConfig().commentScope).toBeUndefined();
+
+      // File commentScope applies when env is empty.
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          commentScope: "subrepo_api.v1-main",
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      expect(loadConfig().commentScope).toBe("subrepo_api.v1-main");
+
+      // LOUPE_COMMENT_SCOPE overrides file.commentScope.
+      vi.stubEnv("LOUPE_COMMENT_SCOPE", "frontend-web");
+      expect(loadConfig().commentScope).toBe("frontend-web");
+
+      // Reject invalid characters and reserved marker words in env.
+      vi.stubEnv("LOUPE_COMMENT_SCOPE", "bad/scope");
+      expect(() => loadConfig()).toThrow(/Invalid commentScope/);
+      vi.stubEnv("LOUPE_COMMENT_SCOPE", "combined");
+      expect(() => loadConfig()).toThrow(/Invalid commentScope/);
+      vi.stubEnv("LOUPE_COMMENT_SCOPE", "stale");
+      expect(() => loadConfig()).toThrow(/Invalid commentScope/);
+
+      // Reject invalid characters and reserved marker words in .loupe.json.
+      vi.stubEnv("LOUPE_COMMENT_SCOPE", "");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          commentScope: "has space",
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      expect(() => loadConfig()).toThrow();
+
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          commentScope: "combined",
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      expect(() => loadConfig()).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("parses LOUPE_PROMPT_LAYOUT and LOUPE_PREWARM_PREFIX with env -> file precedence", () => {
     const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-layout-"));
     try {

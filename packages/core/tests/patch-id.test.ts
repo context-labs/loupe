@@ -3832,4 +3832,132 @@ describe("produceReview patch-id incremental skip integration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("isolates persisted patches markers by commentScope across encode, parse, getLastReviewed, and upsertCombinedSummary", async () => {
+    const apiState = {
+      baseSha: SHA_BASE_1,
+      filePatchIds: { "api/a.ts": "1111111111111111.2222222222222222" },
+    };
+    const webState = {
+      baseSha: SHA_BASE_2,
+      filePatchIds: { "web/b.ts": "3333333333333333.4444444444444444" },
+    };
+
+    const apiMarker = encodePatchesMarker("code", apiState, { scope: "api" })!;
+    const webMarker = encodePatchesMarker("code", webState, { scope: "web" })!;
+    expect(apiMarker).toContain("<!-- loupe:patches:api:code ");
+    expect(webMarker).toContain("<!-- loupe:patches:web:code ");
+
+    const combinedText = `${apiMarker}\n${webMarker}`;
+    expect(parseLastPatchesMarker(combinedText, "code", "api")).toEqual(
+      apiState,
+    );
+    expect(parseLastPatchesMarker(combinedText, "code", "web")).toEqual(
+      webState,
+    );
+    expect(parseLastPatchesMarker(combinedText, "code")).toBeUndefined();
+
+    const comments = [
+      {
+        id: 201,
+        body: [
+          "## 🔍 Loupe review (api)",
+          apiMarker,
+          `<!-- loupe:summary:api:code sha=${SHA_HEAD_1} -->`,
+          "<!-- loupe:summary:combined:api -->",
+        ].join("\n\n"),
+        user: { login: "loupe-bot" },
+      },
+      {
+        id: 202,
+        body: [
+          "## 🔍 Loupe review (web)",
+          webMarker,
+          `<!-- loupe:summary:web:code sha=${SHA_HEAD_2} -->`,
+          "<!-- loupe:summary:combined:web -->",
+        ].join("\n\n"),
+        user: { login: "loupe-bot" },
+      },
+    ];
+    const updatedComments: Array<{ id: number; body: string }> = [];
+    const baseOctokit = {
+      users: {
+        getAuthenticated: vi
+          .fn()
+          .mockResolvedValue({ data: { login: "loupe-bot" } }),
+      },
+      issues: {
+        listComments: vi.fn().mockResolvedValue({ data: comments }),
+        createComment: vi.fn().mockResolvedValue({ data: { id: 300 } }),
+        updateComment: vi
+          .fn()
+          .mockImplementation(
+            ({ comment_id, body }: { comment_id: number; body: string }) => {
+              updatedComments.push({ id: comment_id, body });
+              return Promise.resolve({ data: { id: comment_id } });
+            },
+          ),
+      },
+      pulls: {
+        listReviews: vi.fn().mockResolvedValue({ data: [] }),
+      },
+    };
+    const octokit = {
+      ...baseOctokit,
+      rest: baseOctokit,
+      paginate: vi.fn().mockResolvedValue(comments),
+    } as unknown as ReviewRequest["octokit"];
+
+    const lastApi = await getLastReviewed(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 1 },
+      "code",
+      undefined,
+      "api",
+    );
+    expect(lastApi).toEqual({
+      unknown: false,
+      sha: SHA_HEAD_1,
+      patches: apiState,
+    });
+
+    const lastWeb = await getLastReviewed(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 1 },
+      "code",
+      undefined,
+      "web",
+    );
+    expect(lastWeb).toEqual({
+      unknown: false,
+      sha: SHA_HEAD_2,
+      patches: webState,
+    });
+
+    const lastUnscoped = await getLastReviewed(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 1 },
+      "code",
+    );
+    expect(lastUnscoped).toEqual({ unknown: false });
+
+    await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 1 },
+      [
+        "## 🔍 Loupe review (api)",
+        `<!-- loupe:summary:api:docs sha=${SHA_HEAD_2} -->`,
+        "<!-- loupe:summary:combined:api -->",
+      ].join("\n\n"),
+      { scope: "api" },
+    );
+    expect(updatedComments).toHaveLength(1);
+    expect(updatedComments[0]!.id).toBe(201);
+    expect(
+      parseLastPatchesMarker(updatedComments[0]!.body, "code", "api"),
+    ).toEqual(apiState);
+    expect(
+      parseLastPatchesMarker(updatedComments[0]!.body, "code", "web"),
+    ).toBeUndefined();
+  });
 });

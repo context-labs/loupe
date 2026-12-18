@@ -7,6 +7,7 @@ import { z } from "zod";
 
 import { changedExports, type CallSite, type ChangedExport } from "./callsites";
 import type { DiffFile } from "./diff";
+import { normalizeCommentScope } from "./threads";
 
 /** Mode for rebase-immune `git patch-id --stable` incremental file skipping. */
 export type PatchIdSkipMode = "off" | "shadow" | "on";
@@ -335,8 +336,14 @@ export function patchIdMatches(
 }
 
 /** Prefix of the per-reviewer persisted patch-id HTML comment marker. */
-export function patchesMarkerPrefix(reviewerName: string | undefined): string {
-  return `<!-- loupe:patches:${reviewerName ?? "default"} `;
+export function patchesMarkerPrefix(
+  reviewerName: string | undefined,
+  scope?: string,
+): string {
+  const normalizedScope = normalizeCommentScope(scope);
+  const key = reviewerName ?? "default";
+  const token = normalizedScope ? `${normalizedScope}:${key}` : key;
+  return `<!-- loupe:patches:${token} `;
 }
 
 const persistedPatchPayloadSchema = z
@@ -374,6 +381,7 @@ export function encodePatchesMarker(
   opts?: {
     readonly maxChars?: number;
     readonly maxFiles?: number;
+    readonly scope?: string;
   },
 ): string | undefined {
   const maxChars = opts?.maxChars ?? MAX_PATCH_MARKER_CHARS;
@@ -391,7 +399,7 @@ export function encodePatchesMarker(
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (entries.length === 0) return undefined;
 
-  const prefix = patchesMarkerPrefix(reviewerName);
+  const prefix = patchesMarkerPrefix(reviewerName, opts?.scope);
   const suffix = " -->";
   const packed: Record<string, string> = {};
   let count = 0;
@@ -424,9 +432,10 @@ export function encodePatchesMarker(
 export function parseLastPatchesMarker(
   body: string | null | undefined,
   reviewerName: string | undefined,
+  scope?: string,
 ): PersistedPatchState | undefined {
   if (!body) return undefined;
-  const prefix = patchesMarkerPrefix(reviewerName);
+  const prefix = patchesMarkerPrefix(reviewerName, scope);
   const suffix = " -->";
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
