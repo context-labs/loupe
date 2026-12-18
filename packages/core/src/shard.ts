@@ -647,6 +647,8 @@ export function partitionFilesIntoShards(
 
     let partnerIdx = 0;
     let bestScore = Number.NEGATIVE_INFINITY;
+    let bestResultingExcluded = Number.POSITIVE_INFINITY;
+    let bestResultingFiles = Number.POSITIVE_INFINITY;
     for (let i = 0; i < bins.length; i++) {
       const candidate = bins[i];
       if (!candidate) continue;
@@ -654,10 +656,29 @@ export function partitionFilesIntoShards(
         candidate.primaryDir,
         smallest.primaryDir,
       );
-      // Prefer lighter target bins first, breaking ties by shared directory prefix.
-      const score = -candidate.diffChars + prefix * 2_000;
-      if (score > bestScore) {
+      const resultingExcluded =
+        candidate.excludedCount + smallest.excludedCount;
+      const resultingFiles = candidate.files.length + smallest.files.length;
+      const excludedOverflowPenalty =
+        smallest.excludedCount > 0
+          ? Math.max(0, resultingExcluded - DEFAULT_SHARD_MAX_EXCLUDED_FILES) *
+            200
+          : 0;
+      // Prefer lighter target bins first, penalizing excluded-file overflow so
+      // generated/snapshot overflow spreads across shards instead of piling
+      // onto bin 0, and break ties by shared directory prefix and smaller bin size.
+      const score =
+        -candidate.diffChars + prefix * 2_000 - excludedOverflowPenalty;
+      if (
+        score > bestScore ||
+        (score === bestScore &&
+          (resultingExcluded < bestResultingExcluded ||
+            (resultingExcluded === bestResultingExcluded &&
+              resultingFiles < bestResultingFiles)))
+      ) {
         bestScore = score;
+        bestResultingExcluded = resultingExcluded;
+        bestResultingFiles = resultingFiles;
         partnerIdx = i;
       }
     }

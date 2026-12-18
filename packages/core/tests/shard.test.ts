@@ -979,6 +979,24 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     expect(shards.flatMap((s) => s.paths).sort()).toEqual(
       shardedCodePlusGen.map((f) => f.path).sort(),
     );
+
+    // 400 snapshots in one directory under default maxShards=6 spreads overflow evenly
+    // across shards instead of piling all merged bins into bin 0 (max 80, not 200).
+    const fourHundredSnaps: DiffFile[] = Array.from(
+      { length: 400 },
+      (_, i) => ({
+        path: `tests/__snapshots__/case-${String(i).padStart(3, "0")}.test.ts.snap`,
+        patch: makePatch("s".repeat(200)),
+      }),
+    );
+    const snapShards = partitionFilesIntoShards(fourHundredSnaps, {
+      config: resolveShardingConfig(),
+    });
+    expect(snapShards).toHaveLength(6);
+    const snapCounts = snapShards.map((s) => s.files.length);
+    expect(snapCounts.reduce((a, b) => a + b, 0)).toBe(400);
+    expect(Math.max(...snapCounts)).toBeLessThanOrEqual(80);
+    expect(Math.min(...snapCounts)).toBeGreaterThanOrEqual(40);
   });
 
   it("reports measuredSource 'delta' on incremental pushes even when newly added files have git header overhead", () => {

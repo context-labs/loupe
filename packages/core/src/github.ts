@@ -5610,10 +5610,16 @@ function injectCarriedStandaloneUnanchoredIntoSection(
       : hasUnanchoredBlockerMarkup(content)
         ? Math.max(counts.blockers, 1)
         : 0;
+  const addedCarry = Math.max(0, carriedUnanchored - currentUnanchored);
+  const alreadyCarried = row.carriedUnanchoredBlockers ?? 0;
   const mergedUnanchored = Math.max(currentUnanchored, carriedUnanchored);
-  const mergedBlockers = Math.max(counts.blockers, mergedUnanchored);
+  const mergedBlockers = Math.max(
+    counts.blockers + alreadyCarried + addedCarry,
+    mergedUnanchored,
+  );
   if (
-    currentUnanchored >= carriedUnanchored &&
+    addedCarry === 0 &&
+    alreadyCarried === 0 &&
     counts.blockers >= mergedBlockers &&
     !row.clean &&
     /blocker/i.test(row.verdict)
@@ -5621,11 +5627,19 @@ function injectCarriedStandaloneUnanchoredIntoSection(
     return content;
   }
   const { carriedUnanchoredBlockers: _droppedCarried, ...restRow } = row;
-  const mergedVerdict = /blocker/i.test(row.verdict)
-    ? row.verdict
-    : counts.degraded
-      ? `🔴 ${pluralize(mergedBlockers, "blocker")} · ⚠️ degraded`
-      : `🔴 ${pluralize(mergedBlockers, "blocker")}`;
+  let mergedVerdict = row.verdict;
+  if (mergedBlockers > 0) {
+    if (/🔴\s*\d+\s*blockers?/i.test(mergedVerdict)) {
+      mergedVerdict = mergedVerdict.replace(
+        /🔴\s*\d+\s*blockers?/i,
+        `🔴 ${pluralize(mergedBlockers, "blocker")}`,
+      );
+    } else if (!/blocker/i.test(mergedVerdict)) {
+      mergedVerdict = counts.degraded
+        ? `🔴 ${pluralize(mergedBlockers, "blocker")} · ⚠️ degraded`
+        : `🔴 ${pluralize(mergedBlockers, "blocker")}`;
+    }
+  }
   const updatedRow: CombinedSummaryRow = {
     ...restRow,
     verdict: mergedVerdict,
@@ -7003,9 +7017,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     warnings: counts.warnings,
     nits: counts.nits,
     ...(degraded ? { degraded: true } : {}),
-    ...(degraded &&
-    !truncatedCheckpointAdvanced &&
-    truncatedStreak !== undefined
+    ...(!truncatedCheckpointAdvanced && truncatedStreak !== undefined
       ? { truncatedStreak }
       : {}),
     ...(degraded && truncatedCheckpointAdvanced
@@ -7663,10 +7675,18 @@ export type PostReviewOptions = {
   readonly truncatedStreak?: number;
   /** Advance `sha=` to `headSha` on a `truncatedLegs`-only degraded marker after hitting the replay cap. */
   readonly advanceDegradedCheckpoint?: boolean;
-  /** Preserve prior reviewer-wide degraded recovery metadata (`truncatedStreak`, `partialPatchState`, `attemptedSha`) across an ad-hoc scoped (`--dir`) run. */
-  readonly preserveDegradedRecoveryState?: boolean;
-  /** Prior `attemptedSha` preserved alongside `partialPatchState` on an ad-hoc scoped (`--dir`) degraded run. */
-  readonly preservedDegradedAttemptSha?: string;
+  /**
+   * Ad-hoc scoped (`--dir`) run: re-emit the prior reviewer-wide checkpoint
+   * verbatim (whether this scoped run was clean, turn-capped, or hard-degraded)
+   * so files outside `--dir` are never skipped on the next unfiltered run.
+   */
+  readonly preservedScopedCheckpoint?: {
+    readonly sha?: string;
+    readonly degradedAttemptSha?: string;
+    readonly truncatedStreak?: number;
+    readonly patches?: PersistedPatchState;
+    readonly partialPatches?: PersistedPatchState;
+  };
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /**
@@ -8554,16 +8574,63 @@ export async function upsertCombinedSummary(
     activeStandaloneEntries.set(parsedLegacy.reviewer, list);
   }
 
+  // Apply standalone unanchored blocker carries to affected sections BEFORE
+  // rebuilding the overview and persisted state footer so overview counts,
+  // visible verdicts, check-run aggregation, and `loupe:state` all agree.
+  if (activeStandaloneEntries.size > 0) {
+    let injectedStandaloneCarry = false;
+    mergedBody = mergedBody.replace(
+      /(<!-- loupe:section:([^\s]+):start -->\n)([\s\S]*?)(\n<!-- loupe:section:\2:end -->)/g,
+      (full, start: string, reviewer: string, content: string, end: string) => {
+        const entries = activeStandaloneEntries.get(reviewer);
+        if (!entries || entries.length === 0) return full;
+        const parsedRow = parseSummaryRow(content);
+        const row =
+          parsedRow ?? inferLegacySummaryRow(reviewer, content, ref, scope);
+        const persisted = rowToPersistedReviewerState(row, content);
+        const cannotClearPriorUnanchored =
+          !isScopeClearedSection(content, row) &&
+          (content.includes(DELTA_RUN_MARKER) ||
+            isNoUpdateStub(content) ||
+            Boolean(row.notRun) ||
+            persisted.f === 1 ||
+            persisted.d === 1 ||
+            persisted.s === 1 ||
+            persisted.r === 1);
+        if (!cannotClearPriorUnanchored) return full;
+        let carriedFromStandalone = 0;
+        for (const entry of entries) {
+          if (
+            !priorClearedReviewers.has(reviewer) ||
+            entry.isStrictlyNewerThanPrior
+          ) {
+            carriedFromStandalone = Math.max(
+              carriedFromStandalone,
+              entry.unanchoredBlockers,
+            );
+          }
+        }
+        if (carriedFromStandalone <= persisted.u) return full;
+        const updated = injectCarriedStandaloneUnanchoredIntoSection(
+          content,
+          carriedFromStandalone,
+        );
+        if (updated === content) return full;
+        injectedStandaloneCarry = true;
+        return `${start}${updated}${end}`;
+      },
+    );
+    if (injectedStandaloneCarry) {
+      mergedBody = refreshCombinedOverview(mergedBody, ref, scopeOpts);
+    }
+  }
+
   // Build compact protected state footer surviving the 65,000-char body cap.
   // Prior state comes only from trusted same-scope combined summaries (the
   // selected `prior` plus any duplicate combined summaries created by a
   // concurrent first-run race) plus any active same-scope standalone summaries
   // being retired into this combined summary.
   const persistedReviewers: Record<string, PersistedReviewerState> = {};
-  const standaloneCarryInjections: Array<{
-    readonly reviewer: string;
-    readonly carried: number;
-  }> = [];
   for (const match of mergedBody.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
   )) {
@@ -8611,51 +8678,24 @@ export async function upsertCombinedSummary(
           );
         }
       }
-      let carriedFromStandalone = 0;
       for (const entry of activeStandaloneEntries.get(reviewer) ?? []) {
         if (
           !priorClearedReviewers.has(reviewer) ||
           entry.isStrictlyNewerThanPrior
         ) {
-          carriedFromStandalone = Math.max(
-            carriedFromStandalone,
-            entry.unanchoredBlockers,
-          );
+          carried = Math.max(carried, entry.unanchoredBlockers);
         }
       }
-      if (carriedFromStandalone > persisted.u) {
-        standaloneCarryInjections.push({
-          reviewer,
-          carried: carriedFromStandalone,
-        });
-      }
-      carried = Math.max(carried, carriedFromStandalone);
       if (carried > persisted.u) {
+        const addedCarry = carried - persisted.u;
         persisted = {
           ...persisted,
           u: carried,
-          b: Math.max(persisted.b, carried),
+          b: Math.max(persisted.b + addedCarry, carried),
         };
       }
     }
     persistedReviewers[reviewer] = persisted;
-  }
-  if (standaloneCarryInjections.length > 0) {
-    for (const injection of standaloneCarryInjections) {
-      const escapedRev = injection.reviewer.replace(
-        /[.*+?^${}()|[\]\\]/g,
-        "\\$&",
-      );
-      const sectionRe = new RegExp(
-        `(<!-- loupe:section:${escapedRev}:start -->\\n)([\\s\\S]*?)(\\n<!-- loupe:section:${escapedRev}:end -->)`,
-      );
-      mergedBody = mergedBody.replace(
-        sectionRe,
-        (_full, start: string, content: string, end: string) =>
-          `${start}${injectCarriedStandaloneUnanchoredIntoSection(content, injection.carried)}${end}`,
-      );
-    }
-    mergedBody = refreshCombinedOverview(mergedBody, ref, scopeOpts);
   }
   // Retain prior blocking reviewer state entries that were absent from sections
   // (e.g. after extreme compaction, partial reviewer-filtered runs, or a
@@ -10201,36 +10241,85 @@ export async function postReview(
   const degradedBaselineSha = advanceTruncatedCheckpoint
     ? opts.headSha
     : priorCompleteSha;
-  const preserveScopedRecovery = Boolean(opts.preserveDegradedRecoveryState);
-  const degradedAttemptSha =
-    preserveScopedRecovery &&
-    opts.preservedDegradedAttemptSha &&
-    /^[0-9a-f]{7,40}$/i.test(opts.preservedDegradedAttemptSha)
-      ? opts.preservedDegradedAttemptSha
-      : opts.headSha;
-  const summaryTag = degraded
-    ? makeDegradedSummaryMarker(
-        opts.reviewerName,
-        degradedAttemptSha,
-        degradedBaselineSha,
-        commentScope,
-      )
-    : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
-  const patchesMarker =
-    !degraded && opts.patchState
+  const scopedCheckpoint = opts.preservedScopedCheckpoint;
+  const scopedBaselineSha =
+    scopedCheckpoint?.sha && GIT_FULL_SHA_RE.test(scopedCheckpoint.sha)
+      ? scopedCheckpoint.sha
+      : undefined;
+  const scopedAttemptSha =
+    scopedCheckpoint?.degradedAttemptSha &&
+    /^[0-9a-f]{7,40}$/i.test(scopedCheckpoint.degradedAttemptSha)
+      ? scopedCheckpoint.degradedAttemptSha
+      : undefined;
+  const summaryTag = scopedCheckpoint
+    ? scopedAttemptSha
+      ? makeDegradedSummaryMarker(
+          opts.reviewerName,
+          scopedAttemptSha,
+          scopedBaselineSha,
+          commentScope,
+        )
+      : scopedBaselineSha
+        ? makeSummaryMarker(opts.reviewerName, scopedBaselineSha, commentScope)
+        : makeDegradedSummaryMarker(
+            opts.reviewerName,
+            opts.headSha,
+            undefined,
+            commentScope,
+          )
+    : degraded
+      ? makeDegradedSummaryMarker(
+          opts.reviewerName,
+          opts.headSha,
+          degradedBaselineSha,
+          commentScope,
+        )
+      : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
+  const patchesMarker = scopedCheckpoint
+    ? scopedAttemptSha
+      ? scopedCheckpoint.partialPatches
+        ? encodePartialPatchesMarker(
+            opts.reviewerName,
+            scopedCheckpoint.partialPatches,
+            commentScope ? { scope: commentScope } : undefined,
+          )
+        : undefined
+      : scopedBaselineSha && scopedCheckpoint.patches
+        ? encodePatchesMarker(
+            opts.reviewerName,
+            scopedCheckpoint.patches,
+            commentScope ? { scope: commentScope } : undefined,
+          )
+        : undefined
+    : !degraded && opts.patchState
       ? encodePatchesMarker(
           opts.reviewerName,
           opts.patchState,
           commentScope ? { scope: commentScope } : undefined,
         )
-      : (truncatedOnlyDegraded || preserveScopedRecovery) &&
-          opts.partialPatchState
+      : truncatedOnlyDegraded && opts.partialPatchState
         ? encodePartialPatchesMarker(
             opts.reviewerName,
             opts.partialPatchState,
             commentScope ? { scope: commentScope } : undefined,
           )
         : undefined;
+  const persistedTruncatedStreak = scopedCheckpoint
+    ? scopedAttemptSha
+      ? scopedCheckpoint.truncatedStreak !== undefined &&
+        scopedCheckpoint.truncatedStreak > 0
+        ? scopedCheckpoint.truncatedStreak
+        : 0
+      : !scopedBaselineSha
+        ? 0
+        : undefined
+    : degraded && !advanceTruncatedCheckpoint
+      ? truncatedOnlyDegraded &&
+        opts.truncatedStreak !== undefined &&
+        opts.truncatedStreak > 0
+        ? opts.truncatedStreak
+        : 0
+      : undefined;
 
   const summaryBody = renderReviewBody({
     ref,
@@ -10253,15 +10342,8 @@ export async function postReview(
     ...(opts.preservePriorUnanchored ? { preservePriorUnanchored: true } : {}),
     ...(standaloneStateMarker ? { standaloneStateMarker } : {}),
     ...(patchesMarker ? { patchesMarker } : {}),
-    ...(degraded && !advanceTruncatedCheckpoint
-      ? {
-          truncatedStreak:
-            (truncatedOnlyDegraded || preserveScopedRecovery) &&
-            opts.truncatedStreak !== undefined &&
-            opts.truncatedStreak > 0
-              ? opts.truncatedStreak
-              : 0,
-        }
+    ...(persistedTruncatedStreak !== undefined
+      ? { truncatedStreak: persistedTruncatedStreak }
       : {}),
     ...(advanceTruncatedCheckpoint
       ? { truncatedCheckpointAdvanced: true }
