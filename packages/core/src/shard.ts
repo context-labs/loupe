@@ -203,10 +203,7 @@ export function shouldShardReview(
   }
   const sizedFiles = focusFiles.filter((f) => !isShardExcludedDiffPath(f.path));
   const excludedCount = focusFiles.length - sizedFiles.length;
-  const maxExcludedPerShard = Math.max(
-    config.maxFiles * 3,
-    DEFAULT_SHARD_MAX_EXCLUDED_FILES,
-  );
+  const maxExcludedPerShard = DEFAULT_SHARD_MAX_EXCLUDED_FILES;
   const fullDiffChars =
     sizedFiles.length > 0 ? renderDiff(sizedFiles).length : 0;
   const sizedPathSet = new Set(sizedFiles.map((f) => f.path));
@@ -365,10 +362,7 @@ export function partitionFilesIntoShards(
     0,
   );
   const totalExcludedCount = sortedFiles.length - totalSizedCount;
-  const maxExcludedPerShard = Math.max(
-    config.maxFiles * 3,
-    DEFAULT_SHARD_MAX_EXCLUDED_FILES,
-  );
+  const maxExcludedPerShard = DEFAULT_SHARD_MAX_EXCLUDED_FILES;
   const deltaByPath = opts.deltaDiff
     ? measureDeltaCharsByPath(opts.deltaDiff)
     : undefined;

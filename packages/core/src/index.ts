@@ -1748,19 +1748,10 @@ export type ProducedReview = {
   /** Advance `sha=` to `headSha` on a `truncatedLegs`-only degraded marker after hitting the replay cap. */
   readonly advanceDegradedCheckpoint?: boolean;
   /**
-   * Ad-hoc scoped (`--dir`) run: reviewer-wide checkpoint snapshot re-emitted
-   * verbatim on publication regardless of this scoped run's verdict.
+   * Ad-hoc scoped (`--dir`) run: publication refreshes and re-emits the latest
+   * reviewer-wide checkpoint verbatim regardless of this scoped run's verdict.
    */
-  readonly preservedScopedCheckpoint?:
-    | {
-        readonly unknown?: false;
-        readonly sha?: string;
-        readonly degradedAttemptSha?: string;
-        readonly truncatedStreak?: number;
-        readonly patches?: PersistedPatchState;
-        readonly partialPatches?: PersistedPatchState;
-      }
-    | { readonly unknown: true };
+  readonly preserveScopedCheckpoint?: boolean;
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: {
     readonly summary: string;
@@ -2287,8 +2278,8 @@ async function publishReviewDetailed(
       ...(produced.advanceDegradedCheckpoint
         ? { advanceDegradedCheckpoint: true }
         : {}),
-      ...(produced.preservedScopedCheckpoint
-        ? { preservedScopedCheckpoint: produced.preservedScopedCheckpoint }
+      ...(produced.preserveScopedCheckpoint
+        ? { preserveScopedCheckpoint: true }
         : {}),
       onPublishMeta: (meta) => {
         publishMeta = meta;
@@ -2779,19 +2770,8 @@ export async function produceReview(
   let priorPartialPatches: PersistedPatchState | undefined;
   let priorDegradedAttemptSha: string | undefined;
   let priorTruncatedStreak = 0;
-  let preservedScopedCheckpoint:
-    | {
-        readonly unknown?: false;
-        readonly sha?: string;
-        readonly degradedAttemptSha?: string;
-        readonly truncatedStreak?: number;
-        readonly patches?: PersistedPatchState;
-        readonly partialPatches?: PersistedPatchState;
-      }
-    | { readonly unknown: true }
-    | undefined;
   let compareDeltaDiff: string | undefined;
-  if (!req.full || req.scopeFiltered) {
+  if (!req.full) {
     const last = await getLastReviewedCheckpoint(
       octokit,
       req.ref,
@@ -2808,33 +2788,11 @@ export async function produceReview(
       );
       refreshPaths = new Set();
       incremental = "unknown";
-      if (req.scopeFiltered) {
-        preservedScopedCheckpoint = { unknown: true };
-      }
     } else {
-      if (!req.full) {
-        priorPartialPatches = last.partialPatches;
-      }
+      priorPartialPatches = last.partialPatches;
       priorDegradedAttemptSha = last.degradedAttemptSha;
       priorTruncatedStreak = last.truncatedStreak ?? 0;
-      if (req.scopeFiltered) {
-        preservedScopedCheckpoint = {
-          unknown: false,
-          ...(last.sha ? { sha: last.sha } : {}),
-          ...(last.degradedAttemptSha
-            ? { degradedAttemptSha: last.degradedAttemptSha }
-            : {}),
-          ...(last.truncatedStreak !== undefined
-            ? { truncatedStreak: last.truncatedStreak }
-            : {}),
-          ...(last.patches ? { patches: last.patches } : {}),
-          ...(last.partialPatches
-            ? { partialPatches: last.partialPatches }
-            : {}),
-        };
-      }
       if (
-        !req.full &&
         last.sha &&
         // An abbreviation of the head SHA is the same commit, not a new one.
         // A plain `!==` would treat it as different, take the delta path, and
@@ -3111,11 +3069,7 @@ export async function produceReview(
     pullNumber: req.ref.pull_number,
     immutableSnapshot: true,
     ...(req.scopeFiltered
-      ? {
-          preservePriorUnanchored: true,
-          scopeFiltered: true,
-          ...(preservedScopedCheckpoint ? { preservedScopedCheckpoint } : {}),
-        }
+      ? { preservePriorUnanchored: true, scopeFiltered: true }
       : {}),
     ...(req.commentScope ? { commentScope: req.commentScope } : {}),
   });
@@ -3263,17 +3217,6 @@ async function produceReviewCore(input: {
   readonly preservePriorUnanchored?: boolean;
   /** Ad-hoc scope-filtered run (e.g. CLI `--dir`): never consume/increment truncation streak or advance reviewer-wide checkpoint. */
   readonly scopeFiltered?: boolean;
-  /** Prior reviewer-wide checkpoint snapshot re-emitted unchanged by ad-hoc scoped (`--dir`) runs. */
-  readonly preservedScopedCheckpoint?:
-    | {
-        readonly unknown?: false;
-        readonly sha?: string;
-        readonly degradedAttemptSha?: string;
-        readonly truncatedStreak?: number;
-        readonly patches?: PersistedPatchState;
-        readonly partialPatches?: PersistedPatchState;
-      }
-    | { readonly unknown: true };
   /** Optional `commentScope` propagated onto `ProducedReview`. */
   readonly commentScope?: string;
 }): Promise<ProducedReview> {
@@ -7299,13 +7242,8 @@ async function produceReviewCore(input: {
 
     const patchStateIncremental =
       usedPartialPatches && patchIdSkippedCount > 0 ? "delta" : incremental;
-    const knownPreservedScopedCheckpoint =
-      input.preservedScopedCheckpoint &&
-      !input.preservedScopedCheckpoint.unknown
-        ? input.preservedScopedCheckpoint
-        : undefined;
     const nextPatchState = input.scopeFiltered
-      ? knownPreservedScopedCheckpoint?.patches
+      ? undefined
       : patchIdSkipMode !== "off" &&
           !isDegraded(diagnostics) &&
           truncatedLegs.length === 0 &&
@@ -7330,7 +7268,7 @@ async function produceReviewCore(input: {
         : undefined;
 
     const nextPartialPatchState = input.scopeFiltered
-      ? knownPreservedScopedCheckpoint?.partialPatches
+      ? undefined
       : patchIdSkipMode !== "off" &&
           isTruncatedOnlyDegraded(diagnostics) &&
           !truncatedCheckpointDecision.advanceCheckpoint &&
@@ -7396,13 +7334,7 @@ async function produceReviewCore(input: {
       ...(truncatedCheckpointDecision.advanceCheckpoint
         ? { advanceDegradedCheckpoint: true }
         : {}),
-      ...(input.scopeFiltered
-        ? {
-            preservedScopedCheckpoint: input.preservedScopedCheckpoint ?? {
-              unknown: false,
-            },
-          }
-        : {}),
+      ...(input.scopeFiltered ? { preserveScopedCheckpoint: true } : {}),
     };
 
     logger.info("Review produced", {

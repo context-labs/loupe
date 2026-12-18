@@ -7694,23 +7694,12 @@ export type PostReviewOptions = {
   /** Advance `sha=` to `headSha` on a `truncatedLegs`-only degraded marker after hitting the replay cap. */
   readonly advanceDegradedCheckpoint?: boolean;
   /**
-   * Ad-hoc scoped (`--dir`) run: re-emit the prior reviewer-wide checkpoint
-   * verbatim (whether this scoped run was clean, turn-capped, or hard-degraded)
-   * so files outside `--dir` are never skipped on the next unfiltered run.
-   * When `unknown: true` (transient history lookup failure), publication
-   * retries from fresh history and leaves any existing summary untouched if
-   * history still cannot be read.
+   * Ad-hoc scoped (`--dir`) run: read the latest reviewer-wide checkpoint at
+   * publication and re-emit it verbatim (whether this scoped run was clean,
+   * turn-capped, or hard-degraded) so files outside `--dir` are never skipped
+   * and concurrent unfiltered updates on the same head are never clobbered.
    */
-  readonly preservedScopedCheckpoint?:
-    | {
-        readonly unknown?: false;
-        readonly sha?: string;
-        readonly degradedAttemptSha?: string;
-        readonly truncatedStreak?: number;
-        readonly patches?: PersistedPatchState;
-        readonly partialPatches?: PersistedPatchState;
-      }
-    | { readonly unknown: true };
+  readonly preserveScopedCheckpoint?: boolean;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /**
@@ -8615,6 +8604,7 @@ export async function upsertCombinedSummary(
         const cannotClearPriorUnanchored =
           !isScopeClearedSection(content, row) &&
           (content.includes(DELTA_RUN_MARKER) ||
+            content.includes("> ℹ️ Not updated in this run.") ||
             isNoUpdateStub(content) ||
             Boolean(row.notRun) ||
             persisted.f === 1 ||
@@ -8672,6 +8662,7 @@ export async function upsertCombinedSummary(
     const cannotClearPriorUnanchored =
       !isScopeClearedSection(content, row) &&
       (content.includes(DELTA_RUN_MARKER) ||
+        content.includes("> ℹ️ Not updated in this run.") ||
         isNoUpdateStub(content) ||
         Boolean(row.notRun) ||
         persisted.f === 1 ||
@@ -10178,9 +10169,17 @@ export async function postReview(
   let carriedUnanchoredBlockers = 0;
   let standaloneStateMarker: string | undefined;
 
-  let scopedCheckpoint = opts.preservedScopedCheckpoint;
+  let knownScopedCheckpoint:
+    | {
+        readonly sha?: string;
+        readonly degradedAttemptSha?: string;
+        readonly truncatedStreak?: number;
+        readonly patches?: PersistedPatchState;
+        readonly partialPatches?: PersistedPatchState;
+      }
+    | undefined;
   let scopedCheckpointUnrecoverable = false;
-  if (scopedCheckpoint?.unknown) {
+  if (opts.preserveScopedCheckpoint) {
     const fresh = await getLastReviewedCheckpoint(
       octokit,
       ref,
@@ -10189,8 +10188,7 @@ export async function postReview(
       commentScope,
     );
     if (!fresh.unknown) {
-      scopedCheckpoint = {
-        unknown: false,
+      knownScopedCheckpoint = {
         ...(fresh.sha ? { sha: fresh.sha } : {}),
         ...(fresh.degradedAttemptSha
           ? { degradedAttemptSha: fresh.degradedAttemptSha }
@@ -10302,10 +10300,6 @@ export async function postReview(
   const degradedBaselineSha = advanceTruncatedCheckpoint
     ? opts.headSha
     : priorCompleteSha;
-  const knownScopedCheckpoint =
-    scopedCheckpoint && !scopedCheckpoint.unknown
-      ? scopedCheckpoint
-      : undefined;
   const scopedBaselineSha =
     knownScopedCheckpoint?.sha &&
     GIT_FULL_SHA_RE.test(knownScopedCheckpoint.sha)

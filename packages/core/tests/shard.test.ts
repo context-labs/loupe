@@ -997,6 +997,24 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     expect(snapCounts.reduce((a, b) => a + b, 0)).toBe(400);
     expect(Math.max(...snapCounts)).toBeLessThanOrEqual(80);
     expect(Math.min(...snapCounts)).toBeGreaterThanOrEqual(40);
+
+    // Independent excluded-file cap (40) is NOT scaled up by higher maxFiles (e.g. 100):
+    // 1 source file + 200 snapshots must still shard instead of staying in 1 oversized shard.
+    const highMaxFilesCfg = resolveShardingConfig({ maxFiles: 100 });
+    const oneCodePlus200Snaps: DiffFile[] = [
+      { path: "src/app.ts", patch: makePatch("export const x = 1;") },
+      ...fourHundredSnaps.slice(0, 200),
+    ];
+    expect(
+      shouldShardReview(oneCodePlus200Snaps, highMaxFilesCfg).shouldShard,
+    ).toBe(true);
+    const highCapShards = partitionFilesIntoShards(oneCodePlus200Snaps, {
+      config: highMaxFilesCfg,
+    });
+    expect(highCapShards.length).toBeGreaterThan(1);
+    expect(
+      Math.max(...highCapShards.map((s) => s.files.length)),
+    ).toBeLessThanOrEqual(41);
   });
 
   it("reports measuredSource 'delta' on incremental pushes even when newly added files have git header overhead", () => {

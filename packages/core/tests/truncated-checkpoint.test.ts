@@ -1531,14 +1531,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(pFiltered.advanceDegradedCheckpoint).toBeUndefined();
       expect(pFiltered.diagnostics.truncatedCheckpointAdvanced).toBeUndefined();
       expect(pFiltered.truncatedStreak).toBe(1);
-      expect(pFiltered.partialPatchState).toEqual(savedPartialPatches);
-      expect(pFiltered.preservedScopedCheckpoint).toEqual({
-        unknown: false,
-        sha: repo.head1,
-        degradedAttemptSha: repo.head3,
-        truncatedStreak: 1,
-        partialPatches: savedPartialPatches,
-      });
+      expect(pFiltered.preserveScopedCheckpoint).toBe(true);
       await postReview(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1554,7 +1547,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           truncatedStreak: pFiltered.truncatedStreak,
           advanceDegradedCheckpoint: pFiltered.advanceDegradedCheckpoint,
           partialPatchState: pFiltered.partialPatchState,
-          preservedScopedCheckpoint: pFiltered.preservedScopedCheckpoint,
+          preserveScopedCheckpoint: pFiltered.preserveScopedCheckpoint,
           preservePriorUnanchored: pFiltered.preservePriorUnanchored,
           fileCount: pFiltered.fileCount,
         },
@@ -1587,14 +1580,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(pFilteredHard.diagnostics.degradedLegs.length).toBeGreaterThan(0);
       expect(isTruncatedOnlyDegraded(pFilteredHard.diagnostics)).toBe(false);
       expect(pFilteredHard.truncatedStreak).toBe(1);
-      expect(pFilteredHard.partialPatchState).toEqual(savedPartialPatches);
-      expect(pFilteredHard.preservedScopedCheckpoint).toEqual({
-        unknown: false,
-        sha: repo.head1,
-        degradedAttemptSha: repo.head3,
-        truncatedStreak: 1,
-        partialPatches: savedPartialPatches,
-      });
+      expect(pFilteredHard.preserveScopedCheckpoint).toBe(true);
       await postReview(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1610,7 +1596,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           truncatedStreak: pFilteredHard.truncatedStreak,
           advanceDegradedCheckpoint: pFilteredHard.advanceDegradedCheckpoint,
           partialPatchState: pFilteredHard.partialPatchState,
-          preservedScopedCheckpoint: pFilteredHard.preservedScopedCheckpoint,
+          preserveScopedCheckpoint: pFilteredHard.preserveScopedCheckpoint,
           preservePriorUnanchored: pFilteredHard.preservePriorUnanchored,
           fileCount: pFilteredHard.fileCount,
         },
@@ -1645,13 +1631,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           expect(seenPrompts.join("\n")).toContain("pkg-a/one.ts");
           expect(seenPrompts.join("\n")).toContain("pkg-a/two.ts");
         }
-        expect(pFilteredClean.preservedScopedCheckpoint).toEqual({
-          unknown: false,
-          sha: repo.head1,
-          degradedAttemptSha: repo.head3,
-          truncatedStreak: 1,
-          partialPatches: savedPartialPatches,
-        });
+        expect(pFilteredClean.preserveScopedCheckpoint).toBe(true);
         await postReview(
           octokit3,
           { owner: "o", repo: "r", pull_number: 18 },
@@ -1668,16 +1648,15 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
             advanceDegradedCheckpoint: pFilteredClean.advanceDegradedCheckpoint,
             patchState: pFilteredClean.patchState,
             partialPatchState: pFilteredClean.partialPatchState,
-            preservedScopedCheckpoint: pFilteredClean.preservedScopedCheckpoint,
+            preserveScopedCheckpoint: pFilteredClean.preserveScopedCheckpoint,
             preservePriorUnanchored: pFilteredClean.preservePriorUnanchored,
             fileCount: pFilteredClean.fileCount,
           },
         );
       }
 
-      // If history lookup fails transiently during a `--dir` run, `preservedScopedCheckpoint`
-      // is `{ unknown: true }`: publication recovers from fresh history when available, or
-      // leaves the existing standalone summary untouched if history still cannot be read.
+      // If history lookup fails transiently during a `--dir` run, publication retries
+      // from fresh history (leaving the existing standalone summary untouched if still failing).
       const octokitTransientFail = makeOctokit({
         baseSha: repo.baseSha,
         headSha: repo.head3,
@@ -1706,9 +1685,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
         dirs: ["pkg-a"],
         scopeFiltered: true,
       });
-      expect(pUnknownHistory.preservedScopedCheckpoint).toEqual({
-        unknown: true,
-      });
+      expect(pUnknownHistory.preserveScopedCheckpoint).toBe(true);
       const summaryBeforeOutage = issueComments[0]?.body;
       // Still failing at publication -> leaves existing standalone summary untouched.
       await postReview(
@@ -1722,7 +1699,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           reviewerName: "code",
           headSha: pUnknownHistory.headSha,
           diagnostics: pUnknownHistory.diagnostics,
-          preservedScopedCheckpoint: pUnknownHistory.preservedScopedCheckpoint,
+          preserveScopedCheckpoint: pUnknownHistory.preserveScopedCheckpoint,
           preservePriorUnanchored: pUnknownHistory.preservePriorUnanchored,
           fileCount: pUnknownHistory.fileCount,
         },
@@ -1740,7 +1717,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           reviewerName: "code",
           headSha: pUnknownHistory.headSha,
           diagnostics: pUnknownHistory.diagnostics,
-          preservedScopedCheckpoint: pUnknownHistory.preservedScopedCheckpoint,
+          preserveScopedCheckpoint: pUnknownHistory.preserveScopedCheckpoint,
           preservePriorUnanchored: pUnknownHistory.preservePriorUnanchored,
           fileCount: pUnknownHistory.fileCount,
         },
@@ -1758,6 +1735,66 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
         expect(cpAfterFiltered.degradedAttemptSha).toBe(repo.head3);
         expect(cpAfterFiltered.truncatedStreak).toBe(1);
         expect(cpAfterFiltered.partialPatches).toEqual(savedPartialPatches);
+      }
+
+      // Concurrent same-head race: start a `--dir` run while streak=1, then an unfiltered
+      // hard-degraded run resets streak=0 on the same head before the `--dir` run publishes.
+      // Publication must read the latest checkpoint (streak=0), never replay stale streak=1.
+      const pInFlightScoped = await produceReview({
+        ...baseReq,
+        octokit: octokit3,
+        harness: cleanHarness,
+        dirs: ["pkg-a"],
+        scopeFiltered: true,
+      });
+      const pConcurrentUnfilteredHard = await produceReview({
+        ...baseReq,
+        octokit: octokit3,
+        harness: hardDegradedHarness,
+        ensembleModels: ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"],
+      });
+      await postReview(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        pConcurrentUnfilteredHard.review,
+        pConcurrentUnfilteredHard.inline,
+        pConcurrentUnfilteredHard.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pConcurrentUnfilteredHard.headSha,
+          priorSha: pConcurrentUnfilteredHard.priorSha,
+          diagnostics: pConcurrentUnfilteredHard.diagnostics,
+          truncatedStreak: pConcurrentUnfilteredHard.truncatedStreak,
+          fileCount: pConcurrentUnfilteredHard.fileCount,
+        },
+      );
+      await postReview(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        pInFlightScoped.review,
+        pInFlightScoped.inline,
+        pInFlightScoped.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pInFlightScoped.headSha,
+          diagnostics: pInFlightScoped.diagnostics,
+          preserveScopedCheckpoint: pInFlightScoped.preserveScopedCheckpoint,
+          preservePriorUnanchored: pInFlightScoped.preservePriorUnanchored,
+          fileCount: pInFlightScoped.fileCount,
+        },
+      );
+      const cpAfterRace = await getLastReviewedCheckpoint(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        "code",
+      );
+      expect(cpAfterRace.unknown).toBe(false);
+      if (!cpAfterRace.unknown) {
+        expect(cpAfterRace.sha).toBe(repo.head1);
+        expect(cpAfterRace.truncatedStreak).toBeUndefined();
+        expect(cpAfterRace.partialPatches).toBeUndefined();
       }
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
@@ -2167,6 +2204,98 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
         d: 1,
       });
     }
+
+    // Restored older clean section (`> ℹ️ Not updated in this run.`) must NOT drop a
+    // newer standalone unanchored blocker before retiring that standalone comment.
+    const restoredCleanComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 56,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe review · ✅ No issues",
+          "<!-- loupe:section:code:start -->",
+          "### code · ✅ No issues",
+          encodeSummaryRow({
+            verdict: "✅ No issues",
+            scope: "4 files",
+            sha: head1,
+            blockers: 0,
+            unanchoredBlockers: 0,
+            clean: true,
+          }),
+          `<!-- loupe:summary:code sha=${head1} -->`,
+          "<!-- loupe:section:code:end -->",
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 0, u: 0 } },
+          }),
+          makeCombinedSummaryMarker(),
+        ].join("\n\n"),
+      },
+      {
+        id: 57,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T12:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker",
+          "**Concerns**\n- **Blocker**: newer standalone unanchored blocker",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "4 files",
+            sha: head2,
+            blockers: 1,
+            unanchoredBlockers: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1 } },
+          }),
+          `<!-- loupe:summary:code sha=${head2} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokitRestoredClean = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments: restoredCleanComments,
+    });
+    const restoredCleanUpsert = await upsertCombinedSummary(
+      octokitRestoredClean,
+      { owner: "o", repo: "r", pull_number: 25 },
+      [
+        "## 🔍 Loupe review",
+        "<!-- loupe:section:code:start -->",
+        "### code",
+        "<!-- loupe:stub:not-run -->",
+        "<!-- loupe:section:code:end -->",
+        "<!-- loupe:section:docs:start -->",
+        "### docs · ✅ No issues",
+        encodeSummaryRow({
+          verdict: "✅ No issues",
+          scope: "1 file",
+          clean: true,
+        }),
+        `<!-- loupe:summary:docs sha=${head2} -->`,
+        "<!-- loupe:section:docs:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    expect(restoredCleanUpsert.body.split("\n")[0]).toContain("🔴 1 blocker");
+    const restoredState = parseSummaryState(restoredCleanUpsert.body);
+    expect(restoredState.found).toBe(true);
+    if (restoredState.found && restoredState.valid) {
+      expect(restoredState.state.reviewers.code).toEqual({ b: 1, u: 1 });
+    }
+    expect(restoredCleanComments[1]?.body).toContain(
+      "<!-- loupe:summary:stale -->",
+    );
 
     // A subsequent clean delta run still carries the unanchored blocker forward.
     const cleanDeltaCombined = [
