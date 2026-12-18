@@ -6910,10 +6910,14 @@ function preserveSkippedSummarySections(
   body: string,
   priorBody?: string,
   ref?: PullRef,
-  opts?: { readonly scope?: string },
+  opts?: {
+    readonly scope?: string;
+    readonly supersededReviewers?: ReadonlySet<string>;
+  },
 ): string {
   if (!priorBody) return body;
   const normalizedScope = normalizeCommentScope(opts?.scope);
+  const supersededReviewers = opts?.supersededReviewers;
 
   const priorStateParsed = parseSummaryState(priorBody);
   const priorState =
@@ -6931,6 +6935,9 @@ function preserveSkippedSummarySections(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
     (section, reviewer: string, content: string) => {
       presentReviewers.add(reviewer);
+      if (supersededReviewers?.has(reviewer)) {
+        return section;
+      }
       const priorSection = priorReviewerSection(
         priorBody,
         reviewer,
@@ -7001,7 +7008,8 @@ function preserveSkippedSummarySections(
       if (
         !reviewer ||
         content === undefined ||
-        presentReviewers.has(reviewer)
+        presentReviewers.has(reviewer) ||
+        supersededReviewers?.has(reviewer)
       ) {
         continue;
       }
@@ -7112,16 +7120,87 @@ export async function upsertCombinedSummary(
     priorTrusted = parseTrustedCombinedSummary(comment.body, scope);
     return priorTrusted !== undefined;
   });
-  let mergedBody = refreshCombinedOverview(
-    preserveSkippedSummarySections(
-      body,
-      prior?.body ?? undefined,
-      ref,
-      scopeOpts,
-    ),
+  // Collect any active duplicate same-scope combined summaries created by a
+  // concurrent first-run race so their blocking sections, unanchored blocker
+  // counts, and recorded review IDs are folded into the main summary (including
+  // visible rows and overview) before retiring the duplicates as stale.
+  const duplicateCombinedSummaries: Array<{
+    readonly id: number;
+    readonly node_id?: string | null;
+    readonly body: string;
+    readonly state?: PersistedSummaryState;
+  }> = [];
+  const duplicateCombinedIds = new Set<number>();
+  for (const comment of orderedSelfComments) {
+    if (
+      comment.id === prior?.id ||
+      typeof comment.body !== "string" ||
+      comment.body.includes("<!-- loupe:summary:stale -->")
+    ) {
+      continue;
+    }
+    const dupCombined = parseTrustedCombinedSummary(comment.body, scope);
+    if (dupCombined) {
+      duplicateCombinedIds.add(comment.id);
+      duplicateCombinedSummaries.push({
+        id: comment.id,
+        node_id: comment.node_id,
+        body: comment.body,
+        ...(dupCombined.state ? { state: dupCombined.state } : {}),
+      });
+    }
+  }
+  // If `prior` already recorded an authoritative clean full reassessment (or
+  // scope-cleared reset) for a reviewer, older duplicate summaries must not
+  // resurrect that reviewer's superseded blocker even if retiring the
+  // duplicate transiently failed on an earlier run.
+  const priorClearedReviewers = new Set<string>();
+  if (prior?.body) {
+    for (const match of prior.body.matchAll(
+      /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+    )) {
+      const rev = match[1];
+      const content = match[2];
+      if (!rev || content === undefined) continue;
+      const row = parseSummaryRow(content);
+      if (!row) continue;
+      const counts = rowCounts(row);
+      const isCleanFullOrScopeCleared =
+        isScopeClearedSection(content, row) ||
+        (!content.includes(DELTA_RUN_MARKER) &&
+          !row.priorSha &&
+          !isNoUpdateStub(content) &&
+          !row.notRun &&
+          !counts.failed &&
+          !counts.degraded &&
+          !counts.skipped &&
+          !counts.running &&
+          counts.blockers === 0 &&
+          (row.unanchoredBlockers ?? 0) === 0 &&
+          (row.carriedUnanchoredBlockers ?? 0) === 0);
+      if (isCleanFullOrScopeCleared) {
+        priorClearedReviewers.add(rev);
+      }
+    }
+  }
+  let preservedBody = preserveSkippedSummarySections(
+    body,
+    prior?.body ?? undefined,
     ref,
     scopeOpts,
   );
+  for (const dup of duplicateCombinedSummaries) {
+    preservedBody = preserveSkippedSummarySections(
+      preservedBody,
+      dup.body,
+      ref,
+      {
+        ...(scope ? { scope } : {}),
+        supersededReviewers: priorClearedReviewers,
+      },
+    );
+  }
+  let mergedBody = refreshCombinedOverview(preservedBody, ref, scopeOpts);
   // A reviewer whose section in this run's `body` sets a baseline or resets
   // it always takes precedence. Preserved sections copied from `prior` can
   // still be superseded by a newer same-scope standalone summary that is about
@@ -7267,22 +7346,6 @@ export async function upsertCombinedSummary(
   // selected `prior` plus any duplicate combined summaries created by a
   // concurrent first-run race).
   const priorState = prior ? priorTrusted?.state : undefined;
-  const duplicateCombinedSummaries: Array<{
-    readonly body: string;
-    readonly state?: PersistedSummaryState;
-  }> = [];
-  for (const comment of activeSelfComments) {
-    if (comment.id === prior?.id || typeof comment.body !== "string") {
-      continue;
-    }
-    const dupCombined = parseTrustedCombinedSummary(comment.body, scope);
-    if (dupCombined) {
-      duplicateCombinedSummaries.push({
-        body: comment.body,
-        ...(dupCombined.state ? { state: dupCombined.state } : {}),
-      });
-    }
-  }
   const persistedReviewers: Record<string, PersistedReviewerState> = {};
   for (const match of mergedBody.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
@@ -7319,15 +7382,17 @@ export async function upsertCombinedSummary(
           ),
         );
       }
-      for (const dup of duplicateCombinedSummaries) {
-        const dupSection = priorReviewerSection(dup.body, reviewer, scope);
-        carried = Math.max(
-          carried,
-          extractPriorUnanchoredBlockers(
-            dupSection ?? "",
-            dup.state?.reviewers[reviewer],
-          ),
-        );
+      if (!priorClearedReviewers.has(reviewer)) {
+        for (const dup of duplicateCombinedSummaries) {
+          const dupSection = priorReviewerSection(dup.body, reviewer, scope);
+          carried = Math.max(
+            carried,
+            extractPriorUnanchoredBlockers(
+              dupSection ?? "",
+              dup.state?.reviewers[reviewer],
+            ),
+          );
+        }
       }
       if (carried > persisted.u) {
         persisted = {
@@ -7374,7 +7439,9 @@ export async function upsertCombinedSummary(
   for (const dup of duplicateCombinedSummaries) {
     if (dup.state) {
       for (const [reviewer, state] of Object.entries(dup.state.reviewers)) {
-        retainBlockingReviewer(reviewer, state);
+        if (!priorClearedReviewers.has(reviewer)) {
+          retainBlockingReviewer(reviewer, state);
+        }
       }
     }
     for (const match of dup.body.matchAll(
@@ -7385,7 +7452,8 @@ export async function upsertCombinedSummary(
       if (
         !reviewer ||
         content === undefined ||
-        sectionReviewers.has(reviewer)
+        sectionReviewers.has(reviewer) ||
+        priorClearedReviewers.has(reviewer)
       ) {
         continue;
       }
@@ -7493,24 +7561,29 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
   }
 }`;
 
-  // Preserve legacy comments for history, tag them as stale, and best-effort
-  // minimize them as OUTDATED only after the replacement exists.
+  // Preserve legacy comments and reconciled duplicate same-scope combined
+  // summaries for history, tag them as stale, and best-effort minimize them as
+  // OUTDATED only after the consolidated replacement exists.
   for (const comment of comments) {
     if (
       comment.id !== prior?.id &&
       isExactActor(comment.user?.login, self) &&
       typeof comment.body === "string" &&
-      isLegacySummaryComment(comment.body)
+      (isLegacySummaryComment(comment.body) ||
+        duplicateCombinedIds.has(comment.id))
     ) {
+      const staleNotice = duplicateCombinedIds.has(comment.id)
+        ? "> ℹ️ This duplicate Loupe summary has been consolidated into the main summary."
+        : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
       try {
         await octokit.issues.updateComment({
           owner: ref.owner,
           repo: ref.repo,
           comment_id: comment.id,
-          body: `${comment.body.trim()}\n\n> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.\n\n<!-- loupe:summary:stale -->`,
+          body: `${comment.body.trim()}\n\n${staleNotice}\n\n<!-- loupe:summary:stale -->`,
         });
       } catch {
-        // The combined summary is already live; a legacy-tagging failure must
+        // The combined summary is already live; a stale-tagging failure must
         // not turn a completed review into a failed one.
       }
       const nodeId = (comment as { node_id?: unknown }).node_id;

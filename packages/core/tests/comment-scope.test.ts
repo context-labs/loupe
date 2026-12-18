@@ -29,6 +29,7 @@ import {
   type CombinedSectionEntry,
   type PullHistory,
 } from "../src/github";
+import { carriedCountsFromCombinedSummary } from "../src/check-run";
 import { parseFindingMarker } from "../src/threads";
 import { harvestPullRequestOutcomes } from "../src/scorecard";
 
@@ -1753,7 +1754,7 @@ describe("commentScope isolation", () => {
         ].join("\n\n"),
       },
     ];
-    let updatedCommentId: number | undefined;
+    const updatedCommentIds: number[] = [];
     const octokit = {
       users: {
         getAuthenticated: vi.fn(async () => ({
@@ -1766,7 +1767,7 @@ describe("commentScope isolation", () => {
         })),
         updateComment: vi.fn(
           async (params: { comment_id: number; body: string }) => {
-            updatedCommentId = params.comment_id;
+            updatedCommentIds.push(params.comment_id);
             const target = comments.find((c) => c.id === params.comment_id);
             if (target) target.body = params.body;
             return { data: { id: params.comment_id } };
@@ -1796,7 +1797,8 @@ describe("commentScope isolation", () => {
       ),
       { scope: "frontend" },
     );
-    expect(updatedCommentId).toBe(30);
+    expect(updatedCommentIds[0]).toBe(30);
+    expect(comments[1]?.body).toContain("<!-- loupe:summary:stale -->");
     expect(updated.body).toContain("### security");
     expect(updated.body).toContain('"security":{"b":1');
     expect(updated.body).toContain(
@@ -3369,28 +3371,8 @@ describe("commentScope isolation", () => {
     });
     expect(dismissedIds).toEqual([]);
 
-    // 2. A partial upsert covering only "code" must preserve "migrations"'s
-    // blocking state from the duplicate summary alongside merging reviewIds.
-    const partialUpsert = await upsertCombinedSummary(
-      buildOctokit(),
-      REF,
-      assembleCombinedSummary(
-        [makeSection("code", SHA_B, { scope: "frontend" })],
-        REF,
-        { scope: "frontend" },
-      ),
-      { scope: "frontend" },
-    );
-    const partialState = parseTrustedCombinedSummary(
-      partialUpsert.body,
-      "frontend",
-    )?.state;
-    expect(partialState?.reviewIds).toEqual(expect.arrayContaining([701, 702]));
-    expect(partialState?.reviewers.migrations).toEqual({ b: 1, u: 1 });
-
-    // 3. A delta section for "migrations" cannot clear the prior unanchored blocker
-    // (tested both directly on a raw concurrent delta summary before upsert and
-    // after upsert carries forward `u: 1`).
+    // 2. A raw concurrent delta summary for "migrations" (before upsert retires
+    // duplicate #2) cannot clear the prior unanchored blocker in duplicate #2.
     const deltaRow = {
       verdict: "✅ No issues",
       scope: "1 file (delta)",
@@ -3411,6 +3393,7 @@ describe("commentScope isolation", () => {
         makeSummaryMarker("migrations", SHA_B, "frontend"),
       ].join("\n"),
     };
+    const origComment1Body = storedComments[0]?.body ?? "";
     const rawDeltaSummary = [
       assembleCombinedSummary(
         [
@@ -3445,6 +3428,30 @@ describe("commentScope isolation", () => {
       skippedReason: "preserved-unanchored-blockers",
     });
     expect(dismissedIds).toEqual([]);
+    if (storedComments[0]) {
+      storedComments[0].body = origComment1Body;
+    }
+
+    // 3. A partial upsert covering only "code" must preserve "migrations"'s
+    // blocking state from the duplicate summary alongside merging reviewIds
+    // and retiring the duplicate, and a subsequent delta still carries `u: 1`.
+    const partialUpsert = await upsertCombinedSummary(
+      buildOctokit(),
+      REF,
+      assembleCombinedSummary(
+        [makeSection("code", SHA_B, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend" },
+    );
+    const partialState = parseTrustedCombinedSummary(
+      partialUpsert.body,
+      "frontend",
+    )?.state;
+    expect(partialState?.reviewIds).toEqual(expect.arrayContaining([701, 702]));
+    expect(partialState?.reviewers.migrations).toEqual({ b: 1, u: 1 });
+    expect(storedComments[1]?.body).toContain("<!-- loupe:summary:stale -->");
 
     await upsertCombinedSummary(
       buildOctokit(),
@@ -3510,6 +3517,218 @@ describe("commentScope isolation", () => {
     );
     expect(clearedDismiss).toEqual({ dismissedReviewIds: [701, 702] });
     expect(dismissedIds).toEqual([701, 702]);
+  });
+
+  it("carries duplicate unanchored blockers into visible rows/overview, retires duplicates, and prevents delta resurrection after full clearance", async () => {
+    const unanchoredRow = {
+      verdict: "🔴 1",
+      scope: "1 file",
+      sha: SHA_A,
+      blockers: 1,
+      unanchoredBlockers: 1,
+      warnings: 0,
+      nits: 0,
+    };
+    const unanchoredMigrationsSection: CombinedSectionEntry = {
+      reviewer: "migrations",
+      row: unanchoredRow,
+      content: [
+        "#### PR-level concerns",
+        "- 🔴 Unanchored migration blocker",
+        encodeSummaryRow(unanchoredRow),
+        makeSummaryMarker("migrations", SHA_A, "frontend"),
+      ].join("\n"),
+    };
+    const deltaRow = {
+      verdict: "✅ No issues",
+      scope: "1 file (delta)",
+      sha: SHA_B,
+      priorSha: SHA_A,
+      blockers: 0,
+      unanchoredBlockers: 0,
+      warnings: 0,
+      nits: 0,
+      clean: true,
+    };
+    const deltaMigrationsSection: CombinedSectionEntry = {
+      reviewer: "migrations",
+      row: deltaRow,
+      content: [
+        "<!-- loupe:delta -->",
+        encodeSummaryRow(deltaRow),
+        makeSummaryMarker("migrations", SHA_B, "frontend"),
+      ].join("\n"),
+    };
+
+    const storedComments: Array<{
+      id: number;
+      node_id: string;
+      created_at: string;
+      updated_at: string;
+      body: string;
+      user: { login: string };
+    }> = [];
+    const makeSeedOctokit = () =>
+      ({
+        users: {
+          getAuthenticated: vi.fn(async () => ({
+            data: { login: "loupe-bot[bot]" },
+          })),
+        },
+        issues: {
+          listComments: vi.fn(async () => ({ data: [] })),
+          createComment: vi.fn(async (params: { body: string }) => {
+            const id = storedComments.length + 1;
+            storedComments.push({
+              id,
+              node_id: `IC_${id}`,
+              created_at:
+                id === 1 ? "2026-01-01T00:00:00Z" : "2026-01-01T00:01:00Z",
+              updated_at:
+                id === 1 ? "2026-01-01T00:10:00Z" : "2026-01-01T00:02:00Z",
+              body: params.body,
+              user: { login: "loupe-bot[bot]" },
+            });
+            return { data: { id } };
+          }),
+          updateComment: vi.fn(),
+        },
+        paginate: vi.fn(
+          async (
+            fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+            params: Record<string, unknown>,
+          ) => (await fn(params)).data,
+        ),
+        graphql: vi.fn(async () => ({})),
+      }) as unknown as Octokit;
+
+    // Seed comment 1 (clean "code") and duplicate comment 2 (unanchored "migrations" blocker).
+    await upsertCombinedSummary(
+      makeSeedOctokit(),
+      REF,
+      assembleCombinedSummary(
+        [makeSection("code", SHA_A, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend", createdReviewIds: [701] },
+    );
+    await upsertCombinedSummary(
+      makeSeedOctokit(),
+      REF,
+      assembleCombinedSummary([unanchoredMigrationsSection], REF, {
+        scope: "frontend",
+      }),
+      { scope: "frontend", createdReviewIds: [702] },
+    );
+
+    const makeUpsertOctokit = (failDuplicateRetirement = false) =>
+      ({
+        users: {
+          getAuthenticated: vi.fn(async () => ({
+            data: { login: "loupe-bot[bot]" },
+          })),
+        },
+        issues: {
+          listComments: vi.fn(async () => ({
+            data: storedComments.map((c) => ({ ...c })),
+          })),
+          updateComment: vi.fn(
+            async (params: { comment_id: number; body: string }) => {
+              if (failDuplicateRetirement && params.comment_id === 2) {
+                throw new Error("transient 502");
+              }
+              const target = storedComments.find(
+                (c) => c.id === params.comment_id,
+              );
+              if (target) {
+                target.body = params.body;
+                target.updated_at = "2026-01-01T00:20:00Z";
+              }
+              return { data: { id: params.comment_id } };
+            },
+          ),
+          createComment: vi.fn(),
+        },
+        paginate: vi.fn(
+          async (
+            fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+            params: Record<string, unknown>,
+          ) => (await fn(params)).data,
+        ),
+        graphql: vi.fn(async () => ({})),
+      }) as unknown as Octokit;
+
+    // 1. Clean delta encountering an unassessed unanchored blocker in duplicate #2
+    // writes `carriedUnanchoredBlockers: 1` into the visible section row and
+    // updates the overview heading to blocking (not `✅ No issues`).
+    const savedBeforeDelta = storedComments.map((c) => ({ ...c }));
+    const deltaUpsert = await upsertCombinedSummary(
+      makeUpsertOctokit(),
+      REF,
+      assembleCombinedSummary(
+        [
+          makeSection("code", SHA_B, { scope: "frontend" }),
+          deltaMigrationsSection,
+        ],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend" },
+    );
+    expect(deltaUpsert.body).toContain('"carriedUnanchoredBlockers":1');
+    expect(deltaUpsert.body).toContain('"unanchoredBlockers":1');
+    expect(
+      carriedCountsFromCombinedSummary(deltaUpsert.body).get("migrations")
+        ?.blockers,
+    ).toBe(1);
+    expect(storedComments[1]?.body).toContain("<!-- loupe:summary:stale -->");
+
+    // 2. Restore the active duplicate and simulate a clean full reassessment
+    // where retiring duplicate #2 fails transiently; a subsequent clean delta
+    // still must not resurrect the superseded blocker from #2.
+    storedComments.splice(
+      0,
+      storedComments.length,
+      ...savedBeforeDelta.map((c) => ({ ...c })),
+    );
+    await upsertCombinedSummary(
+      makeUpsertOctokit(true),
+      REF,
+      assembleCombinedSummary(
+        [
+          makeSection("code", SHA_B, { scope: "frontend" }),
+          makeSection("migrations", SHA_B, { scope: "frontend" }),
+        ],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend" },
+    );
+    expect(storedComments[1]?.body).not.toContain(
+      "<!-- loupe:summary:stale -->",
+    );
+
+    const postClearDelta = await upsertCombinedSummary(
+      makeUpsertOctokit(false),
+      REF,
+      assembleCombinedSummary(
+        [
+          makeSection("code", SHA_C, { scope: "frontend" }),
+          deltaMigrationsSection,
+        ],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend" },
+    );
+    expect(postClearDelta.body).not.toContain('"carriedUnanchoredBlockers":1');
+    expect(postClearDelta.body.split("\n")[0]).toContain("✅ No issues");
+    expect(
+      parseTrustedCombinedSummary(postClearDelta.body, "frontend")?.state
+        ?.reviewers.migrations,
+    ).toEqual({ b: 0, u: 0 });
+    expect(storedComments[1]?.body).toContain("<!-- loupe:summary:stale -->");
   });
 
   it("creates a scoped standalone clearance summary only when an orphaned prior-head review exists", async () => {
