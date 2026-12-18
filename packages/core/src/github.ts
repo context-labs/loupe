@@ -6522,7 +6522,9 @@ export async function cleanupStrandedThreads(
  * active standalone summary to an explicit clean `Not run` row and zeroed
  * persisted state (keeping recorded review IDs for dismissal provenance), so a
  * prior `b: 1` summary no longer blocks stale `CHANGES_REQUESTED` dismissal
- * once the PR has no file left in scope. No-op without a prior summary.
+ * once the PR has no file left in scope. No-op without a prior summary unless
+ * a scoped bot has an orphaned prior-head `CHANGES_REQUESTED` review for this
+ * `(scope, reviewer)`.
  */
 export async function clearScopeClearedStandaloneSummary(
   octokit: Octokit,
@@ -6562,15 +6564,81 @@ export async function clearScopeClearedStandaloneSummary(
     return footer !== undefined;
   });
   if (!prior || !footer) {
-    logger.info(
-      "No trusted standalone summary to clear for scope-cleared reviewer",
-      {
-        reviewer: opts.reviewerName ?? "default",
-      },
-    );
-    return false;
+    // No-op without a prior standalone summary unless this scoped bot run has
+    // an orphaned prior-head CHANGES_REQUESTED review for `(scope, reviewer)`
+    // (e.g. a first run crashed after submitting the review and before writing
+    // its summary). Creating the clearance summary only in that case avoids
+    // commenting on unrelated PRs while letting dismissal clear the orphan.
+    let hasOrphanedScopedReview = false;
+    if (
+      normalizedScope &&
+      isBotLogin(self) &&
+      typeof octokit.paginate === "function" &&
+      typeof octokit.pulls?.listReviews === "function" &&
+      typeof octokit.issues?.createComment === "function"
+    ) {
+      try {
+        const res = await paginateWithTruncation<ListedPullReview>(
+          octokit,
+          octokit.pulls.listReviews,
+          {
+            owner: ref.owner,
+            repo: ref.repo,
+            pull_number: ref.pull_number,
+            per_page: 100,
+          },
+        );
+        if (!res.truncated) {
+          const expectedReviewer = opts.reviewerName ?? "default";
+          hasOrphanedScopedReview = res.items.some((r) => {
+            if (
+              r.state !== "CHANGES_REQUESTED" ||
+              !isExactActor(r.user?.login, self) ||
+              typeof r.body !== "string"
+            ) {
+              return false;
+            }
+            if (!isLoupeReviewMarkerBody(r.body.trim())) return false;
+            const marker =
+              parseLoupeReviewMarker(r.body) ??
+              parseBlockerUpgradeMarker(r.body);
+            if (
+              !marker ||
+              marker.scope !== normalizedScope ||
+              marker.reviewer !== expectedReviewer
+            ) {
+              return false;
+            }
+            const reviewSha =
+              (typeof r.commit_id === "string" && r.commit_id.length > 0
+                ? r.commit_id
+                : undefined) ?? marker.sha;
+            return (
+              reviewSha !== undefined && !shaMatches(reviewSha, opts.headSha)
+            );
+          });
+        }
+      } catch (err: unknown) {
+        logger.warn(
+          "Could not check for orphaned scoped reviews before standalone scope-cleared no-op",
+          {
+            reviewer: opts.reviewerName ?? "default",
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+      }
+    }
+    if (!hasOrphanedScopedReview) {
+      logger.info(
+        "No trusted standalone summary to clear for scope-cleared reviewer",
+        {
+          reviewer: opts.reviewerName ?? "default",
+        },
+      );
+      return false;
+    }
   }
-  const reviewIds = mergePersistedReviewIds(footer.state?.reviewIds ?? [], []);
+  const reviewIds = mergePersistedReviewIds(footer?.state?.reviewIds ?? [], []);
   const title = opts.reviewerName
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
@@ -6607,15 +6675,30 @@ export async function clearScopeClearedStandaloneSummary(
         : makeSummaryMarker(opts.reviewerName, opts.headSha, normalizedScope),
     ].join("\n"),
   ].join("\n\n");
-  await octokit.issues.updateComment({
-    owner: ref.owner,
-    repo: ref.repo,
-    comment_id: prior.id,
-    body,
-  });
-  logger.info("Cleared scope-cleared reviewer summary", {
-    reviewer: opts.reviewerName ?? "default",
-  });
+  if (prior) {
+    await octokit.issues.updateComment({
+      owner: ref.owner,
+      repo: ref.repo,
+      comment_id: prior.id,
+      body,
+    });
+    logger.info("Cleared scope-cleared reviewer summary", {
+      reviewer: opts.reviewerName ?? "default",
+    });
+  } else {
+    await octokit.issues.createComment({
+      owner: ref.owner,
+      repo: ref.repo,
+      issue_number: ref.pull_number,
+      body,
+    });
+    logger.info(
+      "Created scope-cleared reviewer summary to clear orphaned review",
+      {
+        reviewer: opts.reviewerName ?? "default",
+      },
+    );
+  }
   return true;
 }
 
@@ -7180,8 +7263,26 @@ export async function upsertCombinedSummary(
   };
 
   // Build compact protected state footer surviving the 65,000-char body cap.
-  // Prior state comes only from the trusted summary's protected footer.
+  // Prior state comes only from trusted same-scope combined summaries (the
+  // selected `prior` plus any duplicate combined summaries created by a
+  // concurrent first-run race).
   const priorState = prior ? priorTrusted?.state : undefined;
+  const duplicateCombinedSummaries: Array<{
+    readonly body: string;
+    readonly state?: PersistedSummaryState;
+  }> = [];
+  for (const comment of activeSelfComments) {
+    if (comment.id === prior?.id || typeof comment.body !== "string") {
+      continue;
+    }
+    const dupCombined = parseTrustedCombinedSummary(comment.body, scope);
+    if (dupCombined) {
+      duplicateCombinedSummaries.push({
+        body: comment.body,
+        ...(dupCombined.state ? { state: dupCombined.state } : {}),
+      });
+    }
+  }
   const persistedReviewers: Record<string, PersistedReviewerState> = {};
   for (const match of mergedBody.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
@@ -7206,12 +7307,28 @@ export async function upsertCombinedSummary(
         persisted.d === 1 ||
         persisted.s === 1 ||
         persisted.r === 1);
-    if (cannotClearPriorUnanchored && prior?.body) {
-      const priorSection = priorReviewerSection(prior.body, reviewer, scope);
-      const carried = extractPriorUnanchoredBlockers(
-        priorSection ?? "",
-        priorState?.reviewers[reviewer],
-      );
+    if (cannotClearPriorUnanchored) {
+      let carried = 0;
+      if (prior?.body) {
+        const priorSection = priorReviewerSection(prior.body, reviewer, scope);
+        carried = Math.max(
+          carried,
+          extractPriorUnanchoredBlockers(
+            priorSection ?? "",
+            priorState?.reviewers[reviewer],
+          ),
+        );
+      }
+      for (const dup of duplicateCombinedSummaries) {
+        const dupSection = priorReviewerSection(dup.body, reviewer, scope);
+        carried = Math.max(
+          carried,
+          extractPriorUnanchoredBlockers(
+            dupSection ?? "",
+            dup.state?.reviewers[reviewer],
+          ),
+        );
+      }
       if (carried > persisted.u) {
         persisted = {
           ...persisted,
@@ -7223,15 +7340,62 @@ export async function upsertCombinedSummary(
     persistedReviewers[reviewer] = persisted;
   }
   // Retain prior blocking reviewer state entries that were absent from sections
-  // (e.g. after extreme compaction or partial reviewer-filtered runs).
+  // (e.g. after extreme compaction, partial reviewer-filtered runs, or a
+  // concurrent first-run race that created duplicate same-scope summaries).
+  const sectionReviewers = new Set(Object.keys(persistedReviewers));
+  const mergeBlockingReviewerState = (
+    a: PersistedReviewerState,
+    b: PersistedReviewerState,
+  ): PersistedReviewerState => ({
+    b: Math.max(a.b, b.b),
+    u: Math.max(a.u, b.u),
+    ...(a.f === 1 || b.f === 1 ? { f: 1 as const } : {}),
+    ...(a.d === 1 || b.d === 1 ? { d: 1 as const } : {}),
+    ...(a.s === 1 || b.s === 1 ? { s: 1 as const } : {}),
+    ...(a.r === 1 || b.r === 1 ? { r: 1 as const } : {}),
+  });
+  const retainBlockingReviewer = (
+    reviewer: string,
+    state: PersistedReviewerState,
+  ): void => {
+    if (sectionReviewers.has(reviewer) || !isPersistedReviewerBlocking(state)) {
+      return;
+    }
+    const existing = persistedReviewers[reviewer];
+    persistedReviewers[reviewer] = existing
+      ? mergeBlockingReviewerState(existing, state)
+      : state;
+  };
   if (priorState) {
     for (const [reviewer, state] of Object.entries(priorState.reviewers)) {
-      if (
-        !Object.hasOwn(persistedReviewers, reviewer) &&
-        isPersistedReviewerBlocking(state)
-      ) {
-        persistedReviewers[reviewer] = state;
+      retainBlockingReviewer(reviewer, state);
+    }
+  }
+  for (const dup of duplicateCombinedSummaries) {
+    if (dup.state) {
+      for (const [reviewer, state] of Object.entries(dup.state.reviewers)) {
+        retainBlockingReviewer(reviewer, state);
       }
+    }
+    for (const match of dup.body.matchAll(
+      /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+    )) {
+      const reviewer = match[1];
+      const content = match[2];
+      if (
+        !reviewer ||
+        content === undefined ||
+        sectionReviewers.has(reviewer)
+      ) {
+        continue;
+      }
+      const parsedRow = parseSummaryRow(content);
+      const row =
+        parsedRow ?? inferLegacySummaryRow(reviewer, content, ref, scope);
+      retainBlockingReviewer(
+        reviewer,
+        rowToPersistedReviewerState(row, content),
+      );
     }
   }
   // Only import recorded review IDs from validated Loupe summary comments
@@ -7242,16 +7406,13 @@ export async function upsertCombinedSummary(
   if (priorState?.reviewIds) {
     priorReviewIds.push(...priorState.reviewIds);
   }
+  for (const dup of duplicateCombinedSummaries) {
+    if (dup.state?.reviewIds) {
+      priorReviewIds.push(...dup.state.reviewIds);
+    }
+  }
   for (const comment of activeSelfComments) {
     if (comment.id === prior?.id || typeof comment.body !== "string") {
-      continue;
-    }
-    // Also merge recorded review IDs from any duplicate trusted same-scope
-    // combined summaries created by concurrent first-run races so no recorded
-    // REQUEST_CHANGES ID is stranded under shared PATs.
-    const dupCombined = parseTrustedCombinedSummary(comment.body, scope);
-    if (dupCombined?.state?.reviewIds) {
-      priorReviewIds.push(...dupCombined.state.reviewIds);
       continue;
     }
     if (!isLegacySummaryComment(comment.body)) {
@@ -9885,7 +10046,10 @@ export async function dismissStaleLoupeRequestChanges(
         readonly state?: PersistedSummaryState;
         readonly scope?: string;
         readonly summaryTimeMs?: number;
-        readonly extraReviewIds: number[];
+        readonly extraDuplicates: Array<{
+          readonly body: string;
+          readonly state?: PersistedSummaryState;
+        }>;
       }
     >();
     for (const c of orderSummaryCommentsByRecency(issueComments, self)) {
@@ -9903,15 +10067,133 @@ export async function dismissStaleLoupeRequestChanges(
           ...(parsed.state ? { state: parsed.state } : {}),
           ...(parsed.scope ? { scope: parsed.scope } : {}),
           ...(summaryTimeMs !== undefined ? { summaryTimeMs } : {}),
-          extraReviewIds: [],
+          extraDuplicates: [],
         });
-      } else if (parsed.state?.reviewIds) {
-        // Merge recorded review IDs from older duplicate same-scope combined
-        // summaries while keeping the most recently updated summary authoritative
-        // for reviewer state and clearance.
-        existing.extraReviewIds.push(...parsed.state.reviewIds);
+      } else {
+        // Keep older duplicate same-scope combined summaries so we verify every
+        // blocking reviewer they recorded is covered and cleared by the
+        // authoritative summary before importing any review IDs from them.
+        existing.extraDuplicates.push({
+          body: c.body,
+          ...(parsed.state ? { state: parsed.state } : {}),
+        });
       }
     }
+    const checkOlderDuplicateCombinedSummaryBlocking = (
+      dup: { readonly body: string; readonly state?: PersistedSummaryState },
+      winning: {
+        readonly body: string;
+        readonly state?: PersistedSummaryState;
+        readonly scope?: string;
+      },
+    ): string | undefined => {
+      const winningSections = new Map<string, string>();
+      for (const match of winning.body.matchAll(
+        /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+      )) {
+        const reviewer = match[1];
+        const content = match[2];
+        if (reviewer && content !== undefined) {
+          winningSections.set(reviewer, content);
+        }
+      }
+      const isCoveredAndCleared = (
+        reviewer: string,
+        reason: string,
+      ): boolean => {
+        const winContent = winningSections.get(reviewer);
+        if (winContent === undefined) return false;
+        const winRow = parseSummaryRow(winContent);
+        if (reason === "preserved-blockers") {
+          return (
+            winRow !== undefined &&
+            !isNoUpdateStub(winContent) &&
+            (isScopeClearedSection(winContent, winRow) || !winRow.notRun)
+          );
+        }
+        return isAuthoritativeUnrecordedClearance(winContent, winRow);
+      };
+
+      const dupStateParsed = parseSummaryState(dup.body);
+      if (dupStateParsed.found && !dupStateParsed.valid) {
+        return "unparseable-combined-summary";
+      }
+      if (dup.state) {
+        for (const [reviewer, rState] of Object.entries(dup.state.reviewers)) {
+          const reason = checkPersistedReviewerBlocking(rState, allowAnchored);
+          if (reason && !isCoveredAndCleared(reviewer, reason)) {
+            return reason;
+          }
+        }
+      }
+
+      const startMarkers = [
+        ...dup.body.matchAll(/<!-- loupe:section:([^\s]+):start -->/g),
+      ];
+      const endMarkers = [
+        ...dup.body.matchAll(/<!-- loupe:section:([^\s]+):end -->/g),
+      ];
+      const dupSections: Array<{
+        readonly reviewer: string;
+        readonly content: string;
+      }> = [];
+      for (const match of dup.body.matchAll(
+        /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+      )) {
+        const reviewer = match[1];
+        const content = match[2];
+        if (reviewer && content !== undefined) {
+          dupSections.push({ reviewer, content });
+        }
+      }
+      const dupState = dup.state;
+      const dupCleanlyTrimmed =
+        dupState !== undefined &&
+        Object.keys(dupState.reviewers).length > 0 &&
+        dup.body.includes("_(summary trimmed to fit GitHub comment limit)_") &&
+        startMarkers.every(
+          (m) => m[1] !== undefined && Object.hasOwn(dupState.reviewers, m[1]),
+        );
+
+      if (startMarkers.length > 0 || endMarkers.length > 0) {
+        if (
+          (dupSections.length !== startMarkers.length ||
+            dupSections.length !== endMarkers.length) &&
+          !dupCleanlyTrimmed
+        ) {
+          return "unparseable-combined-summary";
+        }
+        for (const { reviewer, content } of dupSections) {
+          const parsedRow = parseSummaryRow(content);
+          const row =
+            parsedRow ??
+            inferLegacySummaryRow(reviewer, content, ref, winning.scope);
+          if (!parsedRow && row.verdict === "Previous review") {
+            if (
+              !isCoveredAndCleared(reviewer, "unparseable-combined-summary")
+            ) {
+              return "unparseable-combined-summary";
+            }
+            continue;
+          }
+          const reason = checkSummaryRowBlocking(row, content, allowAnchored);
+          if (reason && !isCoveredAndCleared(reviewer, reason)) {
+            return reason;
+          }
+        }
+        return undefined;
+      }
+
+      if (!dup.state || Object.keys(dup.state.reviewers).length === 0) {
+        return checkCombinedSummaryBlocking(
+          dup.body,
+          allowAnchored,
+          ref,
+          winning.scope,
+        );
+      }
+      return undefined;
+    };
     let foundSummary = false;
     if (combinedByScope.size > 0) {
       foundSummary = true;
@@ -9929,9 +10211,22 @@ export async function dismissStaleLoupeRequestChanges(
           );
           return { dismissedReviewIds: [], skippedReason: summaryReason };
         }
+        for (const dup of combined.extraDuplicates) {
+          const dupReason = checkOlderDuplicateCombinedSummaryBlocking(
+            dup,
+            combined,
+          );
+          if (dupReason) {
+            logger.debug(
+              "Keeping Loupe REQUEST_CHANGES review: older duplicate combined summary still records unassessed blocking state",
+              { reason: dupReason },
+            );
+            return { dismissedReviewIds: [], skippedReason: dupReason };
+          }
+        }
         collectRecordedIds(combined.state);
-        for (const id of combined.extraReviewIds) {
-          recordedReviewIds.add(id);
+        for (const dup of combined.extraDuplicates) {
+          collectRecordedIds(dup.state);
         }
         if (combined.scope) {
           for (const [reviewer, sha] of extractClearedCombinedReviewerShas(
