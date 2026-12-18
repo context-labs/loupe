@@ -235,6 +235,7 @@ export const RESERVED_COMMENT_SCOPES: ReadonlySet<string> = new Set([
   "stale",
   "summary",
   "review",
+  "patches",
   "blocker-upgrade",
   "baseline-reset",
   "state",

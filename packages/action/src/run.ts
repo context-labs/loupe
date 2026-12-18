@@ -10,6 +10,7 @@ import {
   type EnsembleModelInput,
   type Finding,
   type HarnessName,
+  type IncrementalConfig,
   type OpenLoupeFinding,
   type PostReviewPublishMeta,
   type PriorComments,
@@ -90,6 +91,7 @@ export type RunInput = {
   readonly verifyCommandGlobs?: readonly string[];
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
+  readonly incremental?: IncrementalConfig;
   readonly maxComments?: number;
   readonly priorComments?: PriorComments;
   readonly procedure?: boolean;
@@ -307,6 +309,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     verifyCommandGlobs: input.verifyCommandGlobs,
     inlineDiffMaxChars: input.inlineDiffMaxChars,
     sharding: input.sharding,
+    incremental: input.incremental,
     maxComments: input.maxComments,
     priorComments: input.priorComments,
     procedure: input.procedure,

@@ -128,7 +128,8 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
 - `diff.ts` - `commentableLines` parses hunk headers to the RIGHT-side line set
   GitHub will accept comments on; `renderDiff` formats the diff for the prompt.
 - `prompt.ts` - default guidance, the three system-prompt layers, user prompt.
-- `shard.ts` - deterministic feature-coherent review sharding, shared provider concurrency limiter, cross-shard export summary, and leg shard summary synthesis.
+- `shard.ts` - deterministic feature-coherent review sharding (excluding lockfiles/generated files and preferring delta size on incremental pushes), shared provider concurrency limiter, cross-shard export summary, and leg shard summary synthesis.
+- `patch-id.ts` - pure `git patch-id --stable` per-file hashing, bounded marker persistence, and fail-open semantic-conflict/open-thread skip evaluation.
 - `parse.ts` - brace-depth JSON extraction + per-finding `safeParse`.
 - `validate.ts` - inline vs dropped split.
 - `github.ts` - Octokit factory, PR/convention fetch, `postReview` + comment

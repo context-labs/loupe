@@ -1642,6 +1642,7 @@ async function runReviewsInner(
     verifyCommandGlobs: config.verifyCommandGlobs,
     inlineDiffMaxChars: config.inlineDiffMaxChars,
     sharding: config.sharding,
+    incremental: config.incremental,
     maxComments: config.maxComments,
     ...(config.commentScope ? { commentScope: config.commentScope } : {}),
     full,
@@ -1792,6 +1793,13 @@ async function runReviewsInner(
           maxComments: exp?.maxComments ?? r.maxComments ?? config.maxComments,
           inlineDiffMaxChars: r.inlineDiffMaxChars ?? config.inlineDiffMaxChars,
           sharding: r.sharding ?? config.sharding,
+          incremental: (() => {
+            const patchIdSkip =
+              exp?.incremental?.patchIdSkip ??
+              r.incremental?.patchIdSkip ??
+              config.incremental?.patchIdSkip;
+            return patchIdSkip !== undefined ? { patchIdSkip } : undefined;
+          })(),
           priorComments:
             exp?.priorComments ?? r.priorComments ?? config.priorComments,
           procedure: r.procedure ?? config.procedure,

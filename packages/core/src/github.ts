@@ -43,6 +43,11 @@ export {
 } from "./github-actor";
 import { stripDiffPrefix } from "./local";
 import {
+  encodePatchesMarker,
+  parseLastPatchesMarker,
+  type PersistedPatchState,
+} from "./patch-id";
+import {
   enrichMarkdownCitations,
   formatAggregateAiAgentPromptDrawer,
   formatAiAgentPromptDrawer,
@@ -383,7 +388,11 @@ function orderSummaryCommentsByRecency<
  * the caller must then do a full review without touching prior comments.
  */
 export type LastReviewed =
-  | { readonly unknown: false; readonly sha?: string }
+  | {
+      readonly unknown: false;
+      readonly sha?: string;
+      readonly patches?: PersistedPatchState;
+    }
   | { readonly unknown: true; readonly reason: string };
 
 /**
@@ -411,7 +420,21 @@ export async function getLastReviewed(
       if (hasMarkerLine(comment.body, reset)) return { unknown: false };
       const parsed = parseLastMarker(comment.body, summaryPrefix);
       if (parsed.found) {
-        if (parsed.sha) return { unknown: false, sha: parsed.sha };
+        if (parsed.sha) {
+          // Never trust persisted patch IDs from a degraded summary comment.
+          const patches = parsed.degraded
+            ? undefined
+            : parseLastPatchesMarker(
+                comment.body,
+                reviewerName,
+                normalizedScope,
+              );
+          return {
+            unknown: false,
+            sha: parsed.sha,
+            ...(patches ? { patches } : {}),
+          };
+        }
         // A sha-less degraded summary marker means no complete baseline exists:
         // stop here rather than fall back to older summaries or review bodies.
         if (parsed.degraded) return { unknown: false };
@@ -618,7 +641,16 @@ export function changedFilesBetweenViaGit(
   }
   const diff = spawnSync(
     "git",
-    ["diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", base, head],
+    [
+      "diff",
+      "--no-relative",
+      "--no-ext-diff",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      base,
+      head,
+    ],
     {
       cwd,
       env: minimalGitEnv(token),
@@ -978,6 +1010,221 @@ export async function changedFilesBetween(
     );
   }
   return new Set((files ?? []).map((f) => f.filename));
+}
+
+/**
+ * Exact two-tree changed file set between `oldSha` and `newSha` (used by the
+ * patch-id semantic-conflict guard across merge-base moves).
+ *
+ * Prefers local `git diff --name-only --no-renames` because it computes an
+ * exact two-tree diff (capturing rollbacks and diverged retargets as well as
+ * both old and new paths on renames, with no 300-file cap). Falls back to
+ * GitHub's three-dot `repos.compareCommits` only when the response proves
+ * `oldSha` is an ancestor of `newSha` (`status === "ahead"` or `"identical"`
+ * with matching `merge_base_commit.sha`) so three-dot compare equals the exact
+ * two-tree diff; rollbacks (`"behind"`), diverged bases (`"diverged"`),
+ * unproven ancestry, or >=300 files throw so callers fail open.
+ */
+export async function changedFilesBetweenTrees(
+  octokit: Octokit,
+  ref: PullRef,
+  oldSha: string,
+  newSha: string,
+  opts?: {
+    readonly workdir?: string;
+    readonly token?: string;
+    readonly logger?: Logger;
+  },
+): Promise<Set<string>> {
+  const normOld = oldSha.toLowerCase();
+  const normNew = newSha.toLowerCase();
+  if (normOld === normNew) return new Set();
+
+  if (opts?.workdir) {
+    const gitDelta = changedFilesBetweenViaGit(
+      opts.workdir,
+      oldSha,
+      newSha,
+      ref.pull_number,
+      opts.token,
+    );
+    if (gitDelta) {
+      return gitDelta;
+    }
+  }
+
+  const { data } = await octokit.repos.compareCommits({
+    owner: ref.owner,
+    repo: ref.repo,
+    base: oldSha,
+    head: newSha,
+  });
+  const status = typeof data.status === "string" ? data.status : undefined;
+  const mergeBaseSha =
+    typeof data.merge_base_commit?.sha === "string"
+      ? data.merge_base_commit.sha.toLowerCase()
+      : undefined;
+  if (status === "behind" || status === "diverged") {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} has status "${status}"; three-dot REST compare cannot prove exact two-tree delta`,
+    );
+  }
+  const ancestryProven =
+    ((status === "identical" || status === "ahead") &&
+      (!mergeBaseSha || mergeBaseSha === normOld)) ||
+    (!status && mergeBaseSha === normOld);
+  if (!ancestryProven) {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} did not prove ${oldSha.slice(0, 7)} is an ancestor of ${newSha.slice(0, 7)}`,
+    );
+  }
+  if (!Array.isArray(data.files)) {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} omitted files list; merge-base delta may be incomplete`,
+    );
+  }
+  const files = data.files;
+  if (files.length >= COMPARE_FILE_CAP) {
+    throw new Error(
+      `compare ${oldSha.slice(0, 7)}..${newSha.slice(0, 7)} returned ${files.length} files (GitHub cap); merge-base delta may be incomplete`,
+    );
+  }
+  const paths = new Set<string>();
+  for (const file of files) {
+    paths.add(file.filename);
+    if (
+      typeof file.previous_filename === "string" &&
+      file.previous_filename.length > 0
+    ) {
+      paths.add(file.previous_filename);
+    }
+  }
+  return paths;
+}
+
+/**
+ * Resolve exact Git tree modes (e.g. `"100644"`, `"100755"`, `"120000"`) at
+ * `rev` for a set of repo-relative paths via `git ls-tree -z`. Returns an
+ * empty map (or omits unresolved paths) when git or the revision is
+ * unavailable so callers fail open.
+ */
+export function resolveGitFileModes(
+  cwd: string,
+  rev: string,
+  paths: readonly string[],
+  token?: string,
+): Map<string, string> {
+  const modes = new Map<string, string>();
+  if (!cwd || !existsSync(cwd) || !GIT_SHA_RE.test(rev) || paths.length === 0) {
+    return modes;
+  }
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < paths.length; i += CHUNK_SIZE) {
+    const chunk = paths.slice(i, i + CHUNK_SIZE);
+    const res = spawnSync(
+      "git",
+      [
+        "--literal-pathspecs",
+        "ls-tree",
+        "--full-tree",
+        "-z",
+        rev,
+        "--",
+        ...chunk,
+      ],
+      {
+        cwd,
+        env: minimalGitEnv(token),
+        encoding: "utf8",
+        timeout: GIT_COMPARE_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    if (res.status !== 0 || res.error) {
+      return new Map();
+    }
+    for (const entry of res.stdout.split("\0")) {
+      if (!entry) continue;
+      const tab = entry.indexOf("\t");
+      if (tab <= 0) continue;
+      const meta = entry.slice(0, tab);
+      const filePath = entry.slice(tab + 1);
+      const mode = meta.split(" ", 1)[0];
+      if (mode && filePath) {
+        modes.set(filePath, mode);
+      }
+    }
+  }
+  return modes;
+}
+
+/**
+ * Resolve the actual merge-base commit SHA between a PR's base branch tip and
+ * its head commit. Prefers local `git merge-base` when both commits are
+ * present in `opts.workdir`, falling back to GitHub's `repos.compareCommits`
+ * `merge_base_commit.sha`. Returns `undefined` when the merge base cannot be
+ * established (fail open).
+ */
+export async function resolvePullMergeBaseSha(
+  octokit: Octokit,
+  ref: PullRef,
+  baseSha: string | undefined,
+  headSha: string | undefined,
+  opts?: {
+    readonly workdir?: string;
+    readonly token?: string;
+    readonly logger?: Logger;
+  },
+): Promise<string | undefined> {
+  if (
+    !baseSha ||
+    !headSha ||
+    !GIT_SHA_RE.test(baseSha) ||
+    !GIT_SHA_RE.test(headSha)
+  ) {
+    return undefined;
+  }
+  if (opts?.workdir && existsSync(opts.workdir)) {
+    const local = spawnSync("git", ["merge-base", baseSha, headSha], {
+      cwd: opts.workdir,
+      env: minimalGitEnv(opts.token),
+      encoding: "utf8",
+      timeout: GIT_COMPARE_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
+    const localSha = local.stdout?.trim().toLowerCase();
+    if (
+      local.status === 0 &&
+      !local.error &&
+      localSha &&
+      GIT_SHA_RE.test(localSha)
+    ) {
+      return localSha;
+    }
+  }
+  if (typeof octokit.repos?.compareCommits !== "function") {
+    return undefined;
+  }
+  try {
+    const { data } = await octokit.repos.compareCommits({
+      owner: ref.owner,
+      repo: ref.repo,
+      base: baseSha,
+      head: headSha,
+    });
+    const sha = data.merge_base_commit?.sha?.trim().toLowerCase();
+    return sha && GIT_SHA_RE.test(sha) ? sha : undefined;
+  } catch (err) {
+    opts?.logger?.warn(
+      "Merge-base SHA lookup failed for patch-id skip; failing open",
+      {
+        baseSha: baseSha.slice(0, 9),
+        headSha: headSha.slice(0, 9),
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return undefined;
+  }
 }
 
 /**
@@ -2197,14 +2444,17 @@ async function isAuthorizedResolver(
 }
 
 /** Shared walker over this PR's loupe-authored review threads, selecting either
- * the resolved or the unresolved ones. */
+ * the resolved or the unresolved ones, along with whether pagination hit MAX_PAGES. */
 async function listLoupeFindingsByResolution(
   octokit: Octokit,
   ref: PullRef,
   resolved: boolean,
   reviewers?: ReadonlySet<string>,
   opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
-): Promise<OpenLoupeFinding[]> {
+): Promise<{
+  readonly findings: OpenLoupeFinding[];
+  readonly truncated: boolean;
+}> {
   const normalizedScope =
     opts?.scope !== undefined ? normalizeCommentScope(opts.scope) : undefined;
   const filterByScope =
@@ -2351,34 +2601,54 @@ async function listLoupeFindingsByResolution(
     }
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (after && ++pages < MAX_PAGES);
-  return findings.sort(
+  const truncated = Boolean(after);
+  findings.sort(
     (a, b) =>
       a.path.localeCompare(b.path) ||
       (a.line ?? 0) - (b.line ?? 0) ||
       a.reviewer.localeCompare(b.reviewer),
   );
+  return { findings, truncated };
+}
+
+/** List unresolved findings across configured reviewers together with whether
+ * pagination hit the page cap (truncated scans fail open for skip guards). */
+export function listOpenLoupeFindingsDetailed(
+  octokit: Octokit,
+  ref: PullRef,
+  _headSha: string,
+  reviewers?: ReadonlySet<string>,
+  opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
+): Promise<{
+  readonly findings: OpenLoupeFinding[];
+  readonly truncated: boolean;
+}> {
+  return listLoupeFindingsByResolution(octokit, ref, false, reviewers, opts);
 }
 
 /** List unresolved findings across configured reviewers, including findings
  * retained by incremental reviews from an earlier head. */
-export function listOpenLoupeFindings(
+export async function listOpenLoupeFindings(
   octokit: Octokit,
   ref: PullRef,
   _headSha: string,
   reviewers?: ReadonlySet<string>,
   opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
 ): Promise<OpenLoupeFinding[]> {
-  return listLoupeFindingsByResolution(octokit, ref, false, reviewers, opts);
+  return (
+    await listLoupeFindingsByResolution(octokit, ref, false, reviewers, opts)
+  ).findings;
 }
 
 /** List findings whose thread a human has RESOLVED, i.e. dismissed as not-a-bug
  * or already fixed. These are the signal for not re-raising the same finding. */
-export function listResolvedLoupeFindings(
+export async function listResolvedLoupeFindings(
   octokit: Octokit,
   ref: PullRef,
   reviewers?: ReadonlySet<string>,
 ): Promise<OpenLoupeFinding[]> {
-  return listLoupeFindingsByResolution(octokit, ref, true, reviewers);
+  return (await listLoupeFindingsByResolution(octokit, ref, true, reviewers))
+    .findings;
 }
 
 const RESOLVE_THREAD_MUTATION = `
@@ -4094,6 +4364,10 @@ export type ReviewDiagnostics = {
   readonly shardCount?: number;
   /** Focus files covered by zero surviving primary legs (triggers degraded state and protects prior threads). */
   readonly uncoveredFiles?: number;
+  /** Number of delta files skipped via rebase-immune `git patch-id --stable` matching (`patchIdSkip: "on"`). */
+  readonly patchIdSkipped?: number;
+  /** Number of delta files that would have been skipped in `patchIdSkip: "shadow"` mode. */
+  readonly patchIdShadowWouldSkip?: number;
   /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (observability only). */
   readonly truncatedLegs?: readonly string[];
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
@@ -5786,9 +6060,15 @@ function compactOversizedSections(body: string, maxChars: number): string {
           (overflow + 512),
       );
       const targetLen = Math.max(perSectionMin, sec.content.length - share);
-      const rawMarkers = [...sec.content.matchAll(/<!-- loupe:[^>]*-->/g)].map(
-        (m) => (stripRowFindings ? stripFindingsFromRowMarker(m[0]) : m[0]),
-      );
+      const rawMarkers = [...sec.content.matchAll(/<!-- loupe:[^>]*-->/g)]
+        .map((m) => m[0])
+        .filter(
+          (marker) =>
+            !stripRowFindings || !marker.startsWith("<!-- loupe:patches:"),
+        )
+        .map((marker) =>
+          stripRowFindings ? stripFindingsFromRowMarker(marker) : marker,
+        );
       const markerTail =
         rawMarkers.length > 0 ? `\n\n${rawMarkers.join("\n")}` : "";
       const strippedProse = sec.content
@@ -5969,6 +6249,8 @@ type RenderReviewBodyInput = {
   readonly carriedUnanchoredBlockers?: number;
   /** Protected state marker appended in the standalone footer (survives 65k cap). */
   readonly standaloneStateMarker?: string;
+  /** Compact persisted per-file patch-id marker (omitted on degraded runs). */
+  readonly patchesMarker?: string;
   readonly diagnostics: ReviewDiagnostics | undefined;
   readonly degraded: boolean;
   readonly headSha: string;
@@ -6021,6 +6303,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     demotedBy422 = [],
     carriedUnanchoredBlockers = 0,
     standaloneStateMarker,
+    patchesMarker,
     diagnostics,
     degraded,
     headSha,
@@ -6195,7 +6478,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     }
     inner.push(renderCompactMetaLine(diagnostics, commitLink));
     inner.push(
-      [rowMarker, ...(deltaMarker ? [deltaMarker] : []), summaryTag].join("\n"),
+      [
+        rowMarker,
+        ...(deltaMarker ? [deltaMarker] : []),
+        ...(patchesMarker ? [patchesMarker] : []),
+        summaryTag,
+      ].join("\n"),
     );
     return inner.join("\n\n");
   }
@@ -6398,7 +6686,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   if (combined) {
     parts.push(`<sub>Commit: ${commitLink}</sub>`);
     parts.push(
-      [rowMarker, ...(deltaMarker ? [deltaMarker] : []), summaryTag].join("\n"),
+      [
+        rowMarker,
+        ...(deltaMarker ? [deltaMarker] : []),
+        ...(patchesMarker ? [patchesMarker] : []),
+        summaryTag,
+      ].join("\n"),
     );
     return parts.join("\n\n");
   }
@@ -6411,6 +6704,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   const protectedMarkers = [
     rowMarker,
     ...(deltaMarker ? [deltaMarker] : []),
+    ...(patchesMarker ? [patchesMarker] : []),
     ...(standaloneStateMarker ? [standaloneStateMarker] : []),
     summaryTag,
   ].join("\n");
@@ -6786,6 +7080,8 @@ export type PostReviewOptions = {
   readonly touchedLinesByPath?: ReadonlyMap<string, ReadonlySet<number>>;
   /** Optional GitHub token used for shallow-clone fetches of priorSha when computing incremental touched lines. */
   readonly gitToken?: string;
+  /** Compact per-file patch-id snapshot persisted for rebase-immune incremental skipping (omitted on degraded runs). */
+  readonly patchState?: PersistedPatchState;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /**
@@ -7227,6 +7523,7 @@ export async function upsertCombinedSummary(
   // summaries can roll back a newer baseline or reset. Sibling scopes'
   // combined and standalone comments are excluded so markers never leak.
   const latestRetainedByReviewer = new Map<string, string>();
+  const latestRetainedPatchesByReviewer = new Map<string, string>();
   const supersededPreservedTokens = new Set<string>();
   const activeSelfComments = selfComments.filter(
     (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
@@ -7250,6 +7547,36 @@ export async function upsertCombinedSummary(
   const commentIndexByRef = new Map(comments.map((c, idx) => [c, idx]));
   const priorTimestamp = prior ? commentTimestamp(prior) : undefined;
   const priorCommentIndex = prior ? (commentIndexByRef.get(prior) ?? -1) : -1;
+  const syncRetainedPatchesForToken = (
+    commentBody: string | null | undefined,
+    token: string,
+    reviewerName: string,
+    isDegraded: boolean,
+  ): void => {
+    if (isDegraded) {
+      latestRetainedPatchesByReviewer.delete(token);
+      return;
+    }
+    const normalizedReviewer =
+      reviewerName === "default" ? undefined : reviewerName;
+    const priorPatches = parseLastPatchesMarker(
+      commentBody,
+      normalizedReviewer,
+      scope,
+    );
+    if (priorPatches) {
+      const encoded = encodePatchesMarker(
+        normalizedReviewer,
+        priorPatches,
+        scope ? { scope } : undefined,
+      );
+      if (encoded) {
+        latestRetainedPatchesByReviewer.set(token, encoded);
+        return;
+      }
+    }
+    latestRetainedPatchesByReviewer.delete(token);
+  };
   for (const comment of commentsForRetainedScan) {
     const stamp = commentTimestamp(comment);
     const commentIndex = commentIndexByRef.get(comment) ?? -1;
@@ -7272,6 +7599,7 @@ export async function upsertCombinedSummary(
       if (!parsedToken || parsedToken.scope !== scope) {
         continue;
       }
+      const isDegraded = match[0].includes("degraded=1");
       if (currentReviewers.has(token)) {
         if (isStrictlyNewerThanPrior) {
           supersededPreservedTokens.add(token);
@@ -7279,12 +7607,24 @@ export async function upsertCombinedSummary(
             token,
             makeSummaryMarker(parsedToken.reviewer, sha, scope),
           );
+          syncRetainedPatchesForToken(
+            comment.body,
+            token,
+            parsedToken.reviewer,
+            isDegraded,
+          );
         }
         continue;
       }
       latestRetainedByReviewer.set(
         token,
         makeSummaryMarker(parsedToken.reviewer, sha, scope),
+      );
+      syncRetainedPatchesForToken(
+        comment.body,
+        token,
+        parsedToken.reviewer,
+        isDegraded,
       );
     }
     for (const resetMatch of comment.body?.matchAll(
@@ -7301,6 +7641,7 @@ export async function upsertCombinedSummary(
             resetToken,
             makeBaselineResetMarker(parsedReset.reviewer, scope),
           );
+          latestRetainedPatchesByReviewer.delete(resetToken);
         }
         continue;
       }
@@ -7308,17 +7649,19 @@ export async function upsertCombinedSummary(
         resetToken,
         makeBaselineResetMarker(parsedReset.reviewer, scope),
       );
+      latestRetainedPatchesByReviewer.delete(resetToken);
     }
   }
   if (supersededPreservedTokens.size > 0) {
     mergedBody = mergedBody.replace(
-      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->/g,
+      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->|\n?<!-- loupe:patches:([^\s]+) [^\n]*-->/g,
       (
         full,
         summaryToken: string | undefined,
         resetToken: string | undefined,
+        patchesToken: string | undefined,
       ) => {
-        const token = summaryToken ?? resetToken;
+        const token = summaryToken ?? resetToken ?? patchesToken;
         return token && supersededPreservedTokens.has(token) ? "" : full;
       },
     );
@@ -7507,32 +7850,80 @@ export async function upsertCombinedSummary(
       })
     : "";
 
-  const retainedUnique = [...latestRetainedByReviewer.values()];
+  const retainedShaMarkers = [...latestRetainedByReviewer.values()];
+  const retainedPatchMarkers = [...latestRetainedPatchesByReviewer.values()];
   const mandatoryTrailer = [
     ...(stateMarker ? [stateMarker] : []),
     makeCombinedSummaryMarker(scope),
   ].join("\n\n");
-  const trailer = [...retainedUnique, mandatoryTrailer].join("\n\n");
   const FINAL_COMBINED_CAP = 65_000;
-  const maxMergedChars = Math.max(0, FINAL_COMBINED_CAP - trailer.length - 2);
+  const trimNote = "\n\n_(summary trimmed to fit GitHub comment limit)_";
   const trimmedMerged = mergedBody.trim();
+
+  // Reserve budget for retained reviewer SHA checkpoints before packing
+  // optional patch-id snapshots so optional patch markers never evict a
+  // reviewer's incremental SHA baseline.
+  const maxCriticalChars =
+    trimmedMerged.length > 0
+      ? Math.max(
+          mandatoryTrailer.length,
+          FINAL_COMBINED_CAP - trimNote.length - 2,
+        )
+      : FINAL_COMBINED_CAP;
+  const packedShaMarkers: string[] = [];
+  let criticalTrailer = mandatoryTrailer;
+  for (const shaMarker of retainedShaMarkers) {
+    const candidate = [...packedShaMarkers, shaMarker, mandatoryTrailer].join(
+      "\n\n",
+    );
+    if (candidate.length <= maxCriticalChars) {
+      packedShaMarkers.push(shaMarker);
+      criticalTrailer = candidate;
+    }
+  }
+
+  // Fit the current review summary and critical trailer first so retained
+  // patch markers from other reviewers can never crowd out or force compaction
+  // of the current run's review data.
+  const maxMergedForCritical = Math.max(
+    0,
+    FINAL_COMBINED_CAP - criticalTrailer.length - 2,
+  );
   const boundedMerged =
-    trimmedMerged.length > maxMergedChars
-      ? compactOversizedSections(trimmedMerged, maxMergedChars)
+    trimmedMerged.length > maxMergedForCritical
+      ? compactOversizedSections(trimmedMerged, maxMergedForCritical)
       : trimmedMerged;
+  const bodyCharsWithSep =
+    boundedMerged.length > 0 ? boundedMerged.length + 2 : 0;
+
+  // Greedily pack optional retained patch markers only into whatever budget
+  // remains after the current summary body and critical trailer.
+  const packedPatchMarkers: string[] = [];
+  let activeTrailer = criticalTrailer;
+  for (const patchMarker of retainedPatchMarkers) {
+    const candidate = [
+      ...packedPatchMarkers,
+      patchMarker,
+      criticalTrailer,
+    ].join("\n\n");
+    if (bodyCharsWithSep + candidate.length <= FINAL_COMBINED_CAP) {
+      packedPatchMarkers.push(patchMarker);
+      activeTrailer = candidate;
+    }
+  }
+
   let markedBody = boundedMerged
-    ? [boundedMerged, trailer].join("\n\n")
-    : trailer;
+    ? [boundedMerged, activeTrailer].join("\n\n")
+    : activeTrailer;
   if (markedBody.length > FINAL_COMBINED_CAP) {
-    const trimNote = "\n\n_(summary trimmed to fit GitHub comment limit)_";
     const allowedMerged = Math.max(
       0,
-      FINAL_COMBINED_CAP - mandatoryTrailer.length - trimNote.length - 2,
+      FINAL_COMBINED_CAP - criticalTrailer.length - trimNote.length - 2,
     );
     const compactBody = compactOversizedSections(trimmedMerged, allowedMerged);
     markedBody = [
       `${compactBody.slice(0, allowedMerged).trimEnd()}${trimNote}`,
-      mandatoryTrailer,
+      criticalTrailer,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -8876,6 +9267,14 @@ export async function postReview(
         commentScope,
       )
     : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
+  const patchesMarker =
+    !degraded && opts.patchState
+      ? encodePatchesMarker(
+          opts.reviewerName,
+          opts.patchState,
+          commentScope ? { scope: commentScope } : undefined,
+        )
+      : undefined;
 
   const summaryBody = renderReviewBody({
     ref,
@@ -8896,6 +9295,7 @@ export async function postReview(
     ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     ...(carriedUnanchoredBlockers > 0 ? { carriedUnanchoredBlockers } : {}),
     ...(standaloneStateMarker ? { standaloneStateMarker } : {}),
+    ...(patchesMarker ? { patchesMarker } : {}),
     diagnostics: effectiveDiagnostics,
     degraded,
     headSha: opts.headSha,

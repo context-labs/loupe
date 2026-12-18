@@ -29,6 +29,7 @@ import picomatch from "picomatch";
 
 import {
   changedFilesBetween,
+  changedFilesBetweenTrees,
   checkPublishable,
   cleanupStrandedThreads,
   clearScopeClearedStandaloneSummary,
@@ -41,11 +42,14 @@ import {
   isBotLogin,
   isDegraded,
   isSemanticallyMatchingFinding,
+  listOpenLoupeFindingsDetailed,
   listResolvedLoupeFindings,
   minimalGitEnv,
   normalizeFindingBody,
   parseSummaryRow,
   postReview,
+  resolveGitFileModes,
+  resolvePullMergeBaseSha,
   type Conventions,
   type OpenLoupeFinding,
   type PostReviewPublishMeta,
@@ -161,7 +165,10 @@ import {
 import { buildBlastRadiusDiagram, type BlastRadiusDiagram } from "./diagram";
 import { verifyCommandEnv } from "./env";
 import {
+  diffFilesIncludedInBudget,
   diffLineRanges,
+  HEADLESS_DIFF_MAX_CHARS,
+  partitionFilesForDiffBudget,
   renderDiff,
   type DiffFile,
   type DiffLineRangeMap,
@@ -183,6 +190,21 @@ import {
   type RunReplayEvalOptions,
 } from "./eval";
 import { validateFindings } from "./validate";
+import { normalizeCommentScope } from "./threads";
+import {
+  MERGE_BASE_DELTA_CAP,
+  applyTypeCheckFailureToShadowEvaluation,
+  buildNextPersistedPatchState,
+  computeFileSkipFingerprint,
+  evaluatePatchIdSkip,
+  patchIdMatches,
+  resolvePatchIdSkipMode,
+  type IncrementalConfig,
+  type MergeBaseDeltaResult,
+  type OpenThreadsLookupResult,
+  type PatchIdSkipEvaluation,
+  type PersistedPatchState,
+} from "./patch-id";
 
 const RATE_LIMIT_RETRIES = 2;
 /** Base backoff, doubled each attempt. Overridable via LOUPE_RATE_LIMIT_BASE_MS. */
@@ -1116,6 +1138,25 @@ export type ReviewRunCache = {
    */
   readonly resolvedThreads?: Map<string, Promise<OpenLoupeFinding[]>>;
   /**
+   * Startup snapshot of open/unresolved Loupe threads per PR
+   * (`owner/repo#number`), including pagination truncation status, used by
+   * the patch-id skip guard so files with open threads (or truncated scans)
+   * are never skipped.
+   */
+  readonly openThreads?: Map<
+    string,
+    Promise<{
+      readonly findings: readonly OpenLoupeFinding[];
+      readonly truncated: boolean;
+    }>
+  >;
+  /**
+   * Resolved PR merge-base SHAs (`owner/repo:baseSha:headSha`), memoized
+   * across reviewers in one run so patch-id skip compares actual merge bases
+   * rather than base branch tips.
+   */
+  readonly mergeBaseShas?: Map<string, Promise<string | undefined>>;
+  /**
    * Shared per-(harness, model) concurrency limiters for sharded reviews so
    * concurrent reviewers do not stampede a single model provider.
    */
@@ -1153,6 +1194,8 @@ export function createReviewRunCache(): ReviewRunCache {
     diffFiles,
     pendingDiffCleanup,
     resolvedThreads: new Map(),
+    openThreads: new Map(),
+    mergeBaseShas: new Map(),
     shardLimiters: new Map(),
     // Removes only idle shared files: a sibling still holding a lease (for
     // example after an early Promise.all rejection) keeps its `pr.diff`, and
@@ -1282,6 +1325,7 @@ export * from "./graduation";
 export * from "./hotspots";
 export * from "./check-run";
 export * from "./shard";
+export * from "./patch-id";
 export * from "./prewarm";
 
 export { resolveEffectiveCacheRetention };
@@ -1350,6 +1394,12 @@ export type CommonReviewRequest = {
    * to disable, or pass an options object to override thresholds/concurrency.
    */
   readonly sharding?: ShardingConfig;
+  /**
+   * Incremental review controls (rebase-immune `git patch-id --stable` skip
+   * mode: `"off" | "shadow" | "on"`). Defaults to `"shadow"`, overridable via
+   * `LOUPE_PATCH_ID_SKIP`.
+   */
+  readonly incremental?: IncrementalConfig;
   /** Custom reviewer guidance replacing the default; contract is still appended. */
   readonly guidance?: string;
   /** Named reviewer profile; labels the review (e.g. "migrations"). */
@@ -1660,6 +1710,11 @@ export type ProducedReview = {
   readonly resolvedThreads?: readonly OpenLoupeFinding[];
   /** Findings suppressed by pre-verification dismissal filtering, retained for thread reconciliation. */
   readonly dismissedFindings?: readonly Finding[];
+  /**
+   * Compact per-file `git patch-id --stable` state persisted alongside the
+   * reviewer's summary marker on clean, non-degraded runs.
+   */
+  readonly patchState?: PersistedPatchState;
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: {
     readonly summary: string;
@@ -2152,6 +2207,7 @@ async function publishReviewDetailed(
       ...(opts?.forcePostFindings
         ? { forcePostFindings: opts.forcePostFindings }
         : {}),
+      ...(produced.patchState ? { patchState: produced.patchState } : {}),
       onPublishMeta: (meta) => {
         publishMeta = meta;
         opts?.onPublishMeta?.(meta);
@@ -2369,11 +2425,23 @@ function makeEmptyProduced(
     readonly resetBaseline?: boolean;
     readonly clearedThreadIds?: readonly string[];
     readonly sweptStranded?: boolean;
+    readonly incremental?: ReviewDiagnostics["incremental"];
+    readonly typeCheck?: ReviewDiagnostics["typeCheck"];
+    readonly patchIdSkipped?: number;
+    readonly patchIdShadowWouldSkip?: number;
   },
 ): ProducedReview {
   const emptyDiagnostics: ReviewDiagnostics = {
     ...CLEAN_DIAGNOSTICS,
     mode: (req.agentic ?? true) ? "agentic" : "headless",
+    ...(opts?.incremental ? { incremental: opts.incremental } : {}),
+    ...(opts?.typeCheck ? { typeCheck: opts.typeCheck } : {}),
+    ...(opts?.patchIdSkipped && opts.patchIdSkipped > 0
+      ? { patchIdSkipped: opts.patchIdSkipped }
+      : {}),
+    ...(opts?.patchIdShadowWouldSkip && opts.patchIdShadowWouldSkip > 0
+      ? { patchIdShadowWouldSkip: opts.patchIdShadowWouldSkip }
+      : {}),
   };
   return {
     reviewerName: req.reviewerName,
@@ -2415,14 +2483,23 @@ async function sweepStrandedThreadsIfFresh(
   headPaths: ReadonlySet<string>,
   opts: {
     readonly clearedReason?: StrandedClearedReason;
-    readonly label: "scope-cleared" | "no-delta stranded";
+    readonly label:
+      | "scope-cleared"
+      | "no-delta stranded"
+      | "patch-id-skipped stranded";
   },
 ): Promise<{
   readonly clearedThreadIds: readonly string[];
   readonly sweptCount: number;
 }> {
   const empty = { clearedThreadIds: [] as readonly string[], sweptCount: 0 };
-  if (req.dryRun || (req.priorComments ?? "resolve") === "keep") return empty;
+  if (
+    req.signal?.aborted ||
+    req.dryRun ||
+    (req.priorComments ?? "resolve") === "keep"
+  ) {
+    return empty;
+  }
   const { logger } = req;
   try {
     const publishable = await checkPublishable(
@@ -2430,6 +2507,7 @@ async function sweepStrandedThreadsIfFresh(
       req.ref,
       pull.headSha,
     );
+    if (req.signal?.aborted) return empty;
     if (!publishable.publishable) {
       logger.info(`Skipping ${opts.label} thread sweep; PR moved on`, {
         reviewer: req.reviewerName ?? "default",
@@ -2615,6 +2693,7 @@ export async function produceReview(
   let refreshPaths = new Set(scopedFiles.map((f) => f.path));
   let incremental: ReviewDiagnostics["incremental"] = "full";
   let priorSha: string | undefined;
+  let priorPatches: PersistedPatchState | undefined;
   if (!req.full) {
     const last = await getLastReviewed(
       octokit,
@@ -2640,6 +2719,7 @@ export async function produceReview(
       !pull.headSha.startsWith(last.sha) &&
       !last.sha.startsWith(pull.headSha)
     ) {
+      priorPatches = last.patches;
       try {
         const lastSha = last.sha;
         const deltaKey = `${lastSha}\0${pull.headSha}`;
@@ -2744,6 +2824,112 @@ export async function produceReview(
     refreshPaths,
     incremental,
     priorSha,
+    priorPatches,
+    resolveMergeBaseSha: async (): Promise<string | undefined> => {
+      if (!pull.baseSha) return undefined;
+      const cacheKey = `${req.ref.owner}/${req.ref.repo}:${pull.baseSha.toLowerCase()}:${pull.headSha.toLowerCase()}`;
+      return getOrCachePromise(req.runCache?.mergeBaseShas, cacheKey, () =>
+        resolvePullMergeBaseSha(octokit, req.ref, pull.baseSha, pull.headSha, {
+          ...(isCheckoutValidForHead(req, pull.headSha)
+            ? { workdir: req.workdir }
+            : {}),
+          token: req.gitToken,
+          logger,
+        }),
+      );
+    },
+    fetchMergeBaseDelta: async (
+      oldBaseSha: string,
+      newBaseSha: string,
+    ): Promise<MergeBaseDeltaResult> => {
+      if (oldBaseSha.toLowerCase() === newBaseSha.toLowerCase()) {
+        return { status: "same_base" };
+      }
+      try {
+        const deltaKey = `base:${oldBaseSha.toLowerCase()}\0${newBaseSha.toLowerCase()}`;
+        const changed = await getOrCachePromise(
+          req.runCache?.deltas,
+          deltaKey,
+          () =>
+            changedFilesBetweenTrees(octokit, req.ref, oldBaseSha, newBaseSha, {
+              ...(isCheckoutValidForHead(req, pull.headSha)
+                ? { workdir: req.workdir }
+                : {}),
+              token: req.gitToken,
+              logger,
+            }),
+        );
+        if (changed.size >= MERGE_BASE_DELTA_CAP) {
+          return { status: "truncated" };
+        }
+        return { status: "ok", files: changed };
+      } catch (err) {
+        logger.warn(
+          "Merge-base delta lookup failed for patch-id skip; failing open",
+          {
+            oldBaseSha: oldBaseSha.slice(0, 9),
+            newBaseSha: newBaseSha.slice(0, 9),
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        return { status: "failed" };
+      }
+    },
+    fetchOpenThreadPaths: async (): Promise<OpenThreadsLookupResult> => {
+      if (typeof octokit.graphql !== "function") {
+        return { status: "failed" };
+      }
+      try {
+        const ref = req.ref;
+        const normalizedScope = normalizeCommentScope(req.commentScope);
+        const { findings: openFindings, truncated } = await getOrCachePromise(
+          req.runCache?.openThreads,
+          `${ref.owner}/${ref.repo}#${ref.pull_number}#${normalizedScope ?? ""}`,
+          () =>
+            listOpenLoupeFindingsDetailed(
+              octokit,
+              ref,
+              pull.headSha,
+              undefined,
+              {
+                ...(normalizedScope ? { scope: normalizedScope } : {}),
+                matchScopeExactly: true,
+              },
+            ),
+        );
+        if (truncated) {
+          logger.warn(
+            "Open Loupe thread scan truncated at page cap; failing open for patch-id skip",
+            {
+              reviewer: req.reviewerName ?? "default",
+              collectedFindings: openFindings.length,
+            },
+          );
+          return { status: "failed" };
+        }
+        const reviewerKey = req.reviewerName ?? "default";
+        const paths = new Set<string>();
+        for (const finding of openFindings) {
+          if (finding.reviewer === reviewerKey) {
+            paths.add(finding.path);
+          }
+        }
+        return { status: "ok", paths };
+      } catch (err) {
+        logger.warn(
+          "Open Loupe thread lookup failed for patch-id skip; failing open",
+          {
+            reviewer: req.reviewerName ?? "default",
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        return { status: "failed" };
+      }
+    },
+    sweepOnAllSkipped: () =>
+      sweepStrandedThreadsIfFresh(req, pull, pull.headPaths, {
+        label: "patch-id-skipped stranded",
+      }),
     repoKey: `${req.ref.owner}/${req.ref.repo}`,
     cacheKeyPrefix: `loupe/${req.ref.owner}/${req.ref.repo}/${req.reviewerName ?? "default"}`,
     prefetchedResolved,
@@ -2872,6 +3058,17 @@ async function produceReviewCore(input: {
   readonly refreshPaths: ReadonlySet<string>;
   readonly incremental: ReviewDiagnostics["incremental"];
   readonly priorSha?: string;
+  readonly priorPatches?: PersistedPatchState;
+  readonly resolveMergeBaseSha?: () => Promise<string | undefined>;
+  readonly fetchMergeBaseDelta?: (
+    oldBaseSha: string,
+    newBaseSha: string,
+  ) => Promise<MergeBaseDeltaResult>;
+  readonly fetchOpenThreadPaths?: () => Promise<OpenThreadsLookupResult>;
+  readonly sweepOnAllSkipped?: () => Promise<{
+    readonly clearedThreadIds: readonly string[];
+    readonly sweptCount: number;
+  }>;
   readonly repoKey: string;
   readonly cacheKeyPrefix: string;
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
@@ -2893,6 +3090,7 @@ async function produceReviewCore(input: {
     refreshPaths,
     incremental,
     priorSha,
+    priorPatches,
     repoKey,
     cacheKeyPrefix,
     prefetchedResolved,
@@ -3389,6 +3587,259 @@ async function produceReviewCore(input: {
     }
     const repoChangedExports = callSiteData?.exports;
     const repoCallSites = callSiteData?.sites;
+
+    const patchIdSkipMode = resolvePatchIdSkipMode(req.incremental);
+    const guardChangedExports =
+      repoChangedExports ??
+      (patchIdSkipMode !== "off" && !pull.filesTruncated
+        ? changedExports(scopedFiles, req.runCache?.callSitesCache, {
+            workdir: hasCheckout ? req.workdir : undefined,
+          })
+        : undefined);
+    const verifyCommandExpected = Boolean(
+      req.verifyCommand &&
+      shouldRunVerifyCommand(rawScopedPaths, req.verifyCommandGlobs),
+    );
+    const isTypeCheckCleanForSkip = (tc: TypeCheckResult): boolean =>
+      !verifyCommandExpected ||
+      (tc.status === "ran" && tc.exit === 0 && !tc.hasDiagnostics);
+    const currentMergeBaseSha =
+      patchIdSkipMode !== "off" &&
+      !pull.filesTruncated &&
+      input.resolveMergeBaseSha
+        ? await input.resolveMergeBaseSha()
+        : undefined;
+    const headFileModes =
+      patchIdSkipMode !== "off" && !pull.filesTruncated && hasCheckout
+        ? resolveGitFileModes(
+            req.workdir,
+            pull.headSha,
+            scopedFiles.map((f) => f.path),
+            input.gitToken,
+          )
+        : new Map<string, string>();
+    const withFileMode = (file: DiffFile): DiffFile => {
+      const mode = file.mode ?? headFileModes.get(file.path);
+      return mode ? { ...file, mode } : file;
+    };
+    const scopedFilesWithModes =
+      patchIdSkipMode !== "off" ? scopedFiles.map(withFileMode) : scopedFiles;
+    const candidateFilesWithModes =
+      patchIdSkipMode !== "off" ? files.map(withFileMode) : files;
+    let mergeBaseDelta: MergeBaseDeltaResult | undefined;
+    let headDelta: MergeBaseDeltaResult | undefined;
+    let patchIdSkippedCount = 0;
+    let patchIdShadowWouldSkip = 0;
+    let pendingShadowEvaluation: PatchIdSkipEvaluation | undefined;
+    let earlyTypeCheck: TypeCheckResult | undefined;
+    let activeFiles: readonly DiffFile[] = files;
+    let activeFocus: ReadonlySet<string> = focus;
+    let activeRefreshPaths: ReadonlySet<string> = refreshPaths;
+    let activeDeltaDiff: string | undefined = deltaDiff;
+    let activePathInstructions: readonly string[] = pathInstructions;
+    let activeChangedPaths: readonly string[] = changedPaths;
+    let activeFocusPaths: readonly string[] | undefined = focusPaths;
+    let activeHotspotsText = hotspotsText;
+
+    if (
+      patchIdSkipMode !== "off" &&
+      incremental === "delta" &&
+      !pull.filesTruncated &&
+      priorPatches
+    ) {
+      const oldBaseSha = priorPatches.baseSha?.toLowerCase();
+      const currentBaseSha = currentMergeBaseSha?.toLowerCase();
+      const hasAnyScopedPatchMatch = scopedFilesWithModes.some(
+        (f) =>
+          Boolean(f.mode) &&
+          patchIdMatches(
+            priorPatches.filePatchIds[f.path],
+            computeFileSkipFingerprint(f),
+          ),
+      );
+      const hasAnyCandidatePatchMatch = candidateFilesWithModes.some(
+        (f) =>
+          Boolean(f.mode) &&
+          patchIdMatches(
+            priorPatches.filePatchIds[f.path],
+            computeFileSkipFingerprint(f),
+          ),
+      );
+
+      const mergeBasePromise: Promise<MergeBaseDeltaResult | undefined> =
+        !oldBaseSha || !currentBaseSha
+          ? Promise.resolve(undefined)
+          : oldBaseSha === currentBaseSha
+            ? Promise.resolve<MergeBaseDeltaResult>({ status: "same_base" })
+            : hasAnyScopedPatchMatch && input.fetchMergeBaseDelta
+              ? input.fetchMergeBaseDelta(oldBaseSha, currentBaseSha)
+              : Promise.resolve(undefined);
+
+      const headDeltaPromise: Promise<MergeBaseDeltaResult | undefined> =
+        !hasAnyScopedPatchMatch
+          ? Promise.resolve(undefined)
+          : !priorSha || !input.fetchMergeBaseDelta
+            ? Promise.resolve<MergeBaseDeltaResult>({ status: "failed" })
+            : input.fetchMergeBaseDelta(priorSha, pull.headSha);
+
+      const openThreadsPromise: Promise<OpenThreadsLookupResult> =
+        hasAnyCandidatePatchMatch && input.fetchOpenThreadPaths
+          ? input.fetchOpenThreadPaths()
+          : Promise.resolve<OpenThreadsLookupResult>({
+              status: "ok",
+              paths: new Set(),
+            });
+
+      const [resolvedMergeBaseDelta, resolvedHeadDelta, openThreadPaths] =
+        await Promise.all([
+          mergeBasePromise,
+          headDeltaPromise,
+          openThreadsPromise,
+        ]);
+      mergeBaseDelta = resolvedMergeBaseDelta;
+      headDelta = resolvedHeadDelta;
+
+      const effectiveMergeBaseDelta: MergeBaseDeltaResult =
+        mergeBaseDelta ??
+        (currentBaseSha && oldBaseSha === currentBaseSha
+          ? { status: "same_base" }
+          : { status: "failed" });
+      const evaluation = evaluatePatchIdSkip({
+        mode: patchIdSkipMode,
+        candidateFiles: candidateFilesWithModes,
+        priorPatches,
+        currentBaseSha: currentMergeBaseSha,
+        mergeBaseDelta: effectiveMergeBaseDelta,
+        headDelta: resolvedHeadDelta,
+        openThreadPaths,
+        workdir: hasCheckout ? req.workdir : undefined,
+        changedExports: guardChangedExports,
+        callSites: repoCallSites,
+        requireFileMode: true,
+        typeCheckFailed:
+          !overlapTypeCheck && !isTypeCheckCleanForSkip(primaryTypeCheck),
+      });
+
+      if (patchIdSkipMode === "shadow") {
+        if (verifyCommandExpected && overlapTypeCheck) {
+          // Keep primary review concurrent with verifyCommand and emit shadow
+          // telemetry once verification settles using the exact same clean
+          // predicate as `on` mode.
+          pendingShadowEvaluation = evaluation;
+        } else {
+          patchIdShadowWouldSkip = evaluation.wouldSkipFiles.length;
+          logger.info("Patch-id incremental skip shadow evaluation", {
+            reviewer: req.reviewerName ?? "default",
+            patchIdSkipShadow: evaluation,
+          });
+        }
+      } else if (evaluation.wouldSkipFiles.length > 0) {
+        // When verifyCommand is configured for this scope, always await its
+        // completion before skipping any file; timeouts, spawn errors, or
+        // diagnostics fail open and review all delta files.
+        let tcForSkip: TypeCheckResult | undefined;
+        let typeCheckBlocksSkip = false;
+        if (verifyCommandExpected) {
+          tcForSkip = overlapTypeCheck
+            ? await typeCheckPromise
+            : primaryTypeCheck;
+          if (req.signal?.aborted) {
+            throw new Error("Review aborted");
+          }
+          if (!isTypeCheckCleanForSkip(tcForSkip)) {
+            earlyTypeCheck = tcForSkip;
+            typeCheckBlocksSkip = true;
+            logger.warn(
+              "verifyCommand failed, timed out, or reported diagnostics on patch-id-matched push; failing open and reviewing all delta files",
+              {
+                reviewer: req.reviewerName ?? "default",
+                candidateFiles: files.length,
+                verifyStatus: tcForSkip.status,
+                ...(tcForSkip.exit !== undefined
+                  ? { verifyExit: tcForSkip.exit }
+                  : {}),
+              },
+            );
+          }
+        }
+
+        if (!typeCheckBlocksSkip) {
+          if (evaluation.keptFiles.length === 0) {
+            logger.info("Patch-id incremental skip skipped all delta files", {
+              reviewer: req.reviewerName ?? "default",
+              skippedCount: evaluation.wouldSkipFiles.length,
+              skippedFiles: evaluation.wouldSkipFiles,
+              baseMoved: evaluation.baseMoved,
+              ...(evaluation.mergeBaseDeltaCount !== undefined
+                ? { mergeBaseDeltaCount: evaluation.mergeBaseDeltaCount }
+                : {}),
+            });
+            if (req.signal?.aborted) {
+              throw new Error("Review aborted");
+            }
+            const swept =
+              !pull.filesTruncated && input.sweepOnAllSkipped
+                ? await input.sweepOnAllSkipped()
+                : {
+                    clearedThreadIds: [] as readonly string[],
+                    sweptCount: 0,
+                  };
+            if (req.signal?.aborted) {
+              throw new Error("Review aborted");
+            }
+            return makeEmptyProduced(
+              req,
+              pull,
+              "All in-scope changes matched prior reviewed patch-ids; skipped reassessment.",
+              {
+                incremental: "delta",
+                ...(tcForSkip?.status === "ran"
+                  ? { typeCheck: "ran" as const }
+                  : {}),
+                patchIdSkipped: evaluation.wouldSkipFiles.length,
+                clearedThreadIds: swept.clearedThreadIds,
+                sweptStranded: swept.sweptCount > 0,
+              },
+            );
+          }
+          const skippedSet = new Set(evaluation.wouldSkipFiles);
+          patchIdSkippedCount = skippedSet.size;
+          activeFiles = files.filter((f) => !skippedSet.has(f.path));
+          activeFocus = new Set(activeFiles.map((f) => f.path));
+          activeRefreshPaths = new Set(
+            [...refreshPaths].filter((p) => !skippedSet.has(p)),
+          );
+          activeDeltaDiff = deltaDiff
+            ? filterDiffSectionsForPaths(deltaDiff, activeFocus)
+            : undefined;
+          activeChangedPaths = activeFiles.map((f) => f.path);
+          activeFocusPaths =
+            activeFiles.length < scopedFiles.length || incremental === "delta"
+              ? [...activeFocus]
+              : undefined;
+          activePathInstructions = (req.pathInstructions ?? [])
+            .filter((pi) => {
+              const match = picomatch(pi.glob, { dot: true });
+              return activeFiles.some((f) => match(f.path));
+            })
+            .map((pi) => `(${pi.glob}) ${pi.instruction}`);
+          if (rawHotspots.length > 0) {
+            activeHotspotsText = formatHotspotsForPrompt(
+              rawHotspots.filter((h) => activeFocus.has(h.path)),
+            );
+          }
+          logger.info("Patch-id incremental skip applied", {
+            reviewer: req.reviewerName ?? "default",
+            skippedCount: evaluation.wouldSkipFiles.length,
+            skippedFiles: evaluation.wouldSkipFiles,
+            keptCount: evaluation.keptFiles.length,
+            keptFiles: evaluation.keptFiles,
+            guardReasons: evaluation.guardReasons,
+          });
+        }
+      }
+    }
+
     const formalSpecs =
       formalSpecHits.length > 0
         ? renderFormalSpecs(formalSpecHits, prefix)
@@ -3402,6 +3853,9 @@ async function produceReviewCore(input: {
       ? selectPriorDiscussions(prefetchedResolved, new Set(scopedPaths))
       : { text: "", included: new Set<OpenLoupeFinding>() };
     const priorDiscussions = priorDiscussionsSelection.text;
+    const activeContextPaths = isSharedPrefix
+      ? sharedContextPaths
+      : activeChangedPaths;
     const precedentsMarkdown =
       req.precedentsText !== undefined
         ? req.precedentsText
@@ -3409,7 +3863,7 @@ async function produceReviewCore(input: {
           ? readPrecedentsFile(req.workdir, req.precedentsFile)
           : "";
     const precedents = precedentsMarkdown
-      ? selectPrecedents(precedentsMarkdown, sharedContextPaths)
+      ? selectPrecedents(precedentsMarkdown, activeContextPaths)
       : "";
     const incidentMemoryMarkdown =
       req.incidentMemoryText !== undefined
@@ -3418,7 +3872,7 @@ async function produceReviewCore(input: {
           ? readPrecedentsFile(req.workdir, req.incidentMemoryFile)
           : "";
     const incidentMemory = incidentMemoryMarkdown
-      ? selectPrecedents(incidentMemoryMarkdown, sharedContextPaths)
+      ? selectPrecedents(incidentMemoryMarkdown, activeContextPaths)
       : "";
     const computeCallSitesSupplement = (
       targetCwdPaths: ReadonlySet<string>,
@@ -3472,32 +3926,36 @@ async function produceReviewCore(input: {
       }
     }
     const focusPrecedentsSupplement =
-      isSharedPrefix && deltaSubset && precedentsMarkdown && focusPaths?.length
+      isSharedPrefix &&
+      deltaSubset &&
+      precedentsMarkdown &&
+      activeFocusPaths?.length
         ? selectPrecedentsSupplement(
             precedentsMarkdown,
             sharedContextPaths,
-            focusPaths,
+            activeFocusPaths,
           )
         : "";
     const focusIncidentMemorySupplement =
       isSharedPrefix &&
       deltaSubset &&
       incidentMemoryMarkdown &&
-      focusPaths?.length
+      activeFocusPaths?.length
         ? selectPrecedentsSupplement(
             incidentMemoryMarkdown,
             sharedContextPaths,
-            focusPaths,
+            activeFocusPaths,
           )
         : "";
     const commonPrompt = {
       title: pull.title,
       description: pull.description,
-      pathInstructions,
+      pathInstructions: activePathInstructions,
       timezone: req.timezone,
       precedents: precedents || undefined,
       precedentsSupplement: focusPrecedentsSupplement || undefined,
-      hotspots: hotspotsText || undefined,
+      hotspots:
+        (isSharedPrefix ? hotspotsText : activeHotspotsText) || undefined,
       incidentMemory: incidentMemory || undefined,
       incidentMemorySupplement: focusIncidentMemorySupplement || undefined,
       priorDiscussions: priorDiscussions || undefined,
@@ -3510,10 +3968,17 @@ async function produceReviewCore(input: {
           }
         : {}),
     };
-    const headlessUserPromptParts = buildUserPromptParts({
-      ...commonPrompt,
-      files,
-    });
+    const buildHeadlessUserPromptParts = (
+      legReasoning?: ReasoningEffort,
+      overrideFiles?: readonly DiffFile[],
+    ): UserPromptParts =>
+      buildUserPromptParts({
+        ...commonPrompt,
+        ...(isSharedPrefix ? { reviewerReasoning: legReasoning } : {}),
+        files: overrideFiles ?? activeFiles,
+        typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+      });
+    const headlessUserPromptParts = buildHeadlessUserPromptParts(req.reasoning);
     const agenticUserPromptParts = diffPath
       ? buildUserPromptParts({
           ...commonPrompt,
@@ -3526,11 +3991,11 @@ async function produceReviewCore(input: {
           callSitesSupplement: deltaCallSitesSupplement || undefined,
           formalSpecs,
           everystateReport,
-          typeCheckReport: primaryTypeCheck.report,
-          focusPaths,
+          typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+          focusPaths: activeFocusPaths,
           priorSha,
           headSha: pull.headSha,
-          deltaDiff,
+          deltaDiff: activeDeltaDiff,
         })
       : headlessUserPromptParts;
     const agenticUserPrompt = agenticUserPromptParts.prompt;
@@ -3538,7 +4003,7 @@ async function produceReviewCore(input: {
     const enclosingSymbol = hasCheckout
       ? createEnclosingSymbolResolver(
           req.workdir,
-          files,
+          activeFiles,
           req.runCache?.callSitesCache,
         )
       : undefined;
@@ -3546,13 +4011,20 @@ async function produceReviewCore(input: {
     const resolvedSharding = resolveShardingConfig(req.sharding);
     const shardDecision =
       agentic && hasCheckout && diffPath
-        ? shouldShardReview(files, resolvedSharding)
-        : { shouldShard: false, totalDiffChars: 0 };
+        ? shouldShardReview(activeFiles, resolvedSharding, {
+            deltaDiff: activeDeltaDiff,
+          })
+        : {
+            shouldShard: false,
+            totalDiffChars: 0,
+            measuredSource: "full" as const,
+          };
     const reviewShards: readonly ReviewShard[] = shardDecision.shouldShard
-      ? partitionFilesIntoShards(files, {
+      ? partitionFilesIntoShards(activeFiles, {
           config: resolvedSharding,
           changedExports: repoChangedExports,
           callSites: repoCallSites,
+          deltaDiff: activeDeltaDiff,
         })
       : [];
     const isSharded = reviewShards.length > 1;
@@ -3560,8 +4032,9 @@ async function produceReviewCore(input: {
       logger.info("Sharding large review", {
         reviewer: req.reviewerName ?? "default",
         shards: reviewShards.length,
-        focusFiles: files.length,
+        focusFiles: activeFiles.length,
         totalDiffChars: shardDecision.totalDiffChars,
+        measuredSource: shardDecision.measuredSource,
       });
     }
     const unshardedDiffInlined =
@@ -3572,19 +4045,19 @@ async function produceReviewCore(input: {
             diffPath,
             inlineDiffMaxChars: req.inlineDiffMaxChars,
           }).inlined ||
-          (Boolean(focusPaths?.length) &&
+          (Boolean(activeFocusPaths?.length) &&
             willInlineAgenticDiff({
               files: scopedFiles,
               diffPath,
-              focusPaths,
-              deltaDiff,
+              focusPaths: activeFocusPaths,
+              deltaDiff: activeDeltaDiff,
               inlineDiffMaxChars: req.inlineDiffMaxChars,
             }).inlined)
         : willInlineAgenticDiff({
             files: scopedFiles,
             diffPath,
-            focusPaths,
-            deltaDiff,
+            focusPaths: activeFocusPaths,
+            deltaDiff: activeDeltaDiff,
             inlineDiffMaxChars: req.inlineDiffMaxChars,
           }).inlined);
 
@@ -3593,6 +4066,7 @@ async function produceReviewCore(input: {
       readonly diffInlined: boolean;
       readonly getHeadlessPromptParts: (
         legReasoning?: ReasoningEffort,
+        overrideFiles?: readonly DiffFile[],
       ) => UserPromptParts;
       readonly getAgenticPromptParts: (
         legHasShell: boolean,
@@ -3673,8 +4147,8 @@ async function produceReviewCore(input: {
             shardPathSet,
             repoChangedExports,
           );
-          const shardDeltaDiff = deltaDiff
-            ? filterDiffSectionsForPaths(deltaDiff, shardPathSet)
+          const shardDeltaDiff = activeDeltaDiff
+            ? filterDiffSectionsForPaths(activeDeltaDiff, shardPathSet)
             : undefined;
           const makeShardCommonPrompt = (legReasoning?: ReasoningEffort) => ({
             title: pull.title,
@@ -3702,16 +4176,25 @@ async function produceReviewCore(input: {
           const cachedHeadlessParts = new Map<string, UserPromptParts>();
           const getHeadlessPromptParts = (
             legReasoning?: ReasoningEffort,
+            overrideFiles?: readonly DiffFile[],
           ): UserPromptParts => {
             const effectiveReasoning = isSharedPrefix
               ? legReasoning
               : undefined;
+            if (overrideFiles) {
+              return buildUserPromptParts({
+                ...makeShardCommonPrompt(effectiveReasoning),
+                files: overrideFiles,
+                typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+              });
+            }
             const cacheKeyForParts = effectiveReasoning ?? "";
             let parts = cachedHeadlessParts.get(cacheKeyForParts);
             if (!parts) {
               parts = buildUserPromptParts({
                 ...makeShardCommonPrompt(effectiveReasoning),
                 files: shard.files,
+                typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
               });
               cachedHeadlessParts.set(cacheKeyForParts, parts);
             }
@@ -3743,7 +4226,7 @@ async function produceReviewCore(input: {
               callSitesSupplement: shardCallSitesSupplement || undefined,
               formalSpecs,
               everystateReport,
-              typeCheckReport: primaryTypeCheck.report,
+              typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
               focusPaths: shard.paths,
               priorSha,
               headSha: pull.headSha,
@@ -3837,7 +4320,7 @@ async function produceReviewCore(input: {
         ? { ...commonPrompt, reviewerReasoning: leg.reasoning }
         : commonPrompt;
       const legHeadlessParts = isSharedPrefix
-        ? buildUserPromptParts({ ...legCommonPrompt, files })
+        ? buildHeadlessUserPromptParts(leg.reasoning)
         : headlessUserPromptParts;
       const legAgenticParts = diffPath
         ? legHasShell === hasShell &&
@@ -3854,11 +4337,11 @@ async function produceReviewCore(input: {
               callSitesSupplement: deltaCallSitesSupplement || undefined,
               formalSpecs,
               everystateReport,
-              typeCheckReport: primaryTypeCheck.report,
-              focusPaths,
+              typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+              focusPaths: activeFocusPaths,
               priorSha,
               headSha: pull.headSha,
-              deltaDiff,
+              deltaDiff: activeDeltaDiff,
             })
         : legHeadlessParts;
       return {
@@ -3922,6 +4405,18 @@ async function produceReviewCore(input: {
     // the fallback's own failure propagates. `tag` labels the provenance of the
     // pass on trace events ("primary" for the single/majority model, "ensemble"
     // for an ensemble leg); the model id is appended when known.
+    const localShardLimiters = new Map<string, ConcurrencyLimiter>();
+    const getShardLimiter = (leg: ResolvedLeg): ConcurrencyLimiter => {
+      const store = req.runCache?.shardLimiters ?? localShardLimiters;
+      const key = `${leg.harness.name}:${normalizeModelId(leg.model ?? req.model ?? "default")}`;
+      let limiter = store.get(key);
+      if (!limiter) {
+        limiter = createConcurrencyLimiter(resolvedSharding.concurrency);
+        store.set(key, limiter);
+      }
+      return limiter;
+    };
+
     type ProduceOneResult = {
       inline: Finding[];
       review: ReviewOutput;
@@ -3930,6 +4425,8 @@ async function produceReviewCore(input: {
       ranFallback: boolean;
       wrapUpHit: boolean;
       diffInlined: boolean;
+      fallbackCoveredPaths?: ReadonlySet<string>;
+      fallbackPatchCoveredPaths?: ReadonlySet<string>;
     };
 
     const produceOne = async (
@@ -3942,14 +4439,22 @@ async function produceReviewCore(input: {
         readonly sharedUserPrefixLengthOverride?: number;
         readonly getHeadlessUserPromptParts?: (
           reasoning?: ReasoningEffort,
+          overrideFiles?: readonly DiffFile[],
         ) => UserPromptParts;
         readonly maxTurnsOverride?: number;
         readonly cacheKeySuffix?: string;
         readonly phaseSuffix?: string;
         readonly diffInlined?: boolean;
         readonly disableFallback?: boolean;
+        readonly focusFilesOverride?: readonly DiffFile[];
+        readonly fallbackFilesOverride?: readonly DiffFile[];
       },
     ): Promise<ProduceOneResult> => {
+      const passFiles = runOpts?.focusFilesOverride ?? activeFiles;
+      const fallbackFiles = runOpts?.fallbackFilesOverride ?? passFiles;
+      const passFocus = runOpts?.focusFilesOverride
+        ? new Set(runOpts.focusFilesOverride.map((f) => f.path))
+        : activeFocus;
       const { model } = leg;
       const legPrompts = promptsForLeg(leg);
       const legCacheKey = resolveLegCacheKey(leg, tag, runOpts?.cacheKeySuffix);
@@ -3966,7 +4471,7 @@ async function produceReviewCore(input: {
         model: model ?? "(harness default)",
         agentic,
         tag: `${tag}${phaseSuffix}`,
-        filesInScope: files.length,
+        filesInScope: passFiles.length,
         cwd: harnessCwd,
       });
       const ownsTransientRetries = harnessHandlesTransientRetries(leg.harness);
@@ -4046,6 +4551,8 @@ async function produceReviewCore(input: {
       let primaryWrapUpHit = false;
       let resolvedPrimaryModel: string | undefined;
       let resolvedFallbackModel: string | undefined;
+      let fallbackCoveredPaths: ReadonlySet<string> | undefined;
+      let fallbackPatchCoveredPaths: ReadonlySet<string> | undefined;
       let rawPrimary: string | undefined;
       let primaryFailed = false;
       let primaryErr: unknown;
@@ -4236,35 +4743,186 @@ async function produceReviewCore(input: {
                   hasCheckout && legPrompts.hasShell && hasEverystate(),
                 agentic: false,
               });
-        const fallbackUserParts = runOpts?.getHeadlessUserPromptParts
-          ? runOpts.getHeadlessUserPromptParts(fallbackReasoning)
-          : isSharedPrefix && fallbackReasoning !== leg.reasoning
-            ? buildUserPromptParts({
-                ...commonPrompt,
-                reviewerReasoning: fallbackReasoning,
-                files,
-              })
-            : legPrompts.headlessUserParts;
-        const fallbackUserPrompt = fallbackUserParts.prompt;
-        const fallbackSharedPrefixLength = fallbackUserParts.sharedPrefixLength;
-        const fallbackRaw = await invokeRaw({
-          systemPrompt: fallbackSystemPrompt,
-          userPrompt: fallbackUserPrompt,
-          sharedUserPrefixLength: fallbackSharedPrefixLength,
-          sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
-          agentic: false,
-          maxTurns: leg.maxTurns,
-          reasoning: fallbackReasoning,
-          cacheKey: legCacheKey,
-          phase: model
-            ? `fallback${phaseSuffix}:${model}`
-            : `fallback${phaseSuffix}`,
-          onResolvedModel: (resolved) => {
-            const clean = resolved.trim();
-            if (clean) resolvedFallbackModel = clean;
-          },
-        });
-        parsed = parseReviewOutput(fallbackRaw);
+        const fallbackBatches =
+          fallbackFiles.length > 1
+            ? partitionFilesForDiffBudget(
+                fallbackFiles,
+                HEADLESS_DIFF_MAX_CHARS,
+              )
+            : [];
+        if (fallbackBatches.length > 1) {
+          const runFallbackBatch = async (
+            batch: readonly DiffFile[],
+            idx: number,
+          ) => {
+            const batchParts = runOpts?.getHeadlessUserPromptParts
+              ? runOpts.getHeadlessUserPromptParts(fallbackReasoning, batch)
+              : buildHeadlessUserPromptParts(fallbackReasoning, batch);
+            const batchRaw = await invokeRaw({
+              systemPrompt: fallbackSystemPrompt,
+              userPrompt: batchParts.prompt,
+              sharedUserPrefixLength: batchParts.sharedPrefixLength,
+              sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
+              agentic: false,
+              maxTurns: leg.maxTurns,
+              reasoning: fallbackReasoning,
+              cacheKey: resolveLegCacheKey(
+                leg,
+                tag,
+                `${runOpts?.cacheKeySuffix ?? ""}/fb:${idx + 1}`,
+              ),
+              phase: model
+                ? `fallback${phaseSuffix}/b${idx + 1}:${model}`
+                : `fallback${phaseSuffix}/b${idx + 1}`,
+              onResolvedModel: (resolved) => {
+                const clean = resolved.trim();
+                if (clean) resolvedFallbackModel = clean;
+              },
+            });
+            return { batch, parsed: parseReviewOutput(batchRaw) };
+          };
+
+          // Sharded runs already hold a shard limiter slot; run batches
+          // sequentially inside that slot to avoid deadlock. Unsharded runs
+          // fan out under the shard limiter and settle all batches before
+          // returning or throwing so no sibling call outlives the fallback.
+          type BatchOutcome = PromiseSettledResult<{
+            readonly batch: readonly DiffFile[];
+            readonly parsed: ReturnType<typeof parseReviewOutput>;
+          }>;
+          let batchOutcomes: BatchOutcome[];
+          if (runOpts?.getHeadlessUserPromptParts) {
+            batchOutcomes = [];
+            for (let idx = 0; idx < fallbackBatches.length; idx += 1) {
+              const batch = fallbackBatches[idx];
+              if (!batch) continue;
+              try {
+                const value = await runFallbackBatch(batch, idx);
+                batchOutcomes.push({ status: "fulfilled", value });
+              } catch (reason) {
+                batchOutcomes.push({ status: "rejected", reason });
+              }
+            }
+          } else {
+            const fallbackLimiter = getShardLimiter(leg);
+            batchOutcomes = await Promise.allSettled(
+              fallbackBatches.map((batch, idx) =>
+                fallbackLimiter(() => runFallbackBatch(batch, idx)),
+              ),
+            );
+          }
+
+          const survivingBatches: {
+            readonly batch: readonly DiffFile[];
+            readonly parsed: ReturnType<typeof parseReviewOutput>;
+          }[] = [];
+          const failedBatchErrors: unknown[] = [];
+          for (let idx = 0; idx < batchOutcomes.length; idx += 1) {
+            const outcome = batchOutcomes[idx];
+            if (!outcome) continue;
+            if (outcome.status === "fulfilled") {
+              survivingBatches.push(outcome.value);
+            } else {
+              failedBatchErrors.push(outcome.reason);
+              logger.warn("Headless fallback batch failed", {
+                batch: idx + 1,
+                totalBatches: fallbackBatches.length,
+                model: model ?? "(harness default)",
+                error:
+                  outcome.reason instanceof Error
+                    ? outcome.reason.message
+                    : String(outcome.reason),
+              });
+            }
+          }
+
+          if (survivingBatches.length === 0) {
+            const firstErr = failedBatchErrors[0];
+            throw firstErr instanceof Error
+              ? firstErr
+              : new Error(
+                  `all ${fallbackBatches.length} headless fallback batches failed: ${String(firstErr)}`,
+                );
+          }
+
+          const batchParsed = survivingBatches.map((b) => b.parsed);
+          const mergedHighlights = mergeHighlights(
+            batchParsed.map((b) => b.review.highlights),
+          );
+          const mergedChecked = mergeHighlights(
+            batchParsed.map((b) => b.review.checked ?? []),
+          );
+          const mergedConcerns = mergeEnsembleConcerns(
+            batchParsed.map((b) => b.review.concerns),
+          );
+          const mergedSummary = batchParsed
+            .map((b) => b.review.summary.trim())
+            .filter(Boolean)
+            .join("\n\n");
+          parsed = {
+            review: {
+              summary:
+                mergedSummary || "Reviewed across headless fallback batches.",
+              findings: batchParsed.flatMap((b) => b.review.findings),
+              concerns: mergedConcerns,
+              highlights: mergedHighlights,
+              ...(mergedChecked.length > 0 ? { checked: mergedChecked } : {}),
+            },
+            malformedFindings: batchParsed.reduce(
+              (sum, b) => sum + b.malformedFindings,
+              0,
+            ),
+            malformedConcerns: batchParsed.reduce(
+              (sum, b) => sum + b.malformedConcerns,
+              0,
+            ),
+            salvagedFindings: batchParsed.flatMap((b) => b.salvagedFindings),
+          };
+          const covered = new Set<string>();
+          for (const { batch } of survivingBatches) {
+            for (const p of diffFilesIncludedInBudget(
+              batch,
+              HEADLESS_DIFF_MAX_CHARS,
+            )) {
+              covered.add(p);
+            }
+          }
+          fallbackCoveredPaths = covered;
+          fallbackPatchCoveredPaths = covered;
+        } else {
+          const fallbackUserParts = runOpts?.getHeadlessUserPromptParts
+            ? runOpts.getHeadlessUserPromptParts(fallbackReasoning)
+            : isSharedPrefix && fallbackReasoning !== leg.reasoning
+              ? buildHeadlessUserPromptParts(fallbackReasoning)
+              : legPrompts.headlessUserParts;
+          const fallbackUserPrompt = fallbackUserParts.prompt;
+          const fallbackSharedPrefixLength =
+            fallbackUserParts.sharedPrefixLength;
+          const fallbackRaw = await invokeRaw({
+            systemPrompt: fallbackSystemPrompt,
+            userPrompt: fallbackUserPrompt,
+            sharedUserPrefixLength: fallbackSharedPrefixLength,
+            sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
+            agentic: false,
+            maxTurns: leg.maxTurns,
+            reasoning: fallbackReasoning,
+            cacheKey: legCacheKey,
+            phase: model
+              ? `fallback${phaseSuffix}:${model}`
+              : `fallback${phaseSuffix}`,
+            onResolvedModel: (resolved) => {
+              const clean = resolved.trim();
+              if (clean) resolvedFallbackModel = clean;
+            },
+          });
+          parsed = parseReviewOutput(fallbackRaw);
+          const shown = diffFilesIncludedInBudget(
+            fallbackFiles,
+            HEADLESS_DIFF_MAX_CHARS,
+          );
+          fallbackCoveredPaths = shown;
+          fallbackPatchCoveredPaths = shown;
+        }
         ranAgentic = false;
         ranFallback = true;
       }
@@ -4275,14 +4933,18 @@ async function produceReviewCore(input: {
       counts.malformedConcerns += parsed.malformedConcerns;
       // Incremental runs reassess only the focus files; a finding anchored on a
       // context file would duplicate a prior comment we deliberately kept.
-      const inScope = parsed.review.findings.filter((f) => focus.has(f.path));
+      const inScope = parsed.review.findings.filter((f) =>
+        passFocus.has(f.path),
+      );
       counts.outOfScope += parsed.review.findings.length - inScope.length;
       // Salvaged findings have no anchor to validate, so they go straight to the
       // off-diff notes under the same scope rule as everything else.
-      const salvaged = parsed.salvagedFindings.filter((f) => focus.has(f.path));
+      const salvaged = parsed.salvagedFindings.filter((f) =>
+        passFocus.has(f.path),
+      );
       counts.salvagedFindings += salvaged.length;
       counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
-      const validated = validateFindings(inScope, files, {
+      const validated = validateFindings(inScope, passFiles, {
         workdir: hasCheckout ? req.workdir : undefined,
         logger,
       });
@@ -4327,19 +4989,9 @@ async function produceReviewCore(input: {
         ranFallback,
         wrapUpHit: ranAgentic && primaryWrapUpHit,
         diffInlined: Boolean(runOpts?.diffInlined),
+        ...(fallbackCoveredPaths ? { fallbackCoveredPaths } : {}),
+        ...(fallbackPatchCoveredPaths ? { fallbackPatchCoveredPaths } : {}),
       };
-    };
-
-    const localShardLimiters = new Map<string, ConcurrencyLimiter>();
-    const getShardLimiter = (leg: ResolvedLeg): ConcurrencyLimiter => {
-      const store = req.runCache?.shardLimiters ?? localShardLimiters;
-      const key = `${leg.harness.name}:${normalizeModelId(leg.model ?? req.model ?? "default")}`;
-      let limiter = store.get(key);
-      if (!limiter) {
-        limiter = createConcurrencyLimiter(resolvedSharding.concurrency);
-        store.set(key, limiter);
-      }
-      return limiter;
     };
 
     const produceLeg = async (
@@ -4353,11 +5005,13 @@ async function produceReviewCore(input: {
       ranFallback: boolean;
       truncated: boolean;
       coveredPaths: ReadonlySet<string>;
+      patchCoveredPaths: ReadonlySet<string>;
     }> => {
       if (!isSharded) {
         const res = await produceOne(leg, tag, {
           diffInlined: unshardedDiffInlined,
         });
+        const usedHeadless = !agentic || !diffPath || res.ranFallback;
         return {
           inline: res.inline,
           review: res.review,
@@ -4365,7 +5019,11 @@ async function produceReviewCore(input: {
           resolvedModel: res.resolvedModel,
           ranFallback: res.ranFallback,
           truncated: res.wrapUpHit && !res.diffInlined,
-          coveredPaths: new Set(focus),
+          coveredPaths: res.fallbackCoveredPaths ?? new Set(activeFocus),
+          patchCoveredPaths: usedHeadless
+            ? (res.fallbackPatchCoveredPaths ??
+              diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS))
+            : new Set(activeFocus),
         };
       }
       const limiter = getShardLimiter(leg);
@@ -4381,6 +5039,7 @@ async function produceReviewCore(input: {
             sharedUserPrefixLengthOverride:
               shardAgenticParts.sharedPrefixLength,
             getHeadlessUserPromptParts: plan.getHeadlessPromptParts,
+            fallbackFilesOverride: plan.shard.files,
             cacheKeySuffix: `/shard:${plan.shard.id}`,
             phaseSuffix: `/s${plan.shard.index}`,
             diffInlined: plan.diffInlined,
@@ -4445,8 +5104,19 @@ async function produceReviewCore(input: {
       }
 
       const coveredPaths = new Set<string>();
+      const patchCoveredPaths = new Set<string>();
       for (const s of surviving) {
-        for (const p of s.plan.shard.paths) coveredPaths.add(p);
+        const shardCovered = s.res.fallbackCoveredPaths ?? s.plan.shard.paths;
+        for (const p of shardCovered) coveredPaths.add(p);
+        const shardUsedHeadless = !agentic || !diffPath || s.res.ranFallback;
+        const shownPaths = shardUsedHeadless
+          ? (s.res.fallbackPatchCoveredPaths ??
+            diffFilesIncludedInBudget(
+              s.plan.shard.files,
+              HEADLESS_DIFF_MAX_CHARS,
+            ))
+          : s.plan.shard.paths;
+        for (const p of shownPaths) patchCoveredPaths.add(p);
       }
       const dedupedInline = dedupeSingleVoterFindings(
         surviving.flatMap((s) => s.res.inline),
@@ -4491,6 +5161,7 @@ async function produceReviewCore(input: {
         ranFallback: surviving.some((s) => s.res.ranFallback),
         truncated: surviving.some((s) => s.res.wrapUpHit && !s.res.diffInlined),
         coveredPaths,
+        patchCoveredPaths,
       };
     };
 
@@ -4553,6 +5224,7 @@ async function produceReviewCore(input: {
     let fallbackLegs: string[] = [];
     let truncatedLegs: string[] = [];
     const coveredByAnyLeg = new Set<string>();
+    const patchCoveredByAnyLeg = new Set<string>();
     type SurvivingLeg = ResolvedLeg & {
       readonly model: string;
       readonly effectiveModel: string;
@@ -4707,6 +5379,9 @@ async function produceReviewCore(input: {
           };
           survivingLegByConfig.set(leg, surviving);
           for (const p of result.value.coveredPaths) coveredByAnyLeg.add(p);
+          for (const p of result.value.patchCoveredPaths) {
+            patchCoveredByAnyLeg.add(p);
+          }
           runs.push({
             legIndex: i,
             leg: surviving,
@@ -4809,6 +5484,7 @@ async function produceReviewCore(input: {
     } else {
       const one = await produceLeg(singleLeg);
       for (const p of one.coveredPaths) coveredByAnyLeg.add(p);
+      for (const p of one.patchCoveredPaths) patchCoveredByAnyLeg.add(p);
       singleResolvedModel = one.resolvedModel ?? req.model;
       if (one.truncated) {
         truncatedLegs = [singleResolvedModel ?? req.harness.name];
@@ -4823,12 +5499,14 @@ async function produceReviewCore(input: {
       inline = one.inline;
     }
 
-    const uncoveredPaths = [...focus].filter((p) => !coveredByAnyLeg.has(p));
+    const uncoveredPaths = [...activeFocus].filter(
+      (p) => !coveredByAnyLeg.has(p),
+    );
     const uncoveredSet = new Set(uncoveredPaths);
     const effectiveRefreshPaths =
       uncoveredSet.size > 0
-        ? new Set([...refreshPaths].filter((p) => !uncoveredSet.has(p)))
-        : refreshPaths;
+        ? new Set([...activeRefreshPaths].filter((p) => !uncoveredSet.has(p)))
+        : activeRefreshPaths;
     if (uncoveredPaths.length > 0) {
       logger.warn(
         "Some focus files were not covered by any surviving shard; marking review degraded and preserving prior threads on uncovered files",
@@ -4844,14 +5522,31 @@ async function produceReviewCore(input: {
     // verifier receives the full compiler ground truth. When real compiler
     // diagnostics were reported while primary reviewers ran in parallel, run a
     // focused single-leg diagnostic follow-up so zero type errors are missed.
-    const typeCheck: TypeCheckResult = overlapTypeCheck
-      ? await typeCheckPromise
-      : primaryTypeCheck;
+    const typeCheck: TypeCheckResult = earlyTypeCheck
+      ? earlyTypeCheck
+      : overlapTypeCheck
+        ? await typeCheckPromise
+        : primaryTypeCheck;
     if (req.signal?.aborted) {
       throw new Error("Review aborted");
     }
 
+    if (pendingShadowEvaluation) {
+      const finalShadowEvaluation = isTypeCheckCleanForSkip(typeCheck)
+        ? pendingShadowEvaluation
+        : applyTypeCheckFailureToShadowEvaluation(
+            pendingShadowEvaluation,
+            files.map((f) => f.path),
+          );
+      patchIdShadowWouldSkip = finalShadowEvaluation.wouldSkipFiles.length;
+      logger.info("Patch-id incremental skip shadow evaluation", {
+        reviewer: req.reviewerName ?? "default",
+        patchIdSkipShadow: finalShadowEvaluation,
+      });
+    }
+
     if (
+      !earlyTypeCheck &&
       overlapTypeCheck &&
       typeCheck.status === "ran" &&
       typeCheck.hasDiagnostics &&
@@ -4866,6 +5561,8 @@ async function produceReviewCore(input: {
         cacheRetention: req.cacheRetention,
       };
       const anchorHasShell = anchorLeg.harness.capabilities?.shell !== false;
+      const followUpFocusPaths =
+        patchIdSkippedCount > 0 ? [...focus] : activeFocusPaths;
       const followUpPrompt = buildTypeCheckFollowUpPrompt({
         title: pull.title,
         description: pull.description,
@@ -4878,7 +5575,7 @@ async function produceReviewCore(input: {
         shell: anchorHasShell,
         cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
         timezone: req.timezone,
-        focusPaths,
+        focusPaths: followUpFocusPaths,
         callSites,
       });
       // In shared-prefix mode the primary system prompt delegates authority to
@@ -4911,6 +5608,7 @@ async function produceReviewCore(input: {
           maxTurnsOverride: Math.min(anchorLeg.maxTurns ?? 20, 8),
           cacheKeySuffix: "/typecheck",
           disableFallback: true,
+          ...(patchIdSkippedCount > 0 ? { focusFilesOverride: files } : {}),
         });
         let addedInline = 0;
         for (const candidate of tc.inline) {
@@ -6267,6 +6965,10 @@ async function produceReviewCore(input: {
       degradedLegs: combinedDegradedLegs,
       ...(fallbackLegs.length > 0 ? { fallbackLegs } : {}),
       ...(isSharded ? { shardCount: reviewShards.length } : {}),
+      ...(patchIdSkippedCount > 0
+        ? { patchIdSkipped: patchIdSkippedCount }
+        : {}),
+      ...(patchIdShadowWouldSkip > 0 ? { patchIdShadowWouldSkip } : {}),
       ...(uncoveredPaths.length > 0
         ? { uncoveredFiles: uncoveredPaths.length }
         : {}),
@@ -6309,6 +7011,30 @@ async function produceReviewCore(input: {
         })
       : undefined;
 
+    const nextPatchState =
+      patchIdSkipMode !== "off" &&
+      !isDegraded(diagnostics) &&
+      truncatedLegs.length === 0 &&
+      uncoveredPaths.length === 0 &&
+      !pull.filesTruncated
+        ? buildNextPersistedPatchState({
+            incremental,
+            currentBaseSha: currentMergeBaseSha,
+            scopedFiles: scopedFilesWithModes,
+            coveredPaths: patchCoveredByAnyLeg,
+            omittedPaths: new Set(
+              [...activeFocus].filter((p) => !patchCoveredByAnyLeg.has(p)),
+            ),
+            priorPatches,
+            mergeBaseDelta,
+            headDelta,
+            workdir: hasCheckout ? req.workdir : undefined,
+            changedExports: guardChangedExports,
+            callSites: repoCallSites,
+            requireFileMode: true,
+          })
+        : undefined;
+
     const produced: ProducedReview = {
       reviewerName: req.reviewerName,
       ...(input.commentScope ? { commentScope: input.commentScope } : {}),
@@ -6327,7 +7053,7 @@ async function produceReviewCore(input: {
       ...(input.preservePriorUnanchored
         ? { preservePriorUnanchored: true }
         : {}),
-      fileCount: files.length,
+      fileCount: activeFiles.length,
       files: scopedFiles,
       ...(repoChangedExports ? { changedExports: repoChangedExports } : {}),
       ...(repoCallSites ? { callSites: repoCallSites } : {}),
@@ -6340,6 +7066,7 @@ async function produceReviewCore(input: {
       ...(preVerifyDismissedFindings.length > 0
         ? { dismissedFindings: preVerifyDismissedFindings }
         : {}),
+      ...(nextPatchState ? { patchState: nextPatchState } : {}),
     };
 
     logger.info("Review produced", {

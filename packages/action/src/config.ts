@@ -6,6 +6,8 @@ import {
   normalizeCommentScope,
   type EnsembleLegSpec,
   type HarnessName,
+  type IncrementalConfig,
+  type PatchIdSkipMode,
   type PriorComments,
   type Profile,
   type PromptCacheRetention,
@@ -108,6 +110,8 @@ const envSchema = z.object({
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
   LOUPE_CACHE_RETENTION: optionalInput,
+  LOUPE_PATCH_ID_SKIP_INPUT: optionalInput,
+  LOUPE_PATCH_ID_SKIP: optionalInput,
   LOUPE_PROMPT_LAYOUT: optionalInput,
   LOUPE_PREWARM_PREFIX: optionalInput
     .pipe(z.enum(["true", "false"]).optional())
@@ -137,6 +141,7 @@ const REASONING = ["low", "medium", "high"] as const;
 const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
 const CACHE_RETENTIONS = ["none", "short", "long"] as const;
+const PATCH_ID_SKIP_MODES = ["off", "shadow", "on"] as const;
 const PROMPT_LAYOUTS = ["legacy", "shared-prefix"] as const;
 
 function asHarnessName(v: string | undefined): HarnessName | undefined {
@@ -181,6 +186,17 @@ function asCacheRetention(
   );
 }
 
+function asPatchIdSkipMode(v: string | undefined): PatchIdSkipMode | undefined {
+  if (v === undefined) return undefined;
+  const normalized = v.toLowerCase();
+  if ((PATCH_ID_SKIP_MODES as readonly string[]).includes(normalized)) {
+    return normalized as PatchIdSkipMode;
+  }
+  throw new Error(
+    `Invalid patch-id-skip "${v}". Use: ${PATCH_ID_SKIP_MODES.join(", ")}`,
+  );
+}
+
 function asPromptLayout(v: string | undefined): PromptLayout | undefined {
   if (v === undefined) return undefined;
   if ((PROMPT_LAYOUTS as readonly string[]).includes(v)) {
@@ -205,6 +221,7 @@ export type ExplicitConfigInputs = {
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
+  readonly incremental?: IncrementalConfig;
   readonly priorComments?: PriorComments;
   readonly promptCache?: boolean;
   readonly cacheRetention?: PromptCacheRetention;
@@ -252,6 +269,8 @@ export type Config = {
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
+  /** Incremental review settings (e.g. `patchIdSkip`: `"off" | "shadow" | "on"`). */
+  readonly incremental?: IncrementalConfig;
   /** Explicit input/file value only; core defaults to "resolve". */
   readonly priorComments?: PriorComments;
   /** File value only; core defaults to true. */
@@ -378,6 +397,15 @@ export function loadConfig(
   const explicitPriorComments = asPriorComments(env.LOUPE_PRIOR_COMMENTS);
   const explicitPromptCache = env.LOUPE_PROMPT_CACHE;
   const explicitCacheRetention = asCacheRetention(env.LOUPE_CACHE_RETENTION);
+  const envPatchIdSkip = asPatchIdSkipMode(env.LOUPE_PATCH_ID_SKIP);
+  const inputPatchIdSkip = asPatchIdSkipMode(env.LOUPE_PATCH_ID_SKIP_INPUT);
+  // Workflow env `LOUPE_PATCH_ID_SKIP` takes precedence over `patch-id-skip`
+  // input so `LOUPE_PATCH_ID_SKIP=off` always works as an emergency kill switch.
+  const explicitPatchIdSkip = envPatchIdSkip ?? inputPatchIdSkip;
+  const explicitIncremental: IncrementalConfig | undefined =
+    explicitPatchIdSkip !== undefined
+      ? { patchIdSkip: explicitPatchIdSkip }
+      : undefined;
   const explicitPromptLayout = asPromptLayout(env.LOUPE_PROMPT_LAYOUT);
   const explicitPrewarmPrefix = env.LOUPE_PREWARM_PREFIX;
   const explicitInputs: ExplicitConfigInputs = {
@@ -414,6 +442,9 @@ export function loadConfig(
       : {}),
     ...(explicitCacheRetention !== undefined
       ? { cacheRetention: explicitCacheRetention }
+      : {}),
+    ...(explicitIncremental !== undefined
+      ? { incremental: explicitIncremental }
       : {}),
     ...(explicitPromptLayout !== undefined
       ? { promptLayout: explicitPromptLayout }
@@ -475,6 +506,10 @@ export function loadConfig(
     maxComments: explicitMaxComments ?? file.maxComments,
     inlineDiffMaxChars: file.inlineDiffMaxChars,
     sharding: file.sharding,
+    incremental: (() => {
+      const patchIdSkip = explicitPatchIdSkip ?? file.incremental?.patchIdSkip;
+      return patchIdSkip !== undefined ? { patchIdSkip } : undefined;
+    })(),
     priorComments: explicitPriorComments ?? file.priorComments,
     procedure: file.procedure,
     crossReviewerDedup:

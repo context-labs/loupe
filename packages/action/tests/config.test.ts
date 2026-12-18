@@ -514,6 +514,51 @@ describe("loadConfig default model with whip provider", () => {
     }
   });
 
+  it("loads incremental.patchIdSkip from .loupe.json and lets LOUPE_PATCH_ID_SKIP override it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-patchid-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          incremental: { patchIdSkip: "on" },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+
+      const fromFile = loadConfig();
+      expect(fromFile.incremental).toEqual({ patchIdSkip: "on" });
+      expect(fromFile.explicitInputs?.incremental).toBeUndefined();
+
+      // Action input overrides .loupe.json when env kill switch is unset.
+      vi.stubEnv("LOUPE_PATCH_ID_SKIP_INPUT", "shadow");
+      const fromInput = loadConfig();
+      expect(fromInput.incremental).toEqual({ patchIdSkip: "shadow" });
+      expect(fromInput.explicitInputs?.incremental).toEqual({
+        patchIdSkip: "shadow",
+      });
+
+      // Emergency kill switch LOUPE_PATCH_ID_SKIP=off ALWAYS overrides explicit Action input!
+      vi.stubEnv("LOUPE_PATCH_ID_SKIP_INPUT", "on");
+      vi.stubEnv("LOUPE_PATCH_ID_SKIP", "off");
+      const killSwitched = loadConfig();
+      expect(killSwitched.incremental).toEqual({ patchIdSkip: "off" });
+      expect(killSwitched.explicitInputs?.incremental).toEqual({
+        patchIdSkip: "off",
+      });
+
+      vi.stubEnv("LOUPE_PATCH_ID_SKIP", "bogus");
+      expect(() => loadConfig()).toThrow(/Invalid patch-id-skip/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("exposes comment-scope in action.yml, applies LOUPE_COMMENT_SCOPE > file.commentScope > undefined precedence, and validates slug rules", () => {
     const actionYml = readFileSync(
       join(__dirname, "..", "..", "..", "action.yml"),

@@ -3,19 +3,25 @@ import { describe, expect, it, vi } from "vitest";
 import { HarnessError, type Harness } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
+import type * as GithubModule from "../src/github";
+
 // Stub the network layer so runReview never calls Octokit. fetchConventions
 // returns nothing so the reviewer runs with defaults.
-vi.mock("../src/github", () => ({
-  makeOctokit: () => ({}),
-  fetchPullContext: vi.fn().mockResolvedValue({
-    title: "test",
-    description: "",
-    files: [{ path: "src/x.ts", patch: "@@ -1 +1,2 @@\n+const a = 1;\n" }],
-    headSha: "abc123",
-  }),
-  fetchConventions: vi.fn().mockResolvedValue({ text: "", found: [] }),
-  postReview: vi.fn().mockResolvedValue(undefined),
-}));
+vi.mock("../src/github", async (importOriginal) => {
+  const actual = await importOriginal<typeof GithubModule>();
+  return {
+    ...actual,
+    makeOctokit: () => ({}),
+    fetchPullContext: vi.fn().mockResolvedValue({
+      title: "test",
+      description: "",
+      files: [{ path: "src/x.ts", patch: "@@ -1 +1,2 @@\n+const a = 1;\n" }],
+      headSha: "abc123",
+    }),
+    fetchConventions: vi.fn().mockResolvedValue({ text: "", found: [] }),
+    postReview: vi.fn().mockResolvedValue(undefined),
+  };
+});
 
 // Silence the logger.
 const stubLogger = {

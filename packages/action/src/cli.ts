@@ -513,6 +513,11 @@ export function resolveCliReviewerOptions({
     maxComments: cli.maxComments ?? r.maxComments ?? base.maxComments,
     inlineDiffMaxChars: r.inlineDiffMaxChars ?? settings.inlineDiffMaxChars,
     sharding: r.sharding ?? settings.sharding,
+    incremental: (() => {
+      const patchIdSkip =
+        r.incremental?.patchIdSkip ?? settings.incremental?.patchIdSkip;
+      return patchIdSkip !== undefined ? { patchIdSkip } : undefined;
+    })(),
     priorComments: cli.priorComments
       ? parsePriorComments(cli.priorComments)
       : (r.priorComments ?? base.priorComments),
@@ -1549,6 +1554,7 @@ program
                   incidentMemoryText: settings.incidentMemoryText,
                   inlineDiffMaxChars: settings.inlineDiffMaxChars,
                   sharding: settings.sharding,
+                  incremental: settings.incremental,
                   ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
                 }),
