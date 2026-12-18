@@ -4652,4 +4652,192 @@ describe("produceReview patch-id incremental skip integration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("invalidates matching patches when base modifies jsconfig.json or an extended alias config", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-alias-cfg-invalidation-"));
+    try {
+      // 1) Non-standard extended alias config (`config/alias-paths.json`) edited on base
+      writeRepoFile(
+        dir,
+        "config/alias-paths.json",
+        JSON.stringify({
+          compilerOptions: {
+            paths: {
+              "@shared/*": ["../src/shared/*"],
+            },
+          },
+        }),
+      );
+      writeRepoFile(
+        dir,
+        "tsconfig.json",
+        JSON.stringify({
+          extends: "./config/alias-paths.json",
+        }),
+      );
+      writeRepoFile(
+        dir,
+        "src/shared/auth.ts",
+        "export function verifyToken() { return true; }\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/app.ts",
+        'import { verifyToken } from "@shared/auth";\nexport const ok = verifyToken();\n',
+      );
+
+      const appFile: DiffFile = {
+        path: "src/app.ts",
+        patch:
+          '@@ -1,2 +1,2 @@\n import { verifyToken } from "@shared/auth";\n-export const ok = false;\n+export const ok = verifyToken();',
+      };
+      const extendedEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [appFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/app.ts": computeFileSkipFingerprint(appFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["config/alias-paths.json"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(extendedEval.wouldSkipFiles).toEqual([]);
+      expect(extendedEval.guardReasons["src/app.ts"]).toContain(
+        "base_modified_dependency",
+      );
+
+      // 2) `jsconfig.json` edited on base triggers manifest invalidation
+      const jsEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [appFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/app.ts": computeFileSkipFingerprint(appFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["jsconfig.json"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(jsEval.wouldSkipFiles).toEqual([]);
+      expect(jsEval.guardReasons["src/app.ts"]).toContain(
+        "base_modified_manifest",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not let an unresolved catch-all tsconfig paths wildcard hide package #imports or external packages", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-catchall-paths-"));
+    try {
+      writeRepoFile(
+        dir,
+        "tsconfig.json",
+        JSON.stringify({
+          compilerOptions: {
+            paths: {
+              "*": ["./vendor/*"],
+            },
+          },
+        }),
+      );
+      writeRepoFile(
+        dir,
+        "package.json",
+        JSON.stringify({
+          name: "catchall-app",
+          imports: {
+            "#db/*": "./src/database/*",
+          },
+        }),
+      );
+      writeRepoFile(
+        dir,
+        "src/database/client.ts",
+        "export function query() { return 1; }\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/service.ts",
+        'import { query } from "#db/client";\nimport { parse } from "@acme/sdk";\nexport const run = () => parse(String(query()));\n',
+      );
+
+      const svcFile: DiffFile = {
+        path: "src/service.ts",
+        patch:
+          '@@ -1,3 +1,3 @@\n import { query } from "#db/client";\n import { parse } from "@acme/sdk";\n-export const run = () => 0;\n+export const run = () => parse(String(query()));',
+      };
+
+      // Base modifies `#db/client` target -> must invalidate even with `"*": ["./vendor/*"]`.
+      const hashEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [svcFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/service.ts": computeFileSkipFingerprint(svcFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/database/client.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(hashEval.wouldSkipFiles).toEqual([]);
+      expect(hashEval.guardReasons["src/service.ts"]).toContain(
+        "base_modified_dependency",
+      );
+
+      // Base modifies workspace package `@acme/sdk` -> must still be tracked in nonRelativeSpecifiers.
+      writeRepoFile(
+        dir,
+        "packages/sdk/package.json",
+        JSON.stringify({ name: "@acme/sdk" }),
+      );
+      writeRepoFile(
+        dir,
+        "packages/sdk/src/index.ts",
+        "export function parse(v: string) { return v.length; }\n",
+      );
+      const pkgEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [svcFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/service.ts": computeFileSkipFingerprint(svcFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["packages/sdk/src/index.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(pkgEval.wouldSkipFiles).toEqual([]);
+      expect(pkgEval.guardReasons["src/service.ts"]).toContain(
+        "base_modified_dependency",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

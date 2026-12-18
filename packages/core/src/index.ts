@@ -170,6 +170,7 @@ import {
   HEADLESS_DIFF_MAX_CHARS,
   partitionFilesForDiffBudget,
   renderDiff,
+  sanitizePromptPath,
   type DiffFile,
   type DiffLineRangeMap,
 } from "./diff";
@@ -4969,15 +4970,35 @@ async function produceReviewCore(input: {
       counts.malformedConcerns += parsed.malformedConcerns;
       // Incremental runs reassess only the focus files; a finding anchored on a
       // context file would duplicate a prior comment we deliberately kept.
-      const inScope = parsed.review.findings.filter((f) =>
-        passFocus.has(f.path),
-      );
+      // Also map uniquely sanitized display paths (e.g. filenames with tabs or
+      // newlines escaped by `sanitizePromptPath`) back to their exact repo path
+      // so models echoing the listed file-tree spelling do not lose findings.
+      const sanitizedToRealPath = new Map<string, string | null>();
+      for (const p of passFocus) {
+        const sanitized = sanitizePromptPath(p);
+        if (sanitized !== p && !passFocus.has(sanitized)) {
+          sanitizedToRealPath.set(
+            sanitized,
+            sanitizedToRealPath.has(sanitized) ? null : p,
+          );
+        }
+      }
+      const normalizePassPath = <T extends { readonly path: string }>(
+        item: T,
+      ): T => {
+        if (passFocus.has(item.path)) return item;
+        const mapped = sanitizedToRealPath.get(item.path);
+        return mapped ? { ...item, path: mapped } : item;
+      };
+      const inScope = parsed.review.findings
+        .map(normalizePassPath)
+        .filter((f) => passFocus.has(f.path));
       counts.outOfScope += parsed.review.findings.length - inScope.length;
       // Salvaged findings have no anchor to validate, so they go straight to the
       // off-diff notes under the same scope rule as everything else.
-      const salvaged = parsed.salvagedFindings.filter((f) =>
-        passFocus.has(f.path),
-      );
+      const salvaged = parsed.salvagedFindings
+        .map(normalizePassPath)
+        .filter((f) => passFocus.has(f.path));
       counts.salvagedFindings += salvaged.length;
       counts.outOfScope += parsed.salvagedFindings.length - salvaged.length;
       const validated = validateFindings(inScope, passFiles, {

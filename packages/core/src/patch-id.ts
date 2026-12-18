@@ -103,7 +103,7 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MANIFEST_BASENAME_RE =
-  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
+  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|yarn\.lock|[tj]sconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
 const NON_SOURCE_CALLER_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
 
@@ -642,6 +642,7 @@ type ResolvedTsConfig =
       readonly status: "ok";
       readonly baseUrlDir?: string;
       readonly paths: readonly TsConfigPathRule[];
+      readonly configFiles: readonly string[];
     };
 
 type ResolvedPackageImports =
@@ -650,6 +651,7 @@ type ResolvedPackageImports =
   | {
       readonly status: "ok";
       readonly pkgDir: string;
+      readonly configFile: string;
       readonly imports: Readonly<Record<string, unknown>>;
     };
 
@@ -844,6 +846,7 @@ function loadTsConfigFile(
 
   let inheritedBaseUrlDir: string | undefined;
   let inheritedPaths: readonly TsConfigPathRule[] = [];
+  const loadedConfigFiles = new Set<string>([configRepoPath]);
 
   if (parsed["extends"] !== undefined) {
     const extList =
@@ -873,6 +876,7 @@ function loadTsConfigFile(
       );
       if (parent.status === "invalid") return { status: "invalid" };
       if (parent.status === "ok") {
+        for (const cfg of parent.configFiles) loadedConfigFiles.add(cfg);
         if (parent.baseUrlDir !== undefined) {
           inheritedBaseUrlDir = parent.baseUrlDir;
         }
@@ -969,6 +973,7 @@ function loadTsConfigFile(
       );
       if (refLoaded.status === "invalid") return { status: "invalid" };
       if (refLoaded.status === "ok") {
+        for (const cfg of refLoaded.configFiles) loadedConfigFiles.add(cfg);
         if (
           effectiveBaseUrlDir === undefined &&
           refLoaded.baseUrlDir !== undefined
@@ -989,6 +994,7 @@ function loadTsConfigFile(
       ? { baseUrlDir: effectiveBaseUrlDir }
       : {}),
     paths: effectivePaths,
+    configFiles: [...loadedConfigFiles],
   };
 }
 
@@ -1077,6 +1083,7 @@ function loadNearestPackageImportsForFile(
     const ok: ResolvedPackageImports = {
       status: "ok",
       pkgDir: dir,
+      configFile: candidate,
       imports: rawImports ?? {},
     };
     cache.pkgImportsByDir.set(startDir, ok);
@@ -1596,6 +1603,11 @@ export function extractFileDependencies(
       if (tsConfig.status === "invalid") {
         return false;
       }
+      if (tsConfig.status === "ok") {
+        for (const cfg of tsConfig.configFiles) {
+          resolvedPaths.add(cfg);
+        }
+      }
 
       for (const spec of specs) {
         if (spec.startsWith("./") || spec.startsWith("../")) {
@@ -1612,7 +1624,9 @@ export function extractFileDependencies(
           const pathMatch = resolveTsConfigPathAlias(workdir, tsConfig, spec);
           if (pathMatch.matched) {
             recordTsJsTargets(pathMatch.existing, pathMatch.candidates, depth);
-            continue;
+            if (pathMatch.existing.length > 0) {
+              continue;
+            }
           }
         }
 
@@ -1625,6 +1639,7 @@ export function extractFileDependencies(
           if (pkg.status !== "ok") {
             return false;
           }
+          resolvedPaths.add(pkg.configFile);
           const subMatch = resolvePackageSubpathImport(pkg.imports, spec);
           if (!subMatch.matched) {
             return false;
