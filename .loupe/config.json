@@ -7,6 +7,10 @@
   "timezone": "PST",
   "maxTurns": 15,
   "streamingPublication": true,
+  "promptLayout": "shared-prefix",
+  "incremental": {
+    "patchIdSkip": "shadow"
+  },
   "whip": {
     "provider": {
       "name": "litellm",
