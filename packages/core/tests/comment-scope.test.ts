@@ -1807,9 +1807,9 @@ describe("commentScope isolation", () => {
   it("prevents PR-wide dismissal from clearing an unrecorded same-head scoped blocker before its summary lands", async () => {
     const logger = makeLogger();
     const dismissedIds: number[] = [];
-    const oldCleanFeSummary = [
+    const cleanFeSummaryAtB = [
       assembleCombinedSummary(
-        [makeSection("code", SHA_A, { scope: "frontend" })],
+        [makeSection("code", SHA_B, { scope: "frontend" })],
         REF,
         { scope: "frontend" },
       ),
@@ -1828,8 +1828,9 @@ describe("commentScope isolation", () => {
             {
               id: 1,
               created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:10:00Z",
               user: { login: "loupe-bot[bot]" },
-              body: oldCleanFeSummary,
+              body: cleanFeSummaryAtB,
             },
           ],
         })),
@@ -1845,14 +1846,16 @@ describe("commentScope isolation", () => {
               id: 750,
               state: "CHANGES_REQUESTED",
               commit_id: SHA_B,
+              submitted_at: "2026-01-01T00:11:00Z",
               user: { login: "loupe-bot[bot]" },
               body: makeReviewMarker("code", SHA_B, "frontend"),
             },
-            // Superseded prior-head scoped review at SHA_A can still be dismissed.
+            // Superseded prior-head scoped review at SHA_A (predating the SHA_B clean summary) can still be dismissed.
             {
               id: 751,
               state: "CHANGES_REQUESTED",
               commit_id: SHA_A,
+              submitted_at: "2026-01-01T00:05:00Z",
               user: { login: "loupe-bot[bot]" },
               body: makeReviewMarker("code", SHA_A, "frontend"),
             },
@@ -2060,11 +2063,12 @@ describe("commentScope isolation", () => {
       issues: {
         listComments: vi.fn(async () => ({
           data: [
-            // Only "frontend" published a clean summary; "backend" was canceled
-            // after posting its unanchored blocker and has NO summary on the PR.
+            // Only "frontend" published a clean summary at SHA_B; "backend" was
+            // canceled after posting its unanchored blocker and has NO summary.
             {
               id: 1,
               created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:10:00Z",
               user: { login: "loupe-bot[bot]" },
               body: cleanFrontendSummary,
             },
@@ -2077,11 +2081,12 @@ describe("commentScope isolation", () => {
         })),
         listReviews: vi.fn(async () => ({
           data: [
-            // "frontend" prior-head bot review: eligible because "frontend" cleared.
+            // "frontend" prior-head bot review predating SHA_B clean summary: eligible.
             {
               id: 820,
               state: "CHANGES_REQUESTED",
               commit_id: SHA_A,
+              submitted_at: "2026-01-01T00:05:00Z",
               user: { login: "loupe-bot[bot]" },
               body: makeReviewMarker("code", SHA_A, "frontend"),
             },
@@ -2091,6 +2096,7 @@ describe("commentScope isolation", () => {
               id: 821,
               state: "CHANGES_REQUESTED",
               commit_id: SHA_A,
+              submitted_at: "2026-01-01T00:05:00Z",
               user: { login: "loupe-bot[bot]" },
               body: makeReviewMarker("code", SHA_A, "backend"),
             },
@@ -2129,5 +2135,385 @@ describe("commentScope isolation", () => {
     });
     expect(result).toEqual({ dismissedReviewIds: [820] });
     expect(dismissedIds).toEqual([820]);
+  });
+
+  it("never lets an older clean summary or another reviewer's clearance dismiss an unrecorded newer blocker", async () => {
+    const logger = makeLogger();
+    const dismissedIds: number[] = [];
+
+    // Scenario 1: "frontend" published a clean summary at SHA_A (00:00), then
+    // "code" posted an unanchored blocker at SHA_B (00:05) and crashed before
+    // updating the summary. PR-wide dismissal runs at SHA_C (00:10).
+    // Scenario 2: "backend" updated its combined summary at SHA_C (00:10) for
+    // "code" (code@SHA_C) while preserving "security" at SHA_A; "security"
+    // posted an unrecorded blocker at SHA_B (00:05). Even though the comment's
+    // updated_at (00:10) postdates 00:05, "security" was not cleared at SHA_C.
+    // Scenario 3: "backend" "code" HAS a clean summary at SHA_C (00:10), but
+    // review 833 has no `submitted_at` timestamp (fails closed) and review 834
+    // has `submitted_at` at 00:12 (postdates summary -> fails closed).
+    const staleFeSummaryAtA = [
+      assembleCombinedSummary(
+        [makeSection("code", SHA_A, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      makeCombinedSummaryMarker("frontend"),
+    ].join("\n\n");
+    const partialBeSummaryAtC = [
+      assembleCombinedSummary(
+        [
+          makeSection("code", SHA_C, { scope: "backend" }),
+          makeSection("security", SHA_A, { scope: "backend" }),
+        ],
+        REF,
+        { scope: "backend" },
+      ),
+      makeCombinedSummaryMarker("backend"),
+    ].join("\n\n");
+
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: [
+            {
+              id: 1,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: staleFeSummaryAtA,
+            },
+            {
+              id: 2,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:10:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: partialBeSummaryAtC,
+            },
+          ],
+        })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: SHA_C } },
+        })),
+        listReviews: vi.fn(async () => ({
+          data: [
+            // Older clean summary at SHA_A (00:00) must NOT clear newer blocker at SHA_B (00:05).
+            {
+              id: 830,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_B,
+              submitted_at: "2026-01-01T00:05:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_B, "frontend"),
+            },
+            // Preserved security@SHA_A section must NOT clear security@SHA_B blocker.
+            {
+              id: 831,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_B,
+              submitted_at: "2026-01-01T00:05:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("security", SHA_B, "backend"),
+            },
+            // Missing submitted_at on unrecorded review fails closed.
+            {
+              id: 833,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_B,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_B, "backend"),
+            },
+            // Review submitted AFTER summary update (00:12 > 00:10) fails closed.
+            {
+              id: 834,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_B,
+              submitted_at: "2026-01-01T00:12:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_B, "backend"),
+            },
+            // Legitimately cleared: backend/code has clean summary at SHA_C (00:10) > 00:05.
+            {
+              id: 835,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_B,
+              submitted_at: "2026-01-01T00:05:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_B, "backend"),
+            },
+          ],
+        })),
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+        dismissReview: vi.fn(async (params: { review_id: number }) => {
+          dismissedIds.push(params.review_id);
+          return { data: { id: params.review_id } };
+        }),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    const result = await dismissStaleLoupeRequestChanges(octokit, REF, logger, {
+      runHeadSha: SHA_C,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+      requireSummary: true,
+    });
+    expect(result).toEqual({ dismissedReviewIds: [835] });
+    expect(dismissedIds).toEqual([835]);
+  });
+
+  it("avoids deadlock when two scopes each verify unresolvable blocker threads on the same head", async () => {
+    const logger = makeLogger();
+    const dismissedIds: number[] = [];
+
+    // Build real scoped summaries recording review 901 ("frontend") and 902 ("backend").
+    const storedComments: {
+      id: number;
+      node_id: string;
+      body: string;
+      user: { login: string };
+    }[] = [];
+    const seedOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: storedComments.map((c) => ({ ...c })),
+        })),
+        createComment: vi.fn(async (params: { body: string }) => {
+          const id = storedComments.length + 1;
+          storedComments.push({
+            id,
+            node_id: `IC_${id}`,
+            body: params.body,
+            user: { login: "loupe-bot[bot]" },
+          });
+          return { data: { id } };
+        }),
+        updateComment: vi.fn(),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      graphql: vi.fn(async () => ({})),
+    } as unknown as Octokit;
+
+    const feSummary = await upsertCombinedSummary(
+      seedOctokit,
+      REF,
+      assembleCombinedSummary(
+        [makeSection("code", SHA_B, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend", createdReviewIds: [901] },
+    );
+    const beSummary = await upsertCombinedSummary(
+      seedOctokit,
+      REF,
+      assembleCombinedSummary(
+        [makeSection("code", SHA_B, { scope: "backend" })],
+        REF,
+        { scope: "backend" },
+      ),
+      { scope: "backend", createdReviewIds: [902] },
+    );
+
+    const makeUnresolvableBlockerNode = (
+      threadId: string,
+      threadScope: string,
+    ) => ({
+      id: threadId,
+      path: `${threadScope}/index.ts`,
+      line: 10,
+      originalLine: 10,
+      isResolved: false,
+      isOutdated: false,
+      viewerCanResolve: false,
+      resolvedBy: null,
+      comments: {
+        pageInfo: { hasNextPage: false, endCursor: null },
+        nodes: [
+          {
+            databaseId: threadId === "T_fe" ? 1001 : 1002,
+            url: `https://github.com/acme/monorepo/pull/77#discussion_r_${threadId}`,
+            body: `🔴 **Bug**: issue\n\n${makeMarker("code", SHA_A, threadScope)}`,
+            author: { __typename: "Bot", login: "loupe-bot" },
+            replyTo: null,
+          },
+          {
+            databaseId: threadId === "T_fe" ? 1003 : 1004,
+            url: `https://github.com/acme/monorepo/pull/77#discussion_r_${threadId}_reply`,
+            body: `✅ Verified fixed in \`${SHA_B.slice(0, 7)}\`.`,
+            author: { __typename: "Bot", login: "loupe-bot" },
+            replyTo: { id: "root" },
+          },
+        ],
+      },
+    });
+
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: storedComments.map((c) => ({ ...c })),
+        })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: SHA_B } },
+        })),
+        listReviews: vi.fn(async () => ({
+          data: [
+            {
+              id: 901,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_A,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_A, "frontend"),
+            },
+            {
+              id: 902,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_A,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_A, "backend"),
+            },
+          ],
+        })),
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+        dismissReview: vi.fn(async (params: { review_id: number }) => {
+          dismissedIds.push(params.review_id);
+          return { data: { id: params.review_id } };
+        }),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                makeUnresolvableBlockerNode("T_fe", "frontend"),
+                makeUnresolvableBlockerNode("T_be", "backend"),
+              ],
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    // Frontend run only cleared T_fe in-run; must dismiss 901 without deadlocking on T_be.
+    const feResult = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      logger,
+      {
+        runHeadSha: SHA_B,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        scope: "frontend",
+        combinedSummaryBody: feSummary.body,
+        requireCombinedSummary: true,
+        inRunClearedThreadIds: new Set(["T_fe"]),
+      },
+    );
+    expect(feResult).toEqual({ dismissedReviewIds: [901] });
+
+    // Backend run only cleared T_be in-run; must dismiss 902 without deadlocking on T_fe.
+    const beResult = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      logger,
+      {
+        runHeadSha: SHA_B,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        scope: "backend",
+        combinedSummaryBody: beSummary.body,
+        requireCombinedSummary: true,
+        inRunClearedThreadIds: new Set(["T_be"]),
+      },
+    );
+    expect(beResult).toEqual({ dismissedReviewIds: [902] });
+    expect(dismissedIds).toEqual([901, 902]);
+
+    // If frontend's own thread T_fe was NOT cleared in-run, frontend still fails closed.
+    const feUnverified = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      logger,
+      {
+        runHeadSha: SHA_B,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        scope: "frontend",
+        combinedSummaryBody: feSummary.body,
+        requireCombinedSummary: true,
+        inRunClearedThreadIds: new Set(),
+      },
+    );
+    expect(feUnverified).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "open-blocker-threads",
+    });
+
+    // PR-wide dismissal still inspects ALL scopes' threads and rejects if either lacks in-run clearance.
+    const prWideIncomplete = await dismissStaleLoupeRequestChanges(
+      octokit,
+      REF,
+      logger,
+      {
+        runHeadSha: SHA_B,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        inRunClearedThreadIds: new Set(["T_fe"]),
+      },
+    );
+    expect(prWideIncomplete).toEqual({
+      dismissedReviewIds: [],
+      skippedReason: "open-blocker-threads",
+    });
   });
 });

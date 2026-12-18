@@ -70,6 +70,7 @@ export type LoupeThread = {
   readonly threadId: string;
   readonly rootCommentId?: number;
   readonly fingerprint?: string;
+  readonly scope?: string;
   readonly reviewer: string;
   readonly severity: Severity | undefined;
   readonly title: string | undefined;
@@ -556,6 +557,7 @@ export async function listLoupeThreadsWithMeta(
           ? { rootCommentId: root.databaseId }
           : {}),
         ...(fingerprint ? { fingerprint } : {}),
+        ...(marker.scope ? { scope: marker.scope } : {}),
         reviewer: marker.reviewer,
         severity: parsed.severity,
         title: parsed.title,
