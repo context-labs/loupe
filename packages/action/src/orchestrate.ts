@@ -2863,7 +2863,11 @@ async function runReviewsInner(
                       sharedOctokit,
                       ref,
                       producedReview.headSha,
-                      makeBlockerUpgradeMarker(config.commentScope),
+                      makeBlockerUpgradeMarker(
+                        config.commentScope,
+                        label,
+                        producedReview.headSha,
+                      ),
                       logger,
                       (reviewId) => {
                         createdRequestChangesReviewIds.push(reviewId);
@@ -3995,7 +3999,11 @@ async function runReviewsInner(
                   sharedOctokit,
                   ref,
                   producedReview.headSha,
-                  makeBlockerUpgradeMarker(config.commentScope),
+                  makeBlockerUpgradeMarker(
+                    config.commentScope,
+                    p.label,
+                    producedReview.headSha,
+                  ),
                   logger,
                   (reviewId) => {
                     createdRequestChangesReviewIds.push(reviewId);

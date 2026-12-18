@@ -1123,27 +1123,59 @@ export function parseLoupeReviewMarker(body: string | null | undefined):
 
 const BLOCKER_UPGRADE_REVIEW_MARKER = "<!-- loupe:blocker-upgrade -->";
 const BLOCKER_UPGRADE_REVIEW_MARKER_RE =
-  /^<!-- loupe:blocker-upgrade(?::([A-Za-z0-9._-]+))? -->$/;
+  /^<!-- loupe:blocker-upgrade(?::([^\s]+?)(?: sha=([0-9a-f]{7,40}))?)? -->$/;
 
-/** Build the non-checkpoint blocker-upgrade review marker, optionally isolated to `scope`. */
-export function makeBlockerUpgradeMarker(scope?: string): string {
+/**
+ * Build the non-checkpoint blocker-upgrade review marker, optionally isolated
+ * to `scope` (and when scoped, optionally stamped with `reviewer` and `headSha`
+ * so an unrecorded upgrade review can still be verified against fresh clearance).
+ */
+export function makeBlockerUpgradeMarker(
+  scope?: string,
+  reviewer?: string,
+  headSha?: string,
+): string {
   const normalized = normalizeCommentScope(scope);
-  return normalized
-    ? `<!-- loupe:blocker-upgrade:${normalized} -->`
-    : BLOCKER_UPGRADE_REVIEW_MARKER;
+  if (!normalized) return BLOCKER_UPGRADE_REVIEW_MARKER;
+  const cleanReviewer = reviewer?.trim();
+  if (cleanReviewer && !/\s/.test(cleanReviewer)) {
+    const shaSuffix =
+      headSha && /^[0-9a-f]{7,40}$/i.test(headSha) ? ` sha=${headSha}` : "";
+    return `<!-- loupe:blocker-upgrade:${normalized}:${cleanReviewer}${shaSuffix} -->`;
+  }
+  return `<!-- loupe:blocker-upgrade:${normalized} -->`;
 }
 
-/** Parse a standalone blocker-upgrade review marker line, returning its optional scope. */
-export function parseBlockerUpgradeMarker(
-  body: string | null | undefined,
-): { readonly scope?: string } | undefined {
+/** Parse a standalone blocker-upgrade review marker line, returning its optional scope, reviewer, and sha. */
+export function parseBlockerUpgradeMarker(body: string | null | undefined):
+  | {
+      readonly scope?: string;
+      readonly reviewer?: string;
+      readonly sha?: string;
+    }
+  | undefined {
   if (!body) return undefined;
   const match = BLOCKER_UPGRADE_REVIEW_MARKER_RE.exec(body.trim());
   if (!match) return undefined;
-  const rawScope = match[1];
-  if (rawScope === undefined) return {};
-  if (RESERVED_COMMENT_SCOPES.has(rawScope.toLowerCase())) return undefined;
-  return { scope: rawScope };
+  const rawToken = match[1];
+  const sha = match[2];
+  if (rawToken === undefined) return {};
+  if (!rawToken.includes(":")) {
+    if (
+      !/^[A-Za-z0-9._-]+$/.test(rawToken) ||
+      RESERVED_COMMENT_SCOPES.has(rawToken.toLowerCase())
+    ) {
+      return undefined;
+    }
+    return { scope: rawToken, ...(sha ? { sha } : {}) };
+  }
+  const parsed = parseSummaryMarkerToken(rawToken);
+  if (!parsed?.scope) return undefined;
+  return {
+    scope: parsed.scope,
+    reviewer: parsed.reviewer,
+    ...(sha ? { sha } : {}),
+  };
 }
 
 /** Extract the scope encoded in a Loupe review body marker (or trailing marker line), if any. */
@@ -2523,7 +2555,9 @@ export async function submitRequestChangesReview(
         ? matching.find((r) => {
             const parsed = parseBlockerUpgradeMarker(r.body);
             return (
-              parsed !== undefined && parsed.scope === requestedUpgrade.scope
+              parsed !== undefined &&
+              parsed.scope === requestedUpgrade.scope &&
+              parsed.reviewer === requestedUpgrade.reviewer
             );
           })
         : requestedMarker !== undefined
@@ -7354,6 +7388,7 @@ async function hasActiveRequestChangesForHead(
   octokit: Octokit,
   ref: PullRef,
   headSha: string,
+  commentScope?: string,
 ): Promise<boolean> {
   if (
     typeof octokit.paginate !== "function" ||
@@ -7361,6 +7396,7 @@ async function hasActiveRequestChangesForHead(
   ) {
     return false;
   }
+  const expectedScope = normalizeCommentScope(commentScope);
   try {
     const self = await getSelfLogin(octokit);
     const reviews = (await octokit.paginate(
@@ -7376,12 +7412,14 @@ async function hasActiveRequestChangesForHead(
       readonly user?: { readonly login?: string | null } | null;
       readonly state?: string;
       readonly commit_id?: string | null;
+      readonly body?: string | null;
     }>;
     return reviews.some(
       (r) =>
         isSameActor(r.user?.login, self) &&
         r.state === "CHANGES_REQUESTED" &&
-        r.commit_id === headSha,
+        r.commit_id === headSha &&
+        parseReviewBodyScope(r.body) === expectedScope,
     );
   } catch {
     return false;
@@ -7748,7 +7786,12 @@ export async function postReview(
     !reconciliation?.upgradedToBlocker;
   const alreadyRequestedChangesForHead =
     keptBlockerOnly &&
-    (await hasActiveRequestChangesForHead(octokit, ref, opts.headSha));
+    (await hasActiveRequestChangesForHead(
+      octokit,
+      ref,
+      opts.headSha,
+      commentScope,
+    ));
   const needsKeptBlockerReassertion =
     keptBlockerOnly && !alreadyRequestedChangesForHead;
   if (alreadyRequestedChangesForHead) {
@@ -9650,6 +9693,30 @@ export async function dismissStaleLoupeRequestChanges(
     const t = Date.parse(raw ?? "");
     return Number.isFinite(t) ? t : undefined;
   };
+  const isAuthoritativeUnrecordedClearance = (
+    content: string,
+    row: CombinedSummaryRow | undefined,
+  ): boolean => {
+    if (!row) return false;
+    if (isScopeClearedSection(content, row)) return true;
+    const counts = rowCounts(row);
+    if (
+      content.includes(DELTA_RUN_MARKER) ||
+      Boolean(row.priorSha) ||
+      isNoUpdateStub(content) ||
+      Boolean(row.notRun) ||
+      counts.failed ||
+      counts.degraded ||
+      counts.skipped ||
+      counts.running ||
+      counts.blockers > 0 ||
+      (row.unanchoredBlockers ?? 0) > 0 ||
+      (row.carriedUnanchoredBlockers ?? 0) > 0
+    ) {
+      return false;
+    }
+    return true;
+  };
   const extractClearedCombinedReviewerShas = (
     body: string,
     expectedScope: string,
@@ -9661,6 +9728,11 @@ export async function dismissStaleLoupeRequestChanges(
       const reviewer = match[1];
       const content = match[2];
       if (!reviewer || content === undefined) continue;
+      if (
+        !isAuthoritativeUnrecordedClearance(content, parseSummaryRow(content))
+      ) {
+        continue;
+      }
       const lines = summaryLines(content);
       const markerMatch =
         /^<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40}) -->$/.exec(
@@ -9879,7 +9951,15 @@ export async function dismissStaleLoupeRequestChanges(
       const trusted = parseAnyTrustedStandaloneSummary(summary.body);
       if (!scope || trusted?.scope === scope) {
         collectRecordedIds(trusted?.state);
-        if (trusted?.scope && trusted.reviewer && trusted.sha) {
+        if (
+          trusted?.scope &&
+          trusted.reviewer &&
+          trusted.sha &&
+          isAuthoritativeUnrecordedClearance(
+            summary.body,
+            parseSummaryRow(summary.body),
+          )
+        ) {
           const summaryTimeMs = parseTimestampMs(
             summary.updated_at ?? summary.created_at,
           );
@@ -9910,8 +9990,11 @@ export async function dismissStaleLoupeRequestChanges(
     ) {
       return false;
     }
-    const parsedReviewMarker = parseLoupeReviewMarker(r.body);
-    if (!parsedReviewMarker?.scope) return false;
+    const parsedReviewMarker =
+      parseLoupeReviewMarker(r.body) ?? parseBlockerUpgradeMarker(r.body);
+    if (!parsedReviewMarker?.scope || !parsedReviewMarker.reviewer) {
+      return false;
+    }
     if (
       requiredScope !== undefined &&
       parsedReviewMarker.scope !== requiredScope
