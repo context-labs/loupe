@@ -9,7 +9,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { Harness, HarnessContext } from "@loupe/harness";
+import {
+  HarnessError,
+  type Harness,
+  type HarnessContext,
+} from "@loupe/harness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { changedFilesBetweenViaGit, resolveGitFileModes } from "../src/github";
@@ -3003,6 +3007,131 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(rsGroupedEval.guardReasons["crates/api/src/grouped.rs"]).toContain(
         "base_modified_dependency",
       );
+
+      // 6) `npm-shrinkwrap.json` updates also trigger `base_modified_manifest`.
+      const shrinkwrapEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [normFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/normalize.ts": computeFileSkipFingerprint(normFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["npm-shrinkwrap.json"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(shrinkwrapEval.wouldSkipFiles).toEqual([]);
+      expect(shrinkwrapEval.guardReasons["src/normalize.ts"]).toContain(
+        "base_modified_manifest",
+      );
+
+      // 7) Rust string literals containing `"/*"` and `"*/"` must not erase real imports.
+      writeRepoFile(
+        dir,
+        "crates/api/src/string_comment.rs",
+        'const OPEN: &str = "/*";\nuse crate::limits::check;\nconst CLOSE: &str = "*/";\npub fn run() { check(); }\n',
+      );
+      const rsStringFile: DiffFile = {
+        path: "crates/api/src/string_comment.rs",
+        patch:
+          '@@ -1,4 +1,4 @@\n const OPEN: &str = "/*";\n use crate::limits::check;\n const CLOSE: &str = "*/";\n-pub fn run() {}\n+pub fn run() { check(); }',
+      };
+      const rsStringEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsStringFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/string_comment.rs":
+              computeFileSkipFingerprint(rsStringFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/limits.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsStringEval.wouldSkipFiles).toEqual([]);
+      expect(
+        rsStringEval.guardReasons["crates/api/src/string_comment.rs"],
+      ).toContain("base_modified_dependency");
+
+      // 8) Root-grouped Rust `use {crate::limits::check, crate::r#type::parse};` resolves raw identifiers
+      //    and unparseable root-grouped `use` statements mentioning `crate` fail open.
+      writeRepoFile(
+        dir,
+        "crates/api/src/root_group.rs",
+        "use {crate::limits::check, crate::r#type::parse};\npub fn run() { check(); parse(); }\n",
+      );
+      const rsRootGroupFile: DiffFile = {
+        path: "crates/api/src/root_group.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n use {crate::limits::check, crate::r#type::parse};\n-pub fn run() {}\n+pub fn run() { check(); parse(); }",
+      };
+      const rsRootGroupEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsRootGroupFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/root_group.rs":
+              computeFileSkipFingerprint(rsRootGroupFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/type.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsRootGroupEval.wouldSkipFiles).toEqual([]);
+      expect(
+        rsRootGroupEval.guardReasons["crates/api/src/root_group.rs"],
+      ).toContain("base_modified_dependency");
+
+      writeRepoFile(
+        dir,
+        "crates/api/src/bad_root_group.rs",
+        "use {crate::limits::check, 123invalid};\npub fn run() {}\n",
+      );
+      const rsBadGroupFile: DiffFile = {
+        path: "crates/api/src/bad_root_group.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n use {crate::limits::check, 123invalid};\n-pub fn run() {}\n+pub fn run() { let _ = 1; }",
+      };
+      const rsBadGroupEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsBadGroupFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/bad_root_group.rs":
+              computeFileSkipFingerprint(rsBadGroupFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/other.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsBadGroupEval.wouldSkipFiles).toEqual([]);
+      expect(
+        rsBadGroupEval.guardReasons["crates/api/src/bad_root_group.rs"],
+      ).toContain("dependency_parse_failed");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3061,6 +3190,76 @@ describe("produceReview patch-id incremental skip integration", () => {
         expect(ctx.userPrompt).toContain("src/b.ts");
         expect(ctx.userPrompt).not.toContain("### src/a.ts");
       }
+      expect(produced.diagnostics.patchIdSkipped).toBe(1);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses activeFiles for unsharded shared-prefix timeout fallback after high-reasoning step-down", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: repo.patchAHead1,
+        mode: "100644",
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha: repo.base2,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const priorBody = `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
+
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: priorBody,
+        filesAtHead2: [
+          { filename: "src/a.ts", patch: repo.patchAHead2 },
+          { filename: "src/b.ts", patch: repo.patchBHead2 },
+        ],
+        deltaHead1ToHead2: ["src/a.ts", "src/b.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const fallbackContexts: HarnessContext[] = [];
+      let callCount = 0;
+      const timeoutThenFallbackHarness: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          callCount += 1;
+          if (callCount === 1) {
+            throw new HarnessError("primary agentic pass timed out", "timeout");
+          }
+          fallbackContexts.push(ctx);
+          return JSON.stringify({ findings: [], summary: "ok", concerns: [] });
+        },
+      };
+
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: timeoutThenFallbackHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        reasoning: "high",
+        verify: false,
+        promptLayout: "shared-prefix",
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(fallbackContexts).toHaveLength(1);
+      // Timeout fallback stepped down reasoning from high -> medium and must still
+      // use `activeFiles` (only kept `src/b.ts`, NOT skipped `src/a.ts`).
+      expect(fallbackContexts[0]!.userPrompt).toContain("src/b.ts");
+      expect(fallbackContexts[0]!.userPrompt).not.toContain("### src/a.ts");
       expect(produced.diagnostics.patchIdSkipped).toBe(1);
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });

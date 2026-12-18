@@ -3929,11 +3929,16 @@ async function produceReviewCore(input: {
           }
         : {}),
     };
-    const headlessUserPromptParts = buildUserPromptParts({
-      ...commonPrompt,
-      files: activeFiles,
-      typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
-    });
+    const buildHeadlessUserPromptParts = (
+      legReasoning?: ReasoningEffort,
+    ): UserPromptParts =>
+      buildUserPromptParts({
+        ...commonPrompt,
+        ...(isSharedPrefix ? { reviewerReasoning: legReasoning } : {}),
+        files: activeFiles,
+        typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+      });
+    const headlessUserPromptParts = buildHeadlessUserPromptParts(req.reasoning);
     const agenticUserPromptParts = diffPath
       ? buildUserPromptParts({
           ...commonPrompt,
@@ -4266,11 +4271,7 @@ async function produceReviewCore(input: {
         ? { ...commonPrompt, reviewerReasoning: leg.reasoning }
         : commonPrompt;
       const legHeadlessParts = isSharedPrefix
-        ? buildUserPromptParts({
-            ...legCommonPrompt,
-            files: activeFiles,
-            typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
-          })
+        ? buildHeadlessUserPromptParts(leg.reasoning)
         : headlessUserPromptParts;
       const legAgenticParts = diffPath
         ? legHasShell === hasShell &&
@@ -4676,11 +4677,7 @@ async function produceReviewCore(input: {
         const fallbackUserParts = runOpts?.getHeadlessUserPromptParts
           ? runOpts.getHeadlessUserPromptParts(fallbackReasoning)
           : isSharedPrefix && fallbackReasoning !== leg.reasoning
-            ? buildUserPromptParts({
-                ...commonPrompt,
-                reviewerReasoning: fallbackReasoning,
-                files,
-              })
+            ? buildHeadlessUserPromptParts(fallbackReasoning)
             : legPrompts.headlessUserParts;
         const fallbackUserPrompt = fallbackUserParts.prompt;
         const fallbackSharedPrefixLength = fallbackUserParts.sharedPrefixLength;

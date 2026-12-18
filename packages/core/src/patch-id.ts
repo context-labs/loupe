@@ -100,7 +100,7 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MANIFEST_BASENAME_RE =
-  /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|bun\.lockb?|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv)\.lock|mix\.(?:exs|lock))$/i;
+  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb?|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
 const NON_SOURCE_CALLER_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
 
@@ -691,6 +691,154 @@ function findGoModule(
 }
 
 /**
+ * Replace Rust comments and string/byte/char literals with spaces while
+ * preserving newlines and handling nested block comments and raw strings
+ * (`r#"..."#`, `br#"..."#`, `cr#"..."#`). Returns `null` on an unclosed comment
+ * or string literal so callers can fail open.
+ */
+function stripRustCommentsAndStrings(source: string): string | null {
+  const out: string[] = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    if (ch === undefined) break;
+    const next = source[i + 1];
+    // Line comment `//...`
+    if (ch === "/" && next === "/") {
+      out.push(" ");
+      i += 2;
+      while (i < n && source[i] !== "\n") i += 1;
+      continue;
+    }
+    // Nested block comment `/* ... */`
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out.push(" ");
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          if (source[i] === "\n") out.push("\n");
+          i += 1;
+        }
+      }
+      if (depth !== 0) return null;
+      continue;
+    }
+    // Raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) or byte/C string (`b"..."`, `c"..."`).
+    const prev = i > 0 ? source[i - 1] : undefined;
+    const atWordBoundary = !prev || !/[A-Za-z0-9_]/.test(prev);
+    if (atWordBoundary) {
+      let rIdx = -1;
+      if (ch === "r") {
+        rIdx = i;
+      } else if ((ch === "b" || ch === "c") && next === "r") {
+        rIdx = i + 1;
+      }
+      if (rIdx >= 0) {
+        let hashes = 0;
+        let j = rIdx + 1;
+        while (j < n && source[j] === "#") {
+          hashes += 1;
+          j += 1;
+        }
+        if (j < n && source[j] === '"') {
+          out.push(" ");
+          j += 1;
+          let closed = false;
+          while (j < n) {
+            if (source[j] === '"') {
+              let k = j + 1;
+              let matched = 0;
+              while (matched < hashes && k < n && source[k] === "#") {
+                matched += 1;
+                k += 1;
+              }
+              if (matched === hashes) {
+                j = k;
+                closed = true;
+                break;
+              }
+            }
+            if (source[j] === "\n") out.push("\n");
+            j += 1;
+          }
+          if (!closed) return null;
+          i = j;
+          continue;
+        }
+      }
+      if ((ch === "b" || ch === "c") && next === '"') {
+        out.push(" ");
+        i += 2;
+        let closed = false;
+        while (i < n) {
+          if (source[i] === "\\") {
+            i += 2;
+            continue;
+          }
+          if (source[i] === '"') {
+            i += 1;
+            closed = true;
+            break;
+          }
+          if (source[i] === "\n") out.push("\n");
+          i += 1;
+        }
+        if (!closed) return null;
+        continue;
+      }
+    }
+    // Normal string literal `"..."`
+    if (ch === '"') {
+      out.push(" ");
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === '"') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        if (source[i] === "\n") out.push("\n");
+        i += 1;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    // Char literal `'x'` or `'\''` (do not consume Rust lifetimes like `'a`).
+    if (ch === "'") {
+      if (next === "\\") {
+        let j = i + 3;
+        while (j < n && source[j] !== "'" && source[j] !== "\n") j += 1;
+        if (j < n && source[j] === "'") {
+          out.push(" ");
+          i = j + 1;
+          continue;
+        }
+      } else if (next && next !== "\n" && source[i + 2] === "'") {
+        out.push(" ");
+        i += 3;
+        continue;
+      }
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
+/**
  * Extract repo-relative dependency paths and non-relative import specifiers
  * for a file in `workdir`, following barrel re-exports up to 2 hops for TS/JS
  * files so base-branch changes behind barrel modules still fail open.
@@ -876,11 +1024,12 @@ export function extractFileDependencies(
       : filePath.includes("/src/")
         ? filePath.slice(0, filePath.indexOf("/src/") + 4)
         : undefined;
-    const strippedSource = source
-      .replace(/\/\*[\s\S]*?\*\//g, " ")
-      .replace(/\/\/[^\n]*/g, "");
+    const strippedSource = stripRustCommentsAndStrings(source);
+    if (strippedSource === null) {
+      return { ok: false, resolvedPaths, nonRelativeSpecifiers };
+    }
     for (const match of strippedSource.matchAll(
-      /\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
+      /\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
     )) {
       const name = match[1];
       if (!name) continue;
@@ -888,6 +1037,9 @@ export function extractFileDependencies(
       resolvedPaths.add(`${base}.rs`);
       resolvedPaths.add(`${base}/mod.rs`);
     }
+    const RUST_IDENT_RE = /^(?:r#)?[A-Za-z_][A-Za-z0-9_]*$/;
+    const normalizeRustIdent = (seg: string): string =>
+      seg.startsWith("r#") ? seg.slice(2) : seg;
     const expandRustUseTree = (
       expr: string,
       prefix: readonly string[],
@@ -927,7 +1079,7 @@ export function extractFileDependencies(
       if (openIdx < 0) {
         if (trimmed.includes("}")) return null;
         const withoutAlias = trimmed
-          .replace(/\s+as\s+[A-Za-z_][A-Za-z0-9_]*$/, "")
+          .replace(/\s+as\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*$/, "")
           .trim();
         const segs = withoutAlias
           .replace(/^::/, "")
@@ -940,10 +1092,10 @@ export function extractFileDependencies(
         }
         const cleaned =
           segs[segs.length - 1] === "*" ? segs.slice(0, -1) : segs;
-        if (cleaned.some((s) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(s))) {
+        if (cleaned.some((s) => !RUST_IDENT_RE.test(s))) {
           return null;
         }
-        return [[...prefix, ...cleaned]];
+        return [[...prefix, ...cleaned.map(normalizeRustIdent)]];
       }
 
       if (!trimmed.endsWith("}")) return null;
@@ -958,11 +1110,14 @@ export function extractFileDependencies(
             .map((s) => s.trim())
             .filter(Boolean)
         : [];
-      if (headSegs.some((s) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(s))) {
+      if (headSegs.some((s) => !RUST_IDENT_RE.test(s))) {
         return null;
       }
       const inner = trimmed.slice(openIdx + 1, -1);
-      return expandRustUseTree(inner, [...prefix, ...headSegs]);
+      return expandRustUseTree(inner, [
+        ...prefix,
+        ...headSegs.map(normalizeRustIdent),
+      ]);
     };
 
     for (const match of strippedSource.matchAll(/\buse\s+([^;]+);/g)) {
@@ -970,8 +1125,9 @@ export function extractFileDependencies(
       if (!rawTree) continue;
       const expanded = expandRustUseTree(rawTree, []);
       if (!expanded) {
-        // Fail open when a local Rust `use` tree cannot be parsed safely.
-        if (/^(?:::)?(?:crate|super|self)\b/.test(rawTree)) {
+        // Fail open when any local Rust `use` tree (including root-grouped
+        // `use {crate::..., ...};`) cannot be parsed safely.
+        if (/(?:^|[{,\s])(?:::)?(?:crate|super|self)\b/.test(rawTree)) {
           return { ok: false, resolvedPaths, nonRelativeSpecifiers };
         }
         continue;
