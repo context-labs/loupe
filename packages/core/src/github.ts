@@ -10267,7 +10267,7 @@ export async function postReview(
           octokit,
           ref,
           opts.reviewerName,
-          { self, issueComments: comments, reviews: Promise.resolve([]) },
+          { self, issueComments: comments },
           commentScope,
         );
         if (!fresh.unknown) {

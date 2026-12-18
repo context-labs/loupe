@@ -1796,6 +1796,73 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
         expect(cpAfterRace.truncatedStreak).toBeUndefined();
         expect(cpAfterRace.partialPatches).toBeUndefined();
       }
+
+      // Legacy review-body checkpoint (no summary comments yet) is also preserved
+      // when publishing a `--dir` run instead of being masked by a SHA-less marker.
+      const legacyComments: Array<{
+        id: number;
+        body: string;
+        user: { login: string };
+      }> = [];
+      const octokitLegacy = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head3,
+        files: filesAtHead3,
+        issueComments: legacyComments,
+      });
+      (
+        octokitLegacy.paginate as unknown as ReturnType<typeof vi.fn>
+      ).mockImplementation(async (fn: unknown) => {
+        if (fn === octokitLegacy.pulls.listFiles) {
+          return filesAtHead3.map((f) => ({
+            filename: f.filename,
+            status: "modified",
+            patch: f.patch,
+          }));
+        }
+        if (fn === octokitLegacy.issues.listComments) {
+          return legacyComments;
+        }
+        if (fn === octokitLegacy.pulls.listReviews) {
+          return [
+            {
+              id: 77,
+              user: { login: "bot" },
+              body: `Legacy review\n<!-- loupe:code sha=${repo.head1} -->`,
+            },
+          ];
+        }
+        return [];
+      });
+      await postReview(
+        octokitLegacy,
+        { owner: "o", repo: "r", pull_number: 30 },
+        {
+          summary: "Scoped clean.",
+          highlights: [],
+          findings: [],
+          concerns: [],
+        },
+        [],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: repo.head3,
+          preserveScopedCheckpoint: true,
+          preservePriorUnanchored: true,
+          fileCount: 2,
+        },
+      );
+      expect(legacyComments[0]?.body).toContain(
+        `<!-- loupe:summary:code sha=${repo.head1} -->`,
+      );
+      const cpLegacy = await getLastReviewedCheckpoint(
+        octokitLegacy,
+        { owner: "o", repo: "r", pull_number: 30 },
+        "code",
+      );
+      expect(cpLegacy).toEqual({ unknown: false, sha: repo.head1 });
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
     }
