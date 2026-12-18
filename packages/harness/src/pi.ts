@@ -1016,15 +1016,25 @@ export function compactPiContextWithWatermark(
   }
 
   const assistantIndices: number[] = [];
-  const toolCallsById = new Map<string, ToolCall>();
+  // Associate each toolResult with the matching ToolCall from its preceding
+  // assistant turn(s) so a later turn reusing the same toolCall.id never
+  // mutates an earlier compacted summary and breaks prefix cache stability.
+  const precedingToolCallsById = new Map<string, ToolCall>();
+  const toolCallForResultIndex = new Map<number, ToolCall>();
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg && msg.role === "assistant") {
+    if (!msg) continue;
+    if (msg.role === "assistant") {
       assistantIndices.push(i);
       for (const block of msg.content) {
         if (block.type === "toolCall") {
-          toolCallsById.set(block.id, block);
+          precedingToolCallsById.set(block.id, block);
         }
+      }
+    } else if (msg.role === "toolResult") {
+      const call = precedingToolCallsById.get(msg.toolCallId);
+      if (call) {
+        toolCallForResultIndex.set(i, call);
       }
     }
   }
@@ -1039,7 +1049,7 @@ export function compactPiContextWithWatermark(
       }
       return foldToolResultMessage(
         msg,
-        toolCallsById.get(msg.toolCallId),
+        toolCallForResultIndex.get(index),
         minFoldChars,
       );
     });
@@ -1319,24 +1329,45 @@ export function lengthRecoveryThinkingLevel(
   return baseLevel;
 }
 
+function supportsOffThinking(model: Model<Api>): boolean {
+  // Gemini 2.5 Pro is thinking-only on Google Generative AI and Vertex: pi-ai
+  // serializes "off" as thinkingBudget=0, which Google rejects (floor is 128,
+  // matching "minimal").
+  if (
+    (model.api === "google-generative-ai" || model.api === "google-vertex") &&
+    model.id.toLowerCase().includes("2.5-pro")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Next reasoning level to retry with after a client-side thinking-limit abort,
  * on the same model. First drops to at most `"low"` (like length recovery),
- * then to the lowest supported level. Returns `undefined` when no strictly
- * lower supported level exists, so the caller surfaces the limit instead of
- * switching to a cold fallback model.
+ * then to the lowest supported level (respecting thinking-only models whose
+ * floor is `"minimal"`). Returns `undefined` when no strictly lower supported
+ * level exists, so the caller surfaces the limit instead of switching to a
+ * cold fallback model.
  */
 export function thinkingLimitStepDownLevel(
   model: Model<Api>,
   current: ThinkingLevel,
 ): ThinkingLevel | undefined {
+  const allowOff = supportsOffThinking(model);
+  const supported = getSupportedThinkingLevels(model).filter(
+    (level) => allowOff || level !== "off",
+  );
   const currentIdx = THINKING_LEVEL_ORDER.indexOf(current);
   const first = lengthRecoveryThinkingLevel(model, current);
   const firstIdx = THINKING_LEVEL_ORDER.indexOf(first);
-  if (firstIdx !== -1 && (currentIdx === -1 || firstIdx < currentIdx)) {
+  if (
+    firstIdx !== -1 &&
+    (currentIdx === -1 || firstIdx < currentIdx) &&
+    supported.includes(first)
+  ) {
     return first;
   }
-  const supported = getSupportedThinkingLevels(model);
   for (let i = 0; i < THINKING_LEVEL_ORDER.length; i++) {
     if (currentIdx !== -1 && i >= currentIdx) break;
     const candidate = THINKING_LEVEL_ORDER[i];
@@ -1345,32 +1376,61 @@ export function thinkingLimitStepDownLevel(
   return undefined;
 }
 
+type NativeThinkingBudgets = {
+  readonly minimal: number;
+  readonly low: number;
+  readonly medium: number;
+  readonly high: number;
+};
+
+function nativeThinkingBudgetsForModel(
+  model?: Model<Api>,
+): NativeThinkingBudgets {
+  if (
+    model &&
+    (model.api === "google-generative-ai" || model.api === "google-vertex")
+  ) {
+    const id = model.id.toLowerCase();
+    if (id.includes("2.5-pro")) {
+      return { minimal: 128, low: 2048, medium: 8192, high: 32768 };
+    }
+    if (id.includes("2.5-flash-lite")) {
+      return { minimal: 512, low: 2048, medium: 8192, high: 24576 };
+    }
+    if (id.includes("2.5-flash")) {
+      return { minimal: 128, low: 2048, medium: 8192, high: 24576 };
+    }
+  }
+  return PI_AI_DEFAULT_THINKING_BUDGETS;
+}
+
 /**
  * Provider-native thinking budgets aligned with the client-side thinking char
  * guard, so token-budget providers (Anthropic budget thinking, Gemini 2.5,
  * Bedrock, budget-style OpenAI-compatible APIs) stop thinking on their own
- * before the guard has to abort a paid stream. Only levels whose pi-ai default
- * would exceed the guard are capped; `high` is always set because Gemini
- * per-model `high` defaults (24k-32k tokens) exceed pi-ai's generic default.
- * Effort-based providers ignore budgets. Returns `undefined` when the guard
- * is disabled.
+ * before the guard has to abort a paid stream. Only levels whose native default
+ * for `model` would exceed the guard are capped, so generous guards preserve
+ * higher per-model defaults (such as Gemini 2.5 Pro's 32,768 high budget).
+ * Effort-based providers ignore budgets. Returns `undefined` when the guard is
+ * disabled or already above every native level for `model`.
  */
 export function thinkingBudgetsForCharLimit(
   maxTurnThinkingChars: number,
+  model?: Model<Api>,
 ): ThinkingBudgets | undefined {
   if (!Number.isFinite(maxTurnThinkingChars) || maxTurnThinkingChars <= 0) {
     return undefined;
   }
+  const native = nativeThinkingBudgetsForModel(model);
   const cap = Math.max(
-    PI_AI_DEFAULT_THINKING_BUDGETS.minimal,
+    native.minimal,
     Math.floor(maxTurnThinkingChars / THINKING_CHARS_PER_TOKEN),
   );
-  const budgets: ThinkingBudgets = {
-    high: Math.min(PI_AI_DEFAULT_THINKING_BUDGETS.high, cap),
-  };
-  if (PI_AI_DEFAULT_THINKING_BUDGETS.medium > cap) budgets.medium = cap;
-  if (PI_AI_DEFAULT_THINKING_BUDGETS.low > cap) budgets.low = cap;
-  return budgets;
+  const budgets: ThinkingBudgets = {};
+  if (native.high > cap) budgets.high = cap;
+  if (native.medium > cap) budgets.medium = cap;
+  if (native.low > cap) budgets.low = cap;
+  return Object.keys(budgets).length > 0 ? budgets : undefined;
 }
 
 /**
@@ -2342,7 +2402,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         DEFAULT_COMPACTION_KEEP_RECENT_TURNS;
       const compactionMaxTokens =
         options?.compactionMaxTokens ?? DEFAULT_COMPACTION_MAX_TOKENS;
-      const thinkingBudgets = thinkingBudgetsForCharLimit(maxTurnThinkingChars);
 
       // Bumped whenever compaction folds more history so the tool-level
       // read dedup cache resets and compacted reads can be refetched.
@@ -2552,6 +2611,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             const currentThinking = getActiveThinkingLevel(
               currentResolved.model,
             );
+            const currentThinkingBudgets = thinkingBudgetsForCharLimit(
+              maxTurnThinkingChars,
+              currentResolved.model,
+            );
             const attemptAbortController = new AbortController();
             const attemptSignal = AbortSignal.any([
               combinedSignal,
@@ -2585,10 +2648,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               ...(inHardWrapUpTurn ? { toolChoice: "none" as const } : {}),
               reasoning:
                 currentThinking === "off" ? undefined : currentThinking,
-              ...(currentThinking !== "off" && thinkingBudgets
+              ...(currentThinking !== "off" && currentThinkingBudgets
                 ? {
                     thinkingBudgets: {
-                      ...thinkingBudgets,
+                      ...currentThinkingBudgets,
                       ...streamOptions?.thinkingBudgets,
                     },
                   }

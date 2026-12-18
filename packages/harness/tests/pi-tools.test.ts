@@ -303,15 +303,17 @@ describe("read_files batch tool", () => {
   });
 
   it("keeps read_files output within the cap for random batches (seeded property)", async () => {
-    // Small deterministic PRNG so failures reproduce from the seed.
-    let seed = 0x5eed1234;
+    // Small deterministic 32-bit LCG using Math.imul to avoid IEEE-754 low-bit loss.
+    let seed = 0x5eed1234 >>> 0;
     const rand = (n: number): number => {
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-      return seed % n;
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed >>> 16) % n;
     };
-    for (let trial = 0; trial < 40; trial++) {
+    const seenBatchSizes = new Set<number>();
+    for (let trial = 0; trial < 48; trial++) {
       const workdir = makeTempDir();
       const count = 1 + rand(MAX_READ_FILES_BATCH);
+      seenBatchSizes.add(count);
       const files: { path: string; startLine?: number; endLine?: number }[] =
         [];
       for (let f = 0; f < count; f++) {
@@ -344,6 +346,56 @@ describe("read_files batch tool", () => {
       // The first file always contributes content (or its own error).
       expect(text).toContain(files[0]?.path ?? "");
     }
+    expect(seenBatchSizes).toEqual(new Set([1, 2, 3, 4, 5, 6, 7, 8]));
+  });
+
+  it("does not falsely dedup a full read_file after read_files clipped a long line to a smaller budget", async () => {
+    const workdir = makeTempDir();
+    // f1 uses ~40 KiB of the 48 KiB batch cap, leaving ~7-8 KiB for long.ts.
+    const fillerLine = "a".repeat(97);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => fillerLine).join("\n"),
+    );
+    const longLine = `HEAD_${"x".repeat(20_000)}_TAIL_${"y".repeat(40_000)}`;
+    writeFileSync(join(workdir, "long.ts"), longLine);
+
+    const tools = toolsFor(workdir);
+    const batchText = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [
+          { path: "f1.ts" },
+          { path: "long.ts", startLine: 1, endLine: 1 },
+        ],
+      }),
+    );
+    expect(Buffer.byteLength(batchText, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(batchText).toContain("HEAD_");
+    expect(batchText).not.toContain("_TAIL_");
+
+    // Follow-up read_file asks for the same line at the full 48 KiB budget:
+    // must return the fuller slice (containing _TAIL_), NOT an unchanged pointer.
+    const singleText = textOf(
+      await getTool(tools, "read_file").execute("c2", {
+        path: "long.ts",
+        startLine: 1,
+        endLine: 1,
+      }),
+    );
+    expect(singleText).not.toContain(UNCHANGED_MARKER);
+    expect(singleText).toContain("_TAIL_");
+
+    // A third read_file at the same 48 KiB budget DOES dedup now.
+    const singleAgain = textOf(
+      await getTool(tools, "read_file").execute("c3", {
+        path: "long.ts",
+        startLine: 1,
+        endLine: 1,
+      }),
+    );
+    expect(singleAgain).toContain(UNCHANGED_MARKER);
   });
 });
 

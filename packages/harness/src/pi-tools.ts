@@ -3937,6 +3937,8 @@ type ReadRange = {
   readonly start: number;
   readonly end: number;
   readonly clipped: boolean;
+  /** UTF-8 byte count returned when `clipped` is true (line exceeded `maxBytes`). */
+  readonly clippedBytes?: number;
 };
 
 type FileReadCacheEntry = {
@@ -4063,10 +4065,20 @@ function findCoveringReadRange(
   start: number,
   end: number,
   clipped: boolean,
+  clippedBytes?: number,
 ): ReadRange | undefined {
   for (const r of ranges) {
     if (r.clipped) {
-      if (clipped && r.start === start && r.end === end) return r;
+      if (
+        clipped &&
+        r.start === start &&
+        r.end === end &&
+        r.clippedBytes !== undefined &&
+        clippedBytes !== undefined &&
+        r.clippedBytes >= clippedBytes
+      ) {
+        return r;
+      }
       continue;
     }
     if (!clipped && r.start <= start && end <= r.end) {
@@ -4087,8 +4099,16 @@ function insertMergedReadRange(
     else unclipped.push(r);
   }
   if (next.clipped) {
-    if (!clipped.some((r) => r.start === next.start && r.end === next.end)) {
+    const existingIdx = clipped.findIndex(
+      (r) => r.start === next.start && r.end === next.end,
+    );
+    if (existingIdx === -1) {
       clipped.push(next);
+    } else {
+      const existing = clipped[existingIdx];
+      if (existing && (next.clippedBytes ?? 0) > (existing.clippedBytes ?? 0)) {
+        clipped[existingIdx] = next;
+      }
     }
   } else {
     unclipped.push(next);
@@ -4895,12 +4915,15 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       let lastLine = start - 1;
       let clippedByBytes = false;
       let lineClipped = false;
+      let clippedBytes: number | undefined;
       for (let lineNum = start; lineNum <= cappedEnd; lineNum++) {
         const formatted = `${lineNum}: ${lines[lineNum - 1] ?? ""}`;
         const nextBytes = Buffer.byteLength(formatted, "utf8") + 1;
         if (bytes + nextBytes > maxBytes) {
           if (out.length === 0) {
-            out.push(truncateUtf8Bytes(formatted, maxBytes));
+            const truncated = truncateUtf8Bytes(formatted, maxBytes);
+            out.push(truncated);
+            clippedBytes = Buffer.byteLength(truncated, "utf8");
             lastLine = lineNum;
             lineClipped = true;
           }
@@ -4951,6 +4974,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           start,
           lastLine,
           lineClipped,
+          clippedBytes,
         );
         if (covering) {
           const isExact = covering.start === start && covering.end === lastLine;
@@ -4972,6 +4996,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         start,
         end: lastLine,
         clipped: lineClipped,
+        ...(clippedBytes !== undefined ? { clippedBytes } : {}),
       };
       const commitCache = (): void => {
         const current = readCache.get(resolved);

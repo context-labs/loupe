@@ -16,6 +16,7 @@ import {
   type SimpleStreamOptions,
   type ToolCall,
 } from "@earendil-works/pi-ai";
+import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -130,12 +131,12 @@ function textOfToolResult(message: AgentMessage | undefined): string {
     .join("\n");
 }
 
-/** Small deterministic PRNG so property failures reproduce from the seed. */
+/** Small deterministic 32-bit LCG using Math.imul so property failures reproduce. */
 function seededRandom(seed: number): (n: number) => number {
-  let state = seed;
+  let state = seed >>> 0;
   return (n: number) => {
-    state = (state * 1103515245 + 12345) & 0x7fffffff;
-    return state % n;
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return (state >>> 16) % n;
   };
 }
 
@@ -263,6 +264,103 @@ describe("pi compaction defaults", () => {
       keepRecentTurns: 1,
     });
     expect(compacted.messages[2]).toEqual(msgs[2]);
+  });
+
+  it("keeps compacted prefix byte-identical when a later turn reuses an earlier toolCall.id", () => {
+    const msgs: AgentMessage[] = [
+      { role: "user", content: "INITIAL_PROMPT", timestamp: 1 },
+      makeAssistantMessage(
+        sampleModel,
+        [
+          {
+            type: "toolCall",
+            id: "reused-id",
+            name: "read_files",
+            arguments: {
+              files: [{ path: "src/a.ts", startLine: 1, endLine: 40 }],
+            } as ToolCall["arguments"],
+          },
+        ],
+        "toolUse",
+      ),
+      {
+        role: "toolResult",
+        toolCallId: "reused-id",
+        toolName: "read_files",
+        content: [{ type: "text", text: `A_CONTENT: ${"a".repeat(2_000)}` }],
+        isError: false,
+        timestamp: 2,
+      },
+      makeAssistantMessage(
+        sampleModel,
+        [
+          {
+            type: "toolCall",
+            id: "other-id",
+            name: "read_file",
+            arguments: { path: "src/b.ts" },
+          },
+        ],
+        "toolUse",
+      ),
+      {
+        role: "toolResult",
+        toolCallId: "other-id",
+        toolName: "read_file",
+        content: [{ type: "text", text: `B_CONTENT: ${"b".repeat(2_000)}` }],
+        isError: false,
+        timestamp: 3,
+      },
+    ];
+
+    const first = compactPiContextWithWatermark(msgs, {
+      contextWindow: 1_000_000,
+      maxTokensThreshold: 500,
+      keepRecentTurns: 1,
+    });
+    expect(first.compactedUpToIndex).toBe(3);
+    expect(textOfToolResult(first.messages[2])).toContain("src/a.ts:1-40");
+
+    // Append a later turn that reuses toolCall.id="reused-id" for a different file.
+    const extended: AgentMessage[] = [
+      ...msgs,
+      makeAssistantMessage(
+        sampleModel,
+        [
+          {
+            type: "toolCall",
+            id: "reused-id",
+            name: "read_files",
+            arguments: {
+              files: [{ path: "src/d.ts", startLine: 5, endLine: 20 }],
+            } as ToolCall["arguments"],
+          },
+        ],
+        "toolUse",
+      ),
+      {
+        role: "toolResult",
+        toolCallId: "reused-id",
+        toolName: "read_files",
+        content: [{ type: "text", text: "short" }],
+        isError: false,
+        timestamp: 4,
+      },
+    ];
+
+    const second = compactPiContextWithWatermark(extended, {
+      contextWindow: 1_000_000,
+      maxTokensThreshold: 10_000,
+      keepRecentTurns: 1,
+      minCompactedUpToIndex: first.compactedUpToIndex,
+    });
+    expect(second.compactedUpToIndex).toBe(first.compactedUpToIndex);
+    // Earlier compacted prefix must stay byte-identical and still reference src/a.ts.
+    expect(second.messages.slice(0, first.compactedUpToIndex)).toEqual(
+      first.messages.slice(0, first.compactedUpToIndex),
+    );
+    expect(textOfToolResult(second.messages[2])).toContain("src/a.ts:1-40");
+    expect(textOfToolResult(second.messages[2])).not.toContain("src/d.ts");
   });
 
   it("holds compaction invariants on random transcripts (seeded property)", () => {
@@ -452,23 +550,115 @@ describe("pi thinking-limit recovery stays on the same model", () => {
     }
     expect(thinkingLimitStepDownLevel(models[0]!, "high")).toBe("low");
     expect(thinkingLimitStepDownLevel(models[0]!, "low")).toBe("off");
+    // Gemini 2.5 Pro is thinking-only: floor is "minimal" (128 tokens), never "off" (0).
+    const gemini25Pro = models[2]!;
+    expect(thinkingLimitStepDownLevel(gemini25Pro, "high")).toBe("low");
+    expect(thinkingLimitStepDownLevel(gemini25Pro, "low")).toBe("minimal");
+    expect(thinkingLimitStepDownLevel(gemini25Pro, "minimal")).toBeUndefined();
   });
 
-  it("derives provider-native thinking budgets from the thinking char guard", () => {
-    expect(thinkingBudgetsForCharLimit(60_000)).toEqual({ high: 15_000 });
-    expect(thinkingBudgetsForCharLimit(200_000)).toEqual({ high: 16_384 });
-    expect(thinkingBudgetsForCharLimit(20_000)).toEqual({
+  it("derives per-model provider-native thinking budgets without cutting generous guards", () => {
+    const claudeModel = models[0]!;
+    const gemini25Pro = models[2]!;
+    expect(thinkingBudgetsForCharLimit(60_000, claudeModel)).toEqual({
+      high: 15_000,
+    });
+    expect(thinkingBudgetsForCharLimit(60_000, gemini25Pro)).toEqual({
+      high: 15_000,
+    });
+    // 200k chars -> 50k tokens > both Claude (16,384) and Gemini 2.5 Pro (32,768).
+    expect(thinkingBudgetsForCharLimit(200_000, claudeModel)).toBeUndefined();
+    expect(thinkingBudgetsForCharLimit(200_000, gemini25Pro)).toBeUndefined();
+    // 80k chars -> 20k tokens: caps Gemini 2.5 Pro (32,768) but leaves Claude (16,384) native.
+    expect(thinkingBudgetsForCharLimit(80_000, claudeModel)).toBeUndefined();
+    expect(thinkingBudgetsForCharLimit(80_000, gemini25Pro)).toEqual({
+      high: 20_000,
+    });
+    expect(thinkingBudgetsForCharLimit(20_000, claudeModel)).toEqual({
       high: 5_000,
       medium: 5_000,
     });
-    expect(thinkingBudgetsForCharLimit(10)).toEqual({
+    expect(thinkingBudgetsForCharLimit(10, claudeModel)).toEqual({
       high: 1_024,
       medium: 1_024,
       low: 1_024,
     });
+    expect(thinkingBudgetsForCharLimit(10, gemini25Pro)).toEqual({
+      high: 128,
+      medium: 128,
+      low: 128,
+    });
     expect(thinkingBudgetsForCharLimit(0)).toBeUndefined();
     expect(thinkingBudgetsForCharLimit(-1)).toBeUndefined();
     expect(thinkingBudgetsForCharLimit(Number.NaN)).toBeUndefined();
+  });
+
+  it("serializes valid non-zero thinkingBudget on Gemini 2.5 Pro recovery and preserves native 32768 on generous guard", async () => {
+    const gemini25Pro = models[2]!;
+    const catalog = builtinModels();
+    const capturePayload = async (
+      reasoning: Exclude<ThinkingLevel, "off">,
+      maxTurnThinkingChars: number,
+    ): Promise<Record<string, unknown>> => {
+      let captured: Record<string, unknown> | undefined;
+      const budgets = thinkingBudgetsForCharLimit(
+        maxTurnThinkingChars,
+        gemini25Pro,
+      );
+      const stream = catalog.streamSimple(
+        gemini25Pro,
+        {
+          messages: [{ role: "user", content: "ping", timestamp: 1 }],
+        },
+        {
+          apiKey: "gemini-test-key-1234567890",
+          reasoning,
+          ...(budgets ? { thinkingBudgets: budgets } : {}),
+          onPayload: (payload) => {
+            captured = payload as Record<string, unknown>;
+            throw new Error("stop-before-network");
+          },
+        },
+      );
+      await stream.result().catch(() => undefined);
+      if (!captured) throw new Error("expected payload capture");
+      return captured;
+    };
+
+    // Floor step-down for Gemini 2.5 Pro is "minimal" -> thinkingBudget=128 (never 0).
+    const floorLevel = thinkingLimitStepDownLevel(gemini25Pro, "low");
+    expect(floorLevel).toBe("minimal");
+    const floorPayload = await capturePayload(
+      floorLevel as Exclude<ThinkingLevel, "off">,
+      60_000,
+    );
+    expect(
+      (
+        floorPayload["config"] as {
+          thinkingConfig?: { thinkingBudget?: number };
+        }
+      )?.thinkingConfig?.thinkingBudget,
+    ).toBe(128);
+
+    // Default 60k char guard caps Gemini 2.5 Pro high from 32,768 -> 15,000.
+    const defaultHighPayload = await capturePayload("high", 60_000);
+    expect(
+      (
+        defaultHighPayload["config"] as {
+          thinkingConfig?: { thinkingBudget?: number };
+        }
+      )?.thinkingConfig?.thinkingBudget,
+    ).toBe(15_000);
+
+    // Generous 200k char guard preserves Gemini 2.5 Pro's native 32,768 high budget.
+    const generousHighPayload = await capturePayload("high", 200_000);
+    expect(
+      (
+        generousHighPayload["config"] as {
+          thinkingConfig?: { thinkingBudget?: number };
+        }
+      )?.thinkingConfig?.thinkingBudget,
+    ).toBe(32_768);
   });
 
   it("forwards thinking budgets only when reasoning is on and the guard is enabled", async () => {
