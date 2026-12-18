@@ -277,9 +277,21 @@ async function inspectTextFileHandleAsync(
 }
 
 const MAX_READ_LINES = 400;
-const MAX_READ_BYTES = 48 * 1024;
+export const MAX_READ_BYTES = 48 * 1024;
 export const MAX_READ_FILES_BATCH = 8;
-export const MAX_READ_FILES_BATCH_BYTES = MAX_READ_BYTES * 2;
+/**
+ * Total `read_files` output cap. Equal to the single-file cap: every tool
+ * result is re-sent on each later turn until compaction folds it, so a batch
+ * must not dump several whole files at once.
+ */
+export const MAX_READ_FILES_BATCH_BYTES = MAX_READ_BYTES;
+/**
+ * Bytes reserved per batch entry for the `File: ...` header and truncation
+ * footer when clipping a slice to the remaining batch budget.
+ */
+const READ_FILES_ENTRY_OVERHEAD_BYTES = 512;
+/** Smallest remaining batch body budget worth spending on another file. */
+const MIN_READ_FILES_ENTRY_BODY_BYTES = 2 * 1024;
 const MAX_GREP_MATCHES = 200;
 const DEFAULT_GREP_MATCHES = 50;
 const MAX_GREP_LINE_CHARS = 300;
@@ -3925,6 +3937,8 @@ type ReadRange = {
   readonly start: number;
   readonly end: number;
   readonly clipped: boolean;
+  /** UTF-8 byte count returned when `clipped` is true (line exceeded `maxBytes`). */
+  readonly clippedBytes?: number;
 };
 
 type FileReadCacheEntry = {
@@ -4051,13 +4065,23 @@ function findCoveringReadRange(
   start: number,
   end: number,
   clipped: boolean,
+  clippedBytes?: number,
 ): ReadRange | undefined {
   for (const r of ranges) {
     if (r.clipped) {
-      if (clipped && r.start === start && r.end === end) return r;
+      if (
+        clipped &&
+        r.start === start &&
+        r.end === end &&
+        r.clippedBytes !== undefined &&
+        clippedBytes !== undefined &&
+        r.clippedBytes >= clippedBytes
+      ) {
+        return r;
+      }
       continue;
     }
-    if (!clipped && r.start <= start && end <= r.end) {
+    if (r.start <= start && end <= r.end) {
       return r;
     }
   }
@@ -4075,8 +4099,16 @@ function insertMergedReadRange(
     else unclipped.push(r);
   }
   if (next.clipped) {
-    if (!clipped.some((r) => r.start === next.start && r.end === next.end)) {
+    const existingIdx = clipped.findIndex(
+      (r) => r.start === next.start && r.end === next.end,
+    );
+    if (existingIdx === -1) {
       clipped.push(next);
+    } else {
+      const existing = clipped[existingIdx];
+      if (existing && (next.clippedBytes ?? 0) > (existing.clippedBytes ?? 0)) {
+        clipped[existingIdx] = next;
+      }
     }
   } else {
     unclipped.push(next);
@@ -4809,6 +4841,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     path: string,
     startLine: number | undefined,
     endLine: number | undefined,
+    maxBytes: number = MAX_READ_BYTES,
   ): ReadSliceResult => {
     const fail = (text: string): ReadSliceResult => ({
       text: redactSecrets(text, secrets),
@@ -4882,12 +4915,20 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       let lastLine = start - 1;
       let clippedByBytes = false;
       let lineClipped = false;
+      let clippedBytes: number | undefined;
       for (let lineNum = start; lineNum <= cappedEnd; lineNum++) {
-        const formatted = `${lineNum}: ${lines[lineNum - 1] ?? ""}`;
+        // Redact secrets before measuring or truncating so a secret crossing
+        // `maxBytes` can never leak a partial prefix.
+        const formatted = redactSecrets(
+          `${lineNum}: ${lines[lineNum - 1] ?? ""}`,
+          secrets,
+        );
         const nextBytes = Buffer.byteLength(formatted, "utf8") + 1;
-        if (bytes + nextBytes > MAX_READ_BYTES) {
+        if (bytes + nextBytes > maxBytes) {
           if (out.length === 0) {
-            out.push(truncateUtf8Bytes(formatted, MAX_READ_BYTES));
+            const truncated = truncateUtf8Bytes(formatted, maxBytes);
+            out.push(truncated);
+            clippedBytes = Buffer.byteLength(truncated, "utf8");
             lastLine = lineNum;
             lineClipped = true;
           }
@@ -4905,19 +4946,23 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       const header = `File: ${displayPath} (lines ${start}-${lastLine} of ${totalLines})`;
 
       const remaining = totalLines - lastLine;
+      const clippedBeforeRequestedEnd =
+        Math.min(totalLines, requestedEnd) > lastLine;
       let footer = "";
       if (lineClipped) {
         footer =
           remaining > 0
-            ? `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap; ${remaining} line(s) remaining]`
-            : `\n... [truncated; line ${lastLine} exceeded ${MAX_READ_BYTES} byte cap]`;
+            ? `\n... [truncated; line ${lastLine} exceeded ${maxBytes} byte cap; ${remaining} line(s) remaining]`
+            : `\n... [truncated; line ${lastLine} exceeded ${maxBytes} byte cap]`;
       } else if (clippedByBytes || remaining > 0) {
-        footer = `\n... [truncated; ${remaining} line(s) remaining]`;
+        // When a cap clipped the requested window, point the model at a
+        // targeted follow-up slice instead of a whole-file re-read.
+        footer = clippedBeforeRequestedEnd
+          ? `\n... [truncated; ${remaining} line(s) remaining; if needed, read a narrow range starting at startLine=${lastLine + 1}]`
+          : `\n... [truncated; ${remaining} line(s) remaining]`;
       }
       const dedupFooter =
-        lineClipped ||
-        clippedByBytes ||
-        Math.min(totalLines, requestedEnd) > lastLine
+        lineClipped || clippedByBytes || clippedBeforeRequestedEnd
           ? footer
           : "";
 
@@ -4934,15 +4979,25 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           start,
           lastLine,
           lineClipped,
+          clippedBytes,
         );
         if (covering) {
           const isExact = covering.start === start && covering.end === lastLine;
           const coverageNote = isExact
             ? "[unchanged; already read earlier in this session. Reuse the earlier content instead of re-reading.]"
             : `[unchanged; already read earlier in this session (covered by lines ${covering.start}-${covering.end}). Reuse the earlier content instead of re-reading.]`;
+          // If an earlier unclipped read already delivered the entire line,
+          // do not claim the line was clipped at this batch's smaller cap;
+          // only keep the remaining-lines notice when more lines were requested.
+          const effectiveDedupFooter =
+            !covering.clipped && lineClipped
+              ? clippedBeforeRequestedEnd
+                ? `\n... [truncated; ${remaining} line(s) remaining; if needed, read a narrow range starting at startLine=${lastLine + 1}]`
+                : ""
+              : dedupFooter;
           return {
             text: redactSecrets(
-              `File: ${cached.displayPath} (lines ${start}-${lastLine} of ${cached.totalLines}) ${coverageNote}${dedupFooter}`,
+              `File: ${cached.displayPath} (lines ${start}-${lastLine} of ${cached.totalLines}) ${coverageNote}${effectiveDedupFooter}`,
               secrets,
             ),
             isError: false,
@@ -4955,6 +5010,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         start,
         end: lastLine,
         clipped: lineClipped,
+        ...(clippedBytes !== undefined ? { clippedBytes } : {}),
       };
       const commitCache = (): void => {
         const current = readCache.get(resolved);
@@ -5011,7 +5067,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   const readFilesTool: AgentTool<typeof readFilesSchema, undefined> = {
     name: "read_files",
     label: "Read files",
-    description: `Read line-numbered slices of up to ${MAX_READ_FILES_BATCH} files in one call (same rules and per-file caps as read_file). Prefer this over many sequential read_file calls.`,
+    description: `Read line-numbered slices of up to ${MAX_READ_FILES_BATCH} files in one call (same rules and per-file caps as read_file; total output capped at ${MAX_READ_FILES_BATCH_BYTES / 1024} KiB, so later slices are clipped). Request targeted startLine/endLine ranges instead of whole files. Prefer this over many sequential read_file calls.`,
     parameters: readFilesSchema,
     executionMode: "parallel",
     execute: async (_id, params) => {
@@ -5037,25 +5093,49 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       for (let i = 0; i < files.length; i++) {
         const entry = files[i];
         if (!entry) continue;
+        const sepBytes = parts.length > 0 ? 2 : 0;
+        const hasMore = i + 1 < files.length;
+        const reserveForNote = hasMore ? MIN_BATCH_TRUNCATION_NOTE_BYTES : 0;
+        // Clip this slice to what is left of the batch budget so a large
+        // file is cut at a line boundary (with a continuation hint) instead
+        // of being dropped whole.
+        const bodyBudget = Math.min(
+          MAX_READ_BYTES,
+          MAX_READ_FILES_BATCH_BYTES -
+            bytes -
+            sepBytes -
+            reserveForNote -
+            READ_FILES_ENTRY_OVERHEAD_BYTES -
+            Buffer.byteLength(entry.path, "utf8") * 2,
+        );
+        const remainingPaths = (): string[] =>
+          files
+            .slice(i)
+            .map((f) => f?.path)
+            .filter((p): p is string => typeof p === "string");
+        // When at least MIN_READ_FILES_ENTRY_BODY_BYTES remains, clip large
+        // slices to `bodyBudget` at a line boundary; when less remains, still
+        // read unclipped so small files and dedup stubs can fit in the tail,
+        // letting the final byte check below omit slices that do not fit.
+        const sliceCapBytes =
+          bodyBudget >= MIN_READ_FILES_ENTRY_BODY_BYTES
+            ? bodyBudget
+            : parts.length === 0
+              ? MIN_READ_FILES_ENTRY_BODY_BYTES
+              : MAX_READ_BYTES;
         const res = readSingleFileSlice(
           entry.path,
           entry.startLine,
           entry.endLine,
+          sliceCapBytes,
         );
         const part = res.isError
           ? `Error reading ${entry.path}: ${res.text}`
           : res.text;
-        const sepBytes = parts.length > 0 ? 2 : 0;
         const partBytes = Buffer.byteLength(part, "utf8") + sepBytes;
-        const hasMore = i + 1 < files.length;
-        const reserveForNote = hasMore ? MIN_BATCH_TRUNCATION_NOTE_BYTES : 0;
         if (bytes + partBytes + reserveForNote > MAX_READ_FILES_BATCH_BYTES) {
-          const remainingPaths = files
-            .slice(i)
-            .map((f) => f?.path)
-            .filter((p): p is string => typeof p === "string");
           const budget = MAX_READ_FILES_BATCH_BYTES - bytes - sepBytes;
-          const note = formatBatchTruncationNote(remainingPaths, budget);
+          const note = formatBatchTruncationNote(remainingPaths(), budget);
           if (note) parts.push(note);
           break;
         }

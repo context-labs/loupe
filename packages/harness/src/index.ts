@@ -32,6 +32,7 @@ export {
   type HarnessErrorKind,
 } from "./errors";
 export {
+  DEFAULT_COMPACTION_KEEP_RECENT_TURNS,
   DEFAULT_COMPACTION_MAX_TOKENS,
   DEFAULT_PI_MAX_TURN_THINKING_CHARS,
   DEFAULT_PI_MAX_TURN_THINKING_MS,
@@ -47,6 +48,8 @@ export {
   piHarness,
   quotaScopeKey,
   resolvePiModel,
+  thinkingBudgetsForCharLimit,
+  thinkingLimitStepDownLevel,
   wrapUpThinkingLevel,
   type CompactPiContextOptions,
   type CompactPiContextResult,
@@ -55,6 +58,7 @@ export {
 } from "./pi";
 export {
   ALLOWED_GIT_SUBCOMMANDS,
+  MAX_READ_BYTES,
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
   clearGitNeutralizerCache,

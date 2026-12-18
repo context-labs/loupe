@@ -17,6 +17,7 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  MAX_READ_BYTES,
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
   clearGitNeutralizerCache,
@@ -173,7 +174,7 @@ describe("read_files batch tool", () => {
 
   it("caps total batch output and lists the files that were not read", async () => {
     const workdir = makeTempDir();
-    // Each file renders ~40 KiB (under the 48 KiB per-file cap); 3 files exceed 96 KiB.
+    // Each file renders ~40 KiB (under the 48 KiB per-file cap); 2 files exceed the 48 KiB batch cap.
     const line = "y".repeat(97);
     const body = Array.from({ length: 400 }, () => line).join("\n");
     for (const name of ["f1.ts", "f2.ts", "f3.ts", "f4.ts"]) {
@@ -230,6 +231,257 @@ describe("read_files batch tool", () => {
       MAX_READ_FILES_BATCH_BYTES,
     );
     expect(text).toContain("batch truncated");
+  });
+
+  it("caps read_files output at 48 KiB, the same as a single read_file", () => {
+    expect(MAX_READ_BYTES).toBe(48 * 1024);
+    expect(MAX_READ_FILES_BATCH_BYTES).toBe(48 * 1024);
+    expect(MAX_READ_FILES_BATCH_BYTES).toBe(MAX_READ_BYTES);
+  });
+
+  it("clips the slice that crosses the batch cap at a line boundary with a targeted continuation hint", async () => {
+    const workdir = makeTempDir();
+    const line = "y".repeat(97);
+    const body = Array.from({ length: 400 }, () => line).join("\n");
+    for (const name of ["f1.ts", "f2.ts", "f3.ts"]) {
+      writeFileSync(join(workdir, name), body);
+    }
+    const tools = toolsFor(workdir);
+    const text = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [{ path: "f1.ts" }, { path: "f2.ts" }, { path: "f3.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    // f1 is read whole; f2 is clipped, not dropped, and says where to resume.
+    expect(text).toContain("File: f1.ts (lines 1-400 of 400)");
+    const f2Header = /File: f2\.ts \(lines 1-(\d+) of 400\)/.exec(text);
+    expect(f2Header).not.toBeNull();
+    const f2End = Number(f2Header?.[1]);
+    expect(f2End).toBeGreaterThan(0);
+    expect(f2End).toBeLessThan(400);
+    expect(text).toContain(
+      `[truncated; ${400 - f2End} line(s) remaining; if needed, read a narrow range starting at startLine=${f2End + 1}]`,
+    );
+    expect(text).toContain("1 file(s) not read: f3.ts");
+
+    // Only the returned f2 range is cached as read: the rest is served fresh.
+    const resumed = textOf(
+      await getTool(tools, "read_file").execute("c2", {
+        path: "f2.ts",
+        startLine: f2End + 1,
+        endLine: f2End + 5,
+      }),
+    );
+    expect(resumed).toContain(`${f2End + 1}: ${line}`);
+    expect(resumed).not.toContain(UNCHANGED_MARKER);
+  });
+
+  it("never drops the first file of a batch when it alone fills the cap", async () => {
+    const workdir = makeTempDir();
+    // ~48 KiB+ of body: the per-file cap clips it, and the batch reserve for
+    // the trailing note must not push it out entirely.
+    const line = "q".repeat(130);
+    const body = Array.from({ length: 400 }, () => line).join("\n");
+    writeFileSync(join(workdir, "huge.ts"), body);
+    writeFileSync(join(workdir, "second.ts"), "s".repeat(4_000));
+    const tools = toolsFor(workdir);
+    const text = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [{ path: "huge.ts" }, { path: "second.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(text).toMatch(/File: huge\.ts \(lines 1-\d+ of 400\)/);
+    expect(text).toContain(`1: ${line}`);
+    expect(text).toContain("startLine=");
+    expect(text).toContain("1 file(s) not read: second.ts");
+  });
+
+  it("keeps read_files output within the cap for random batches (seeded property)", async () => {
+    // Small deterministic 32-bit LCG using Math.imul to avoid IEEE-754 low-bit loss.
+    let seed = 0x5eed1234 >>> 0;
+    const rand = (n: number): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed >>> 16) % n;
+    };
+    const seenBatchSizes = new Set<number>();
+    for (let trial = 0; trial < 48; trial++) {
+      const workdir = makeTempDir();
+      const count = 1 + rand(MAX_READ_FILES_BATCH);
+      seenBatchSizes.add(count);
+      const files: { path: string; startLine?: number; endLine?: number }[] =
+        [];
+      for (let f = 0; f < count; f++) {
+        const name = `${"d/".repeat(rand(6))}f${f}.ts`;
+        const lines = 1 + rand(600);
+        const width = 1 + rand(400);
+        mkdirSync(join(workdir, name, ".."), { recursive: true });
+        writeFileSync(
+          join(workdir, name),
+          Array.from({ length: lines }, (_, i) =>
+            `${i}`.padEnd(width, "w"),
+          ).join("\n"),
+        );
+        const startLine = rand(3) === 0 ? 1 + rand(lines) : undefined;
+        files.push({
+          path: name,
+          ...(startLine !== undefined ? { startLine } : {}),
+          ...(startLine !== undefined && rand(2) === 0
+            ? { endLine: startLine + rand(500) }
+            : {}),
+        });
+      }
+      const tools = toolsFor(workdir);
+      const text = textOf(
+        await getTool(tools, "read_files").execute(`p${trial}`, { files }),
+      );
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+        MAX_READ_FILES_BATCH_BYTES,
+      );
+      // The first file always contributes content (or its own error).
+      expect(text).toContain(files[0]?.path ?? "");
+    }
+    expect(seenBatchSizes).toEqual(new Set([1, 2, 3, 4, 5, 6, 7, 8]));
+  });
+
+  it("does not falsely dedup a full read_file after read_files clipped a long line to a smaller budget", async () => {
+    const workdir = makeTempDir();
+    // f1 uses ~40 KiB of the 48 KiB batch cap, leaving ~7-8 KiB for long.ts.
+    const fillerLine = "a".repeat(97);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => fillerLine).join("\n"),
+    );
+    const longLine = `HEAD_${"x".repeat(20_000)}_TAIL_${"y".repeat(40_000)}`;
+    writeFileSync(join(workdir, "long.ts"), longLine);
+
+    const tools = toolsFor(workdir);
+    const batchText = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [
+          { path: "f1.ts" },
+          { path: "long.ts", startLine: 1, endLine: 1 },
+        ],
+      }),
+    );
+    expect(Buffer.byteLength(batchText, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(batchText).toContain("HEAD_");
+    expect(batchText).not.toContain("_TAIL_");
+
+    // Follow-up read_file asks for the same line at the full 48 KiB budget:
+    // must return the fuller slice (containing _TAIL_), NOT an unchanged pointer.
+    const singleText = textOf(
+      await getTool(tools, "read_file").execute("c2", {
+        path: "long.ts",
+        startLine: 1,
+        endLine: 1,
+      }),
+    );
+    expect(singleText).not.toContain(UNCHANGED_MARKER);
+    expect(singleText).toContain("_TAIL_");
+
+    // A third read_file at the same 48 KiB budget DOES dedup now.
+    const singleAgain = textOf(
+      await getTool(tools, "read_file").execute("c3", {
+        path: "long.ts",
+        startLine: 1,
+        endLine: 1,
+      }),
+    );
+    expect(singleAgain).toContain(UNCHANGED_MARKER);
+  });
+
+  it("dedups a clipped read_files entry when an earlier read_file already read that line unclipped", async () => {
+    const workdir = makeTempDir();
+    // f1 uses ~40 KiB of the 48 KiB batch cap, leaving ~7 KiB for med.ts.
+    const fillerLine = "a".repeat(97);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => fillerLine).join("\n"),
+    );
+    // med.ts has one 12 KiB line (fits unclipped in read_file, clipped in the remaining batch budget).
+    writeFileSync(join(workdir, "med.ts"), "m".repeat(12_000));
+    writeFileSync(join(workdir, "tail.ts"), "export const tail = 'KEPT';\n");
+
+    const tools = toolsFor(workdir);
+    const full = textOf(
+      await getTool(tools, "read_file").execute("c1", { path: "med.ts" }),
+    );
+    expect(full).toContain("m".repeat(100));
+
+    // In the batch, med.ts should dedup to a short stub so tail.ts fits!
+    const batch = textOf(
+      await getTool(tools, "read_files").execute("c2", {
+        files: [{ path: "f1.ts" }, { path: "med.ts" }, { path: "tail.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(batch).toContain("File: med.ts (lines 1-1 of 1)");
+    expect(batch).toContain(UNCHANGED_MARKER);
+    expect(batch).not.toContain("exceeded");
+    expect(batch).toContain("File: tail.ts");
+    expect(batch).toContain("KEPT");
+  });
+
+  it("redacts secrets before truncating a long line at the byte cap", async () => {
+    const workdir = makeTempDir();
+    const secret = "sk-boundary-secret-9876543210";
+    // f1 leaves a smaller budget for secret.ts; place secret across the exact cut point.
+    const fillerLine = "a".repeat(97);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => fillerLine).join("\n"),
+    );
+    // Repeat the secret every 500 bytes across 16 KiB so one instance is guaranteed to cross the cut.
+    const segment = `${"p".repeat(471)}${secret}`;
+    writeFileSync(join(workdir, "secret.ts"), segment.repeat(35));
+
+    const tools = toolsFor(workdir, { secrets: [secret] });
+    const batch = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [
+          { path: "f1.ts" },
+          { path: "secret.ts", startLine: 1, endLine: 1 },
+        ],
+      }),
+    );
+    expect(batch).toContain("[REDACTED]");
+    // Not even a partial prefix of the secret may survive across the truncation cut.
+    expect(batch).not.toContain("sk-boundary-secret");
+  });
+
+  it("still includes a small file when less than 2 KiB remains in the batch budget", async () => {
+    const workdir = makeTempDir();
+    // Construct f1.ts to consume ~47 KiB (leaving ~1 KiB < 2 KiB in the 48 KiB batch cap).
+    const line = "k".repeat(115);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => line).join("\n"),
+    );
+    writeFileSync(join(workdir, "tiny.ts"), "export const tiny = 42;\n");
+
+    const tools = toolsFor(workdir);
+    const batch = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [{ path: "f1.ts" }, { path: "tiny.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(batch).toContain("File: f1.ts (lines 1-400 of 400)");
+    expect(batch).toContain("File: tiny.ts");
+    expect(batch).toContain("export const tiny = 42;");
+    expect(batch).not.toContain("not read: tiny.ts");
   });
 });
 

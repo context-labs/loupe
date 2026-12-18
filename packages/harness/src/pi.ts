@@ -28,6 +28,7 @@ import {
   type Model,
   type Models,
   type SimpleStreamOptions,
+  type ThinkingBudgets,
   type ToolCall,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
@@ -113,13 +114,30 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 const MAX_TRACE_PAYLOAD_CHARS = 2000;
 
 const DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.65;
-const DEFAULT_COMPACTION_KEEP_RECENT_TURNS = 3;
+/** Most-recent assistant turns (and their tool results) kept verbatim by compaction. */
+export const DEFAULT_COMPACTION_KEEP_RECENT_TURNS = 2;
 const DEFAULT_COMPACTION_MIN_FOLD_CHARS = 240;
 const COMPACTION_PREVIEW_CHARS = 160;
 const COMPACTION_CHARS_PER_TOKEN = 3.5;
 const COMPACTION_IMAGE_TOKENS = 1000;
-/** Absolute compaction trigger ceiling in tokens, independent of window size. */
-export const DEFAULT_COMPACTION_MAX_TOKENS = 256_000;
+/**
+ * Absolute compaction trigger ceiling in tokens, independent of window size.
+ * Kept well below large context windows: every turn re-sends the whole
+ * transcript, so uncompacted tool output grows input spend quadratically.
+ */
+export const DEFAULT_COMPACTION_MAX_TOKENS = 64_000;
+/**
+ * Approximate thinking characters per token, used to convert the client-side
+ * thinking char guard into a provider-native thinking budget.
+ */
+const THINKING_CHARS_PER_TOKEN = 4;
+/** Mirrors pi-ai's default per-level thinking budgets for token-based providers. */
+const PI_AI_DEFAULT_THINKING_BUDGETS = {
+  minimal: 1024,
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+} as const;
 
 const DEFAULT_MAX_TURN_RETRIES = 3;
 const DEFAULT_MAX_TOTAL_RETRIES = 6;
@@ -183,7 +201,12 @@ export type PiHarnessOptions = {
   readonly maxTurnThinkingMs?: number;
   /** Explicit prompt-cache retention preference passed to pi-ai. Defaults to "short". */
   readonly cacheRetention?: PromptCacheRetention;
-  /** Optional fallback model specs tried in order when the primary model fails. */
+  /**
+   * Optional fallback model specs tried in order when the primary model hits
+   * a provider failure (quota, exhausted 429/5xx retries, auth, availability).
+   * Client-side thinking-limit aborts never fail over; they step reasoning
+   * down on the same model.
+   */
   readonly fallbackModels?: readonly string[];
   /** Optional per-model contextWindow / maxTokens overrides (in addition to whipConfig.modelOverrides). */
   readonly modelOverrides?: Readonly<Record<string, WhipModelOverride>>;
@@ -197,11 +220,11 @@ export type PiHarnessOptions = {
   readonly retryMaxDelayMs?: number;
   /** Context compaction trigger ratio of model.contextWindow. Defaults to 0.65. */
   readonly compactionThresholdRatio?: number;
-  /** Number of most-recent turns kept verbatim during compaction. Defaults to 3. */
+  /** Number of most-recent turns kept verbatim during compaction. Defaults to 2. */
   readonly compactionKeepRecentTurns?: number;
   /**
    * Absolute compaction trigger ceiling in estimated tokens, applied as
-   * `min(contextWindow * ratio, compactionMaxTokens)`. Defaults to 256000.
+   * `min(contextWindow * ratio, compactionMaxTokens)`. Defaults to 64000.
    */
   readonly compactionMaxTokens?: number;
   /**
@@ -218,7 +241,7 @@ export type CompactPiContextOptions = {
   readonly contextWindow: number;
   /** Trigger threshold as a fraction of `contextWindow`. Defaults to 0.65. */
   readonly thresholdRatio?: number;
-  /** Number of most-recent assistant turns (and their tool results) preserved verbatim. Defaults to 3. */
+  /** Number of most-recent assistant turns (and their tool results) preserved verbatim. Defaults to 2. */
   readonly keepRecentTurns?: number;
   /** Minimum character length of a stale tool result before folding it. Defaults to 240. */
   readonly minFoldChars?: number;
@@ -818,12 +841,12 @@ export function estimatePiContextTokens(
   return Math.ceil(chars / COMPACTION_CHARS_PER_TOKEN) + imageTokens;
 }
 
-function summarizeToolCallTarget(call: ToolCall | undefined): string {
-  if (!call) return "";
-  const args = call.arguments;
-  const parts: string[] = [];
+/** Max `read_files` entries listed in a compacted summary. */
+const COMPACTION_MAX_LISTED_FILES = 8;
 
+function summarizePathRange(args: Record<string, unknown>): string | undefined {
   const path = typeof args["path"] === "string" ? args["path"] : undefined;
+  if (!path) return undefined;
   const startLine =
     typeof args["startLine"] === "number"
       ? args["startLine"]
@@ -841,13 +864,37 @@ function summarizeToolCallTarget(call: ToolCall | undefined): string {
           ? startLine + args["limit"] - 1
           : undefined;
 
-  if (path) {
-    if (startLine !== undefined && endLine !== undefined) {
-      parts.push(`${path}:${startLine}-${endLine}`);
-    } else if (startLine !== undefined) {
-      parts.push(`${path}:${startLine}+`);
-    } else {
-      parts.push(path);
+  if (endLine !== undefined) {
+    return `${path}:${startLine ?? 1}-${endLine}`;
+  }
+  if (startLine !== undefined) return `${path}:${startLine}+`;
+  return path;
+}
+
+function summarizeToolCallTarget(call: ToolCall | undefined): string {
+  if (!call) return "";
+  const args = call.arguments;
+  const parts: string[] = [];
+
+  const single = summarizePathRange(args);
+  if (single) parts.push(single);
+  // read_files batches: keep every path and line range so the model can
+  // re-read exactly what was folded.
+  const files = args["files"];
+  if (Array.isArray(files)) {
+    const listed: string[] = [];
+    for (const entry of files) {
+      if (listed.length >= COMPACTION_MAX_LISTED_FILES) break;
+      if (typeof entry !== "object" || entry === null) continue;
+      const target = summarizePathRange(entry as Record<string, unknown>);
+      if (target) listed.push(target);
+    }
+    if (listed.length > 0) {
+      const more =
+        files.length > listed.length
+          ? `, +${files.length - listed.length} more`
+          : "";
+      parts.push(`${listed.join(", ")}${more}`);
     }
   }
 
@@ -903,7 +950,10 @@ function foldToolResultMessage(
   const errorTag = message.isError ? ", error" : "";
   const summary =
     `[compacted tool_result ${message.toolName}${target}: ${lineCount} lines, ${fullText.length} chars${errorTag}]\n` +
-    `Preview: ${compactPreview}${suffix}`;
+    `Preview: ${compactPreview}${suffix}\n` +
+    `Re-run the tool on this target for full output.`;
+  // Never "fold" into something larger than the original.
+  if (summary.length >= fullText.length) return message;
 
   return {
     ...message,
@@ -966,15 +1016,25 @@ export function compactPiContextWithWatermark(
   }
 
   const assistantIndices: number[] = [];
-  const toolCallsById = new Map<string, ToolCall>();
+  // Associate each toolResult with the matching ToolCall from its preceding
+  // assistant turn(s) so a later turn reusing the same toolCall.id never
+  // mutates an earlier compacted summary and breaks prefix cache stability.
+  const precedingToolCallsById = new Map<string, ToolCall>();
+  const toolCallForResultIndex = new Map<number, ToolCall>();
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg && msg.role === "assistant") {
+    if (!msg) continue;
+    if (msg.role === "assistant") {
       assistantIndices.push(i);
       for (const block of msg.content) {
         if (block.type === "toolCall") {
-          toolCallsById.set(block.id, block);
+          precedingToolCallsById.set(block.id, block);
         }
+      }
+    } else if (msg.role === "toolResult") {
+      const call = precedingToolCallsById.get(msg.toolCallId);
+      if (call) {
+        toolCallForResultIndex.set(i, call);
       }
     }
   }
@@ -989,7 +1049,7 @@ export function compactPiContextWithWatermark(
       }
       return foldToolResultMessage(
         msg,
-        toolCallsById.get(msg.toolCallId),
+        toolCallForResultIndex.get(index),
         minFoldChars,
       );
     });
@@ -1267,6 +1327,169 @@ export function lengthRecoveryThinkingLevel(
     }
   }
   return baseLevel;
+}
+
+function supportsOffThinking(model: Model<Api>): boolean {
+  // Gemini 2.5 Pro is thinking-only on Google Generative AI and Vertex: pi-ai
+  // serializes "off" as thinkingBudget=0, which Google rejects (floor is 128,
+  // matching "minimal").
+  if (
+    (model.api === "google-generative-ai" || model.api === "google-vertex") &&
+    model.id.toLowerCase().includes("2.5-pro")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function usesTokenBudgetThinking(model: Model<Api>): boolean {
+  if (!model.reasoning) return false;
+  if (model.api === "anthropic-messages") {
+    return (
+      (model as Model<"anthropic-messages">).compat?.forceAdaptiveThinking !==
+      true
+    );
+  }
+  if (model.api === "google-generative-ai" || model.api === "google-vertex") {
+    const id = model.id.toLowerCase();
+    return (
+      id.includes("2.5-pro") ||
+      id.includes("2.5-flash-lite") ||
+      id.includes("2.5-flash")
+    );
+  }
+  return false;
+}
+
+function effectiveTokenBudgetForLevel(
+  model: Model<Api>,
+  level: ThinkingLevel,
+  thinkingBudgets?: ThinkingBudgets,
+): number | undefined {
+  if (level === "off" || !usesTokenBudgetThinking(model)) return undefined;
+  const native = nativeThinkingBudgetsForModel(model);
+  const key = level === "xhigh" || level === "max" ? "high" : level;
+  return thinkingBudgets?.[key] ?? native[key];
+}
+
+function rawThinkingLimitStepDown(
+  model: Model<Api>,
+  supported: readonly ThinkingLevel[],
+  current: ThinkingLevel,
+): ThinkingLevel | undefined {
+  const currentIdx = THINKING_LEVEL_ORDER.indexOf(current);
+  const first = lengthRecoveryThinkingLevel(model, current);
+  const firstIdx = THINKING_LEVEL_ORDER.indexOf(first);
+  if (
+    firstIdx !== -1 &&
+    (currentIdx === -1 || firstIdx < currentIdx) &&
+    supported.includes(first)
+  ) {
+    return first;
+  }
+  for (let i = 0; i < THINKING_LEVEL_ORDER.length; i++) {
+    if (currentIdx !== -1 && i >= currentIdx) break;
+    const candidate = THINKING_LEVEL_ORDER[i];
+    if (candidate && supported.includes(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Next reasoning level to retry with after a client-side thinking-limit abort,
+ * on the same model. First drops to at most `"low"` (like length recovery),
+ * then to the lowest supported level (respecting thinking-only models whose
+ * floor is `"minimal"`). When `thinkingBudgets` is provided on a token-budget
+ * model, skips lower levels that serialize to the exact same token budget as
+ * `current` so tight guards never repeat identical paid requests. Returns
+ * `undefined` when no strictly lower effective level exists, so the caller
+ * surfaces the limit instead of switching to a cold fallback model.
+ */
+export function thinkingLimitStepDownLevel(
+  model: Model<Api>,
+  current: ThinkingLevel,
+  thinkingBudgets?: ThinkingBudgets,
+): ThinkingLevel | undefined {
+  const allowOff = supportsOffThinking(model);
+  const supported = getSupportedThinkingLevels(model).filter(
+    (level) => allowOff || level !== "off",
+  );
+  const currentBudget = effectiveTokenBudgetForLevel(
+    model,
+    current,
+    thinkingBudgets,
+  );
+  let candidate = rawThinkingLimitStepDown(model, supported, current);
+  while (candidate !== undefined) {
+    if (currentBudget === undefined) return candidate;
+    const nextBudget = effectiveTokenBudgetForLevel(
+      model,
+      candidate,
+      thinkingBudgets,
+    );
+    if (nextBudget === undefined || nextBudget < currentBudget) {
+      return candidate;
+    }
+    candidate = rawThinkingLimitStepDown(model, supported, candidate);
+  }
+  return undefined;
+}
+
+type NativeThinkingBudgets = {
+  readonly minimal: number;
+  readonly low: number;
+  readonly medium: number;
+  readonly high: number;
+};
+
+function nativeThinkingBudgetsForModel(
+  model?: Model<Api>,
+): NativeThinkingBudgets {
+  if (
+    model &&
+    (model.api === "google-generative-ai" || model.api === "google-vertex")
+  ) {
+    const id = model.id.toLowerCase();
+    if (id.includes("2.5-pro")) {
+      return { minimal: 128, low: 2048, medium: 8192, high: 32768 };
+    }
+    if (id.includes("2.5-flash-lite")) {
+      return { minimal: 512, low: 2048, medium: 8192, high: 24576 };
+    }
+    if (id.includes("2.5-flash")) {
+      return { minimal: 128, low: 2048, medium: 8192, high: 24576 };
+    }
+  }
+  return PI_AI_DEFAULT_THINKING_BUDGETS;
+}
+
+/**
+ * Provider-native thinking budgets aligned with the client-side thinking char
+ * guard, so token-budget providers (Anthropic budget thinking, Gemini 2.5,
+ * Bedrock, budget-style OpenAI-compatible APIs) stop thinking on their own
+ * before the guard has to abort a paid stream. Only levels whose native default
+ * for `model` would exceed the guard are capped, so generous guards preserve
+ * higher per-model defaults (such as Gemini 2.5 Pro's 32,768 high budget).
+ * Effort-based providers ignore budgets. Returns `undefined` when the guard is
+ * disabled or already above every native level for `model`.
+ */
+export function thinkingBudgetsForCharLimit(
+  maxTurnThinkingChars: number,
+  model?: Model<Api>,
+): ThinkingBudgets | undefined {
+  if (!Number.isFinite(maxTurnThinkingChars) || maxTurnThinkingChars <= 0) {
+    return undefined;
+  }
+  const native = nativeThinkingBudgetsForModel(model);
+  const cap = Math.max(
+    native.minimal,
+    Math.floor(maxTurnThinkingChars / THINKING_CHARS_PER_TOKEN),
+  );
+  const budgets: ThinkingBudgets = {};
+  if (native.high > cap) budgets.high = cap;
+  if (native.medium > cap) budgets.medium = cap;
+  if (native.low > cap) budgets.low = cap;
+  return Object.keys(budgets).length > 0 ? budgets : undefined;
 }
 
 /**
@@ -2351,7 +2574,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
 
         void (async () => {
           let turnRetriesForModel = 0;
-          let usedThinkingStepDownForCandidate = false;
           turnThinkingOverride = undefined;
           let activeContext = context;
           let activeContextWindow = getActiveResolved().model.contextWindow;
@@ -2400,7 +2622,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             const previousModel = getActiveTraceModel();
             activeCandidateIndex = nextCandidateIndex;
             turnRetriesForModel = 0;
-            usedThinkingStepDownForCandidate = false;
             turnThinkingOverride = undefined;
             reportResolvedModel();
             const nextModel = getActiveResolved().model;
@@ -2449,6 +2670,17 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             const currentThinking = getActiveThinkingLevel(
               currentResolved.model,
             );
+            const currentThinkingBudgets = thinkingBudgetsForCharLimit(
+              maxTurnThinkingChars,
+              currentResolved.model,
+            );
+            const effectiveThinkingBudgets =
+              currentThinkingBudgets || streamOptions?.thinkingBudgets
+                ? {
+                    ...currentThinkingBudgets,
+                    ...streamOptions?.thinkingBudgets,
+                  }
+                : undefined;
             const attemptAbortController = new AbortController();
             const attemptSignal = AbortSignal.any([
               combinedSignal,
@@ -2482,6 +2714,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               ...(inHardWrapUpTurn ? { toolChoice: "none" as const } : {}),
               reasoning:
                 currentThinking === "off" ? undefined : currentThinking,
+              ...(currentThinking !== "off" && effectiveThinkingBudgets
+                ? { thinkingBudgets: effectiveThinkingBudgets }
+                : {}),
               signal: attemptSignal,
             };
 
@@ -2729,18 +2964,19 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             }
 
             if (thinkingViolation) {
-              const steppedDown = lengthRecoveryThinkingLevel(
+              // Thinking-limit aborts are not provider failures: retry on the
+              // same model with lower reasoning (keeping its warm prompt cache)
+              // and never fail over to a cold fallback model. Each step is
+              // strictly lower, so retries stay bounded within the turn.
+              const steppedDown = thinkingLimitStepDownLevel(
                 currentResolved.model,
                 currentThinking,
+                effectiveThinkingBudgets,
               );
-              if (
-                !usedThinkingStepDownForCandidate &&
-                steppedDown !== currentThinking
-              ) {
+              if (steppedDown !== undefined) {
                 if (attemptError) {
                   recordFailedAttemptUsage(attemptError);
                 }
-                usedThinkingStepDownForCandidate = true;
                 turnThinkingOverride = steppedDown;
                 log.warn(
                   "pi turn thinking limit exceeded; retrying attempt with stepped-down reasoning",
@@ -2766,12 +3002,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 elapsedMs: thinkingViolation.elapsedMs,
                 thinkingLevel: currentThinking,
               });
-
-              if (
-                switchToFallbackModel(attemptError, thinkingViolation.message)
-              ) {
-                continue;
-              }
 
               thinkingLimitError = new HarnessError(
                 thinkingViolation.message,
