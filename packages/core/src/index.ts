@@ -3060,7 +3060,9 @@ export async function produceReview(
     gitToken: req.gitToken,
     pullNumber: req.ref.pull_number,
     immutableSnapshot: true,
-    ...(req.scopeFiltered ? { preservePriorUnanchored: true } : {}),
+    ...(req.scopeFiltered
+      ? { preservePriorUnanchored: true, scopeFiltered: true }
+      : {}),
     ...(req.commentScope ? { commentScope: req.commentScope } : {}),
   });
 }
@@ -3205,6 +3207,8 @@ async function produceReviewCore(input: {
   readonly immutableSnapshot?: boolean;
   /** Partial (scope-filtered) run: carry prior unanchored blockers forward. */
   readonly preservePriorUnanchored?: boolean;
+  /** Ad-hoc scope-filtered run (e.g. CLI `--dir`): never consume/increment truncation streak or advance reviewer-wide checkpoint. */
+  readonly scopeFiltered?: boolean;
   /** Optional `commentScope` propagated onto `ProducedReview`. */
   readonly commentScope?: string;
 }): Promise<ProducedReview> {
@@ -7209,6 +7213,7 @@ async function produceReviewCore(input: {
     const truncatedCheckpointDecision = resolveTruncatedCheckpointDecision({
       diagnostics: baseDiagnostics,
       priorTruncatedStreak,
+      ...(input.scopeFiltered ? { scopeFiltered: true } : {}),
     });
     const diagnostics: ReviewDiagnostics =
       truncatedCheckpointDecision.advanceCheckpoint
@@ -7253,6 +7258,7 @@ async function produceReviewCore(input: {
 
     const nextPartialPatchState =
       patchIdSkipMode !== "off" &&
+      !input.scopeFiltered &&
       isTruncatedOnlyDegraded(diagnostics) &&
       !truncatedCheckpointDecision.advanceCheckpoint &&
       patchCoveredByAllLegs.size > 0 &&

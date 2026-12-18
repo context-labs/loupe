@@ -10,6 +10,7 @@ import {
   DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS,
   encodePartialPatchesMarker,
   encodeSummaryRow,
+  encodeSummaryState,
   getLastReviewed,
   getLastReviewedCheckpoint,
   isDegraded,
@@ -18,6 +19,8 @@ import {
   makeCombinedSummaryMarker,
   parseLastPartialPatchesMarker,
   parseLastPatchesMarker,
+  parseSummaryRow,
+  parseSummaryState,
   postReview,
   produceReview,
   renderDiagnostics,
@@ -1207,6 +1210,333 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(cp.degradedAttemptSha).toBe(head2);
       expect(cp.truncatedStreak).toBeUndefined();
       expect(cp.partialPatches).toBeUndefined();
+    }
+  });
+
+  it("preserves newer standalone SHA-less degraded findings and unanchored blockers during combined-summary consolidation", async () => {
+    const head1 = "9".repeat(40);
+    const head2 = "a".repeat(40);
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 40,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe review · ⚠️ 1 degraded",
+          "<!-- loupe:section:code:start -->",
+          "### code · ⚠️ degraded run",
+          "Earlier degraded run had no blockers.",
+          encodeSummaryRow({
+            verdict: "⚠️ degraded run",
+            scope: "4 files",
+            blockers: 0,
+            unanchoredBlockers: 0,
+            degraded: true,
+            truncatedStreak: 1,
+          }),
+          `<!-- loupe:summary:code degraded=1 attemptedSha=${head1} -->`,
+          "<!-- loupe:section:code:end -->",
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 0, u: 0, d: 1 } },
+          }),
+          makeCombinedSummaryMarker(),
+        ].join("\n\n"),
+      },
+      {
+        id: 41,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T12:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker · ⚠️ degraded",
+          "<sub>4 files</sub>",
+          "> [!CAUTION]\n> **1 blocking issue** found.",
+          "Found an unanchored shutdown race while turn-capped.",
+          "**Concerns**\n- **Blocker**: unanchored race condition during graceful shutdown",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker · ⚠️ degraded",
+            scope: "4 files",
+            sha: head2,
+            blockers: 1,
+            unanchoredBlockers: 1,
+            warnings: 1,
+            degraded: true,
+            truncatedStreak: 1,
+            findings: [
+              {
+                severity: "blocker",
+                path: "src/shutdown.ts",
+                line: 42,
+                title: "Race condition during graceful shutdown",
+              },
+            ],
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1, d: 1 } },
+          }),
+          `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments,
+    });
+    const docsOnlyCombined = [
+      "## 🔍 Loupe review",
+      "<!-- loupe:section:code:start -->",
+      "### code",
+      "<!-- loupe:stub:not-run -->",
+      "<!-- loupe:section:code:end -->",
+      "<!-- loupe:section:docs:start -->",
+      "### docs · ✅ No issues",
+      encodeSummaryRow({
+        verdict: "✅ No issues",
+        scope: "1 file",
+        clean: true,
+      }),
+      `<!-- loupe:summary:docs sha=${head2} -->`,
+      "<!-- loupe:section:docs:end -->",
+      makeCombinedSummaryMarker(),
+    ].join("\n");
+
+    const upserted = await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 17 },
+      docsOnlyCombined,
+    );
+
+    // Overview heading, alert banner, unified findings, visible concerns, row, and state all preserve the blocker.
+    expect(upserted.body).toContain("🔴 1 blocker");
+    expect(upserted.body).toContain("Race condition during graceful shutdown");
+    expect(upserted.body).toContain(
+      "unanchored race condition during graceful shutdown",
+    );
+    expect(upserted.body).toContain(
+      `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
+    );
+    const codeSection =
+      /<!-- loupe:section:code:start -->\n([\s\S]*?)\n<!-- loupe:section:code:end -->/.exec(
+        upserted.body,
+      )?.[1] ?? "";
+    const codeRow = parseSummaryRow(codeSection);
+    expect(codeRow?.blockers).toBe(1);
+    expect(codeRow?.unanchoredBlockers).toBe(1);
+    expect(codeRow?.degraded).toBe(true);
+    expect(codeRow?.truncatedStreak).toBe(1);
+    expect(codeRow?.findings?.[0]?.title).toBe(
+      "Race condition during graceful shutdown",
+    );
+
+    const state = parseSummaryState(upserted.body);
+    expect(state.found).toBe(true);
+    if (state.found && state.valid) {
+      expect(state.state.reviewers.code).toEqual({ b: 1, u: 1, d: 1 });
+    }
+    // Standalone comment #41 was retired as stale only after consolidating its blocker.
+    expect(issueComments[1]?.body).toContain("<!-- loupe:summary:stale -->");
+  });
+
+  it("does not consume, increment, or advance the reviewer-wide truncation streak on scopeFiltered (--dir) retries", async () => {
+    const truncDiag = makeBaseDiagnostics({ truncatedLegs: ["single"] });
+    expect(
+      resolveTruncatedCheckpointDecision({
+        diagnostics: truncDiag,
+        priorTruncatedStreak: 0,
+        scopeFiltered: true,
+      }),
+    ).toEqual({ advanceCheckpoint: false, nextTruncatedStreak: 0 });
+    expect(
+      resolveTruncatedCheckpointDecision({
+        diagnostics: truncDiag,
+        priorTruncatedStreak: 1,
+        scopeFiltered: true,
+      }),
+    ).toEqual({ advanceCheckpoint: false, nextTruncatedStreak: 1 });
+
+    const repo = initMultiCommitRepo();
+    const logger = makeLogger();
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+    }> = [];
+    const allPaths = [
+      "pkg-a/one.ts",
+      "pkg-a/two.ts",
+      "pkg-b/three.ts",
+      "pkg-b/four.ts",
+    ];
+    try {
+      // Seed clean baseline at head1.
+      repo.git(["checkout", repo.head1]);
+      const filesAtHead1 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head1, p),
+      }));
+      const cleanHarness: Harness = {
+        name: "fake-clean",
+        credentialKeys: [],
+        available: async () => true,
+        review: async () =>
+          JSON.stringify({
+            summary: "Clean baseline.",
+            findings: [],
+            concerns: [],
+          }),
+      };
+      const octokit1 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head1,
+        files: filesAtHead1,
+        issueComments,
+      });
+      const baseReq = {
+        ref: { owner: "o", repo: "r", pull_number: 18 },
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        logger,
+      } as const;
+      const p1 = await produceReview({
+        ...baseReq,
+        octokit: octokit1,
+        harness: cleanHarness,
+      });
+      await postReview(
+        octokit1,
+        { owner: "o", repo: "r", pull_number: 18 },
+        p1.review,
+        p1.inline,
+        p1.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: p1.headSha,
+          diagnostics: p1.diagnostics,
+          patchState: p1.patchState,
+          fileCount: p1.fileCount,
+        },
+      );
+
+      // Push 3 (head3) modifies both pkg-a/one.ts and pkg-b/four.ts relative to head1.
+      // Unfiltered run hits turn-cap -> attempt 1 holds head1 baseline with truncatedStreak=1.
+      repo.git(["checkout", repo.head3]);
+      const filesAtHead3 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head3, p),
+      }));
+      const truncHarness: Harness = {
+        name: "fake-trunc",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          return JSON.stringify({
+            summary: "Turn-capped.",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+      const octokit3 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head3,
+        files: filesAtHead3,
+        issueComments,
+        compareMap: new Map([
+          [
+            `${repo.head1}..${repo.head3}`,
+            [{ filename: "pkg-a/one.ts" }, { filename: "pkg-b/four.ts" }],
+          ],
+        ]),
+      });
+      const p2 = await produceReview({
+        ...baseReq,
+        octokit: octokit3,
+        harness: truncHarness,
+      });
+      expect(p2.truncatedStreak).toBe(1);
+      expect(p2.advanceDegradedCheckpoint).toBeUndefined();
+      await postReview(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        p2.review,
+        p2.inline,
+        p2.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: p2.headSha,
+          priorSha: p2.priorSha,
+          diagnostics: p2.diagnostics,
+          truncatedStreak: p2.truncatedStreak,
+          advanceDegradedCheckpoint: p2.advanceDegradedCheckpoint,
+          partialPatchState: p2.partialPatchState,
+          fileCount: p2.fileCount,
+        },
+      );
+
+      // Ad-hoc CLI retry with `--dir pkg-a` (`scopeFiltered: true`) also hits turn-cap:
+      // must NOT advance `sha=` to head3, must preserve truncatedStreak=1 and head1 baseline.
+      const pFiltered = await produceReview({
+        ...baseReq,
+        octokit: octokit3,
+        harness: truncHarness,
+        dirs: ["pkg-a"],
+        scopeFiltered: true,
+      });
+      expect(pFiltered.advanceDegradedCheckpoint).toBeUndefined();
+      expect(pFiltered.diagnostics.truncatedCheckpointAdvanced).toBeUndefined();
+      expect(pFiltered.truncatedStreak).toBe(1);
+      expect(pFiltered.partialPatchState).toBeUndefined();
+      await postReview(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        pFiltered.review,
+        pFiltered.inline,
+        pFiltered.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pFiltered.headSha,
+          priorSha: pFiltered.priorSha,
+          diagnostics: pFiltered.diagnostics,
+          truncatedStreak: pFiltered.truncatedStreak,
+          advanceDegradedCheckpoint: pFiltered.advanceDegradedCheckpoint,
+          partialPatchState: pFiltered.partialPatchState,
+          preservePriorUnanchored: pFiltered.preservePriorUnanchored,
+          fileCount: pFiltered.fileCount,
+        },
+      );
+
+      // Baseline is still head1 (NOT head3), so the next unfiltered retry still covers pkg-b/four.ts outside pkg-a.
+      const cpAfterFiltered = await getLastReviewedCheckpoint(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        "code",
+      );
+      expect(cpAfterFiltered.unknown).toBe(false);
+      if (!cpAfterFiltered.unknown) {
+        expect(cpAfterFiltered.sha).toBe(repo.head1);
+        expect(cpAfterFiltered.truncatedStreak).toBe(1);
+      }
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
     }
   });
 });
