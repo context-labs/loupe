@@ -8026,6 +8026,27 @@ export async function upsertCombinedSummary(
       );
       latestRetainedPatchesByReviewer.delete(resetToken);
     }
+    for (const degMatch of comment.body?.matchAll(
+      /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=[0-9a-f]{7,40} -->/g,
+    ) ?? []) {
+      const degToken = degMatch[1];
+      if (!degToken || newRunReviewers.has(degToken)) continue;
+      const parsedDeg = parseSummaryMarkerToken(degToken);
+      if (!parsedDeg || parsedDeg.scope !== scope) continue;
+      if (currentReviewers.has(degToken)) {
+        if (isStrictlyNewerThanPrior) {
+          supersededPreservedTokens.add(degToken);
+          latestRetainedByReviewer.delete(degToken);
+          latestRetainedPatchesByReviewer.delete(degToken);
+        }
+        continue;
+      }
+      // A newer SHA-less degraded marker means no complete baseline exists at
+      // this point in history; clear any older retained `sha=` so subsequent
+      // upserts (e.g., streaming progressive + final) cannot resurrect it.
+      latestRetainedByReviewer.delete(degToken);
+      latestRetainedPatchesByReviewer.delete(degToken);
+    }
   }
   if (supersededPreservedTokens.size > 0) {
     mergedBody = mergedBody.replace(

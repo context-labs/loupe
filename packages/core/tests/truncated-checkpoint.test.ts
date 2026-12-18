@@ -852,13 +852,25 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       makeCombinedSummaryMarker(),
     ].join("\n");
 
-    const upserted = await upsertCombinedSummary(
+    const upserted1 = await upsertCombinedSummary(
       octokit,
       { owner: "o", repo: "r", pull_number: 13 },
       nextCombined,
     );
-    expect(upserted.body).not.toContain(makeBaselineResetMarker("code"));
-    expect(upserted.body).not.toContain(`sha=${oldSha}`);
+    expect(upserted1.body).not.toContain(makeBaselineResetMarker("code"));
+    expect(upserted1.body).not.toContain(`sha=${oldSha}`);
+
+    // Upsert a second time (simulating streaming progressive + final summary):
+    // the older stale `sha=` comment must still NOT be resurrected now that the
+    // baseline-reset marker was replaced by the SHA-less degraded marker.
+    const upserted2 = await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 13 },
+      nextCombined,
+    );
+    expect(upserted2.body).not.toContain(makeBaselineResetMarker("code"));
+    expect(upserted2.body).not.toContain(`sha=${oldSha}`);
+
     const cp = await getLastReviewedCheckpoint(
       octokit,
       { owner: "o", repo: "r", pull_number: 13 },
