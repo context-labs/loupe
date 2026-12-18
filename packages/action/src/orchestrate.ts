@@ -832,9 +832,13 @@ function outcomeToSection(
     // prior section with an explicit clean row so stale blockers clear.
     const reason =
       outcome.result.summary.trim() || "No changed files in scope.";
+    const sha = outcome.result.reviewedHeadSha;
     row = {
       verdict: "➖ Not run",
       scope: reason,
+      ...(outcome.result.resetBaseline && sha && /^[0-9a-f]{40}$/.test(sha)
+        ? { clearedSha: sha }
+        : {}),
       notRun: true,
       blockers: 0,
       unanchoredBlockers: 0,
@@ -845,7 +849,6 @@ function outcomeToSection(
     // later revert to an older head's contents still yields a real delta. An
     // unmatched `whenChanged` trigger instead resets the baseline: in-scope
     // files may remain unreviewed, so the next trigger must review them all.
-    const sha = outcome.result.reviewedHeadSha;
     content = [
       encodeSummaryRow(row),
       SCOPE_CLEARED_STUB_MARKER,

@@ -4731,6 +4731,8 @@ export type CombinedSummaryRow = {
   readonly scope: string;
   readonly takeaway?: string;
   readonly sha?: string;
+  /** Head SHA at which a scope-cleared baseline reset ran (separate from incremental baseline). */
+  readonly clearedSha?: string;
   readonly commitUrl?: string;
   readonly priorSha?: string;
   readonly resolvedCount?: number;
@@ -4782,6 +4784,7 @@ const summaryRowSchema = z.object({
   scope: z.string(),
   takeaway: z.string().optional(),
   sha: z.string().optional(),
+  clearedSha: z.string().optional(),
   commitUrl: z.string().optional(),
   priorSha: z.string().optional(),
   resolvedCount: z.number().int().nonnegative().optional(),
@@ -6582,6 +6585,9 @@ export async function clearScopeClearedStandaloneSummary(
       encodeSummaryRow({
         verdict: "➖ Not run",
         scope: "No changed files in scope.",
+        ...(opts.resetBaseline && FULL_SHA_HEX_RE.test(opts.headSha)
+          ? { clearedSha: opts.headSha }
+          : {}),
         notRun: true,
         blockers: 0,
         unanchoredBlockers: 0,
@@ -7237,11 +7243,18 @@ export async function upsertCombinedSummary(
     priorReviewIds.push(...priorState.reviewIds);
   }
   for (const comment of activeSelfComments) {
-    if (
-      comment.id === prior?.id ||
-      typeof comment.body !== "string" ||
-      !isLegacySummaryComment(comment.body)
-    ) {
+    if (comment.id === prior?.id || typeof comment.body !== "string") {
+      continue;
+    }
+    // Also merge recorded review IDs from any duplicate trusted same-scope
+    // combined summaries created by concurrent first-run races so no recorded
+    // REQUEST_CHANGES ID is stranded under shared PATs.
+    const dupCombined = parseTrustedCombinedSummary(comment.body, scope);
+    if (dupCombined?.state?.reviewIds) {
+      priorReviewIds.push(...dupCombined.state.reviewIds);
+      continue;
+    }
+    if (!isLegacySummaryComment(comment.body)) {
       continue;
     }
     // Strict standalone structure (Loupe heading first, protected footer
@@ -9728,21 +9741,37 @@ export async function dismissStaleLoupeRequestChanges(
       const reviewer = match[1];
       const content = match[2];
       if (!reviewer || content === undefined) continue;
-      if (
-        !isAuthoritativeUnrecordedClearance(content, parseSummaryRow(content))
-      ) {
+      const parsedRow = parseSummaryRow(content);
+      if (!isAuthoritativeUnrecordedClearance(content, parsedRow)) {
         continue;
       }
       const lines = summaryLines(content);
+      const lastLine = lines[lines.length - 1] ?? "";
       const markerMatch =
-        /^<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40}) -->$/.exec(
-          lines[lines.length - 1] ?? "",
-        );
-      if (!markerMatch?.[1] || !markerMatch[2]) continue;
-      const parsed = parseSummaryMarkerToken(markerMatch[1]);
-      if (!parsed || parsed.scope !== expectedScope) continue;
-      if (parsed.reviewer !== reviewer) continue;
-      cleared.set(reviewer, markerMatch[2]);
+        /^<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40}) -->$/.exec(lastLine);
+      if (markerMatch?.[1] && markerMatch[2]) {
+        const parsed = parseSummaryMarkerToken(markerMatch[1]);
+        if (
+          parsed &&
+          parsed.scope === expectedScope &&
+          parsed.reviewer === reviewer
+        ) {
+          cleared.set(reviewer, markerMatch[2]);
+        }
+        continue;
+      }
+      // Scope-cleared baseline resets intentionally omit `sha=` from the
+      // summary marker so incremental baselines stay reset; verify them via
+      // the explicit `clearedSha` clearance metadata on `loupe:row`.
+      if (
+        parsedRow &&
+        isScopeClearedSection(content, parsedRow) &&
+        lastLine === makeBaselineResetMarker(reviewer, expectedScope) &&
+        parsedRow.clearedSha &&
+        FULL_SHA_HEX_RE.test(parsedRow.clearedSha)
+      ) {
+        cleared.set(reviewer, parsedRow.clearedSha);
+      }
     }
     return cleared;
   };
@@ -9856,6 +9885,7 @@ export async function dismissStaleLoupeRequestChanges(
         readonly state?: PersistedSummaryState;
         readonly scope?: string;
         readonly summaryTimeMs?: number;
+        readonly extraReviewIds: number[];
       }
     >();
     for (const c of orderSummaryCommentsByRecency(issueComments, self)) {
@@ -9865,14 +9895,21 @@ export async function dismissStaleLoupeRequestChanges(
       const parsed = parseTrustedCombinedSummary(c.body, scope ?? "*");
       if (!parsed) continue;
       const scopeKey = parsed.scope ?? "";
-      if (!combinedByScope.has(scopeKey)) {
+      const existing = combinedByScope.get(scopeKey);
+      if (!existing) {
         const summaryTimeMs = parseTimestampMs(c.updated_at ?? c.created_at);
         combinedByScope.set(scopeKey, {
           body: c.body,
           ...(parsed.state ? { state: parsed.state } : {}),
           ...(parsed.scope ? { scope: parsed.scope } : {}),
           ...(summaryTimeMs !== undefined ? { summaryTimeMs } : {}),
+          extraReviewIds: [],
         });
+      } else if (parsed.state?.reviewIds) {
+        // Merge recorded review IDs from older duplicate same-scope combined
+        // summaries while keeping the most recently updated summary authoritative
+        // for reviewer state and clearance.
+        existing.extraReviewIds.push(...parsed.state.reviewIds);
       }
     }
     let foundSummary = false;
@@ -9893,6 +9930,9 @@ export async function dismissStaleLoupeRequestChanges(
           return { dismissedReviewIds: [], skippedReason: summaryReason };
         }
         collectRecordedIds(combined.state);
+        for (const id of combined.extraReviewIds) {
+          recordedReviewIds.add(id);
+        }
         if (combined.scope) {
           for (const [reviewer, sha] of extractClearedCombinedReviewerShas(
             combined.body,
@@ -9951,19 +9991,25 @@ export async function dismissStaleLoupeRequestChanges(
       const trusted = parseAnyTrustedStandaloneSummary(summary.body);
       if (!scope || trusted?.scope === scope) {
         collectRecordedIds(trusted?.state);
+        const parsedRow = parseSummaryRow(summary.body);
+        const clearedSha =
+          trusted?.sha ??
+          (parsedRow &&
+          isScopeClearedSection(summary.body, parsedRow) &&
+          parsedRow.clearedSha &&
+          FULL_SHA_HEX_RE.test(parsedRow.clearedSha)
+            ? parsedRow.clearedSha
+            : undefined);
         if (
           trusted?.scope &&
           trusted.reviewer &&
-          trusted.sha &&
-          isAuthoritativeUnrecordedClearance(
-            summary.body,
-            parseSummaryRow(summary.body),
-          )
+          clearedSha &&
+          isAuthoritativeUnrecordedClearance(summary.body, parsedRow)
         ) {
           const summaryTimeMs = parseTimestampMs(
             summary.updated_at ?? summary.created_at,
           );
-          recordClearedReviewer(trusted.scope, trusted.reviewer, trusted.sha, {
+          recordClearedReviewer(trusted.scope, trusted.reviewer, clearedSha, {
             fromCurrentRun: false,
             ...(summaryTimeMs !== undefined ? { summaryTimeMs } : {}),
           });
