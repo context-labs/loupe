@@ -1905,17 +1905,18 @@ async function runReviewsInner(
           return undefined;
         }),
         typeof listResolvedLoupeFindings === "function"
-          ? listResolvedLoupeFindings(sharedOctokit, ref).catch(
-              (err: unknown) => {
-                logger.warn(
-                  "Could not prefetch resolved threads; continuing without",
-                  {
-                    error: err instanceof Error ? err.message : String(err),
-                  },
-                );
-                return undefined;
-              },
-            )
+          ? listResolvedLoupeFindings(sharedOctokit, ref, undefined, {
+              ...(config.commentScope ? { scope: config.commentScope } : {}),
+              matchScopeExactly: true,
+            }).catch((err: unknown) => {
+              logger.warn(
+                "Could not prefetch resolved threads; continuing without",
+                {
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
+              return undefined;
+            })
           : Promise.resolve(undefined),
         !full && typeof fetchPullHistory === "function"
           ? fetchPullHistory(sharedOctokit, ref).catch((err: unknown) => {
@@ -2598,18 +2599,26 @@ async function runReviewsInner(
               const publishResolved =
                 hasDismissableItems &&
                 typeof listResolvedLoupeFindings === "function"
-                  ? await listResolvedLoupeFindings(sharedOctokit, ref).catch(
-                      (err: unknown) => {
-                        logger.debug(
-                          "Publish-time resolved-thread refresh failed; using initial snapshot",
-                          {
-                            error:
-                              err instanceof Error ? err.message : String(err),
-                          },
-                        );
-                        return prefetchedResolved;
+                  ? await listResolvedLoupeFindings(
+                      sharedOctokit,
+                      ref,
+                      undefined,
+                      {
+                        ...(config.commentScope
+                          ? { scope: config.commentScope }
+                          : {}),
+                        matchScopeExactly: true,
                       },
-                    )
+                    ).catch((err: unknown) => {
+                      logger.debug(
+                        "Publish-time resolved-thread refresh failed; using initial snapshot",
+                        {
+                          error:
+                            err instanceof Error ? err.message : String(err),
+                        },
+                      );
+                      return prefetchedResolved;
+                    })
                   : prefetchedResolved;
 
               const singleReviewerModel =
@@ -3367,7 +3376,10 @@ async function runReviewsInner(
         p.outcome.produced.dropped.length > 0,
     );
     const refreshResolvedPromise = anyHasDismissable
-      ? listResolvedLoupeFindings(sharedOctokit, ref).catch((err: unknown) => {
+      ? listResolvedLoupeFindings(sharedOctokit, ref, undefined, {
+          ...(config.commentScope ? { scope: config.commentScope } : {}),
+          matchScopeExactly: true,
+        }).catch((err: unknown) => {
           logger.debug(
             "Publish-time resolved-thread refresh failed; using initial snapshot",
             {

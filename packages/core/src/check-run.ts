@@ -166,6 +166,12 @@ function describeDiagnosticsDegradation(
   if (Array.isArray(d.fallbackLegs) && d.fallbackLegs.length > 0) {
     parts.push(`fallback legs (${d.fallbackLegs.join(", ")})`);
   }
+  if (Array.isArray(d.truncatedLegs) && d.truncatedLegs.length > 0) {
+    parts.push(`turn-capped legs (${d.truncatedLegs.join(", ")})`);
+  }
+  if ((d.uncoveredFiles ?? 0) > 0) {
+    parts.push(`${d.uncoveredFiles} uncovered file(s)`);
+  }
   const malformed =
     (d.malformedDropped?.findings ?? 0) + (d.malformedDropped?.concerns ?? 0);
   if (malformed > 0) {

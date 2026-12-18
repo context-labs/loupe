@@ -5127,4 +5127,52 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("passes commentScope with matchScopeExactly to listOpenLoupeFindings on @loupe fix", async () => {
+    state.merged = false;
+    state.closed = false;
+    const { root, workDir } = setupRepo();
+    listOpenLoupeFindings.mockClear();
+    listOpenLoupeFindings.mockResolvedValueOnce([]);
+    try {
+      await handleComment(
+        {
+          ...eventConfig("@loupe fix", "OWNER", "alice"),
+          workdir: workDir,
+          commentScope: "frontend",
+        },
+        logger,
+      );
+      expect(listOpenLoupeFindings).toHaveBeenCalledTimes(1);
+      const scopedCall = listOpenLoupeFindings.mock.calls[0] as
+        | unknown[]
+        | undefined;
+      expect(scopedCall?.[4]).toEqual({
+        scope: "frontend",
+        matchScopeExactly: true,
+      });
+
+      listOpenLoupeFindings.mockClear();
+      listOpenLoupeFindings.mockResolvedValueOnce([]);
+      await handleComment(
+        {
+          ...eventConfig("@loupe fix blockers", "OWNER", "alice"),
+          workdir: workDir,
+        },
+        logger,
+      );
+      expect(listOpenLoupeFindings).toHaveBeenCalledTimes(1);
+      const unscopedCall = listOpenLoupeFindings.mock.calls[0] as
+        | unknown[]
+        | undefined;
+      expect(unscopedCall?.[4]).toEqual({
+        matchScopeExactly: true,
+      });
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      listOpenLoupeFindings.mockReset();
+      listOpenLoupeFindings.mockResolvedValue([]);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

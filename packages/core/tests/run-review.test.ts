@@ -7317,4 +7317,73 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     ).rejects.toMatchObject({ kind: "quota" });
     expect(calls).toBe(1);
   });
+
+  it("maps findings reported with sanitizePromptPath-escaped filenames back to the real PR path", async () => {
+    const weirdPath = "svc/weird\nname.ts";
+    const escapedPath = "svc/weird\\nname.ts";
+    const api = fakeOctokit({
+      files: [{ filename: weirdPath, patch: patchA }],
+    });
+    const { harness } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: escapedPath,
+          line: 2,
+          severity: "warning",
+          body: "caught bug on file with newline in name",
+        },
+      ]),
+    });
+
+    const res = await produceReview(
+      request(api, harness, checkout(), {
+        agentic: true,
+        verify: false,
+      }),
+    );
+
+    expect(res.diagnostics.outOfScopeDropped).toBe(0);
+    expect(res.inline).toHaveLength(1);
+    expect(res.inline[0]?.path).toBe(weirdPath);
+    expect(res.inline[0]?.line).toBe(2);
+  });
+
+  it("does not remap a literal-backslash context file path onto a newline focus file on incremental runs", async () => {
+    const newlineFocusPath = "svc/weird\nname.ts";
+    const literalContextPath = "svc/weird\\nname.ts";
+    const api = fakeOctokit({
+      priorSummarySha: SHA_A,
+      compare: [newlineFocusPath],
+      files: [
+        { filename: newlineFocusPath, patch: patchA },
+        { filename: literalContextPath, patch: patchA },
+      ],
+    });
+    const { harness } = fakeHarness({
+      agentic: reviewJson([
+        {
+          path: literalContextPath,
+          line: 2,
+          severity: "warning",
+          body: "finding on literal-backslash context file (raw spelling)",
+        },
+        {
+          path: "svc/weird\\\\nname.ts",
+          line: 2,
+          severity: "warning",
+          body: "finding on literal-backslash context file (escaped display spelling)",
+        },
+      ]),
+    });
+
+    const res = await produceReview(
+      request(api, harness, checkout(), {
+        agentic: true,
+        verify: false,
+      }),
+    );
+
+    expect(res.inline).toHaveLength(0);
+    expect(res.diagnostics.outOfScopeDropped).toBe(2);
+  });
 });

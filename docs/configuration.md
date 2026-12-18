@@ -290,7 +290,9 @@ Two scopes:
   excludes uncovered paths from prior-thread cleanup and baseline advancement),
   optional `Coverage` (non-sharded defensive case when `uncoveredFiles > 0`),
   `Turn-capped` (when `truncatedLegs` is non-empty after a non-inlined leg hit
-  its turn-limit wrap-up; observability-only and never degrades the run), and a
+  its turn-limit wrap-up, which marks the run degraded and blocks baseline
+  advancement and stale `REQUEST_CHANGES` dismissal; inlined wrap-up does not
+  populate `truncatedLegs` or degrade the run), and a
   conditional `Runtime` row (duration plus token/cache usage when reported). In
   combined
   summaries, passed (clean) reviewers group into one shared collapsed `<details>`

@@ -36,6 +36,7 @@ import {
   renderRuleGraduationMarkdown,
   renderScorecardMarkdown,
   parseSummaryRow,
+  resolvePatchIdSkipMode,
   resolvePrewarmPrefix,
   reviewResultFromProduced,
   runReplayEval,
@@ -514,9 +515,16 @@ export function resolveCliReviewerOptions({
     inlineDiffMaxChars: r.inlineDiffMaxChars ?? settings.inlineDiffMaxChars,
     sharding: r.sharding ?? settings.sharding,
     incremental: (() => {
-      const patchIdSkip =
+      const configured =
         r.incremental?.patchIdSkip ?? settings.incremental?.patchIdSkip;
-      return patchIdSkip !== undefined ? { patchIdSkip } : undefined;
+      const envOverride = process.env["LOUPE_PATCH_ID_SKIP"];
+      if (configured === undefined && !envOverride?.trim()) return undefined;
+      return {
+        patchIdSkip: resolvePatchIdSkipMode(
+          configured !== undefined ? { patchIdSkip: configured } : undefined,
+          envOverride,
+        ),
+      };
     })(),
     priorComments: cli.priorComments
       ? parsePriorComments(cli.priorComments)
@@ -1554,7 +1562,21 @@ program
                   incidentMemoryText: settings.incidentMemoryText,
                   inlineDiffMaxChars: settings.inlineDiffMaxChars,
                   sharding: settings.sharding,
-                  incremental: settings.incremental,
+                  incremental: (() => {
+                    const configured = settings.incremental?.patchIdSkip;
+                    const envOverride = process.env["LOUPE_PATCH_ID_SKIP"];
+                    if (configured === undefined && !envOverride?.trim()) {
+                      return undefined;
+                    }
+                    return {
+                      patchIdSkip: resolvePatchIdSkipMode(
+                        configured !== undefined
+                          ? { patchIdSkip: configured }
+                          : undefined,
+                        envOverride,
+                      ),
+                    };
+                  })(),
                   ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
                 }),

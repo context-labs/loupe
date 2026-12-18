@@ -103,23 +103,20 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MANIFEST_BASENAME_RE =
-  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
+  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|yarn\.lock|[tj]sconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
 const NON_SOURCE_CALLER_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
 
 /**
- * Resolve the effective `patchIdSkip` mode, honoring `LOUPE_PATCH_ID_SKIP=off`
- * as an unconditional kill switch that overrides `"on"` and `"shadow"`.
+ * Resolve the effective `patchIdSkip` mode, honoring an explicit override (such
+ * as `LOUPE_PATCH_ID_SKIP=off` passed from the Action/CLI config layer) as an
+ * unconditional kill switch that overrides `"on"` and `"shadow"`.
  */
 export function resolvePatchIdSkipMode(
   config?: IncrementalConfig,
   envOverride?: string,
 ): PatchIdSkipMode {
-  const rawEnv = (
-    envOverride !== undefined ? envOverride : process.env["LOUPE_PATCH_ID_SKIP"]
-  )
-    ?.trim()
-    .toLowerCase();
+  const rawEnv = envOverride?.trim().toLowerCase();
   if (rawEnv === "off" || rawEnv === "shadow" || rawEnv === "on") {
     return rawEnv;
   }
@@ -529,19 +526,33 @@ function readWorkdirFile(workdir: string, repoPath: string): string | null {
   return res.status === "ok" ? res.text : null;
 }
 
-function resolveRelativeTsJsSpecifiers(
+function joinRepoPath(baseDir: string, rel: string): string | undefined {
+  const cleanRel = rel.replace(/\\/g, "/");
+  if (!cleanRel || cleanRel.startsWith("/")) return undefined;
+  const normalizedBase =
+    !baseDir || baseDir === "." ? "" : baseDir.replace(/\\/g, "/");
+  const joined = posix.normalize(
+    normalizedBase ? posix.join(normalizedBase, cleanRel) : cleanRel,
+  );
+  if (joined === "." || joined === "") return "";
+  if (joined.startsWith("..") || joined.startsWith("/")) return undefined;
+  return joined.replace(/^\.\//, "");
+}
+
+function expandTsJsRepoTarget(
   workdir: string,
-  fromRepoPath: string,
-  specifier: string,
+  repoTarget: string,
 ): {
   readonly existing: readonly string[];
   readonly candidates: readonly string[];
 } {
-  const fromDir = posix.dirname(fromRepoPath);
-  const joined = posix.normalize(
-    fromDir === "." ? specifier : posix.join(fromDir, specifier),
-  );
-  if (joined.startsWith("..") || joined.startsWith("/")) {
+  const joined = posix.normalize(repoTarget.replace(/\\/g, "/"));
+  if (
+    !joined ||
+    joined === "." ||
+    joined.startsWith("..") ||
+    joined.startsWith("/")
+  ) {
     return { existing: [], candidates: [] };
   }
 
@@ -594,6 +605,685 @@ function resolveRelativeTsJsSpecifiers(
     }
   }
   return { existing, candidates };
+}
+
+function resolveRelativeTsJsSpecifiers(
+  workdir: string,
+  fromRepoPath: string,
+  specifier: string,
+): {
+  readonly existing: readonly string[];
+  readonly candidates: readonly string[];
+} {
+  const fromDir = posix.dirname(fromRepoPath);
+  const joined = joinRepoPath(fromDir === "." ? "" : fromDir, specifier);
+  if (!joined) return { existing: [], candidates: [] };
+  return expandTsJsRepoTarget(workdir, joined);
+}
+
+const MAX_TSCONFIG_EXTENDS_DEPTH = 16;
+
+type TsConfigPathTarget = {
+  readonly template: string;
+  readonly configDirAnchored: boolean;
+};
+
+type TsConfigPathRule = {
+  readonly pattern: string;
+  readonly targets: readonly TsConfigPathTarget[];
+  readonly pathsBaseDir: string;
+  readonly leafConfigDir: string;
+};
+
+type ResolvedTsConfig =
+  | { readonly status: "none" }
+  | { readonly status: "invalid" }
+  | {
+      readonly status: "ok";
+      readonly baseUrlDir?: string;
+      readonly paths: readonly TsConfigPathRule[];
+      readonly configFiles: readonly string[];
+    };
+
+type ResolvedPackageImports =
+  | { readonly status: "none" }
+  | { readonly status: "invalid" }
+  | {
+      readonly status: "ok";
+      readonly pkgDir: string;
+      readonly configFile: string;
+      readonly imports: Readonly<Record<string, unknown>>;
+    };
+
+type TsJsResolutionCache = {
+  readonly tsconfigByDir: Map<string, ResolvedTsConfig>;
+  readonly pkgImportsByDir: Map<string, ResolvedPackageImports>;
+};
+
+function createTsJsResolutionCache(): TsJsResolutionCache {
+  return {
+    tsconfigByDir: new Map(),
+    pkgImportsByDir: new Map(),
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strip JSONC `//` line comments, `/* * /` block comments, and trailing commas
+ * outside string literals. Returns `null` on unclosed strings or block comments
+ * so malformed `tsconfig.json` files fail open instead of parsing loosely.
+ */
+function stripJsoncCommentsAndTrailingCommas(raw: string): string | null {
+  const src = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const noComments: string[] = [];
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src.charAt(i);
+    const next = src.charAt(i + 1);
+    if (ch === '"') {
+      noComments.push(ch);
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        const c = src.charAt(i);
+        noComments.push(c);
+        if (c === "\\") {
+          if (i + 1 >= n) return null;
+          noComments.push(src.charAt(i + 1));
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === '"') {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src.charAt(i) !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      let closed = false;
+      while (i < n) {
+        if (src.charAt(i) === "*" && src.charAt(i + 1) === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
+        if (src.charAt(i) === "\n") noComments.push("\n");
+        i += 1;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    noComments.push(ch);
+    i += 1;
+  }
+
+  const stripped = noComments.join("");
+  const out: string[] = [];
+  const m = stripped.length;
+  let j = 0;
+  while (j < m) {
+    const ch = stripped.charAt(j);
+    if (ch === '"') {
+      out.push(ch);
+      j += 1;
+      while (j < m) {
+        const c = stripped.charAt(j);
+        out.push(c);
+        if (c === "\\" && j + 1 < m) {
+          out.push(stripped.charAt(j + 1));
+          j += 2;
+          continue;
+        }
+        j += 1;
+        if (c === '"') break;
+      }
+      continue;
+    }
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < m && /\s/.test(stripped.charAt(k))) k += 1;
+      if (k < m && (stripped.charAt(k) === "}" || stripped.charAt(k) === "]")) {
+        j += 1;
+        continue;
+      }
+    }
+    out.push(ch);
+    j += 1;
+  }
+  return out.join("");
+}
+
+function resolveConfigDirPath(
+  configDir: string,
+  leafConfigDir: string,
+  rawPath: string,
+): string | undefined {
+  const clean = rawPath.replace(/\\/g, "/");
+  if (clean === "${configDir}") return leafConfigDir;
+  if (clean.startsWith("${configDir}/")) {
+    return joinRepoPath(leafConfigDir, clean.slice("${configDir}/".length));
+  }
+  return joinRepoPath(configDir, clean);
+}
+
+function resolveExistingTsConfigExtends(
+  workdir: string,
+  configDir: string,
+  leafConfigDir: string,
+  rawExtends: string,
+):
+  | { readonly status: "found"; readonly repoPath: string }
+  | { readonly status: "external" }
+  | { readonly status: "invalid" } {
+  const clean = rawExtends.replace(/\\/g, "/").trim();
+  if (!clean) return { status: "invalid" };
+  const isLocal =
+    clean.startsWith("./") ||
+    clean.startsWith("../") ||
+    clean === "." ||
+    clean === ".." ||
+    clean.startsWith("${configDir}");
+  if (!isLocal) {
+    return { status: "external" };
+  }
+  const base = resolveConfigDirPath(configDir, leafConfigDir, clean);
+  if (base === undefined) return { status: "invalid" };
+  const candidates = base.endsWith(".json")
+    ? [base]
+    : base === ""
+      ? ["tsconfig.json"]
+      : [`${base}.json`, `${base}/tsconfig.json`, base];
+  for (const cand of candidates) {
+    const res = readWorkdirFileStatus(workdir, cand);
+    if (res.status === "ok") return { status: "found", repoPath: cand };
+    if (res.status === "unreadable") return { status: "invalid" };
+  }
+  return { status: "invalid" };
+}
+
+function loadTsConfigFile(
+  workdir: string,
+  configRepoPath: string,
+  leafConfigDir: string,
+  visited: ReadonlySet<string>,
+  depth: number,
+  includeReferences: boolean,
+): ResolvedTsConfig {
+  if (depth > MAX_TSCONFIG_EXTENDS_DEPTH || visited.has(configRepoPath)) {
+    return { status: "invalid" };
+  }
+  const readRes = readWorkdirFileStatus(workdir, configRepoPath);
+  if (readRes.status !== "ok") return { status: "invalid" };
+
+  const jsonText = stripJsoncCommentsAndTrailingCommas(readRes.text);
+  if (jsonText === null) return { status: "invalid" };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return { status: "invalid" };
+  }
+  if (!isPlainRecord(parsed)) return { status: "invalid" };
+
+  const rawDir = posix.dirname(configRepoPath);
+  const configDir = rawDir === "." ? "" : rawDir;
+  const nextVisited = new Set(visited);
+  nextVisited.add(configRepoPath);
+
+  let inheritedBaseUrlDir: string | undefined;
+  let inheritedPaths: readonly TsConfigPathRule[] = [];
+  const loadedConfigFiles = new Set<string>([configRepoPath]);
+
+  if (parsed["extends"] !== undefined) {
+    const extList =
+      typeof parsed["extends"] === "string"
+        ? [parsed["extends"]]
+        : Array.isArray(parsed["extends"])
+          ? parsed["extends"]
+          : null;
+    if (extList === null) return { status: "invalid" };
+    for (const entry of extList) {
+      if (typeof entry !== "string") return { status: "invalid" };
+      const target = resolveExistingTsConfigExtends(
+        workdir,
+        configDir,
+        leafConfigDir,
+        entry,
+      );
+      if (target.status === "invalid") return { status: "invalid" };
+      if (target.status === "external") continue;
+      const parent = loadTsConfigFile(
+        workdir,
+        target.repoPath,
+        leafConfigDir,
+        nextVisited,
+        depth + 1,
+        false,
+      );
+      if (parent.status === "invalid") return { status: "invalid" };
+      if (parent.status === "ok") {
+        for (const cfg of parent.configFiles) loadedConfigFiles.add(cfg);
+        if (parent.baseUrlDir !== undefined) {
+          inheritedBaseUrlDir = parent.baseUrlDir;
+        }
+        if (parent.paths.length > 0) {
+          inheritedPaths = parent.paths;
+        }
+      }
+    }
+  }
+
+  let ownBaseUrlDir: string | undefined;
+  let ownPaths: TsConfigPathRule[] | undefined;
+
+  if (parsed["compilerOptions"] !== undefined) {
+    if (!isPlainRecord(parsed["compilerOptions"])) {
+      return { status: "invalid" };
+    }
+    const co = parsed["compilerOptions"];
+    if (co["baseUrl"] !== undefined) {
+      if (typeof co["baseUrl"] !== "string") return { status: "invalid" };
+      const resolvedBaseUrl = resolveConfigDirPath(
+        configDir,
+        leafConfigDir,
+        co["baseUrl"],
+      );
+      if (resolvedBaseUrl === undefined) return { status: "invalid" };
+      ownBaseUrlDir = resolvedBaseUrl;
+    }
+    if (co["paths"] !== undefined) {
+      if (!isPlainRecord(co["paths"])) return { status: "invalid" };
+      ownPaths = [];
+      for (const [pattern, rawTargets] of Object.entries(co["paths"])) {
+        if (!Array.isArray(rawTargets)) return { status: "invalid" };
+        const targets: TsConfigPathTarget[] = [];
+        for (const t of rawTargets) {
+          if (typeof t !== "string") return { status: "invalid" };
+          const clean = t.replace(/\\/g, "/");
+          if (clean === "${configDir}") {
+            targets.push({ template: ".", configDirAnchored: true });
+          } else if (clean.startsWith("${configDir}/")) {
+            targets.push({
+              template: clean.slice("${configDir}/".length),
+              configDirAnchored: true,
+            });
+          } else {
+            targets.push({ template: clean, configDirAnchored: false });
+          }
+        }
+        ownPaths.push({
+          pattern,
+          targets,
+          pathsBaseDir: configDir,
+          leafConfigDir,
+        });
+      }
+    }
+  }
+
+  let effectiveBaseUrlDir = ownBaseUrlDir ?? inheritedBaseUrlDir;
+  let effectivePaths: readonly TsConfigPathRule[] = ownPaths ?? inheritedPaths;
+
+  // Solution-style root tsconfig (`"files": [], "references": [{ "path": "./tsconfig.app.json" }]`)
+  if (
+    includeReferences &&
+    effectivePaths.length === 0 &&
+    effectiveBaseUrlDir === undefined &&
+    Array.isArray(parsed["references"]) &&
+    parsed["references"].length > 0
+  ) {
+    const refPaths: TsConfigPathRule[] = [];
+    for (const refEntry of parsed["references"]) {
+      if (!isPlainRecord(refEntry) || typeof refEntry["path"] !== "string") {
+        continue;
+      }
+      const refTarget = resolveExistingTsConfigExtends(
+        workdir,
+        configDir,
+        leafConfigDir,
+        refEntry["path"].startsWith(".") ||
+          refEntry["path"].startsWith("${configDir}")
+          ? refEntry["path"]
+          : `./${refEntry["path"]}`,
+      );
+      if (refTarget.status !== "found") continue;
+      const refDirRaw = posix.dirname(refTarget.repoPath);
+      const refDir = refDirRaw === "." ? "" : refDirRaw;
+      const refLoaded = loadTsConfigFile(
+        workdir,
+        refTarget.repoPath,
+        refDir,
+        nextVisited,
+        depth + 1,
+        false,
+      );
+      if (refLoaded.status === "invalid") return { status: "invalid" };
+      if (refLoaded.status === "ok") {
+        for (const cfg of refLoaded.configFiles) loadedConfigFiles.add(cfg);
+        if (
+          effectiveBaseUrlDir === undefined &&
+          refLoaded.baseUrlDir !== undefined
+        ) {
+          effectiveBaseUrlDir = refLoaded.baseUrlDir;
+        }
+        refPaths.push(...refLoaded.paths);
+      }
+    }
+    if (refPaths.length > 0) {
+      effectivePaths = refPaths;
+    }
+  }
+
+  return {
+    status: "ok",
+    ...(effectiveBaseUrlDir !== undefined
+      ? { baseUrlDir: effectiveBaseUrlDir }
+      : {}),
+    paths: effectivePaths,
+    configFiles: [...loadedConfigFiles],
+  };
+}
+
+function ancestorDirs(filePath: string): readonly string[] {
+  const dirs: string[] = [];
+  let cur = posix.dirname(filePath.replace(/\\/g, "/"));
+  if (cur === ".") cur = "";
+  for (;;) {
+    dirs.push(cur);
+    if (!cur) break;
+    const parent = posix.dirname(cur);
+    cur = parent === "." || parent === cur ? "" : parent;
+  }
+  return dirs;
+}
+
+function loadTsConfigForFile(
+  workdir: string,
+  filePath: string,
+  cache: TsJsResolutionCache,
+): ResolvedTsConfig {
+  const startDirRaw = posix.dirname(filePath.replace(/\\/g, "/"));
+  const startDir = startDirRaw === "." ? "" : startDirRaw;
+  const cached = cache.tsconfigByDir.get(startDir);
+  if (cached) return cached;
+
+  const dirs = ancestorDirs(filePath);
+  for (const dir of dirs) {
+    for (const filename of ["tsconfig.json", "jsconfig.json"]) {
+      const candidate = dir ? `${dir}/${filename}` : filename;
+      const st = readWorkdirFileStatus(workdir, candidate);
+      if (st.status === "missing") continue;
+      const loaded =
+        st.status === "unreadable"
+          ? ({ status: "invalid" } as const)
+          : loadTsConfigFile(workdir, candidate, dir, new Set(), 0, true);
+      cache.tsconfigByDir.set(startDir, loaded);
+      return loaded;
+    }
+  }
+
+  const none: ResolvedTsConfig = { status: "none" };
+  cache.tsconfigByDir.set(startDir, none);
+  return none;
+}
+
+function loadNearestPackageImportsForFile(
+  workdir: string,
+  filePath: string,
+  cache: TsJsResolutionCache,
+): ResolvedPackageImports {
+  const startDirRaw = posix.dirname(filePath.replace(/\\/g, "/"));
+  const startDir = startDirRaw === "." ? "" : startDirRaw;
+  const cached = cache.pkgImportsByDir.get(startDir);
+  if (cached) return cached;
+
+  const dirs = ancestorDirs(filePath);
+  for (const dir of dirs) {
+    const candidate = dir ? `${dir}/package.json` : "package.json";
+    const st = readWorkdirFileStatus(workdir, candidate);
+    if (st.status === "missing") continue;
+    if (st.status === "unreadable") {
+      const invalid: ResolvedPackageImports = { status: "invalid" };
+      cache.pkgImportsByDir.set(startDir, invalid);
+      return invalid;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(st.text);
+    } catch {
+      const invalid: ResolvedPackageImports = { status: "invalid" };
+      cache.pkgImportsByDir.set(startDir, invalid);
+      return invalid;
+    }
+    if (!isPlainRecord(parsed)) {
+      const invalid: ResolvedPackageImports = { status: "invalid" };
+      cache.pkgImportsByDir.set(startDir, invalid);
+      return invalid;
+    }
+    const rawImports = parsed["imports"];
+    if (rawImports !== undefined && !isPlainRecord(rawImports)) {
+      const invalid: ResolvedPackageImports = { status: "invalid" };
+      cache.pkgImportsByDir.set(startDir, invalid);
+      return invalid;
+    }
+    const ok: ResolvedPackageImports = {
+      status: "ok",
+      pkgDir: dir,
+      configFile: candidate,
+      imports: rawImports ?? {},
+    };
+    cache.pkgImportsByDir.set(startDir, ok);
+    return ok;
+  }
+
+  const none: ResolvedPackageImports = { status: "none" };
+  cache.pkgImportsByDir.set(startDir, none);
+  return none;
+}
+
+function matchWildcardPattern(
+  pattern: string,
+  specifier: string,
+):
+  | {
+      readonly matched: true;
+      readonly star: string;
+      readonly prefixLen: number;
+    }
+  | { readonly matched: false } {
+  const starIdx = pattern.indexOf("*");
+  if (starIdx < 0) {
+    return pattern === specifier
+      ? { matched: true, star: "", prefixLen: pattern.length }
+      : { matched: false };
+  }
+  if (pattern.indexOf("*", starIdx + 1) >= 0) {
+    return { matched: false };
+  }
+  const prefix = pattern.slice(0, starIdx);
+  const suffix = pattern.slice(starIdx + 1);
+  if (
+    specifier.length >= prefix.length + suffix.length &&
+    specifier.startsWith(prefix) &&
+    specifier.endsWith(suffix)
+  ) {
+    const star = specifier.slice(
+      prefix.length,
+      suffix.length > 0 ? specifier.length - suffix.length : undefined,
+    );
+    return { matched: true, star, prefixLen: prefix.length };
+  }
+  return { matched: false };
+}
+
+function resolveTsConfigPathAlias(
+  workdir: string,
+  config: Extract<ResolvedTsConfig, { readonly status: "ok" }>,
+  specifier: string,
+): {
+  readonly matched: boolean;
+  readonly existing: readonly string[];
+  readonly candidates: readonly string[];
+} {
+  if (config.paths.length === 0) {
+    return { matched: false, existing: [], candidates: [] };
+  }
+
+  const exactMatches: Array<{
+    readonly rule: TsConfigPathRule;
+    readonly star: string;
+  }> = [];
+  const wildcardMatches: Array<{
+    readonly rule: TsConfigPathRule;
+    readonly star: string;
+    readonly prefixLen: number;
+  }> = [];
+
+  for (const rule of config.paths) {
+    const m = matchWildcardPattern(rule.pattern, specifier);
+    if (!m.matched) continue;
+    if (!rule.pattern.includes("*")) {
+      exactMatches.push({ rule, star: "" });
+    } else {
+      wildcardMatches.push({ rule, star: m.star, prefixLen: m.prefixLen });
+    }
+  }
+
+  let selected: Array<{
+    readonly rule: TsConfigPathRule;
+    readonly star: string;
+  }>;
+  if (exactMatches.length > 0) {
+    selected = exactMatches;
+  } else if (wildcardMatches.length > 0) {
+    let bestPrefixLen = -1;
+    for (const m of wildcardMatches) {
+      if (m.prefixLen > bestPrefixLen) bestPrefixLen = m.prefixLen;
+    }
+    selected = wildcardMatches
+      .filter((m) => m.prefixLen === bestPrefixLen)
+      .map(({ rule, star }) => ({ rule, star }));
+  } else {
+    return { matched: false, existing: [], candidates: [] };
+  }
+
+  const existing: string[] = [];
+  const candidates: string[] = [];
+  const seenExisting = new Set<string>();
+  const seenCandidates = new Set<string>();
+
+  for (const { rule, star } of selected) {
+    const hasWildcard = rule.pattern.includes("*");
+    for (const target of rule.targets) {
+      const substituted = hasWildcard
+        ? target.template.replace("*", star)
+        : target.template;
+      const baseDirs = target.configDirAnchored
+        ? [rule.leafConfigDir]
+        : config.baseUrlDir !== undefined &&
+            config.baseUrlDir !== rule.pathsBaseDir
+          ? [config.baseUrlDir, rule.pathsBaseDir]
+          : [config.baseUrlDir ?? rule.pathsBaseDir];
+      for (const baseDir of baseDirs) {
+        const repoPath = joinRepoPath(baseDir, substituted);
+        if (!repoPath) continue;
+        const expanded = expandTsJsRepoTarget(workdir, repoPath);
+        for (const c of expanded.candidates) {
+          if (!seenCandidates.has(c)) {
+            seenCandidates.add(c);
+            candidates.push(c);
+          }
+        }
+        for (const e of expanded.existing) {
+          if (!seenExisting.has(e)) {
+            seenExisting.add(e);
+            existing.push(e);
+          }
+        }
+      }
+    }
+  }
+
+  return { matched: true, existing, candidates };
+}
+
+function collectPackageImportStrings(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectPackageImportStrings(item, out);
+    }
+    return;
+  }
+  if (isPlainRecord(value)) {
+    for (const nested of Object.values(value)) {
+      collectPackageImportStrings(nested, out);
+    }
+  }
+}
+
+function resolvePackageSubpathImport(
+  pkgImports: Readonly<Record<string, unknown>>,
+  specifier: string,
+): { readonly matched: boolean; readonly targets: readonly string[] } {
+  const exact = Object.prototype.hasOwnProperty.call(pkgImports, specifier)
+    ? pkgImports[specifier]
+    : undefined;
+  if (exact !== undefined) {
+    const rawTargets: string[] = [];
+    collectPackageImportStrings(exact, rawTargets);
+    return { matched: rawTargets.length > 0, targets: rawTargets };
+  }
+
+  let bestPrefixLen = -1;
+  let bestMatches: Array<{ readonly value: unknown; readonly star: string }> =
+    [];
+  for (const [pattern, value] of Object.entries(pkgImports)) {
+    if (!pattern.includes("*")) continue;
+    const m = matchWildcardPattern(pattern, specifier);
+    if (!m.matched) continue;
+    if (m.prefixLen > bestPrefixLen) {
+      bestPrefixLen = m.prefixLen;
+      bestMatches = [{ value, star: m.star }];
+    } else if (m.prefixLen === bestPrefixLen) {
+      bestMatches.push({ value, star: m.star });
+    }
+  }
+  if (bestMatches.length === 0) {
+    return { matched: false, targets: [] };
+  }
+
+  const targets: string[] = [];
+  const seen = new Set<string>();
+  for (const { value, star } of bestMatches) {
+    const rawTargets: string[] = [];
+    collectPackageImportStrings(value, rawTargets);
+    for (const raw of rawTargets) {
+      const substituted = raw.replaceAll("*", star);
+      if (!seen.has(substituted)) {
+        seen.add(substituted);
+        targets.push(substituted);
+      }
+    }
+  }
+  return { matched: targets.length > 0, targets };
 }
 
 function collectTsJsSpecifiers(
@@ -858,6 +1548,7 @@ function stripRustCommentsAndStrings(source: string): string | null {
 export function extractFileDependencies(
   workdir: string,
   filePath: string,
+  resolutionCache?: TsJsResolutionCache,
 ): ExtractedDependencies {
   const source = readWorkdirFile(workdir, filePath);
   if (source === null) {
@@ -874,6 +1565,7 @@ export function extractFileDependencies(
   };
 
   if (TS_JS_EXT_RE.test(filePath)) {
+    const cache = resolutionCache ?? createTsJsResolutionCache();
     const rootParsed = collectTsJsSpecifiers(filePath, source, false);
     if (!rootParsed.ok) {
       return { ok: false, resolvedPaths: new Set(), nonRelativeSpecifiers: [] };
@@ -882,11 +1574,41 @@ export function extractFileDependencies(
     const queue: Array<{ readonly path: string; readonly depth: number }> = [];
     const visited = new Set<string>([filePath]);
 
+    const recordTsJsTargets = (
+      existing: readonly string[],
+      candidates: readonly string[],
+      depth: number,
+    ): void => {
+      for (const target of candidates) {
+        resolvedPaths.add(target);
+        if (
+          depth < MAX_REEXPORT_DEPTH &&
+          existing.includes(target) &&
+          TS_JS_EXT_RE.test(target) &&
+          !visited.has(target) &&
+          visited.size < MAX_REEXPORT_VISITED
+        ) {
+          visited.add(target);
+          queue.push({ path: target, depth: depth + 1 });
+        }
+      }
+    };
+
     const handleSpecifiers = (
       fromPath: string,
       specs: readonly string[],
       depth: number,
-    ): void => {
+    ): boolean => {
+      const tsConfig = loadTsConfigForFile(workdir, fromPath, cache);
+      if (tsConfig.status === "invalid") {
+        return false;
+      }
+      if (tsConfig.status === "ok") {
+        for (const cfg of tsConfig.configFiles) {
+          resolvedPaths.add(cfg);
+        }
+      }
+
       for (const spec of specs) {
         if (spec.startsWith("./") || spec.startsWith("../")) {
           const { existing, candidates } = resolveRelativeTsJsSpecifiers(
@@ -894,27 +1616,76 @@ export function extractFileDependencies(
             fromPath,
             spec,
           );
-          const targets = candidates;
-          for (const target of targets) {
-            resolvedPaths.add(target);
-            if (
-              depth < MAX_REEXPORT_DEPTH &&
-              existing.includes(target) &&
-              TS_JS_EXT_RE.test(target) &&
-              !visited.has(target) &&
-              visited.size < MAX_REEXPORT_VISITED
-            ) {
-              visited.add(target);
-              queue.push({ path: target, depth: depth + 1 });
+          recordTsJsTargets(existing, candidates, depth);
+          continue;
+        }
+
+        if (tsConfig.status === "ok") {
+          const pathMatch = resolveTsConfigPathAlias(workdir, tsConfig, spec);
+          if (pathMatch.matched) {
+            recordTsJsTargets(pathMatch.existing, pathMatch.candidates, depth);
+            if (pathMatch.existing.length > 0) {
+              continue;
             }
           }
-        } else {
-          addNonRel(spec);
         }
+
+        if (spec.startsWith("#")) {
+          const pkg = loadNearestPackageImportsForFile(
+            workdir,
+            fromPath,
+            cache,
+          );
+          if (pkg.status !== "ok") {
+            return false;
+          }
+          resolvedPaths.add(pkg.configFile);
+          const subMatch = resolvePackageSubpathImport(pkg.imports, spec);
+          if (!subMatch.matched) {
+            return false;
+          }
+          for (const target of subMatch.targets) {
+            if (target.startsWith("./") || target.startsWith("../")) {
+              const repoPath = joinRepoPath(pkg.pkgDir, target);
+              if (!repoPath) return false;
+              const { existing, candidates } = expandTsJsRepoTarget(
+                workdir,
+                repoPath,
+              );
+              recordTsJsTargets(existing, candidates, depth);
+            } else {
+              addNonRel(target);
+            }
+          }
+          continue;
+        }
+
+        if (
+          tsConfig.status === "ok" &&
+          tsConfig.baseUrlDir !== undefined &&
+          !spec.startsWith("node:")
+        ) {
+          const baseUrlTarget = joinRepoPath(tsConfig.baseUrlDir, spec);
+          if (baseUrlTarget) {
+            const { existing, candidates } = expandTsJsRepoTarget(
+              workdir,
+              baseUrlTarget,
+            );
+            recordTsJsTargets(existing, candidates, depth);
+            if (existing.length > 0) {
+              continue;
+            }
+          }
+        }
+
+        addNonRel(spec);
       }
+      return true;
     };
 
-    handleSpecifiers(filePath, rootParsed.specifiers, 0);
+    if (!handleSpecifiers(filePath, rootParsed.specifiers, 0)) {
+      return { ok: false, resolvedPaths, nonRelativeSpecifiers };
+    }
 
     while (queue.length > 0) {
       const next = queue.shift();
@@ -927,7 +1698,9 @@ export function extractFileDependencies(
       if (!reexports.ok) {
         return { ok: false, resolvedPaths, nonRelativeSpecifiers };
       }
-      handleSpecifiers(next.path, reexports.specifiers, next.depth);
+      if (!handleSpecifiers(next.path, reexports.specifiers, next.depth)) {
+        return { ok: false, resolvedPaths, nonRelativeSpecifiers };
+      }
     }
 
     return { ok: true, resolvedPaths, nonRelativeSpecifiers };
@@ -1258,7 +2031,16 @@ function nonRelativeSpecifierMatchesDelta(
         }
       }
     }
-    return false;
+    // Also fall through to suffix matching with leading `@` stripped so
+    // bundler aliases (e.g. `@config/limits` without a tsconfig.json) still
+    // fail open when a matching path changed on base.
+    const strippedAt = clean.slice(1);
+    if (strippedAt) {
+      const ext = posix.extname(strippedAt).toLowerCase();
+      suffixTargets.push(
+        ESM_JS_TO_TS_EXTS[ext] ? strippedAt.slice(0, -ext.length) : strippedAt,
+      );
+    }
   } else if (clean.includes("/")) {
     suffixTargets.push(clean.replace(/\.[a-z]+$/i, ""));
   } else {
@@ -1494,6 +2276,7 @@ export function evaluatePatchIdSkip(
   }
 
   const depCache = new Map<string, ExtractedDependencies>();
+  const resolutionCache = createTsJsResolutionCache();
   const fileContentCache = new Map<string, WorkdirReadResult>();
   const effectiveChangedExports =
     input.changedExports ??
@@ -1506,7 +2289,7 @@ export function evaluatePatchIdSkip(
     const cached = depCache.get(filePath);
     if (cached) return cached;
     const computed = input.workdir
-      ? extractFileDependencies(input.workdir, filePath)
+      ? extractFileDependencies(input.workdir, filePath, resolutionCache)
       : {
           ok: false,
           resolvedPaths: new Set<string>(),
