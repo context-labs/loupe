@@ -2390,7 +2390,10 @@ describe("Pi Harness v2", () => {
       const estimatedBefore = estimatePiContextTokens(msgs);
       // Choose contextWindow so estimatedBefore > 65% of contextWindow.
       const contextWindow = Math.floor(estimatedBefore / 0.8);
-      const compacted = compactPiContext(msgs, { contextWindow });
+      const compacted = compactPiContext(msgs, {
+        contextWindow,
+        keepRecentTurns: 3,
+      });
 
       expect(estimatePiContextTokens(compacted)).toBeLessThan(estimatedBefore);
       // System and initial user prompt preserved verbatim.
@@ -2532,7 +2535,10 @@ describe("Pi Harness v2", () => {
       const tokens5 = estimatePiContextTokens(msgs5);
       const contextWindow = Math.floor(tokens5 / 0.72);
 
-      const first = compactPiContextWithWatermark(msgs5, { contextWindow });
+      const first = compactPiContextWithWatermark(msgs5, {
+        contextWindow,
+        keepRecentTurns: 3,
+      });
       expect(first.compactedUpToIndex).toBe(6);
       expect(estimatePiContextTokens(first.messages)).toBeLessThanOrEqual(
         Math.floor(contextWindow * 0.65),
@@ -2542,6 +2548,7 @@ describe("Pi Harness v2", () => {
       const msgs6 = msgs9.slice(0, 2 + 6 * 2);
       const second = compactPiContextWithWatermark(msgs6, {
         contextWindow,
+        keepRecentTurns: 3,
         minCompactedUpToIndex: first.compactedUpToIndex,
       });
 
@@ -2562,6 +2569,7 @@ describe("Pi Harness v2", () => {
       // Add enough turns to cross the threshold again even after folding < 6.
       const third = compactPiContextWithWatermark(msgs9, {
         contextWindow,
+        keepRecentTurns: 3,
         minCompactedUpToIndex: second.compactedUpToIndex,
       });
       expect(third.compactedUpToIndex).toBeGreaterThan(
@@ -6668,8 +6676,8 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
     }
 
     it("caps the trigger threshold at maxTokensThreshold for very large windows", () => {
-      expect(DEFAULT_COMPACTION_MAX_TOKENS).toBe(256_000);
-      // ~6 * 200k chars / 3.5 = ~343k tokens: under 0.65 * 1M = 650k, over 256k.
+      expect(DEFAULT_COMPACTION_MAX_TOKENS).toBe(64_000);
+      // ~6 * 200k chars / 3.5 = ~343k tokens: under 0.65 * 1M = 650k, over 64k.
       const msgs = bigTurns(6, 200_000);
       const uncapped = compactPiContextWithWatermark(msgs, {
         contextWindow: 1_000_000,
@@ -8675,8 +8683,9 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       );
       expect(chunksEmitted).toBeGreaterThanOrEqual(2);
       expect(elapsedMs).toBeLessThan(2_000);
-      expect(attemptSignals).toHaveLength(1);
-      expect(attemptSignals[0]?.aborted).toBe(true);
+      // low -> off on the same model, then the limit surfaces.
+      expect(attemptSignals).toHaveLength(2);
+      expect(attemptSignals.every((s) => s.aborted)).toBe(true);
       expect(logger.warn).toHaveBeenCalledWith(
         "pi turn thinking limit exceeded",
         expect.objectContaining({
@@ -9002,8 +9011,10 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       );
     });
 
-    it("fails over to fallbackModels when repeated thinking-limit hits occur after step-down", async () => {
-      const workdir = makeTempDir("loupe-pi-thinking-fallback-");
+    it("never fails over to fallbackModels on thinking-limit hits and steps reasoning down on the same model instead", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-no-fallback-");
+      const logger = makeLogger();
+      const resolvedModels: string[] = [];
       const calls: {
         model: string;
         reasoning: SimpleStreamOptions["reasoning"];
@@ -9017,7 +9028,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         const stream = createAssistantMessageEventStream();
         const partial = makeAssistantMessage(model, [], "stop");
         queueMicrotask(() => {
-          if (model.provider === "anthropic") {
+          if (model.provider === "anthropic" && options?.reasoning) {
             stream.push({ type: "start", partial });
             stream.push({
               type: "thinking_delta",
@@ -9025,6 +9036,91 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
               delta: "runaway thinking on primary",
               partial,
             });
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: `answered by ${model.provider}` }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+
+      const out = await piHarness({
+        streamFn,
+        maxTurnThinkingChars: 8,
+        maxTurnThinkingMs: 60_000,
+        fallbackModels: ["openai/gpt-5.4"],
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          reasoning: "high",
+          logger,
+          onResolvedModel: (m) => resolvedModels.push(m),
+          fallbackModels: ["google/gemini-2.5-pro"],
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890",
+            OPENAI_API_KEY: "sk-oai-test-key-1234567890",
+            GEMINI_API_KEY: "gemini-test-key-1234567890",
+          },
+        }),
+      );
+
+      expect(out).toBe("answered by anthropic");
+      expect(calls).toEqual([
+        { model: "anthropic/claude-opus-4-6", reasoning: "high" },
+        { model: "anthropic/claude-opus-4-6", reasoning: "low" },
+        { model: "anthropic/claude-opus-4-6", reasoning: undefined },
+      ]);
+      expect(resolvedModels).toEqual(["anthropic/claude-opus-4-6"]);
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        "switching pi harness to fallback model",
+        expect.anything(),
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        "pi turn thinking limit exceeded; retrying attempt with stepped-down reasoning",
+        expect.objectContaining({
+          fromThinkingLevel: "low",
+          toThinkingLevel: "off",
+        }),
+      );
+    });
+
+    it("still fails over to fallbackModels on provider errors after a thinking-limit step-down", async () => {
+      const workdir = makeTempDir("loupe-pi-thinking-then-quota-");
+      const calls: {
+        model: string;
+        reasoning: SimpleStreamOptions["reasoning"];
+      }[] = [];
+
+      const streamFn: StreamFn = (model, _context, options) => {
+        calls.push({
+          model: `${model.provider}/${model.id}`,
+          reasoning: options?.reasoning,
+        });
+        const stream = createAssistantMessageEventStream();
+        const partial = makeAssistantMessage(model, [], "stop");
+        queueMicrotask(() => {
+          if (model.provider === "anthropic" && options?.reasoning === "high") {
+            stream.push({ type: "start", partial });
+            stream.push({
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "runaway thinking on primary",
+              partial,
+            });
+            return;
+          }
+          if (model.provider === "anthropic") {
+            const failed = makeAssistantMessage(model, [], "error");
+            failed.errorMessage =
+              "429 insufficient_quota: You exceeded your current quota";
+            stream.push({ type: "error", reason: "error", error: failed });
+            stream.end(failed);
             return;
           }
           pushDone(
@@ -9043,6 +9139,7 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
         streamFn,
         maxTurnThinkingChars: 8,
         maxTurnThinkingMs: 60_000,
+        retryBaseDelayMs: 0,
         fallbackModels: ["openai/gpt-5.4"],
       }).review(
         makeHarnessContext(workdir, {
@@ -9063,11 +9160,13 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       ]);
     });
 
-    it("surfaces HarnessError with kind='timeout' when step-down retry also hits thinking limit and no fallback exists", async () => {
+    it("surfaces HarnessError with kind='timeout' when every same-model step-down also hits the thinking limit, even with fallbacks configured", async () => {
       const workdir = makeTempDir("loupe-pi-thinking-exhausted-");
+      const models: string[] = [];
       const reasonings: SimpleStreamOptions["reasoning"][] = [];
 
       const streamFn: StreamFn = (model, _context, options) => {
+        models.push(`${model.provider}/${model.id}`);
         reasonings.push(options?.reasoning);
         const stream = createAssistantMessageEventStream();
         const partial = makeAssistantMessage(model, [], "stop");
@@ -9089,17 +9188,23 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
           streamFn,
           maxTurnThinkingChars: 8,
           maxTurnThinkingMs: 60_000,
+          fallbackModels: ["openai/gpt-5.4"],
         }).review(
           makeHarnessContext(workdir, {
             agentic: false,
             reasoning: "high",
+            env: {
+              ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890",
+              OPENAI_API_KEY: "sk-oai-test-key-1234567890",
+            },
           }),
         );
       } catch (err) {
         caught = err;
       }
 
-      expect(reasonings).toEqual(["high", "low"]);
+      expect(reasonings).toEqual(["high", "low", undefined]);
+      expect(new Set(models)).toEqual(new Set(["anthropic/claude-opus-4-6"]));
       expect(caught).toBeInstanceOf(HarnessError);
       expect((caught as HarnessError).kind).toBe("timeout");
       expect((caught as HarnessError).message).toBe(

@@ -17,6 +17,7 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  MAX_READ_BYTES,
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_BATCH_BYTES,
   clearGitNeutralizerCache,
@@ -173,7 +174,7 @@ describe("read_files batch tool", () => {
 
   it("caps total batch output and lists the files that were not read", async () => {
     const workdir = makeTempDir();
-    // Each file renders ~40 KiB (under the 48 KiB per-file cap); 3 files exceed 96 KiB.
+    // Each file renders ~40 KiB (under the 48 KiB per-file cap); 2 files exceed the 48 KiB batch cap.
     const line = "y".repeat(97);
     const body = Array.from({ length: 400 }, () => line).join("\n");
     for (const name of ["f1.ts", "f2.ts", "f3.ts", "f4.ts"]) {
@@ -230,6 +231,119 @@ describe("read_files batch tool", () => {
       MAX_READ_FILES_BATCH_BYTES,
     );
     expect(text).toContain("batch truncated");
+  });
+
+  it("caps read_files output at 48 KiB, the same as a single read_file", () => {
+    expect(MAX_READ_BYTES).toBe(48 * 1024);
+    expect(MAX_READ_FILES_BATCH_BYTES).toBe(48 * 1024);
+    expect(MAX_READ_FILES_BATCH_BYTES).toBe(MAX_READ_BYTES);
+  });
+
+  it("clips the slice that crosses the batch cap at a line boundary with a targeted continuation hint", async () => {
+    const workdir = makeTempDir();
+    const line = "y".repeat(97);
+    const body = Array.from({ length: 400 }, () => line).join("\n");
+    for (const name of ["f1.ts", "f2.ts", "f3.ts"]) {
+      writeFileSync(join(workdir, name), body);
+    }
+    const tools = toolsFor(workdir);
+    const text = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [{ path: "f1.ts" }, { path: "f2.ts" }, { path: "f3.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    // f1 is read whole; f2 is clipped, not dropped, and says where to resume.
+    expect(text).toContain("File: f1.ts (lines 1-400 of 400)");
+    const f2Header = /File: f2\.ts \(lines 1-(\d+) of 400\)/.exec(text);
+    expect(f2Header).not.toBeNull();
+    const f2End = Number(f2Header?.[1]);
+    expect(f2End).toBeGreaterThan(0);
+    expect(f2End).toBeLessThan(400);
+    expect(text).toContain(
+      `[truncated; ${400 - f2End} line(s) remaining; if needed, read a narrow range starting at startLine=${f2End + 1}]`,
+    );
+    expect(text).toContain("1 file(s) not read: f3.ts");
+
+    // Only the returned f2 range is cached as read: the rest is served fresh.
+    const resumed = textOf(
+      await getTool(tools, "read_file").execute("c2", {
+        path: "f2.ts",
+        startLine: f2End + 1,
+        endLine: f2End + 5,
+      }),
+    );
+    expect(resumed).toContain(`${f2End + 1}: ${line}`);
+    expect(resumed).not.toContain(UNCHANGED_MARKER);
+  });
+
+  it("never drops the first file of a batch when it alone fills the cap", async () => {
+    const workdir = makeTempDir();
+    // ~48 KiB+ of body: the per-file cap clips it, and the batch reserve for
+    // the trailing note must not push it out entirely.
+    const line = "q".repeat(130);
+    const body = Array.from({ length: 400 }, () => line).join("\n");
+    writeFileSync(join(workdir, "huge.ts"), body);
+    writeFileSync(join(workdir, "small.ts"), "export const s = 1;\n");
+    const tools = toolsFor(workdir);
+    const text = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [{ path: "huge.ts" }, { path: "small.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(text).toMatch(/File: huge\.ts \(lines 1-\d+ of 400\)/);
+    expect(text).toContain(`1: ${line}`);
+    expect(text).toContain("startLine=");
+    expect(text).toContain("1 file(s) not read: small.ts");
+  });
+
+  it("keeps read_files output within the cap for random batches (seeded property)", async () => {
+    // Small deterministic PRNG so failures reproduce from the seed.
+    let seed = 0x5eed1234;
+    const rand = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    for (let trial = 0; trial < 40; trial++) {
+      const workdir = makeTempDir();
+      const count = 1 + rand(MAX_READ_FILES_BATCH);
+      const files: { path: string; startLine?: number; endLine?: number }[] =
+        [];
+      for (let f = 0; f < count; f++) {
+        const name = `${"d/".repeat(rand(6))}f${f}.ts`;
+        const lines = 1 + rand(600);
+        const width = 1 + rand(400);
+        mkdirSync(join(workdir, name, ".."), { recursive: true });
+        writeFileSync(
+          join(workdir, name),
+          Array.from({ length: lines }, (_, i) =>
+            `${i}`.padEnd(width, "w"),
+          ).join("\n"),
+        );
+        const startLine = rand(3) === 0 ? 1 + rand(lines) : undefined;
+        files.push({
+          path: name,
+          ...(startLine !== undefined ? { startLine } : {}),
+          ...(startLine !== undefined && rand(2) === 0
+            ? { endLine: startLine + rand(500) }
+            : {}),
+        });
+      }
+      const tools = toolsFor(workdir);
+      const text = textOf(
+        await getTool(tools, "read_files").execute(`p${trial}`, { files }),
+      );
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+        MAX_READ_FILES_BATCH_BYTES,
+      );
+      // The first file always contributes content (or its own error).
+      expect(text).toContain(files[0]?.path ?? "");
+    }
   });
 });
 
