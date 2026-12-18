@@ -7,16 +7,19 @@ import {
   buildScorecard,
   collectChurnHotspots,
   collectLocalDiff,
+  createPrefixPrewarmCoordinator,
   createReviewRunCache,
   dedupeFindings,
   DEFAULT_HOTSPOTS_SINCE_DAYS,
   fenceUntrusted,
   harvestPullRequestOutcomes,
+  hasCacheEnabledDetectorLeg,
   listLoupeThreads,
   makeOctokit,
   matchesReviewerScope,
   produceLocalReview,
   renderScorecardMarkdown,
+  resolvePrewarmPrefix,
   resolveWithin,
   reviewResultFromProduced,
   type CollectHotspotsOptions,
@@ -1167,15 +1170,59 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
               readonly error: string;
             };
 
+        // Coordinate shared-prefix pre-warming across eligible reviewers in
+        // the concurrently launched initial wave (bounded by
+        // MAX_CONCURRENT_MCP_REVIEWERS so queued reviewers never deadlock the
+        // barrier waiting for a worker slot).
+        const prewarmParticipantIds = activeTargets
+          .slice(0, MAX_CONCURRENT_MCP_REVIEWERS)
+          .map((reviewerProfile, idx) => {
+            const promptLayout =
+              reviewerProfile?.promptLayout ?? settings.promptLayout;
+            const prewarmPrefix =
+              reviewerProfile?.prewarmPrefix ?? settings.prewarmPrefix;
+            const promptCache =
+              reviewerProfile?.promptCache ?? settings.promptCache;
+            const cacheRetention =
+              input.cacheRetention ??
+              reviewerProfile?.cacheRetention ??
+              settings.cacheRetention;
+            const ensembleModels =
+              input.model === undefined
+                ? (reviewerProfile?.ensemble ?? settings.ensemble)
+                : undefined;
+            const eligible =
+              resolvePrewarmPrefix(promptLayout, prewarmPrefix) &&
+              hasCacheEnabledDetectorLeg({
+                promptCache,
+                cacheRetention,
+                cacheRetentionOverride: input.cacheRetention,
+                ensembleModels,
+              });
+            return eligible ? String(idx) : undefined;
+          })
+          .filter((id): id is string => id !== undefined);
+        const prewarmParticipantSet = new Set(prewarmParticipantIds);
+        const prewarmCoordinator =
+          prewarmParticipantIds.length >= 2
+            ? createPrefixPrewarmCoordinator(prewarmParticipantIds, { logger })
+            : undefined;
+        const coordinatedRunCache = prewarmCoordinator
+          ? { ...runCache, prewarmCoordinator }
+          : runCache;
+
         const rawSettled = await mapWithConcurrency(
           activeTargets,
           MAX_CONCURRENT_MCP_REVIEWERS,
-          async (reviewerProfile): Promise<SettledMcpReviewer> => {
+          async (reviewerProfile, idx): Promise<SettledMcpReviewer> => {
             const label = reviewerProfile?.name ?? "default";
-            if (signal?.aborted) {
-              return { name: label, ok: false, error: "Review aborted" };
-            }
+            const participantId = prewarmParticipantSet.has(String(idx))
+              ? String(idx)
+              : undefined;
             try {
+              if (signal?.aborted) {
+                return { name: label, ok: false, error: "Review aborted" };
+              }
               const guidance =
                 reviewerProfile?.guidance ??
                 (configPath && reviewerProfile?.promptFile
@@ -1273,8 +1320,15 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   input.cacheRetention ??
                   reviewerProfile?.cacheRetention ??
                   settings.cacheRetention,
+                promptLayout:
+                  reviewerProfile?.promptLayout ?? settings.promptLayout,
+                prewarmPrefix:
+                  reviewerProfile?.prewarmPrefix ?? settings.prewarmPrefix,
+                ...(participantId
+                  ? { prewarmParticipantId: participantId }
+                  : {}),
                 signal,
-                runCache,
+                runCache: participantId ? coordinatedRunCache : runCache,
                 logger,
               };
 
@@ -1308,6 +1362,10 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                 ok: false,
                 error: err instanceof Error ? err.message : String(err),
               };
+            } finally {
+              if (participantId) {
+                prewarmCoordinator?.leave(participantId);
+              }
             }
           },
           signal,

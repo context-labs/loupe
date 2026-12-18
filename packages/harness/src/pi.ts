@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import {
   createProvider,
   envApiKeyAuth,
   getSupportedThinkingLevels,
+  isCacheWarmingReplayable,
   isRetryableAssistantError,
   normalizeContext,
   type Api,
@@ -34,12 +36,16 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 
 import { HarnessError, classifyHarnessError } from "./errors";
 import {
+  DEFAULT_PREWARM_TIMEOUT_MS,
   harnessChildLogger,
   listWhipProviders,
   normalizePromptCacheKey,
   whipProviderModels,
   type Harness,
+  type HarnessCacheTargetContext,
   type HarnessContext,
+  type HarnessPrewarmContext,
+  type HarnessPrewarmResult,
   type PromptCacheRetention,
   type ReasoningEffort,
   type WhipConfig,
@@ -1553,6 +1559,238 @@ function computeCacheHitPct(
   return Math.round((cacheReadTokens / promptTokens) * 1000) / 10;
 }
 
+const MAX_ANTHROPIC_CACHE_CONTROL_BLOCKS = 4;
+
+function supportsAnthropicCacheControl(model: Model<Api>): boolean {
+  if (model.api === "anthropic-messages") return true;
+  if (model.api === "openai-completions") {
+    return (
+      (model as Model<"openai-completions">).compat?.cacheControlFormat ===
+      "anthropic"
+    );
+  }
+  return false;
+}
+
+function resolveSharedPrefixCacheControlMarker(
+  model: Model<Api>,
+  cacheRetention: CacheRetention,
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  // Reuse any marker pi-ai already emitted on system/tools/messages so TTL
+  // matches pi-ai's exact provider/compat decision.
+  const inspectList = (items: unknown): Record<string, unknown> | undefined => {
+    if (!Array.isArray(items)) return undefined;
+    for (const item of items) {
+      if (
+        item &&
+        typeof item === "object" &&
+        "cache_control" in item &&
+        item.cache_control &&
+        typeof item.cache_control === "object"
+      ) {
+        return { ...(item.cache_control as Record<string, unknown>) };
+      }
+    }
+    return undefined;
+  };
+  const fromSystem = inspectList(payload["system"]);
+  if (fromSystem) return fromSystem;
+  const fromTools = inspectList(payload["tools"]);
+  if (fromTools) return fromTools;
+  const messages = payload["messages"];
+  if (Array.isArray(messages)) {
+    for (const msg of messages) {
+      if (msg && typeof msg === "object" && "content" in msg) {
+        const fromContent = inspectList((msg as { content?: unknown }).content);
+        if (fromContent) return fromContent;
+      }
+    }
+  }
+  const supportsLong =
+    model.api === "anthropic-messages"
+      ? ((model as Model<"anthropic-messages">).compat
+          ?.supportsLongCacheRetention ?? true)
+      : (model as Model<"openai-completions">).compat
+          ?.supportsLongCacheRetention === true;
+  if (cacheRetention === "long" && supportsLong) {
+    return { type: "ephemeral", ttl: "1h" };
+  }
+  return { type: "ephemeral" };
+}
+
+function countAnthropicCacheControlBlocks(
+  payload: Record<string, unknown>,
+): number {
+  let count = 0;
+  const countBlocks = (items: unknown): void => {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (
+        item &&
+        typeof item === "object" &&
+        "cache_control" in item &&
+        item.cache_control != null
+      ) {
+        count += 1;
+      }
+    }
+  };
+  countBlocks(payload["tools"]);
+  countBlocks(payload["system"]);
+  const messages = payload["messages"];
+  if (Array.isArray(messages)) {
+    for (const msg of messages) {
+      if (msg && typeof msg === "object" && "content" in msg) {
+        countBlocks((msg as { content?: unknown }).content);
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Split the first user message at `sharedPrefixLength` and attach an Anthropic
+ * `cache_control` breakpoint to the shared PR prefix block while staying within
+ * Anthropic's 4-breakpoint limit. No-op for non-Anthropic providers or when
+ * `cacheRetention === "none"`.
+ */
+export function applySharedPrefixCacheControl(
+  payload: unknown,
+  model: Model<Api>,
+  sharedPrefixLength: number,
+  cacheRetention: CacheRetention,
+): unknown {
+  if (
+    sharedPrefixLength <= 0 ||
+    cacheRetention === "none" ||
+    !supportsAnthropicCacheControl(model) ||
+    !payload ||
+    typeof payload !== "object"
+  ) {
+    return undefined;
+  }
+  const record = payload as Record<string, unknown>;
+  const messages = record["messages"];
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return undefined;
+  }
+  const firstUserIdx = messages.findIndex(
+    (m) =>
+      m !== null &&
+      typeof m === "object" &&
+      (m as { role?: unknown }).role === "user",
+  );
+  if (firstUserIdx < 0) return undefined;
+
+  const firstUser = messages[firstUserIdx] as Record<string, unknown>;
+  const existingCount = countAnthropicCacheControlBlocks(record);
+  const marker = resolveSharedPrefixCacheControlMarker(
+    model,
+    cacheRetention,
+    record,
+  );
+
+  let nextContent: unknown[] | undefined;
+  if (typeof firstUser["content"] === "string") {
+    const text = firstUser["content"];
+    if (
+      text.length <= sharedPrefixLength ||
+      existingCount >= MAX_ANTHROPIC_CACHE_CONTROL_BLOCKS
+    ) {
+      return undefined;
+    }
+    nextContent = [
+      {
+        type: "text",
+        text: text.slice(0, sharedPrefixLength),
+        cache_control: marker,
+      },
+      {
+        type: "text",
+        text: text.slice(sharedPrefixLength),
+      },
+    ];
+  } else if (
+    Array.isArray(firstUser["content"]) &&
+    firstUser["content"].length === 1
+  ) {
+    const only = firstUser["content"][0] as Record<string, unknown> | undefined;
+    if (!only || only["type"] !== "text" || typeof only["text"] !== "string") {
+      return undefined;
+    }
+    const text = only["text"];
+    if (text.length <= sharedPrefixLength) {
+      return undefined;
+    }
+    const hadCacheControl = only["cache_control"] != null;
+    if (
+      existingCount >= MAX_ANTHROPIC_CACHE_CONTROL_BLOCKS &&
+      !hadCacheControl
+    ) {
+      return undefined;
+    }
+    const prefixText = text.slice(0, sharedPrefixLength);
+    const tailText = text.slice(sharedPrefixLength);
+    const keepTailCacheControl =
+      hadCacheControl && existingCount < MAX_ANTHROPIC_CACHE_CONTROL_BLOCKS;
+    const { cache_control: existingTailMarker, ...baseBlock } = only;
+    nextContent = [
+      {
+        ...baseBlock,
+        type: "text",
+        text: prefixText,
+        cache_control: marker,
+      },
+      {
+        ...baseBlock,
+        type: "text",
+        text: tailText,
+        ...(keepTailCacheControl ? { cache_control: existingTailMarker } : {}),
+      },
+    ];
+  } else {
+    return undefined;
+  }
+
+  const nextMessages = [...messages];
+  nextMessages[firstUserIdx] = {
+    ...firstUser,
+    content: nextContent,
+  };
+  return {
+    ...record,
+    messages: nextMessages,
+  };
+}
+
+function applyPiCacheKeyCompat(
+  resolved: ResolvedPiModel,
+  hasCacheKey: boolean,
+): ResolvedPiModel {
+  if (resolved.model.api !== "openai-completions" || !resolved.customProvider) {
+    return resolved;
+  }
+  const openaiModel = resolved.model as Model<"openai-completions">;
+  if (openaiModel.compat?.promptCacheKeyMode !== undefined) {
+    return resolved;
+  }
+  const memoRejected = promptCacheKeyRejectedModels.has(
+    promptCacheKeyMemoKey(openaiModel),
+  );
+  return {
+    ...resolved,
+    model: {
+      ...openaiModel,
+      compat: {
+        ...openaiModel.compat,
+        promptCacheKeyMode:
+          hasCacheKey && !memoRejected ? "enabled" : "disabled",
+      },
+    },
+  };
+}
+
 /**
  * In-process Pi agent harness powered by `@earendil-works/pi-agent-core` and
  * `@earendil-works/pi-ai`. Runs without spawning an external CLI, supports
@@ -1567,38 +1805,257 @@ export function piHarness(options?: PiHarnessOptions): Harness {
     capabilities: { shell: false, subagents: false },
     handlesTransientRetries: true,
     available: () => Promise.resolve(true),
+    resolveCacheTarget: (ctx: HarnessCacheTargetContext): string => {
+      try {
+        const resolved = resolvePiModel(
+          ctx.model,
+          {
+            env: ctx.env,
+            whipConfig: ctx.whipConfig,
+          },
+          options?.modelOverrides,
+        );
+        const baseUrl =
+          resolved.model.baseUrl?.trim().replace(/\/+$/, "") || "";
+        const routeHash = createHash("sha256")
+          .update(resolved.model.provider)
+          .update("\0")
+          .update(baseUrl)
+          .update("\0")
+          .update(resolved.model.id)
+          .digest("hex")
+          .slice(0, 16);
+        return `${resolved.model.provider}/${routeHash}`;
+      } catch {
+        return ctx.model?.trim().toLowerCase() || "(default)";
+      }
+    },
+    prewarm: async (
+      ctx: HarnessPrewarmContext,
+    ): Promise<HarnessPrewarmResult | void> => {
+      const cacheRetention: CacheRetention =
+        ctx.cacheRetention ?? options?.cacheRetention ?? "short";
+      if (cacheRetention === "none") {
+        return { skipped: true, reason: "cache-disabled" };
+      }
+      if (!ctx.sharedUserPrefix.trim()) {
+        return { skipped: true, reason: "empty-prefix" };
+      }
+      if (ctx.signal?.aborted) {
+        return { skipped: true, reason: "aborted" };
+      }
+      const secrets: string[] = [
+        ...envSecretValues(process.env),
+        ...forwardedSecretValues(ctx.env),
+      ];
+      try {
+        const resolved = applyPiCacheKeyCompat(
+          resolvePiModel(
+            ctx.model,
+            {
+              env: ctx.env,
+              whipConfig: ctx.whipConfig,
+            },
+            options?.modelOverrides,
+          ),
+          ctx.cacheKey !== undefined,
+        );
+        if (
+          resolved.apiKey &&
+          resolved.apiKey.length >= MIN_SECRET_LENGTH &&
+          !secrets.includes(resolved.apiKey)
+        ) {
+          secrets.push(resolved.apiKey);
+        }
+        const prewarmThinking: ThinkingLevel = ctx.reasoning
+          ? clampThinkingLevel(resolved.model, ctx.reasoning)
+          : "off";
+        const prewarmReasoning =
+          prewarmThinking === "off" ? undefined : prewarmThinking;
+        // Budget-based Anthropic thinking derives `budget_tokens` from
+        // `max_tokens`, so a minimal-output warm-up either changes the cache
+        // key or risks spending a full thinking budget. Skip cleanly instead.
+        if (
+          !isCacheWarmingReplayable(resolved.model, {
+            reasoning: prewarmReasoning,
+          })
+        ) {
+          ctx.logger.debug(
+            "Skipping shared-prefix pre-warm for budget-based Anthropic thinking model",
+            {
+              provider: resolved.model.provider,
+              model: resolved.model.id,
+              reasoning: prewarmReasoning,
+            },
+          );
+          return { skipped: true, reason: "budget-based-anthropic-thinking" };
+        }
+        const prewarmMaxTokens = resolved.model.api.endsWith("-responses")
+          ? 16
+          : 1;
+        const agentic = Boolean(ctx.agentic);
+        const readOnly = ctx.readOnly !== false;
+        const tools = createPiTools({
+          workdir: ctx.workdir,
+          agentic,
+          readOnly,
+          immutableSnapshot: true,
+          secrets,
+        });
+        const toolDefs = tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        }));
+        const prewarmContext = normalizeContext({
+          systemPrompt: ctx.systemPrompt,
+          ...(toolDefs.length > 0 ? { tools: toolDefs } : {}),
+          messages: [
+            {
+              role: "user",
+              content: ctx.sharedUserPrefix,
+              timestamp: Date.now(),
+            },
+          ],
+        });
+        const baseStreamFn =
+          options?.streamFn ?? createDefaultStreamFn([resolved], ctx.env);
+        const timeoutMs = Math.max(
+          1,
+          Math.min(
+            ctx.timeoutMs ?? DEFAULT_PREWARM_TIMEOUT_MS,
+            MAX_TIMER_DELAY_MS,
+          ),
+        );
+        const timeoutController = new AbortController();
+        const timeoutHandle = setTimeout(() => {
+          timeoutController.abort(
+            new HarnessError(
+              `pi shared-prefix pre-warm timed out after ${timeoutMs}ms`,
+              "timeout",
+            ),
+          );
+        }, timeoutMs);
+        const prewarmSignal = ctx.signal
+          ? AbortSignal.any([ctx.signal, timeoutController.signal])
+          : timeoutController.signal;
+        const PREWARM_ABORT_SENTINEL = Symbol("prewarmAbort");
+        const { promise: abortPromise, resolve: resolveAbort } =
+          Promise.withResolvers<typeof PREWARM_ABORT_SENTINEL>();
+        const onPrewarmAbort = (): void => {
+          resolveAbort(PREWARM_ABORT_SENTINEL);
+        };
+        if (prewarmSignal.aborted) {
+          resolveAbort(PREWARM_ABORT_SENTINEL);
+        } else {
+          prewarmSignal.addEventListener("abort", onPrewarmAbort, {
+            once: true,
+          });
+        }
+        const startedAt = Date.now();
+        try {
+          const stream = await Promise.race([
+            Promise.resolve(
+              baseStreamFn(resolved.model, prewarmContext, {
+                apiKey: resolved.apiKey,
+                cacheRetention,
+                sessionId: ctx.cacheKey
+                  ? normalizePromptCacheKey(ctx.cacheKey)
+                  : undefined,
+                disableContinuation: true,
+                reasoning: prewarmReasoning,
+                maxTokens: prewarmMaxTokens,
+                maxRetries: 0,
+                signal: prewarmSignal,
+              }),
+            ),
+            abortPromise,
+          ]);
+          if (stream === PREWARM_ABORT_SENTINEL) {
+            throw prewarmSignal.reason instanceof Error
+              ? prewarmSignal.reason
+              : new HarnessError(
+                  "pi shared-prefix pre-warm aborted",
+                  "timeout",
+                );
+          }
+          const iterator = stream[Symbol.asyncIterator]();
+          try {
+            while (true) {
+              const nextPromise = iterator.next();
+              void nextPromise.catch(() => {});
+              const next = await Promise.race([nextPromise, abortPromise]);
+              if (next === PREWARM_ABORT_SENTINEL) {
+                throw prewarmSignal.reason instanceof Error
+                  ? prewarmSignal.reason
+                  : new HarnessError(
+                      "pi shared-prefix pre-warm aborted",
+                      "timeout",
+                    );
+              }
+              if (next.done) break;
+              const event = next.value;
+              if (event.type === "error") {
+                const usageEvent = buildUsageEvent(
+                  event.error,
+                  Math.max(0, Date.now() - startedAt),
+                );
+                if (usageEvent && ctx.trace) {
+                  ctx.trace({
+                    ...usageEvent,
+                    model:
+                      ctx.model?.trim() ||
+                      `${resolved.model.provider}/${resolved.model.id}`,
+                    phase: ctx.phase ?? "prewarm",
+                  });
+                }
+                const rawMsg =
+                  event.error.errorMessage ??
+                  "pi shared-prefix pre-warm failed";
+                const scrubbed = redactSecrets(rawMsg, secrets);
+                throw new HarnessError(
+                  scrubbed,
+                  classifyHarnessError(scrubbed),
+                );
+              }
+              if (event.type === "done") {
+                const usageEvent = buildUsageEvent(
+                  event.message,
+                  Math.max(0, Date.now() - startedAt),
+                );
+                if (usageEvent && ctx.trace) {
+                  ctx.trace({
+                    ...usageEvent,
+                    model:
+                      ctx.model?.trim() ||
+                      `${resolved.model.provider}/${resolved.model.id}`,
+                    phase: ctx.phase ?? "prewarm",
+                  });
+                }
+                break;
+              }
+            }
+          } finally {
+            void iterator.return?.().catch(() => {});
+          }
+        } finally {
+          prewarmSignal.removeEventListener("abort", onPrewarmAbort);
+          clearTimeout(timeoutHandle);
+        }
+      } catch (err: unknown) {
+        if (err instanceof HarnessError) {
+          const scrubbed = redactSecrets(err.message, secrets);
+          throw new HarnessError(scrubbed, err.kind, err.status);
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const scrubbed = redactSecrets(rawMsg, secrets);
+        throw new HarnessError(scrubbed, classifyHarnessError(scrubbed));
+      }
+    },
     review: async (ctx: HarnessContext): Promise<string> => {
       const log = harnessChildLogger(ctx, "pi");
-      const withCacheKeyCompat = (
-        resolved: ResolvedPiModel,
-      ): ResolvedPiModel => {
-        if (
-          resolved.model.api !== "openai-completions" ||
-          !resolved.customProvider
-        ) {
-          return resolved;
-        }
-        const openaiModel = resolved.model as Model<"openai-completions">;
-        if (openaiModel.compat?.promptCacheKeyMode !== undefined) {
-          return resolved;
-        }
-        const memoRejected = promptCacheKeyRejectedModels.has(
-          promptCacheKeyMemoKey(openaiModel),
-        );
-        return {
-          ...resolved,
-          model: {
-            ...openaiModel,
-            compat: {
-              ...openaiModel.compat,
-              promptCacheKeyMode:
-                ctx.cacheKey !== undefined && !memoRejected
-                  ? "enabled"
-                  : "disabled",
-            },
-          },
-        };
-      };
+      const withCacheKeyCompat = (resolved: ResolvedPiModel): ResolvedPiModel =>
+        applyPiCacheKeyCompat(resolved, ctx.cacheKey !== undefined);
       const hasExplicitPromptCacheKeyMode = (
         resolved: ResolvedPiModel,
       ): boolean =>
@@ -1994,10 +2451,28 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               combinedSignal,
               attemptAbortController.signal,
             ]);
+            const baseOnPayload = streamOptions?.onPayload;
+            const sharedPrefixLength = ctx.sharedUserPrefixLength ?? 0;
             const effectiveOptions: SimpleStreamOptions = {
               ...streamOptions,
               apiKey: currentResolved.apiKey,
               cacheRetention,
+              ...(ctx.sharedCacheKey ? { disableContinuation: true } : {}),
+              ...(sharedPrefixLength > 0 && cacheRetention !== "none"
+                ? {
+                    onPayload: async (payload, model) => {
+                      const afterBase = baseOnPayload
+                        ? ((await baseOnPayload(payload, model)) ?? payload)
+                        : payload;
+                      return applySharedPrefixCacheControl(
+                        afterBase,
+                        model,
+                        sharedPrefixLength,
+                        cacheRetention,
+                      );
+                    },
+                  }
+                : {}),
               // Keep toolChoice unset on Stage 1 (soft) wrap-up so provider KV
               // prompt caches stay warm; enforce toolChoice="none" only on the
               // single Stage 2 hard fallback if the model disobeyed WRAP_UP_PROMPT.

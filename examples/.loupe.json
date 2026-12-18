@@ -9,6 +9,8 @@
   "precedentsFile": "precedents.md",
   "streamingPublication": true,
   "cacheRetention": "short",
+  "promptLayout": "legacy",
+  "prewarmPrefix": false,
   "inlineDiffMaxChars": 60000,
   "sharding": {
     "maxFiles": 12,

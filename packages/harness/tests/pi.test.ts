@@ -32,6 +32,7 @@ import {
   DEFAULT_PI_MAX_TURN_THINKING_CHARS,
   DEFAULT_PI_MAX_TURN_THINKING_MS,
   PI_CREDENTIAL_KEYS,
+  applySharedPrefixCacheControl,
   claudeHarness,
   clearGitNeutralizerCache,
   codexHarness,
@@ -9136,6 +9137,591 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       ).rejects.toBeInstanceOf(HarnessError);
 
       expect(activeThinkingTimers.size).toBe(0);
+    });
+  });
+});
+
+describe("shared-prefix cache_control and piHarness.prewarm", () => {
+  const anthropicModel: Model<"anthropic-messages"> = {
+    id: "claude-opus-4-6",
+    name: "Claude Opus 4.6",
+    api: "anthropic-messages",
+    provider: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 16_384,
+  };
+
+  const openaiAnthropicCompatModel: Model<"openai-completions"> = {
+    id: "anthropic/claude-opus-4-6",
+    name: "Claude Opus 4.6 via proxy",
+    api: "openai-completions",
+    provider: "openrouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 16_384,
+    compat: { cacheControlFormat: "anthropic" },
+  };
+
+  it("splits first user message at sharedPrefixLength and caps Anthropic cache_control markers at 4", () => {
+    const shared = "SHARED PR CONTEXT";
+    const tail =
+      "\n\n<reviewer-instructions>Check bugs</reviewer-instructions>";
+
+    // Standard Anthropic payload: tools (1) + system (1) + user (1) = 3 markers.
+    // Splitting at shared.length adds 1 marker on prefix and keeps tail marker -> 4 total.
+    const standardPayload = {
+      tools: [{ name: "read_file", cache_control: { type: "ephemeral" } }],
+      system: [
+        { type: "text", text: "sys", cache_control: { type: "ephemeral" } },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${shared}${tail}`,
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+      ],
+    };
+
+    const mutated = applySharedPrefixCacheControl(
+      standardPayload,
+      anthropicModel,
+      shared.length,
+      "short",
+    ) as typeof standardPayload;
+    expect(mutated).toBeDefined();
+    expect(mutated.messages[0]!.content).toEqual([
+      { type: "text", text: shared, cache_control: { type: "ephemeral" } },
+      { type: "text", text: tail, cache_control: { type: "ephemeral" } },
+    ]);
+
+    // OAuth-style payload already at 4 markers: tools (1) + system (2) + user (1) = 4.
+    // Moves the single user breakpoint onto the shared prefix block so total stays 4.
+    const oauthPayload = {
+      tools: [{ name: "read_file", cache_control: { type: "ephemeral" } }],
+      system: [
+        { type: "text", text: "oauth", cache_control: { type: "ephemeral" } },
+        { type: "text", text: "sys", cache_control: { type: "ephemeral" } },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${shared}${tail}`,
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+      ],
+    };
+    const mutatedOauth = applySharedPrefixCacheControl(
+      oauthPayload,
+      anthropicModel,
+      shared.length,
+      "short",
+    ) as typeof oauthPayload;
+    expect(mutatedOauth.messages[0]!.content).toEqual([
+      { type: "text", text: shared, cache_control: { type: "ephemeral" } },
+      { type: "text", text: tail },
+    ]);
+
+    // Multi-turn OAuth payload where a later message holds the 4th marker:
+    // leaves payload untouched rather than exceeding Anthropic's 4-block limit.
+    const multiTurnOauthPayload = {
+      tools: [{ name: "read_file", cache_control: { type: "ephemeral" } }],
+      system: [
+        { type: "text", text: "oauth", cache_control: { type: "ephemeral" } },
+        { type: "text", text: "sys", cache_control: { type: "ephemeral" } },
+      ],
+      messages: [
+        { role: "user", content: [{ type: "text", text: `${shared}${tail}` }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "tool output",
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+      ],
+    };
+    expect(
+      applySharedPrefixCacheControl(
+        multiTurnOauthPayload,
+        anthropicModel,
+        shared.length,
+        "short",
+      ),
+    ).toBeUndefined();
+
+    // OpenAI-compatible proxy with Anthropic cacheControlFormat: string user content splits cleanly.
+    const proxyPayload = {
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: `${shared}${tail}` },
+      ],
+    };
+    const mutatedProxy = applySharedPrefixCacheControl(
+      proxyPayload,
+      openaiAnthropicCompatModel,
+      shared.length,
+      "short",
+    ) as { messages: Array<{ role: string; content: unknown }> };
+    expect(mutatedProxy.messages[1]!.content).toEqual([
+      { type: "text", text: shared, cache_control: { type: "ephemeral" } },
+      { type: "text", text: tail },
+    ]);
+
+    // cacheRetention "none" disables mutation.
+    expect(
+      applySharedPrefixCacheControl(
+        standardPayload,
+        anthropicModel,
+        shared.length,
+        "none",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("piHarness.prewarm sends a minimal 1-token warm-up with matching tools/system/shared prefix and honors timeout", async () => {
+    const workdir = makeTempDir();
+    const seen: Array<{
+      context: TranscriptContext;
+      options: SimpleStreamOptions | undefined;
+    }> = [];
+
+    const streamFn: StreamFn = (model, context, options) => {
+      seen.push({ context, options });
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "done",
+          reason: "length",
+          message: makeAssistantMessage(
+            model,
+            [{ type: "text", text: "{" }],
+            "length",
+          ),
+        });
+      });
+      return stream;
+    };
+
+    const harness = piHarness({ streamFn });
+    await harness.prewarm?.({
+      systemPrompt: "GLOBAL SYSTEM PROMPT",
+      sharedUserPrefix: "SHARED PR DIFF PREFIX",
+      model: "claude-opus-4-6",
+      agentic: true,
+      readOnly: true,
+      workdir,
+      env: { ANTHROPIC_API_KEY: "test-key" },
+      cacheKey: "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+
+    expect(seen).toHaveLength(1);
+    const call = seen[0]!;
+    expect(call.options?.maxTokens).toBe(1);
+    expect(call.options?.maxRetries).toBe(0);
+    expect(call.options?.disableContinuation).toBe(true);
+    expect(call.options?.sessionId).toBe(
+      "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+    );
+    expect(declaredTools(call.context)).toContain("read_file");
+    const userMsg = call.context.messages.find((m) => m.role === "user");
+    expect(userMsg?.content).toBe("SHARED PR DIFF PREFIX");
+
+    // Skips when cacheRetention is "none".
+    await harness.prewarm?.({
+      systemPrompt: "GLOBAL SYSTEM PROMPT",
+      sharedUserPrefix: "SHARED PR DIFF PREFIX",
+      model: "claude-opus-4-6",
+      agentic: false,
+      workdir,
+      env: { ANTHROPIC_API_KEY: "test-key" },
+      cacheRetention: "none",
+      logger: makeLogger(),
+    });
+    expect(seen).toHaveLength(1);
+
+    // Honors short timeout even on a stalled stream.
+    const hangingStreamFn: StreamFn = () => createAssistantMessageEventStream();
+    await expect(
+      piHarness({ streamFn: hangingStreamFn }).prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "claude-opus-4-6",
+        agentic: false,
+        workdir,
+        env: { ANTHROPIC_API_KEY: "test-key" },
+        cacheRetention: "short",
+        timeoutMs: 30,
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow(/timed out/i);
+  });
+
+  it("piHarness.review passes disableContinuation: true when sharedCacheKey is true", async () => {
+    const workdir = makeTempDir();
+    let capturedOptions: SimpleStreamOptions | undefined;
+    const streamFn: StreamFn = (model, _context, options) => {
+      capturedOptions = options;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "done",
+          reason: "stop",
+          message: makeAssistantMessage(
+            model,
+            [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+            "stop",
+          ),
+        });
+      });
+      return stream;
+    };
+
+    await piHarness({ streamFn }).review(
+      makeHarnessContext(workdir, {
+        agentic: false,
+        model: "claude-opus-4-6",
+        env: { ANTHROPIC_API_KEY: "test-key" },
+        cacheKey: "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+        sharedCacheKey: true,
+        sharedUserPrefixLength: 10,
+      }),
+    );
+
+    expect(capturedOptions?.disableContinuation).toBe(true);
+    expect(capturedOptions?.sessionId).toBe(
+      "loupe/owner/repo/abcdef123456/claude-opus-4-6",
+    );
+    expect(typeof capturedOptions?.onPayload).toBe("function");
+  });
+
+  it("piHarness.prewarm redacts resolved API keys and forwarded secrets from error events and thrown errors", async () => {
+    const workdir = makeTempDir();
+    const apiKey = "sk-ant-prewarm-secret-9876543210";
+    const extraSecret = "or-forwarded-secret-1234567890";
+
+    const errorEventStreamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "error",
+          reason: "error",
+          error: {
+            ...makeAssistantMessage(model, [], "error"),
+            errorMessage: `401 invalid_api_key: rejected ${apiKey} and ${extraSecret}`,
+          },
+        });
+      });
+      return stream;
+    };
+
+    const err1 = await piHarness({ streamFn: errorEventStreamFn })
+      .prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "claude-opus-4-6",
+        agentic: false,
+        workdir,
+        env: {
+          ANTHROPIC_API_KEY: apiKey,
+          OPENROUTER_API_KEY: extraSecret,
+        },
+        cacheRetention: "short",
+        logger: makeLogger(),
+      })
+      .catch((e: unknown) => e);
+
+    expect(err1).toBeInstanceOf(HarnessError);
+    expect((err1 as Error).message).not.toContain(apiKey);
+    expect((err1 as Error).message).not.toContain(extraSecret);
+    expect((err1 as Error).message).toContain("[REDACTED]");
+
+    const throwingStreamFn: StreamFn = () => {
+      throw new Error(`Authorization failed for key ${apiKey}`);
+    };
+
+    const err2 = await piHarness({ streamFn: throwingStreamFn })
+      .prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "claude-opus-4-6",
+        agentic: false,
+        workdir,
+        env: { ANTHROPIC_API_KEY: apiKey },
+        cacheRetention: "short",
+        logger: makeLogger(),
+      })
+      .catch((e: unknown) => e);
+
+    expect(err2).toBeInstanceOf(HarnessError);
+    expect((err2 as Error).message).not.toContain(apiKey);
+    expect((err2 as Error).message).toContain("[REDACTED]");
+  });
+
+  it("piHarness.resolveCacheTarget distinguishes direct, gateway, and custom provider endpoints while unifying aliases", () => {
+    const harness = piHarness();
+    const plain = harness.resolveCacheTarget?.({
+      model: "claude-opus-4-6",
+      env: { ANTHROPIC_API_KEY: "test-key" },
+    });
+    const direct = harness.resolveCacheTarget?.({
+      model: "anthropic/claude-opus-4-6",
+      env: { ANTHROPIC_API_KEY: "test-key" },
+    });
+    const gateway = harness.resolveCacheTarget?.({
+      model: "openrouter/anthropic/claude-opus-4-6",
+      env: { OPENROUTER_API_KEY: "test-key" },
+    });
+
+    expect(plain).toBeDefined();
+    expect(plain).toBe(direct);
+    expect(direct).not.toBe(gateway);
+
+    const customA = harness.resolveCacheTarget?.({
+      model: "moonshotai/kimi-k3.1-pro",
+      whipConfig: {
+        provider: {
+          name: "endpoint-a",
+          baseUrl: "https://a.example.com/v1",
+          apiKeyEnv: "KEY_A",
+        },
+        models: ["moonshotai/kimi-k3.1-pro"],
+      },
+    });
+    const customB = harness.resolveCacheTarget?.({
+      model: "moonshotai/kimi-k3.1-pro",
+      whipConfig: {
+        provider: {
+          name: "endpoint-b",
+          baseUrl:
+            "https://user:secret-pass@b.example.com/v1?api_key=sk-url-token-999",
+          apiKeyEnv: "KEY_B",
+        },
+        models: ["moonshotai/kimi-k3.1-pro"],
+      },
+    });
+    expect(customA).toBeDefined();
+    expect(customB).toBeDefined();
+    expect(customA).not.toBe(customB);
+    expect(customB).not.toContain("secret-pass");
+    expect(customB).not.toContain("sk-url-token-999");
+    expect(customB).not.toContain("b.example.com");
+  });
+
+  it("piHarness.prewarm sets maxTokens to 16 for *-responses APIs, forwards reasoning on adaptive Anthropic models, skips budget-based Anthropic thinking, and emits usage trace events", async () => {
+    const workdir = makeTempDir();
+
+    // 1. OpenAI Responses route: maxTokens must be 16 (API minimum) and usage emitted.
+    const responsesCalls: {
+      maxTokens?: number;
+      reasoning?: string;
+    }[] = [];
+    const responsesStreamFn: StreamFn = (model, _context, options) => {
+      responsesCalls.push({
+        maxTokens: options?.maxTokens,
+        reasoning: options?.reasoning,
+      });
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: "." }],
+          "length",
+        );
+        msg.usage = {
+          input: 1200,
+          output: 16,
+          cacheRead: 0,
+          cacheWrite: 1200,
+          totalTokens: 2416,
+          cost: {
+            input: 0.002,
+            output: 0.0001,
+            cacheRead: 0,
+            cacheWrite: 0.003,
+            total: 0.0051,
+          },
+        };
+        stream.push({ type: "done", reason: "length", message: msg });
+      });
+      return stream;
+    };
+
+    const traceEvents: HarnessTraceEvent[] = [];
+    await piHarness({ streamFn: responsesStreamFn }).prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "openai/gpt-5.4",
+      agentic: false,
+      reasoning: "high",
+      workdir,
+      env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+      cacheKey: "loupe/owner/repo/abc123",
+      cacheRetention: "short",
+      trace: (ev) => traceEvents.push(ev),
+      phase: "prewarm:openai/gpt-5.4",
+      logger: makeLogger(),
+    });
+
+    expect(responsesCalls).toHaveLength(1);
+    expect(responsesCalls[0]!.maxTokens).toBe(16);
+    expect(responsesCalls[0]!.reasoning).toBe("high");
+    const usageEvents = traceEvents.filter((e) => e.type === "usage");
+    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents[0]).toMatchObject({
+      type: "usage",
+      inputTokens: 1200,
+      outputTokens: 16,
+      cacheWriteTokens: 1200,
+      costUsd: 0.0051,
+      model: "openai/gpt-5.4",
+      phase: "prewarm:openai/gpt-5.4",
+    });
+
+    // 2. Adaptive Anthropic model: forwards reasoning with maxTokens: 1.
+    const anthropicAdaptiveCalls: {
+      maxTokens?: number;
+      reasoning?: string;
+    }[] = [];
+    const anthropicStreamFn: StreamFn = (model, _context, options) => {
+      anthropicAdaptiveCalls.push({
+        maxTokens: options?.maxTokens,
+        reasoning: options?.reasoning,
+      });
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "done",
+          reason: "length",
+          message: makeAssistantMessage(model, [], "length"),
+        });
+      });
+      return stream;
+    };
+
+    await piHarness({
+      streamFn: anthropicStreamFn,
+      modelOverrides: {
+        "anthropic/claude-opus-4-6": {
+          compat: { forceAdaptiveThinking: true } as never,
+        },
+      },
+    }).prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "anthropic/claude-opus-4-6",
+      agentic: false,
+      reasoning: "high",
+      workdir,
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+
+    expect(anthropicAdaptiveCalls).toHaveLength(1);
+    expect(anthropicAdaptiveCalls[0]!.maxTokens).toBe(1);
+    expect(anthropicAdaptiveCalls[0]!.reasoning).toBe("high");
+
+    // 3. Budget-based Anthropic thinking model: returns explicit skipped result without sending a request.
+    const budgetStreamFn = vi.fn<StreamFn>();
+    const skippedRes = await piHarness({
+      streamFn: budgetStreamFn,
+      modelOverrides: {
+        "anthropic/claude-sonnet-4-5": {
+          compat: { forceAdaptiveThinking: false } as never,
+        },
+      },
+    }).prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "anthropic/claude-sonnet-4-5",
+      agentic: false,
+      reasoning: "high",
+      workdir,
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key-1234567890" },
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+
+    expect(budgetStreamFn).not.toHaveBeenCalled();
+    expect(skippedRes).toEqual({
+      skipped: true,
+      reason: "budget-based-anthropic-thinking",
+    });
+
+    // 4. Error event carrying billable partial usage emits a usage trace event before throwing.
+    const errTraceEvents: HarnessTraceEvent[] = [];
+    const errorWithUsageStreamFn: StreamFn = (model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const errMsg = makeAssistantMessage(model, [], "error");
+        errMsg.errorMessage = "upstream error after prompt processing";
+        errMsg.usage = {
+          input: 900,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 900,
+          totalTokens: 1800,
+          cost: {
+            input: 0.001,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0.002,
+            total: 0.003,
+          },
+        };
+        stream.push({ type: "error", reason: "error", error: errMsg });
+      });
+      return stream;
+    };
+
+    await expect(
+      piHarness({ streamFn: errorWithUsageStreamFn }).prewarm?.({
+        systemPrompt: "SYS",
+        sharedUserPrefix: "PREFIX",
+        model: "openai/gpt-5.4",
+        agentic: false,
+        workdir,
+        env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+        cacheRetention: "short",
+        trace: (ev) => errTraceEvents.push(ev),
+        phase: "prewarm:openai/gpt-5.4",
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow("upstream error after prompt processing");
+
+    const errUsageEvents = errTraceEvents.filter((e) => e.type === "usage");
+    expect(errUsageEvents).toHaveLength(1);
+    expect(errUsageEvents[0]).toMatchObject({
+      type: "usage",
+      inputTokens: 900,
+      cacheWriteTokens: 900,
+      costUsd: 0.003,
+      model: "openai/gpt-5.4",
+      phase: "prewarm:openai/gpt-5.4",
     });
   });
 });

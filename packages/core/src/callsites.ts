@@ -3180,12 +3180,15 @@ function isDeclarationOrImport(site: CallSite, name: string): boolean {
   );
 }
 
-/** Prompt section: one block per export with its callers outside the diff, capped at `maxChars`. */
-export function renderCallSites(
+/**
+ * Render call-site blocks bounded to `maxChars`, returning both the rendered
+ * string and how many leading groups fit in full without truncation.
+ */
+export function renderCallSitesSelection(
   groups: readonly CallSiteGroup[],
   pathPrefix = "",
   maxChars = MAX_CALL_SITES_CHARS,
-): string {
+): { readonly text: string; readonly includedCount: number } {
   const blocks = groups.map((g) => {
     const head = g.via
       ? `\`${g.name}\` (${pathPrefix}${g.via.file}) calls \`${g.via.uses}\`, so its callers inherit the change:`
@@ -3197,9 +3200,13 @@ export function renderCallSites(
       })
       .join("\n")}`;
   });
-  if (blocks.length === 0 || maxChars <= 0) return "";
+  if (blocks.length === 0 || maxChars <= 0) {
+    return { text: "", includedCount: 0 };
+  }
   const full = blocks.join("\n\n");
-  if (full.length <= maxChars) return full;
+  if (full.length <= maxChars) {
+    return { text: full, includedCount: blocks.length };
+  }
 
   const kept: string[] = [];
   let length = 0;
@@ -3222,16 +3229,37 @@ export function renderCallSites(
     if (kept.length === 0) {
       const truncSuffix = "\n... (call sites truncated)";
       const budget = Math.max(0, maxChars - truncSuffix.length);
-      if (budget === 0) return block.slice(0, maxChars);
+      if (budget === 0) {
+        return { text: block.slice(0, maxChars), includedCount: 0 };
+      }
       const cut = block.slice(0, budget);
       const lastNl = cut.lastIndexOf("\n");
       const trimmed = lastNl > 0 ? cut.slice(0, lastNl) : cut;
-      return `${trimmed}${truncSuffix}`.slice(0, maxChars);
+      return {
+        text: `${trimmed}${truncSuffix}`.slice(0, maxChars),
+        includedCount: 0,
+      };
     }
     const base = kept.join("\n\n");
-    return base.length + omitSuffix.length <= maxChars
-      ? `${base}${omitSuffix}`
-      : base.slice(0, maxChars);
+    return {
+      text:
+        base.length + omitSuffix.length <= maxChars
+          ? `${base}${omitSuffix}`
+          : base.slice(0, maxChars),
+      includedCount: kept.length,
+    };
   }
-  return kept.join("\n\n").slice(0, maxChars);
+  return {
+    text: kept.join("\n\n").slice(0, maxChars),
+    includedCount: kept.length,
+  };
+}
+
+/** Prompt section: one block per export with its callers outside the diff, capped at `maxChars`. */
+export function renderCallSites(
+  groups: readonly CallSiteGroup[],
+  pathPrefix = "",
+  maxChars = MAX_CALL_SITES_CHARS,
+): string {
+  return renderCallSitesSelection(groups, pathPrefix, maxChars).text;
 }

@@ -590,4 +590,43 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("parses LOUPE_PROMPT_LAYOUT and LOUPE_PREWARM_PREFIX with env -> file precedence", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-layout-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          promptLayout: "shared-prefix",
+          prewarmPrefix: false,
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+      );
+      vi.stubEnv("GITHUB_TOKEN", "tok");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "7");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+
+      const fromFile = loadConfig();
+      expect(fromFile.promptLayout).toBe("shared-prefix");
+      expect(fromFile.prewarmPrefix).toBe(false);
+      expect(fromFile.explicitInputs?.promptLayout).toBeUndefined();
+      expect(fromFile.explicitInputs?.prewarmPrefix).toBeUndefined();
+
+      vi.stubEnv("LOUPE_PROMPT_LAYOUT", "legacy");
+      vi.stubEnv("LOUPE_PREWARM_PREFIX", "true");
+      const fromEnv = loadConfig();
+      expect(fromEnv.promptLayout).toBe("legacy");
+      expect(fromEnv.prewarmPrefix).toBe(true);
+      expect(fromEnv.explicitInputs?.promptLayout).toBe("legacy");
+      expect(fromEnv.explicitInputs?.prewarmPrefix).toBe(true);
+
+      vi.stubEnv("LOUPE_PROMPT_LAYOUT", "invalid-mode");
+      expect(() => loadConfig()).toThrow(/Invalid prompt-layout/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
