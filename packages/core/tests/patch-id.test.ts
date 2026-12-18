@@ -3224,6 +3224,38 @@ describe("produceReview patch-id incremental skip integration", () => {
         rsCfgPathAttrEval.guardReasons["crates/api/src/cfg_path_attr.rs"],
       ).toContain("dependency_parse_failed");
 
+      // 10c) Unrelated Rust attributes with `path =` inside args (e.g. tracing::instrument)
+      //      must NOT trigger `dependency_parse_failed` or disable skipping.
+      writeRepoFile(
+        dir,
+        "crates/api/src/traced.rs",
+        "#[tracing::instrument(fields(path = %path))]\npub fn handle(path: &str) {}\n",
+      );
+      const rsTracedFile: DiffFile = {
+        path: "crates/api/src/traced.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n #[tracing::instrument(fields(path = %path))]\n-pub fn handle(path: &str) {}\n+pub fn handle(path: &str) { let _ = path; }",
+      };
+      const rsTracedEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsTracedFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/traced.rs":
+              computeFileSkipFingerprint(rsTracedFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/unrelated.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsTracedEval.wouldSkipFiles).toEqual(["crates/api/src/traced.rs"]);
+
       // 11) Same-base force push: unchanged consumer `src/consumer.ts` must NOT skip when
       //     its dependency `src/helper.ts` changed in `headDelta` (or when `headDelta` fails).
       writeRepoFile(
@@ -3689,6 +3721,60 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(produced.diagnostics.mode).toBe("fallback");
       // Fallback runs are degraded and intentionally do not advance persisted patchState.
       expect(produced.patchState).toBeUndefined();
+
+      // Partial batch failure keeps surviving batch results and excludes the
+      // failed batch's path from refreshPaths / covered coverage.
+      let partialCalls = 0;
+      const partialFailHarness: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          partialCalls += 1;
+          if (partialCalls === 1) {
+            throw new HarnessError("primary agentic pass timed out", "timeout");
+          }
+          if (ctx.userPrompt.includes("### src/big2.ts")) {
+            return "";
+          }
+          return JSON.stringify({
+            summary: "batch 1 survived",
+            findings: [],
+            concerns: [],
+            highlights: ["reviewed big1"],
+          });
+        },
+      };
+      const partialProduced = await produceReview({
+        octokit: makeOctokitForRebase({
+          base1: baseSha,
+          base2: baseSha,
+          head1,
+          head2,
+          mergeBaseSha: baseSha,
+          priorMarkerBody: `Prior\n\n<!-- loupe:summary:code sha=${head1} -->`,
+          filesAtHead2: [
+            { filename: "src/big1.ts", patch: patchBig1 },
+            { filename: "src/big2.ts", patch: patchBig2 },
+          ],
+          deltaHead1ToHead2: ["src/big1.ts", "src/big2.ts"],
+          mergeBaseDeltaFiles: [],
+        }),
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: partialFailHarness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(partialProduced.review.summary).toContain("batch 1 survived");
+      expect(partialProduced.diagnostics.uncoveredFiles).toBe(1);
+      expect(partialProduced.refreshPaths.has("src/big1.ts")).toBe(true);
+      expect(partialProduced.refreshPaths.has("src/big2.ts")).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

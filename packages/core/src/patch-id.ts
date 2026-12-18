@@ -1031,8 +1031,13 @@ export function extractFileDependencies(
       return { ok: false, resolvedPaths, nonRelativeSpecifiers };
     }
     // Fail open when `#[path = "..."]`, `#![path = "..."]`, or `#[cfg_attr(..., path = "...")]`
-    // overrides module file lookup (its target string was stripped, so guessing `<mod>.rs` would miss edits).
-    if (/#\s*!?\s*\[[^\]]*\bpath\s*=/.test(strippedSource)) {
+    // overrides module file lookup without matching unrelated attributes such as
+    // `#[tracing::instrument(fields(path = %path))]`.
+    if (
+      /#\s*!?\s*\[\s*(?:path\s*=|cfg_attr\s*\([^\]]*,\s*path\s*=)/.test(
+        strippedSource,
+      )
+    ) {
       return { ok: false, resolvedPaths, nonRelativeSpecifiers };
     }
     for (const match of strippedSource.matchAll(
