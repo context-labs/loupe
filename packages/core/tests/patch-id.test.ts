@@ -4131,4 +4131,69 @@ describe("produceReview patch-id incremental skip integration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("resolves dotted TypeScript imports (./rules.v2 -> rules.v2.ts) and fails open on oversized barrels", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-dotted-and-barrel-"));
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(
+        join(dir, "src/rules.v2.ts"),
+        "export const rules = { strict: true };\n",
+      );
+      writeFileSync(
+        join(dir, "src/consumer.ts"),
+        'import { rules } from "./rules.v2";\nexport const cfg = rules;\n',
+      );
+      // Oversized (>512 KiB) barrel re-exporting an underlying module.
+      writeFileSync(
+        join(dir, "src/big-barrel.ts"),
+        `export { helper } from "./leaf";\n// ${"x".repeat(520 * 1024)}\n`,
+      );
+      writeFileSync(join(dir, "src/leaf.ts"), "export const helper = 1;\n");
+      writeFileSync(
+        join(dir, "src/barrel-user.ts"),
+        'import { helper } from "./big-barrel";\nexport const value = helper;\n',
+      );
+
+      const consumerFile: DiffFile = {
+        path: "src/consumer.ts",
+        mode: "100644",
+        patch:
+          '@@ -1,2 +1,2 @@\n import { rules } from "./rules.v2";\n-export const cfg = rules;\n+export const cfg = { ...rules };',
+      };
+      const barrelUserFile: DiffFile = {
+        path: "src/barrel-user.ts",
+        mode: "100644",
+        patch:
+          '@@ -1,2 +1,2 @@\n import { helper } from "./big-barrel";\n-export const value = helper;\n+export const value = helper + 1;',
+      };
+      const priorPatchIds: Record<string, string> = {
+        "src/consumer.ts": computeFileSkipFingerprint(consumerFile)!,
+        "src/barrel-user.ts": computeFileSkipFingerprint(barrelUserFile)!,
+      };
+
+      const evalResult = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [consumerFile, barrelUserFile],
+        currentBaseSha: SHA_BASE_2,
+        priorPatches: { baseSha: SHA_BASE_1, filePatchIds: priorPatchIds },
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/rules.v2.ts", "src/leaf.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+
+      expect(evalResult.wouldSkipFiles).toEqual([]);
+      expect(evalResult.guardReasons["src/consumer.ts"]).toContain(
+        "base_modified_dependency",
+      );
+      expect(evalResult.guardReasons["src/barrel-user.ts"]).toContain(
+        "dependency_parse_failed",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

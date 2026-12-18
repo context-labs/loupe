@@ -562,9 +562,10 @@ function resolveRelativeTsJsSpecifiers(
       add(`${stem}${replacement}`);
     }
     add(joined);
-  } else if (ext) {
+  } else if (ext && (TS_JS_RESOLVE_EXTS as readonly string[]).includes(ext)) {
     add(joined);
   } else {
+    if (ext) add(joined);
     for (const candidateExt of TS_JS_RESOLVE_EXTS) {
       add(`${joined}${candidateExt}`);
     }
@@ -919,9 +920,13 @@ export function extractFileDependencies(
       const next = queue.shift();
       if (!next) break;
       const depSource = readWorkdirFile(workdir, next.path);
-      if (depSource === null) continue;
+      if (depSource === null) {
+        return { ok: false, resolvedPaths, nonRelativeSpecifiers };
+      }
       const reexports = collectTsJsSpecifiers(next.path, depSource, true);
-      if (!reexports.ok) continue;
+      if (!reexports.ok) {
+        return { ok: false, resolvedPaths, nonRelativeSpecifiers };
+      }
       handleSpecifiers(next.path, reexports.specifiers, next.depth);
     }
 
