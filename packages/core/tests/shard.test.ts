@@ -18,6 +18,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { DiffFile } from "../src/diff";
 import {
+  changedFilesBetweenDetailed,
   createConcurrencyLimiter,
   createReviewRunCache,
   dedupeSingleVoterFindings,
@@ -815,6 +816,7 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
           getContent: vi.fn().mockRejectedValue({ status: 404 }),
           compareCommits: vi.fn().mockResolvedValue({
             data: {
+              status: "ahead",
               files: [{ filename: "src/a.ts" }, { filename: "src/b.ts" }],
             },
           }),
@@ -893,5 +895,334 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("excludes zero-measured-diff generated and snapshot files from the maxFiles sharding threshold while keeping them reviewable", () => {
+    const cfg = resolveShardingConfig({ maxFiles: 12, maxDiffChars: 45_000 });
+    const thirteenGenerated: DiffFile[] = [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        path: `src/__snapshots__/comp-${i}.test.tsx.snap`,
+        patch: makePatch("s".repeat(10_000)),
+      })),
+      ...Array.from({ length: 3 }, (_, i) => ({
+        path: `src/api-${i}.generated.ts`,
+        patch: makePatch("g".repeat(10_000)),
+      })),
+      { path: "src/client.gen.ts", patch: makePatch("c".repeat(10_000)) },
+      { path: "bun.lock", patch: makePatch("l".repeat(10_000)) },
+    ];
+    const genDecision = shouldShardReview(thirteenGenerated, cfg);
+    expect(genDecision.shouldShard).toBe(false);
+    expect(genDecision.totalDiffChars).toBe(0);
+    // Partitioning keeps all 13 files in a single reviewable shard.
+    const genShards = partitionFilesIntoShards(thirteenGenerated, {
+      config: cfg,
+    });
+    expect(genShards).toHaveLength(1);
+    expect(genShards[0]?.files).toHaveLength(13);
+
+    // 10 real code files + 5 generated/snapshot files (15 total > maxFiles 12) stays unsharded.
+    const mixedFiles: DiffFile[] = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        path: `src/mod-${i}.ts`,
+        patch: makePatch(`export const m${i} = ${i};`),
+      })),
+      ...thirteenGenerated.slice(0, 5),
+    ];
+    const mixedDecision = shouldShardReview(mixedFiles, cfg);
+    expect(mixedDecision.shouldShard).toBe(false);
+
+    // 1 huge code file + 2 lockfiles/snapshots never spawns a dedicated shard for generated files.
+    const singleCodePlusGen: DiffFile[] = [
+      { path: "src/big.ts", patch: makePatch("x".repeat(60_000)) },
+      { path: "bun.lock", patch: makePatch("l".repeat(60_000)) },
+      { path: "src/big.test.ts.snap", patch: makePatch("s".repeat(60_000)) },
+    ];
+    expect(shouldShardReview(singleCodePlusGen, cfg).shouldShard).toBe(false);
+    expect(
+      partitionFilesIntoShards(singleCodePlusGen, { config: cfg }),
+    ).toHaveLength(1);
+
+    // When sharding IS triggered by code files, generated files piggyback on sibling bins without spawning extra shards.
+    const shardedCodePlusGen: DiffFile[] = [
+      ...Array.from({ length: 15 }, (_, i) => ({
+        path: `pkg-${i % 2}/mod-${i}.ts`,
+        patch: makePatch(`export const c${i} = ${i};`),
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
+        path: `pkg-${i % 2}/mod-${i}.snap`,
+        patch: makePatch("z".repeat(5_000)),
+      })),
+    ];
+    const shards = partitionFilesIntoShards(shardedCodePlusGen, {
+      config: resolveShardingConfig({ maxFiles: 8, maxDiffChars: 45_000 }),
+    });
+    expect(shards).toHaveLength(2);
+    expect(shards.flatMap((s) => s.paths).sort()).toEqual(
+      shardedCodePlusGen.map((f) => f.path).sort(),
+    );
+  });
+
+  it("reports measuredSource 'delta' on incremental pushes even when newly added files have git header overhead", () => {
+    const cfg = resolveShardingConfig({ maxFiles: 10, maxDiffChars: 2_000 });
+    const newFiles: DiffFile[] = [
+      { path: "src/new-a.ts", patch: makePatch("export const a = 1;") },
+      { path: "src/new-b.ts", patch: makePatch("export const b = 2;") },
+    ];
+    // Raw git diff includes diff --git / index / --- / +++ headers that exceed
+    // `renderDiff(newFiles).length`, yet incremental delta measurement must still
+    // report measuredSource: "delta" and bounded totalDiffChars.
+    const rawDelta = [
+      "diff --git a/src/new-a.ts b/src/new-a.ts",
+      "new file mode 100644",
+      "index 0000000000..1111111111",
+      "--- /dev/null",
+      "+++ b/src/new-a.ts",
+      makePatch("export const a = 1;"),
+      "diff --git a/src/new-b.ts b/src/new-b.ts",
+      "new file mode 100644",
+      "index 0000000000..2222222222",
+      "--- /dev/null",
+      "+++ b/src/new-b.ts",
+      makePatch("export const b = 2;"),
+      "",
+    ].join("\n");
+    const decision = shouldShardReview(newFiles, cfg, { deltaDiff: rawDelta });
+    expect(decision.shouldShard).toBe(false);
+    expect(decision.measuredSource).toBe("delta");
+    expect(decision.totalDiffChars).toBeLessThan(200);
+  });
+
+  it("falls back to compareCommits delta patches when priorSha is absent from a shallow local checkout", async () => {
+    const workdir = makeTempCheckout(["src/a.ts", "src/b.ts"]);
+    try {
+      const priorSha = "a".repeat(40);
+      const headSha = "b".repeat(40);
+      const bigPatchA = makePatch("a".repeat(3_000));
+      const bigPatchB = makePatch("b".repeat(3_000));
+      const tinyDeltaA = "@@ -1,1 +1,2 @@\n const base = 0;\n+const fixA = 1;";
+      const tinyDeltaB = "@@ -1,1 +1,2 @@\n const base = 0;\n+const fixB = 2;";
+
+      const restApi = {
+        pulls: {
+          get: vi.fn().mockResolvedValue({
+            data: {
+              title: "Shallow checkout incremental PR",
+              body: "",
+              head: { sha: headSha },
+              base: { sha: "0".repeat(40) },
+              state: "open",
+              merged: false,
+            },
+          }),
+          listFiles: vi.fn().mockResolvedValue({
+            data: [
+              { filename: "src/a.ts", status: "modified", patch: bigPatchA },
+              { filename: "src/b.ts", status: "modified", patch: bigPatchB },
+            ],
+          }),
+          listReviews: vi.fn().mockResolvedValue({ data: [] }),
+          listReviewComments: vi.fn().mockResolvedValue({ data: [] }),
+        },
+        issues: {
+          listComments: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: 1,
+                body: `Prior\n<!-- loupe:summary:code sha=${priorSha} -->`,
+                user: { login: "bot" },
+              },
+            ],
+          }),
+        },
+        repos: {
+          getContent: vi.fn().mockRejectedValue({ status: 404 }),
+          compareCommits: vi.fn().mockResolvedValue({
+            data: {
+              status: "ahead",
+              files: [
+                {
+                  filename: "src/a.ts",
+                  status: "modified",
+                  changes: 1,
+                  patch: tinyDeltaA,
+                },
+                {
+                  filename: "src/b.ts",
+                  status: "modified",
+                  changes: 1,
+                  patch: tinyDeltaB,
+                },
+              ],
+            },
+          }),
+        },
+        users: {
+          getAuthenticated: vi.fn().mockResolvedValue({
+            data: { login: "bot" },
+          }),
+        },
+      };
+      const octokit = {
+        ...restApi,
+        rest: restApi,
+        paginate: vi.fn().mockImplementation(async (fn: unknown) => {
+          if (fn === restApi.pulls.listFiles) {
+            return [
+              { filename: "src/a.ts", status: "modified", patch: bigPatchA },
+              { filename: "src/b.ts", status: "modified", patch: bigPatchB },
+            ];
+          }
+          if (fn === restApi.issues.listComments) {
+            return [
+              {
+                id: 1,
+                body: `Prior\n<!-- loupe:summary:code sha=${priorSha} -->`,
+                user: { login: "bot" },
+              },
+            ];
+          }
+          return [];
+        }),
+        graphql: vi.fn().mockResolvedValue({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        }),
+      } as unknown as ReviewRequest["octokit"];
+
+      let harnessCalls = 0;
+      const harness: Harness = {
+        name: "fake-shallow",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async () => {
+          harnessCalls += 1;
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 2 },
+        harness,
+        workdir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        verify: false,
+        sharding: { maxFiles: 10, maxDiffChars: 1_500 },
+        incremental: { patchIdSkip: "off" },
+        logger,
+      });
+
+      // Without the compareCommits fallback, full base..head (>6k chars) would
+      // exceed maxDiffChars (1,500) and explode into 2 shards.
+      expect(harnessCalls).toBe(1);
+      expect(produced.diagnostics.shardCount).toBeUndefined();
+      expect(produced.diagnostics.incremental).toBe("delta");
+    } finally {
+      rmSync(workdir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not exclude *.gen.test.ts and still shards extreme generated-file counts above the per-shard cap", () => {
+    expect(isShardExcludedDiffPath("src/foo.gen.test.ts")).toBe(false);
+    expect(isShardExcludedDiffPath("src/foo.gen.spec.ts")).toBe(false);
+    expect(isShardExcludedDiffPath("src/client.gen.ts")).toBe(true);
+    expect(isShardExcludedDiffPath("src/types.gen.d.ts")).toBe(true);
+
+    const cfg = resolveShardingConfig({ maxFiles: 12, maxDiffChars: 45_000 });
+    const extremeSnapshots: DiffFile[] = [
+      { path: "src/app.ts", patch: makePatch("export const app = 1;") },
+      ...Array.from({ length: 50 }, (_, i) => ({
+        path: `src/__snapshots__/snap-${i}.snap`,
+        patch: makePatch(`snap ${i}`),
+      })),
+    ];
+    expect(shouldShardReview(extremeSnapshots, cfg).shouldShard).toBe(true);
+    const shards = partitionFilesIntoShards(extremeSnapshots, { config: cfg });
+    expect(shards.length).toBeGreaterThan(1);
+    expect(shards.flatMap((s) => s.paths).sort()).toEqual(
+      extremeSnapshots.map((f) => f.path).sort(),
+    );
+  });
+
+  it("omits compareDeltaDiff on modified renames with missing patches and on diverged comparisons", async () => {
+    const baseOctokit = (resp: Record<string, unknown>) =>
+      ({
+        repos: {
+          compareCommits: vi.fn().mockResolvedValue({ data: resp }),
+        },
+      }) as unknown as ReviewRequest["octokit"];
+
+    // Renamed file with nonzero changes and omitted patch must bail out (never under-measure).
+    const modifiedRename = await changedFilesBetweenDetailed(
+      baseOctokit({
+        status: "ahead",
+        files: [
+          {
+            filename: "src/small.ts",
+            status: "modified",
+            changes: 1,
+            patch: "@@ -1 +1 @@\n-a\n+b",
+          },
+          {
+            filename: "src/big-renamed.ts",
+            status: "renamed",
+            changes: 100_000,
+          },
+        ],
+      }),
+      { owner: "o", repo: "r", pull_number: 1 },
+      "a".repeat(40),
+      "b".repeat(40),
+    );
+    expect(modifiedRename.paths.has("src/big-renamed.ts")).toBe(true);
+    expect(modifiedRename.compareDeltaDiff).toBeUndefined();
+
+    // Pure rename with 0 changes is safe.
+    const pureRename = await changedFilesBetweenDetailed(
+      baseOctokit({
+        status: "ahead",
+        files: [
+          {
+            filename: "src/small.ts",
+            status: "modified",
+            changes: 1,
+            patch: "@@ -1 +1 @@\n-a\n+b",
+          },
+          { filename: "src/moved.ts", status: "renamed", changes: 0 },
+        ],
+      }),
+      { owner: "o", repo: "r", pull_number: 1 },
+      "a".repeat(40),
+      "b".repeat(40),
+    );
+    expect(pureRename.compareDeltaDiff).toContain("src/small.ts");
+
+    // Diverged (rebased/force-pushed) comparison must not reuse three-dot patches as base..head.
+    const diverged = await changedFilesBetweenDetailed(
+      baseOctokit({
+        status: "diverged",
+        files: [
+          {
+            filename: "src/small.ts",
+            status: "modified",
+            changes: 1,
+            patch: "@@ -1 +1 @@\n-a\n+b",
+          },
+        ],
+      }),
+      { owner: "o", repo: "r", pull_number: 1 },
+      "a".repeat(40),
+      "b".repeat(40),
+    );
+    expect(diverged.compareDeltaDiff).toBeUndefined();
   });
 });

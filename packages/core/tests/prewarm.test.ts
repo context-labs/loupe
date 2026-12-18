@@ -1001,6 +1001,7 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
         reviewerName: "full-rev",
         full: true,
         verify: false,
+        inlineDiffMaxChars: 0,
         promptLayout: "shared-prefix",
         prewarmPrefix: true,
         runCache,
@@ -1022,6 +1023,7 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
         reasoning: "high",
         reviewerName: "delta-rev",
         verify: false,
+        inlineDiffMaxChars: 0,
         promptLayout: "shared-prefix",
         prewarmPrefix: true,
         runCache,
@@ -1433,21 +1435,28 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
     git(["config", "user.name", "Test"]);
     writeFileSync(
       join(workdir, "a.ts"),
-      "export function fnA() { return 1; }\n",
+      "export function computeFnA() { return 1; }\n",
     );
     writeFileSync(
       join(workdir, "b.ts"),
-      "export function fnB() { return 1; }\n",
+      "export function computeFnB() { return 1; }\n",
     );
     writeFileSync(
       join(workdir, "caller.ts"),
-      'import { fnA } from "./a";\nimport { fnB } from "./b";\nexport const run = () => fnA() + fnB();\n',
+      [
+        'import { computeFnA } from "./a";',
+        'import { computeFnB } from "./b";',
+        "export function run() {",
+        "  return computeFnA() + computeFnB();",
+        "}",
+        "",
+      ].join("\n"),
     );
     git(["add", "."]);
     git(["commit", "-m", "init"]);
     writeFileSync(
       join(workdir, "a.ts"),
-      "export function fnA() { return 2; }\n",
+      "export function computeFnA() { return 2; }\n",
     );
     git(["add", "a.ts"]);
     git(["commit", "-m", "update a"]);
@@ -1457,7 +1466,7 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
     }).trim();
     writeFileSync(
       join(workdir, "b.ts"),
-      "export function fnB() { return 2; }\n",
+      "export function computeFnB() { return 2; }\n",
     );
     git(["add", "b.ts"]);
     git(["commit", "-m", "update b"]);
@@ -1496,12 +1505,12 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
         {
           path: "a.ts",
           patch:
-            "@@ -1,1 +1,1 @@\n-export function fnA() { return 1; }\n+export function fnA() { return 2; }\n",
+            "@@ -1,1 +1,1 @@\n-export function computeFnA() { return 1; }\n+export function computeFnA() { return 2; }\n",
         },
         {
           path: "b.ts",
           patch:
-            "@@ -1,1 +1,1 @@\n-export function fnB() { return 1; }\n+export function fnB() { return 2; }\n",
+            "@@ -1,1 +1,1 @@\n-export function computeFnB() { return 1; }\n+export function computeFnB() { return 2; }\n",
         },
       ],
     };
@@ -1542,6 +1551,7 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
         full: true,
         verify: false,
         hotspots: false,
+        inlineDiffMaxChars: 0,
         promptLayout: "shared-prefix",
         prewarmPrefix: true,
         runCache,
@@ -1563,6 +1573,7 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
         reviewerName: "delta-rev",
         verify: false,
         hotspots: false,
+        inlineDiffMaxChars: 0,
         promptLayout: "shared-prefix",
         prewarmPrefix: true,
         runCache,
@@ -1572,8 +1583,9 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
     ]);
 
     expect(prewarmCalls).toHaveLength(1);
-    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("fnA");
-    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("fnB");
+    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("computeFnA");
+    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("computeFnB");
+    expect(prewarmCalls[0]!.sharedUserPrefix).toContain("caller.ts");
     expect(reviewCalls).toHaveLength(2);
     expect(
       reviewCalls[0]!.userPrompt.slice(

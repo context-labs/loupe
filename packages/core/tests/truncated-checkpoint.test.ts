@@ -1,0 +1,1021 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { Harness, HarnessContext } from "@loupe/harness";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS,
+  encodePartialPatchesMarker,
+  encodeSummaryRow,
+  getLastReviewed,
+  getLastReviewedCheckpoint,
+  isDegraded,
+  isTruncatedOnlyDegraded,
+  makeBaselineResetMarker,
+  makeCombinedSummaryMarker,
+  parseLastPartialPatchesMarker,
+  parseLastPatchesMarker,
+  postReview,
+  produceReview,
+  renderDiagnostics,
+  resolveTruncatedCheckpointDecision,
+  upsertCombinedSummary,
+  type ReviewDiagnostics,
+  type ReviewRequest,
+} from "../src/index";
+
+function makeLogger() {
+  const logger = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: vi.fn(),
+  };
+  logger.child.mockReturnValue(logger);
+  return logger;
+}
+
+function makeBaseDiagnostics(
+  overrides: Partial<ReviewDiagnostics> = {},
+): ReviewDiagnostics {
+  return {
+    mode: "agentic",
+    verify: "passed",
+    incremental: "delta",
+    malformedDropped: { findings: 0, concerns: 0 },
+    outOfScopeDropped: 0,
+    profileDropped: 0,
+    verifyDropped: 0,
+    dismissedDropped: 0,
+    crossReviewerDropped: 0,
+    offDiff: 0,
+    cappedDropped: 0,
+    salvagedFindings: 0,
+    degradedLegs: [],
+    ...overrides,
+  };
+}
+
+describe("truncatedLegs checkpoint state machine", () => {
+  it("classifies truncatedLegs-only degradation strictly", () => {
+    expect(isTruncatedOnlyDegraded(makeBaseDiagnostics())).toBe(false);
+    expect(
+      isTruncatedOnlyDegraded(
+        makeBaseDiagnostics({ truncatedLegs: ["openai/gpt-6.2-sol"] }),
+      ),
+    ).toBe(true);
+
+    // Any co-occurring degradation trigger disqualifies truncated-only classification.
+    const disqualifiers: Partial<ReviewDiagnostics>[] = [
+      { mode: "fallback" },
+      { verify: "failed" },
+      { verify: "invalid" },
+      { incremental: "unknown" },
+      { malformedDropped: { findings: 1, concerns: 0 } },
+      { malformedDropped: { findings: 0, concerns: 1 } },
+      { salvagedFindings: 1 },
+      { degradedLegs: ["anthropic/claude-sonnet-5-5"] },
+      { fallbackLegs: ["openai/gpt-6.2-sol"] },
+      { uncoveredFiles: 2 },
+    ];
+    for (const extra of disqualifiers) {
+      expect(
+        isTruncatedOnlyDegraded(
+          makeBaseDiagnostics({
+            truncatedLegs: ["openai/gpt-6.2-sol"],
+            ...extra,
+          }),
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("satisfies bounded replay and safety invariants across randomized multi-push sequences", () => {
+    // Deterministic xorshift32 PRNG for reproducible property-based coverage.
+    let seed = 0x51a7c3d9;
+    const nextRand = () => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) / 0x100000000;
+    };
+
+    const outcomes = ["clean", "truncated_only", "hard_degraded"] as const;
+    for (let trial = 0; trial < 500; trial += 1) {
+      let baselinePush = 0;
+      let streak = 0;
+      let consecutiveTruncatedStuck = 0;
+
+      for (let push = 1; push <= 12; push += 1) {
+        const pick = outcomes[Math.floor(nextRand() * outcomes.length)]!;
+        const diag =
+          pick === "clean"
+            ? makeBaseDiagnostics()
+            : pick === "truncated_only"
+              ? makeBaseDiagnostics({ truncatedLegs: ["leg-a"] })
+              : makeBaseDiagnostics({
+                  truncatedLegs: ["leg-a"],
+                  uncoveredFiles: 1,
+                });
+
+        const decision = resolveTruncatedCheckpointDecision({
+          diagnostics: diag,
+          priorTruncatedStreak: streak,
+        });
+
+        if (pick === "clean") {
+          expect(decision.advanceCheckpoint).toBe(false);
+          expect(decision.nextTruncatedStreak).toBe(0);
+          baselinePush = push;
+          streak = 0;
+          consecutiveTruncatedStuck = 0;
+        } else if (pick === "hard_degraded") {
+          // Hard degradation must NEVER advance the baseline.
+          expect(decision.advanceCheckpoint).toBe(false);
+          expect(decision.nextTruncatedStreak).toBe(0);
+          streak = 0;
+          consecutiveTruncatedStuck = 0;
+        } else {
+          // Attempt 1 on a fresh baseline must NEVER advance immediately.
+          if (streak === 0) {
+            expect(decision.advanceCheckpoint).toBe(false);
+            expect(decision.nextTruncatedStreak).toBe(1);
+          }
+          if (decision.advanceCheckpoint) {
+            baselinePush = push;
+            streak = decision.nextTruncatedStreak;
+            expect(streak).toBe(0);
+            consecutiveTruncatedStuck = 0;
+          } else {
+            streak = decision.nextTruncatedStreak;
+            consecutiveTruncatedStuck += 1;
+          }
+          // Anti-death-spiral bound: never hold the same baseline past cap - 1 pushes.
+          expect(consecutiveTruncatedStuck).toBeLessThan(
+            DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS,
+          );
+          expect(baselinePush).toBeLessThanOrEqual(push);
+        }
+      }
+    }
+  });
+
+  it("isolates partial-patches markers from clean patches markers", () => {
+    const state = {
+      baseSha: "a".repeat(40),
+      filePatchIds: { "src/a.ts": "0123456789abcdef.fedcba9876543210" },
+    };
+    const marker = encodePartialPatchesMarker("code", state, { scope: "web" })!;
+    expect(marker).toContain("<!-- loupe:partial-patches:web:code ");
+    expect(parseLastPatchesMarker(marker, "code", "web")).toBeUndefined();
+    expect(parseLastPartialPatchesMarker(marker, "code", "web")).toEqual(state);
+    expect(
+      parseLastPartialPatchesMarker(marker, "code", "other"),
+    ).toBeUndefined();
+  });
+});
+
+describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skipping", () => {
+  function initMultiCommitRepo() {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-trunc-checkpoint-"));
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+
+    git(["init", "-b", "main"]);
+    mkdirSync(join(dir, "pkg-a"), { recursive: true });
+    mkdirSync(join(dir, "pkg-b"), { recursive: true });
+    writeFileSync(join(dir, "pkg-a/one.ts"), "export const one = 0;\n");
+    writeFileSync(join(dir, "pkg-a/two.ts"), "export const two = 0;\n");
+    writeFileSync(join(dir, "pkg-b/three.ts"), "export const three = 0;\n");
+    writeFileSync(join(dir, "pkg-b/four.ts"), "export const four = 0;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "base"]);
+    const baseSha = git(["rev-parse", "HEAD"]);
+
+    const patchFor = (from: string, to: string, path: string): string => {
+      const raw = git(["diff", "-U3", `${from}..${to}`, "--", path]);
+      const idx = raw.indexOf("@@ ");
+      return idx >= 0 ? raw.slice(idx) : "";
+    };
+
+    // Push 1: modifies all 4 files across pkg-a and pkg-b.
+    writeFileSync(join(dir, "pkg-a/one.ts"), "export const one = 1;\n");
+    writeFileSync(join(dir, "pkg-a/two.ts"), "export const two = 1;\n");
+    writeFileSync(join(dir, "pkg-b/three.ts"), "export const three = 1;\n");
+    writeFileSync(join(dir, "pkg-b/four.ts"), "export const four = 1;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "push 1"]);
+    const head1 = git(["rev-parse", "HEAD"]);
+
+    // Push 2: edits only pkg-b/four.ts.
+    writeFileSync(join(dir, "pkg-b/four.ts"), "export const four = 2;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "push 2"]);
+    const head2 = git(["rev-parse", "HEAD"]);
+
+    // Push 3: edits only pkg-a/one.ts.
+    writeFileSync(join(dir, "pkg-a/one.ts"), "export const one = 3;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "push 3"]);
+    const head3 = git(["rev-parse", "HEAD"]);
+
+    return { dir, baseSha, head1, head2, head3, git, patchFor };
+  }
+
+  function makeOctokit(opts: {
+    readonly baseSha: string;
+    readonly headSha: string;
+    readonly files: ReadonlyArray<{
+      readonly filename: string;
+      readonly patch: string;
+    }>;
+    readonly issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+    }>;
+    readonly compareMap?: ReadonlyMap<
+      string,
+      ReadonlyArray<{
+        filename: string;
+        patch?: string;
+        status?: string;
+        changes?: number;
+      }>
+    >;
+  }) {
+    const restApi = {
+      pulls: {
+        get: vi.fn().mockResolvedValue({
+          data: {
+            title: "Large PR",
+            body: "",
+            head: { sha: opts.headSha },
+            base: { sha: opts.baseSha },
+            state: "open",
+            merged: false,
+          },
+        }),
+        listFiles: vi.fn().mockResolvedValue({
+          data: opts.files.map((f) => ({
+            filename: f.filename,
+            status: "modified",
+            patch: f.patch,
+          })),
+        }),
+        listReviews: vi.fn().mockResolvedValue({ data: [] }),
+        listReviewComments: vi.fn().mockResolvedValue({ data: [] }),
+        createReview: vi.fn().mockResolvedValue({ data: { id: 100 } }),
+      },
+      issues: {
+        listComments: vi.fn().mockImplementation(async () => ({
+          data: opts.issueComments,
+        })),
+        createComment: vi
+          .fn()
+          .mockImplementation(async ({ body }: { body: string }) => {
+            opts.issueComments.push({ id: 500, body, user: { login: "bot" } });
+            return { data: { id: 500 } };
+          }),
+        updateComment: vi
+          .fn()
+          .mockImplementation(
+            async ({
+              comment_id,
+              body,
+            }: {
+              comment_id: number;
+              body: string;
+            }) => {
+              const target = opts.issueComments.find(
+                (c) => c.id === comment_id,
+              );
+              if (target) target.body = body;
+              return { data: { id: comment_id } };
+            },
+          ),
+      },
+      repos: {
+        getContent: vi.fn().mockRejectedValue({ status: 404 }),
+        compareCommits: vi
+          .fn()
+          .mockImplementation(
+            async ({ base, head }: { base: string; head: string }) => {
+              const mapped = opts.compareMap?.get(`${base}..${head}`) ?? [];
+              return {
+                data: {
+                  status: "ahead",
+                  merge_base_commit: { sha: base },
+                  files: mapped,
+                },
+              };
+            },
+          ),
+      },
+      users: {
+        getAuthenticated: vi.fn().mockResolvedValue({ data: { login: "bot" } }),
+      },
+    };
+    return {
+      ...restApi,
+      rest: restApi,
+      paginate: vi.fn().mockImplementation(async (fn: unknown) => {
+        if (fn === restApi.pulls.listFiles) {
+          return opts.files.map((f) => ({
+            filename: f.filename,
+            status: "modified",
+            patch: f.patch,
+          }));
+        }
+        if (fn === restApi.issues.listComments) {
+          return opts.issueComments;
+        }
+        return [];
+      }),
+      graphql: vi.fn().mockResolvedValue({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              nodes: [],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      }),
+    } as unknown as ReviewRequest["octokit"];
+  }
+
+  it("persists non-truncated shard patch-IDs on push 1, advances degraded checkpoint on push 2, and runs a clean 1-file delta on push 3", async () => {
+    const repo = initMultiCommitRepo();
+    const logger = makeLogger();
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+    }> = [];
+    const allPaths = [
+      "pkg-a/one.ts",
+      "pkg-a/two.ts",
+      "pkg-b/three.ts",
+      "pkg-b/four.ts",
+    ];
+
+    try {
+      // --- PUSH 1 (head1): shard 1 (pkg-a) finishes clean; shard 2 (pkg-b) hits wrapUpHit ---
+      repo.git(["checkout", repo.head1]);
+      const filesAtHead1 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head1, p),
+      }));
+      const octokit1 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head1,
+        files: filesAtHead1,
+        issueComments,
+      });
+      const push1Harness: Harness = {
+        name: "fake-trunc",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          const isShard2 =
+            ctx.userPrompt.includes("pkg-b/three.ts") &&
+            ctx.phase?.includes("/s2");
+          if (isShard2) {
+            ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          }
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+
+      const produced1 = await produceReview({
+        octokit: octokit1,
+        ref: { owner: "o", repo: "r", pull_number: 10 },
+        harness: push1Harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
+        logger,
+      });
+
+      expect(isDegraded(produced1.diagnostics)).toBe(true);
+      expect(isTruncatedOnlyDegraded(produced1.diagnostics)).toBe(true);
+      expect(produced1.diagnostics.truncatedLegs).toEqual([
+        "openai/gpt-6.2-sol",
+      ]);
+      expect(produced1.advanceDegradedCheckpoint).toBeUndefined();
+      expect(produced1.truncatedStreak).toBe(1);
+      expect(produced1.patchState).toBeUndefined();
+      // Only non-truncated shard 1 files (pkg-a/*) are recorded in partialPatchState.
+      expect(
+        Object.keys(produced1.partialPatchState?.filePatchIds ?? {}).sort(),
+      ).toEqual(["pkg-a/one.ts", "pkg-a/two.ts"]);
+
+      const summary1 = await postReview(
+        octokit1,
+        { owner: "o", repo: "r", pull_number: 10 },
+        produced1.review,
+        produced1.inline,
+        produced1.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: produced1.headSha,
+          priorSha: produced1.priorSha,
+          diagnostics: produced1.diagnostics,
+          patchState: produced1.patchState,
+          partialPatchState: produced1.partialPatchState,
+          truncatedStreak: produced1.truncatedStreak,
+          advanceDegradedCheckpoint: produced1.advanceDegradedCheckpoint,
+          fileCount: produced1.fileCount,
+        },
+      );
+      expect(summary1).toContain(
+        `<!-- loupe:summary:code degraded=1 attemptedSha=${repo.head1} -->`,
+      );
+      expect(summary1).not.toContain(`sha=${repo.head1}`);
+      expect(summary1).not.toContain("<!-- loupe:patches:code ");
+      expect(summary1).toContain("<!-- loupe:partial-patches:code ");
+
+      // getLastReviewed preserves existing contract (no sha, no patches).
+      expect(
+        await getLastReviewed(
+          octokit1,
+          { owner: "o", repo: "r", pull_number: 10 },
+          "code",
+        ),
+      ).toEqual({ unknown: false });
+      // getLastReviewedCheckpoint exposes truncatedStreak + partialPatches.
+      const cp1 = await getLastReviewedCheckpoint(
+        octokit1,
+        { owner: "o", repo: "r", pull_number: 10 },
+        "code",
+      );
+      expect(cp1.unknown).toBe(false);
+      if (!cp1.unknown) {
+        expect(cp1.sha).toBeUndefined();
+        expect(cp1.truncatedStreak).toBe(1);
+        expect(cp1.degradedAttemptSha).toBe(repo.head1);
+        expect(
+          Object.keys(cp1.partialPatches?.filePatchIds ?? {}).sort(),
+        ).toEqual(["pkg-a/one.ts", "pkg-a/two.ts"]);
+      }
+
+      // --- PUSH 2 (head2): edits only pkg-b/four.ts; partialPatchState skips pkg-a/*,
+      // and pkg-b still truncates -> streak hits cap (2) and advances checkpoint to head2 ---
+      repo.git(["checkout", repo.head2]);
+      const filesAtHead2 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head2, p),
+      }));
+      const octokit2 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head2,
+        files: filesAtHead2,
+        issueComments,
+      });
+      const push2Prompts: string[] = [];
+      const push2Harness: Harness = {
+        name: "fake-trunc-2",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          push2Prompts.push(ctx.userPrompt);
+          ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+
+      const produced2 = await produceReview({
+        octokit: octokit2,
+        ref: { owner: "o", repo: "r", pull_number: 10 },
+        harness: push2Harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
+        logger,
+      });
+
+      // Push 2 skipped the 2 already-cleanly-reviewed pkg-a/* files via partialPatches!
+      expect(produced2.diagnostics.patchIdSkipped).toBe(2);
+      expect(produced2.fileCount).toBe(2);
+      expect(produced2.diagnostics.shardCount).toBeUndefined();
+      expect(push2Prompts).toHaveLength(1);
+      // Still degraded (neutral check-run, no stale dismissal), AND advances checkpoint!
+      expect(isDegraded(produced2.diagnostics)).toBe(true);
+      expect(produced2.advanceDegradedCheckpoint).toBe(true);
+      expect(produced2.diagnostics.truncatedCheckpointAdvanced).toBe(true);
+      expect(renderDiagnostics(produced2.diagnostics)).toContain(
+        "checkpoint advanced after repeated turn-capped runs",
+      );
+
+      const summary2 = await postReview(
+        octokit2,
+        { owner: "o", repo: "r", pull_number: 10 },
+        produced2.review,
+        produced2.inline,
+        produced2.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: produced2.headSha,
+          priorSha: produced2.priorSha,
+          diagnostics: produced2.diagnostics,
+          patchState: produced2.patchState,
+          partialPatchState: produced2.partialPatchState,
+          truncatedStreak: produced2.truncatedStreak,
+          advanceDegradedCheckpoint: produced2.advanceDegradedCheckpoint,
+          fileCount: produced2.fileCount,
+        },
+      );
+      expect(summary2).toContain(
+        `<!-- loupe:summary:code sha=${repo.head2} degraded=1 attemptedSha=${repo.head2} -->`,
+      );
+
+      // --- PUSH 3 (head3): edits only pkg-a/one.ts; baseline is now head2 -> 1-file clean delta! ---
+      repo.git(["checkout", repo.head3]);
+      const filesAtHead3 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head3, p),
+      }));
+      const octokit3 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head3,
+        files: filesAtHead3,
+        issueComments,
+        compareMap: new Map([
+          [
+            `${repo.head2}..${repo.head3}`,
+            [
+              {
+                filename: "pkg-a/one.ts",
+                status: "modified",
+                changes: 2,
+                patch: repo.patchFor(repo.head2, repo.head3, "pkg-a/one.ts"),
+              },
+            ],
+          ],
+        ]),
+      });
+      const push3Harness: Harness = {
+        name: "fake-clean-3",
+        credentialKeys: [],
+        available: async () => true,
+        review: async () =>
+          JSON.stringify({
+            summary: "clean delta",
+            findings: [],
+            concerns: [],
+          }),
+      };
+
+      const produced3 = await produceReview({
+        octokit: octokit3,
+        ref: { owner: "o", repo: "r", pull_number: 10 },
+        harness: push3Harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
+        logger,
+      });
+
+      expect(produced3.diagnostics.incremental).toBe("delta");
+      expect(produced3.priorSha).toBe(repo.head2);
+      expect(produced3.fileCount).toBe(1);
+      expect(produced3.diagnostics.shardCount).toBeUndefined();
+      expect(isDegraded(produced3.diagnostics)).toBe(false);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("infers truncatedStreak=1 from legacy degraded Turn-capped comments without a row streak field", async () => {
+    const head1 = "1".repeat(40);
+    const octokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head1,
+      files: [],
+      issueComments: [
+        {
+          id: 1,
+          user: { login: "bot" },
+          body: [
+            "## 🔍 Loupe · code · ⚠️ degraded run",
+            "- **Turn-capped:** gpt-6.2-sol (hit max-turns wrap-up)",
+            `<!-- loupe:summary:code degraded=1 attemptedSha=${head1} -->`,
+          ].join("\n\n"),
+        },
+      ],
+    });
+    const cp = await getLastReviewedCheckpoint(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 11 },
+      "code",
+    );
+    expect(cp.unknown).toBe(false);
+    if (!cp.unknown) {
+      expect(cp.truncatedStreak).toBe(1);
+      expect(cp.degradedAttemptSha).toBe(head1);
+    }
+
+    // Legacy comment with a non-truncation degradation (e.g., uncovered files) must stay streak 0.
+    const hardOctokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head1,
+      files: [],
+      issueComments: [
+        {
+          id: 2,
+          user: { login: "bot" },
+          body: [
+            "## 🔍 Loupe · code · ⚠️ degraded run",
+            "- **Coverage:** ⚠️ 2 uncovered file(s)",
+            "- **Turn-capped:** gpt-6.2-sol (hit max-turns wrap-up)",
+            `<!-- loupe:summary:code degraded=1 attemptedSha=${head1} -->`,
+          ].join("\n\n"),
+        },
+      ],
+    });
+    const hardCp = await getLastReviewedCheckpoint(
+      hardOctokit,
+      { owner: "o", repo: "r", pull_number: 11 },
+      "code",
+    );
+    expect(hardCp.unknown).toBe(false);
+    if (!hardCp.unknown) {
+      expect(hardCp.truncatedStreak).toBeUndefined();
+    }
+
+    // Legacy comment with Verification: failed + Turn-capped must stay streak 0.
+    const verifyFailOctokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head1,
+      files: [],
+      issueComments: [
+        {
+          id: 3,
+          user: { login: "bot" },
+          body: [
+            "## 🔍 Loupe · code · ⚠️ degraded run",
+            "- **Verification:** failed",
+            "- **Turn-capped:** gpt-6.2-sol (hit max-turns wrap-up)",
+            `<!-- loupe:summary:code degraded=1 attemptedSha=${head1} -->`,
+          ].join("\n\n"),
+        },
+      ],
+    });
+    const verifyFailCp = await getLastReviewedCheckpoint(
+      verifyFailOctokit,
+      { owner: "o", repo: "r", pull_number: 11 },
+      "code",
+    );
+    expect(verifyFailCp.unknown).toBe(false);
+    if (!verifyFailCp.unknown) {
+      expect(verifyFailCp.truncatedStreak).toBeUndefined();
+    }
+
+    // New-format hard-degraded row explicitly writing truncatedStreak: 0 must never fall back to legacy inference.
+    const explicitZeroOctokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head1,
+      files: [],
+      issueComments: [
+        {
+          id: 4,
+          user: { login: "bot" },
+          body: [
+            "## 🔍 Loupe · code · ⚠️ degraded run",
+            "- **Turn-capped:** gpt-6.2-sol (hit max-turns wrap-up)",
+            encodeSummaryRow({
+              verdict: "⚠️ degraded run",
+              scope: "2 files",
+              degraded: true,
+              truncatedStreak: 0,
+            }),
+            `<!-- loupe:summary:code degraded=1 attemptedSha=${head1} -->`,
+          ].join("\n\n"),
+        },
+      ],
+    });
+    const explicitZeroCp = await getLastReviewedCheckpoint(
+      explicitZeroOctokit,
+      { owner: "o", repo: "r", pull_number: 11 },
+      "code",
+    );
+    expect(explicitZeroCp.unknown).toBe(false);
+    if (!explicitZeroCp.unknown) {
+      expect(explicitZeroCp.truncatedStreak).toBeUndefined();
+    }
+  });
+
+  it("does not cross-read another reviewer's truncatedStreak in a combined summary", async () => {
+    const head1 = "1".repeat(40);
+    const octokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head1,
+      files: [],
+      issueComments: [
+        {
+          id: 10,
+          user: { login: "bot" },
+          body: [
+            "## 🔍 Loupe review",
+            "<!-- loupe:section:alpha:start -->",
+            "### alpha · ⚠️ degraded run",
+            "- **Turn-capped:** gpt-6.2-sol (hit max-turns wrap-up)",
+            encodeSummaryRow({
+              verdict: "⚠️ degraded run",
+              scope: "2 files",
+              degraded: true,
+              truncatedStreak: 1,
+            }),
+            `<!-- loupe:summary:alpha degraded=1 attemptedSha=${head1} -->`,
+            "<!-- loupe:section:alpha:end -->",
+            `<!-- loupe:summary:beta degraded=1 attemptedSha=${head1} -->`,
+            makeCombinedSummaryMarker(),
+          ].join("\n"),
+        },
+      ],
+    });
+    const alphaCp = await getLastReviewedCheckpoint(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 12 },
+      "alpha",
+    );
+    const betaCp = await getLastReviewedCheckpoint(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 12 },
+      "beta",
+    );
+    expect(alphaCp.unknown).toBe(false);
+    if (!alphaCp.unknown) expect(alphaCp.truncatedStreak).toBe(1);
+    expect(betaCp.unknown).toBe(false);
+    if (!betaCp.unknown) expect(betaCp.truncatedStreak).toBeUndefined();
+  });
+
+  it("supersedes a prior baseline-reset marker in combined summaries when a SHA-less degraded attempt runs", async () => {
+    const head1 = "1".repeat(40);
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+    }> = [
+      {
+        id: 20,
+        user: { login: "bot" },
+        body: [
+          "## 🔍 Loupe review",
+          "<!-- loupe:section:code:start -->",
+          "### code · ➖ Not run",
+          makeBaselineResetMarker("code"),
+          encodeSummaryRow({
+            verdict: "➖ Not run",
+            scope: "No changed files in scope.",
+            notRun: true,
+            blockers: 0,
+            unanchoredBlockers: 0,
+          }),
+          "<!-- loupe:stub:scope-cleared -->",
+          "<!-- loupe:section:code:end -->",
+          makeCombinedSummaryMarker(),
+        ].join("\n"),
+      },
+    ];
+    const octokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head1,
+      files: [],
+      issueComments,
+    });
+    const nextCombined = [
+      "## 🔍 Loupe review",
+      "<!-- loupe:section:code:start -->",
+      "### code · ⚠️ degraded run",
+      encodeSummaryRow({
+        verdict: "⚠️ degraded run",
+        scope: "4 files",
+        degraded: true,
+        truncatedStreak: 1,
+      }),
+      `<!-- loupe:summary:code degraded=1 attemptedSha=${head1} -->`,
+      "<!-- loupe:section:code:end -->",
+      makeCombinedSummaryMarker(),
+    ].join("\n");
+
+    const upserted = await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 13 },
+      nextCombined,
+    );
+    expect(upserted.body).not.toContain(makeBaselineResetMarker("code"));
+    const cp = await getLastReviewedCheckpoint(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 13 },
+      "code",
+    );
+    expect(cp.unknown).toBe(false);
+    if (!cp.unknown) {
+      expect(cp.truncatedStreak).toBe(1);
+      expect(cp.degradedAttemptSha).toBe(head1);
+    }
+  });
+
+  it("preserves prior unanchored blockers on a clean partial-patch retry without a prior baseline SHA", async () => {
+    const repo = initMultiCommitRepo();
+    const logger = makeLogger();
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+    }> = [];
+    const allPaths = [
+      "pkg-a/one.ts",
+      "pkg-a/two.ts",
+      "pkg-b/three.ts",
+      "pkg-b/four.ts",
+    ];
+    try {
+      repo.git(["checkout", repo.head1]);
+      const filesAtHead1 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head1, p),
+      }));
+      const octokit1 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head1,
+        files: filesAtHead1,
+        issueComments,
+      });
+      // Push 1: shard 1 (pkg-a) succeeds and raises an unanchored blocker concern; shard 2 (pkg-b) truncates.
+      const push1Harness: Harness = {
+        name: "fake-unanchored-trunc",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          const isShard2 =
+            ctx.userPrompt.includes("pkg-b/three.ts") &&
+            ctx.phase?.includes("/s2");
+          if (isShard2) {
+            ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+            return JSON.stringify({
+              summary: "ok",
+              findings: [],
+              concerns: [],
+            });
+          }
+          return JSON.stringify({
+            summary: "Blocker concern in pkg-a",
+            findings: [],
+            concerns: [
+              {
+                severity: "blocker",
+                title: "Unanchored architecture blocker in pkg-a",
+                detail:
+                  "Missing transactional boundary across pkg-a/one.ts and pkg-a/two.ts.",
+              },
+            ],
+          });
+        },
+      };
+      const produced1 = await produceReview({
+        octokit: octokit1,
+        ref: { owner: "o", repo: "r", pull_number: 14 },
+        harness: push1Harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
+        logger,
+      });
+      await postReview(
+        octokit1,
+        { owner: "o", repo: "r", pull_number: 14 },
+        produced1.review,
+        produced1.inline,
+        produced1.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: produced1.headSha,
+          priorSha: produced1.priorSha,
+          diagnostics: produced1.diagnostics,
+          patchState: produced1.patchState,
+          partialPatchState: produced1.partialPatchState,
+          truncatedStreak: produced1.truncatedStreak,
+          advanceDegradedCheckpoint: produced1.advanceDegradedCheckpoint,
+          fileCount: produced1.fileCount,
+        },
+      );
+
+      // Push 2: edits pkg-b/four.ts only; pkg-a/* is skipped via partialPatches; pkg-b returns clean.
+      repo.git(["checkout", repo.head2]);
+      const filesAtHead2 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head2, p),
+      }));
+      const octokit2 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head2,
+        files: filesAtHead2,
+        issueComments,
+      });
+      const cleanHarness: Harness = {
+        name: "fake-clean-2",
+        credentialKeys: [],
+        available: async () => true,
+        review: async () =>
+          JSON.stringify({
+            summary: "pkg-b clean",
+            findings: [],
+            concerns: [],
+          }),
+      };
+      const produced2 = await produceReview({
+        octokit: octokit2,
+        ref: { owner: "o", repo: "r", pull_number: 14 },
+        harness: cleanHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
+        logger,
+      });
+
+      expect(produced2.diagnostics.patchIdSkipped).toBe(2);
+      expect(produced2.preservePriorUnanchored).toBe(true);
+
+      const summary2 = await postReview(
+        octokit2,
+        { owner: "o", repo: "r", pull_number: 14 },
+        produced2.review,
+        produced2.inline,
+        produced2.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: produced2.headSha,
+          priorSha: produced2.priorSha,
+          diagnostics: produced2.diagnostics,
+          preservePriorUnanchored: produced2.preservePriorUnanchored,
+          patchState: produced2.patchState,
+          fileCount: produced2.fileCount,
+        },
+      );
+      expect(summary2).toContain("<!-- loupe:delta -->");
+      expect(summary2).toContain('"u":1');
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -43,10 +43,13 @@ export {
 } from "./github-actor";
 import { stripDiffPrefix } from "./local";
 import {
+  encodePartialPatchesMarker,
   encodePatchesMarker,
+  parseLastPartialPatchesMarker,
   parseLastPatchesMarker,
   type PersistedPatchState,
 } from "./patch-id";
+import { isShardExcludedDiffPath } from "./shard";
 import {
   enrichMarkdownCitations,
   formatAggregateAiAgentPromptDrawer,
@@ -396,16 +399,95 @@ export type LastReviewed =
   | { readonly unknown: true; readonly reason: string };
 
 /**
- * The head SHA this reviewer last reviewed, read from its persistent summary
- * comment. Legacy review-body markers remain a fallback for existing PRs.
+ * Extended checkpoint state read by `produceReview` for incremental baseline
+ * and turn-capped (`truncatedLegs`) stuck-replay handling.
  */
-export async function getLastReviewed(
+export type LastReviewedCheckpoint =
+  | {
+      readonly unknown: false;
+      readonly sha?: string;
+      readonly patches?: PersistedPatchState;
+      /** Non-truncated completed file patches from a prior turn-capped run. */
+      readonly partialPatches?: PersistedPatchState;
+      /** Head SHA attempted by the latest degraded summary marker, when present. */
+      readonly degradedAttemptSha?: string;
+      /** Consecutive `truncatedLegs`-only degraded runs stuck on the same baseline. */
+      readonly truncatedStreak?: number;
+    }
+  | { readonly unknown: true; readonly reason: string };
+
+function inferLegacyTruncatedOnlyStreak(sectionBody: string): number {
+  if (!/\*\*Turn-capped:\*\*/.test(sectionBody)) return 0;
+  // Bail out if the degraded summary also reports any non-truncation failure.
+  if (
+    /\*\*Ensemble:\*\*\s*⚠️ degraded/i.test(sectionBody) ||
+    /\*\*Coverage:\*\*\s*⚠️/i.test(sectionBody) ||
+    /uncovered file\(s\)/i.test(sectionBody) ||
+    /\*\*Mode:\*\*[^\n]*fallback/i.test(sectionBody) ||
+    /\*\*Verification:\*\*[^\n]*(?:failed|invalid)/i.test(sectionBody) ||
+    /\*\*Filtered:\*\*[^\n]*malformed/i.test(sectionBody) ||
+    /salvaged/i.test(sectionBody) ||
+    /\*\*Scope:\*\*[^\n]*unknown/i.test(sectionBody)
+  ) {
+    return 0;
+  }
+  return 1;
+}
+
+function readDegradedTruncatedMetadata(
+  commentBody: string | null | undefined,
+  reviewerName: string | undefined,
+  normalizedScope: string | undefined,
+  attemptedSha: string | undefined,
+): {
+  readonly truncatedStreak: number;
+  readonly partialPatches?: PersistedPatchState;
+} {
+  if (!commentBody) return { truncatedStreak: 0 };
+  const reviewerKey = reviewerName ?? "default";
+  const isCombined = isAnyCombinedSummaryMarker(commentBody);
+  const sectionBody = isCombined
+    ? priorReviewerSection(commentBody, reviewerKey, normalizedScope)
+    : commentBody;
+  if (!sectionBody) return { truncatedStreak: 0 };
+  const row = parseSummaryRow(sectionBody);
+  let truncatedStreak = 0;
+  if (row?.truncatedCheckpointAdvanced) {
+    truncatedStreak = 0;
+  } else if (row?.truncatedStreak !== undefined) {
+    truncatedStreak =
+      Number.isInteger(row.truncatedStreak) && row.truncatedStreak > 0
+        ? row.truncatedStreak
+        : 0;
+  } else if (attemptedSha) {
+    truncatedStreak = inferLegacyTruncatedOnlyStreak(sectionBody);
+  }
+  const partialPatches =
+    truncatedStreak > 0
+      ? parseLastPartialPatchesMarker(
+          sectionBody,
+          reviewerName,
+          normalizedScope,
+        )
+      : undefined;
+  return {
+    truncatedStreak,
+    ...(partialPatches ? { partialPatches } : {}),
+  };
+}
+
+/**
+ * Extended variant of {@link getLastReviewed} that also surfaces consecutive
+ * turn-capped (`truncatedLegs`) streak metadata and partial non-truncated file
+ * patches so repeated pushes cannot loop indefinitely on a stuck baseline.
+ */
+export async function getLastReviewedCheckpoint(
   octokit: Octokit,
   ref: PullRef,
   reviewerName: string | undefined,
   prefetchedHistory?: PullHistory,
   scope?: string,
-): Promise<LastReviewed> {
+): Promise<LastReviewedCheckpoint> {
   try {
     const normalizedScope = normalizeCommentScope(scope);
     const self = prefetchedHistory?.self ?? (await getSelfLogin(octokit));
@@ -420,24 +502,39 @@ export async function getLastReviewed(
       if (hasMarkerLine(comment.body, reset)) return { unknown: false };
       const parsed = parseLastMarker(comment.body, summaryPrefix);
       if (parsed.found) {
+        if (parsed.degraded) {
+          const meta = readDegradedTruncatedMetadata(
+            comment.body,
+            reviewerName,
+            normalizedScope,
+            parsed.attemptedSha,
+          );
+          return {
+            unknown: false,
+            ...(parsed.sha ? { sha: parsed.sha } : {}),
+            ...(parsed.attemptedSha
+              ? { degradedAttemptSha: parsed.attemptedSha }
+              : {}),
+            ...(meta.truncatedStreak > 0
+              ? { truncatedStreak: meta.truncatedStreak }
+              : {}),
+            ...(meta.partialPatches
+              ? { partialPatches: meta.partialPatches }
+              : {}),
+          };
+        }
         if (parsed.sha) {
-          // Never trust persisted patch IDs from a degraded summary comment.
-          const patches = parsed.degraded
-            ? undefined
-            : parseLastPatchesMarker(
-                comment.body,
-                reviewerName,
-                normalizedScope,
-              );
+          const patches = parseLastPatchesMarker(
+            comment.body,
+            reviewerName,
+            normalizedScope,
+          );
           return {
             unknown: false,
             sha: parsed.sha,
             ...(patches ? { patches } : {}),
           };
         }
-        // A sha-less degraded summary marker means no complete baseline exists:
-        // stop here rather than fall back to older summaries or review bodies.
-        if (parsed.degraded) return { unknown: false };
       }
     }
 
@@ -480,6 +577,32 @@ export async function getLastReviewed(
     };
   }
   return { unknown: false };
+}
+
+/**
+ * The head SHA this reviewer last reviewed, read from its persistent summary
+ * comment. Legacy review-body markers remain a fallback for existing PRs.
+ */
+export async function getLastReviewed(
+  octokit: Octokit,
+  ref: PullRef,
+  reviewerName: string | undefined,
+  prefetchedHistory?: PullHistory,
+  scope?: string,
+): Promise<LastReviewed> {
+  const checkpoint = await getLastReviewedCheckpoint(
+    octokit,
+    ref,
+    reviewerName,
+    prefetchedHistory,
+    scope,
+  );
+  if (checkpoint.unknown) return checkpoint;
+  return {
+    unknown: false,
+    ...(checkpoint.sha ? { sha: checkpoint.sha } : {}),
+    ...(checkpoint.patches ? { patches: checkpoint.patches } : {}),
+  };
 }
 
 /** Post a top-level PR comment (used for chat replies). Returns the comment id. */
@@ -955,7 +1078,80 @@ export function isLineNearTouched(
  * old path are swept by `snapshotPriorComments` (via `headPaths`), which covers
  * renames, delete+add rewrites, deletions, and full reviews alike.
  */
-export async function changedFilesBetween(
+function quoteGitDiffHeaderPath(prefix: "a/" | "b/", path: string): string {
+  const full = `${prefix}${path}`;
+  const bytes = Buffer.from(full, "utf8");
+  let needsQuote = false;
+  for (const byte of bytes) {
+    if (byte <= 0x20 || byte >= 0x7f || byte === 0x22 || byte === 0x5c) {
+      needsQuote = true;
+      break;
+    }
+  }
+  if (!needsQuote) return full;
+  let escaped = "";
+  for (const byte of bytes) {
+    if (byte === 0x22) escaped += '\\"';
+    else if (byte === 0x5c) escaped += "\\\\";
+    else if (byte === 0x0a) escaped += "\\n";
+    else if (byte === 0x0d) escaped += "\\r";
+    else if (byte === 0x09) escaped += "\\t";
+    else if (byte < 0x20 || byte >= 0x7f) {
+      escaped += `\\${byte.toString(8).padStart(3, "0")}`;
+    } else {
+      escaped += String.fromCharCode(byte);
+    }
+  }
+  return `"${escaped}"`;
+}
+
+function buildCompareDeltaDiff(
+  files: readonly {
+    readonly filename: string;
+    readonly patch?: string;
+    readonly status?: string;
+    readonly changes?: number;
+  }[],
+): string | undefined {
+  if (files.length === 0) return undefined;
+  const sections: string[] = [];
+  for (const f of files) {
+    if (f.patch) {
+      const aPath = quoteGitDiffHeaderPath("a/", f.filename);
+      const bPath = quoteGitDiffHeaderPath("b/", f.filename);
+      const patchBody = f.patch.endsWith("\n") ? f.patch : `${f.patch}\n`;
+      sections.push(
+        `diff --git ${aPath} ${bPath}\n--- ${aPath}\n+++ ${bPath}\n${patchBody}`,
+      );
+      continue;
+    }
+    // If GitHub omitted the patch on a non-excluded file with nonzero (or
+    // unknown) changes (including modified renames), bail out so callers never
+    // under-measure. Only pure zero-change entries (e.g. exact renames/mode-only)
+    // may omit hunks safely.
+    if (!isShardExcludedDiffPath(f.filename) && f.changes !== 0) {
+      return undefined;
+    }
+  }
+  if (sections.length === 0) {
+    return files.every((f) => isShardExcludedDiffPath(f.filename))
+      ? ""
+      : undefined;
+  }
+  return sections.join("");
+}
+
+export type ChangedFilesBetweenResult = {
+  readonly paths: Set<string>;
+  /**
+   * Optional unified `base..head` delta diff reconstructed from GitHub's
+   * `repos.compareCommits` file patches (used as a fallback for incremental
+   * sharding/prompting when `base` is absent from a shallow local checkout).
+   */
+  readonly compareDeltaDiff?: string;
+};
+
+export async function changedFilesBetweenDetailed(
   octokit: Octokit,
   ref: PullRef,
   base: string,
@@ -965,8 +1161,16 @@ export async function changedFilesBetween(
     readonly token?: string;
     readonly logger?: Logger;
   },
-): Promise<Set<string>> {
-  let files: readonly { readonly filename: string }[] | undefined;
+): Promise<ChangedFilesBetweenResult> {
+  let files:
+    | readonly {
+        readonly filename: string;
+        readonly patch?: string;
+        readonly status?: string;
+        readonly changes?: number;
+      }[]
+    | undefined;
+  let compareStatus: string | undefined;
   let compareErr: unknown;
   try {
     const { data } = await octokit.repos.compareCommits({
@@ -976,6 +1180,7 @@ export async function changedFilesBetween(
       head,
     });
     files = data.files ?? [];
+    compareStatus = data.status;
   } catch (err) {
     compareErr = err;
   }
@@ -1000,7 +1205,7 @@ export async function changedFilesBetween(
           changedFiles: gitDelta.size,
         },
       );
-      return gitDelta;
+      return { paths: gitDelta };
     }
     if (compareErr !== undefined) {
       throw compareErr;
@@ -1009,7 +1214,39 @@ export async function changedFilesBetween(
       `compare ${base.slice(0, 7)}..${head.slice(0, 7)} returned ${files?.length ?? COMPARE_FILE_CAP} files (GitHub cap); delta may be incomplete`,
     );
   }
-  return new Set((files ?? []).map((f) => f.filename));
+  const safeFiles = files ?? [];
+  // GitHub's three-dot compare diffs from mergeBase(base, head)..head. Only
+  // reuse its patches as `base..head` when ancestry is linear (`ahead` or
+  // `identical`), never on `diverged`/`behind` force-pushes or rebases.
+  const compareDeltaDiff =
+    compareStatus === "ahead" || compareStatus === "identical"
+      ? buildCompareDeltaDiff(safeFiles)
+      : undefined;
+  return {
+    paths: new Set(safeFiles.map((f) => f.filename)),
+    ...(compareDeltaDiff !== undefined ? { compareDeltaDiff } : {}),
+  };
+}
+
+export async function changedFilesBetween(
+  octokit: Octokit,
+  ref: PullRef,
+  base: string,
+  head: string,
+  opts?: {
+    readonly workdir?: string;
+    readonly token?: string;
+    readonly logger?: Logger;
+  },
+): Promise<Set<string>> {
+  const result = await changedFilesBetweenDetailed(
+    octokit,
+    ref,
+    base,
+    head,
+    opts,
+  );
+  return result.paths;
 }
 
 /**
@@ -1573,6 +1810,7 @@ type ParsedMarker =
   | {
       readonly found: true;
       readonly sha?: string;
+      readonly attemptedSha?: string;
       readonly degraded: boolean;
     };
 
@@ -1592,9 +1830,10 @@ function parseLastMarker(
   if (end < 0) return { found: false };
   const attrs = body.slice(contentStart, end).trim();
   const isDegradedMarker = /(?:^|\s)degraded=1(?:\s|$)/.test(attrs);
-  const hasAttemptedSha = /(?:^|\s)attemptedSha=[0-9a-f]{7,40}(?:\s|$)/.test(
+  const attemptedSha = /(?:^|\s)attemptedSha=([0-9a-f]{7,40})(?:\s|$)/.exec(
     attrs,
-  );
+  )?.[1];
+  const hasAttemptedSha = attemptedSha !== undefined;
   // Require a standalone marker line before treating a sha-less degraded marker
   // as authoritative, so an inline quote in prose cannot suppress fallback.
   const lineStart = start === 0 ? 0 : body.lastIndexOf("\n", start - 1) + 1;
@@ -1612,6 +1851,7 @@ function parseLastMarker(
   return {
     found: true,
     ...(sha ? { sha } : {}),
+    ...(attemptedSha ? { attemptedSha } : {}),
     degraded: isDegradedMarker && isStandaloneLine,
   };
 }
@@ -4373,8 +4613,10 @@ export type ReviewDiagnostics = {
   readonly patchIdSkipped?: number;
   /** Number of delta files that would have been skipped in `patchIdSkip: "shadow"` mode. */
   readonly patchIdShadowWouldSkip?: number;
-  /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (observability only). */
+  /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (degrades coverage). */
   readonly truncatedLegs?: readonly string[];
+  /** True when the incremental checkpoint advanced after repeated turn-capped runs on the same baseline. */
+  readonly truncatedCheckpointAdvanced?: boolean;
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
   readonly durationMs?: number;
   /** Primary model id for single-model reviews. */
@@ -4462,6 +4704,71 @@ export function isDegraded(d: ReviewDiagnostics): boolean {
     (d.truncatedLegs?.length ?? 0) > 0 ||
     (d.uncoveredFiles ?? 0) > 0
   );
+}
+
+/**
+ * Default cap on consecutive turn-capped (`truncatedLegs`-only) runs stuck on
+ * the same incremental baseline before advancing `sha=` to `headSha` (while
+ * still marking the run degraded). Attempt 1 holds the baseline so transient
+ * turn-caps get one full retry; attempt 2 advances the checkpoint so follow-up
+ * pushes only review new changes instead of looping forever on the full diff.
+ */
+export const DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS = 2;
+
+/**
+ * True when turn-cap wrap-up (`truncatedLegs`) is the ONLY reason the run is
+ * degraded (no crashed legs, no uncovered files, no fallback mode, no verify
+ * failure, no malformed/salvaged drops, and known incremental history).
+ */
+export function isTruncatedOnlyDegraded(d: ReviewDiagnostics): boolean {
+  return (
+    (d.truncatedLegs?.length ?? 0) > 0 &&
+    d.mode !== "fallback" &&
+    d.verify !== "invalid" &&
+    d.verify !== "failed" &&
+    d.incremental !== "unknown" &&
+    d.malformedDropped.findings + d.malformedDropped.concerns === 0 &&
+    d.salvagedFindings === 0 &&
+    d.degradedLegs.length === 0 &&
+    (d.fallbackLegs?.length ?? 0) === 0 &&
+    (d.uncoveredFiles ?? 0) === 0
+  );
+}
+
+export type TruncatedCheckpointDecision = {
+  /** Advance `sha=` to `headSha` on the degraded marker to break stuck-baseline replay loops. */
+  readonly advanceCheckpoint: boolean;
+  /** Next consecutive truncated-only streak persisted on the summary row (0 when clean, hard-degraded, or just advanced). */
+  readonly nextTruncatedStreak: number;
+};
+
+/**
+ * Pure state-machine transition deciding whether a `truncatedLegs`-only
+ * degraded run holds its prior baseline for retry or advances `sha=` to
+ * `headSha` to bound consecutive stuck-baseline replays.
+ */
+export function resolveTruncatedCheckpointDecision(input: {
+  readonly diagnostics: ReviewDiagnostics;
+  readonly priorTruncatedStreak: number;
+  readonly maxAttempts?: number;
+}): TruncatedCheckpointDecision {
+  if (!isTruncatedOnlyDegraded(input.diagnostics)) {
+    return { advanceCheckpoint: false, nextTruncatedStreak: 0 };
+  }
+  const cap = Math.max(
+    1,
+    Math.floor(input.maxAttempts ?? DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS),
+  );
+  const prior =
+    Number.isFinite(input.priorTruncatedStreak) &&
+    input.priorTruncatedStreak > 0
+      ? Math.floor(input.priorTruncatedStreak)
+      : 0;
+  const next = prior + 1;
+  if (next >= cap) {
+    return { advanceCheckpoint: true, nextTruncatedStreak: 0 };
+  }
+  return { advanceCheckpoint: false, nextTruncatedStreak: next };
 }
 
 function filteredDiagnosticItems(d: ReviewDiagnostics): string[] {
@@ -4592,8 +4899,11 @@ export function renderDiagnostics(
   }
   if (d.truncatedLegs && d.truncatedLegs.length > 0) {
     const cleanTruncated = formatEnsembleLegIds(d.truncatedLegs);
+    const checkpointNote = d.truncatedCheckpointAdvanced
+      ? "; checkpoint advanced after repeated turn-capped runs so subsequent pushes only review new changes"
+      : "";
     rows.push(
-      `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up)`,
+      `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up${checkpointNote})`,
     );
   }
   const metrics = formatRunMetrics(d);
@@ -5025,6 +5335,10 @@ export type CombinedSummaryRow = {
   readonly nits?: number;
   readonly failed?: boolean;
   readonly degraded?: boolean;
+  /** Consecutive turn-capped-only degraded attempts stuck on the same baseline. */
+  readonly truncatedStreak?: number;
+  /** True when the incremental checkpoint advanced after repeated turn-capped runs. */
+  readonly truncatedCheckpointAdvanced?: boolean;
   readonly skipped?: boolean;
   readonly notRun?: boolean;
   readonly running?: boolean;
@@ -5076,6 +5390,8 @@ const summaryRowSchema = z.object({
   nits: z.number().int().nonnegative().optional(),
   failed: z.boolean().optional(),
   degraded: z.boolean().optional(),
+  truncatedStreak: z.number().int().nonnegative().optional(),
+  truncatedCheckpointAdvanced: z.boolean().optional(),
   skipped: z.boolean().optional(),
   notRun: z.boolean().optional(),
   running: z.boolean().optional(),
@@ -6070,7 +6386,9 @@ function compactOversizedSections(body: string, maxChars: number): string {
         .map((m) => m[0])
         .filter(
           (marker) =>
-            !stripRowFindings || !marker.startsWith("<!-- loupe:patches:"),
+            !stripRowFindings ||
+            (!marker.startsWith("<!-- loupe:patches:") &&
+              !marker.startsWith("<!-- loupe:partial-patches:")),
         )
         .map((marker) =>
           stripRowFindings ? stripFindingsFromRowMarker(marker) : marker,
@@ -6253,10 +6571,16 @@ type RenderReviewBodyInput = {
   readonly demotedBy422?: readonly Finding[];
   /** Unanchored blockers carried forward from a prior summary on delta runs. */
   readonly carriedUnanchoredBlockers?: number;
+  /** Partial run (scope-filtered or partial-patch skip): emit delta marker so combined summaries never clear prior unanchored blockers. */
+  readonly preservePriorUnanchored?: boolean;
   /** Protected state marker appended in the standalone footer (survives 65k cap). */
   readonly standaloneStateMarker?: string;
-  /** Compact persisted per-file patch-id marker (omitted on degraded runs). */
+  /** Compact persisted per-file patch-id marker (or partial non-truncated marker on turn-capped runs). */
   readonly patchesMarker?: string;
+  /** Consecutive turn-capped-only degraded streak persisted on the summary row. */
+  readonly truncatedStreak?: number;
+  /** True when the degraded checkpoint advanced to `headSha` after repeated turn-capped runs. */
+  readonly truncatedCheckpointAdvanced?: boolean;
   readonly diagnostics: ReviewDiagnostics | undefined;
   readonly degraded: boolean;
   readonly headSha: string;
@@ -6308,8 +6632,11 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     dropped,
     demotedBy422 = [],
     carriedUnanchoredBlockers = 0,
+    preservePriorUnanchored = false,
     standaloneStateMarker,
     patchesMarker,
+    truncatedStreak,
+    truncatedCheckpointAdvanced,
     diagnostics,
     degraded,
     headSha,
@@ -6334,7 +6661,8 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     currentUnanchoredBlockers + Math.max(0, carriedUnanchoredBlockers);
   const isDeltaRun =
     diagnostics !== undefined && diagnostics.incremental !== "full";
-  const deltaMarker = isDeltaRun ? DELTA_RUN_MARKER : "";
+  const deltaMarker =
+    isDeltaRun || preservePriorUnanchored ? DELTA_RUN_MARKER : "";
   const filteredCleanSummary =
     counts.blockers + counts.warnings + counts.nits === 0 &&
     dropped.length === 0
@@ -6442,6 +6770,14 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     warnings: counts.warnings,
     nits: counts.nits,
     ...(degraded ? { degraded: true } : {}),
+    ...(degraded &&
+    !truncatedCheckpointAdvanced &&
+    truncatedStreak !== undefined
+      ? { truncatedStreak }
+      : {}),
+    ...(degraded && truncatedCheckpointAdvanced
+      ? { truncatedCheckpointAdvanced: true }
+      : {}),
     clean: isCleanCollapsible,
     ...(cleanRowModel ? { model: cleanRowModel } : {}),
     ...(cleanRowPanelModels && cleanRowPanelModels.length > 0
@@ -7088,6 +7424,12 @@ export type PostReviewOptions = {
   readonly gitToken?: string;
   /** Compact per-file patch-id snapshot persisted for rebase-immune incremental skipping (omitted on degraded runs). */
   readonly patchState?: PersistedPatchState;
+  /** Non-truncated completed file patch-ids persisted on `truncatedLegs`-only degraded runs. */
+  readonly partialPatchState?: PersistedPatchState;
+  /** Consecutive turn-capped-only degraded attempts stuck on the same baseline. */
+  readonly truncatedStreak?: number;
+  /** Advance `sha=` to `headSha` on a `truncatedLegs`-only degraded marker after hitting the replay cap. */
+  readonly advanceDegradedCheckpoint?: boolean;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /**
@@ -7515,6 +7857,17 @@ export async function upsertCombinedSummary(
       ),
     ].map((match) => match[1] ?? match[2]),
   );
+  // A SHA-less degraded summary from this run already has no baseline SHA; do
+  // not retain an older `baseline-reset` marker alongside it (that would mask
+  // the degraded attempt's `truncatedStreak` and `partial-patches` on the next
+  // run), while still allowing an older complete `sha=` baseline to carry over.
+  const newRunDegradedShalessReviewers = new Set(
+    [
+      ...body.matchAll(
+        /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=[0-9a-f]{7,40} -->/g,
+      ),
+    ].map((match) => match[1]),
+  );
   const currentReviewers = new Set(
     [
       ...mergedBody.matchAll(
@@ -7637,7 +7990,13 @@ export async function upsertCombinedSummary(
       /<!-- loupe:baseline-reset:([^\s]+) -->/g,
     ) ?? []) {
       const resetToken = resetMatch[1];
-      if (!resetToken || newRunReviewers.has(resetToken)) continue;
+      if (
+        !resetToken ||
+        newRunReviewers.has(resetToken) ||
+        newRunDegradedShalessReviewers.has(resetToken)
+      ) {
+        continue;
+      }
       const parsedReset = parseSummaryMarkerToken(resetToken);
       if (!parsedReset || parsedReset.scope !== scope) continue;
       if (currentReviewers.has(resetToken)) {
@@ -7660,7 +8019,7 @@ export async function upsertCombinedSummary(
   }
   if (supersededPreservedTokens.size > 0) {
     mergedBody = mergedBody.replace(
-      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->|\n?<!-- loupe:patches:([^\s]+) [^\n]*-->/g,
+      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->|\n?<!-- loupe:(?:partial-)?patches:([^\s]+) [^\n]*-->/g,
       (
         full,
         summaryToken: string | undefined,
@@ -9256,20 +9615,31 @@ export async function postReview(
     });
   }
 
-  // Never advance the incremental baseline past a degraded review: keep the
-  // prior complete reviewed SHA when known (or omit `sha=` on a degraded first
-  // run) while still rendering `opts.headSha` visibly in the summary UI.
+  // Never advance the incremental baseline past a degraded review unless it is
+  // a repeated turn-capped (`truncatedLegs`-only) run that reached the replay
+  // cap; in that case advance `sha=` to `opts.headSha` while keeping
+  // `degraded=1 attemptedSha=<headSha>` so the run remains visibly degraded
+  // (neutral check-run, no stale dismissal, no ghost thread resolution).
+  const truncatedOnlyDegraded =
+    degraded &&
+    effectiveDiagnostics !== undefined &&
+    isTruncatedOnlyDegraded(effectiveDiagnostics);
+  const advanceTruncatedCheckpoint =
+    truncatedOnlyDegraded && Boolean(opts.advanceDegradedCheckpoint);
   const priorCompleteSha =
     opts.priorSha && GIT_FULL_SHA_RE.test(opts.priorSha)
       ? opts.priorSha
       : priorStandaloneSha && GIT_FULL_SHA_RE.test(priorStandaloneSha)
         ? priorStandaloneSha
         : undefined;
+  const degradedBaselineSha = advanceTruncatedCheckpoint
+    ? opts.headSha
+    : priorCompleteSha;
   const summaryTag = degraded
     ? makeDegradedSummaryMarker(
         opts.reviewerName,
         opts.headSha,
-        priorCompleteSha,
+        degradedBaselineSha,
         commentScope,
       )
     : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
@@ -9280,7 +9650,13 @@ export async function postReview(
           opts.patchState,
           commentScope ? { scope: commentScope } : undefined,
         )
-      : undefined;
+      : truncatedOnlyDegraded && opts.partialPatchState
+        ? encodePartialPatchesMarker(
+            opts.reviewerName,
+            opts.partialPatchState,
+            commentScope ? { scope: commentScope } : undefined,
+          )
+        : undefined;
 
   const summaryBody = renderReviewBody({
     ref,
@@ -9300,8 +9676,22 @@ export async function postReview(
     dropped: effectiveDropped,
     ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     ...(carriedUnanchoredBlockers > 0 ? { carriedUnanchoredBlockers } : {}),
+    ...(opts.preservePriorUnanchored ? { preservePriorUnanchored: true } : {}),
     ...(standaloneStateMarker ? { standaloneStateMarker } : {}),
     ...(patchesMarker ? { patchesMarker } : {}),
+    ...(degraded && !advanceTruncatedCheckpoint
+      ? {
+          truncatedStreak:
+            truncatedOnlyDegraded &&
+            opts.truncatedStreak !== undefined &&
+            opts.truncatedStreak > 0
+              ? opts.truncatedStreak
+              : 0,
+        }
+      : {}),
+    ...(advanceTruncatedCheckpoint
+      ? { truncatedCheckpointAdvanced: true }
+      : {}),
     diagnostics: effectiveDiagnostics,
     degraded,
     headSha: opts.headSha,
