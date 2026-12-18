@@ -1533,6 +1533,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(pFiltered.truncatedStreak).toBe(1);
       expect(pFiltered.partialPatchState).toEqual(savedPartialPatches);
       expect(pFiltered.preservedScopedCheckpoint).toEqual({
+        unknown: false,
         sha: repo.head1,
         degradedAttemptSha: repo.head3,
         truncatedStreak: 1,
@@ -1587,9 +1588,13 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(isTruncatedOnlyDegraded(pFilteredHard.diagnostics)).toBe(false);
       expect(pFilteredHard.truncatedStreak).toBe(1);
       expect(pFilteredHard.partialPatchState).toEqual(savedPartialPatches);
-      expect(pFilteredHard.preservedScopedCheckpoint?.degradedAttemptSha).toBe(
-        repo.head3,
-      );
+      expect(pFilteredHard.preservedScopedCheckpoint).toEqual({
+        unknown: false,
+        sha: repo.head1,
+        degradedAttemptSha: repo.head3,
+        truncatedStreak: 1,
+        partialPatches: savedPartialPatches,
+      });
       await postReview(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1612,18 +1617,36 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       );
 
       // A CLEAN `--dir pkg-a` run (and even `--dir pkg-a --full`) MUST ALSO preserve the
-      // reviewer-wide checkpoint and recovery state instead of writing a clean sha=head3.
+      // reviewer-wide checkpoint and recovery state instead of writing a clean sha=head3,
+      // and `--full` must never skip previously covered files via patch-IDs.
       for (const fullFlag of [false, true]) {
+        const seenPrompts: string[] = [];
         const pFilteredClean = await produceReview({
           ...baseReq,
           octokit: octokit3,
-          harness: cleanHarness,
+          harness: {
+            ...cleanHarness,
+            review: async (ctx: HarnessContext) => {
+              seenPrompts.push(ctx.userPrompt);
+              return JSON.stringify({
+                summary: "Clean scoped.",
+                findings: [],
+                concerns: [],
+              });
+            },
+          },
           dirs: ["pkg-a"],
           scopeFiltered: true,
           full: fullFlag,
         });
         expect(isDegraded(pFilteredClean.diagnostics)).toBe(false);
+        if (fullFlag) {
+          expect(pFilteredClean.diagnostics.patchIdSkipped).toBeUndefined();
+          expect(seenPrompts.join("\n")).toContain("pkg-a/one.ts");
+          expect(seenPrompts.join("\n")).toContain("pkg-a/two.ts");
+        }
         expect(pFilteredClean.preservedScopedCheckpoint).toEqual({
+          unknown: false,
           sha: repo.head1,
           degradedAttemptSha: repo.head3,
           truncatedStreak: 1,
@@ -1651,6 +1674,77 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           },
         );
       }
+
+      // If history lookup fails transiently during a `--dir` run, `preservedScopedCheckpoint`
+      // is `{ unknown: true }`: publication recovers from fresh history when available, or
+      // leaves the existing standalone summary untouched if history still cannot be read.
+      const octokitTransientFail = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head3,
+        files: filesAtHead3,
+        issueComments,
+      });
+      (
+        octokitTransientFail.paginate as unknown as ReturnType<typeof vi.fn>
+      ).mockImplementation(async (fn: unknown) => {
+        if (fn === octokitTransientFail.pulls.listFiles) {
+          return filesAtHead3.map((f) => ({
+            filename: f.filename,
+            status: "modified",
+            patch: f.patch,
+          }));
+        }
+        if (fn === octokitTransientFail.issues.listComments) {
+          throw new Error("GitHub comments API 503");
+        }
+        return [];
+      });
+      const pUnknownHistory = await produceReview({
+        ...baseReq,
+        octokit: octokitTransientFail,
+        harness: cleanHarness,
+        dirs: ["pkg-a"],
+        scopeFiltered: true,
+      });
+      expect(pUnknownHistory.preservedScopedCheckpoint).toEqual({
+        unknown: true,
+      });
+      const summaryBeforeOutage = issueComments[0]?.body;
+      // Still failing at publication -> leaves existing standalone summary untouched.
+      await postReview(
+        octokitTransientFail,
+        { owner: "o", repo: "r", pull_number: 18 },
+        pUnknownHistory.review,
+        pUnknownHistory.inline,
+        pUnknownHistory.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pUnknownHistory.headSha,
+          diagnostics: pUnknownHistory.diagnostics,
+          preservedScopedCheckpoint: pUnknownHistory.preservedScopedCheckpoint,
+          preservePriorUnanchored: pUnknownHistory.preservePriorUnanchored,
+          fileCount: pUnknownHistory.fileCount,
+        },
+      );
+      expect(issueComments[0]?.body).toBe(summaryBeforeOutage);
+      // Recovered at publication -> re-reads fresh checkpoint and preserves it verbatim.
+      await postReview(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        pUnknownHistory.review,
+        pUnknownHistory.inline,
+        pUnknownHistory.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pUnknownHistory.headSha,
+          diagnostics: pUnknownHistory.diagnostics,
+          preservedScopedCheckpoint: pUnknownHistory.preservedScopedCheckpoint,
+          preservePriorUnanchored: pUnknownHistory.preservePriorUnanchored,
+          fileCount: pUnknownHistory.fileCount,
+        },
+      );
 
       // Reviewer-wide recovery state is completely intact for the next unfiltered retry.
       const cpAfterFiltered = await getLastReviewedCheckpoint(
@@ -1903,6 +1997,174 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(inlinePlusCarryState.state.reviewers.code).toEqual({
         b: 2,
         u: 1,
+      });
+    }
+
+    // Verify carrying a standalone blocker onto a Failed/Skipped section keeps the visible status.
+    const failedCarryComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 53,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker",
+          "**Concerns**\n- **Blocker**: unanchored standalone blocker",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "4 files",
+            sha: head1,
+            blockers: 1,
+            unanchoredBlockers: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1 } },
+          }),
+          `<!-- loupe:summary:code sha=${head1} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokitFailedCarry = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments: failedCarryComments,
+    });
+    const failedCarryUpsert = await upsertCombinedSummary(
+      octokitFailedCarry,
+      { owner: "o", repo: "r", pull_number: 23 },
+      [
+        "## 🔍 Loupe review · ⚠️ 1 failed",
+        "<!-- loupe:section:code:start -->",
+        "### code · ⚠️ Failed",
+        encodeSummaryRow({
+          verdict: "⚠️ Failed",
+          scope: "4 files",
+          failed: true,
+        }),
+        "<!-- loupe:section:code:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    const failedCarrySec =
+      /<!-- loupe:section:code:start -->\n([\s\S]*?)\n<!-- loupe:section:code:end -->/.exec(
+        failedCarryUpsert.body,
+      )?.[1] ?? "";
+    expect(parseSummaryRow(failedCarrySec)?.verdict).toBe(
+      "🔴 1 blocker · ⚠️ Failed",
+    );
+
+    // Verify consolidation of a preserved anchored inline blocker + a newer standalone
+    // degraded PR-level unanchored blocker sums distinct blockers to 2 (not max(1,1)=1).
+    const distinctBlockerComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 54,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe review · 🔴 1 blocker",
+          "<!-- loupe:section:code:start -->",
+          "### code · 🔴 1 blocker",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "4 files",
+            sha: head1,
+            blockers: 1,
+            unanchoredBlockers: 0,
+            findings: [
+              {
+                severity: "blocker",
+                path: "src/inline.ts",
+                line: 15,
+                title: "Anchored inline blocker",
+                url: "https://github.com/o/r/pull/24#discussion_r10",
+              },
+            ],
+          }),
+          `<!-- loupe:summary:code sha=${head1} -->`,
+          "<!-- loupe:section:code:end -->",
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 0 } },
+          }),
+          makeCombinedSummaryMarker(),
+        ].join("\n\n"),
+      },
+      {
+        id: 55,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T12:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker · ⚠️ degraded",
+          "**Concerns**\n- **Blocker**: PR-level unanchored blocker",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker · ⚠️ degraded",
+            scope: "4 files",
+            sha: head2,
+            blockers: 1,
+            unanchoredBlockers: 1,
+            degraded: true,
+            truncatedStreak: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1, d: 1 } },
+          }),
+          `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokitDistinct = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments: distinctBlockerComments,
+    });
+    const distinctUpsert = await upsertCombinedSummary(
+      octokitDistinct,
+      { owner: "o", repo: "r", pull_number: 24 },
+      [
+        "## 🔍 Loupe review",
+        "<!-- loupe:section:code:start -->",
+        "### code",
+        "<!-- loupe:stub:not-run -->",
+        "<!-- loupe:section:code:end -->",
+        "<!-- loupe:section:docs:start -->",
+        "### docs · ✅ No issues",
+        encodeSummaryRow({
+          verdict: "✅ No issues",
+          scope: "1 file",
+          clean: true,
+        }),
+        `<!-- loupe:summary:docs sha=${head2} -->`,
+        "<!-- loupe:section:docs:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    expect(distinctUpsert.body.split("\n")[0]).toContain("🔴 2 blockers");
+    const distinctCodeSec =
+      /<!-- loupe:section:code:start -->\n([\s\S]*?)\n<!-- loupe:section:code:end -->/.exec(
+        distinctUpsert.body,
+      )?.[1] ?? "";
+    expect(parseSummaryRow(distinctCodeSec)?.blockers).toBe(2);
+    expect(parseSummaryRow(distinctCodeSec)?.unanchoredBlockers).toBe(1);
+    const distinctState = parseSummaryState(distinctUpsert.body);
+    expect(distinctState.found).toBe(true);
+    if (distinctState.found && distinctState.valid) {
+      expect(distinctState.state.reviewers.code).toEqual({
+        b: 2,
+        u: 1,
+        d: 1,
       });
     }
 

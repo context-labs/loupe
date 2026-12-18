@@ -1751,13 +1751,16 @@ export type ProducedReview = {
    * Ad-hoc scoped (`--dir`) run: reviewer-wide checkpoint snapshot re-emitted
    * verbatim on publication regardless of this scoped run's verdict.
    */
-  readonly preservedScopedCheckpoint?: {
-    readonly sha?: string;
-    readonly degradedAttemptSha?: string;
-    readonly truncatedStreak?: number;
-    readonly patches?: PersistedPatchState;
-    readonly partialPatches?: PersistedPatchState;
-  };
+  readonly preservedScopedCheckpoint?:
+    | {
+        readonly unknown?: false;
+        readonly sha?: string;
+        readonly degradedAttemptSha?: string;
+        readonly truncatedStreak?: number;
+        readonly patches?: PersistedPatchState;
+        readonly partialPatches?: PersistedPatchState;
+      }
+    | { readonly unknown: true };
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: {
     readonly summary: string;
@@ -2778,12 +2781,14 @@ export async function produceReview(
   let priorTruncatedStreak = 0;
   let preservedScopedCheckpoint:
     | {
+        readonly unknown?: false;
         readonly sha?: string;
         readonly degradedAttemptSha?: string;
         readonly truncatedStreak?: number;
         readonly patches?: PersistedPatchState;
         readonly partialPatches?: PersistedPatchState;
       }
+    | { readonly unknown: true }
     | undefined;
   let compareDeltaDiff: string | undefined;
   if (!req.full || req.scopeFiltered) {
@@ -2803,12 +2808,18 @@ export async function produceReview(
       );
       refreshPaths = new Set();
       incremental = "unknown";
+      if (req.scopeFiltered) {
+        preservedScopedCheckpoint = { unknown: true };
+      }
     } else {
-      priorPartialPatches = last.partialPatches;
+      if (!req.full) {
+        priorPartialPatches = last.partialPatches;
+      }
       priorDegradedAttemptSha = last.degradedAttemptSha;
       priorTruncatedStreak = last.truncatedStreak ?? 0;
       if (req.scopeFiltered) {
         preservedScopedCheckpoint = {
+          unknown: false,
           ...(last.sha ? { sha: last.sha } : {}),
           ...(last.degradedAttemptSha
             ? { degradedAttemptSha: last.degradedAttemptSha }
@@ -3253,13 +3264,16 @@ async function produceReviewCore(input: {
   /** Ad-hoc scope-filtered run (e.g. CLI `--dir`): never consume/increment truncation streak or advance reviewer-wide checkpoint. */
   readonly scopeFiltered?: boolean;
   /** Prior reviewer-wide checkpoint snapshot re-emitted unchanged by ad-hoc scoped (`--dir`) runs. */
-  readonly preservedScopedCheckpoint?: {
-    readonly sha?: string;
-    readonly degradedAttemptSha?: string;
-    readonly truncatedStreak?: number;
-    readonly patches?: PersistedPatchState;
-    readonly partialPatches?: PersistedPatchState;
-  };
+  readonly preservedScopedCheckpoint?:
+    | {
+        readonly unknown?: false;
+        readonly sha?: string;
+        readonly degradedAttemptSha?: string;
+        readonly truncatedStreak?: number;
+        readonly patches?: PersistedPatchState;
+        readonly partialPatches?: PersistedPatchState;
+      }
+    | { readonly unknown: true };
   /** Optional `commentScope` propagated onto `ProducedReview`. */
   readonly commentScope?: string;
 }): Promise<ProducedReview> {
@@ -3838,8 +3852,10 @@ async function produceReviewCore(input: {
     let activeFocusPaths: readonly string[] | undefined = focusPaths;
     let activeHotspotsText = hotspotsText;
 
-    const effectivePriorPatches =
-      incremental === "delta"
+    const forceFull = "full" in req && Boolean(req.full);
+    const effectivePriorPatches = forceFull
+      ? undefined
+      : incremental === "delta"
         ? (priorPatches ?? priorPartialPatches)
         : priorPartialPatches;
     const usedPartialPatches = Boolean(
@@ -7283,8 +7299,13 @@ async function produceReviewCore(input: {
 
     const patchStateIncremental =
       usedPartialPatches && patchIdSkippedCount > 0 ? "delta" : incremental;
+    const knownPreservedScopedCheckpoint =
+      input.preservedScopedCheckpoint &&
+      !input.preservedScopedCheckpoint.unknown
+        ? input.preservedScopedCheckpoint
+        : undefined;
     const nextPatchState = input.scopeFiltered
-      ? input.preservedScopedCheckpoint?.patches
+      ? knownPreservedScopedCheckpoint?.patches
       : patchIdSkipMode !== "off" &&
           !isDegraded(diagnostics) &&
           truncatedLegs.length === 0 &&
@@ -7309,7 +7330,7 @@ async function produceReviewCore(input: {
         : undefined;
 
     const nextPartialPatchState = input.scopeFiltered
-      ? input.preservedScopedCheckpoint?.partialPatches
+      ? knownPreservedScopedCheckpoint?.partialPatches
       : patchIdSkipMode !== "off" &&
           isTruncatedOnlyDegraded(diagnostics) &&
           !truncatedCheckpointDecision.advanceCheckpoint &&
@@ -7377,7 +7398,9 @@ async function produceReviewCore(input: {
         : {}),
       ...(input.scopeFiltered
         ? {
-            preservedScopedCheckpoint: input.preservedScopedCheckpoint ?? {},
+            preservedScopedCheckpoint: input.preservedScopedCheckpoint ?? {
+              unknown: false,
+            },
           }
         : {}),
     };
