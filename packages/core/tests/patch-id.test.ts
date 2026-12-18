@@ -2946,8 +2946,124 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(aliasedEval.guardReasons["src/normalize.ts"]).toContain(
         "base_modified_callsite",
       );
+
+      // 4) Lockfile-only upgrades (`package-lock.json`) trigger `base_modified_manifest`.
+      const lockfileEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [normFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/normalize.ts": computeFileSkipFingerprint(normFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["package-lock.json"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(lockfileEval.wouldSkipFiles).toEqual([]);
+      expect(lockfileEval.guardReasons["src/normalize.ts"]).toContain(
+        "base_modified_manifest",
+      );
+
+      // 5) Grouped Rust `use crate::{limits::check, Config};` catches edits to `src/limits.rs`.
+      writeRepoFile(
+        dir,
+        "crates/api/src/grouped.rs",
+        "use crate::{limits::check, Config};\npub fn run() { check(); }\n",
+      );
+      const rsGroupedFile: DiffFile = {
+        path: "crates/api/src/grouped.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n use crate::{limits::check, Config};\n-pub fn run() {}\n+pub fn run() { check(); }",
+      };
+      const rsGroupedEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsGroupedFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/grouped.rs":
+              computeFileSkipFingerprint(rsGroupedFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/limits.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsGroupedEval.wouldSkipFiles).toEqual([]);
+      expect(rsGroupedEval.guardReasons["crates/api/src/grouped.rs"]).toContain(
+        "base_modified_dependency",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses activeFiles for shared-prefix headless ensemble legs so skipped huge patches cannot omit kept files", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: repo.patchAHead1,
+        mode: "100644",
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha: repo.base2,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const priorBody = `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${repo.head1} -->`;
+
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: priorBody,
+        filesAtHead2: [
+          { filename: "src/a.ts", patch: repo.patchAHead2 },
+          { filename: "src/b.ts", patch: repo.patchBHead2 },
+        ],
+        deltaHead1ToHead2: ["src/a.ts", "src/b.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const rec = makeRecordingHarness();
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: rec.harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: false,
+        verify: false,
+        promptLayout: "shared-prefix",
+        ensembleModels: [
+          { model: "model-a", reasoning: "low" },
+          { model: "model-b", reasoning: "high" },
+        ],
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      expect(rec.contexts).toHaveLength(2);
+      // Both headless ensemble legs should receive only kept `src/b.ts`, NOT skipped `src/a.ts`.
+      for (const ctx of rec.contexts) {
+        expect(ctx.userPrompt).toContain("src/b.ts");
+        expect(ctx.userPrompt).not.toContain("### src/a.ts");
+      }
+      expect(produced.diagnostics.patchIdSkipped).toBe(1);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
     }
   });
 });

@@ -100,7 +100,7 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MANIFEST_BASENAME_RE =
-  /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work)|Cargo\.toml|pyproject\.toml|mix\.exs)$/i;
+  /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|bun\.lockb?|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv)\.lock|mix\.(?:exs|lock))$/i;
 const NON_SOURCE_CALLER_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
 
@@ -876,7 +876,10 @@ export function extractFileDependencies(
       : filePath.includes("/src/")
         ? filePath.slice(0, filePath.indexOf("/src/") + 4)
         : undefined;
-    for (const match of source.matchAll(
+    const strippedSource = source
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/\/\/[^\n]*/g, "");
+    for (const match of strippedSource.matchAll(
       /\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
     )) {
       const name = match[1];
@@ -885,20 +888,108 @@ export function extractFileDependencies(
       resolvedPaths.add(`${base}.rs`);
       resolvedPaths.add(`${base}/mod.rs`);
     }
-    for (const match of source.matchAll(
-      /\buse\s+(crate|super|self)::([A-Za-z0-9_:]+)/g,
-    )) {
-      const rootKw = match[1];
-      const segs = match[2]?.split("::").filter(Boolean);
-      if (segs && segs.length > 0) {
+    const expandRustUseTree = (
+      expr: string,
+      prefix: readonly string[],
+    ): string[][] | null => {
+      const trimmed = expr.trim();
+      if (!trimmed) return [];
+      // Split on top-level commas (outside `{...}`).
+      const items: string[] = [];
+      let depth = 0;
+      let start = 0;
+      for (let i = 0; i < trimmed.length; i += 1) {
+        const ch = trimmed[i];
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth < 0) return null;
+        } else if (ch === "," && depth === 0) {
+          items.push(trimmed.slice(start, i));
+          start = i + 1;
+        }
+      }
+      if (depth !== 0) return null;
+      if (items.length > 0) {
+        items.push(trimmed.slice(start));
+        const all: string[][] = [];
+        for (const item of items) {
+          const part = item.trim();
+          if (!part) continue;
+          const expanded = expandRustUseTree(part, prefix);
+          if (!expanded) return null;
+          all.push(...expanded);
+        }
+        return all;
+      }
+
+      const openIdx = trimmed.indexOf("{");
+      if (openIdx < 0) {
+        if (trimmed.includes("}")) return null;
+        const withoutAlias = trimmed
+          .replace(/\s+as\s+[A-Za-z_][A-Za-z0-9_]*$/, "")
+          .trim();
+        const segs = withoutAlias
+          .replace(/^::/, "")
+          .split("::")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (segs.length === 0) return null;
+        if (segs.length === 1 && (segs[0] === "self" || segs[0] === "*")) {
+          return [[...prefix]];
+        }
+        const cleaned =
+          segs[segs.length - 1] === "*" ? segs.slice(0, -1) : segs;
+        if (cleaned.some((s) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(s))) {
+          return null;
+        }
+        return [[...prefix, ...cleaned]];
+      }
+
+      if (!trimmed.endsWith("}")) return null;
+      const headRaw = trimmed
+        .slice(0, openIdx)
+        .trim()
+        .replace(/::\s*$/, "");
+      const headSegs = headRaw
+        ? headRaw
+            .replace(/^::/, "")
+            .split("::")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      if (headSegs.some((s) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(s))) {
+        return null;
+      }
+      const inner = trimmed.slice(openIdx + 1, -1);
+      return expandRustUseTree(inner, [...prefix, ...headSegs]);
+    };
+
+    for (const match of strippedSource.matchAll(/\buse\s+([^;]+);/g)) {
+      const rawTree = match[1]?.trim();
+      if (!rawTree) continue;
+      const expanded = expandRustUseTree(rawTree, []);
+      if (!expanded) {
+        // Fail open when a local Rust `use` tree cannot be parsed safely.
+        if (/^(?:::)?(?:crate|super|self)\b/.test(rawTree)) {
+          return { ok: false, resolvedPaths, nonRelativeSpecifiers };
+        }
+        continue;
+      }
+      for (const fullSegs of expanded) {
+        const rootKw = fullSegs[0];
+        if (rootKw !== "crate" && rootKw !== "super" && rootKw !== "self") {
+          continue;
+        }
+        const segs = fullSegs.slice(1);
         if (rootKw === "crate" && crateSrcDir) {
           resolvedPaths.add(`${crateSrcDir}/lib.rs`);
           resolvedPaths.add(`${crateSrcDir}/main.rs`);
         }
-        // Record every module prefix (e.g. `crate::limits::check` -> `limits`
-        // and `limits/check`) so edits to defining modules like `src/limits.rs`
-        // or `src/limits/mod.rs` are caught alongside nested submodules.
-        for (let i = 1; i <= segs.length; i++) {
+        // Record every module prefix (e.g. `crate::{limits::check, Config}` ->
+        // `limits`, `limits/check`, `Config`) so edits to defining modules like
+        // `src/limits.rs` or `src/limits/mod.rs` are caught.
+        for (let i = 1; i <= segs.length; i += 1) {
           const prefix = segs.slice(0, i).join("/");
           addNonRel(prefix);
           if (rootKw === "crate" && crateSrcDir) {

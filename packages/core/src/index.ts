@@ -4266,7 +4266,11 @@ async function produceReviewCore(input: {
         ? { ...commonPrompt, reviewerReasoning: leg.reasoning }
         : commonPrompt;
       const legHeadlessParts = isSharedPrefix
-        ? buildUserPromptParts({ ...legCommonPrompt, files })
+        ? buildUserPromptParts({
+            ...legCommonPrompt,
+            files: activeFiles,
+            typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+          })
         : headlessUserPromptParts;
       const legAgenticParts = diffPath
         ? legHasShell === hasShell &&
