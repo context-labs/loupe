@@ -17,6 +17,7 @@ import {
   buildScorecard,
   collectLocalDiff,
   compareEvalReports,
+  createPrefixPrewarmCoordinator,
   createReviewRunCache,
   dedupeFindings,
   dismissStaleLoupeRequestChanges,
@@ -24,6 +25,7 @@ import {
   findDuplicateEnsembleLeg,
   formatThreadsText,
   harvestPullRequestOutcomes,
+  hasCacheEnabledDetectorLeg,
   isDegraded,
   listLoupeThreads,
   makeOctokit,
@@ -34,6 +36,7 @@ import {
   renderRuleGraduationMarkdown,
   renderScorecardMarkdown,
   parseSummaryRow,
+  resolvePrewarmPrefix,
   reviewResultFromProduced,
   runReplayEval,
   runVerifiedFix,
@@ -47,6 +50,7 @@ import {
   type ProducedReview,
   type Profile,
   type PromptCacheRetention,
+  type PromptLayout,
   type PullContext,
   type PullRef,
   type ReasoningEffort,
@@ -218,6 +222,7 @@ const CACHE_RETENTIONS: readonly PromptCacheRetention[] = [
   "short",
   "long",
 ];
+const PROMPT_LAYOUTS: readonly PromptLayout[] = ["legacy", "shared-prefix"];
 
 function parseCacheRetention(
   raw: string | undefined,
@@ -228,6 +233,18 @@ function parseCacheRetention(
   }
   throw new Error(
     `Invalid --cache-retention "${raw}". Use: ${CACHE_RETENTIONS.join(", ")}`,
+  );
+}
+
+export function parsePromptLayout(
+  raw: string | undefined,
+): PromptLayout | undefined {
+  if (raw === undefined) return undefined;
+  if ((PROMPT_LAYOUTS as readonly string[]).includes(raw)) {
+    return raw as PromptLayout;
+  }
+  throw new Error(
+    `Invalid --prompt-layout "${raw}". Use: ${PROMPT_LAYOUTS.join(", ")}`,
   );
 }
 
@@ -410,6 +427,9 @@ export type CliReviewerOverrideInput = {
     readonly promptCache: boolean;
     readonly promptCacheExplicit: boolean;
     readonly cacheRetention?: string;
+    readonly promptLayout?: string;
+    readonly prewarmPrefix?: boolean;
+    readonly prewarmPrefixExplicit?: boolean;
     readonly explicitEnsemble?: readonly string[];
     readonly skills?: readonly string[];
   };
@@ -423,6 +443,8 @@ export type CliReviewerOverrideInput = {
     readonly maxComments?: number;
     readonly priorComments?: PriorComments;
     readonly cacheRetention?: PromptCacheRetention;
+    readonly promptLayout?: PromptLayout;
+    readonly prewarmPrefix?: boolean;
     readonly ensembleModels?: readonly (
       | string
       | {
@@ -504,6 +526,12 @@ export function resolveCliReviewerOptions({
       ? parseCacheRetention(cli.cacheRetention)
       : (r.cacheRetention ?? base.cacheRetention),
     cacheRetentionOverride: parseCacheRetention(cli.cacheRetention),
+    promptLayout: cli.promptLayout
+      ? parsePromptLayout(cli.promptLayout)
+      : (r.promptLayout ?? base.promptLayout),
+    prewarmPrefix: cli.prewarmPrefixExplicit
+      ? cli.prewarmPrefix
+      : (r.prewarmPrefix ?? base.prewarmPrefix),
     dirs: explicitDirs ?? r.dirs ?? base.dirs,
   };
 }
@@ -876,6 +904,8 @@ export function buildLocalReviewerSpecs(params: {
   readonly agentic: boolean;
   readonly agenticExplicit: boolean;
   readonly explicitCacheRetention?: PromptCacheRetention;
+  readonly explicitPromptLayout?: PromptLayout;
+  readonly explicitPrewarmPrefix?: boolean;
   readonly verifyCommand?: string;
   readonly runCache: ReturnType<typeof createReviewRunCache>;
   readonly logger: Logger;
@@ -885,84 +915,151 @@ export function buildLocalReviewerSpecs(params: {
   readonly produce?: typeof produceLocalReview;
 }): LocalSpec[] {
   const produce = params.produce ?? produceLocalReview;
-  return params.reviewers.map((r) => {
-    const reviewerHarnessName =
-      params.explicitHarness ?? r.harness ?? params.harnessName;
-    const verify = params.verifyExplicit
-      ? params.verify
-      : (r.verify ?? params.settings.verify ?? true);
+  const resolvedConfigs = params.reviewers.map((r, index) => {
+    const promptLayout =
+      params.explicitPromptLayout ??
+      r.promptLayout ??
+      params.settings.promptLayout;
+    const prewarmPrefix =
+      params.explicitPrewarmPrefix ??
+      r.prewarmPrefix ??
+      params.settings.prewarmPrefix;
+    const promptCache = r.promptCache ?? params.settings.promptCache;
+    const cacheRetention =
+      params.explicitCacheRetention ??
+      r.cacheRetention ??
+      params.settings.cacheRetention;
+    const ensembleModels =
+      params.explicitModel === undefined
+        ? (r.ensemble ?? params.settings.ensemble)
+        : undefined;
+    const prewarmEnabled =
+      resolvePrewarmPrefix(promptLayout, prewarmPrefix) &&
+      hasCacheEnabledDetectorLeg({
+        promptCache,
+        cacheRetention,
+        cacheRetentionOverride: params.explicitCacheRetention,
+        ensembleModels,
+      });
     return {
-      label: r.name,
-      run: async () => {
-        const resolved = await resolveEnsembleAndVerifyHarnesses({
-          defaultHarnessName: reviewerHarnessName,
-          verify,
-          verifyHarnessName: r.verifyHarness ?? params.settings.verifyHarness,
-          ensembleModels:
-            params.explicitModel === undefined
-              ? (r.ensemble ?? params.settings.ensemble)
-              : undefined,
-          cacheRetentionOverride: params.explicitCacheRetention,
-          resolveOne: params.resolveOne,
-        });
-        return produce({
-          diff: params.diff,
-          harness: resolved.harness,
-          harnessEnv: resolved.harnessEnv,
-          workdir: params.workdir,
-          whipConfig: params.settings.whip,
-          conventionPaths: params.conventionPaths,
-          dirs: params.explicitDirs ?? r.dirs ?? params.dirs,
-          reviewerName: r.name,
-          guidance: r.guidance,
-          include: r.include,
-          exclude: r.exclude,
-          whenChanged: r.whenChanged,
-          agentic: params.agenticExplicit
-            ? params.agentic
-            : (r.agentic ?? true),
-          model: params.explicitModel ?? r.model ?? params.model,
-          reasoning: params.explicitReasoning
-            ? params.reasoning
-            : r.reasoning
-              ? parseReasoning(r.reasoning)
-              : params.reasoning,
-          profile: params.explicitProfile
-            ? params.profile
-            : (r.profile ?? params.profile),
-          verify,
-          verifyHarness: resolved.verifyHarness,
-          verifyHarnessEnv: resolved.verifyHarnessEnv,
-          verifyModel: r.verifyModel ?? params.settings.verifyModel,
-          verifyReasoning: r.verifyReasoning ?? params.settings.verifyReasoning,
-          // Boolean opt-out only: the command string never comes from config.
-          verifyCommand:
-            r.verifyCommand === false ? undefined : params.verifyCommand,
-          pathInstructions: r.pathInstructions,
-          precedentsText: r.precedentsText ?? params.settings.precedentsText,
-          hotspots: r.hotspots ?? params.settings.hotspots,
-          incidentMemoryText:
-            r.incidentMemoryText ?? params.settings.incidentMemoryText,
-          ensembleModels: resolved.ensembleModels,
-          skills: r.skills,
-          timezone: params.settings.timezone ?? "UTC",
-          maxTurns: r.maxTurns ?? params.settings.maxTurns,
-          maxComments: r.maxComments ?? params.settings.maxComments,
-          inlineDiffMaxChars:
-            r.inlineDiffMaxChars ?? params.settings.inlineDiffMaxChars,
-          sharding: r.sharding ?? params.settings.sharding,
-          procedure: r.procedure ?? params.settings.procedure,
-          promptCache: r.promptCache ?? params.settings.promptCache,
-          cacheRetention:
-            params.explicitCacheRetention ??
-            r.cacheRetention ??
-            params.settings.cacheRetention,
-          runCache: params.runCache,
-          logger: params.logger,
-        });
-      },
+      r,
+      participantId: String(index),
+      promptLayout,
+      prewarmPrefix,
+      promptCache,
+      cacheRetention,
+      prewarmEnabled,
     };
   });
+  const prewarmIds = resolvedConfigs
+    .filter((entry) => entry.prewarmEnabled)
+    .map((entry) => entry.participantId);
+  const prewarmCoordinator =
+    prewarmIds.length >= 2
+      ? createPrefixPrewarmCoordinator(prewarmIds, { logger: params.logger })
+      : undefined;
+  const coordinatedRunCache = prewarmCoordinator
+    ? { ...params.runCache, prewarmCoordinator }
+    : params.runCache;
+  return resolvedConfigs.map(
+    ({
+      r,
+      participantId,
+      promptLayout,
+      prewarmPrefix,
+      promptCache,
+      cacheRetention,
+      prewarmEnabled,
+    }) => {
+      const reviewerHarnessName =
+        params.explicitHarness ?? r.harness ?? params.harnessName;
+      const verify = params.verifyExplicit
+        ? params.verify
+        : (r.verify ?? params.settings.verify ?? true);
+      return {
+        label: r.name,
+        run: async () => {
+          try {
+            const resolved = await resolveEnsembleAndVerifyHarnesses({
+              defaultHarnessName: reviewerHarnessName,
+              verify,
+              verifyHarnessName:
+                r.verifyHarness ?? params.settings.verifyHarness,
+              ensembleModels:
+                params.explicitModel === undefined
+                  ? (r.ensemble ?? params.settings.ensemble)
+                  : undefined,
+              cacheRetentionOverride: params.explicitCacheRetention,
+              resolveOne: params.resolveOne,
+            });
+            return await produce({
+              diff: params.diff,
+              harness: resolved.harness,
+              harnessEnv: resolved.harnessEnv,
+              workdir: params.workdir,
+              whipConfig: params.settings.whip,
+              conventionPaths: params.conventionPaths,
+              dirs: params.explicitDirs ?? r.dirs ?? params.dirs,
+              reviewerName: r.name,
+              guidance: r.guidance,
+              include: r.include,
+              exclude: r.exclude,
+              whenChanged: r.whenChanged,
+              agentic: params.agenticExplicit
+                ? params.agentic
+                : (r.agentic ?? true),
+              model: params.explicitModel ?? r.model ?? params.model,
+              reasoning: params.explicitReasoning
+                ? params.reasoning
+                : r.reasoning
+                  ? parseReasoning(r.reasoning)
+                  : params.reasoning,
+              profile: params.explicitProfile
+                ? params.profile
+                : (r.profile ?? params.profile),
+              verify,
+              verifyHarness: resolved.verifyHarness,
+              verifyHarnessEnv: resolved.verifyHarnessEnv,
+              verifyModel: r.verifyModel ?? params.settings.verifyModel,
+              verifyReasoning:
+                r.verifyReasoning ?? params.settings.verifyReasoning,
+              // Boolean opt-out only: the command string never comes from config.
+              verifyCommand:
+                r.verifyCommand === false ? undefined : params.verifyCommand,
+              pathInstructions: r.pathInstructions,
+              precedentsText:
+                r.precedentsText ?? params.settings.precedentsText,
+              hotspots: r.hotspots ?? params.settings.hotspots,
+              incidentMemoryText:
+                r.incidentMemoryText ?? params.settings.incidentMemoryText,
+              ensembleModels: resolved.ensembleModels,
+              skills: r.skills,
+              timezone: params.settings.timezone ?? "UTC",
+              maxTurns: r.maxTurns ?? params.settings.maxTurns,
+              maxComments: r.maxComments ?? params.settings.maxComments,
+              inlineDiffMaxChars:
+                r.inlineDiffMaxChars ?? params.settings.inlineDiffMaxChars,
+              sharding: r.sharding ?? params.settings.sharding,
+              procedure: r.procedure ?? params.settings.procedure,
+              promptCache,
+              cacheRetention,
+              promptLayout,
+              prewarmPrefix,
+              ...(prewarmCoordinator && prewarmEnabled
+                ? { prewarmParticipantId: participantId }
+                : {}),
+              runCache: coordinatedRunCache,
+              logger: params.logger,
+            });
+          } finally {
+            if (prewarmCoordinator && prewarmEnabled) {
+              prewarmCoordinator.leave(participantId);
+            }
+          }
+        },
+      };
+    },
+  );
 }
 
 export type LocalFindingEntry = Finding & {
@@ -1129,6 +1226,18 @@ program
     "prompt cache retention policy: none|short|long",
   )
   .option(
+    "--prompt-layout <layout>",
+    "prompt layout: legacy (default) | shared-prefix",
+  )
+  .option(
+    "--prewarm-prefix",
+    "pre-warm shared prompt prefixes before parallel fan-out",
+  )
+  .option(
+    "--no-prewarm-prefix",
+    "skip shared prompt prefix pre-warming before parallel fan-out",
+  )
+  .option(
     "--prior-comments <policy>",
     "prior inline comments on re-review: resolve (default) | delete | keep",
   )
@@ -1165,6 +1274,8 @@ program
         verify: boolean;
         promptCache: boolean;
         cacheRetention?: string;
+        promptLayout?: string;
+        prewarmPrefix?: boolean;
         full: boolean;
         dryRun: boolean;
         priorComments?: string;
@@ -1184,6 +1295,8 @@ program
         const promptCacheExplicit =
           cmd.getOptionValueSource("promptCache") === "cli" ||
           opts.promptCache === false;
+        const prewarmPrefixExplicit =
+          cmd.getOptionValueSource("prewarmPrefix") === "cli";
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
         const settings = opts.config ? loadSettings(opts.config) : {};
@@ -1219,6 +1332,12 @@ program
         const cacheRetention = parseCacheRetention(
           opts.cacheRetention ?? settings.cacheRetention,
         );
+        const promptLayout = parsePromptLayout(
+          opts.promptLayout ?? settings.promptLayout,
+        );
+        const prewarmPrefix = prewarmPrefixExplicit
+          ? opts.prewarmPrefix
+          : settings.prewarmPrefix;
         const verify = verifyExplicit ? opts.verify : (settings.verify ?? true);
         const explicitEnsemble = parseCliEnsemble(opts.ensemble);
         const ensembleModels =
@@ -1258,6 +1377,8 @@ program
           promptCache,
           cacheRetention,
           cacheRetentionOverride: parseCacheRetention(opts.cacheRetention),
+          promptLayout,
+          prewarmPrefix,
           ensembleModels,
           skills,
           timezone,
@@ -1304,6 +1425,9 @@ program
                 promptCache: opts.promptCache,
                 promptCacheExplicit,
                 cacheRetention: opts.cacheRetention,
+                promptLayout: opts.promptLayout,
+                prewarmPrefix: opts.prewarmPrefix,
+                prewarmPrefixExplicit,
                 explicitEnsemble,
                 skills,
               },
@@ -1317,6 +1441,8 @@ program
                 maxComments,
                 priorComments,
                 cacheRetention,
+                promptLayout,
+                prewarmPrefix,
                 ensembleModels,
               },
             }),
@@ -1597,6 +1723,18 @@ program
     "prompt cache retention policy: none|short|long",
   )
   .option(
+    "--prompt-layout <layout>",
+    "prompt layout: legacy (default) | shared-prefix",
+  )
+  .option(
+    "--prewarm-prefix",
+    "pre-warm shared prompt prefixes before parallel fan-out",
+  )
+  .option(
+    "--no-prewarm-prefix",
+    "skip shared prompt prefix pre-warming before parallel fan-out",
+  )
+  .option(
     "--no-agentic",
     "review one-shot from the diff only, instead of exploring the checkout with tools",
   )
@@ -1630,6 +1768,8 @@ program
         verifyCommand?: string;
         verify: boolean;
         cacheRetention?: string;
+        promptLayout?: string;
+        prewarmPrefix?: boolean;
         agentic: boolean;
         format: string;
         failOn?: string;
@@ -1646,6 +1786,8 @@ program
         cmd.getOptionValueSource("verify") === "cli" || opts.verify === false;
       const agenticExplicit =
         cmd.getOptionValueSource("agentic") === "cli" || opts.agentic === false;
+      const prewarmPrefixExplicit =
+        cmd.getOptionValueSource("prewarmPrefix") === "cli";
       const explicitDirs = asDirs(opts.dir);
       const logger =
         format === "json"
@@ -1680,6 +1822,12 @@ program
         const cacheRetention = parseCacheRetention(
           opts.cacheRetention ?? settings.cacheRetention,
         );
+        const explicitPromptLayout = parsePromptLayout(opts.promptLayout);
+        const promptLayout = explicitPromptLayout ?? settings.promptLayout;
+        const explicitPrewarmPrefix = prewarmPrefixExplicit
+          ? opts.prewarmPrefix
+          : undefined;
+        const prewarmPrefix = explicitPrewarmPrefix ?? settings.prewarmPrefix;
         const profile = parseProfile(
           opts.profile ?? settings.profile ?? "chill",
         );
@@ -1775,6 +1923,8 @@ program
               agentic: opts.agentic,
               agenticExplicit,
               explicitCacheRetention: parseCacheRetention(opts.cacheRetention),
+              explicitPromptLayout,
+              explicitPrewarmPrefix,
               verifyCommand: opts.verifyCommand,
               runCache,
               logger,
@@ -1814,6 +1964,8 @@ program
                 sharding: settings.sharding,
                 promptCache: settings.promptCache,
                 cacheRetention,
+                promptLayout,
+                prewarmPrefix,
                 runCache,
                 logger,
               }),

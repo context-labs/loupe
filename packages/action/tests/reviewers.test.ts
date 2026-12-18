@@ -1526,3 +1526,43 @@ describe("sharding and inlineDiffMaxChars config", () => {
     expect(() => loadSettings(bad)).toThrow();
   });
 });
+
+describe("promptLayout and prewarmPrefix config", () => {
+  it("parses top-level and per-reviewer promptLayout and prewarmPrefix", () => {
+    const p = config({
+      promptLayout: "shared-prefix",
+      prewarmPrefix: true,
+      reviewers: [
+        { name: "code", prompt: "x" },
+        {
+          name: "docs",
+          prompt: "y",
+          promptLayout: "legacy",
+          prewarmPrefix: false,
+        },
+      ],
+    });
+    const settings = loadSettings(p);
+    expect(settings.promptLayout).toBe("shared-prefix");
+    expect(settings.prewarmPrefix).toBe(true);
+
+    const [code, docs] = loadReviewers(p);
+    expect(code!.promptLayout).toBeUndefined();
+    expect(code!.prewarmPrefix).toBeUndefined();
+    expect(docs!.promptLayout).toBe("legacy");
+    expect(docs!.prewarmPrefix).toBe(false);
+  });
+
+  it("rejects invalid promptLayout values", () => {
+    const badTop = config({
+      promptLayout: "unknown",
+      reviewers: [{ name: "code", prompt: "x" }],
+    });
+    expect(() => loadSettings(badTop)).toThrow();
+
+    const badReviewer = config({
+      reviewers: [{ name: "code", prompt: "x", promptLayout: "bad" }],
+    });
+    expect(() => loadReviewers(badReviewer)).toThrow();
+  });
+});

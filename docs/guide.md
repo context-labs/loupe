@@ -63,7 +63,7 @@ bun run packages/action/src/cli.ts local --uncommitted --format json
 bun run packages/action/src/cli.ts local --base origin/main --config .loupe.json --reviewer code --verify-command "bun run check"
 ```
 
-Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `whip` provider blocks), `--allowed-provider-hosts <hosts>`, `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--cache-retention <none|short|long>`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
+Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `whip` provider blocks), `--allowed-provider-hosts <hosts>`, `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--cache-retention <none|short|long>`, `--prompt-layout <legacy|shared-prefix>`, `--prewarm-prefix`, `--no-prewarm-prefix`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
 
 ## Inspect PR threads
 
@@ -194,6 +194,8 @@ check run.
 | `--no-verify`                            | (verify on)                                     | Skip the verification pass.                                                                     |
 | `--no-prompt-cache`                      | (cache on)                                      | Don't send a prompt-cache key and force `cacheRetention: "none"` (for models that reject `prompt_cache_key` or cache control). |
 | `--cache-retention <tier>`               | harness default                                 | Prompt cache retention policy: `none` \| `short` \| `long` (overrides top-level, per-reviewer, and per-leg config; forced to `none` when `--no-prompt-cache` or `promptCache: false` applies). |
+| `--prompt-layout <layout>`               | `legacy`                                        | Prompt layout: `legacy` (default) \| `shared-prefix` (places PR-shared context ahead of reviewer/shard instructions and shares cache keys across concurrent reviewers and shards). |
+| `--prewarm-prefix` / `--no-prewarm-prefix` | `true` for `shared-prefix`, `false` for `legacy` | Enable or disable the non-fatal prefix warm-up call before parallel fan-out when 2+ sessions share a prompt prefix (requires `--prompt-layout shared-prefix`; ignored under `legacy`). |
 | `--timezone <tz>`                        | `UTC`                                           | Timezone label for the review environment line (e.g. `PST`).                                    |
 | `--ensemble <models>`                    | —                                               | Run several models; keep findings a majority agree on.                                          |
 | `--full`                                 | off                                             | Whole-PR review instead of the incremental delta.                                               |

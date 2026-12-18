@@ -74,7 +74,8 @@ Key flags (defaults in parens): `--harness` (whip), `--model` (flag/input -> con
 `--prompt-file <path>` (custom guidance), `--dir` (subdir scope), `--ensemble`
 (multi-model majority), `--timezone`, `--max-turns` (agentic loop cap),
 `--max-comments` (inline comment cap; extras ranked into the summary),
-`--cache-retention none|short|long`, `--no-verify`, `--no-agentic`,
+`--cache-retention none|short|long`, `--prompt-layout legacy|shared-prefix`,
+`--prewarm-prefix`, `--no-prewarm-prefix`, `--no-verify`, `--no-agentic`,
 `--providers env,dotenv,infisical`, `--dry-run`.
 
 Use `--dry-run` (with `LOG_LEVEL=debug` to see raw harness output) to compute and
@@ -123,7 +124,7 @@ input / env -> top-level `verify` -> `true`; CLI precedence: explicit CLI flag
 `maxComments` (the inline comment cap; also per-reviewer). For all other
 overridable review settings (`harness`, `model`, `reasoning`, `verifyHarness`,
 `verifyModel`, `verifyReasoning`, `profile`, `dir`, `ensemble`, `maxTurns`,
-`maxComments`, `priorComments`, and `promptCache`), precedence is **explicit
+`maxComments`, `priorComments`, `promptCache`, `promptLayout`, and `prewarmPrefix`), precedence is **explicit
 Action input / `LOUPE_*` env / CLI flag -> per-reviewer `.loupe.json` ->
 top-level `.loupe.json` -> built-in default**, so a workflow can override any
 reviewer on demand while keeping normal policy in the repo.
@@ -195,7 +196,7 @@ the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
 `prompt-file`, `dir`, `skills`, `ensemble`, `timezone`, `verify`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `full`, `max-turns`,
 `verify-command`, `verify-command-globs`, `max-comments`, `prompt-cache`,
-`cache-retention`, `prior-comments`,
+`cache-retention`, `prompt-layout`, `prewarm-prefix`, `prior-comments`,
 `cross-reviewer-dedup`, `streaming-publication`, `patch-id-skip`, `convention-paths`,
 `credential-providers`, `github-token`. Outputs: `status`, `verdict`,
 `blockers`, `warnings`, `nits`. Grant the optional `checks: write` to get a

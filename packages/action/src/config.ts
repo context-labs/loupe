@@ -10,6 +10,7 @@ import {
   type PriorComments,
   type Profile,
   type PromptCacheRetention,
+  type PromptLayout,
   type ReasoningEffort,
   type ShardingConfig,
 } from "@loupe/core";
@@ -109,6 +110,10 @@ const envSchema = z.object({
   LOUPE_CACHE_RETENTION: optionalInput,
   LOUPE_PATCH_ID_SKIP_INPUT: optionalInput,
   LOUPE_PATCH_ID_SKIP: optionalInput,
+  LOUPE_PROMPT_LAYOUT: optionalInput,
+  LOUPE_PREWARM_PREFIX: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => (v === undefined ? undefined : v === "true")),
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -135,6 +140,7 @@ const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
 const CACHE_RETENTIONS = ["none", "short", "long"] as const;
 const PATCH_ID_SKIP_MODES = ["off", "shadow", "on"] as const;
+const PROMPT_LAYOUTS = ["legacy", "shared-prefix"] as const;
 
 function asHarnessName(v: string | undefined): HarnessName | undefined {
   if (v === undefined) return undefined;
@@ -189,6 +195,16 @@ function asPatchIdSkipMode(v: string | undefined): PatchIdSkipMode | undefined {
   );
 }
 
+function asPromptLayout(v: string | undefined): PromptLayout | undefined {
+  if (v === undefined) return undefined;
+  if ((PROMPT_LAYOUTS as readonly string[]).includes(v)) {
+    return v as PromptLayout;
+  }
+  throw new Error(
+    `Invalid prompt-layout "${v}". Use: ${PROMPT_LAYOUTS.join(", ")}`,
+  );
+}
+
 export type ExplicitConfigInputs = {
   readonly harnessName?: string;
   readonly dirs?: readonly string[];
@@ -207,6 +223,8 @@ export type ExplicitConfigInputs = {
   readonly priorComments?: PriorComments;
   readonly promptCache?: boolean;
   readonly cacheRetention?: PromptCacheRetention;
+  readonly promptLayout?: PromptLayout;
+  readonly prewarmPrefix?: boolean;
 };
 
 export type Config = {
@@ -263,6 +281,10 @@ export type Config = {
   readonly cacheRetention?: PromptCacheRetention;
   /** Explicit Action input / LOUPE_CACHE_RETENTION override (wins over per-reviewer and per-leg config). */
   readonly cacheRetentionOverride?: PromptCacheRetention;
+  /** Prompt layout mode ("legacy" | "shared-prefix"). Unset defaults to "legacy". */
+  readonly promptLayout?: PromptLayout;
+  /** Pre-warm shared prompt prefixes before parallel fan-out (defaults to true for shared-prefix, false for legacy). */
+  readonly prewarmPrefix?: boolean;
   /** Explicit LOUPE_* overrides that outrank per-reviewer .loupe.json settings. */
   readonly explicitInputs?: ExplicitConfigInputs;
   /** Optional top-level precedents file path relative to `configPath`. */
@@ -380,6 +402,8 @@ export function loadConfig(
     explicitPatchIdSkip !== undefined
       ? { patchIdSkip: explicitPatchIdSkip }
       : undefined;
+  const explicitPromptLayout = asPromptLayout(env.LOUPE_PROMPT_LAYOUT);
+  const explicitPrewarmPrefix = env.LOUPE_PREWARM_PREFIX;
   const explicitInputs: ExplicitConfigInputs = {
     ...(explicitHarnessName !== undefined
       ? { harnessName: explicitHarnessName }
@@ -417,6 +441,12 @@ export function loadConfig(
       : {}),
     ...(explicitIncremental !== undefined
       ? { incremental: explicitIncremental }
+      : {}),
+    ...(explicitPromptLayout !== undefined
+      ? { promptLayout: explicitPromptLayout }
+      : {}),
+    ...(explicitPrewarmPrefix !== undefined
+      ? { prewarmPrefix: explicitPrewarmPrefix }
       : {}),
   };
 
@@ -483,6 +513,8 @@ export function loadConfig(
     promptCache: explicitPromptCache ?? file.promptCache,
     cacheRetention: explicitCacheRetention ?? file.cacheRetention,
     cacheRetentionOverride: explicitCacheRetention,
+    promptLayout: explicitPromptLayout ?? file.promptLayout,
+    prewarmPrefix: explicitPrewarmPrefix ?? file.prewarmPrefix,
     explicitInputs,
     precedentsFile: file.precedentsFile,
     precedentsText: file.precedentsText,

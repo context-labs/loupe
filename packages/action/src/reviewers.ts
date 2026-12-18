@@ -10,6 +10,7 @@ import {
   type PriorComments,
   type Profile,
   type PromptCacheRetention,
+  type PromptLayout,
   type ReasoningEffort,
   type ShardingConfig,
 } from "@loupe/core";
@@ -40,6 +41,7 @@ export type ReviewerHarness = HarnessName;
 
 const reviewerHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
 const cacheRetentionSchema = z.enum(["none", "short", "long"]);
+const promptLayoutSchema = z.enum(["legacy", "shared-prefix"]);
 const shardingSchema = z.union([
   z.literal(false),
   z
@@ -153,6 +155,10 @@ const reviewerSchema = z
     promptCache: z.boolean().optional(),
     /** Prompt cache retention policy ("none" | "short" | "long"). */
     cacheRetention: cacheRetentionSchema.optional(),
+    /** Prompt layout mode ("legacy" | "shared-prefix"). */
+    promptLayout: promptLayoutSchema.optional(),
+    /** Pre-warm shared prompt prefixes before parallel fan-out. */
+    prewarmPrefix: z.boolean().optional(),
     /** Directory or directories this reviewer covers; overrides the top-level `dir`. */
     dir: z.union([z.string(), z.array(z.string())]).optional(),
     /** Optional path to a learned-precedents Markdown file, relative to the config file. */
@@ -590,6 +596,8 @@ const configSchema = z
     streamingPublication: z.boolean().optional(),
     promptCache: z.boolean().optional(),
     cacheRetention: cacheRetentionSchema.optional(),
+    promptLayout: promptLayoutSchema.optional(),
+    prewarmPrefix: z.boolean().optional(),
     whip: whipConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
@@ -657,6 +665,8 @@ export type LoupeSettings = {
   readonly streamingPublication?: boolean;
   readonly promptCache?: boolean;
   readonly cacheRetention?: PromptCacheRetention;
+  readonly promptLayout?: PromptLayout;
+  readonly prewarmPrefix?: boolean;
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
   readonly hotspots?: boolean;
@@ -713,6 +723,8 @@ export function loadSettings(
     streamingPublication: c.streamingPublication,
     promptCache: c.promptCache,
     cacheRetention: c.cacheRetention,
+    promptLayout: c.promptLayout,
+    prewarmPrefix: c.prewarmPrefix,
     precedentsFile: c.precedentsFile,
     precedentsText: topPrecedents
       ? mergePrecedentsTexts([topPrecedents.text])
@@ -758,6 +770,8 @@ export type Reviewer = {
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
   readonly cacheRetention?: PromptCacheRetention;
+  readonly promptLayout?: PromptLayout;
+  readonly prewarmPrefix?: boolean;
   readonly dirs?: readonly string[];
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
@@ -890,6 +904,8 @@ export function loadReviewers(
       procedure: r.procedure,
       promptCache: r.promptCache,
       cacheRetention: r.cacheRetention,
+      promptLayout: r.promptLayout,
+      prewarmPrefix: r.prewarmPrefix,
       dirs: asDirs(r.dir),
       precedentsFile: r.precedentsFile ?? config.precedentsFile,
       precedentsText: mergePrecedentsTexts(precedentParts),

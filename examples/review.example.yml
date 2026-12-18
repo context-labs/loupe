@@ -78,6 +78,8 @@ jobs:
           # verify-command: "bunx tsc --noEmit" # optional: run typecheck before review and after @loupe fix
           # verify-command-globs: "**/*.ts,**/*.tsx,tsconfig*.json,package.json" # optional: limit which reviewers wait on verify-command
           # cache-retention: short # optional: none | short | long (overrides .loupe.json; forced to none when prompt-cache is false)
+          # prompt-layout: shared-prefix # optional: legacy (default) | shared-prefix (shares PR prefix and cache keys across concurrent reviewers/shards)
+          # prewarm-prefix: true # optional: true | false (requires shared-prefix; defaults to true there, ignored under legacy)
         env:
           # only the secret value stays in the workflow; its NAME is in .loupe.json
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}

@@ -177,12 +177,12 @@ matches none), `dir`,
 `true`), `streaming-publication` (default empty / `false`; overrides
 `.loupe.json`, and when `true` publishes each reviewer as soon as it finishes
 and updates the combined summary progressively), `patch-id-skip` (`off` | `shadow` | `on`; overrides `.loupe.json` `incremental.patchIdSkip`, defaults to `shadow`; workflow env `LOUPE_PATCH_ID_SKIP` takes highest precedence so `LOUPE_PATCH_ID_SKIP=off` always acts as an emergency kill switch even when `patch-id-skip: on` is set), `prompt-cache` (default
-`true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prior-comments` (default `resolve`),
+`true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prompt-layout` (`legacy` default | `shared-prefix`; overrides per-reviewer and top-level `.loupe.json`, and preserves workflow-level `env.LOUPE_PROMPT_LAYOUT` when omitted), `prewarm-prefix` (`true` | `false`; requires `prompt-layout: shared-prefix`, defaults to `true` there and is ignored under `legacy`; overrides per-reviewer and top-level `.loupe.json`, and preserves workflow-level `env.LOUPE_PREWARM_PREFIX` when omitted), `prior-comments` (default `resolve`),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
 directory. Explicit Action inputs (`harness`, `dir`, `model`, `reasoning`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `profile`, `ensemble`,
-`max-turns`, `max-comments`, `prior-comments`, `prompt-cache`, `patch-id-skip`) follow
+`max-turns`, `max-comments`, `prior-comments`, `prompt-cache`, `patch-id-skip`, `prompt-layout`, `prewarm-prefix`) follow
 **explicit Action input / `LOUPE_*` env -> per-reviewer `.loupe.json` ->
 top-level `.loupe.json` -> built-in default**; `verify` is the intentional
 exception where per-reviewer `verify` still wins over the Action input. Setting
@@ -251,7 +251,7 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`,
 `LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
 `.loupe.json` or `false`; `true` enables streaming publication),
-`LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`),
+`LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`), `LOUPE_PROMPT_LAYOUT` (`legacy` | `shared-prefix`), `LOUPE_PREWARM_PREFIX` (`true` | `false`),
 `LOUPE_PATCH_ID_SKIP` (`off` | `shadow` | `on`; workflow env override and emergency kill switch taking precedence over `patch-id-skip` / `LOUPE_PATCH_ID_SKIP_INPUT` and `.loupe.json`),
 `LOUPE_PATCH_ID_SKIP_INPUT` (internal bridge for the `patch-id-skip` Action input so `LOUPE_PATCH_ID_SKIP=off` always wins),
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),

@@ -13,6 +13,7 @@ import { PassThrough, Writable } from "node:stream";
 import type {
   HarvestedPrSummary,
   LocalDiffContext,
+  LocalReviewRequest,
   LoupeThread,
   ProducedReview,
   ReviewResult,
@@ -2056,5 +2057,91 @@ describe("runLoupeMcpStdio", () => {
     const payload = JSON.parse(textContent(res));
     expect(payload.verdict).toBe("skipped");
     expect(payload.filesReviewed).toEqual([]);
+  });
+
+  it("coordinates shared-prefix pre-warming across concurrent MCP reviewers and releases on early failure", async () => {
+    const workdir = makeTempDir("loupe-mcp-prewarm-coord-");
+    mkdirSync(join(workdir, ".loupe"), { recursive: true });
+    writeFileSync(
+      join(workdir, ".loupe", "config.json"),
+      JSON.stringify({
+        promptLayout: "shared-prefix",
+        reviewers: [
+          { name: "code", guidance: "Check bugs." },
+          { name: "side-effects", guidance: "Check side effects." },
+          { name: "docs", promptLayout: "legacy", guidance: "Check docs." },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Shared prefix MCP test",
+      description: "",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/app.ts"]),
+    };
+    const seenReqs: LocalReviewRequest[] = [];
+    const produceLocalReview = vi.fn(async (req: LocalReviewRequest) => {
+      seenReqs.push(req);
+      if (req.reviewerName === "side-effects") {
+        throw new Error("simulated early MCP reviewer failure");
+      }
+      if (
+        req.reviewerName === "code" &&
+        req.runCache?.prewarmCoordinator &&
+        req.prewarmParticipantId !== undefined
+      ) {
+        await req.runCache.prewarmCoordinator.register(
+          req.prewarmParticipantId,
+          [],
+        );
+      }
+      return {
+        empty: false,
+        review: { summary: "Clean.", findings: [], concerns: [] },
+        inline: [],
+        overflow: [],
+        dropped: [],
+        requestedChanges: false,
+        diagnostics: {
+          mode: "agentic",
+          verify: "skipped",
+          incremental: "full",
+          malformedDropped: { findings: 0, concerns: 0 },
+        },
+      } as unknown as ProducedReview;
+    });
+    const client = await connectClient({
+      rootDir: workdir,
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi.fn().mockResolvedValue({
+        harness: makeFakeHarness(),
+        harnessEnv: {},
+      }),
+      produceLocalReview,
+    });
+
+    const res = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(res.isError).toBe(false);
+    expect(seenReqs).toHaveLength(3);
+    const codeReq = seenReqs.find((r) => r.reviewerName === "code");
+    const sideReq = seenReqs.find((r) => r.reviewerName === "side-effects");
+    const docsReq = seenReqs.find((r) => r.reviewerName === "docs");
+
+    expect(codeReq?.prewarmParticipantId).toBeDefined();
+    expect(sideReq?.prewarmParticipantId).toBeDefined();
+    expect(codeReq?.prewarmParticipantId).not.toBe(
+      sideReq?.prewarmParticipantId,
+    );
+    expect(docsReq?.prewarmParticipantId).toBeUndefined();
+    expect(codeReq?.runCache?.prewarmCoordinator).toBeDefined();
+    expect(codeReq?.runCache?.prewarmCoordinator).toBe(
+      sideReq?.runCache?.prewarmCoordinator,
+    );
   });
 });
