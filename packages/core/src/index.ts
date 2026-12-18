@@ -4447,9 +4447,11 @@ async function produceReviewCore(input: {
         readonly diffInlined?: boolean;
         readonly disableFallback?: boolean;
         readonly focusFilesOverride?: readonly DiffFile[];
+        readonly fallbackFilesOverride?: readonly DiffFile[];
       },
     ): Promise<ProduceOneResult> => {
       const passFiles = runOpts?.focusFilesOverride ?? activeFiles;
+      const fallbackFiles = runOpts?.fallbackFilesOverride ?? passFiles;
       const passFocus = runOpts?.focusFilesOverride
         ? new Set(runOpts.focusFilesOverride.map((f) => f.path))
         : activeFocus;
@@ -4742,8 +4744,11 @@ async function produceReviewCore(input: {
                 agentic: false,
               });
         const fallbackBatches =
-          passFiles.length > 1
-            ? partitionFilesForDiffBudget(passFiles, HEADLESS_DIFF_MAX_CHARS)
+          fallbackFiles.length > 1
+            ? partitionFilesForDiffBudget(
+                fallbackFiles,
+                HEADLESS_DIFF_MAX_CHARS,
+              )
             : [];
         if (fallbackBatches.length > 1) {
           const runFallbackBatch = async (
@@ -4912,7 +4917,7 @@ async function produceReviewCore(input: {
           });
           parsed = parseReviewOutput(fallbackRaw);
           const shown = diffFilesIncludedInBudget(
-            passFiles,
+            fallbackFiles,
             HEADLESS_DIFF_MAX_CHARS,
           );
           fallbackCoveredPaths = shown;
@@ -5034,6 +5039,7 @@ async function produceReviewCore(input: {
             sharedUserPrefixLengthOverride:
               shardAgenticParts.sharedPrefixLength,
             getHeadlessUserPromptParts: plan.getHeadlessPromptParts,
+            fallbackFilesOverride: plan.shard.files,
             cacheKeySuffix: `/shard:${plan.shard.id}`,
             phaseSuffix: `/s${plan.shard.index}`,
             diffInlined: plan.diffInlined,

@@ -3960,4 +3960,175 @@ describe("produceReview patch-id incremental skip integration", () => {
       parseLastPatchesMarker(updatedComments[0]!.body, "code", "web"),
     ).toBeUndefined();
   });
+
+  it("scopes sharded headless fallback batching and coverage to the current shard so sibling shard failures are never masked", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-shard-fallback-scope-"));
+    try {
+      const makeBigBody = (prefix: string) =>
+        Array.from(
+          { length: 2_300 },
+          (_, i) => `export const ${prefix}_${i} = "${"x".repeat(36)}";`,
+        ).join("\n");
+      const makeAddedPatch = (content: string) =>
+        `@@ -0,0 +1,${content.split("\n").length} @@\n${content
+          .split("\n")
+          .map((l) => `+${l}`)
+          .join("\n")}`;
+
+      const bigFiles = [
+        { filename: "pkg-a/one.ts", body: makeBigBody("a1") },
+        { filename: "pkg-a/two.ts", body: makeBigBody("a2") },
+        { filename: "pkg-b/one.ts", body: makeBigBody("b1") },
+        { filename: "pkg-b/two.ts", body: makeBigBody("b2") },
+      ];
+      mkdirSync(join(dir, "pkg-a"), { recursive: true });
+      mkdirSync(join(dir, "pkg-b"), { recursive: true });
+      for (const f of bigFiles) {
+        writeFileSync(join(dir, f.filename), f.body);
+      }
+
+      // Case 1: Every shard has two large files (>180k total). Shard 1 falls
+      // back into 2 budget batches while shard 2 fails completely (quota).
+      // Fallback batches must stay within shard 1 (2 files total, never all 4),
+      // and shard 2's 2 files must remain uncovered.
+      const fallbackPromptsCase1: string[] = [];
+      const harnessCase1: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          if (ctx.phase?.includes("/s2")) {
+            throw new HarnessError("quota exhausted on shard 2", "quota");
+          }
+          if (ctx.agentic) {
+            throw new HarnessError("shard 1 timed out", "timeout");
+          }
+          fallbackPromptsCase1.push(ctx.userPrompt);
+          return JSON.stringify({
+            summary: `shard 1 fallback batch ${fallbackPromptsCase1.length}`,
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+
+      const produced1 = await produceReview({
+        octokit: makeOctokitForRebase({
+          base1: SHA_BASE_1,
+          base2: SHA_BASE_1,
+          head1: SHA_HEAD_1,
+          head2: SHA_HEAD_2,
+          mergeBaseSha: SHA_BASE_1,
+          priorMarkerBody: "",
+          filesAtHead2: bigFiles.map((f) => ({
+            filename: f.filename,
+            patch: makeAddedPatch(f.body),
+          })),
+          deltaHead1ToHead2: bigFiles.map((f) => f.filename),
+          mergeBaseDeltaFiles: [],
+        }),
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: harnessCase1,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        verify: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        logger: makeLogger(),
+      });
+
+      expect(produced1.diagnostics.shardCount).toBe(2);
+      expect(fallbackPromptsCase1).toHaveLength(2);
+      const fallbackHeaders1 = fallbackPromptsCase1.flatMap((prompt) =>
+        [...prompt.matchAll(/^### (pkg-[ab]\/(?:one|two)\.ts)$/gm)].map(
+          (m) => m[1]!,
+        ),
+      );
+      expect(new Set(fallbackHeaders1).size).toBe(2);
+      expect(produced1.diagnostics.uncoveredFiles).toBe(2);
+      expect(produced1.refreshPaths.size).toBe(2);
+      for (const coveredPath of fallbackHeaders1) {
+        expect(produced1.refreshPaths.has(coveredPath)).toBe(true);
+      }
+
+      // Case 2: Small 4-file PR (2 files per shard). Shard 2 succeeds via
+      // single-batch headless fallback while shard 1 fails completely. Shard 2
+      // must ONLY credit its own 2 files, never masking shard 1's 2 uncovered
+      // files.
+      const smallFiles = [
+        { filename: "pkg-a/one.ts", body: "export const a1 = 1;\n" },
+        { filename: "pkg-a/two.ts", body: "export const a2 = 2;\n" },
+        { filename: "pkg-b/one.ts", body: "export const b1 = 3;\n" },
+        { filename: "pkg-b/two.ts", body: "export const b2 = 4;\n" },
+      ];
+      for (const f of smallFiles) {
+        writeFileSync(join(dir, f.filename), f.body);
+      }
+      const fallbackPromptsCase2: string[] = [];
+      const harnessCase2: Harness = {
+        name: "fake",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          if (ctx.phase?.includes("/s1")) {
+            throw new HarnessError("quota exhausted on shard 1", "quota");
+          }
+          if (ctx.agentic) {
+            throw new HarnessError("shard 2 timed out", "timeout");
+          }
+          fallbackPromptsCase2.push(ctx.userPrompt);
+          return JSON.stringify({
+            summary: "shard 2 single-batch fallback ok",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+
+      const produced2 = await produceReview({
+        octokit: makeOctokitForRebase({
+          base1: SHA_BASE_1,
+          base2: SHA_BASE_1,
+          head1: SHA_HEAD_1,
+          head2: SHA_HEAD_2,
+          mergeBaseSha: SHA_BASE_1,
+          priorMarkerBody: "",
+          filesAtHead2: smallFiles.map((f) => ({
+            filename: f.filename,
+            patch: makeAddedPatch(f.body),
+          })),
+          deltaHead1ToHead2: smallFiles.map((f) => f.filename),
+          mergeBaseDeltaFiles: [],
+        }),
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: harnessCase2,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        verify: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        logger: makeLogger(),
+      });
+
+      expect(produced2.diagnostics.shardCount).toBe(2);
+      expect(fallbackPromptsCase2).toHaveLength(1);
+      expect(produced2.diagnostics.uncoveredFiles).toBe(2);
+      expect(produced2.refreshPaths.size).toBe(2);
+      const fallbackHeaders2 = [
+        ...fallbackPromptsCase2[0]!.matchAll(
+          /^### (pkg-[ab]\/(?:one|two)\.ts)$/gm,
+        ),
+      ].map((m) => m[1]!);
+      expect(new Set(fallbackHeaders2).size).toBe(2);
+      for (const coveredPath of fallbackHeaders2) {
+        expect(produced2.refreshPaths.has(coveredPath)).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
