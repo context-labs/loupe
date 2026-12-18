@@ -4840,4 +4840,56 @@ describe("produceReview patch-id incremental skip integration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("invalidates unchanged patches when base deletes a tsconfig baseUrl dependency", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-baseurl-deleted-"));
+    try {
+      writeRepoFile(
+        dir,
+        "tsconfig.json",
+        JSON.stringify({
+          compilerOptions: {
+            baseUrl: "./src",
+          },
+        }),
+      );
+      // `src/limits.ts` does NOT exist on disk (deleted on base) while
+      // `src/handler.ts` still imports `"limits"` via baseUrl.
+      writeRepoFile(
+        dir,
+        "src/handler.ts",
+        'import { check } from "limits";\nexport const run = () => check();\n',
+      );
+
+      const handlerFile: DiffFile = {
+        path: "src/handler.ts",
+        patch:
+          '@@ -1,2 +1,2 @@\n import { check } from "limits";\n-export const run = () => 0;\n+export const run = () => check();',
+      };
+
+      const deletedEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [handlerFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/handler.ts": computeFileSkipFingerprint(handlerFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/limits.ts"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(deletedEval.wouldSkipFiles).toEqual([]);
+      expect(deletedEval.guardReasons["src/handler.ts"]).toContain(
+        "base_modified_dependency",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

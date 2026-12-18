@@ -171,10 +171,17 @@ export function sanitizePromptPath(path: string): string {
   let lastClean = 0;
   for (let i = 0; i < path.length; i += 1) {
     const code = path.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+    if (
+      code === 0x5c ||
+      code <= 0x1f ||
+      code === 0x7f ||
+      code === 0x2028 ||
+      code === 0x2029
+    ) {
       if (out === undefined) out = "";
       out += path.slice(lastClean, i);
-      if (code === 0x0a) out += "\\n";
+      if (code === 0x5c) out += "\\\\";
+      else if (code === 0x0a) out += "\\n";
       else if (code === 0x0d) out += "\\r";
       else if (code === 0x09) out += "\\t";
       else out += `\\u${code.toString(16).padStart(4, "0")}`;

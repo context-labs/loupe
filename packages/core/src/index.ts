@@ -4970,13 +4970,18 @@ async function produceReviewCore(input: {
       counts.malformedConcerns += parsed.malformedConcerns;
       // Incremental runs reassess only the focus files; a finding anchored on a
       // context file would duplicate a prior comment we deliberately kept.
-      // Also map uniquely sanitized display paths (e.g. filenames with tabs or
-      // newlines escaped by `sanitizePromptPath`) back to their exact repo path
-      // so models echoing the listed file-tree spelling do not lose findings.
+      // Also map uniquely sanitized display paths (e.g. filenames with tabs,
+      // newlines, or backslashes escaped by `sanitizePromptPath`) back to their
+      // exact repo path across all files shown in the PR so models echoing the
+      // file-tree spelling do not lose findings, while never remapping an exact
+      // path for another (e.g. context) file onto a focus file.
+      const allKnownPaths = new Set<string>(pull.files.map((f) => f.path));
+      for (const f of scopedFiles) allKnownPaths.add(f.path);
+      for (const p of passFocus) allKnownPaths.add(p);
       const sanitizedToRealPath = new Map<string, string | null>();
-      for (const p of passFocus) {
+      for (const p of allKnownPaths) {
         const sanitized = sanitizePromptPath(p);
-        if (sanitized !== p && !passFocus.has(sanitized)) {
+        if (sanitized !== p) {
           sanitizedToRealPath.set(
             sanitized,
             sanitizedToRealPath.has(sanitized) ? null : p,
@@ -4986,7 +4991,7 @@ async function produceReviewCore(input: {
       const normalizePassPath = <T extends { readonly path: string }>(
         item: T,
       ): T => {
-        if (passFocus.has(item.path)) return item;
+        if (allKnownPaths.has(item.path)) return item;
         const mapped = sanitizedToRealPath.get(item.path);
         return mapped ? { ...item, path: mapped } : item;
       };

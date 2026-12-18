@@ -1671,8 +1671,8 @@ export function extractFileDependencies(
               workdir,
               baseUrlTarget,
             );
+            recordTsJsTargets(existing, candidates, depth);
             if (existing.length > 0) {
-              recordTsJsTargets(existing, candidates, depth);
               continue;
             }
           }
