@@ -1279,4 +1279,195 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     );
     expect(diverged.compareDeltaDiff).toBeUndefined();
   });
+
+  it("fails safe to full diff sharding when a reviewable focus file delta contains NUL bytes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-nul-delta-shard-"));
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    try {
+      git(["init", "-b", "main"]);
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/big.ts"), "export const big = 0;\n");
+      writeFileSync(join(dir, "src/tiny.ts"), "export const tiny = 0;\n");
+      git(["add", "."]);
+      git(["commit", "-m", "base"]);
+      const baseSha = git(["rev-parse", "HEAD"]);
+
+      // Commit 1 (priorSha): src/big.ts contains a NUL byte while forced as text diff in gitattributes.
+      writeFileSync(join(dir, ".gitattributes"), "src/big.ts diff\n");
+      writeFileSync(
+        join(dir, "src/big.ts"),
+        Buffer.from("export const big = 'a\0b';\n"),
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "prior"]);
+      const priorSha = git(["rev-parse", "HEAD"]);
+
+      // Commit 2 (headSha): replaces src/big.ts with a large clean text file + tiny edit to src/tiny.ts.
+      const bigBody = Array.from(
+        { length: 200 },
+        (_, i) => `export const line${i} = "${"x".repeat(40)}";`,
+      ).join("\n");
+      writeFileSync(join(dir, "src/big.ts"), `${bigBody}\n`);
+      writeFileSync(join(dir, "src/tiny.ts"), "export const tiny = 1;\n");
+      git(["add", "."]);
+      git(["commit", "-m", "head"]);
+      const headSha = git(["rev-parse", "HEAD"]);
+
+      const bigPatch = git([
+        "diff",
+        "-U3",
+        `${baseSha}..${headSha}`,
+        "--",
+        "src/big.ts",
+      ]);
+      const tinyPatch = git([
+        "diff",
+        "-U3",
+        `${baseSha}..${headSha}`,
+        "--",
+        "src/tiny.ts",
+      ]);
+      const stripHeader = (raw: string) => {
+        const idx = raw.indexOf("@@ ");
+        return idx >= 0 ? raw.slice(idx) : "";
+      };
+
+      const restApi = {
+        pulls: {
+          get: vi.fn().mockResolvedValue({
+            data: {
+              title: "NUL replace PR",
+              body: "",
+              head: { sha: headSha },
+              base: { sha: baseSha },
+              state: "open",
+              merged: false,
+            },
+          }),
+          listFiles: vi.fn().mockResolvedValue({
+            data: [
+              {
+                filename: "src/big.ts",
+                status: "modified",
+                patch: stripHeader(bigPatch),
+              },
+              {
+                filename: "src/tiny.ts",
+                status: "modified",
+                patch: stripHeader(tinyPatch),
+              },
+            ],
+          }),
+          listReviews: vi.fn().mockResolvedValue({ data: [] }),
+          listReviewComments: vi.fn().mockResolvedValue({ data: [] }),
+        },
+        issues: {
+          listComments: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: 1,
+                user: { login: "bot" },
+                body: `## 🔍 Loupe · code\n\n<!-- loupe:summary:code sha=${priorSha} -->`,
+              },
+            ],
+          }),
+        },
+        repos: {
+          getContent: vi.fn().mockRejectedValue({ status: 404 }),
+          compareCommits: vi.fn().mockResolvedValue({
+            data: {
+              status: "ahead",
+              merge_base_commit: { sha: priorSha },
+              files: [
+                { filename: "src/big.ts", status: "modified", changes: 200 },
+                {
+                  filename: "src/tiny.ts",
+                  status: "modified",
+                  changes: 1,
+                  patch: "@@ -1 +1 @@\n-0\n+1",
+                },
+              ],
+            },
+          }),
+        },
+        users: {
+          getAuthenticated: vi
+            .fn()
+            .mockResolvedValue({ data: { login: "bot" } }),
+        },
+      };
+      const octokit = {
+        ...restApi,
+        rest: restApi,
+        paginate: vi.fn().mockImplementation(async (fn: unknown) => {
+          if (fn === restApi.pulls.listFiles) {
+            return (await restApi.pulls.listFiles()).data;
+          }
+          if (fn === restApi.issues.listComments) {
+            return (await restApi.issues.listComments()).data;
+          }
+          return [];
+        }),
+        graphql: vi.fn().mockResolvedValue({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        }),
+      } as unknown as ReviewRequest["octokit"];
+
+      const logger = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+        child: vi.fn(),
+      };
+      logger.child.mockReturnValue(logger);
+
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 99 },
+        harness: {
+          name: "fake-nul-shard",
+          credentialKeys: [],
+          available: async () => true,
+          review: async () =>
+            JSON.stringify({ summary: "ok", findings: [], concerns: [] }),
+        },
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 10, maxDiffChars: 2_000, maxShards: 4 },
+        logger,
+      });
+
+      // Because src/big.ts's priorSha..headSha delta contained NUL bytes, delta sizing
+      // fails safe to full rendered diff sizing and shards src/big.ts away from src/tiny.ts.
+      expect(produced.diagnostics.shardCount).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

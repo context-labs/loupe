@@ -5713,7 +5713,9 @@ function mergeSummaryFindings(
   const merged: SummaryFindingRow[] = [];
   for (const list of [newer, older]) {
     for (const f of list ?? []) {
-      const key = `${f.severity}\0${f.path}\0${f.line}\0${f.title}`;
+      const key = f.url
+        ? `url\0${f.url}`
+        : `${f.severity}\0${f.path}\0${f.line}\0${f.title}`;
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(f);
@@ -8097,6 +8099,19 @@ export async function upsertCombinedSummary(
       }
     }
   }
+  // Track reviewers that actually published a fresh section in this run's
+  // `body` (excluding pending/not-run/skipped stubs, whose sections are
+  // restored from `prior` without necessarily adding `Not updated in this run`).
+  const freshlyPublishedReviewers = new Set<string>();
+  for (const match of body.matchAll(
+    /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+  )) {
+    const rev = match[1];
+    const sec = match[2];
+    if (rev && sec !== undefined && !isNoUpdateStub(sec)) {
+      freshlyPublishedReviewers.add(rev);
+    }
+  }
   let preservedBody = preserveSkippedSummarySections(
     body,
     prior?.body ?? undefined,
@@ -8603,7 +8618,8 @@ export async function upsertCombinedSummary(
         const persisted = rowToPersistedReviewerState(row, content);
         const cannotClearPriorUnanchored =
           !isScopeClearedSection(content, row) &&
-          (content.includes(DELTA_RUN_MARKER) ||
+          (!freshlyPublishedReviewers.has(reviewer) ||
+            content.includes(DELTA_RUN_MARKER) ||
             content.includes("> ℹ️ Not updated in this run.") ||
             isNoUpdateStub(content) ||
             Boolean(row.notRun) ||
@@ -8661,7 +8677,8 @@ export async function upsertCombinedSummary(
     // not-run, and delta sections carry forward any prior unanchored count.
     const cannotClearPriorUnanchored =
       !isScopeClearedSection(content, row) &&
-      (content.includes(DELTA_RUN_MARKER) ||
+      (!freshlyPublishedReviewers.has(reviewer) ||
+        content.includes(DELTA_RUN_MARKER) ||
         content.includes("> ℹ️ Not updated in this run.") ||
         isNoUpdateStub(content) ||
         Boolean(row.notRun) ||

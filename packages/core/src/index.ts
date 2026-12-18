@@ -143,6 +143,7 @@ import {
 } from "./prewarm";
 import {
   createConcurrencyLimiter,
+  extractDiffSectionPaths,
   filterDiffSectionsForPaths,
   formatOtherShardExports,
   isShardExcludedDiffPath,
@@ -1057,7 +1058,25 @@ export async function synthesizeMissingPatches(
 function stripNullSections(raw: string): string | undefined {
   if (!raw.includes("\0")) return raw.trim() ? raw : undefined;
   const sections = raw.split(/(?=^diff --git )/m).filter(Boolean);
-  const clean = sections.filter((s) => !s.includes("\0")).join("");
+  const kept: string[] = [];
+  for (const section of sections) {
+    if (!section.includes("\0")) {
+      kept.push(section);
+      continue;
+    }
+    const paths = extractDiffSectionPaths(section);
+    // Only strip NUL-containing sections for shard-excluded artifacts. If any
+    // reviewable focus file's delta section contains NUL bytes, fail safe to
+    // `undefined` so `shouldShardReview` never under-sizes it relative to the
+    // full diff charged by `partitionFilesIntoShards`.
+    if (
+      paths.size === 0 ||
+      [...paths].some((p) => !isShardExcludedDiffPath(p))
+    ) {
+      return undefined;
+    }
+  }
+  const clean = kept.join("");
   return clean.trim() ? clean : undefined;
 }
 

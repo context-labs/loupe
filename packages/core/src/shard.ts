@@ -131,6 +131,8 @@ function normalizedDeltaSectionChars(section: string): number {
   return headerLen + lines.slice(firstHunkIdx).join("\n").length;
 }
 
+const BINARY_DIFF_SECTION_RE = /^(?:Binary files .+ differ|GIT binary patch)$/m;
+
 function measureFilteredDeltaChars(
   deltaDiff: string,
   sizedPathSet: ReadonlySet<string>,
@@ -153,6 +155,11 @@ function measureFilteredDeltaChars(
       }
     }
     if (matched) {
+      if (BINARY_DIFF_SECTION_RE.test(sec)) {
+        // A binary-to-text delta has no unified hunks even when the PR diff is
+        // large text; fail safe to full rendered diff sizing.
+        return undefined;
+      }
       matchedChars += normalizedDeltaSectionChars(sec);
       matchedCount += 1;
     } else if (
@@ -174,6 +181,7 @@ function measureDeltaCharsByPath(
   if (!deltaDiff || !/^diff --git /m.test(deltaDiff)) return byPath;
   const sections = deltaDiff.split(/(?=^diff --git )/m).filter(Boolean);
   for (const section of sections) {
+    if (BINARY_DIFF_SECTION_RE.test(section)) continue;
     const len = normalizedDeltaSectionChars(section);
     for (const p of extractDiffSectionPaths(section)) {
       byPath.set(p, (byPath.get(p) ?? 0) + len);
@@ -972,7 +980,7 @@ function extractDiffGitLinePaths(line: string): readonly string[] {
   return out;
 }
 
-function extractDiffSectionPaths(section: string): Set<string> {
+export function extractDiffSectionPaths(section: string): Set<string> {
   const sectionPaths = new Set<string>();
   const lines = section.split("\n");
   for (const rawLine of lines) {
