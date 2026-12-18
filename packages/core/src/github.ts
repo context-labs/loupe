@@ -8080,22 +8080,26 @@ export async function upsertCombinedSummary(
   // summaries can roll back a newer baseline or reset. Sibling scopes'
   // combined and standalone comments are excluded so markers never leak.
   const priorState = prior ? priorTrusted?.state : undefined;
-  const isLegacySummaryComment = (commentBody: string): boolean => {
+  const parseLegacySummaryComment = (
+    commentBody: string,
+  ): { readonly reviewer: string; readonly scope?: string } | undefined => {
     if (
       isAnyCombinedSummaryMarker(commentBody) ||
       commentBody.includes("<!-- loupe:summary:stale -->")
     ) {
-      return false;
+      return undefined;
     }
     const match =
       /(?:^|\n)<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->\s*$/.exec(
         commentBody.trim(),
       );
-    if (!match?.[1]) return false;
+    if (!match?.[1]) return undefined;
     const parsed = parseSummaryMarkerToken(match[1]);
-    if (!parsed) return false;
-    return parsed.scope === scope;
+    if (!parsed || parsed.scope !== scope) return undefined;
+    return parsed;
   };
+  const isLegacySummaryComment = (commentBody: string): boolean =>
+    parseLegacySummaryComment(commentBody) !== undefined;
   const latestRetainedByReviewer = new Map<string, string>();
   const latestRetainedPatchesByReviewer = new Map<string, string>();
   const supersededPreservedTokens = new Set<string>();
@@ -8425,11 +8429,56 @@ export async function upsertCombinedSummary(
     }
   }
 
+  // Collect unanchored blockers from active same-scope standalone summaries
+  // that this upsert is about to retire as stale so degraded/delta combined
+  // sections never drop prior standalone blockers (only a clean full
+  // reassessment or scope-clear may discard them).
+  const activeStandaloneEntries = new Map<
+    string,
+    Array<{
+      readonly unanchoredBlockers: number;
+      readonly state?: PersistedReviewerState;
+      readonly isStrictlyNewerThanPrior: boolean;
+    }>
+  >();
+  for (const comment of activeSelfComments) {
+    if (comment.id === prior?.id || typeof comment.body !== "string") {
+      continue;
+    }
+    const parsedLegacy = parseLegacySummaryComment(comment.body);
+    if (!parsedLegacy) continue;
+    const stamp = commentTimestamp(comment);
+    const commentIndex = commentIndexByRef.get(comment) ?? -1;
+    const isStrictlyNewerThanPrior =
+      priorTimestamp !== undefined &&
+      stamp !== undefined &&
+      (stamp > priorTimestamp ||
+        (stamp === priorTimestamp && commentIndex > priorCommentIndex));
+    const trusted = parseAnyTrustedStandaloneSummary(comment.body);
+    const state = trusted?.state?.reviewers[parsedLegacy.reviewer];
+    const unanchoredBlockers = extractPriorUnanchoredBlockers(
+      comment.body,
+      state,
+    );
+    const list = activeStandaloneEntries.get(parsedLegacy.reviewer) ?? [];
+    list.push({
+      unanchoredBlockers,
+      ...(state ? { state } : {}),
+      isStrictlyNewerThanPrior,
+    });
+    activeStandaloneEntries.set(parsedLegacy.reviewer, list);
+  }
+
   // Build compact protected state footer surviving the 65,000-char body cap.
   // Prior state comes only from trusted same-scope combined summaries (the
   // selected `prior` plus any duplicate combined summaries created by a
-  // concurrent first-run race).
+  // concurrent first-run race) plus any active same-scope standalone summaries
+  // being retired into this combined summary.
   const persistedReviewers: Record<string, PersistedReviewerState> = {};
+  const standaloneCarryInjections: Array<{
+    readonly reviewer: string;
+    readonly carried: number;
+  }> = [];
   for (const match of mergedBody.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
   )) {
@@ -8477,6 +8526,25 @@ export async function upsertCombinedSummary(
           );
         }
       }
+      let carriedFromStandalone = 0;
+      for (const entry of activeStandaloneEntries.get(reviewer) ?? []) {
+        if (
+          !priorClearedReviewers.has(reviewer) ||
+          entry.isStrictlyNewerThanPrior
+        ) {
+          carriedFromStandalone = Math.max(
+            carriedFromStandalone,
+            entry.unanchoredBlockers,
+          );
+        }
+      }
+      if (carriedFromStandalone > persisted.u) {
+        standaloneCarryInjections.push({
+          reviewer,
+          carried: carriedFromStandalone,
+        });
+      }
+      carried = Math.max(carried, carriedFromStandalone);
       if (carried > persisted.u) {
         persisted = {
           ...persisted,
@@ -8486,6 +8554,20 @@ export async function upsertCombinedSummary(
       }
     }
     persistedReviewers[reviewer] = persisted;
+  }
+  for (const injection of standaloneCarryInjections) {
+    const escapedRev = injection.reviewer.replace(
+      /[.*+?^${}()|[\]\\]/g,
+      "\\$&",
+    );
+    const sectionRe = new RegExp(
+      `(<!-- loupe:section:${escapedRev}:start -->\\n)([\\s\\S]*?)(\\n<!-- loupe:section:${escapedRev}:end -->)`,
+    );
+    mergedBody = mergedBody.replace(
+      sectionRe,
+      (_full, start: string, content: string, end: string) =>
+        `${start}${injectCarriedUnanchoredIntoSection(content, injection.carried)}${end}`,
+    );
   }
   // Retain prior blocking reviewer state entries that were absent from sections
   // (e.g. after extreme compaction, partial reviewer-filtered runs, or a
@@ -8517,6 +8599,27 @@ export async function upsertCombinedSummary(
   if (priorState) {
     for (const [reviewer, state] of Object.entries(priorState.reviewers)) {
       retainBlockingReviewer(reviewer, state);
+    }
+  }
+  for (const [reviewer, entries] of activeStandaloneEntries) {
+    for (const entry of entries) {
+      if (
+        !priorClearedReviewers.has(reviewer) ||
+        entry.isStrictlyNewerThanPrior
+      ) {
+        const b = Math.max(entry.state?.b ?? 0, entry.unanchoredBlockers);
+        const u = Math.max(entry.state?.u ?? 0, entry.unanchoredBlockers);
+        if (b > 0 || u > 0) {
+          retainBlockingReviewer(reviewer, {
+            b,
+            u,
+            ...(entry.state?.f === 1 ? { f: 1 as const } : {}),
+            ...(entry.state?.d === 1 ? { d: 1 as const } : {}),
+            ...(entry.state?.s === 1 ? { s: 1 as const } : {}),
+            ...(entry.state?.r === 1 ? { r: 1 as const } : {}),
+          });
+        }
+      }
     }
   }
   for (const dup of duplicateCombinedSummaries) {

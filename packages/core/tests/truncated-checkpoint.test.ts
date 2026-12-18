@@ -1539,4 +1539,143 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       rmSync(repo.dir, { recursive: true, force: true });
     }
   });
+
+  it("carries active standalone unanchored blockers into degraded/delta combined runs without overriding the new checkpoint, and clears them on clean full reassessment", async () => {
+    const head1 = "b".repeat(40);
+    const head2 = "c".repeat(40);
+    const head3 = "d".repeat(40);
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 50,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker",
+          "**Concerns**\n- **Blocker**: unanchored standalone blocker",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "4 files",
+            sha: head1,
+            blockers: 1,
+            unanchoredBlockers: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1 } },
+          }),
+          `<!-- loupe:summary:code sha=${head1} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokit = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments,
+    });
+
+    // Next run switches to a combined summary with a degraded run that advances sha=head2
+    // (putting `code` in `newRunReviewers`) and reports 0 new findings in this run.
+    const degradedCombined = [
+      "## 🔍 Loupe review · ⚠️ 1 degraded",
+      "<!-- loupe:section:code:start -->",
+      "### code · ⚠️ degraded run",
+      encodeSummaryRow({
+        verdict: "⚠️ degraded run",
+        scope: "2 files",
+        sha: head2,
+        blockers: 0,
+        unanchoredBlockers: 0,
+        degraded: true,
+        truncatedCheckpointAdvanced: true,
+      }),
+      `<!-- loupe:summary:code sha=${head2} degraded=1 attemptedSha=${head2} -->`,
+      "<!-- loupe:section:code:end -->",
+      makeCombinedSummaryMarker(),
+    ].join("\n");
+
+    const upsertedDegraded = await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 19 },
+      degradedCombined,
+    );
+    // Keeps the current run's advanced checkpoint AND carries the standalone unanchored blocker.
+    expect(upsertedDegraded.body).toContain(
+      `<!-- loupe:summary:code sha=${head2} degraded=1 attemptedSha=${head2} -->`,
+    );
+    const degradedState = parseSummaryState(upsertedDegraded.body);
+    expect(degradedState.found).toBe(true);
+    if (degradedState.found && degradedState.valid) {
+      expect(degradedState.state.reviewers.code).toEqual({ b: 1, u: 1, d: 1 });
+    }
+    const degradedSection =
+      /<!-- loupe:section:code:start -->\n([\s\S]*?)\n<!-- loupe:section:code:end -->/.exec(
+        upsertedDegraded.body,
+      )?.[1] ?? "";
+    expect(parseSummaryRow(degradedSection)?.unanchoredBlockers).toBe(1);
+    expect(issueComments[0]?.body).toContain("<!-- loupe:summary:stale -->");
+
+    // A subsequent clean delta run still carries the unanchored blocker forward.
+    const cleanDeltaCombined = [
+      "## 🔍 Loupe review · ✅ No issues",
+      "<!-- loupe:section:code:start -->",
+      "### code · ✅ No issues",
+      encodeSummaryRow({
+        verdict: "✅ No issues",
+        scope: "1 file",
+        sha: head3,
+        priorSha: head2,
+        blockers: 0,
+        unanchoredBlockers: 0,
+        clean: true,
+      }),
+      "<!-- loupe:delta -->",
+      `<!-- loupe:summary:code sha=${head3} -->`,
+      "<!-- loupe:section:code:end -->",
+      makeCombinedSummaryMarker(),
+    ].join("\n");
+    const upsertedDelta = await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 19 },
+      cleanDeltaCombined,
+    );
+    const deltaState = parseSummaryState(upsertedDelta.body);
+    expect(deltaState.found).toBe(true);
+    if (deltaState.found && deltaState.valid) {
+      expect(deltaState.state.reviewers.code).toEqual({ b: 1, u: 1 });
+    }
+
+    // A clean full reassessment clears the carried unanchored blocker.
+    const cleanFullCombined = [
+      "## 🔍 Loupe review · ✅ No issues",
+      "<!-- loupe:section:code:start -->",
+      "### code · ✅ No issues",
+      encodeSummaryRow({
+        verdict: "✅ No issues",
+        scope: "4 files",
+        sha: head3,
+        blockers: 0,
+        unanchoredBlockers: 0,
+        clean: true,
+      }),
+      `<!-- loupe:summary:code sha=${head3} -->`,
+      "<!-- loupe:section:code:end -->",
+      makeCombinedSummaryMarker(),
+    ].join("\n");
+    const upsertedFull = await upsertCombinedSummary(
+      octokit,
+      { owner: "o", repo: "r", pull_number: 19 },
+      cleanFullCombined,
+    );
+    const fullState = parseSummaryState(upsertedFull.body);
+    expect(fullState.found).toBe(true);
+    if (fullState.found && fullState.valid) {
+      expect(fullState.state.reviewers.code).toEqual({ b: 0, u: 0 });
+    }
+  });
 });
