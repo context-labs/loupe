@@ -1345,8 +1345,9 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     expect(issueComments[1]?.body).toContain("<!-- loupe:summary:stale -->");
   });
 
-  it("does not consume, increment, or advance the reviewer-wide truncation streak on scopeFiltered (--dir) retries", async () => {
+  it("preserves reviewer-wide checkpoint recovery state across turn-capped and hard-degraded scopeFiltered (--dir) retries", async () => {
     const truncDiag = makeBaseDiagnostics({ truncatedLegs: ["single"] });
+    const hardDiag = makeBaseDiagnostics({ verify: "failed" });
     expect(
       resolveTruncatedCheckpointDecision({
         diagnostics: truncDiag,
@@ -1357,6 +1358,13 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     expect(
       resolveTruncatedCheckpointDecision({
         diagnostics: truncDiag,
+        priorTruncatedStreak: 1,
+        scopeFiltered: true,
+      }),
+    ).toEqual({ advanceCheckpoint: false, nextTruncatedStreak: 1 });
+    expect(
+      resolveTruncatedCheckpointDecision({
+        diagnostics: hardDiag,
         priorTruncatedStreak: 1,
         scopeFiltered: true,
       }),
@@ -1410,6 +1418,8 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
         inlineDiffMaxChars: 0,
         verify: false,
         hotspots: false,
+        sharding: { maxFiles: 1, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
         logger,
       } as const;
       const p1 = await produceReview({
@@ -1434,12 +1444,28 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       );
 
       // Push 3 (head3) modifies both pkg-a/one.ts and pkg-b/four.ts relative to head1.
-      // Unfiltered run hits turn-cap -> attempt 1 holds head1 baseline with truncatedStreak=1.
+      // Unfiltered attempt 1 completes shard 1 cleanly and truncates shard 2 -> holds head1 baseline
+      // with truncatedStreak=1 and partialPatchState covering the completed shard.
       repo.git(["checkout", repo.head3]);
       const filesAtHead3 = allPaths.map((p) => ({
         filename: p,
         patch: repo.patchFor(repo.baseSha, repo.head3, p),
       }));
+      const partialTruncHarness: Harness = {
+        name: "fake-partial-trunc",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.phase?.includes("/s2")) {
+            ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          }
+          return JSON.stringify({
+            summary: "Turn-capped on shard 2.",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
       const truncHarness: Harness = {
         name: "fake-trunc",
         credentialKeys: [],
@@ -1468,10 +1494,12 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       const p2 = await produceReview({
         ...baseReq,
         octokit: octokit3,
-        harness: truncHarness,
+        harness: partialTruncHarness,
       });
       expect(p2.truncatedStreak).toBe(1);
       expect(p2.advanceDegradedCheckpoint).toBeUndefined();
+      expect(p2.partialPatchState).toBeDefined();
+      const savedPartialPatches = p2.partialPatchState;
       await postReview(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1491,8 +1519,8 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
         },
       );
 
-      // Ad-hoc CLI retry with `--dir pkg-a` (`scopeFiltered: true`) also hits turn-cap:
-      // must NOT advance `sha=` to head3, must preserve truncatedStreak=1 and head1 baseline.
+      // Ad-hoc CLI retry with `--dir pkg-a` (`scopeFiltered: true`) hits turn-cap:
+      // must preserve head1 baseline, truncatedStreak=1, prior partialPatchState, and prior attemptedSha (head3).
       const pFiltered = await produceReview({
         ...baseReq,
         octokit: octokit3,
@@ -1503,7 +1531,9 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(pFiltered.advanceDegradedCheckpoint).toBeUndefined();
       expect(pFiltered.diagnostics.truncatedCheckpointAdvanced).toBeUndefined();
       expect(pFiltered.truncatedStreak).toBe(1);
-      expect(pFiltered.partialPatchState).toBeUndefined();
+      expect(pFiltered.partialPatchState).toEqual(savedPartialPatches);
+      expect(pFiltered.preserveDegradedRecoveryState).toBe(true);
+      expect(pFiltered.preservedDegradedAttemptSha).toBe(repo.head3);
       await postReview(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1519,12 +1549,69 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           truncatedStreak: pFiltered.truncatedStreak,
           advanceDegradedCheckpoint: pFiltered.advanceDegradedCheckpoint,
           partialPatchState: pFiltered.partialPatchState,
+          preserveDegradedRecoveryState:
+            pFiltered.preserveDegradedRecoveryState,
+          preservedDegradedAttemptSha: pFiltered.preservedDegradedAttemptSha,
           preservePriorUnanchored: pFiltered.preservePriorUnanchored,
           fileCount: pFiltered.fileCount,
         },
       );
 
-      // Baseline is still head1 (NOT head3), so the next unfiltered retry still covers pkg-b/four.ts outside pkg-a.
+      // Even a hard-degraded scoped retry (e.g. one ensemble leg throws) preserves recovery state.
+      const hardDegradedHarness: Harness = {
+        name: "fake-hard-degraded",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.model === "anthropic/claude-sonnet-5-5") {
+            throw new Error("provider 503");
+          }
+          return JSON.stringify({
+            summary: "Single surviving leg.",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+      const pFilteredHard = await produceReview({
+        ...baseReq,
+        octokit: octokit3,
+        harness: hardDegradedHarness,
+        ensembleModels: ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"],
+        dirs: ["pkg-a"],
+        scopeFiltered: true,
+      });
+      expect(pFilteredHard.diagnostics.degradedLegs.length).toBeGreaterThan(0);
+      expect(isTruncatedOnlyDegraded(pFilteredHard.diagnostics)).toBe(false);
+      expect(pFilteredHard.truncatedStreak).toBe(1);
+      expect(pFilteredHard.partialPatchState).toEqual(savedPartialPatches);
+      expect(pFilteredHard.preserveDegradedRecoveryState).toBe(true);
+      expect(pFilteredHard.preservedDegradedAttemptSha).toBe(repo.head3);
+      await postReview(
+        octokit3,
+        { owner: "o", repo: "r", pull_number: 18 },
+        pFilteredHard.review,
+        pFilteredHard.inline,
+        pFilteredHard.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pFilteredHard.headSha,
+          priorSha: pFilteredHard.priorSha,
+          diagnostics: pFilteredHard.diagnostics,
+          truncatedStreak: pFilteredHard.truncatedStreak,
+          advanceDegradedCheckpoint: pFilteredHard.advanceDegradedCheckpoint,
+          partialPatchState: pFilteredHard.partialPatchState,
+          preserveDegradedRecoveryState:
+            pFilteredHard.preserveDegradedRecoveryState,
+          preservedDegradedAttemptSha:
+            pFilteredHard.preservedDegradedAttemptSha,
+          preservePriorUnanchored: pFilteredHard.preservePriorUnanchored,
+          fileCount: pFilteredHard.fileCount,
+        },
+      );
+
+      // Reviewer-wide recovery state is completely intact for the next unfiltered retry.
       const cpAfterFiltered = await getLastReviewedCheckpoint(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1533,7 +1620,9 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(cpAfterFiltered.unknown).toBe(false);
       if (!cpAfterFiltered.unknown) {
         expect(cpAfterFiltered.sha).toBe(repo.head1);
+        expect(cpAfterFiltered.degradedAttemptSha).toBe(repo.head3);
         expect(cpAfterFiltered.truncatedStreak).toBe(1);
+        expect(cpAfterFiltered.partialPatches).toEqual(savedPartialPatches);
       }
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
@@ -1604,10 +1693,13 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       { owner: "o", repo: "r", pull_number: 19 },
       degradedCombined,
     );
-    // Keeps the current run's advanced checkpoint AND carries the standalone unanchored blocker.
+    // Keeps the current run's advanced checkpoint, carries the standalone unanchored blocker,
+    // AND updates the visible combined overview so it never hides the carried blocker.
     expect(upsertedDegraded.body).toContain(
       `<!-- loupe:summary:code sha=${head2} degraded=1 attemptedSha=${head2} -->`,
     );
+    expect(upsertedDegraded.body).toContain("🔴 1 blocker");
+    expect(upsertedDegraded.body).toContain("> [!CAUTION]");
     const degradedState = parseSummaryState(upsertedDegraded.body);
     expect(degradedState.found).toBe(true);
     if (degradedState.found && degradedState.valid) {
@@ -1617,8 +1709,77 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       /<!-- loupe:section:code:start -->\n([\s\S]*?)\n<!-- loupe:section:code:end -->/.exec(
         upsertedDegraded.body,
       )?.[1] ?? "";
+    expect(parseSummaryRow(degradedSection)?.blockers).toBe(1);
     expect(parseSummaryRow(degradedSection)?.unanchoredBlockers).toBe(1);
     expect(issueComments[0]?.body).toContain("<!-- loupe:summary:stale -->");
+
+    // Also verify a clean delta run directly replacing a standalone blocker updates the visible overview (never "No issues").
+    const deltaOnlyComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 51,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker",
+          "**Concerns**\n- **Blocker**: unanchored standalone blocker",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "4 files",
+            sha: head1,
+            blockers: 1,
+            unanchoredBlockers: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1 } },
+          }),
+          `<!-- loupe:summary:code sha=${head1} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokitDeltaReplace = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments: deltaOnlyComments,
+    });
+    const cleanDeltaReplacingStandalone = await upsertCombinedSummary(
+      octokitDeltaReplace,
+      { owner: "o", repo: "r", pull_number: 21 },
+      [
+        "## 🔍 Loupe review · ✅ No issues",
+        "<!-- loupe:section:code:start -->",
+        "### code · ✅ No issues",
+        encodeSummaryRow({
+          verdict: "✅ No issues",
+          scope: "1 file",
+          sha: head2,
+          priorSha: head1,
+          blockers: 0,
+          unanchoredBlockers: 0,
+          clean: true,
+        }),
+        "<!-- loupe:delta -->",
+        `<!-- loupe:summary:code sha=${head2} -->`,
+        "<!-- loupe:section:code:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    expect(cleanDeltaReplacingStandalone.body.split("\n")[0]).toContain(
+      "🔴 1 blocker",
+    );
+    expect(cleanDeltaReplacingStandalone.body.split("\n")[0]).not.toContain(
+      "No issues",
+    );
+    expect(cleanDeltaReplacingStandalone.body).toContain("> [!CAUTION]");
+    expect(deltaOnlyComments[0]?.body).toContain(
+      "<!-- loupe:summary:stale -->",
+    );
 
     // A subsequent clean delta run still carries the unanchored blocker forward.
     const cleanDeltaCombined = [

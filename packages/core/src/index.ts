@@ -1747,6 +1747,10 @@ export type ProducedReview = {
   readonly truncatedStreak?: number;
   /** Advance `sha=` to `headSha` on a `truncatedLegs`-only degraded marker after hitting the replay cap. */
   readonly advanceDegradedCheckpoint?: boolean;
+  /** Preserve prior reviewer-wide degraded recovery metadata across an ad-hoc scoped (`--dir`) run. */
+  readonly preserveDegradedRecoveryState?: boolean;
+  /** Prior `attemptedSha` preserved alongside `partialPatchState` on an ad-hoc scoped (`--dir`) degraded run. */
+  readonly preservedDegradedAttemptSha?: string;
   /** Nothing to post (no files in scope / no delta since last review). */
   readonly empty?: {
     readonly summary: string;
@@ -2272,6 +2276,12 @@ async function publishReviewDetailed(
         : {}),
       ...(produced.advanceDegradedCheckpoint
         ? { advanceDegradedCheckpoint: true }
+        : {}),
+      ...(produced.preserveDegradedRecoveryState
+        ? { preserveDegradedRecoveryState: true }
+        : {}),
+      ...(produced.preservedDegradedAttemptSha
+        ? { preservedDegradedAttemptSha: produced.preservedDegradedAttemptSha }
         : {}),
       onPublishMeta: (meta) => {
         publishMeta = meta;
@@ -7256,13 +7266,15 @@ async function produceReviewCore(input: {
           })
         : undefined;
 
-    const nextPartialPatchState =
-      patchIdSkipMode !== "off" &&
-      !input.scopeFiltered &&
-      isTruncatedOnlyDegraded(diagnostics) &&
-      !truncatedCheckpointDecision.advanceCheckpoint &&
-      patchCoveredByAllLegs.size > 0 &&
-      !pull.filesTruncated
+    const nextPartialPatchState = input.scopeFiltered
+      ? isDegraded(diagnostics)
+        ? priorPartialPatches
+        : undefined
+      : patchIdSkipMode !== "off" &&
+          isTruncatedOnlyDegraded(diagnostics) &&
+          !truncatedCheckpointDecision.advanceCheckpoint &&
+          patchCoveredByAllLegs.size > 0 &&
+          !pull.filesTruncated
         ? buildNextPersistedPatchState({
             incremental: patchStateIncremental,
             currentBaseSha: currentMergeBaseSha,
@@ -7322,6 +7334,14 @@ async function produceReviewCore(input: {
         : {}),
       ...(truncatedCheckpointDecision.advanceCheckpoint
         ? { advanceDegradedCheckpoint: true }
+        : {}),
+      ...(input.scopeFiltered && isDegraded(diagnostics)
+        ? {
+            preserveDegradedRecoveryState: true,
+            ...(priorDegradedAttemptSha
+              ? { preservedDegradedAttemptSha: priorDegradedAttemptSha }
+              : {}),
+          }
         : {}),
     };
 
