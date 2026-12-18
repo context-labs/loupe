@@ -8041,6 +8041,112 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(seenLastUsers[1]).not.toMatch(/JSON review object/i);
     });
 
+    it("enforces JSON output on length recovery and Stage 2 hard wrap-up when expectJson is true", async () => {
+      const workdir = makeTempDir("loupe-pi-expect-json-recovery-");
+      writeFileSync(join(workdir, "f.ts"), "export const f = 1;\n");
+
+      // 1) stopReason="length" recovery with expectJson: true
+      let lengthTurn = 0;
+      const lengthPrompts: string[] = [];
+      const lengthStreamFn: StreamFn = (model, context) => {
+        lengthTurn += 1;
+        const lastMsg = context.messages[context.messages.length - 1];
+        lengthPrompts.push(
+          lastMsg?.role === "user" && typeof lastMsg.content === "string"
+            ? lastMsg.content
+            : "",
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (lengthTurn === 1) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [{ type: "thinking", thinking: "long reasoning" }],
+                "length",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+      await piHarness({ streamFn: lengthStreamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 4,
+          expectJson: true,
+        }),
+      );
+      expect(lengthPrompts[1]).toContain("output token limit");
+      expect(lengthPrompts[1]).toContain(
+        "Respond with ONLY the single required JSON object",
+      );
+
+      // 2) Stage 2 hard wrap-up promotion (toolChoice="none") with expectJson: true
+      let wrapTurn = 0;
+      const wrapPrompts: string[] = [];
+      const wrapStreamFn: StreamFn = (model, context) => {
+        wrapTurn += 1;
+        const lastMsg = context.messages[context.messages.length - 1];
+        wrapPrompts.push(
+          lastMsg?.role === "user" && typeof lastMsg.content === "string"
+            ? lastMsg.content
+            : "",
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (wrapTurn <= 2) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: `c${wrapTurn}`,
+                    name: "read_file",
+                    arguments: { path: "f.ts" },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [{ type: "text", text: '{"summary":"ok","findings":[]}' }],
+              "stop",
+            ),
+          );
+        });
+        return stream;
+      };
+      await piHarness({ streamFn: wrapStreamFn }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 2,
+          expectJson: true,
+        }),
+      );
+      expect(wrapTurn).toBe(3);
+      expect(wrapPrompts[2]).toContain(
+        "Respond with ONLY the single required JSON object",
+      );
+    });
+
     it("keeps reasoning off during length recovery and supports prose responses (PR chat / fix summaries)", async () => {
       const workdir = makeTempDir("loupe-pi-length-prose-");
       let turn = 0;

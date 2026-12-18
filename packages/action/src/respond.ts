@@ -3398,6 +3398,10 @@ export async function handleComment(
           ref,
           initialPr.head.sha,
           new Set(configured),
+          {
+            ...(config.commentScope ? { scope: config.commentScope } : {}),
+            matchScopeExactly: true,
+          },
         );
         if (blockersOnly) {
           findings = findings.filter((f) => f.severity === "blocker");

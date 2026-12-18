@@ -162,6 +162,30 @@ export function diffLineRanges(
 }
 
 /**
+ * Sanitize a repository file path before interpolating it into single-line
+ * prompt lists (file trees, focus lists, omitted-file summaries) so embedded
+ * newlines or control characters cannot inject lines outside untrusted fences.
+ */
+export function sanitizePromptPath(path: string): string {
+  let out: string | undefined;
+  let lastClean = 0;
+  for (let i = 0; i < path.length; i += 1) {
+    const code = path.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      if (out === undefined) out = "";
+      out += path.slice(lastClean, i);
+      if (code === 0x0a) out += "\\n";
+      else if (code === 0x0d) out += "\\r";
+      else if (code === 0x09) out += "\\t";
+      else out += `\\u${code.toString(16).padStart(4, "0")}`;
+      lastClean = i + 1;
+    }
+  }
+  if (out === undefined) return path;
+  return out + path.slice(lastClean);
+}
+
+/**
  * A compact tree of just the changed files with their line counts (and optional
  * `pr.diff` line ranges): what an AGENTIC reviewer gets instead of the full
  * inline diff. The agent then reads each file's hunks (and the surrounding
@@ -188,7 +212,7 @@ export function renderFileTree(
       const rangeSuffix = range
         ? ` [diff L${range.startLine}-${range.endLine}]`
         : "";
-      return `- ${f.path}${counts}${rangeSuffix}`;
+      return `- ${sanitizePromptPath(f.path)}${counts}${rangeSuffix}`;
     })
     .join("\n");
 }
@@ -315,7 +339,7 @@ export function renderDiff(
     .slice(0, 40)
     .map((f) => {
       const { added, removed } = patchStats(f.patch);
-      return `- ${f.path}${f.patch ? ` (+${added} −${removed})` : " (binary/too large)"}`;
+      return `- ${sanitizePromptPath(f.path)}${f.patch ? ` (+${added} −${removed})` : " (binary/too large)"}`;
     })
     .join("\n");
   const more =

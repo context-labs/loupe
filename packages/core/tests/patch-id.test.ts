@@ -16,7 +16,11 @@ import {
 } from "@loupe/harness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { changedFilesBetweenViaGit, resolveGitFileModes } from "../src/github";
+import {
+  changedFilesBetweenViaGit,
+  isDegraded,
+  resolveGitFileModes,
+} from "../src/github";
 import {
   buildNextPersistedPatchState,
   changedFilesBetweenTrees,
@@ -762,7 +766,10 @@ describe("patches marker persistence & parsing", () => {
 });
 
 describe("resolvePatchIdSkipMode", () => {
-  it("defaults to shadow, respects config, and honors LOUPE_PATCH_ID_SKIP kill switch", () => {
+  it("defaults to shadow, respects config and explicit envOverride without reading process.env", () => {
+    vi.stubEnv("LOUPE_PATCH_ID_SKIP", "off");
+    expect(resolvePatchIdSkipMode(undefined)).toBe("shadow");
+    expect(resolvePatchIdSkipMode({ patchIdSkip: "on" })).toBe("on");
     expect(resolvePatchIdSkipMode(undefined, "")).toBe("shadow");
     expect(resolvePatchIdSkipMode({ patchIdSkip: "on" }, "")).toBe("on");
     expect(resolvePatchIdSkipMode({ patchIdSkip: "off" }, "")).toBe("off");
@@ -1791,10 +1798,9 @@ describe("produceReview patch-id incremental skip integration", () => {
     }
   });
 
-  it("honors LOUPE_PATCH_ID_SKIP=off kill switch to override both 'on' and 'shadow'", async () => {
+  it("honors incremental.patchIdSkip='off' to disable both skipping and shadow telemetry", async () => {
     const repo = makeGitRepoWithRebase();
     try {
-      vi.stubEnv("LOUPE_PATCH_ID_SKIP", "off");
       const priorIdA = computeFileSkipFingerprint({
         path: "src/a.ts",
         patch: repo.patchAHead1,
@@ -1827,7 +1833,7 @@ describe("produceReview patch-id incremental skip integration", () => {
         conventionPaths: [],
         reviewerName: "code",
         verify: false,
-        incremental: { patchIdSkip: "on" },
+        incremental: { patchIdSkip: "off" },
         logger,
       });
 
@@ -2837,10 +2843,14 @@ describe("produceReview patch-id incremental skip integration", () => {
         logger: makeLogger(),
       });
       expect(rec.contexts).toHaveLength(1);
-      // Small file shown completely in the headless prompt is persisted;
-      // oversized file omitted from the 180k headless prompt is NOT persisted.
-      expect(produced.patchState?.filePatchIds["src/a.ts"]).toBeDefined();
-      expect(produced.patchState?.filePatchIds["src/b.ts"]).toBeUndefined();
+      // Oversized file omitted from the 180k headless prompt degrades coverage,
+      // stays out of refreshPaths, and prevents patch-state / baseline persistence
+      // so the omitted file cannot be silently skipped on the next unrelated push.
+      expect(produced.diagnostics.uncoveredFiles).toBe(1);
+      expect(isDegraded(produced.diagnostics)).toBe(true);
+      expect(produced.refreshPaths.has("src/a.ts")).toBe(true);
+      expect(produced.refreshPaths.has("src/b.ts")).toBe(false);
+      expect(produced.patchState).toBeUndefined();
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
     }
@@ -4192,6 +4202,452 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(evalResult.guardReasons["src/barrel-user.ts"]).toContain(
         "dependency_parse_failed",
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves tsconfig paths/baseUrl/extends and package.json #imports and fails open on malformed tsconfig or unresolvable #imports", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-ts-aliases-"));
+    try {
+      mkdirSync(join(dir, "packages/app/src/settings"), { recursive: true });
+      mkdirSync(join(dir, "packages/app/src/db"), { recursive: true });
+      mkdirSync(join(dir, "packages/app/src/barrel"), { recursive: true });
+      mkdirSync(join(dir, "packages/app/src/utils"), { recursive: true });
+      mkdirSync(join(dir, "packages/broken/src"), { recursive: true });
+
+      // Base tsconfig with JSONC comments + trailing comma + paths.
+      writeFileSync(
+        join(dir, "tsconfig.base.json"),
+        `{
+          // shared compiler options
+          "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+              "@config/*": ["packages/app/src/settings/*"],
+              "~/*": ["packages/app/src/*"],
+            },
+          },
+        }\n`,
+      );
+      writeFileSync(
+        join(dir, "packages/app/tsconfig.json"),
+        `{
+          "extends": "../../tsconfig.base.json",
+          "compilerOptions": {
+            /* local override */
+            "baseUrl": "./src",
+          }
+        }\n`,
+      );
+      writeFileSync(
+        join(dir, "packages/app/package.json"),
+        JSON.stringify({
+          name: "app",
+          imports: {
+            "#db/*": {
+              types: "./src/db/*.ts",
+              default: "./dist/db/*.js",
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        join(dir, "packages/app/src/settings/limits.ts"),
+        "export const MAX_ITEMS = 10;\n",
+      );
+      writeFileSync(
+        join(dir, "packages/app/src/db/client.ts"),
+        "export const query = () => 1;\n",
+      );
+      writeFileSync(
+        join(dir, "packages/app/src/barrel/index.ts"),
+        'export { secret } from "./secret";\n',
+      );
+      writeFileSync(
+        join(dir, "packages/app/src/barrel/secret.ts"),
+        "export const secret = 42;\n",
+      );
+      writeFileSync(
+        join(dir, "packages/app/src/utils/auth.ts"),
+        "export const checkAuth = () => true;\n",
+      );
+
+      // 1) @config/limits via inherited tsconfig paths (prefix does not match target dir `settings`).
+      writeFileSync(
+        join(dir, "packages/app/src/use-config.ts"),
+        'import { MAX_ITEMS } from "@config/limits";\nexport const n = MAX_ITEMS;\n',
+      );
+      // 2) #db/client via package.json imports.
+      writeFileSync(
+        join(dir, "packages/app/src/use-subpath.ts"),
+        'import { query } from "#db/client";\nexport const q = query;\n',
+      );
+      // 3) Barrel re-export through ~/barrel alias.
+      writeFileSync(
+        join(dir, "packages/app/src/use-barrel-alias.ts"),
+        'import { secret } from "~/barrel";\nexport const s = secret;\n',
+      );
+      // 4) Unresolvable #missing subpath import must fail open.
+      writeFileSync(
+        join(dir, "packages/app/src/use-unknown-hash.ts"),
+        'import { x } from "#missing/mod";\nexport const y = x;\n',
+      );
+      // 5) Malformed tsconfig.json in ancestor must fail open.
+      writeFileSync(
+        join(dir, "packages/broken/tsconfig.json"),
+        "{ invalid json !!!",
+      );
+      writeFileSync(
+        join(dir, "packages/broken/src/index.ts"),
+        'import { a } from "@config/limits";\nexport const v = a;\n',
+      );
+
+      const mkFile = (path: string): DiffFile => ({
+        path,
+        mode: "100644",
+        patch: `@@ -1,2 +1,2 @@\n-// old\n+// new ${path}`,
+      });
+      const files = [
+        mkFile("packages/app/src/use-config.ts"),
+        mkFile("packages/app/src/use-subpath.ts"),
+        mkFile("packages/app/src/use-barrel-alias.ts"),
+        mkFile("packages/app/src/use-unknown-hash.ts"),
+        mkFile("packages/broken/src/index.ts"),
+      ];
+      const priorPatchIds: Record<string, string> = {};
+      for (const f of files) {
+        priorPatchIds[f.path] = computeFileSkipFingerprint(f)!;
+      }
+
+      const evalResult = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: files,
+        currentBaseSha: SHA_BASE_2,
+        priorPatches: { baseSha: SHA_BASE_1, filePatchIds: priorPatchIds },
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set([
+            "packages/app/src/settings/limits.ts",
+            "packages/app/src/db/client.ts",
+            "packages/app/src/barrel/secret.ts",
+            "unrelated/other.ts",
+          ]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+
+      expect(evalResult.wouldSkipFiles).toEqual([]);
+      expect(
+        evalResult.guardReasons["packages/app/src/use-config.ts"],
+      ).toContain("base_modified_dependency");
+      expect(
+        evalResult.guardReasons["packages/app/src/use-subpath.ts"],
+      ).toContain("base_modified_dependency");
+      expect(
+        evalResult.guardReasons["packages/app/src/use-barrel-alias.ts"],
+      ).toContain("base_modified_dependency");
+      expect(
+        evalResult.guardReasons["packages/app/src/use-unknown-hash.ts"],
+      ).toContain("dependency_parse_failed");
+      expect(evalResult.guardReasons["packages/broken/src/index.ts"]).toContain(
+        "dependency_parse_failed",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats turn-capped (truncatedLegs) reviews as degraded so baseline does not advance and patches are not persisted", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: `Prior\n\n<!-- loupe:summary:code sha=${repo.head1} -->`,
+        filesAtHead2: [{ filename: "src/a.ts", patch: repo.patchAHead2 }],
+        deltaHead1ToHead2: ["src/a.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const truncatedHarness: Harness = {
+        name: "truncated-baseline-test",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          return JSON.stringify({
+            summary: "ok",
+            findings: [],
+            concerns: [],
+            checked: [],
+          });
+        },
+      };
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: truncatedHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+
+      expect(produced.diagnostics.truncatedLegs?.length).toBeGreaterThan(0);
+      expect(isDegraded(produced.diagnostics)).toBe(true);
+      expect(produced.patchState).toBeUndefined();
+
+      let postedSummaryBody = "";
+      const baseOctokit = octokit as unknown as Record<string, unknown>;
+      const publishOctokit = {
+        ...baseOctokit,
+        issues: {
+          ...octokit.issues,
+          createComment: vi.fn(async (params: { body: string }) => {
+            postedSummaryBody = params.body;
+            return { data: { id: 99 } };
+          }),
+          updateComment: vi.fn(async (params: { body: string }) => {
+            postedSummaryBody = params.body;
+            return { data: { id: 99 } };
+          }),
+        },
+        pulls: {
+          ...octokit.pulls,
+          createReview: vi.fn(async () => ({ data: { id: 100 } })),
+        },
+      } as unknown as ReviewRequest["octokit"];
+
+      await postReview(
+        publishOctokit,
+        { owner: "o", repo: "r", pull_number: 1 },
+        produced.review,
+        produced.inline,
+        produced.dropped,
+        makeLogger(),
+        {
+          reviewerName: "code",
+          headSha: produced.headSha,
+          priorSha: produced.priorSha,
+          diagnostics: produced.diagnostics,
+          patchState: produced.patchState,
+          fileCount: produced.fileCount,
+        },
+      );
+
+      expect(postedSummaryBody).toContain(
+        `<!-- loupe:summary:code sha=${repo.head1} degraded=1 attemptedSha=${repo.head2} -->`,
+      );
+      expect(postedSummaryBody).not.toContain(
+        `<!-- loupe:summary:code sha=${repo.head2} -->`,
+      );
+      expect(postedSummaryBody).not.toContain("<!-- loupe:patches:");
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks omitted files in pure headless runs (>180k diff cap) as uncovered and prevents baseline advancement", async () => {
+    const repo = makeGitRepoWithRebase();
+    try {
+      const oversizedPatch = [
+        "@@ -1,1 +1,2 @@",
+        " export const small = 1;",
+        `+export const big = "${"x".repeat(190_000)}";`,
+      ].join("\n");
+      const octokit = makeOctokitForRebase({
+        base1: repo.base2,
+        base2: repo.base2,
+        head1: repo.head1,
+        head2: repo.head2,
+        mergeBaseSha: repo.base2,
+        priorMarkerBody: `Prior\n\n<!-- loupe:summary:code sha=${repo.head1} -->`,
+        filesAtHead2: [
+          { filename: "src/a.ts", patch: repo.patchAHead2 },
+          { filename: "src/huge.ts", patch: oversizedPatch },
+        ],
+        deltaHead1ToHead2: ["src/a.ts", "src/huge.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+      const headlessHarness: Harness = {
+        name: "headless-cap-test",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async () =>
+          JSON.stringify({
+            summary: "ok",
+            findings: [],
+            concerns: [],
+            checked: [],
+          }),
+      };
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: headlessHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: false,
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+
+      expect(produced.diagnostics.uncoveredFiles).toBe(1);
+      expect(isDegraded(produced.diagnostics)).toBe(true);
+      expect(produced.refreshPaths.has("src/a.ts")).toBe(true);
+      expect(produced.refreshPaths.has("src/huge.ts")).toBe(false);
+      expect(produced.patchState).toBeUndefined();
+
+      let postedSummaryBody = "";
+      const baseOctokit = octokit as unknown as Record<string, unknown>;
+      const publishOctokit = {
+        ...baseOctokit,
+        issues: {
+          ...octokit.issues,
+          createComment: vi.fn(async (params: { body: string }) => {
+            postedSummaryBody = params.body;
+            return { data: { id: 99 } };
+          }),
+          updateComment: vi.fn(async (params: { body: string }) => {
+            postedSummaryBody = params.body;
+            return { data: { id: 99 } };
+          }),
+        },
+        pulls: {
+          ...octokit.pulls,
+          createReview: vi.fn(async () => ({ data: { id: 100 } })),
+        },
+      } as unknown as ReviewRequest["octokit"];
+
+      await postReview(
+        publishOctokit,
+        { owner: "o", repo: "r", pull_number: 1 },
+        produced.review,
+        produced.inline,
+        produced.dropped,
+        makeLogger(),
+        {
+          reviewerName: "code",
+          headSha: produced.headSha,
+          priorSha: produced.priorSha,
+          diagnostics: produced.diagnostics,
+          patchState: produced.patchState,
+          fileCount: produced.fileCount,
+        },
+      );
+
+      expect(postedSummaryBody).toContain(
+        `<!-- loupe:summary:code sha=${repo.head1} degraded=1 attemptedSha=${repo.head2} -->`,
+      );
+      expect(postedSummaryBody).not.toContain(
+        `<!-- loupe:summary:code sha=${repo.head2} -->`,
+      );
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not mark isolated multi-batch fallback calls with sharedCacheKey: true under shared-prefix", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-fb-cache-key-"));
+    try {
+      const git = (...args: string[]) =>
+        execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+      git("init", "-b", "main");
+      git("config", "user.email", "test@example.com");
+      git("config", "user.name", "Test");
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/big1.ts"), "export const a = 1;\n");
+      writeFileSync(join(dir, "src/big2.ts"), "export const b = 1;\n");
+      git("add", ".");
+      git("commit", "-m", "base");
+      const baseSha = git("rev-parse", "HEAD");
+      writeFileSync(
+        join(dir, "src/big1.ts"),
+        `export const a = "${"x".repeat(110_000)}";\n`,
+      );
+      writeFileSync(
+        join(dir, "src/big2.ts"),
+        `export const b = "${"y".repeat(110_000)}";\n`,
+      );
+      git("add", ".");
+      git("commit", "-m", "head");
+      const headSha = git("rev-parse", "HEAD");
+
+      const patchBig1 = `@@ -1,1 +1,1 @@\n-export const a = 1;\n+export const a = "${"x".repeat(110_000)}";`;
+      const patchBig2 = `@@ -1,1 +1,1 @@\n-export const b = 1;\n+export const b = "${"y".repeat(110_000)}";`;
+
+      const fallbackCalls: Array<{
+        readonly cacheKey: string | undefined;
+        readonly sharedCacheKey: boolean | undefined;
+      }> = [];
+      let calls = 0;
+      const harness: Harness = {
+        name: "fake-fb-cache",
+        credentialKeys: [],
+        available: () => Promise.resolve(true),
+        review: async (ctx) => {
+          calls += 1;
+          if (calls === 1) {
+            throw new HarnessError("primary timed out", "timeout");
+          }
+          fallbackCalls.push({
+            cacheKey: ctx.cacheKey,
+            sharedCacheKey: ctx.sharedCacheKey,
+          });
+          return JSON.stringify({
+            summary: "ok",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+
+      await produceReview({
+        octokit: makeOctokitForRebase({
+          base1: baseSha,
+          base2: baseSha,
+          head1: baseSha,
+          head2: headSha,
+          mergeBaseSha: baseSha,
+          priorMarkerBody: "",
+          filesAtHead2: [
+            { filename: "src/big1.ts", patch: patchBig1 },
+            { filename: "src/big2.ts", patch: patchBig2 },
+          ],
+          deltaHead1ToHead2: ["src/big1.ts", "src/big2.ts"],
+          mergeBaseDeltaFiles: [],
+        }),
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        sharding: false,
+        promptLayout: "shared-prefix",
+        promptCache: true,
+        verify: false,
+        logger: makeLogger(),
+      });
+
+      expect(fallbackCalls).toHaveLength(2);
+      for (const c of fallbackCalls) {
+        expect(c.cacheKey).toContain("/fb:");
+        expect(c.sharedCacheKey).toBeFalsy();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

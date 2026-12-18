@@ -519,7 +519,7 @@ describe("produceReview sharded execution, coverage & wrap-up diagnostics", () =
     }
   });
 
-  it("records truncatedLegs on wrapUpHit without marking degraded (and omits it when diff was inlined)", async () => {
+  it("records truncatedLegs on wrapUpHit and marks degraded (and omits it when diff was inlined)", async () => {
     const fileList = [
       { filename: "src/big.ts", patch: makePatch("x".repeat(500)) },
     ];
@@ -558,7 +558,7 @@ describe("produceReview sharded execution, coverage & wrap-up diagnostics", () =
       expect(notInlined.diagnostics.truncatedLegs).toEqual([
         "google/gemini-4-neon",
       ]);
-      expect(isDegraded(notInlined.diagnostics)).toBe(false);
+      expect(isDegraded(notInlined.diagnostics)).toBe(true);
       expect(renderDiagnostics(notInlined.diagnostics)).toContain(
         "Turn-capped:",
       );

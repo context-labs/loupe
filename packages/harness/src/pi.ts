@@ -146,6 +146,9 @@ const EMPTY_TEXT_RECOVERY_JSON_PROMPT =
 const LENGTH_RECOVERY_PROMPT =
   "Your previous response was cut off at the output token limit. Without calling any tools, provide a concise, complete final response in the exact format originally requested.";
 
+const LENGTH_RECOVERY_JSON_PROMPT =
+  "Your previous response was cut off at the output token limit. Without calling any tools, provide a concise, complete final response. Respond with ONLY the single required JSON object (no prose or Markdown fences).";
+
 const PROVIDER_ALIASES: Record<string, string> = {
   gemini: "google",
   bedrock: "amazon-bedrock",
@@ -2985,7 +2988,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               messages: [
                 {
                   role: "user",
-                  content: LENGTH_RECOVERY_PROMPT,
+                  content: ctx.expectJson
+                    ? LENGTH_RECOVERY_JSON_PROMPT
+                    : LENGTH_RECOVERY_PROMPT,
                   timestamp: Date.now(),
                 },
               ],
@@ -3006,8 +3011,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 {
                   role: "user",
                   content: inEmptyTextRecoveryWrapUp
-                    ? EMPTY_TEXT_RECOVERY_PROMPT
-                    : WRAP_UP_PROMPT,
+                    ? ctx.expectJson
+                      ? EMPTY_TEXT_RECOVERY_JSON_PROMPT
+                      : EMPTY_TEXT_RECOVERY_PROMPT
+                    : ctx.expectJson
+                      ? WRAP_UP_JSON_PROMPT
+                      : WRAP_UP_PROMPT,
                   timestamp: Date.now(),
                 },
               ],

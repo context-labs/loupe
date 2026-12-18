@@ -12,6 +12,7 @@ import {
   isAnyCombinedSummaryMarker,
   isCombinedSummaryMarkerLine,
   listOpenLoupeFindings,
+  listResolvedLoupeFindings,
   makeBaselineResetMarker,
   makeBlockerUpgradeMarker,
   makeCombinedSummaryMarker,
@@ -30,6 +31,7 @@ import {
   type PullHistory,
 } from "../src/github";
 import { carriedCountsFromCombinedSummary } from "../src/check-run";
+import { produceReview, publishReview } from "../src/index";
 import { parseFindingMarker } from "../src/threads";
 import { harvestPullRequestOutcomes } from "../src/scorecard";
 
@@ -3916,5 +3918,237 @@ describe("commentScope isolation", () => {
     );
     expect(dismissed).toEqual({ dismissedReviewIds: [810] });
     expect(withOrphan.dismissedIds).toEqual([810]);
+  });
+
+  it("isolates listResolvedLoupeFindings and dismissal suppression across commentScope values", async () => {
+    const logger = makeLogger();
+    const findingBody =
+      "**🔴 Null dereference**\n\n`user.id` throws when `user` is null.";
+    const frontendMarker = makeMarker("code", SHA_A, "frontend");
+    const backendMarker = makeMarker("code", SHA_A, "backend");
+    const unscopedMarker = makeMarker("code", SHA_A);
+
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              {
+                id: "T_FE",
+                isResolved: true,
+                isOutdated: false,
+                viewerCanResolve: true,
+                path: "src/app.ts",
+                line: 2,
+                originalLine: 2,
+                resolvedBy: { login: "alice" },
+                comments: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "C_FE",
+                      databaseId: 101,
+                      url: "https://github.com/acme/monorepo/pull/77#discussion_r101",
+                      author: { login: "loupe-bot[bot]" },
+                      authorAssociation: "NONE",
+                      body: `${findingBody}\n\n${frontendMarker}`,
+                      replyTo: null,
+                    },
+                  ],
+                },
+              },
+              {
+                id: "T_UNSCOPED",
+                isResolved: true,
+                isOutdated: false,
+                viewerCanResolve: true,
+                path: "src/other.ts",
+                line: 2,
+                originalLine: 2,
+                resolvedBy: { login: "alice" },
+                comments: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "C_UN",
+                      databaseId: 102,
+                      url: "https://github.com/acme/monorepo/pull/77#discussion_r102",
+                      author: { login: "loupe-bot[bot]" },
+                      authorAssociation: "NONE",
+                      body: `${findingBody}\n\n${unscopedMarker}`,
+                      replyTo: null,
+                    },
+                  ],
+                },
+              },
+              {
+                id: "T_BE",
+                isResolved: true,
+                isOutdated: false,
+                viewerCanResolve: true,
+                path: "src/backend.ts",
+                line: 2,
+                originalLine: 2,
+                resolvedBy: { login: "alice" },
+                comments: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "C_BE",
+                      databaseId: 103,
+                      url: "https://github.com/acme/monorepo/pull/77#discussion_r103",
+                      author: { login: "loupe-bot[bot]" },
+                      authorAssociation: "NONE",
+                      body: `${findingBody}\n\n${backendMarker}`,
+                      replyTo: null,
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    }));
+
+    const createdReviews: unknown[] = [];
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      repos: {
+        getCollaboratorPermissionLevel: vi.fn(async () => ({
+          data: { permission: "write" },
+        })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: {
+            title: "Test PR",
+            body: "",
+            state: "open",
+            merged: false,
+            head: { sha: SHA_B },
+            base: { sha: SHA_A },
+          },
+        })),
+        listFiles: vi.fn(async () => ({
+          data: [
+            {
+              filename: "src/app.ts",
+              status: "modified",
+              patch: "@@ -1,1 +1,2 @@\n const a = 1;\n+const b = user.id;",
+            },
+          ],
+        })),
+        listReviews: vi.fn(async () => ({ data: [] })),
+        listReviewComments: vi.fn(async () => ({ data: [] })),
+        createReview: vi.fn(async (params: unknown) => {
+          createdReviews.push(params);
+          return { data: { id: 500 } };
+        }),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({ data: [] })),
+        createComment: vi.fn(async () => ({ data: { id: 600 } })),
+        updateComment: vi.fn(async () => ({ data: { id: 600 } })),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      graphql,
+    } as unknown as Octokit;
+
+    // Direct listResolvedLoupeFindings scope isolation.
+    const feResolved = await listResolvedLoupeFindings(
+      octokit,
+      REF,
+      undefined,
+      { scope: "frontend", matchScopeExactly: true },
+    );
+    expect(feResolved.map((r) => r.path)).toEqual(["src/app.ts"]);
+
+    const beResolved = await listResolvedLoupeFindings(
+      octokit,
+      REF,
+      undefined,
+      { scope: "backend", matchScopeExactly: true },
+    );
+    expect(beResolved.map((r) => r.path)).toEqual(["src/backend.ts"]);
+
+    const unscopedResolved = await listResolvedLoupeFindings(
+      octokit,
+      REF,
+      undefined,
+      { matchScopeExactly: true },
+    );
+    expect(unscopedResolved.map((r) => r.path)).toEqual(["src/other.ts"]);
+
+    // End-to-end: a dismissal in "frontend" must NOT suppress a blocker on src/app.ts
+    // in "backend" or unscoped reviews.
+    const harness = {
+      name: "fake-scope-dismissal",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () =>
+        JSON.stringify({
+          summary: "Found blocker",
+          findings: [
+            {
+              path: "src/app.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Null dereference",
+              body: "`user.id` throws when `user` is null.",
+            },
+          ],
+          concerns: [],
+        }),
+    };
+
+    const backendProduced = await produceReview({
+      octokit,
+      ref: REF,
+      harness,
+      workdir: "/tmp",
+      harnessEnv: {},
+      conventionPaths: [],
+      reviewerName: "code",
+      commentScope: "backend",
+      agentic: false,
+      verify: false,
+      logger,
+    });
+    expect(backendProduced.inline).toHaveLength(1);
+    expect(backendProduced.diagnostics.dismissedDropped).toBe(0);
+
+    await publishReview(octokit, REF, backendProduced, logger);
+    const postedReview = createdReviews[0] as
+      | { readonly event?: string; readonly comments?: readonly unknown[] }
+      | undefined;
+    expect(postedReview?.comments).toHaveLength(1);
+    expect(postedReview?.event).toBe("REQUEST_CHANGES");
+
+    const frontendProduced = await produceReview({
+      octokit,
+      ref: REF,
+      harness,
+      workdir: "/tmp",
+      harnessEnv: {},
+      conventionPaths: [],
+      reviewerName: "code",
+      commentScope: "frontend",
+      agentic: false,
+      verify: false,
+      logger,
+    });
+    expect(frontendProduced.inline).toHaveLength(0);
+    expect(frontendProduced.diagnostics.dismissedDropped).toBe(1);
   });
 });

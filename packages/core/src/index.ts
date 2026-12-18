@@ -1396,8 +1396,7 @@ export type CommonReviewRequest = {
   readonly sharding?: ShardingConfig;
   /**
    * Incremental review controls (rebase-immune `git patch-id --stable` skip
-   * mode: `"off" | "shadow" | "on"`). Defaults to `"shadow"`, overridable via
-   * `LOUPE_PATCH_ID_SKIP`.
+   * mode: `"off" | "shadow" | "on"`). Defaults to `"shadow"`.
    */
   readonly incremental?: IncrementalConfig;
   /** Custom reviewer guidance replacing the default; contract is still appended. */
@@ -2043,15 +2042,32 @@ function filterDismissedItems<T extends Finding | Note>(
   return { kept, dropped, droppedCount: dropped.length };
 }
 
+function filterResolvedByCommentScope(
+  resolved: readonly OpenLoupeFinding[],
+  commentScope: string | undefined,
+): readonly OpenLoupeFinding[] {
+  const expectedScope = normalizeCommentScope(commentScope);
+  return resolved.filter(
+    (item) => normalizeCommentScope(item.scope) === expectedScope,
+  );
+}
+
 async function resolveDismissedThreads(
   octokit: Octokit,
   ref: PullRef,
   logger: Logger,
+  commentScope?: string,
   prefetchedResolved?: readonly OpenLoupeFinding[],
 ): Promise<readonly OpenLoupeFinding[] | undefined> {
-  if (prefetchedResolved !== undefined) return prefetchedResolved;
+  if (prefetchedResolved !== undefined) {
+    return filterResolvedByCommentScope(prefetchedResolved, commentScope);
+  }
   try {
-    return await listResolvedLoupeFindings(octokit, ref);
+    const normalizedScope = normalizeCommentScope(commentScope);
+    return await listResolvedLoupeFindings(octokit, ref, undefined, {
+      ...(normalizedScope ? { scope: normalizedScope } : {}),
+      matchScopeExactly: true,
+    });
   } catch (err) {
     logger.warn("Could not load resolved findings; skipping dismissal filter", {
       error: err instanceof Error ? err.message : String(err),
@@ -2091,13 +2107,20 @@ async function publishReviewDetailed(
     rawInline.length > 0 ||
     produced.dropped.length > 0 ||
     produced.uncertain.length > 0;
-  const resolved =
+  const rawResolved =
     opts?.prefetchedResolved !== undefined
       ? opts.prefetchedResolved
       : needsLookup
-        ? ((await resolveDismissedThreads(octokit, ref, logger)) ??
-          produced.resolvedThreads)
+        ? ((await resolveDismissedThreads(
+            octokit,
+            ref,
+            logger,
+            produced.commentScope,
+          )) ?? produced.resolvedThreads)
         : produced.resolvedThreads;
+  const resolved = rawResolved
+    ? filterResolvedByCommentScope(rawResolved, produced.commentScope)
+    : undefined;
   const fileCache = new Map<string, string | undefined>();
   const dismissalCtx = {
     ...(effectiveWorkdir ? { workdir: effectiveWorkdir } : {}),
@@ -2794,17 +2817,27 @@ export async function produceReview(
     incremental = "unknown";
   }
 
-  let prefetchedResolved = req.prefetchedResolved;
+  let prefetchedResolved = req.prefetchedResolved
+    ? filterResolvedByCommentScope(req.prefetchedResolved, req.commentScope)
+    : undefined;
   if (
     prefetchedResolved === undefined &&
     typeof octokit.graphql === "function"
   ) {
     try {
       const ref = req.ref;
+      const normalizedScope = normalizeCommentScope(req.commentScope);
+      const resolvedCacheKey = normalizedScope
+        ? `${ref.owner}/${ref.repo}#${ref.pull_number}#${normalizedScope}`
+        : `${ref.owner}/${ref.repo}#${ref.pull_number}`;
       prefetchedResolved = await getOrCachePromise(
         req.runCache?.resolvedThreads,
-        `${ref.owner}/${ref.repo}#${ref.pull_number}`,
-        () => listResolvedLoupeFindings(octokit, ref),
+        resolvedCacheKey,
+        () =>
+          listResolvedLoupeFindings(octokit, ref, undefined, {
+            ...(normalizedScope ? { scope: normalizedScope } : {}),
+            matchScopeExactly: true,
+          }),
       );
     } catch (err) {
       logger.warn(
@@ -3093,11 +3126,14 @@ async function produceReviewCore(input: {
     priorPatches,
     repoKey,
     cacheKeyPrefix,
-    prefetchedResolved,
+    prefetchedResolved: rawPrefetchedResolved,
     gitToken,
     pullNumber,
     immutableSnapshot,
   } = input;
+  const prefetchedResolved = rawPrefetchedResolved
+    ? filterResolvedByCommentScope(rawPrefetchedResolved, input.commentScope)
+    : undefined;
   const promptLayout: PromptLayout = req.promptLayout ?? DEFAULT_PROMPT_LAYOUT;
   const isSharedPrefix = promptLayout === "shared-prefix";
   const prewarmEnabled =
@@ -4762,11 +4798,11 @@ async function produceReviewCore(input: {
               systemPrompt: fallbackSystemPrompt,
               userPrompt: batchParts.prompt,
               sharedUserPrefixLength: batchParts.sharedPrefixLength,
-              sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
+              sharedCacheKey: false,
               agentic: false,
               maxTurns: leg.maxTurns,
               reasoning: fallbackReasoning,
-              cacheKey: resolveLegCacheKey(
+              cacheKey: resolveIsolatedLegCacheKey(
                 leg,
                 tag,
                 `${runOpts?.cacheKeySuffix ?? ""}/fb:${idx + 1}`,
@@ -4902,7 +4938,7 @@ async function produceReviewCore(input: {
             systemPrompt: fallbackSystemPrompt,
             userPrompt: fallbackUserPrompt,
             sharedUserPrefixLength: fallbackSharedPrefixLength,
-            sharedCacheKey: isSharedPrefix && legCacheKey !== undefined,
+            sharedCacheKey: primarySharedCacheKey,
             agentic: false,
             maxTurns: leg.maxTurns,
             reasoning: fallbackReasoning,
@@ -5012,18 +5048,22 @@ async function produceReviewCore(input: {
           diffInlined: unshardedDiffInlined,
         });
         const usedHeadless = !agentic || !diffPath || res.ranFallback;
+        const truncated = res.wrapUpHit && !res.diffInlined;
+        const shownPaths = usedHeadless
+          ? (res.fallbackPatchCoveredPaths ??
+            diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS))
+          : new Set(activeFocus);
         return {
           inline: res.inline,
           review: res.review,
           dropped: res.dropped,
           resolvedModel: res.resolvedModel,
           ranFallback: res.ranFallback,
-          truncated: res.wrapUpHit && !res.diffInlined,
-          coveredPaths: res.fallbackCoveredPaths ?? new Set(activeFocus),
-          patchCoveredPaths: usedHeadless
-            ? (res.fallbackPatchCoveredPaths ??
-              diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS))
-            : new Set(activeFocus),
+          truncated,
+          coveredPaths: usedHeadless
+            ? (res.fallbackCoveredPaths ?? shownPaths)
+            : shownPaths,
+          patchCoveredPaths: truncated ? new Set<string>() : shownPaths,
         };
       }
       const limiter = getShardLimiter(leg);
@@ -5106,9 +5146,8 @@ async function produceReviewCore(input: {
       const coveredPaths = new Set<string>();
       const patchCoveredPaths = new Set<string>();
       for (const s of surviving) {
-        const shardCovered = s.res.fallbackCoveredPaths ?? s.plan.shard.paths;
-        for (const p of shardCovered) coveredPaths.add(p);
         const shardUsedHeadless = !agentic || !diffPath || s.res.ranFallback;
+        const shardTruncated = s.res.wrapUpHit && !s.res.diffInlined;
         const shownPaths = shardUsedHeadless
           ? (s.res.fallbackPatchCoveredPaths ??
             diffFilesIncludedInBudget(
@@ -5116,7 +5155,13 @@ async function produceReviewCore(input: {
               HEADLESS_DIFF_MAX_CHARS,
             ))
           : s.plan.shard.paths;
-        for (const p of shownPaths) patchCoveredPaths.add(p);
+        const shardCovered = shardUsedHeadless
+          ? (s.res.fallbackCoveredPaths ?? shownPaths)
+          : s.plan.shard.paths;
+        for (const p of shardCovered) coveredPaths.add(p);
+        if (!shardTruncated) {
+          for (const p of shownPaths) patchCoveredPaths.add(p);
+        }
       }
       const dedupedInline = dedupeSingleVoterFindings(
         surviving.flatMap((s) => s.res.inline),

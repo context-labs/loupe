@@ -1849,6 +1849,8 @@ export type OpenLoupeFinding = {
   readonly severity?: Severity;
   readonly body: string;
   readonly sha: string;
+  /** Optional `commentScope` parsed from the Loupe comment marker, if scoped. */
+  readonly scope?: string;
   readonly url?: string;
   /** Stable code-context fingerprint parsed from `<!-- loupe:fp:... -->`, if present. */
   readonly fingerprint?: string;
@@ -2591,6 +2593,7 @@ async function listLoupeFindingsByResolution(
         ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
         body,
         sha: marker.sha,
+        ...(marker.scope ? { scope: marker.scope } : {}),
         ...(root.url ? { url: root.url } : {}),
         ...(fingerprint ? { fingerprint } : {}),
         ...(replies.length > 0 ? { replies } : {}),
@@ -2646,9 +2649,11 @@ export async function listResolvedLoupeFindings(
   octokit: Octokit,
   ref: PullRef,
   reviewers?: ReadonlySet<string>,
+  opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
 ): Promise<OpenLoupeFinding[]> {
-  return (await listLoupeFindingsByResolution(octokit, ref, true, reviewers))
-    .findings;
+  return (
+    await listLoupeFindingsByResolution(octokit, ref, true, reviewers, opts)
+  ).findings;
 }
 
 const RESOLVE_THREAD_MUTATION = `
@@ -4454,6 +4459,7 @@ export function isDegraded(d: ReviewDiagnostics): boolean {
     d.salvagedFindings > 0 ||
     d.degradedLegs.length > 0 ||
     (d.fallbackLegs?.length ?? 0) > 0 ||
+    (d.truncatedLegs?.length ?? 0) > 0 ||
     (d.uncoveredFiles ?? 0) > 0
   );
 }

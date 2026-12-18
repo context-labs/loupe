@@ -417,6 +417,10 @@ export function formatResult(result: ReviewResult): string {
             ? `, fallbackLegs=${d.fallbackLegs.join("|")}`
             : ""
         }${
+          d.truncatedLegs && d.truncatedLegs.length > 0
+            ? `, truncatedLegs=${d.truncatedLegs.join("|")}`
+            : ""
+        }${
           d.uncoveredFiles && d.uncoveredFiles > 0
             ? `, uncoveredFiles=${d.uncoveredFiles}`
             : ""
