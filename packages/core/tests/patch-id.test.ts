@@ -3132,6 +3132,120 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(
         rsBadGroupEval.guardReasons["crates/api/src/bad_root_group.rs"],
       ).toContain("dependency_parse_failed");
+
+      // 9) `pnpm-workspace.yaml` updates trigger `base_modified_manifest`.
+      const pnpmWorkspaceEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [normFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/normalize.ts": computeFileSkipFingerprint(normFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["pnpm-workspace.yaml"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(pnpmWorkspaceEval.wouldSkipFiles).toEqual([]);
+      expect(pnpmWorkspaceEval.guardReasons["src/normalize.ts"]).toContain(
+        "base_modified_manifest",
+      );
+
+      // 10) Rust `#[path = "impls/limits.rs"] mod policy;` fails open instead of guessing `policy.rs`.
+      writeRepoFile(
+        dir,
+        "crates/api/src/path_attr.rs",
+        '#[path = "impls/limits.rs"]\nmod policy;\npub fn run() { policy::check(); }\n',
+      );
+      const rsPathAttrFile: DiffFile = {
+        path: "crates/api/src/path_attr.rs",
+        patch:
+          '@@ -1,3 +1,3 @@\n #[path = "impls/limits.rs"]\n mod policy;\n-pub fn run() {}\n+pub fn run() { policy::check(); }',
+      };
+      const rsPathAttrEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsPathAttrFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/path_attr.rs":
+              computeFileSkipFingerprint(rsPathAttrFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/impls/limits.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsPathAttrEval.wouldSkipFiles).toEqual([]);
+      expect(
+        rsPathAttrEval.guardReasons["crates/api/src/path_attr.rs"],
+      ).toContain("dependency_parse_failed");
+
+      // 11) Same-base force push: unchanged consumer `src/consumer.ts` must NOT skip when
+      //     its dependency `src/helper.ts` changed in `headDelta` (or when `headDelta` fails).
+      writeRepoFile(
+        dir,
+        "src/consumer.ts",
+        'import { helper } from "./helper";\nexport const run = () => helper();\n',
+      );
+      writeRepoFile(
+        dir,
+        "src/helper.ts",
+        "export function helper() { return 2; }\n",
+      );
+      const consumerFile: DiffFile = {
+        path: "src/consumer.ts",
+        patch:
+          '@@ -1,2 +1,2 @@\n import { helper } from "./helper";\n-export const run = () => 1;\n+export const run = () => helper();',
+      };
+      const sameBaseDepChanged = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [consumerFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/consumer.ts": computeFileSkipFingerprint(consumerFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_1,
+        mergeBaseDelta: { status: "same_base" },
+        headDelta: { status: "ok", files: new Set(["src/helper.ts"]) },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(sameBaseDepChanged.wouldSkipFiles).toEqual([]);
+      expect(sameBaseDepChanged.guardReasons["src/consumer.ts"]).toContain(
+        "base_modified_dependency",
+      );
+
+      const sameBaseHeadDeltaFailed = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [consumerFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "src/consumer.ts": computeFileSkipFingerprint(consumerFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_1,
+        mergeBaseDelta: { status: "same_base" },
+        headDelta: { status: "failed" },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(sameBaseHeadDeltaFailed.wouldSkipFiles).toEqual([]);
+      expect(sameBaseHeadDeltaFailed.guardReasons["src/consumer.ts"]).toContain(
+        "head_delta_failed",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3263,6 +3377,137 @@ describe("produceReview patch-id incremental skip integration", () => {
       expect(produced.diagnostics.patchIdSkipped).toBe(1);
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps unchanged consumer in review on a same-base force push when an imported helper changed", async () => {
+    const dir = makeTempDir("loupe-samebase-forcepush-");
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    try {
+      git(["init", "-b", "main"]);
+      writeRepoFile(
+        dir,
+        "src/helper.ts",
+        "export function helper(n: number) { return n + 1; }\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/a.ts",
+        'import { helper } from "./helper";\nexport const alpha = (n: number) => helper(n);\n',
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "base"]);
+      const baseSha = git(["rev-parse", "HEAD"]);
+
+      // Push 1: edits src/a.ts.
+      git(["checkout", "-b", "feat"]);
+      writeRepoFile(
+        dir,
+        "src/a.ts",
+        'import { helper } from "./helper";\nexport const alpha = (n: number) => helper(n * 2);\n',
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "push 1"]);
+      const head1 = git(["rev-parse", "HEAD"]);
+      const rawA1 = git([
+        "diff",
+        "-U3",
+        `${baseSha}..${head1}`,
+        "--",
+        "src/a.ts",
+      ]);
+      const patchA1 = rawA1.slice(rawA1.indexOf("@@ "));
+
+      // Same-base force push 2: rewrites branch on identical baseSha, keeping
+      // src/a.ts's patch identical while changing imported src/helper.ts.
+      git(["checkout", "--orphan", "feat2"]);
+      git(["reset", "--hard", baseSha]);
+      writeRepoFile(
+        dir,
+        "src/a.ts",
+        'import { helper } from "./helper";\nexport const alpha = (n: number) => helper(n * 2);\n',
+      );
+      writeRepoFile(
+        dir,
+        "src/helper.ts",
+        "export function helper(n: number) { return n + 100; }\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "force push 2"]);
+      const head2 = git(["rev-parse", "HEAD"]);
+      const rawA2 = git([
+        "diff",
+        "-U3",
+        `${baseSha}..${head2}`,
+        "--",
+        "src/a.ts",
+      ]);
+      const patchA2 = rawA2.slice(rawA2.indexOf("@@ "));
+      const rawH2 = git([
+        "diff",
+        "-U3",
+        `${baseSha}..${head2}`,
+        "--",
+        "src/helper.ts",
+      ]);
+      const patchH2 = rawH2.slice(rawH2.indexOf("@@ "));
+
+      const priorIdA = computeFileSkipFingerprint({
+        path: "src/a.ts",
+        patch: patchA1,
+        mode: "100644",
+      })!;
+      const priorMarker = encodePatchesMarker("code", {
+        baseSha,
+        filePatchIds: { "src/a.ts": priorIdA },
+      })!;
+      const octokit = makeOctokitForRebase({
+        base1: baseSha,
+        base2: baseSha,
+        head1,
+        head2,
+        mergeBaseSha: baseSha,
+        priorMarkerBody: `Prior\n\n${priorMarker}\n<!-- loupe:summary:code sha=${head1} -->`,
+        filesAtHead2: [
+          { filename: "src/a.ts", patch: patchA2 },
+          { filename: "src/helper.ts", patch: patchH2 },
+        ],
+        deltaHead1ToHead2: ["src/a.ts", "src/helper.ts"],
+        mergeBaseDeltaFiles: [],
+      });
+
+      const rec = makeRecordingHarness();
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 1 },
+        harness: rec.harness,
+        workdir: dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        verify: false,
+        incremental: { patchIdSkip: "on" },
+        logger: makeLogger(),
+      });
+      // src/a.ts MUST NOT be skipped because its dependency src/helper.ts changed
+      // between head1 and head2 despite baseSha being unchanged.
+      expect(produced.diagnostics.patchIdSkipped).toBeUndefined();
+      expect(produced.fileCount).toBe(2);
+      expect(produced.refreshPaths.has("src/a.ts")).toBe(true);
+      expect(produced.refreshPaths.has("src/helper.ts")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

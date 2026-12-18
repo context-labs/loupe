@@ -30,6 +30,8 @@ export type PatchIdGuardReason =
   | "missing_base_sha"
   | "merge_base_delta_failed"
   | "merge_base_delta_truncated"
+  | "head_delta_failed"
+  | "head_delta_truncated"
   | "no_checkout_for_dependency_check"
   | "dependency_parse_failed"
   | "base_modified_file"
@@ -100,7 +102,7 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MANIFEST_BASENAME_RE =
-  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb?|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
+  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
 const NON_SOURCE_CALLER_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
 
@@ -1028,6 +1030,11 @@ export function extractFileDependencies(
     if (strippedSource === null) {
       return { ok: false, resolvedPaths, nonRelativeSpecifiers };
     }
+    // Fail open when `#[path = "..."]` / `#![path = "..."]` overrides module file
+    // lookup (its target string was stripped, so guessing `<mod>.rs` would miss edits).
+    if (/#\s*!?\s*\[\s*path\s*=/.test(strippedSource)) {
+      return { ok: false, resolvedPaths, nonRelativeSpecifiers };
+    }
     for (const match of strippedSource.matchAll(
       /\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
     )) {
@@ -1417,6 +1424,13 @@ export type EvaluatePatchIdSkipInput = {
   readonly priorPatches: PersistedPatchState | undefined;
   readonly currentBaseSha: string | undefined;
   readonly mergeBaseDelta: MergeBaseDeltaResult;
+  /**
+   * Optional exact two-dot tree delta between the prior reviewed HEAD and
+   * current HEAD. When provided, its changed files are merged into the
+   * semantic-conflict checks even on same-base force pushes, and failures or
+   * truncation fail open.
+   */
+  readonly headDelta?: MergeBaseDeltaResult;
   readonly openThreadPaths: OpenThreadsLookupResult;
   readonly workdir?: string;
   readonly changedExports?: readonly ChangedExport[];
@@ -1443,13 +1457,28 @@ export function evaluatePatchIdSkip(
   const keptFiles: string[] = [];
   const guardReasons: Record<string, PatchIdGuardReason[]> = {};
 
+  const mergeBaseDeltaUnavailable =
+    baseMoved &&
+    (input.mergeBaseDelta.status === "failed" ||
+      input.mergeBaseDelta.status === "truncated");
+  const headDeltaUnavailable =
+    input.headDelta?.status === "failed" ||
+    input.headDelta?.status === "truncated";
+  const combinedDeltaFiles = new Set<string>();
+  if (!mergeBaseDeltaUnavailable && !headDeltaUnavailable) {
+    if (baseMoved && input.mergeBaseDelta.status === "ok") {
+      for (const p of input.mergeBaseDelta.files) combinedDeltaFiles.add(p);
+    }
+    if (input.headDelta?.status === "ok") {
+      for (const p of input.headDelta.files) combinedDeltaFiles.add(p);
+    }
+  }
+
   const depCache = new Map<string, ExtractedDependencies>();
   const fileContentCache = new Map<string, WorkdirReadResult>();
   const effectiveChangedExports =
     input.changedExports ??
-    (baseMoved &&
-    input.mergeBaseDelta.status === "ok" &&
-    input.mergeBaseDelta.files.size > 0
+    (combinedDeltaFiles.size > 0
       ? changedExports(input.candidateFiles, undefined, {
           workdir: input.workdir,
         })
@@ -1483,29 +1512,37 @@ export function evaluatePatchIdSkip(
       // Patch ID matches: enforce all fail-open semantic-conflict guards.
       if (!oldBaseSha || !currentBaseSha) {
         reasons.push("missing_base_sha");
-      } else if (baseMoved) {
-        if (input.mergeBaseDelta.status === "failed") {
-          reasons.push("merge_base_delta_failed");
-        } else if (input.mergeBaseDelta.status === "truncated") {
-          reasons.push("merge_base_delta_truncated");
-        } else if (
-          input.mergeBaseDelta.status === "ok" &&
-          input.mergeBaseDelta.files.size > 0
+      } else {
+        if (baseMoved) {
+          if (input.mergeBaseDelta.status === "failed") {
+            reasons.push("merge_base_delta_failed");
+          } else if (input.mergeBaseDelta.status === "truncated") {
+            reasons.push("merge_base_delta_truncated");
+          }
+        }
+        if (input.headDelta?.status === "failed") {
+          reasons.push("head_delta_failed");
+        } else if (input.headDelta?.status === "truncated") {
+          reasons.push("head_delta_truncated");
+        }
+        if (
+          !mergeBaseDeltaUnavailable &&
+          !headDeltaUnavailable &&
+          combinedDeltaFiles.size > 0
         ) {
-          const deltaFiles = input.mergeBaseDelta.files;
           if (
-            deltaFiles.has(file.path) ||
-            (file.previousPath && deltaFiles.has(file.previousPath))
+            combinedDeltaFiles.has(file.path) ||
+            (file.previousPath && combinedDeltaFiles.has(file.previousPath))
           ) {
             reasons.push("base_modified_file");
           }
-          if (manifestAffectsFile(file.path, deltaFiles)) {
+          if (manifestAffectsFile(file.path, combinedDeltaFiles)) {
             reasons.push("base_modified_manifest");
           }
           if (
             callSitesIntersectDelta(
               file.path,
-              deltaFiles,
+              combinedDeltaFiles,
               effectiveChangedExports,
               input.callSites,
               input.workdir,
@@ -1521,7 +1558,9 @@ export function evaluatePatchIdSkip(
             const deps = getDeps(file.path);
             if (!deps.ok) {
               reasons.push("dependency_parse_failed");
-            } else if (depsIntersectPaths(deps, deltaFiles, file.path)) {
+            } else if (
+              depsIntersectPaths(deps, combinedDeltaFiles, file.path)
+            ) {
               reasons.push("base_modified_dependency");
             }
           }
@@ -1620,6 +1659,7 @@ export function buildNextPersistedPatchState(input: {
   readonly omittedPaths?: ReadonlySet<string>;
   readonly priorPatches?: PersistedPatchState;
   readonly mergeBaseDelta?: MergeBaseDeltaResult;
+  readonly headDelta?: MergeBaseDeltaResult;
   readonly workdir?: string;
   readonly changedExports?: readonly ChangedExport[];
   readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
@@ -1666,6 +1706,7 @@ export function buildNextPersistedPatchState(input: {
       priorPatches: input.priorPatches,
       currentBaseSha: input.currentBaseSha,
       mergeBaseDelta,
+      headDelta: input.headDelta,
       // Open threads do not invalidate the stored patch-id of a file that
       // wasn't modified in this push; open threads are re-checked live on any
       // future skip attempt.

@@ -3600,6 +3600,7 @@ async function produceReviewCore(input: {
     const candidateFilesWithModes =
       patchIdSkipMode !== "off" ? files.map(withFileMode) : files;
     let mergeBaseDelta: MergeBaseDeltaResult | undefined;
+    let headDelta: MergeBaseDeltaResult | undefined;
     let patchIdSkippedCount = 0;
     let patchIdShadowWouldSkip = 0;
     let pendingShadowEvaluation: PatchIdSkipEvaluation | undefined;
@@ -3647,6 +3648,13 @@ async function produceReviewCore(input: {
               ? input.fetchMergeBaseDelta(oldBaseSha, currentBaseSha)
               : Promise.resolve(undefined);
 
+      const headDeltaPromise: Promise<MergeBaseDeltaResult | undefined> =
+        !hasAnyScopedPatchMatch
+          ? Promise.resolve(undefined)
+          : !priorSha || !input.fetchMergeBaseDelta
+            ? Promise.resolve<MergeBaseDeltaResult>({ status: "failed" })
+            : input.fetchMergeBaseDelta(priorSha, pull.headSha);
+
       const openThreadsPromise: Promise<OpenThreadsLookupResult> =
         hasAnyCandidatePatchMatch && input.fetchOpenThreadPaths
           ? input.fetchOpenThreadPaths()
@@ -3655,11 +3663,14 @@ async function produceReviewCore(input: {
               paths: new Set(),
             });
 
-      const [resolvedMergeBaseDelta, openThreadPaths] = await Promise.all([
-        mergeBasePromise,
-        openThreadsPromise,
-      ]);
+      const [resolvedMergeBaseDelta, resolvedHeadDelta, openThreadPaths] =
+        await Promise.all([
+          mergeBasePromise,
+          headDeltaPromise,
+          openThreadsPromise,
+        ]);
       mergeBaseDelta = resolvedMergeBaseDelta;
+      headDelta = resolvedHeadDelta;
 
       const effectiveMergeBaseDelta: MergeBaseDeltaResult =
         mergeBaseDelta ??
@@ -3672,6 +3683,7 @@ async function produceReviewCore(input: {
         priorPatches,
         currentBaseSha: currentMergeBaseSha,
         mergeBaseDelta: effectiveMergeBaseDelta,
+        headDelta: resolvedHeadDelta,
         openThreadPaths,
         workdir: hasCheckout ? req.workdir : undefined,
         changedExports: guardChangedExports,
@@ -6809,6 +6821,7 @@ async function produceReviewCore(input: {
             ),
             priorPatches,
             mergeBaseDelta,
+            headDelta,
             workdir: hasCheckout ? req.workdir : undefined,
             changedExports: guardChangedExports,
             callSites: repoCallSites,
