@@ -132,10 +132,16 @@ const MIN_RETRY_ATTEMPT_WINDOW_MS = 5_000;
 const DEFAULT_CUSTOM_MAX_TOKENS = 32_768;
 
 const WRAP_UP_PROMPT =
-  "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered.";
+  "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered, in the exact format originally requested.";
+
+const WRAP_UP_JSON_PROMPT =
+  "You have reached the inspection turn limit. Do not call any more tools. Synthesize your final answer now using only the information you have already gathered. Respond with ONLY the single required JSON object (no prose or Markdown fences).";
 
 const EMPTY_TEXT_RECOVERY_PROMPT =
-  "Your previous response contained no final output text. Do not call any more tools. Synthesize and return your complete final answer now.";
+  "Your previous response contained no final output text. Do not call any more tools. Synthesize and return your complete final answer now, in the exact format originally requested.";
+
+const EMPTY_TEXT_RECOVERY_JSON_PROMPT =
+  "Your previous response contained no final output text. Do not call any more tools. Synthesize and return your complete final answer now. Respond with ONLY the single required JSON object (no prose or Markdown fences).";
 
 const LENGTH_RECOVERY_PROMPT =
   "Your previous response was cut off at the output token limit. Without calling any tools, provide a concise, complete final response in the exact format originally requested.";
@@ -1436,6 +1442,30 @@ export function computeRetryDelayMs(
     : backoffMs;
 }
 
+function normalizeQuotaBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+/**
+ * Quota isolation key for a resolved model candidate. Custom providers share a
+ * quota bucket when they use the same `(baseUrl, apiKeyEnv)` pair; built-in
+ * providers share a bucket within the same normalized provider identity.
+ */
+export function quotaScopeKey(resolved: ResolvedPiModel): string {
+  if (resolved.customProvider) {
+    return `custom:${normalizeQuotaBaseUrl(resolved.customProvider.baseUrl)}::${resolved.customProvider.apiKeyEnv}`;
+  }
+  return `builtin:${normalizeProviderId(resolved.model.provider)}`;
+}
+
 function isFallbackEligibleError(message: AssistantMessage): boolean {
   if (message.stopReason !== "error") return false;
   if (isRetryableTurnError(message)) return true;
@@ -2053,6 +2083,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const primary = primaryCandidate.resolved;
       const candidates: PiCandidate[] = [primaryCandidate];
       const disabledCacheKeyCandidates = new Set<number>();
+      const exhaustedQuotaScopes = new Set<string>();
       const seenCandidateKeys = new Set<string>([
         `${primary.model.provider}/${primary.model.id}`,
       ]);
@@ -2326,14 +2357,45 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             failedMessage: AssistantMessage | undefined,
             errorText: string | undefined,
           ): boolean => {
-            if (activeCandidateIndex + 1 >= candidates.length) {
+            const isQuotaError =
+              errorText !== undefined &&
+              classifyHarnessError(errorText) === "quota";
+            if (isQuotaError) {
+              exhaustedQuotaScopes.add(quotaScopeKey(getActiveResolved()));
+            }
+            const skippedForQuota: string[] = [];
+            let nextCandidateIndex: number | undefined;
+            for (let i = activeCandidateIndex + 1; i < candidates.length; i++) {
+              const candidate = candidates[i];
+              if (!candidate) continue;
+              if (exhaustedQuotaScopes.has(quotaScopeKey(candidate.resolved))) {
+                skippedForQuota.push(
+                  candidate.spec ??
+                    `${candidate.resolved.model.provider}/${candidate.resolved.model.id}`,
+                );
+                continue;
+              }
+              nextCandidateIndex = i;
+              break;
+            }
+            if (nextCandidateIndex === undefined) {
+              if (skippedForQuota.length > 0) {
+                log.warn(
+                  "skipping fallback models on quota-exhausted provider/endpoint",
+                  {
+                    from: getActiveTraceModel(),
+                    skipped: skippedForQuota,
+                    error: scrub(errorText),
+                  },
+                );
+              }
               return false;
             }
             if (failedMessage) {
               recordFailedAttemptUsage(failedMessage);
             }
             const previousModel = getActiveTraceModel();
-            activeCandidateIndex += 1;
+            activeCandidateIndex = nextCandidateIndex;
             turnRetriesForModel = 0;
             usedThinkingStepDownForCandidate = false;
             turnThinkingOverride = undefined;
@@ -2372,6 +2434,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             log.warn("switching pi harness to fallback model", {
               from: previousModel,
               to: getActiveTraceModel(),
+              ...(skippedForQuota.length > 0 ? { skippedForQuota } : {}),
               error: scrub(errorText),
             });
             resetIdleTimer();
@@ -2965,7 +3028,9 @@ export function piHarness(options?: PiHarnessOptions): Harness {
               messages: [
                 {
                   role: "user",
-                  content: EMPTY_TEXT_RECOVERY_PROMPT,
+                  content: ctx.expectJson
+                    ? EMPTY_TEXT_RECOVERY_JSON_PROMPT
+                    : EMPTY_TEXT_RECOVERY_PROMPT,
                   timestamp: Date.now(),
                 },
               ],
@@ -2989,8 +3054,12 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 {
                   role: "user",
                   content: inEmptyTextRecoveryWrapUp
-                    ? EMPTY_TEXT_RECOVERY_PROMPT
-                    : WRAP_UP_PROMPT,
+                    ? ctx.expectJson
+                      ? EMPTY_TEXT_RECOVERY_JSON_PROMPT
+                      : EMPTY_TEXT_RECOVERY_PROMPT
+                    : ctx.expectJson
+                      ? WRAP_UP_JSON_PROMPT
+                      : WRAP_UP_PROMPT,
                   timestamp: Date.now(),
                 },
               ],

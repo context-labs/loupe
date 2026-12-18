@@ -8,8 +8,10 @@ import {
   buildCheckRunOutput,
   CHECK_RUN_EXTERNAL_ID,
   checkRunConclusion,
+  checkRunExternalId,
   collectCheckRunAnnotations,
   createInProgressCheckRun,
+  formatCheckRunName,
   MAX_CHECK_RUN_ANNOTATIONS,
   publishReviewCheckRun,
   type CheckRunAggregate,
@@ -1270,5 +1272,96 @@ describe("degraded coverage and in_progress check-run lifecycle", () => {
       expect(update, tc.label).toHaveBeenCalledTimes(1);
       expect(create, tc.label).not.toHaveBeenCalled();
     }
+  });
+
+  it("isolates check-run name and external_id by commentScope while keeping unscoped defaults unchanged", async () => {
+    expect(checkRunExternalId()).toBe(CHECK_RUN_EXTERNAL_ID);
+    expect(checkRunExternalId("   ")).toBe(CHECK_RUN_EXTERNAL_ID);
+    expect(checkRunExternalId("frontend")).toBe(
+      `${CHECK_RUN_EXTERNAL_ID}:frontend`,
+    );
+
+    // Scoped runs use `[<scope>]` so a full run with `commentScope: "code"`
+    // never collides with an unscoped reviewer-filtered run (`Loupe Review (code)`).
+    expect(formatCheckRunName()).toBe("Loupe Review");
+    expect(formatCheckRunName({ reviewerFilter: "code" })).toBe(
+      "Loupe Review (code)",
+    );
+    expect(formatCheckRunName({ scope: "code" })).toBe("Loupe Review [code]");
+    expect(formatCheckRunName({ scope: "code", reviewerFilter: "code" })).toBe(
+      "Loupe Review [code] (code)",
+    );
+
+    const logger = makeLogger();
+    const create = vi.fn(async () => ({ data: { id: 201 } }));
+    const started = await createInProgressCheckRun(asOctokit({ create }), ref, {
+      headSha: HEAD,
+      scope: "frontend",
+      logger: logger as unknown as Logger,
+    });
+    expect(started).toEqual({
+      created: true,
+      checkRunId: 201,
+      headSha: HEAD,
+    });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Loupe Review [frontend]",
+        external_id: `${CHECK_RUN_EXTERNAL_ID}:frontend`,
+      }),
+    );
+
+    // listForRef returns runs from unscoped + backend + frontend; scoped publish
+    // must match ONLY its own external_id ("loupe-review:frontend").
+    const listForRef = vi.fn(async () => ({
+      data: {
+        check_runs: [
+          {
+            id: 300,
+            external_id: CHECK_RUN_EXTERNAL_ID,
+            output: { annotations_count: 0 },
+          },
+          {
+            id: 301,
+            external_id: `${CHECK_RUN_EXTERNAL_ID}:backend`,
+            output: { annotations_count: 0 },
+          },
+          {
+            id: 302,
+            external_id: `${CHECK_RUN_EXTERNAL_ID}:frontend`,
+            output: { annotations_count: 0 },
+          },
+        ],
+      },
+    }));
+    const update = vi.fn(async () => ({ data: { id: 302 } }));
+    const createFinal = vi.fn(async () => ({ data: { id: 303 } }));
+    const published = await publishReviewCheckRun(
+      asOctokit({ listForRef, update, create: createFinal }),
+      ref,
+      [ok("code")],
+      {
+        logger: logger as unknown as Logger,
+        scope: "frontend",
+      },
+    );
+    expect(published).toMatchObject({
+      published: true,
+      checkRunId: 302,
+      mode: "updated",
+    });
+    expect(listForRef).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_name: "Loupe Review [frontend]",
+      }),
+    );
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 302,
+        name: "Loupe Review [frontend]",
+        external_id: `${CHECK_RUN_EXTERNAL_ID}:frontend`,
+      }),
+    );
+    expect(createFinal).not.toHaveBeenCalled();
   });
 });

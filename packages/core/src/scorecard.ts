@@ -9,9 +9,11 @@ import {
   type DismissalMarker,
   VERIFIED_FIXED_LINE_RE,
   getSelfLogin,
+  isAnyCombinedSummaryMarker,
   isBotLogin,
   isSameActor,
   parseFindingModelMarker,
+  parseSummaryMarkerToken,
   parseSummaryRow,
   parseTrustedDismissalReply,
 } from "./github";
@@ -192,7 +194,7 @@ export type HarvestOptions = {
 };
 
 const FINDING_MARKER_RE =
-  /<!-- loupe:(?!summary:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
+  /<!-- loupe:(?!summary:|review:|blocker-upgrade(?::|\s))([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/;
 
 const FINDING_FID_MARKER_RE = /\n*\s*<!-- loupe:fid:[0-9a-f]+ -->\s*/gi;
 
@@ -305,9 +307,12 @@ export function parseLoupeThreadMeta(
   body: string,
 ): ParsedLoupeThreadMeta | undefined {
   const markerMatch = FINDING_MARKER_RE.exec(body);
-  const reviewer = markerMatch?.[1];
+  const rawToken = markerMatch?.[1];
   const sha = markerMatch?.[2];
-  if (!reviewer || !sha || markerMatch === null) return undefined;
+  if (!rawToken || !sha || markerMatch === null) return undefined;
+  const parsedToken = parseSummaryMarkerToken(rawToken);
+  const reviewer = parsedToken?.reviewer;
+  if (!reviewer) return undefined;
 
   const modelMeta = parseFindingModelMarker(body);
 
@@ -1512,7 +1517,7 @@ function parseIssueCommentsForStatus(
     if (!body) continue;
     if (!isLoupeActor(comment.author, selfLogin)) continue;
 
-    if (body.includes("<!-- loupe:summary:combined -->")) {
+    if (isAnyCombinedSummaryMarker(body)) {
       loupeReviewed = true;
       const sectionRe =
         /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g;
@@ -1537,11 +1542,18 @@ function parseIssueCommentsForStatus(
       continue;
     }
 
-    const standaloneMatch =
-      /<!-- loupe:summary:(?!combined\b|stale\b)([^\s]+) sha=[0-9a-f]{7,40} -->/.exec(
-        body,
-      );
-    const reviewer = standaloneMatch?.[1];
+    let reviewer: string | undefined;
+    for (const match of body.matchAll(
+      /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{7,40} -->/g,
+    )) {
+      const token = match[1];
+      if (!token) continue;
+      const parsed = parseSummaryMarkerToken(token);
+      if (parsed) {
+        reviewer = parsed.reviewer;
+        break;
+      }
+    }
     if (reviewer) {
       loupeReviewed = true;
       if (body.includes("<!-- loupe:summary:stale -->")) {

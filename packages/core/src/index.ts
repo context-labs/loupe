@@ -1508,6 +1508,12 @@ export type ReviewRequest = CommonReviewRequest & {
    * (never scope-cleared), prior unanchored blockers are carried forward, and
    * stale `CHANGES_REQUESTED` reviews are never dismissed.
    */
+  /**
+   * Optional scope isolating combined summaries, per-reviewer incremental
+   * baselines, check runs, and stale-review dismissal across concurrent
+   * workflows on the same PR (e.g. multi-subrepo monorepos).
+   */
+  readonly commentScope?: string;
   readonly scopeFiltered?: boolean;
 };
 
@@ -1611,6 +1617,7 @@ const CLEAN_DIAGNOSTICS: ReviewDiagnostics = {
  */
 export type ProducedReview = {
   readonly reviewerName?: string;
+  readonly commentScope?: string;
   readonly review: ReviewOutput;
   readonly inline: readonly Finding[];
   readonly uncertain: readonly Finding[];
@@ -2115,6 +2122,7 @@ async function publishReviewDetailed(
     logger,
     {
       reviewerName: produced.reviewerName,
+      ...(produced.commentScope ? { commentScope: produced.commentScope } : {}),
       headSha: produced.headSha,
       priorSha: produced.priorSha,
       resolvedCount: resolved?.length,
@@ -2353,7 +2361,7 @@ function filterScopedFiles(
 }
 
 function makeEmptyProduced(
-  req: CommonReviewRequest,
+  req: CommonReviewRequest & { readonly commentScope?: string },
   pull: PullContext,
   summary: string,
   opts?: {
@@ -2369,6 +2377,7 @@ function makeEmptyProduced(
   };
   return {
     reviewerName: req.reviewerName,
+    ...(req.commentScope ? { commentScope: req.commentScope } : {}),
     review: { summary, findings: [], concerns: [], highlights: [] },
     inline: [],
     uncertain: [],
@@ -2443,6 +2452,7 @@ async function sweepStrandedThreadsIfFresh(
     priorComments: req.priorComments,
     ...(opts.clearedReason ? { clearedReason: opts.clearedReason } : {}),
     headSha: pull.headSha,
+    ...(req.commentScope ? { commentScope: req.commentScope } : {}),
   });
 }
 
@@ -2611,6 +2621,7 @@ export async function produceReview(
       req.ref,
       req.reviewerName,
       req.prefetchedHistory,
+      req.commentScope,
     );
     if (last.unknown) {
       logger.warn(
@@ -2740,6 +2751,7 @@ export async function produceReview(
     pullNumber: req.ref.pull_number,
     immutableSnapshot: true,
     ...(req.scopeFiltered ? { preservePriorUnanchored: true } : {}),
+    ...(req.commentScope ? { commentScope: req.commentScope } : {}),
   });
 }
 
@@ -2868,6 +2880,8 @@ async function produceReviewCore(input: {
   readonly immutableSnapshot?: boolean;
   /** Partial (scope-filtered) run: carry prior unanchored blockers forward. */
   readonly preservePriorUnanchored?: boolean;
+  /** Optional `commentScope` propagated onto `ProducedReview`. */
+  readonly commentScope?: string;
 }): Promise<ProducedReview> {
   const {
     req,
@@ -4004,6 +4018,7 @@ async function produceReviewCore(input: {
                 trace: callOpts.traceOverride ?? tapTrace,
                 phase: callOpts.phase,
                 reviewer: req.reviewerName ?? "default",
+                expectJson: true,
                 onResolvedModel: callOpts.onResolvedModel,
                 logger,
               }),
@@ -6296,6 +6311,7 @@ async function produceReviewCore(input: {
 
     const produced: ProducedReview = {
       reviewerName: req.reviewerName,
+      ...(input.commentScope ? { commentScope: input.commentScope } : {}),
       review,
       inline,
       uncertain,
@@ -6388,6 +6404,7 @@ async function finalizeScopeClearedStandalone(
       {
         reviewerName: req.reviewerName,
         headSha: produced.headSha,
+        ...(req.commentScope ? { commentScope: req.commentScope } : {}),
         ...(produced.empty?.resetBaseline ? { resetBaseline: true } : {}),
       },
       logger,
@@ -6411,6 +6428,7 @@ async function finalizeScopeClearedStandalone(
     hasActiveBlockers: false,
     degraded: false,
     incomplete,
+    ...(req.commentScope ? { scope: req.commentScope } : {}),
     inRunClearedThreadIds: new Set(produced.empty?.clearedThreadIds ?? []),
   });
 }
@@ -6445,6 +6463,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
         hasActiveBlockers: false,
         degraded: false,
         incomplete: false,
+        ...(req.commentScope ? { scope: req.commentScope } : {}),
         inRunClearedThreadIds: new Set(produced.empty.clearedThreadIds ?? []),
       });
     }
@@ -6531,6 +6550,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
       hasActiveBlockers: false,
       degraded: false,
       incomplete: false,
+      ...(req.commentScope ? { scope: req.commentScope } : {}),
       inRunClearedThreadIds: new Set(published.clearedThreadIds ?? []),
     });
   }
@@ -7072,6 +7092,7 @@ async function verifyInline(
               trace: verifyTrace,
               phase: shardPhase,
               reviewer: req.reviewerName ?? "default",
+              expectJson: true,
               logger: req.logger,
               onResolvedModel: (m) => {
                 shardResolvedModel = m;
@@ -7136,6 +7157,7 @@ async function verifyInline(
                   trace: verifyTrace,
                   phase: `${shardPhase}:repair`,
                   reviewer: req.reviewerName ?? "default",
+                  expectJson: true,
                   logger: req.logger,
                   onResolvedModel: (m) => {
                     repairResolvedModel = m;

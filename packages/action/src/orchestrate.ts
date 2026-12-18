@@ -12,9 +12,9 @@ import {
   aggregateReviewOutcomes,
   applyCarriedSummaryCounts,
   assembleCombinedSummary,
-  CHECK_RUN_EXTERNAL_ID,
   checkPrOpen,
   checkPublishable,
+  checkRunExternalId,
   cleanupStrandedThreads,
   computeFindingFingerprint,
   countSeverities,
@@ -31,6 +31,7 @@ import {
   filterScopedPaths,
   findDuplicateEnsembleLeg,
   findingFingerprintMarker,
+  formatCheckRunName,
   formatInlineComment,
   formatModelDisplay,
   formatModelList,
@@ -39,6 +40,7 @@ import {
   isDismissedFinding,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
+  makeBlockerUpgradeMarker,
   makeMarker,
   makeOctokit,
   matchesReviewerScope,
@@ -98,8 +100,6 @@ import {
   writeReviewsTraceToSummary,
   type ReviewerTrace,
 } from "./trace";
-
-const BLOCKER_UPGRADE_REVIEW_MARKER = "<!-- loupe:blocker-upgrade -->";
 
 type StreamingDedupEntry = PublishedFindingRecord & {
   readonly ownerReviewer: string;
@@ -769,6 +769,7 @@ function fallbackRowForResult(result: ReviewResult): CombinedSummaryRow {
 function outcomeToSection(
   outcome: ReviewerOutcome,
   configured?: RowModelConfig,
+  scope?: string,
 ): CombinedSectionEntry {
   let content: string;
   let row: CombinedSummaryRow;
@@ -831,9 +832,13 @@ function outcomeToSection(
     // prior section with an explicit clean row so stale blockers clear.
     const reason =
       outcome.result.summary.trim() || "No changed files in scope.";
+    const sha = outcome.result.reviewedHeadSha;
     row = {
       verdict: "➖ Not run",
       scope: reason,
+      ...(outcome.result.resetBaseline && sha && /^[0-9a-f]{40}$/.test(sha)
+        ? { clearedSha: sha }
+        : {}),
       notRun: true,
       blockers: 0,
       unanchoredBlockers: 0,
@@ -844,14 +849,13 @@ function outcomeToSection(
     // later revert to an older head's contents still yields a real delta. An
     // unmatched `whenChanged` trigger instead resets the baseline: in-scope
     // files may remain unreviewed, so the next trigger must review them all.
-    const sha = outcome.result.reviewedHeadSha;
     content = [
       encodeSummaryRow(row),
       SCOPE_CLEARED_STUB_MARKER,
       ...(outcome.result.resetBaseline
-        ? [makeBaselineResetMarker(outcome.name)]
+        ? [makeBaselineResetMarker(outcome.name, scope)]
         : sha && /^[0-9a-f]{40}$/.test(sha)
-          ? [makeSummaryMarker(outcome.name, sha)]
+          ? [makeSummaryMarker(outcome.name, sha, scope)]
           : []),
     ].join("\n");
   } else if (!outcome.result.summaryBody) {
@@ -928,23 +932,32 @@ export function renderProgressiveCombinedSummary(
   }[],
   outcomeSlots: readonly (ReviewerOutcome | undefined)[],
   ref?: PullRef,
+  opts?: { readonly scope?: string },
 ): string {
   const sections: CombinedSectionEntry[] = entries.map((entry, idx) => {
     const outcome = outcomeSlots[idx];
     return outcome
-      ? outcomeToSection(outcome, entry.input)
+      ? outcomeToSection(outcome, entry.input, opts?.scope)
       : pendingSection(entry.label, entry.input);
   });
-  return assembleCombinedSummary(sections, ref);
+  return assembleCombinedSummary(
+    sections,
+    ref,
+    opts?.scope ? { scope: opts.scope } : undefined,
+  );
 }
 
 export function renderCombinedSummary(
   outcomes: readonly ReviewerOutcome[],
   ref?: PullRef,
+  opts?: { readonly scope?: string },
 ): string {
   return assembleCombinedSummary(
-    outcomes.map((outcome) => outcomeToSection(outcome)),
+    outcomes.map((outcome) =>
+      outcomeToSection(outcome, undefined, opts?.scope),
+    ),
     ref,
+    opts?.scope ? { scope: opts.scope } : undefined,
   );
 }
 
@@ -1106,9 +1119,11 @@ function getChecksApi(
 }
 
 function checkRunNameForConfig(config: Config): string | undefined {
-  return config.reviewerFilter
-    ? `${DEFAULT_CHECK_RUN_NAME} (${config.reviewerFilter})`
-    : undefined;
+  if (!config.commentScope && !config.reviewerFilter) return undefined;
+  return formatCheckRunName({
+    ...(config.commentScope ? { scope: config.commentScope } : {}),
+    ...(config.reviewerFilter ? { reviewerFilter: config.reviewerFilter } : {}),
+  });
 }
 
 const DEFAULT_SIGNAL_FINALIZE_TIMEOUT_MS = 4_000;
@@ -1376,6 +1391,7 @@ async function startInProgressCheckRunFailOpen(
           headSha,
           logger,
           ...(checkName ? { name: checkName } : {}),
+          ...(config.commentScope ? { scope: config.commentScope } : {}),
           summary,
         },
       );
@@ -1464,7 +1480,7 @@ async function finalizeDanglingCheckRunFailOpen(
       status: "completed",
       conclusion,
       completed_at: new Date().toISOString(),
-      external_id: CHECK_RUN_EXTERNAL_ID,
+      external_id: checkRunExternalId(config.commentScope),
       output: { title, summary },
       request: { retries: 0 },
     });
@@ -1549,6 +1565,7 @@ async function publishCheckRunFailOpen(
         ...(ctx.prOpen === false ? { prOpen: false } : {}),
         ...(summaryFailed ? { summaryFailed: true } : {}),
         ...(checkName ? { name: checkName } : {}),
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
       },
     );
     if (checkRunIdForPublish !== undefined) {
@@ -1626,6 +1643,7 @@ async function runReviewsInner(
     inlineDiffMaxChars: config.inlineDiffMaxChars,
     sharding: config.sharding,
     maxComments: config.maxComments,
+    ...(config.commentScope ? { commentScope: config.commentScope } : {}),
     full,
     signal,
   };
@@ -2338,6 +2356,10 @@ async function runReviewsInner(
             ref,
             prefetchedPull.headSha,
             eligibleNames,
+            {
+              ...(config.commentScope ? { scope: config.commentScope } : {}),
+              matchScopeExactly: true,
+            },
           );
           reviewersWithOpenThreads = new Set(
             openFindings.map((finding) => finding.reviewer),
@@ -2364,6 +2386,9 @@ async function runReviewsInner(
                   ? "reviewer no longer triggered by this PR's changes"
                   : "file no longer changed in this PR",
                 headSha: prefetchedPull.headSha,
+                ...(config.commentScope
+                  ? { commentScope: config.commentScope }
+                  : {}),
               },
             );
             sweptByIndex.set(index, swept);
@@ -2739,6 +2764,7 @@ async function runReviewsInner(
                   makeMarker(
                     liveEntry?.ownerReviewer ?? upgrade.existing.reviewer,
                     producedReview.headSha,
+                    config.commentScope,
                   ),
                   {
                     ref,
@@ -2840,11 +2866,16 @@ async function runReviewsInner(
                       sharedOctokit,
                       ref,
                       producedReview.headSha,
-                      BLOCKER_UPGRADE_REVIEW_MARKER,
+                      makeBlockerUpgradeMarker(
+                        config.commentScope,
+                        label,
+                        producedReview.headSha,
+                      ),
                       logger,
                       (reviewId) => {
                         createdRequestChangesReviewIds.push(reviewId);
                       },
+                      config.commentScope,
                     );
                     if (sent) {
                       dedupState.requestedChangesSubmitted = true;
@@ -3128,13 +3159,29 @@ async function runReviewsInner(
             });
           } else {
             try {
+              const progressiveOpts =
+                createdRequestChangesReviewIds.length > 0 || config.commentScope
+                  ? {
+                      ...(createdRequestChangesReviewIds.length > 0
+                        ? { createdReviewIds: createdRequestChangesReviewIds }
+                        : {}),
+                      ...(config.commentScope
+                        ? { scope: config.commentScope }
+                        : {}),
+                    }
+                  : undefined;
               await upsertCombinedSummary(
                 sharedOctokit,
                 ref,
-                renderProgressiveCombinedSummary(inputs, outcomeSlots, ref),
-                ...(createdRequestChangesReviewIds.length > 0
-                  ? [{ createdReviewIds: createdRequestChangesReviewIds }]
-                  : []),
+                renderProgressiveCombinedSummary(
+                  inputs,
+                  outcomeSlots,
+                  ref,
+                  config.commentScope
+                    ? { scope: config.commentScope }
+                    : undefined,
+                ),
+                ...(progressiveOpts ? [progressiveOpts] : []),
               );
             } catch (err: unknown) {
               logger.warn("Progressive combined summary upsert failed", {
@@ -3863,6 +3910,7 @@ async function runReviewsInner(
               makeMarker(
                 liveEntry?.ownerReviewer ?? upgrade.existing.reviewer,
                 producedReview.headSha,
+                config.commentScope,
               ),
               {
                 ref,
@@ -3954,11 +4002,16 @@ async function runReviewsInner(
                   sharedOctokit,
                   ref,
                   producedReview.headSha,
-                  BLOCKER_UPGRADE_REVIEW_MARKER,
+                  makeBlockerUpgradeMarker(
+                    config.commentScope,
+                    p.label,
+                    producedReview.headSha,
+                  ),
                   logger,
                   (reviewId) => {
                     createdRequestChangesReviewIds.push(reviewId);
                   },
+                  config.commentScope,
                 );
                 if (sent) {
                   batchDedupState.requestedChangesSubmitted = true;
@@ -4105,9 +4158,14 @@ async function runReviewsInner(
     const upserted = await upsertCombinedSummary(
       sharedOctokit,
       ref,
-      renderCombinedSummary(outcomes, ref),
+      renderCombinedSummary(
+        outcomes,
+        ref,
+        config.commentScope ? { scope: config.commentScope } : undefined,
+      ),
       {
         createdReviewIds: createdRequestChangesReviewIds,
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
         onPreparedBody: (body) => {
           combinedSummaryBody = body;
         },
@@ -4212,6 +4270,7 @@ async function runReviewsInner(
         hasActiveBlockers,
         degraded,
         incomplete,
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
         ...(typeof combinedSummaryBody === "string"
           ? { combinedSummaryBody }
           : {}),

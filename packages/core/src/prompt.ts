@@ -173,7 +173,8 @@ with the diff line number (it becomes an inline comment). Reserve "concerns" for
 truly PR-wide issues with no line to point at. Keep every text field crisp and
 scannable (avoid em dashes); put caller and absence-verification lists in
 "checked", not "summary". Empty arrays when nothing to say. "highlights" usually
-empty.`.trim();
+empty. Even when no issues are found, NEVER reply in plain prose. Always emit a
+valid JSON object, e.g. {"summary":"No issues found.","checked":[],"findings":[],"concerns":[]}.`.trim();
 
 const PROFILE_DIRECTIVE: Record<Profile, string> = {
   quiet:
@@ -652,6 +653,9 @@ export function willInlineAgenticDiff(input: {
   };
 }
 
+const CLOSING_JSON_REMINDER =
+  "Return ONLY one raw JSON object matching the required review schema (no prose outside JSON, no Markdown fences), even when no issues are found.";
+
 export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
   const pathNotes = input.pathInstructions?.length
     ? `Extra instructions for some of the changed files:\n${input.pathInstructions
@@ -950,6 +954,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       deltaNote,
       tailDiffSection,
       largePrNote,
+      CLOSING_JSON_REMINDER,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -1078,6 +1083,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
     "Pull request metadata (title and description):",
     prMetadataBody,
   );
+
   // For sharded reviews, place the shared PR prefix (metadata + full file tree)
   // first so all shards share the longest possible KV prompt-cache prefix.
   const prompt = input.shard
@@ -1099,6 +1105,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         incidentMemoryNote,
         priorDiscussionsNote,
         diffSection,
+        CLOSING_JSON_REMINDER,
       ]
         .filter(Boolean)
         .join("\n\n")
@@ -1119,6 +1126,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         priorDiscussionsNote,
         largePrNote,
         diffSection,
+        CLOSING_JSON_REMINDER,
       ]
         .filter(Boolean)
         .join("\n\n");

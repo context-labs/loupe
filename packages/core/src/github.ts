@@ -52,7 +52,19 @@ import {
 } from "./markdown-enrich";
 import { neutralizeMarkers } from "./parse";
 import { resolveWithin } from "./paths";
-import { listLoupeThreadsWithMeta, type LoupeThread } from "./threads";
+import {
+  RESERVED_COMMENT_SCOPES,
+  listLoupeThreadsWithMeta,
+  normalizeCommentScope,
+  parseFindingMarker,
+  parseSummaryMarkerToken,
+  type LoupeThread,
+} from "./threads";
+export {
+  COMMENT_SCOPE_RE,
+  normalizeCommentScope,
+  parseSummaryMarkerToken,
+} from "./threads";
 import {
   anchorLabel,
   severityRank,
@@ -348,7 +360,7 @@ function orderSummaryCommentsByRecency<
   };
   return comments
     .map((comment, index) => ({ comment, index }))
-    .filter(({ comment }) => comment.user?.login === self)
+    .filter(({ comment }) => isExactActor(comment.user?.login, self))
     .sort((a, b) => {
       const staleA = a.comment.body?.includes("<!-- loupe:summary:stale -->")
         ? 1
@@ -383,14 +395,16 @@ export async function getLastReviewed(
   ref: PullRef,
   reviewerName: string | undefined,
   prefetchedHistory?: PullHistory,
+  scope?: string,
 ): Promise<LastReviewed> {
   try {
+    const normalizedScope = normalizeCommentScope(scope);
     const self = prefetchedHistory?.self ?? (await getSelfLogin(octokit));
     const comments = prefetchedHistory
       ? [...prefetchedHistory.issueComments]
       : await listIssueComments(octokit, ref);
-    const reset = makeBaselineResetMarker(reviewerName);
-    const summaryPrefix = summaryMarkerPrefix(reviewerName);
+    const reset = makeBaselineResetMarker(reviewerName, normalizedScope);
+    const summaryPrefix = summaryMarkerPrefix(reviewerName, normalizedScope);
     for (const comment of orderSummaryCommentsByRecency(comments, self)) {
       // A baseline reset (unmatched `whenChanged` trigger) means "no reviewed
       // baseline": stop here rather than fall back to an older marker.
@@ -402,6 +416,12 @@ export async function getLastReviewed(
         // stop here rather than fall back to older summaries or review bodies.
         if (parsed.degraded) return { unknown: false };
       }
+    }
+
+    // Legacy review-body markers are unscoped; skip them when a comment scope
+    // is configured so sibling scopes with matching reviewer names never cross-read.
+    if (normalizedScope) {
+      return { unknown: false };
     }
 
     let reviews: readonly {
@@ -1043,69 +1063,203 @@ export async function fetchConventions(
 }
 
 /** Per-reviewer marker prefixes for inline findings and the persistent summary. */
-function markerPrefix(reviewerName: string | undefined): string {
-  return `<!-- loupe:${reviewerName ?? "default"} `;
+function markerPrefix(
+  reviewerName: string | undefined,
+  scope?: string,
+): string {
+  return `<!-- loupe:${scopedReviewerKey(reviewerName, scope)} `;
 }
 
 /** Distinct review-body provenance marker that never matches `markerPrefix` / `getLastReviewed`. */
 export function makeReviewMarker(
   reviewerName: string | undefined,
   sha: string,
+  scope?: string,
 ): string {
-  return `<!-- loupe:review:${reviewerName ?? "default"} sha=${sha} -->`;
+  return `<!-- loupe:review:${scopedReviewerKey(reviewerName, scope)} sha=${sha} -->`;
 }
 
 /** Parse a review body that consists strictly of a single Loupe HTML marker (new `loupe:review:` or legacy `loupe:<reviewer>`). */
-export function parseLoupeReviewMarker(
-  body: string | null | undefined,
-): { readonly reviewer: string; readonly sha: string } | undefined {
+export function parseLoupeReviewMarker(body: string | null | undefined):
+  | {
+      readonly reviewer: string;
+      readonly sha: string;
+      readonly scope?: string;
+    }
+  | undefined {
   if (!body) return undefined;
   const trimmed = body.trim();
   if (!trimmed) return undefined;
   const reviewMatch =
     /^<!-- loupe:review:([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(trimmed);
   if (reviewMatch?.[1] && reviewMatch[2]) {
-    return { reviewer: reviewMatch[1], sha: reviewMatch[2] };
+    const rawToken = reviewMatch[1];
+    const sha = reviewMatch[2];
+    if (!rawToken.includes(":")) return { reviewer: rawToken, sha };
+    const parsed = parseSummaryMarkerToken(rawToken);
+    if (!parsed) return undefined;
+    return {
+      reviewer: parsed.reviewer,
+      sha,
+      ...(parsed.scope ? { scope: parsed.scope } : {}),
+    };
   }
   const legacyMatch =
-    /^<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(
+    /^<!-- loupe:(?!summary:|review:|blocker-upgrade:)([^\s]+) sha=([0-9a-f]{7,40}) -->$/.exec(
       trimmed,
     );
-  const reviewer = legacyMatch?.[1];
+  const rawToken = legacyMatch?.[1];
   const sha = legacyMatch?.[2];
-  return reviewer && sha ? { reviewer, sha } : undefined;
+  if (!rawToken || !sha) return undefined;
+  if (!rawToken.includes(":")) return { reviewer: rawToken, sha };
+  const parsed = parseSummaryMarkerToken(rawToken);
+  if (!parsed) return undefined;
+  return {
+    reviewer: parsed.reviewer,
+    sha,
+    ...(parsed.scope ? { scope: parsed.scope } : {}),
+  };
 }
 
 const BLOCKER_UPGRADE_REVIEW_MARKER = "<!-- loupe:blocker-upgrade -->";
+const BLOCKER_UPGRADE_REVIEW_MARKER_RE =
+  /^<!-- loupe:blocker-upgrade(?::([^\s]+?)(?: sha=([0-9a-f]{7,40}))?)? -->$/;
+
+/**
+ * Build the non-checkpoint blocker-upgrade review marker, optionally isolated
+ * to `scope` (and when scoped, optionally stamped with `reviewer` and `headSha`
+ * so an unrecorded upgrade review can still be verified against fresh clearance).
+ */
+export function makeBlockerUpgradeMarker(
+  scope?: string,
+  reviewer?: string,
+  headSha?: string,
+): string {
+  const normalized = normalizeCommentScope(scope);
+  if (!normalized) return BLOCKER_UPGRADE_REVIEW_MARKER;
+  const cleanReviewer = reviewer?.trim();
+  if (cleanReviewer && !/\s/.test(cleanReviewer)) {
+    const shaSuffix =
+      headSha && /^[0-9a-f]{7,40}$/i.test(headSha) ? ` sha=${headSha}` : "";
+    return `<!-- loupe:blocker-upgrade:${normalized}:${cleanReviewer}${shaSuffix} -->`;
+  }
+  return `<!-- loupe:blocker-upgrade:${normalized} -->`;
+}
+
+/** Parse a standalone blocker-upgrade review marker line, returning its optional scope, reviewer, and sha. */
+export function parseBlockerUpgradeMarker(body: string | null | undefined):
+  | {
+      readonly scope?: string;
+      readonly reviewer?: string;
+      readonly sha?: string;
+    }
+  | undefined {
+  if (!body) return undefined;
+  const match = BLOCKER_UPGRADE_REVIEW_MARKER_RE.exec(body.trim());
+  if (!match) return undefined;
+  const rawToken = match[1];
+  const sha = match[2];
+  if (rawToken === undefined) return {};
+  if (!rawToken.includes(":")) {
+    if (
+      !/^[A-Za-z0-9._-]+$/.test(rawToken) ||
+      RESERVED_COMMENT_SCOPES.has(rawToken.toLowerCase())
+    ) {
+      return undefined;
+    }
+    return { scope: rawToken, ...(sha ? { sha } : {}) };
+  }
+  const parsed = parseSummaryMarkerToken(rawToken);
+  if (!parsed?.scope) return undefined;
+  return {
+    scope: parsed.scope,
+    reviewer: parsed.reviewer,
+    ...(sha ? { sha } : {}),
+  };
+}
+
+/** Extract the scope encoded in a Loupe review body marker (or trailing marker line), if any. */
+function parseReviewBodyScope(
+  body: string | null | undefined,
+): string | undefined {
+  if (!body) return undefined;
+  const trimmed = body.trim();
+  if (!trimmed) return undefined;
+  const direct =
+    parseBlockerUpgradeMarker(trimmed)?.scope ??
+    parseLoupeReviewMarker(trimmed)?.scope;
+  if (direct !== undefined) return direct;
+  const lines = trimmed.split(/\r?\n/);
+  const lastLine = lines[lines.length - 1]?.trim();
+  if (!lastLine || lastLine === trimmed) return undefined;
+  return (
+    parseBlockerUpgradeMarker(lastLine)?.scope ??
+    parseLoupeReviewMarker(lastLine)?.scope
+  );
+}
 
 function isLoupeReviewMarkerBody(trimmed: string): boolean {
   return (
-    trimmed === BLOCKER_UPGRADE_REVIEW_MARKER ||
+    Boolean(parseBlockerUpgradeMarker(trimmed)) ||
     Boolean(parseLoupeReviewMarker(trimmed))
   );
 }
 
-/** Parse only inline-finding markers, never summary or review-body markers. */
-function parseFindingMarker(
-  body: string,
-): { reviewer: string; sha: string } | undefined {
-  const match =
-    /<!-- loupe:(?!summary:|review:)([^\s]+) sha=([0-9a-f]{7,40}) -->\s*$/.exec(
-      body,
-    );
-  const reviewer = match?.[1];
-  const sha = match?.[2];
-  return reviewer && sha ? { reviewer, sha } : undefined;
+function scopedReviewerKey(
+  reviewerName: string | undefined,
+  scope?: string,
+): string {
+  const reviewer = reviewerName ?? "default";
+  const normalizedScope = normalizeCommentScope(scope);
+  return normalizedScope ? `${normalizedScope}:${reviewer}` : reviewer;
 }
-function summaryMarkerPrefix(reviewerName: string | undefined): string {
-  return `<!-- loupe:summary:${reviewerName ?? "default"} `;
+
+function summaryMarkerPrefix(
+  reviewerName: string | undefined,
+  scope?: string,
+): string {
+  return `<!-- loupe:summary:${scopedReviewerKey(reviewerName, scope)} `;
 }
 const COMBINED_SUMMARY_MARKER = "<!-- loupe:summary:combined -->";
+const ANY_COMBINED_SUMMARY_MARKER_LINE_RE =
+  /^<!-- loupe:summary:combined(?::([A-Za-z0-9._-]+))? -->$/;
+const ANY_COMBINED_SUMMARY_MARKER_INLINE_RE =
+  /<!-- loupe:summary:combined(?::[A-Za-z0-9._-]+)? -->/;
+
+/** Build the combined summary trailer marker, optionally isolated to `scope`. */
+export function makeCombinedSummaryMarker(scope?: string): string {
+  const normalized = normalizeCommentScope(scope);
+  return normalized
+    ? `<!-- loupe:summary:combined:${normalized} -->`
+    : COMBINED_SUMMARY_MARKER;
+}
+
+/**
+ * True when `line` is a combined summary trailer line. When `scope` is
+ * provided, matches that exact scope; when omitted, matches only the unscoped
+ * combined summary marker.
+ */
+export function isCombinedSummaryMarkerLine(
+  line: string,
+  scope?: string,
+): boolean {
+  return line.trim() === makeCombinedSummaryMarker(scope);
+}
+
+/** True when `body` contains any unscoped or scoped combined summary marker. */
+export function isAnyCombinedSummaryMarker(
+  body: string | null | undefined,
+): boolean {
+  if (!body) return false;
+  return ANY_COMBINED_SUMMARY_MARKER_INLINE_RE.test(body);
+}
+
 export function makeMarker(
   reviewerName: string | undefined,
   sha: string,
+  scope?: string,
 ): string {
-  return `${markerPrefix(reviewerName)}sha=${sha} -->`;
+  return `${markerPrefix(reviewerName, scope)}sha=${sha} -->`;
 }
 /**
  * Per-reviewer marker telling `getLastReviewed` this reviewer has no reviewed
@@ -1115,8 +1269,9 @@ export function makeMarker(
  */
 export function makeBaselineResetMarker(
   reviewerName: string | undefined,
+  scope?: string,
 ): string {
-  return `<!-- loupe:baseline-reset:${reviewerName ?? "default"} -->`;
+  return `<!-- loupe:baseline-reset:${scopedReviewerKey(reviewerName, scope)} -->`;
 }
 function hasMarkerLine(
   body: string | null | undefined,
@@ -1133,8 +1288,9 @@ function hasMarkerLine(
 export function makeSummaryMarker(
   reviewerName: string | undefined,
   sha: string,
+  scope?: string,
 ): string {
-  return `${summaryMarkerPrefix(reviewerName)}sha=${sha} -->`;
+  return `${summaryMarkerPrefix(reviewerName, scope)}sha=${sha} -->`;
 }
 /**
  * Build the per-reviewer summary marker for a degraded run. Keeps the prior
@@ -1146,20 +1302,24 @@ export function makeDegradedSummaryMarker(
   reviewerName: string | undefined,
   attemptedSha: string,
   priorBaselineSha?: string,
+  scope?: string,
 ): string {
   const baseline =
     priorBaselineSha && GIT_FULL_SHA_RE.test(priorBaselineSha)
       ? `sha=${priorBaselineSha} `
       : "";
-  return `${summaryMarkerPrefix(reviewerName)}${baseline}degraded=1 attemptedSha=${attemptedSha} -->`;
+  return `${summaryMarkerPrefix(reviewerName, scope)}${baseline}degraded=1 attemptedSha=${attemptedSha} -->`;
 }
 /**
  * Per-reviewer summary marker WITHOUT a `sha=` baseline: identifies a
  * standalone summary as this reviewer's while its delta baseline is reset
  * (always paired with {@link makeBaselineResetMarker}).
  */
-function makeShalessSummaryMarker(reviewerName: string | undefined): string {
-  return `${summaryMarkerPrefix(reviewerName)}-->`;
+function makeShalessSummaryMarker(
+  reviewerName: string | undefined,
+  scope?: string,
+): string {
+  return `${summaryMarkerPrefix(reviewerName, scope)}-->`;
 }
 type ParsedMarker =
   | { readonly found: false }
@@ -1248,21 +1408,46 @@ function protectedStateAbove(
 /**
  * Strictly parse one of Loupe's OWN combined summaries: the body must START
  * with Loupe's combined heading (no quoting, indentation, or leading prose)
- * and END with the exact `<!-- loupe:summary:combined -->` line. Persisted
- * state is read only from the protected footer line above that marker. Any
- * other comment that merely contains the marker (quoted under a shared PAT,
- * or wrapped in prose) is never trusted as a summary or as a source of
- * recorded `reviewIds`.
+ * and END with the exact combined summary marker line (`<!-- loupe:summary:combined -->`
+ * or `<!-- loupe:summary:combined:<scope> -->`). Pass a concrete `scope` to
+ * match only that scope, `undefined` to match only unscoped combined summaries,
+ * or `"*"` to match any unscoped or scoped combined summary. Persisted state
+ * is read only from the protected footer line above that marker. Any other
+ * comment that merely contains the marker (quoted under a shared PAT, or
+ * wrapped in prose) is never trusted as a summary or as a source of recorded
+ * `reviewIds`.
  */
 export function parseTrustedCombinedSummary(
   body: string | null | undefined,
-): { readonly state?: PersistedSummaryState } | undefined {
+  scope?: string,
+):
+  | { readonly state?: PersistedSummaryState; readonly scope?: string }
+  | undefined {
   if (!body) return undefined;
   const lines = summaryLines(body);
   if (!COMBINED_SUMMARY_HEADING_RE.test(lines[0] ?? "")) return undefined;
-  if (lines[lines.length - 1] !== COMBINED_SUMMARY_MARKER) return undefined;
+  const lastLine = lines[lines.length - 1] ?? "";
+  let matchedScope: string | undefined;
+  if (scope === "*") {
+    const match = ANY_COMBINED_SUMMARY_MARKER_LINE_RE.exec(lastLine);
+    if (!match) return undefined;
+    const rawScope = match[1];
+    if (rawScope !== undefined) {
+      if (RESERVED_COMMENT_SCOPES.has(rawScope.toLowerCase())) return undefined;
+      matchedScope = rawScope;
+    }
+  } else {
+    const normalizedScope = normalizeCommentScope(scope);
+    if (!isCombinedSummaryMarkerLine(lastLine, normalizedScope)) {
+      return undefined;
+    }
+    matchedScope = normalizedScope;
+  }
   const state = protectedStateAbove(lines, lines.length - 1);
-  return state ? { state } : {};
+  return {
+    ...(state ? { state } : {}),
+    ...(matchedScope ? { scope: matchedScope } : {}),
+  };
 }
 
 /**
@@ -1279,6 +1464,7 @@ export function parseTrustedCombinedSummary(
 function parseTrustedStandaloneFooter(
   body: string | null | undefined,
   reviewerName: string | undefined,
+  scope?: string,
 ):
   | { readonly sha?: string; readonly state?: PersistedSummaryState }
   | undefined {
@@ -1286,7 +1472,8 @@ function parseTrustedStandaloneFooter(
   const lines = summaryLines(body);
   if (!STANDALONE_SUMMARY_HEADING_RE.test(lines[0] ?? "")) return undefined;
   const last = lines[lines.length - 1] ?? "";
-  const prefix = summaryMarkerPrefix(reviewerName);
+  const normalizedScope = normalizeCommentScope(scope);
+  const prefix = summaryMarkerPrefix(reviewerName, normalizedScope);
   if (!last.startsWith(prefix)) return undefined;
   const rest = last.slice(prefix.length);
   const markerMatch =
@@ -1297,7 +1484,10 @@ function parseTrustedStandaloneFooter(
   if (!markerMatch) {
     const shalessReset =
       rest === "-->" &&
-      lines.some((l) => l.trim() === makeBaselineResetMarker(reviewerName));
+      lines.some(
+        (l) =>
+          l.trim() === makeBaselineResetMarker(reviewerName, normalizedScope),
+      );
     if (!shalessReset) return undefined;
   }
   const state = protectedStateAbove(lines, lines.length - 1);
@@ -1308,24 +1498,34 @@ function parseTrustedStandaloneFooter(
 }
 
 /** {@link parseTrustedStandaloneFooter} for any reviewer, read from the footer marker itself. */
-function parseAnyTrustedStandaloneSummary(
-  body: string | null | undefined,
-):
-  | { readonly sha?: string; readonly state?: PersistedSummaryState }
+function parseAnyTrustedStandaloneSummary(body: string | null | undefined):
+  | {
+      readonly sha?: string;
+      readonly state?: PersistedSummaryState;
+      readonly scope?: string;
+      readonly reviewer?: string;
+    }
   | undefined {
   if (!body) return undefined;
   const lines = summaryLines(body);
-  const reviewer =
+  const token =
     /^<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->$/.exec(
       lines[lines.length - 1] ?? "",
     )?.[1];
-  if (!reviewer || reviewer === "combined" || reviewer === "stale") {
-    return undefined;
-  }
-  return parseTrustedStandaloneFooter(
+  if (!token) return undefined;
+  const parsed = parseSummaryMarkerToken(token);
+  if (!parsed) return undefined;
+  const footer = parseTrustedStandaloneFooter(
     body,
-    reviewer === "default" ? undefined : reviewer,
+    parsed.reviewer === "default" ? undefined : parsed.reviewer,
+    parsed.scope,
   );
+  if (!footer) return undefined;
+  return {
+    ...footer,
+    ...(parsed.scope ? { scope: parsed.scope } : {}),
+    reviewer: parsed.reviewer,
+  };
 }
 
 async function listIssueComments(octokit: Octokit, ref: PullRef) {
@@ -2003,7 +2203,12 @@ async function listLoupeFindingsByResolution(
   ref: PullRef,
   resolved: boolean,
   reviewers?: ReadonlySet<string>,
+  opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
 ): Promise<OpenLoupeFinding[]> {
+  const normalizedScope =
+    opts?.scope !== undefined ? normalizeCommentScope(opts.scope) : undefined;
+  const filterByScope =
+    opts?.matchScopeExactly === true || normalizedScope !== undefined;
   const self = await getSelfLogin(octokit);
   const findings: OpenLoupeFinding[] = [];
   let after: string | null = null;
@@ -2027,6 +2232,7 @@ async function listLoupeFindingsByResolution(
 
       const marker = parseFindingMarker(root.body);
       if (!marker) continue;
+      if (filterByScope && marker.scope !== normalizedScope) continue;
       if (reviewers && !reviewers.has(marker.reviewer)) continue;
 
       const { comments: allComments, truncated: commentsTruncated } =
@@ -2160,8 +2366,9 @@ export function listOpenLoupeFindings(
   ref: PullRef,
   _headSha: string,
   reviewers?: ReadonlySet<string>,
+  opts?: { readonly scope?: string; readonly matchScopeExactly?: boolean },
 ): Promise<OpenLoupeFinding[]> {
-  return listLoupeFindingsByResolution(octokit, ref, false, reviewers);
+  return listLoupeFindingsByResolution(octokit, ref, false, reviewers, opts);
 }
 
 /** List findings whose thread a human has RESOLVED, i.e. dismissed as not-a-bug
@@ -2290,7 +2497,9 @@ export async function submitRequestChangesReview(
   body: string,
   logger: Logger,
   onReviewCreated?: (reviewId: number) => void,
+  scope?: string,
 ): Promise<boolean> {
+  const normalizedScope = normalizeCommentScope(scope);
   const trimmed = body.trim();
   const hasMarker =
     isLoupeReviewMarkerBody(trimmed) ||
@@ -2299,8 +2508,8 @@ export async function submitRequestChangesReview(
   const stampedBody = trimmed
     ? hasMarker
       ? body
-      : `${trimmed}\n\n${makeReviewMarker(undefined, headSha)}`
-    : makeReviewMarker(undefined, headSha);
+      : `${trimmed}\n\n${makeReviewMarker(undefined, headSha, normalizedScope)}`
+    : makeReviewMarker(undefined, headSha, normalizedScope);
 
   const findLandedRequestChanges = async (): Promise<
     | { readonly found: true; readonly reviewId?: number }
@@ -2336,32 +2545,31 @@ export async function submitRequestChangesReview(
         r.state === "CHANGES_REQUESTED",
     );
     const normalizedStamped = stampedBody.trim();
-    const isBlockerUpgrade = normalizedStamped.includes(
-      BLOCKER_UPGRADE_REVIEW_MARKER,
-    );
+    const requestedUpgrade = parseBlockerUpgradeMarker(normalizedStamped);
     const requestedMarker = parseLoupeReviewMarker(normalizedStamped);
     const exact = matching.find(
       (r) => typeof r.body === "string" && r.body.trim() === normalizedStamped,
     );
     const markedForHead =
-      requestedMarker !== undefined
+      requestedUpgrade !== undefined
         ? matching.find((r) => {
-            if (
-              isBlockerUpgrade &&
-              !(
-                typeof r.body === "string" &&
-                r.body.includes(BLOCKER_UPGRADE_REVIEW_MARKER)
-              )
-            ) {
-              return false;
-            }
-            const parsed = parseLoupeReviewMarker(r.body);
+            const parsed = parseBlockerUpgradeMarker(r.body);
             return (
-              parsed?.sha === headSha &&
-              parsed.reviewer === requestedMarker.reviewer
+              parsed !== undefined &&
+              parsed.scope === requestedUpgrade.scope &&
+              parsed.reviewer === requestedUpgrade.reviewer
             );
           })
-        : undefined;
+        : requestedMarker !== undefined
+          ? matching.find((r) => {
+              const parsed = parseLoupeReviewMarker(r.body);
+              return (
+                parsed?.sha === headSha &&
+                parsed.reviewer === requestedMarker.reviewer &&
+                parsed.scope === requestedMarker.scope
+              );
+            })
+          : undefined;
     const existing = exact ?? markedForHead;
     if (!existing) return { found: false };
     return {
@@ -2454,9 +2662,10 @@ async function snapshotPriorComments(
   policy: PriorComments,
   logger: Logger,
   scope?: (path: string) => boolean,
+  commentScope?: string,
 ): Promise<PriorSnapshot> {
   if (policy === "keep") return EMPTY_SNAPSHOT;
-  const prefix = markerPrefix(reviewerName);
+  const prefix = markerPrefix(reviewerName, commentScope);
   try {
     const self = await getSelfLogin(octokit);
     if (policy === "delete") {
@@ -4522,6 +4731,8 @@ export type CombinedSummaryRow = {
   readonly scope: string;
   readonly takeaway?: string;
   readonly sha?: string;
+  /** Head SHA at which a scope-cleared baseline reset ran (separate from incremental baseline). */
+  readonly clearedSha?: string;
   readonly commitUrl?: string;
   readonly priorSha?: string;
   readonly resolvedCount?: number;
@@ -4573,6 +4784,7 @@ const summaryRowSchema = z.object({
   scope: z.string(),
   takeaway: z.string().optional(),
   sha: z.string().optional(),
+  clearedSha: z.string().optional(),
   commitUrl: z.string().optional(),
   priorSha: z.string().optional(),
   resolvedCount: z.number().int().nonnegative().optional(),
@@ -5297,9 +5509,13 @@ function formatNotRunFooter(entries: readonly CombinedSectionEntry[]): string {
 export function assembleCombinedSummary(
   sections: readonly CombinedSectionEntry[],
   ref?: PullRef,
+  opts?: { readonly scope?: string },
 ): string {
+  const normalizedScope = normalizeCommentScope(opts?.scope);
   const aggregate = aggregateVerdict(sections);
-  const heading = `## 🔍 Loupe review · ${aggregate.label}`;
+  const heading = normalizedScope
+    ? `## 🔍 Loupe review (${normalizedScope}) · ${aggregate.label}`
+    : `## 🔍 Loupe review · ${aggregate.label}`;
 
   const sorted = sections
     .map((entry, index) => ({ entry, index }))
@@ -5660,8 +5876,11 @@ function inferLegacySummaryRow(
   reviewer: string,
   content: string,
   ref?: PullRef,
+  scope?: string,
 ): CombinedSummaryRow {
-  const sha = shaFromMarker(content, summaryMarkerPrefix(reviewer));
+  const sha =
+    shaFromMarker(content, summaryMarkerPrefix(reviewer, scope)) ??
+    (scope ? shaFromMarker(content, summaryMarkerPrefix(reviewer)) : undefined);
   const commitUrl =
     sha && ref
       ? `https://github.com/${ref.owner}/${ref.repo}/commit/${sha}`
@@ -5705,7 +5924,11 @@ function inferLegacySummaryRow(
 }
 
 /** Rebuild the combined summary layout and overview table from the final sections. */
-export function refreshCombinedOverview(body: string, ref?: PullRef): string {
+export function refreshCombinedOverview(
+  body: string,
+  ref?: PullRef,
+  opts?: { readonly scope?: string },
+): string {
   const sections: CombinedSectionEntry[] = [];
   for (const match of body.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
@@ -5714,7 +5937,8 @@ export function refreshCombinedOverview(body: string, ref?: PullRef): string {
     const content = match[2];
     if (!reviewer || content === undefined) continue;
     const row =
-      parseSummaryRow(content) ?? inferLegacySummaryRow(reviewer, content, ref);
+      parseSummaryRow(content) ??
+      inferLegacySummaryRow(reviewer, content, ref, opts?.scope);
     sections.push({
       reviewer,
       row,
@@ -5723,7 +5947,7 @@ export function refreshCombinedOverview(body: string, ref?: PullRef): string {
     });
   }
   if (sections.length === 0) return body;
-  return assembleCombinedSummary(sections, ref);
+  return assembleCombinedSummary(sections, ref, opts);
 }
 
 type RenderReviewBodyInput = {
@@ -6272,6 +6496,8 @@ export async function cleanupStrandedThreads(
     clearedReason?: StrandedClearedReason;
     /** Head SHA stamped on stranded-cleared replies (`sha=<headSha>`). */
     headSha?: string;
+    /** Optional comment scope isolating thread ownership across concurrent workflows. */
+    commentScope?: string;
   },
 ): Promise<CleanupPriorResult> {
   const policy = options?.priorComments ?? "resolve";
@@ -6283,6 +6509,7 @@ export async function cleanupStrandedThreads(
     policy,
     logger,
     (path) => !headPaths.has(path),
+    options?.commentScope,
   );
   return cleanupPriorComments(octokit, ref, snapshot, logger, {
     ...(options?.clearedReason ? { reason: options.clearedReason } : {}),
@@ -6295,7 +6522,9 @@ export async function cleanupStrandedThreads(
  * active standalone summary to an explicit clean `Not run` row and zeroed
  * persisted state (keeping recorded review IDs for dismissal provenance), so a
  * prior `b: 1` summary no longer blocks stale `CHANGES_REQUESTED` dismissal
- * once the PR has no file left in scope. No-op without a prior summary.
+ * once the PR has no file left in scope. No-op without a prior summary unless
+ * a scoped bot has an orphaned prior-head `CHANGES_REQUESTED` review for this
+ * `(scope, reviewer)`.
  */
 export async function clearScopeClearedStandaloneSummary(
   octokit: Octokit,
@@ -6305,9 +6534,12 @@ export async function clearScopeClearedStandaloneSummary(
     readonly headSha: string;
     /** Unmatched `whenChanged`: also reset the delta baseline. */
     readonly resetBaseline?: boolean;
+    /** Optional comment scope isolating standalone summaries across concurrent workflows. */
+    readonly commentScope?: string;
   },
   logger: Logger,
 ): Promise<boolean> {
+  const normalizedScope = normalizeCommentScope(opts.commentScope);
   const self = await getSelfLogin(octokit);
   const comments = await listIssueComments(octokit, ref);
   // Provenance: exact self actor AND Loupe's own protected footer structure.
@@ -6319,36 +6551,111 @@ export async function clearScopeClearedStandaloneSummary(
     const body = comment.body;
     if (
       typeof body !== "string" ||
-      body.includes(COMBINED_SUMMARY_MARKER) ||
+      isAnyCombinedSummaryMarker(body) ||
       body.includes("<!-- loupe:summary:stale -->")
     ) {
       return false;
     }
-    footer = parseTrustedStandaloneFooter(body, opts.reviewerName);
+    footer = parseTrustedStandaloneFooter(
+      body,
+      opts.reviewerName,
+      normalizedScope,
+    );
     return footer !== undefined;
   });
   if (!prior || !footer) {
-    logger.info(
-      "No trusted standalone summary to clear for scope-cleared reviewer",
-      {
-        reviewer: opts.reviewerName ?? "default",
-      },
-    );
-    return false;
+    // No-op without a prior standalone summary unless this scoped bot run has
+    // an orphaned prior-head CHANGES_REQUESTED review for `(scope, reviewer)`
+    // (e.g. a first run crashed after submitting the review and before writing
+    // its summary). Creating the clearance summary only in that case avoids
+    // commenting on unrelated PRs while letting dismissal clear the orphan.
+    let hasOrphanedScopedReview = false;
+    if (
+      normalizedScope &&
+      isBotLogin(self) &&
+      typeof octokit.paginate === "function" &&
+      typeof octokit.pulls?.listReviews === "function" &&
+      typeof octokit.issues?.createComment === "function"
+    ) {
+      try {
+        const res = await paginateWithTruncation<ListedPullReview>(
+          octokit,
+          octokit.pulls.listReviews,
+          {
+            owner: ref.owner,
+            repo: ref.repo,
+            pull_number: ref.pull_number,
+            per_page: 100,
+          },
+        );
+        if (!res.truncated) {
+          const expectedReviewer = opts.reviewerName ?? "default";
+          hasOrphanedScopedReview = res.items.some((r) => {
+            if (
+              r.state !== "CHANGES_REQUESTED" ||
+              !isExactActor(r.user?.login, self) ||
+              typeof r.body !== "string"
+            ) {
+              return false;
+            }
+            if (!isLoupeReviewMarkerBody(r.body.trim())) return false;
+            const marker =
+              parseLoupeReviewMarker(r.body) ??
+              parseBlockerUpgradeMarker(r.body);
+            if (
+              !marker ||
+              marker.scope !== normalizedScope ||
+              marker.reviewer !== expectedReviewer
+            ) {
+              return false;
+            }
+            const reviewSha =
+              (typeof r.commit_id === "string" && r.commit_id.length > 0
+                ? r.commit_id
+                : undefined) ?? marker.sha;
+            return (
+              reviewSha !== undefined && !shaMatches(reviewSha, opts.headSha)
+            );
+          });
+        }
+      } catch (err: unknown) {
+        logger.warn(
+          "Could not check for orphaned scoped reviews before standalone scope-cleared no-op",
+          {
+            reviewer: opts.reviewerName ?? "default",
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+      }
+    }
+    if (!hasOrphanedScopedReview) {
+      logger.info(
+        "No trusted standalone summary to clear for scope-cleared reviewer",
+        {
+          reviewer: opts.reviewerName ?? "default",
+        },
+      );
+      return false;
+    }
   }
-  const reviewIds = mergePersistedReviewIds(footer.state?.reviewIds ?? [], []);
+  const reviewIds = mergePersistedReviewIds(footer?.state?.reviewIds ?? [], []);
   const title = opts.reviewerName
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
   const body = [
     `## 🔍 ${title}`,
     "➖ No changed files remain in this reviewer's scope; prior findings no longer apply.",
-    ...(opts.resetBaseline ? [makeBaselineResetMarker(opts.reviewerName)] : []),
+    ...(opts.resetBaseline
+      ? [makeBaselineResetMarker(opts.reviewerName, normalizedScope)]
+      : []),
     // Protected footer: adjacent marker lines, matching renderReviewBody.
     [
       encodeSummaryRow({
         verdict: "➖ Not run",
         scope: "No changed files in scope.",
+        ...(opts.resetBaseline && FULL_SHA_HEX_RE.test(opts.headSha)
+          ? { clearedSha: opts.headSha }
+          : {}),
         notRun: true,
         blockers: 0,
         unanchoredBlockers: 0,
@@ -6364,19 +6671,34 @@ export async function clearScopeClearedStandaloneSummary(
       // A baseline reset must not stamp `sha=`: a later lookup that misses the
       // reset line would otherwise advance the baseline to this head.
       opts.resetBaseline
-        ? makeShalessSummaryMarker(opts.reviewerName)
-        : makeSummaryMarker(opts.reviewerName, opts.headSha),
+        ? makeShalessSummaryMarker(opts.reviewerName, normalizedScope)
+        : makeSummaryMarker(opts.reviewerName, opts.headSha, normalizedScope),
     ].join("\n"),
   ].join("\n\n");
-  await octokit.issues.updateComment({
-    owner: ref.owner,
-    repo: ref.repo,
-    comment_id: prior.id,
-    body,
-  });
-  logger.info("Cleared scope-cleared reviewer summary", {
-    reviewer: opts.reviewerName ?? "default",
-  });
+  if (prior) {
+    await octokit.issues.updateComment({
+      owner: ref.owner,
+      repo: ref.repo,
+      comment_id: prior.id,
+      body,
+    });
+    logger.info("Cleared scope-cleared reviewer summary", {
+      reviewer: opts.reviewerName ?? "default",
+    });
+  } else {
+    await octokit.issues.createComment({
+      owner: ref.owner,
+      repo: ref.repo,
+      issue_number: ref.pull_number,
+      body,
+    });
+    logger.info(
+      "Created scope-cleared reviewer summary to clear orphaned review",
+      {
+        reviewer: opts.reviewerName ?? "default",
+      },
+    );
+  }
   return true;
 }
 
@@ -6471,11 +6793,14 @@ export type PostReviewOptions = {
    * blockers forward instead of letting this run's clean result clear them.
    */
   readonly preservePriorUnanchored?: boolean;
+  /** Optional comment scope isolating summary and incremental baseline markers across concurrent workflows. */
+  readonly commentScope?: string;
 };
 
 function priorReviewerSection(
   priorBody: string,
   reviewer: string,
+  scope?: string,
 ): string | undefined {
   const escaped = reviewer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const startRe = new RegExp(
@@ -6504,7 +6829,7 @@ function priorReviewerSection(
   const nextHeading = priorBody.indexOf("\n\n---\n\n## ", afterHeading);
   const footer = priorBody.indexOf("\n\n---\n\nUse `@loupe fix`", afterHeading);
   const combinedMarker = priorBody.indexOf(
-    "\n\n<!-- loupe:summary:combined -->",
+    `\n\n${makeCombinedSummaryMarker(scope)}`,
     afterHeading,
   );
   const candidates = [nextHeading, footer, combinedMarker].filter(
@@ -6513,8 +6838,12 @@ function priorReviewerSection(
   const end =
     candidates.length > 0 ? Math.min(...candidates) : priorBody.length;
   const section = priorBody.slice(start, end).trim();
+  const escapedKey = scopedReviewerKey(reviewer, scope).replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&",
+  );
   const marker = new RegExp(
-    `<!-- loupe:summary:${escaped} (?:sha=[0-9a-f]{7,40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->`,
+    `<!-- loupe:summary:${escapedKey} (?:sha=[0-9a-f]{7,40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->`,
   ).exec(section);
   return marker ? section : undefined;
 }
@@ -6581,8 +6910,14 @@ function preserveSkippedSummarySections(
   body: string,
   priorBody?: string,
   ref?: PullRef,
+  opts?: {
+    readonly scope?: string;
+    readonly supersededReviewers?: ReadonlySet<string>;
+  },
 ): string {
   if (!priorBody) return body;
+  const normalizedScope = normalizeCommentScope(opts?.scope);
+  const supersededReviewers = opts?.supersededReviewers;
 
   const priorStateParsed = parseSummaryState(priorBody);
   const priorState =
@@ -6600,7 +6935,14 @@ function preserveSkippedSummarySections(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
     (section, reviewer: string, content: string) => {
       presentReviewers.add(reviewer);
-      const priorSection = priorReviewerSection(priorBody, reviewer);
+      if (supersededReviewers?.has(reviewer)) {
+        return section;
+      }
+      const priorSection = priorReviewerSection(
+        priorBody,
+        reviewer,
+        normalizedScope,
+      );
       if (isNoUpdateStub(content)) {
         if (priorSection) {
           // Preserve a prior completed section while a reviewer is still running on
@@ -6624,7 +6966,9 @@ function preserveSkippedSummarySections(
         return section;
       }
       const parsedRow = parseSummaryRow(content);
-      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      const row =
+        parsedRow ??
+        inferLegacySummaryRow(reviewer, content, ref, normalizedScope);
       const counts = rowCounts(row);
       // A scope-cleared section (no PR file left in this reviewer's scope) is
       // an authoritative clean replacement: never carry prior unanchored
@@ -6664,13 +7008,16 @@ function preserveSkippedSummarySections(
       if (
         !reviewer ||
         content === undefined ||
-        presentReviewers.has(reviewer)
+        presentReviewers.has(reviewer) ||
+        supersededReviewers?.has(reviewer)
       ) {
         continue;
       }
       if (isNoUpdateStub(content)) continue;
       const parsedRow = parseSummaryRow(content);
-      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      const row =
+        parsedRow ??
+        inferLegacySummaryRow(reviewer, content, ref, normalizedScope);
       const persisted = rowToPersistedReviewerState(row, content);
       const priorFooterState = priorState?.reviewers[reviewer];
       // A baseline-reset section must survive later partial updates: dropping
@@ -6681,7 +7028,10 @@ function preserveSkippedSummarySections(
         (priorFooterState !== undefined &&
           isPersistedReviewerBlocking(priorFooterState)) ||
         (!parsedRow && row.verdict === "Previous review") ||
-        hasMarkerLine(content, makeBaselineResetMarker(reviewer));
+        hasMarkerLine(
+          content,
+          makeBaselineResetMarker(reviewer, normalizedScope),
+        );
       if (shouldPreserve) {
         presentReviewers.add(reviewer);
         absentPreserved.push(
@@ -6699,7 +7049,11 @@ function preserveSkippedSummarySections(
   return marked.replace(
     /## ([^\n]+)\n\n(_Not run: [^\n]*_|\u23F8\uFE0F Skipped: [^\n]*)(?=\n\n---|$)/g,
     (stub, reviewer: string) => {
-      const priorSection = priorReviewerSection(priorBody, reviewer);
+      const priorSection = priorReviewerSection(
+        priorBody,
+        reviewer,
+        normalizedScope,
+      );
       return priorSection ? markUnchangedSection(priorSection) : stub;
     },
   );
@@ -6708,6 +7062,8 @@ function preserveSkippedSummarySections(
 export type UpsertCombinedSummaryOptions = {
   /** Numeric GitHub review IDs created with `event: "REQUEST_CHANGES"` in this run. */
   readonly createdReviewIds?: readonly number[];
+  /** Optional comment scope isolating this combined summary from sibling workflows. */
+  readonly scope?: string;
   /** Receive the merged summary before attempting the GitHub write. */
   readonly onPreparedBody?: (body: string) => void;
 };
@@ -6723,6 +7079,8 @@ type ListedIssueComment = {
   readonly id: number;
   readonly node_id?: string | null;
   readonly body?: string | null;
+  readonly created_at?: string;
+  readonly updated_at?: string;
   readonly user?: { readonly login?: string | null } | null;
 };
 
@@ -6733,6 +7091,8 @@ export async function upsertCombinedSummary(
   body: string,
   opts?: UpsertCombinedSummaryOptions,
 ): Promise<UpsertCombinedSummaryResult> {
+  const scope = normalizeCommentScope(opts?.scope);
+  const scopeOpts = scope ? { scope } : undefined;
   const self = await getSelfLogin(octokit);
   const { items: comments, truncated: commentsTruncated } =
     await paginateWithTruncation<ListedIssueComment>(
@@ -6745,23 +7105,114 @@ export async function upsertCombinedSummary(
         per_page: 100,
       },
     );
+  const selfComments = comments.filter((comment) =>
+    isExactActor(comment.user?.login, self),
+  );
+  const orderedSelfComments = orderSummaryCommentsByRecency(selfComments, self);
   // Only a comment with Loupe's own combined-summary structure (heading first,
-  // marker as the last line) is the prior summary. A shared-PAT comment that
-  // merely quotes the marker is neither overwritten nor trusted for state.
+  // matching scope marker as the last line) is the prior summary. Choose the
+  // most recently updated same-scope summary (matching `getLastReviewed`) so
+  // preserved sections, blocker state, and baselines stay consistent when
+  // concurrent runs created duplicate combined comments. A shared-PAT comment
+  // that merely quotes the marker is neither overwritten nor trusted.
   let priorTrusted: ReturnType<typeof parseTrustedCombinedSummary>;
-  const prior = [...comments].reverse().find((comment) => {
-    if (!isExactActor(comment.user?.login, self)) return false;
-    priorTrusted = parseTrustedCombinedSummary(comment.body);
+  const prior = orderedSelfComments.find((comment) => {
+    priorTrusted = parseTrustedCombinedSummary(comment.body, scope);
     return priorTrusted !== undefined;
   });
-  const mergedBody = refreshCombinedOverview(
-    preserveSkippedSummarySections(body, prior?.body ?? undefined, ref),
+  // Collect any active duplicate same-scope combined summaries created by a
+  // concurrent first-run race so their blocking sections, unanchored blocker
+  // counts, and recorded review IDs are folded into the main summary (including
+  // visible rows and overview) before retiring the duplicates as stale.
+  const duplicateCombinedSummaries: Array<{
+    readonly id: number;
+    readonly node_id?: string | null;
+    readonly body: string;
+    readonly state?: PersistedSummaryState;
+  }> = [];
+  const duplicateCombinedIds = new Set<number>();
+  for (const comment of orderedSelfComments) {
+    if (
+      comment.id === prior?.id ||
+      typeof comment.body !== "string" ||
+      comment.body.includes("<!-- loupe:summary:stale -->")
+    ) {
+      continue;
+    }
+    const dupCombined = parseTrustedCombinedSummary(comment.body, scope);
+    if (dupCombined) {
+      duplicateCombinedIds.add(comment.id);
+      duplicateCombinedSummaries.push({
+        id: comment.id,
+        node_id: comment.node_id,
+        body: comment.body,
+        ...(dupCombined.state ? { state: dupCombined.state } : {}),
+      });
+    }
+  }
+  // If `prior` already recorded an authoritative clean full reassessment (or
+  // scope-cleared reset) for a reviewer, older duplicate summaries must not
+  // resurrect that reviewer's superseded blocker even if retiring the
+  // duplicate transiently failed on an earlier run.
+  const priorClearedReviewers = new Set<string>();
+  if (prior?.body) {
+    for (const match of prior.body.matchAll(
+      /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+    )) {
+      const rev = match[1];
+      const content = match[2];
+      if (!rev || content === undefined) continue;
+      const row = parseSummaryRow(content);
+      if (!row) continue;
+      const counts = rowCounts(row);
+      const isCleanFullOrScopeCleared =
+        isScopeClearedSection(content, row) ||
+        (!content.includes(DELTA_RUN_MARKER) &&
+          !row.priorSha &&
+          !isNoUpdateStub(content) &&
+          !row.notRun &&
+          !counts.failed &&
+          !counts.degraded &&
+          !counts.skipped &&
+          !counts.running &&
+          counts.blockers === 0 &&
+          (row.unanchoredBlockers ?? 0) === 0 &&
+          (row.carriedUnanchoredBlockers ?? 0) === 0);
+      if (isCleanFullOrScopeCleared) {
+        priorClearedReviewers.add(rev);
+      }
+    }
+  }
+  let preservedBody = preserveSkippedSummarySections(
+    body,
+    prior?.body ?? undefined,
     ref,
+    scopeOpts,
   );
-  // A reviewer whose section resets its baseline counts as present: never
-  // retain an older `sha=` marker for it. A degraded section without a `sha=`
-  // baseline is intentionally omitted from `currentReviewers` so any prior
-  // complete `sha=` baseline is carried forward in the trailer.
+  for (const dup of duplicateCombinedSummaries) {
+    preservedBody = preserveSkippedSummarySections(
+      preservedBody,
+      dup.body,
+      ref,
+      {
+        ...(scope ? { scope } : {}),
+        supersededReviewers: priorClearedReviewers,
+      },
+    );
+  }
+  let mergedBody = refreshCombinedOverview(preservedBody, ref, scopeOpts);
+  // A reviewer whose section in this run's `body` sets a baseline or resets
+  // it always takes precedence. Preserved sections copied from `prior` can
+  // still be superseded by a newer same-scope standalone summary that is about
+  // to be marked stale. A degraded section without a `sha=` baseline is
+  // intentionally omitted so any prior complete `sha=` baseline carries over.
+  const newRunReviewers = new Set(
+    [
+      ...body.matchAll(
+        /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|<!-- loupe:baseline-reset:([^\s]+) -->/g,
+      ),
+    ].map((match) => match[1] ?? match[2]),
+  );
   const currentReviewers = new Set(
     [
       ...mergedBody.matchAll(
@@ -6770,57 +7221,130 @@ export async function upsertCombinedSummary(
     ].map((match) => match[1] ?? match[2]),
   );
   // Retain at most one marker per reviewer not present in this run, always
-  // keeping the most recent marker (preferring non-stale comments over stale
-  // legacy comments) so getLastReviewed never regresses to an older SHA.
+  // keeping the most recent marker (preferring active comments over stale
+  // comments and newer update timestamps over older ones, matching
+  // `getLastReviewed` recency) so neither combined nor same-scope standalone
+  // summaries can roll back a newer baseline or reset. Sibling scopes'
+  // combined and standalone comments are excluded so markers never leak.
   const latestRetainedByReviewer = new Map<string, string>();
-  const selfComments = comments.filter((comment) =>
-    isExactActor(comment.user?.login, self),
-  );
-  const staleSelfComments = selfComments.filter((comment) =>
-    comment.body?.includes("<!-- loupe:summary:stale -->"),
-  );
+  const supersededPreservedTokens = new Set<string>();
   const activeSelfComments = selfComments.filter(
     (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
   );
-  for (const comment of [...staleSelfComments, ...activeSelfComments]) {
-    for (const resetMatch of comment.body?.matchAll(
-      /<!-- loupe:baseline-reset:([^\s]+) -->/g,
-    ) ?? []) {
-      const resetReviewer = resetMatch[1];
-      if (resetReviewer) latestRetainedByReviewer.delete(resetReviewer);
-    }
+  const commentsForRetainedScan: readonly ListedIssueComment[] = [
+    ...orderedSelfComments,
+  ]
+    .reverse()
+    .filter(
+      (comment) =>
+        comment === prior ||
+        !isAnyCombinedSummaryMarker(comment.body) ||
+        parseTrustedCombinedSummary(comment.body, scope) !== undefined,
+    );
+  const commentTimestamp = (
+    comment: ListedIssueComment,
+  ): number | undefined => {
+    const parsed = Date.parse(comment.updated_at ?? comment.created_at ?? "");
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  const commentIndexByRef = new Map(comments.map((c, idx) => [c, idx]));
+  const priorTimestamp = prior ? commentTimestamp(prior) : undefined;
+  const priorCommentIndex = prior ? (commentIndexByRef.get(prior) ?? -1) : -1;
+  for (const comment of commentsForRetainedScan) {
+    const stamp = commentTimestamp(comment);
+    const commentIndex = commentIndexByRef.get(comment) ?? -1;
+    const isStrictlyNewerThanPrior =
+      comment !== prior &&
+      !comment.body?.includes("<!-- loupe:summary:stale -->") &&
+      priorTimestamp !== undefined &&
+      stamp !== undefined &&
+      (stamp > priorTimestamp ||
+        (stamp === priorTimestamp && commentIndex > priorCommentIndex));
     for (const match of comment.body?.matchAll(
       /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
     ) ?? []) {
-      const reviewer = match[1];
+      const token = match[1];
       const sha = match[2];
-      if (
-        !reviewer ||
-        !sha ||
-        reviewer === "combined" ||
-        reviewer === "stale" ||
-        currentReviewers.has(reviewer)
-      ) {
+      if (!token || !sha || newRunReviewers.has(token)) {
         continue;
       }
-      latestRetainedByReviewer.set(reviewer, makeSummaryMarker(reviewer, sha));
+      const parsedToken = parseSummaryMarkerToken(token);
+      if (!parsedToken || parsedToken.scope !== scope) {
+        continue;
+      }
+      if (currentReviewers.has(token)) {
+        if (isStrictlyNewerThanPrior) {
+          supersededPreservedTokens.add(token);
+          latestRetainedByReviewer.set(
+            token,
+            makeSummaryMarker(parsedToken.reviewer, sha, scope),
+          );
+        }
+        continue;
+      }
+      latestRetainedByReviewer.set(
+        token,
+        makeSummaryMarker(parsedToken.reviewer, sha, scope),
+      );
     }
+    for (const resetMatch of comment.body?.matchAll(
+      /<!-- loupe:baseline-reset:([^\s]+) -->/g,
+    ) ?? []) {
+      const resetToken = resetMatch[1];
+      if (!resetToken || newRunReviewers.has(resetToken)) continue;
+      const parsedReset = parseSummaryMarkerToken(resetToken);
+      if (!parsedReset || parsedReset.scope !== scope) continue;
+      if (currentReviewers.has(resetToken)) {
+        if (isStrictlyNewerThanPrior) {
+          supersededPreservedTokens.add(resetToken);
+          latestRetainedByReviewer.set(
+            resetToken,
+            makeBaselineResetMarker(parsedReset.reviewer, scope),
+          );
+        }
+        continue;
+      }
+      latestRetainedByReviewer.set(
+        resetToken,
+        makeBaselineResetMarker(parsedReset.reviewer, scope),
+      );
+    }
+  }
+  if (supersededPreservedTokens.size > 0) {
+    mergedBody = mergedBody.replace(
+      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->/g,
+      (
+        full,
+        summaryToken: string | undefined,
+        resetToken: string | undefined,
+      ) => {
+        const token = summaryToken ?? resetToken;
+        return token && supersededPreservedTokens.has(token) ? "" : full;
+      },
+    );
   }
 
   const isLegacySummaryComment = (commentBody: string): boolean => {
     if (
-      commentBody.includes(COMBINED_SUMMARY_MARKER) ||
+      isAnyCombinedSummaryMarker(commentBody) ||
       commentBody.includes("<!-- loupe:summary:stale -->")
     ) {
       return false;
     }
-    return /(?:^|\n)<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->\s*$/.test(
-      commentBody.trim(),
-    );
+    const match =
+      /(?:^|\n)<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->\s*$/.exec(
+        commentBody.trim(),
+      );
+    if (!match?.[1]) return false;
+    const parsed = parseSummaryMarkerToken(match[1]);
+    if (!parsed) return false;
+    return parsed.scope === scope;
   };
 
   // Build compact protected state footer surviving the 65,000-char body cap.
-  // Prior state comes only from the trusted summary's protected footer.
+  // Prior state comes only from trusted same-scope combined summaries (the
+  // selected `prior` plus any duplicate combined summaries created by a
+  // concurrent first-run race).
   const priorState = prior ? priorTrusted?.state : undefined;
   const persistedReviewers: Record<string, PersistedReviewerState> = {};
   for (const match of mergedBody.matchAll(
@@ -6830,7 +7354,8 @@ export async function upsertCombinedSummary(
     const content = match[2];
     if (!reviewer || content === undefined) continue;
     const parsedRow = parseSummaryRow(content);
-    const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+    const row =
+      parsedRow ?? inferLegacySummaryRow(reviewer, content, ref, scope);
     let persisted = rowToPersistedReviewerState(row, content);
     // Only a clean, non-degraded full reassessment (or a scope-cleared run,
     // where no PR file remains in this reviewer's scope) may clear prior
@@ -6845,12 +7370,30 @@ export async function upsertCombinedSummary(
         persisted.d === 1 ||
         persisted.s === 1 ||
         persisted.r === 1);
-    if (cannotClearPriorUnanchored && prior?.body) {
-      const priorSection = priorReviewerSection(prior.body, reviewer);
-      const carried = extractPriorUnanchoredBlockers(
-        priorSection ?? "",
-        priorState?.reviewers[reviewer],
-      );
+    if (cannotClearPriorUnanchored) {
+      let carried = 0;
+      if (prior?.body) {
+        const priorSection = priorReviewerSection(prior.body, reviewer, scope);
+        carried = Math.max(
+          carried,
+          extractPriorUnanchoredBlockers(
+            priorSection ?? "",
+            priorState?.reviewers[reviewer],
+          ),
+        );
+      }
+      if (!priorClearedReviewers.has(reviewer)) {
+        for (const dup of duplicateCombinedSummaries) {
+          const dupSection = priorReviewerSection(dup.body, reviewer, scope);
+          carried = Math.max(
+            carried,
+            extractPriorUnanchoredBlockers(
+              dupSection ?? "",
+              dup.state?.reviewers[reviewer],
+            ),
+          );
+        }
+      }
       if (carried > persisted.u) {
         persisted = {
           ...persisted,
@@ -6862,37 +7405,91 @@ export async function upsertCombinedSummary(
     persistedReviewers[reviewer] = persisted;
   }
   // Retain prior blocking reviewer state entries that were absent from sections
-  // (e.g. after extreme compaction or partial reviewer-filtered runs).
+  // (e.g. after extreme compaction, partial reviewer-filtered runs, or a
+  // concurrent first-run race that created duplicate same-scope summaries).
+  const sectionReviewers = new Set(Object.keys(persistedReviewers));
+  const mergeBlockingReviewerState = (
+    a: PersistedReviewerState,
+    b: PersistedReviewerState,
+  ): PersistedReviewerState => ({
+    b: Math.max(a.b, b.b),
+    u: Math.max(a.u, b.u),
+    ...(a.f === 1 || b.f === 1 ? { f: 1 as const } : {}),
+    ...(a.d === 1 || b.d === 1 ? { d: 1 as const } : {}),
+    ...(a.s === 1 || b.s === 1 ? { s: 1 as const } : {}),
+    ...(a.r === 1 || b.r === 1 ? { r: 1 as const } : {}),
+  });
+  const retainBlockingReviewer = (
+    reviewer: string,
+    state: PersistedReviewerState,
+  ): void => {
+    if (sectionReviewers.has(reviewer) || !isPersistedReviewerBlocking(state)) {
+      return;
+    }
+    const existing = persistedReviewers[reviewer];
+    persistedReviewers[reviewer] = existing
+      ? mergeBlockingReviewerState(existing, state)
+      : state;
+  };
   if (priorState) {
     for (const [reviewer, state] of Object.entries(priorState.reviewers)) {
-      if (
-        !Object.hasOwn(persistedReviewers, reviewer) &&
-        isPersistedReviewerBlocking(state)
-      ) {
-        persistedReviewers[reviewer] = state;
+      retainBlockingReviewer(reviewer, state);
+    }
+  }
+  for (const dup of duplicateCombinedSummaries) {
+    if (dup.state) {
+      for (const [reviewer, state] of Object.entries(dup.state.reviewers)) {
+        if (!priorClearedReviewers.has(reviewer)) {
+          retainBlockingReviewer(reviewer, state);
+        }
       }
+    }
+    for (const match of dup.body.matchAll(
+      /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+    )) {
+      const reviewer = match[1];
+      const content = match[2];
+      if (
+        !reviewer ||
+        content === undefined ||
+        sectionReviewers.has(reviewer) ||
+        priorClearedReviewers.has(reviewer)
+      ) {
+        continue;
+      }
+      const parsedRow = parseSummaryRow(content);
+      const row =
+        parsedRow ?? inferLegacySummaryRow(reviewer, content, ref, scope);
+      retainBlockingReviewer(
+        reviewer,
+        rowToPersistedReviewerState(row, content),
+      );
     }
   }
   // Only import recorded review IDs from validated Loupe summary comments
-  // (the existing combined summary or active standalone reviewer summaries),
-  // never from arbitrary comments authored under a shared PAT that happen to
-  // quote a `loupe:state` fragment.
+  // (the existing combined summary or active standalone reviewer summaries
+  // matching this scope), never from arbitrary comments authored under a
+  // shared PAT that happen to quote a `loupe:state` fragment.
   const priorReviewIds: number[] = [];
   if (priorState?.reviewIds) {
     priorReviewIds.push(...priorState.reviewIds);
   }
+  for (const dup of duplicateCombinedSummaries) {
+    if (dup.state?.reviewIds) {
+      priorReviewIds.push(...dup.state.reviewIds);
+    }
+  }
   for (const comment of activeSelfComments) {
-    if (
-      comment.id === prior?.id ||
-      typeof comment.body !== "string" ||
-      !isLegacySummaryComment(comment.body)
-    ) {
+    if (comment.id === prior?.id || typeof comment.body !== "string") {
+      continue;
+    }
+    if (!isLegacySummaryComment(comment.body)) {
       continue;
     }
     // Strict standalone structure (Loupe heading first, protected footer
     // last): quoted or prose-wrapped markers never import review IDs.
     const trusted = parseAnyTrustedStandaloneSummary(comment.body);
-    if (trusted?.state?.reviewIds) {
+    if (trusted && trusted.scope === scope && trusted.state?.reviewIds) {
       priorReviewIds.push(...trusted.state.reviewIds);
     }
   }
@@ -6913,7 +7510,7 @@ export async function upsertCombinedSummary(
   const retainedUnique = [...latestRetainedByReviewer.values()];
   const mandatoryTrailer = [
     ...(stateMarker ? [stateMarker] : []),
-    COMBINED_SUMMARY_MARKER,
+    makeCombinedSummaryMarker(scope),
   ].join("\n\n");
   const trailer = [...retainedUnique, mandatoryTrailer].join("\n\n");
   const FINAL_COMBINED_CAP = 65_000;
@@ -6964,24 +7561,29 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
   }
 }`;
 
-  // Preserve legacy comments for history, tag them as stale, and best-effort
-  // minimize them as OUTDATED only after the replacement exists.
+  // Preserve legacy comments and reconciled duplicate same-scope combined
+  // summaries for history, tag them as stale, and best-effort minimize them as
+  // OUTDATED only after the consolidated replacement exists.
   for (const comment of comments) {
     if (
       comment.id !== prior?.id &&
       isExactActor(comment.user?.login, self) &&
       typeof comment.body === "string" &&
-      isLegacySummaryComment(comment.body)
+      (isLegacySummaryComment(comment.body) ||
+        duplicateCombinedIds.has(comment.id))
     ) {
+      const staleNotice = duplicateCombinedIds.has(comment.id)
+        ? "> ℹ️ This duplicate Loupe summary has been consolidated into the main summary."
+        : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
       try {
         await octokit.issues.updateComment({
           owner: ref.owner,
           repo: ref.repo,
           comment_id: comment.id,
-          body: `${comment.body.trim()}\n\n> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.\n\n<!-- loupe:summary:stale -->`,
+          body: `${comment.body.trim()}\n\n${staleNotice}\n\n<!-- loupe:summary:stale -->`,
         });
       } catch {
-        // The combined summary is already live; a legacy-tagging failure must
+        // The combined summary is already live; a stale-tagging failure must
         // not turn a completed review into a failed one.
       }
       const nodeId = (comment as { node_id?: unknown }).node_id;
@@ -7033,6 +7635,7 @@ async function hasActiveRequestChangesForHead(
   octokit: Octokit,
   ref: PullRef,
   headSha: string,
+  commentScope?: string,
 ): Promise<boolean> {
   if (
     typeof octokit.paginate !== "function" ||
@@ -7040,6 +7643,7 @@ async function hasActiveRequestChangesForHead(
   ) {
     return false;
   }
+  const expectedScope = normalizeCommentScope(commentScope);
   try {
     const self = await getSelfLogin(octokit);
     const reviews = (await octokit.paginate(
@@ -7055,12 +7659,14 @@ async function hasActiveRequestChangesForHead(
       readonly user?: { readonly login?: string | null } | null;
       readonly state?: string;
       readonly commit_id?: string | null;
+      readonly body?: string | null;
     }>;
     return reviews.some(
       (r) =>
         isSameActor(r.user?.login, self) &&
         r.state === "CHANGES_REQUESTED" &&
-        r.commit_id === headSha,
+        r.commit_id === headSha &&
+        parseReviewBodyScope(r.body) === expectedScope,
     );
   } catch {
     return false;
@@ -7078,6 +7684,7 @@ export async function postReview(
 ): Promise<string> {
   const policy = opts.priorComments ?? "resolve";
   const degraded = opts.diagnostics ? isDegraded(opts.diagnostics) : false;
+  const commentScope = normalizeCommentScope(opts.commentScope);
 
   // Snapshot first, reconcile/post second, clean up fixed/stale threads last:
   // a failed post must never leave the PR with its old comments gone and no
@@ -7093,6 +7700,7 @@ export async function postReview(
           policy,
           logger,
           scopeFor(opts.refreshPaths, opts.headPaths),
+          commentScope,
         );
 
   const overflow = opts.overflow ?? [];
@@ -7192,8 +7800,12 @@ export async function postReview(
   const title = opts.reviewerName
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
-  const tag = makeMarker(opts.reviewerName, opts.headSha);
-  const reviewTag = makeReviewMarker(opts.reviewerName, opts.headSha);
+  const tag = makeMarker(opts.reviewerName, opts.headSha, commentScope);
+  const reviewTag = makeReviewMarker(
+    opts.reviewerName,
+    opts.headSha,
+    commentScope,
+  );
   const commitUrl = `https://github.com/${ref.owner}/${ref.repo}/commit/${opts.headSha}`;
   const scope = scopeLabel(opts.fileCount);
 
@@ -7421,7 +8033,12 @@ export async function postReview(
     !reconciliation?.upgradedToBlocker;
   const alreadyRequestedChangesForHead =
     keptBlockerOnly &&
-    (await hasActiveRequestChangesForHead(octokit, ref, opts.headSha));
+    (await hasActiveRequestChangesForHead(
+      octokit,
+      ref,
+      opts.headSha,
+      commentScope,
+    ));
   const needsKeptBlockerReassertion =
     keptBlockerOnly && !alreadyRequestedChangesForHead;
   if (alreadyRequestedChangesForHead) {
@@ -7635,6 +8252,13 @@ export async function postReview(
             c.original_commit_id === opts.headSha ||
             (typeof c.body === "string" && c.body.includes(tag));
           if (!belongsToHead) return;
+          const parsedMarker =
+            typeof c.body === "string" ? parseFindingMarker(c.body) : undefined;
+          if (commentScope !== undefined) {
+            if (parsedMarker?.scope !== commentScope) return;
+          } else if (parsedMarker?.scope !== undefined) {
+            return;
+          }
           const key =
             typeof c.id === "number"
               ? `id:${c.id}`
@@ -7745,6 +8369,7 @@ export async function postReview(
           return (
             parsed !== undefined &&
             parsed.reviewer === expectedReviewer &&
+            parsed.scope === commentScope &&
             parsed.sha === opts.headSha
           );
         });
@@ -8179,10 +8804,13 @@ export async function postReview(
         (comment) =>
           comment.user?.login === self &&
           typeof comment.body === "string" &&
-          !comment.body.includes(COMBINED_SUMMARY_MARKER) &&
+          !isAnyCombinedSummaryMarker(comment.body) &&
           !comment.body.includes("<!-- loupe:summary:stale -->") &&
-          parseTrustedStandaloneFooter(comment.body, opts.reviewerName) !==
-            undefined,
+          parseTrustedStandaloneFooter(
+            comment.body,
+            opts.reviewerName,
+            commentScope,
+          ) !== undefined,
       );
     const priorBody = priorStandaloneSummary?.body ?? undefined;
     const standaloneReviewerKey = opts.reviewerName ?? "default";
@@ -8191,6 +8819,7 @@ export async function postReview(
     const trustedPriorFooter = parseTrustedStandaloneFooter(
       priorBody,
       opts.reviewerName,
+      commentScope,
     );
     priorStandaloneSha = trustedPriorFooter?.sha;
     const priorState = trustedPriorFooter?.state;
@@ -8244,8 +8873,9 @@ export async function postReview(
         opts.reviewerName,
         opts.headSha,
         priorCompleteSha,
+        commentScope,
       )
-    : makeSummaryMarker(opts.reviewerName, opts.headSha);
+    : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
 
   const summaryBody = renderReviewBody({
     ref,
@@ -8610,6 +9240,8 @@ export type DismissStaleRequestChangesOptions = {
    * `allowAnchoredInlineBlockers` (chat dismiss trusts no bot clearance).
    */
   readonly inRunClearedThreadIds?: ReadonlySet<string>;
+  /** Optional comment scope isolating dismissal to reviews recorded by that scope's summary. */
+  readonly scope?: string;
   /** Optional dismissal message passed to `pulls.dismissReview`. */
   readonly message?: string;
 };
@@ -8708,6 +9340,7 @@ function checkCombinedSummaryBlocking(
   body: string,
   allowAnchoredInlineBlockers: boolean,
   ref?: PullRef,
+  scope?: string,
 ): string | undefined {
   const stateParsed = parseSummaryState(body);
   if (stateParsed.found && !stateParsed.valid) {
@@ -8761,7 +9394,8 @@ function checkCombinedSummaryBlocking(
     }
     for (const { reviewer, content } of sections) {
       const parsedRow = parseSummaryRow(content);
-      const row = parsedRow ?? inferLegacySummaryRow(reviewer, content, ref);
+      const row =
+        parsedRow ?? inferLegacySummaryRow(reviewer, content, ref, scope);
       if (!parsedRow && row.verdict === "Previous review") {
         return "unparseable-combined-summary";
       }
@@ -8866,6 +9500,7 @@ type ListedPullReview = {
   readonly id?: number;
   readonly state?: string;
   readonly commit_id?: string | null;
+  readonly submitted_at?: string | null;
   readonly body?: string | null;
   readonly user?: { readonly login?: string | null } | null;
 };
@@ -8888,8 +9523,23 @@ async function checkLoupeReviewProvenance(
   self: string,
   recordedReviewIds: ReadonlySet<number>,
   logger: Logger,
+  expectedScope?: string | null,
 ): Promise<ProvenanceCheckResult> {
   if (typeof review.id !== "number") return { verdict: "not-loupe" };
+
+  // When scoped (`string`) or unscoped-only (`null`), reject any review whose
+  // body marker explicitly belongs to another scope.
+  const reviewBodyScope = parseReviewBodyScope(review.body);
+  if (
+    typeof expectedScope === "string" &&
+    reviewBodyScope !== undefined &&
+    reviewBodyScope !== expectedScope
+  ) {
+    return { verdict: "not-loupe" };
+  }
+  if (expectedScope === null && reviewBodyScope !== undefined) {
+    return { verdict: "not-loupe" };
+  }
 
   // Primary provenance: exact review ID recorded by Loupe in its own summary
   // state footer (authored by `self`). Immune to shared-PAT human spoofing
@@ -8945,12 +9595,18 @@ async function checkLoupeReviewProvenance(
     return { verdict: "not-loupe" };
   }
 
-  const allCommentsAreLoupe = reviewComments.every(
-    (c) =>
-      isExactActor(c.user?.login, self) &&
-      typeof c.body === "string" &&
-      Boolean(parseFindingMarker(c.body)),
-  );
+  const allCommentsAreLoupe = reviewComments.every((c) => {
+    if (!isExactActor(c.user?.login, self) || typeof c.body !== "string") {
+      return false;
+    }
+    const marker = parseFindingMarker(c.body);
+    if (!marker) return false;
+    if (expectedScope === null && marker.scope !== undefined) return false;
+    if (typeof expectedScope === "string" && marker.scope !== expectedScope) {
+      return false;
+    }
+    return true;
+  });
   if (!allCommentsAreLoupe) {
     return { verdict: "not-loupe" };
   }
@@ -9279,11 +9935,114 @@ export async function dismissStaleLoupeRequestChanges(
     };
   }
 
+  const scope = normalizeCommentScope(opts.scope);
+  const parseTimestampMs = (raw?: string | null): number | undefined => {
+    const t = Date.parse(raw ?? "");
+    return Number.isFinite(t) ? t : undefined;
+  };
+  const isAuthoritativeUnrecordedClearance = (
+    content: string,
+    row: CombinedSummaryRow | undefined,
+  ): boolean => {
+    if (!row) return false;
+    if (isScopeClearedSection(content, row)) return true;
+    const counts = rowCounts(row);
+    if (
+      content.includes(DELTA_RUN_MARKER) ||
+      Boolean(row.priorSha) ||
+      isNoUpdateStub(content) ||
+      Boolean(row.notRun) ||
+      counts.failed ||
+      counts.degraded ||
+      counts.skipped ||
+      counts.running ||
+      counts.blockers > 0 ||
+      (row.unanchoredBlockers ?? 0) > 0 ||
+      (row.carriedUnanchoredBlockers ?? 0) > 0
+    ) {
+      return false;
+    }
+    return true;
+  };
+  const extractClearedCombinedReviewerShas = (
+    body: string,
+    expectedScope: string,
+  ): Map<string, string> => {
+    const cleared = new Map<string, string>();
+    for (const match of body.matchAll(
+      /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+    )) {
+      const reviewer = match[1];
+      const content = match[2];
+      if (!reviewer || content === undefined) continue;
+      const parsedRow = parseSummaryRow(content);
+      if (!isAuthoritativeUnrecordedClearance(content, parsedRow)) {
+        continue;
+      }
+      const lines = summaryLines(content);
+      const lastLine = lines[lines.length - 1] ?? "";
+      const markerMatch =
+        /^<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40}) -->$/.exec(lastLine);
+      if (markerMatch?.[1] && markerMatch[2]) {
+        const parsed = parseSummaryMarkerToken(markerMatch[1]);
+        if (
+          parsed &&
+          parsed.scope === expectedScope &&
+          parsed.reviewer === reviewer
+        ) {
+          cleared.set(reviewer, markerMatch[2]);
+        }
+        continue;
+      }
+      // Scope-cleared baseline resets intentionally omit `sha=` from the
+      // summary marker so incremental baselines stay reset; verify them via
+      // the explicit `clearedSha` clearance metadata on `loupe:row`.
+      if (
+        parsedRow &&
+        isScopeClearedSection(content, parsedRow) &&
+        lastLine === makeBaselineResetMarker(reviewer, expectedScope) &&
+        parsedRow.clearedSha &&
+        FULL_SHA_HEX_RE.test(parsedRow.clearedSha)
+      ) {
+        cleared.set(reviewer, parsedRow.clearedSha);
+      }
+    }
+    return cleared;
+  };
+  type ClearedReviewerRecord = {
+    readonly sha: string;
+    readonly summaryTimeMs?: number;
+    readonly fromCurrentRun: boolean;
+  };
+  const clearedReviewers = new Map<string, ClearedReviewerRecord>();
+  const recordClearedReviewer = (
+    entryScope: string,
+    reviewer: string,
+    sha: string,
+    meta: {
+      readonly summaryTimeMs?: number;
+      readonly fromCurrentRun: boolean;
+    },
+  ): void => {
+    const key = `${entryScope}\0${reviewer}`;
+    const existing = clearedReviewers.get(key);
+    if (
+      !existing ||
+      (meta.fromCurrentRun && !existing.fromCurrentRun) ||
+      (meta.summaryTimeMs !== undefined &&
+        (existing.summaryTimeMs === undefined ||
+          meta.summaryTimeMs > existing.summaryTimeMs))
+    ) {
+      clearedReviewers.set(key, { sha, ...meta });
+    }
+  };
+
   if (opts.combinedSummaryBody !== undefined) {
     const summaryReason = checkCombinedSummaryBlocking(
       opts.combinedSummaryBody,
       allowAnchored,
       ref,
+      scope,
     );
     if (summaryReason) {
       logger.debug(
@@ -9292,9 +10051,19 @@ export async function dismissStaleLoupeRequestChanges(
       );
       return { dismissedReviewIds: [], skippedReason: summaryReason };
     }
-    collectRecordedIds(
-      parseTrustedCombinedSummary(opts.combinedSummaryBody)?.state,
+    const parsedCombined = parseTrustedCombinedSummary(
+      opts.combinedSummaryBody,
+      scope,
     );
+    collectRecordedIds(parsedCombined?.state);
+    if (scope && parsedCombined) {
+      for (const [reviewer, sha] of extractClearedCombinedReviewerShas(
+        opts.combinedSummaryBody,
+        scope,
+      )) {
+        recordClearedReviewer(scope, reviewer, sha, { fromCurrentRun: true });
+      }
+    }
   } else {
     if (typeof octokit.issues?.listComments !== "function") {
       return {
@@ -9305,11 +10074,15 @@ export async function dismissStaleLoupeRequestChanges(
     let issueComments: ReadonlyArray<{
       readonly user?: { readonly login?: string | null } | null;
       readonly body?: string | null;
+      readonly created_at?: string;
+      readonly updated_at?: string;
     }>;
     try {
       const res = await paginateWithTruncation<{
         readonly user?: { readonly login?: string | null } | null;
         readonly body?: string | null;
+        readonly created_at?: string;
+        readonly updated_at?: string;
       }>(octokit, octokit.issues.listComments, {
         owner: ref.owner,
         repo: ref.repo,
@@ -9337,30 +10110,211 @@ export async function dismissStaleLoupeRequestChanges(
     // Only Loupe's own combined structure counts: a newer shared-PAT comment
     // quoting the combined marker must neither stand in for the real summary
     // (hiding its blocking state) nor contribute recorded review IDs.
-    const combined = [...issueComments]
-      .reverse()
-      .find(
-        (c) =>
-          isExactActor(c.user?.login, self) &&
-          typeof c.body === "string" &&
-          parseTrustedCombinedSummary(c.body) !== undefined,
-      );
-    let foundSummary = false;
-    if (combined && typeof combined.body === "string") {
-      foundSummary = true;
-      const summaryReason = checkCombinedSummaryBlocking(
-        combined.body,
-        allowAnchored,
-        ref,
-      );
-      if (summaryReason) {
-        logger.debug(
-          "Keeping Loupe REQUEST_CHANGES review: combined summary still records blocking state",
-          { reason: summaryReason },
-        );
-        return { dismissedReviewIds: [], skippedReason: summaryReason };
+    // Match `upsertCombinedSummary`'s recency order so duplicate summaries for
+    // the same scope select the comment that was actually updated most recently.
+    const combinedByScope = new Map<
+      string,
+      {
+        readonly body: string;
+        readonly state?: PersistedSummaryState;
+        readonly scope?: string;
+        readonly summaryTimeMs?: number;
+        readonly extraDuplicates: Array<{
+          readonly body: string;
+          readonly state?: PersistedSummaryState;
+        }>;
       }
-      collectRecordedIds(parseTrustedCombinedSummary(combined.body)?.state);
+    >();
+    for (const c of orderSummaryCommentsByRecency(issueComments, self)) {
+      if (typeof c.body !== "string") {
+        continue;
+      }
+      const parsed = parseTrustedCombinedSummary(c.body, scope ?? "*");
+      if (!parsed) continue;
+      const scopeKey = parsed.scope ?? "";
+      const existing = combinedByScope.get(scopeKey);
+      if (!existing) {
+        const summaryTimeMs = parseTimestampMs(c.updated_at ?? c.created_at);
+        combinedByScope.set(scopeKey, {
+          body: c.body,
+          ...(parsed.state ? { state: parsed.state } : {}),
+          ...(parsed.scope ? { scope: parsed.scope } : {}),
+          ...(summaryTimeMs !== undefined ? { summaryTimeMs } : {}),
+          extraDuplicates: [],
+        });
+      } else {
+        // Keep older duplicate same-scope combined summaries so we verify every
+        // blocking reviewer they recorded is covered and cleared by the
+        // authoritative summary before importing any review IDs from them.
+        existing.extraDuplicates.push({
+          body: c.body,
+          ...(parsed.state ? { state: parsed.state } : {}),
+        });
+      }
+    }
+    const checkOlderDuplicateCombinedSummaryBlocking = (
+      dup: { readonly body: string; readonly state?: PersistedSummaryState },
+      winning: {
+        readonly body: string;
+        readonly state?: PersistedSummaryState;
+        readonly scope?: string;
+      },
+    ): string | undefined => {
+      const winningSections = new Map<string, string>();
+      for (const match of winning.body.matchAll(
+        /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+      )) {
+        const reviewer = match[1];
+        const content = match[2];
+        if (reviewer && content !== undefined) {
+          winningSections.set(reviewer, content);
+        }
+      }
+      const isCoveredAndCleared = (
+        reviewer: string,
+        reason: string,
+      ): boolean => {
+        const winContent = winningSections.get(reviewer);
+        if (winContent === undefined) return false;
+        const winRow = parseSummaryRow(winContent);
+        if (reason === "preserved-blockers") {
+          return (
+            winRow !== undefined &&
+            !isNoUpdateStub(winContent) &&
+            (isScopeClearedSection(winContent, winRow) || !winRow.notRun)
+          );
+        }
+        return isAuthoritativeUnrecordedClearance(winContent, winRow);
+      };
+
+      const dupStateParsed = parseSummaryState(dup.body);
+      if (dupStateParsed.found && !dupStateParsed.valid) {
+        return "unparseable-combined-summary";
+      }
+      if (dup.state) {
+        for (const [reviewer, rState] of Object.entries(dup.state.reviewers)) {
+          const reason = checkPersistedReviewerBlocking(rState, allowAnchored);
+          if (reason && !isCoveredAndCleared(reviewer, reason)) {
+            return reason;
+          }
+        }
+      }
+
+      const startMarkers = [
+        ...dup.body.matchAll(/<!-- loupe:section:([^\s]+):start -->/g),
+      ];
+      const endMarkers = [
+        ...dup.body.matchAll(/<!-- loupe:section:([^\s]+):end -->/g),
+      ];
+      const dupSections: Array<{
+        readonly reviewer: string;
+        readonly content: string;
+      }> = [];
+      for (const match of dup.body.matchAll(
+        /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+      )) {
+        const reviewer = match[1];
+        const content = match[2];
+        if (reviewer && content !== undefined) {
+          dupSections.push({ reviewer, content });
+        }
+      }
+      const dupState = dup.state;
+      const dupCleanlyTrimmed =
+        dupState !== undefined &&
+        Object.keys(dupState.reviewers).length > 0 &&
+        dup.body.includes("_(summary trimmed to fit GitHub comment limit)_") &&
+        startMarkers.every(
+          (m) => m[1] !== undefined && Object.hasOwn(dupState.reviewers, m[1]),
+        );
+
+      if (startMarkers.length > 0 || endMarkers.length > 0) {
+        if (
+          (dupSections.length !== startMarkers.length ||
+            dupSections.length !== endMarkers.length) &&
+          !dupCleanlyTrimmed
+        ) {
+          return "unparseable-combined-summary";
+        }
+        for (const { reviewer, content } of dupSections) {
+          const parsedRow = parseSummaryRow(content);
+          const row =
+            parsedRow ??
+            inferLegacySummaryRow(reviewer, content, ref, winning.scope);
+          if (!parsedRow && row.verdict === "Previous review") {
+            if (
+              !isCoveredAndCleared(reviewer, "unparseable-combined-summary")
+            ) {
+              return "unparseable-combined-summary";
+            }
+            continue;
+          }
+          const reason = checkSummaryRowBlocking(row, content, allowAnchored);
+          if (reason && !isCoveredAndCleared(reviewer, reason)) {
+            return reason;
+          }
+        }
+        return undefined;
+      }
+
+      if (!dup.state || Object.keys(dup.state.reviewers).length === 0) {
+        return checkCombinedSummaryBlocking(
+          dup.body,
+          allowAnchored,
+          ref,
+          winning.scope,
+        );
+      }
+      return undefined;
+    };
+    let foundSummary = false;
+    if (combinedByScope.size > 0) {
+      foundSummary = true;
+      for (const combined of combinedByScope.values()) {
+        const summaryReason = checkCombinedSummaryBlocking(
+          combined.body,
+          allowAnchored,
+          ref,
+          combined.scope,
+        );
+        if (summaryReason) {
+          logger.debug(
+            "Keeping Loupe REQUEST_CHANGES review: combined summary still records blocking state",
+            { reason: summaryReason },
+          );
+          return { dismissedReviewIds: [], skippedReason: summaryReason };
+        }
+        for (const dup of combined.extraDuplicates) {
+          const dupReason = checkOlderDuplicateCombinedSummaryBlocking(
+            dup,
+            combined,
+          );
+          if (dupReason) {
+            logger.debug(
+              "Keeping Loupe REQUEST_CHANGES review: older duplicate combined summary still records unassessed blocking state",
+              { reason: dupReason },
+            );
+            return { dismissedReviewIds: [], skippedReason: dupReason };
+          }
+        }
+        collectRecordedIds(combined.state);
+        for (const dup of combined.extraDuplicates) {
+          collectRecordedIds(dup.state);
+        }
+        if (combined.scope) {
+          for (const [reviewer, sha] of extractClearedCombinedReviewerShas(
+            combined.body,
+            combined.scope,
+          )) {
+            recordClearedReviewer(combined.scope, reviewer, sha, {
+              fromCurrentRun: false,
+              ...(combined.summaryTimeMs !== undefined
+                ? { summaryTimeMs: combined.summaryTimeMs }
+                : {}),
+            });
+          }
+        }
+      }
     } else if (opts.requireCombinedSummary) {
       return {
         dismissedReviewIds: [],
@@ -9368,16 +10322,26 @@ export async function dismissStaleLoupeRequestChanges(
       };
     }
 
-    const standaloneSummaries = issueComments.filter(
-      (c) =>
-        isExactActor(c.user?.login, self) &&
-        typeof c.body === "string" &&
-        !c.body.includes(COMBINED_SUMMARY_MARKER) &&
-        !c.body.includes("<!-- loupe:summary:stale -->") &&
-        /<!-- loupe:summary:(?!combined\b|stale\b)[^\s]+(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/.test(
-          c.body,
-        ),
-    );
+    const standaloneSummaries = issueComments.filter((c) => {
+      if (
+        !isExactActor(c.user?.login, self) ||
+        typeof c.body !== "string" ||
+        isAnyCombinedSummaryMarker(c.body) ||
+        c.body.includes("<!-- loupe:summary:stale -->")
+      ) {
+        return false;
+      }
+      for (const match of c.body.matchAll(
+        /<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
+      )) {
+        const token = match[1];
+        if (!token) continue;
+        const parsed = parseSummaryMarkerToken(token);
+        if (!parsed) continue;
+        if (!scope || parsed.scope === scope) return true;
+      }
+      return false;
+    });
     for (const summary of standaloneSummaries) {
       if (typeof summary.body !== "string") continue;
       foundSummary = true;
@@ -9392,7 +10356,33 @@ export async function dismissStaleLoupeRequestChanges(
         );
         return { dismissedReviewIds: [], skippedReason: summaryReason };
       }
-      collectRecordedIds(parseAnyTrustedStandaloneSummary(summary.body)?.state);
+      const trusted = parseAnyTrustedStandaloneSummary(summary.body);
+      if (!scope || trusted?.scope === scope) {
+        collectRecordedIds(trusted?.state);
+        const parsedRow = parseSummaryRow(summary.body);
+        const clearedSha =
+          trusted?.sha ??
+          (parsedRow &&
+          isScopeClearedSection(summary.body, parsedRow) &&
+          parsedRow.clearedSha &&
+          FULL_SHA_HEX_RE.test(parsedRow.clearedSha)
+            ? parsedRow.clearedSha
+            : undefined);
+        if (
+          trusted?.scope &&
+          trusted.reviewer &&
+          clearedSha &&
+          isAuthoritativeUnrecordedClearance(summary.body, parsedRow)
+        ) {
+          const summaryTimeMs = parseTimestampMs(
+            summary.updated_at ?? summary.created_at,
+          );
+          recordClearedReviewer(trusted.scope, trusted.reviewer, clearedSha, {
+            fromCurrentRun: false,
+            ...(summaryTimeMs !== undefined ? { summaryTimeMs } : {}),
+          });
+        }
+      }
     }
 
     if (opts.requireSummary && !foundSummary) {
@@ -9400,10 +10390,110 @@ export async function dismissStaleLoupeRequestChanges(
     }
   }
 
+  // An unrecorded scoped bot review (e.g. a prior run crashed before writing
+  // its summary footer) may be dismissed ONLY when a trusted clean summary for
+  // that exact `(scope, reviewer)` covers the current run head and strictly
+  // postdates the review. Otherwise fail closed and leave the review in place.
+  const isUnrecordedScopedBotReviewCleared = (
+    r: ListedPullReview,
+    requiredScope?: string,
+  ): boolean => {
+    if (!isBotLogin(self)) return false;
+    if (
+      !isLoupeReviewMarkerBody(typeof r.body === "string" ? r.body.trim() : "")
+    ) {
+      return false;
+    }
+    const parsedReviewMarker =
+      parseLoupeReviewMarker(r.body) ?? parseBlockerUpgradeMarker(r.body);
+    if (!parsedReviewMarker?.scope || !parsedReviewMarker.reviewer) {
+      return false;
+    }
+    if (
+      requiredScope !== undefined &&
+      parsedReviewMarker.scope !== requiredScope
+    ) {
+      return false;
+    }
+    const reviewSha =
+      (typeof r.commit_id === "string" && r.commit_id.length > 0
+        ? r.commit_id
+        : undefined) ?? parsedReviewMarker.sha;
+    if (reviewSha === undefined || shaMatches(reviewSha, opts.runHeadSha)) {
+      return false;
+    }
+    const clearance = clearedReviewers.get(
+      `${parsedReviewMarker.scope}\0${parsedReviewMarker.reviewer}`,
+    );
+    if (!clearance || !shaMatches(clearance.sha, opts.runHeadSha)) {
+      return false;
+    }
+    if (!clearance.fromCurrentRun) {
+      const reviewTimeMs = parseTimestampMs(r.submitted_at);
+      if (
+        clearance.summaryTimeMs === undefined ||
+        reviewTimeMs === undefined ||
+        clearance.summaryTimeMs <= reviewTimeMs
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Isolate dismissal by scope:
+  // - Scoped run (`scope` set): only consider CHANGES_REQUESTED reviews
+  //   explicitly recorded by this scope's summary (or a superseded prior-head
+  //   bot review whose exact `(scope, reviewer)` passed fresh clearance at the
+  //   current head), and never reviews stamped with another scope's marker.
+  // - Unscoped run supplying only its own `combinedSummaryBody`: restrict to
+  //   the unscoped namespace (`expectedScope = null`), excluding reviews
+  //   stamped with any scoped marker so an unscoped workflow never dismisses a
+  //   sibling scoped workflow's unanchored blocker.
+  // - PR-wide mode (`scope` unset and `combinedSummaryBody` omitted): every
+  //   present scope's summary was checked above; unrecorded prior-head scoped
+  //   bot reviews require fresh, postdating clearance for their own
+  //   `(scope, reviewer)`.
+  const expectedReviewScope: string | null | undefined =
+    scope ?? (opts.combinedSummaryBody !== undefined ? null : undefined);
+  const scopedCandidateReviews = scope
+    ? candidateReviews.filter((r) => {
+        if (
+          typeof r.id !== "number" ||
+          (!recordedReviewIds.has(r.id) &&
+            !isUnrecordedScopedBotReviewCleared(r, scope))
+        ) {
+          return false;
+        }
+        const bodyScope = parseReviewBodyScope(r.body);
+        return bodyScope === undefined || bodyScope === scope;
+      })
+    : expectedReviewScope === null
+      ? candidateReviews.filter(
+          (r) => parseReviewBodyScope(r.body) === undefined,
+        )
+      : candidateReviews.filter((r) => {
+          const bodyScope = parseReviewBodyScope(r.body);
+          if (bodyScope === undefined) return true;
+          if (typeof r.id === "number" && recordedReviewIds.has(r.id)) {
+            return true;
+          }
+          return isUnrecordedScopedBotReviewCleared(r);
+        });
+  if (
+    (scope || expectedReviewScope === null) &&
+    scopedCandidateReviews.length === 0
+  ) {
+    return {
+      dismissedReviewIds: [],
+      skippedReason: "no-scoped-loupe-reviews",
+    };
+  }
+
   // Verify Loupe provenance for every candidate review.
   const verifiedReviewIds: number[] = [];
   const seenIds = new Set<number>();
-  for (const review of candidateReviews) {
+  for (const review of scopedCandidateReviews) {
     if (typeof review.id !== "number" || seenIds.has(review.id)) continue;
     const provenance = await checkLoupeReviewProvenance(
       octokit,
@@ -9412,6 +10502,7 @@ export async function dismissStaleLoupeRequestChanges(
       self,
       recordedReviewIds,
       logger,
+      expectedReviewScope,
     );
     if (provenance.verdict === "truncated") {
       return {
@@ -9456,7 +10547,18 @@ export async function dismissStaleLoupeRequestChanges(
         );
         return "truncated-thread-scan";
       }
-      const blockingThreads = allThreads.filter(
+      // When dismissing only one scope's (or only unscoped) verified reviews,
+      // apply the thread clearance gate to that namespace's threads so sibling
+      // scopes' unresolvable threads (cleared by sibling runs with their own
+      // `inRunClearedThreadIds`) never deadlock dismissal. Keep the PR-wide
+      // gate across all scopes for PR-wide dismissal (`expectedReviewScope === undefined`).
+      const scopedThreads =
+        expectedReviewScope === undefined
+          ? allThreads
+          : expectedReviewScope === null
+            ? allThreads.filter((t) => t.scope === undefined)
+            : allThreads.filter((t) => t.scope === expectedReviewScope);
+      const blockingThreads = scopedThreads.filter(
         (t) => t.severity !== "warning" && t.severity !== "nit",
       );
       const unresolvedBlocking: LoupeThread[] = [];
