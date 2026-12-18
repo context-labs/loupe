@@ -31,6 +31,7 @@ import {
   filterScopedPaths,
   findDuplicateEnsembleLeg,
   findingFingerprintMarker,
+  formatCheckRunName,
   formatInlineComment,
   formatModelDisplay,
   formatModelList,
@@ -1115,12 +1116,11 @@ function getChecksApi(
 }
 
 function checkRunNameForConfig(config: Config): string | undefined {
-  const parts = [config.commentScope, config.reviewerFilter].filter(
-    (part): part is string => Boolean(part),
-  );
-  return parts.length > 0
-    ? `${DEFAULT_CHECK_RUN_NAME} (${parts.join(" / ")})`
-    : undefined;
+  if (!config.commentScope && !config.reviewerFilter) return undefined;
+  return formatCheckRunName({
+    ...(config.commentScope ? { scope: config.commentScope } : {}),
+    ...(config.reviewerFilter ? { reviewerFilter: config.reviewerFilter } : {}),
+  });
 }
 
 const DEFAULT_SIGNAL_FINALIZE_TIMEOUT_MS = 4_000;

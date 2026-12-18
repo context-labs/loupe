@@ -5411,14 +5411,14 @@ describe("static scope pre-filtering and summary upsert coalescing", () => {
     ]);
     expect(create).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: "Loupe Review (api-subrepo)",
+        name: "Loupe Review [api-subrepo]",
         external_id: "loupe-review:api-subrepo",
       }),
     );
     expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
         check_run_id: 811,
-        name: "Loupe Review (api-subrepo)",
+        name: "Loupe Review [api-subrepo]",
         external_id: "loupe-review:api-subrepo",
       }),
     );

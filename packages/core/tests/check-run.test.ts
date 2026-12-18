@@ -11,6 +11,7 @@ import {
   checkRunExternalId,
   collectCheckRunAnnotations,
   createInProgressCheckRun,
+  formatCheckRunName,
   MAX_CHECK_RUN_ANNOTATIONS,
   publishReviewCheckRun,
   type CheckRunAggregate,
@@ -1280,6 +1281,17 @@ describe("degraded coverage and in_progress check-run lifecycle", () => {
       `${CHECK_RUN_EXTERNAL_ID}:frontend`,
     );
 
+    // Scoped runs use `[<scope>]` so a full run with `commentScope: "code"`
+    // never collides with an unscoped reviewer-filtered run (`Loupe Review (code)`).
+    expect(formatCheckRunName()).toBe("Loupe Review");
+    expect(formatCheckRunName({ reviewerFilter: "code" })).toBe(
+      "Loupe Review (code)",
+    );
+    expect(formatCheckRunName({ scope: "code" })).toBe("Loupe Review [code]");
+    expect(formatCheckRunName({ scope: "code", reviewerFilter: "code" })).toBe(
+      "Loupe Review [code] (code)",
+    );
+
     const logger = makeLogger();
     const create = vi.fn(async () => ({ data: { id: 201 } }));
     const started = await createInProgressCheckRun(asOctokit({ create }), ref, {
@@ -1294,7 +1306,7 @@ describe("degraded coverage and in_progress check-run lifecycle", () => {
     });
     expect(create).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: "Loupe Review (frontend)",
+        name: "Loupe Review [frontend]",
         external_id: `${CHECK_RUN_EXTERNAL_ID}:frontend`,
       }),
     );
@@ -1340,13 +1352,13 @@ describe("degraded coverage and in_progress check-run lifecycle", () => {
     });
     expect(listForRef).toHaveBeenCalledWith(
       expect.objectContaining({
-        check_name: "Loupe Review (frontend)",
+        check_name: "Loupe Review [frontend]",
       }),
     );
     expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
         check_run_id: 302,
-        name: "Loupe Review (frontend)",
+        name: "Loupe Review [frontend]",
         external_id: `${CHECK_RUN_EXTERNAL_ID}:frontend`,
       }),
     );

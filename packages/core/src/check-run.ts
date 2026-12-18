@@ -38,6 +38,24 @@ export function checkRunExternalId(scope?: string): string {
     : CHECK_RUN_EXTERNAL_ID;
 }
 
+/**
+ * Compute the GitHub Check Run name for an optional `commentScope` and/or
+ * single-reviewer filter. Scoped runs use `[<scope>]` so they never collide
+ * with unscoped reviewer-filtered runs (`Loupe Review (<reviewer>)`) in
+ * GitHub branch protection.
+ */
+export function formatCheckRunName(opts?: {
+  readonly scope?: string;
+  readonly reviewerFilter?: string;
+}): string {
+  const scope = normalizeCommentScope(opts?.scope);
+  const reviewer = opts?.reviewerFilter?.trim() || undefined;
+  const parts: string[] = [DEFAULT_CHECK_RUN_NAME];
+  if (scope) parts.push(`[${scope}]`);
+  if (reviewer) parts.push(`(${reviewer})`);
+  return parts.join(" ");
+}
+
 const MAX_ANNOTATION_TITLE = 255;
 const MAX_ANNOTATION_MESSAGE = 4_000;
 /** GitHub caps output.summary and output.text at 65,535 chars; stay well under. */
@@ -806,9 +824,7 @@ export async function createInProgressCheckRun(
   const { logger } = opts;
   const scope = normalizeCommentScope(opts.scope);
   const externalId = checkRunExternalId(scope);
-  const name =
-    opts.name?.trim() ||
-    (scope ? `${DEFAULT_CHECK_RUN_NAME} (${scope})` : DEFAULT_CHECK_RUN_NAME);
+  const name = opts.name?.trim() || formatCheckRunName({ scope });
   try {
     const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
       ?.checks;
@@ -889,9 +905,7 @@ export async function publishReviewCheckRun(
   const { logger } = opts;
   const scope = normalizeCommentScope(opts.scope);
   const externalId = checkRunExternalId(scope);
-  const name =
-    opts.name?.trim() ||
-    (scope ? `${DEFAULT_CHECK_RUN_NAME} (${scope})` : DEFAULT_CHECK_RUN_NAME);
+  const name = opts.name?.trim() || formatCheckRunName({ scope });
   try {
     const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
       ?.checks;

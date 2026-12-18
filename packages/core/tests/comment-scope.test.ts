@@ -1894,4 +1894,240 @@ describe("commentScope isolation", () => {
     expect(result).toEqual({ dismissedReviewIds: [751] });
     expect(dismissedIds).toEqual([751]);
   });
+
+  it("picks the most recently updated duplicate combined summary per scope during dismissal", async () => {
+    const logger = makeLogger();
+    const dismissedIds: number[] = [];
+
+    // Seed two duplicate combined summaries for "frontend":
+    // - Comment 1 (created earlier, updated MORE recently) was cleared cleanly at SHA_B
+    //   and records reviewId 810.
+    // - Comment 2 (created later, never updated) still records 1 blocker at SHA_A.
+    const storedComments: {
+      id: number;
+      node_id: string;
+      created_at: string;
+      updated_at: string;
+      body: string;
+      user: { login: string };
+    }[] = [];
+    const seedOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: storedComments.map((c) => ({ ...c })),
+        })),
+        createComment: vi.fn(async (params: { body: string }) => {
+          const id = storedComments.length + 1;
+          storedComments.push({
+            id,
+            node_id: `IC_${id}`,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:10:00Z",
+            body: params.body,
+            user: { login: "loupe-bot[bot]" },
+          });
+          return { data: { id } };
+        }),
+        updateComment: vi.fn(),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      graphql: vi.fn(async () => ({})),
+    } as unknown as Octokit;
+
+    const cleanSummary = await upsertCombinedSummary(
+      seedOctokit,
+      REF,
+      assembleCombinedSummary(
+        [makeSection("code", SHA_B, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      { scope: "frontend", createdReviewIds: [810] },
+    );
+    const obsoleteBlockingSummary = [
+      assembleCombinedSummary(
+        [makeSection("code", SHA_A, { scope: "frontend", blockers: 1 })],
+        REF,
+        { scope: "frontend" },
+      ),
+      makeCombinedSummaryMarker("frontend"),
+    ].join("\n\n");
+
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: [
+            {
+              id: 1,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:10:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: cleanSummary.body,
+            },
+            {
+              id: 2,
+              created_at: "2026-01-01T00:01:00Z",
+              updated_at: "2026-01-01T00:02:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: obsoleteBlockingSummary,
+            },
+          ],
+        })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: SHA_B } },
+        })),
+        listReviews: vi.fn(async () => ({
+          data: [
+            {
+              id: 810,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_A,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_A, "frontend"),
+            },
+          ],
+        })),
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+        dismissReview: vi.fn(async (params: { review_id: number }) => {
+          dismissedIds.push(params.review_id);
+          return { data: { id: params.review_id } };
+        }),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    const result = await dismissStaleLoupeRequestChanges(octokit, REF, logger, {
+      runHeadSha: SHA_B,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+      requireSummary: true,
+    });
+    expect(result).toEqual({ dismissedReviewIds: [810] });
+    expect(dismissedIds).toEqual([810]);
+  });
+
+  it("does not allow PR-wide dismissal to clear a prior-head scoped review whose own scope never passed clearance", async () => {
+    const logger = makeLogger();
+    const dismissedIds: number[] = [];
+    const cleanFrontendSummary = [
+      assembleCombinedSummary(
+        [makeSection("code", SHA_B, { scope: "frontend" })],
+        REF,
+        { scope: "frontend" },
+      ),
+      makeCombinedSummaryMarker("frontend"),
+    ].join("\n\n");
+
+    const octokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "loupe-bot[bot]" },
+        })),
+      },
+      issues: {
+        listComments: vi.fn(async () => ({
+          data: [
+            // Only "frontend" published a clean summary; "backend" was canceled
+            // after posting its unanchored blocker and has NO summary on the PR.
+            {
+              id: 1,
+              created_at: "2026-01-01T00:00:00Z",
+              user: { login: "loupe-bot[bot]" },
+              body: cleanFrontendSummary,
+            },
+          ],
+        })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: SHA_B } },
+        })),
+        listReviews: vi.fn(async () => ({
+          data: [
+            // "frontend" prior-head bot review: eligible because "frontend" cleared.
+            {
+              id: 820,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_A,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_A, "frontend"),
+            },
+            // "backend" prior-head bot review: MUST NOT be dismissed because
+            // no summary for "backend" was checked and cleared.
+            {
+              id: 821,
+              state: "CHANGES_REQUESTED",
+              commit_id: SHA_A,
+              user: { login: "loupe-bot[bot]" },
+              body: makeReviewMarker("code", SHA_A, "backend"),
+            },
+          ],
+        })),
+        listCommentsForReview: vi.fn(async () => ({ data: [] })),
+        dismissReview: vi.fn(async (params: { review_id: number }) => {
+          dismissedIds.push(params.review_id);
+          return { data: { id: params.review_id } };
+        }),
+      },
+      paginate: vi.fn(
+        async (
+          fn: (p: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+    } as unknown as Octokit;
+
+    const result = await dismissStaleLoupeRequestChanges(octokit, REF, logger, {
+      runHeadSha: SHA_B,
+      hasActiveBlockers: false,
+      degraded: false,
+      incomplete: false,
+      requireSummary: true,
+    });
+    expect(result).toEqual({ dismissedReviewIds: [820] });
+    expect(dismissedIds).toEqual([820]);
+  });
 });

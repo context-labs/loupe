@@ -9643,6 +9643,7 @@ export async function dismissStaleLoupeRequestChanges(
   }
 
   const scope = normalizeCommentScope(opts.scope);
+  const clearedScopes = new Set<string>();
 
   if (opts.combinedSummaryBody !== undefined) {
     const summaryReason = checkCombinedSummaryBlocking(
@@ -9658,9 +9659,14 @@ export async function dismissStaleLoupeRequestChanges(
       );
       return { dismissedReviewIds: [], skippedReason: summaryReason };
     }
-    collectRecordedIds(
-      parseTrustedCombinedSummary(opts.combinedSummaryBody, scope)?.state,
+    const parsedCombined = parseTrustedCombinedSummary(
+      opts.combinedSummaryBody,
+      scope,
     );
+    collectRecordedIds(parsedCombined?.state);
+    if (scope && parsedCombined) {
+      clearedScopes.add(scope);
+    }
   } else {
     if (typeof octokit.issues?.listComments !== "function") {
       return {
@@ -9671,11 +9677,15 @@ export async function dismissStaleLoupeRequestChanges(
     let issueComments: ReadonlyArray<{
       readonly user?: { readonly login?: string | null } | null;
       readonly body?: string | null;
+      readonly created_at?: string;
+      readonly updated_at?: string;
     }>;
     try {
       const res = await paginateWithTruncation<{
         readonly user?: { readonly login?: string | null } | null;
         readonly body?: string | null;
+        readonly created_at?: string;
+        readonly updated_at?: string;
       }>(octokit, octokit.issues.listComments, {
         owner: ref.owner,
         repo: ref.repo,
@@ -9703,8 +9713,8 @@ export async function dismissStaleLoupeRequestChanges(
     // Only Loupe's own combined structure counts: a newer shared-PAT comment
     // quoting the combined marker must neither stand in for the real summary
     // (hiding its blocking state) nor contribute recorded review IDs.
-    // When scoped, inspect only that scope's combined summary; when unscoped,
-    // inspect the latest combined summary for every scope present on the PR.
+    // Match `upsertCombinedSummary`'s recency order so duplicate summaries for
+    // the same scope select the comment that was actually updated most recently.
     const combinedByScope = new Map<
       string,
       {
@@ -9713,8 +9723,8 @@ export async function dismissStaleLoupeRequestChanges(
         readonly scope?: string;
       }
     >();
-    for (const c of [...issueComments].reverse()) {
-      if (!isExactActor(c.user?.login, self) || typeof c.body !== "string") {
+    for (const c of orderSummaryCommentsByRecency(issueComments, self)) {
+      if (typeof c.body !== "string") {
         continue;
       }
       const parsed = parseTrustedCombinedSummary(c.body, scope ?? "*");
@@ -9746,6 +9756,9 @@ export async function dismissStaleLoupeRequestChanges(
           return { dismissedReviewIds: [], skippedReason: summaryReason };
         }
         collectRecordedIds(combined.state);
+        if (combined.scope) {
+          clearedScopes.add(combined.scope);
+        }
       }
     } else if (opts.requireCombinedSummary) {
       return {
@@ -9791,6 +9804,9 @@ export async function dismissStaleLoupeRequestChanges(
       const trusted = parseAnyTrustedStandaloneSummary(summary.body);
       if (!scope || trusted?.scope === scope) {
         collectRecordedIds(trusted?.state);
+        if (trusted?.scope) {
+          clearedScopes.add(trusted.scope);
+        }
       }
     }
 
@@ -9801,14 +9817,17 @@ export async function dismissStaleLoupeRequestChanges(
 
   // Isolate dismissal by scope:
   // - Scoped run (`scope` set): only consider CHANGES_REQUESTED reviews
-  //   explicitly recorded by this scope's summary (and never stamped with
-  //   another scope's marker).
+  //   explicitly recorded by this scope's summary (or a superseded prior-head
+  //   bot review stamped with this scope once this scope's summary passed
+  //   clearance), and never reviews stamped with another scope's marker.
   // - Unscoped run supplying only its own `combinedSummaryBody`: restrict to
   //   the unscoped namespace (`expectedScope = null`), excluding reviews
   //   stamped with any scoped marker so an unscoped workflow never dismisses a
   //   sibling scoped workflow's unanchored blocker.
   // - PR-wide mode (`scope` unset and `combinedSummaryBody` omitted): every
-  //   scope's summary was checked above, so all Loupe reviews are eligible.
+  //   present scope's summary was checked above; unrecorded prior-head scoped
+  //   bot reviews are eligible only when a trusted summary for that candidate's
+  //   own scope passed clearance.
   const expectedReviewScope: string | null | undefined =
     scope ?? (opts.combinedSummaryBody !== undefined ? null : undefined);
   const scopedCandidateReviews = scope
@@ -9822,6 +9841,7 @@ export async function dismissStaleLoupeRequestChanges(
           reviewSha !== undefined && reviewSha !== opts.runHeadSha;
         const isUnrecordedScopedBotReview =
           isBotLogin(self) &&
+          clearedScopes.has(scope) &&
           isSupersededPriorHead &&
           parseReviewBodyScope(r.body) === scope &&
           isLoupeReviewMarkerBody(
@@ -9846,7 +9866,14 @@ export async function dismissStaleLoupeRequestChanges(
           if (typeof r.id === "number" && recordedReviewIds.has(r.id)) {
             return true;
           }
-          if (!isBotLogin(self)) return false;
+          if (!isBotLogin(self) || !clearedScopes.has(bodyScope)) return false;
+          if (
+            !isLoupeReviewMarkerBody(
+              typeof r.body === "string" ? r.body.trim() : "",
+            )
+          ) {
+            return false;
+          }
           const parsedReviewMarker = parseLoupeReviewMarker(r.body);
           const reviewSha =
             (typeof r.commit_id === "string" && r.commit_id.length > 0
