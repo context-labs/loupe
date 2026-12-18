@@ -82,11 +82,13 @@ emits usage, Loupe includes reported token, cache, and cost metrics in the log a
 `diagnostics.usage`. Standalone token and cost reports take precedence per
 component, while a final `done.usage` payload fills whichever component was not
 reported without double-counting. Both `pi` thinking limits accept non-negative
-integers (`0` disables each guard); on the first breach in a turn when reasoning
-can step down, `pi` aborts only that attempt and retries once with reasoning
-lowered to at most `"low"` while preserving prior turns and tool results, then
-switches to configured `fallbackModels` on repeated breaches or throws a
-`HarnessError` with `kind: "timeout"` when recovery is exhausted. Pi honors
+integers (`0` disables each guard); on a breach when reasoning can step down,
+`pi` aborts only that attempt and retries on the same model with reasoning
+lowered (first to at most `"low"`, then to the lowest supported level, skipping
+duplicate effective token budgets) while preserving prior turns and tool
+results. Thinking-limit aborts never fail over to `fallbackModels`; when no
+lower effective level remains, `pi` throws a `HarnessError` with
+`kind: "timeout"`. Pi honors
 provider `Retry-After` hints when enough session time remains for another
 attempt.
 

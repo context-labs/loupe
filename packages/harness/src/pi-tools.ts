@@ -5113,17 +5113,21 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
             .slice(i)
             .map((f) => f?.path)
             .filter((p): p is string => typeof p === "string");
-        if (bodyBudget < MIN_READ_FILES_ENTRY_BODY_BYTES && parts.length > 0) {
-          const budget = MAX_READ_FILES_BATCH_BYTES - bytes - sepBytes;
-          const note = formatBatchTruncationNote(remainingPaths(), budget);
-          if (note) parts.push(note);
-          break;
-        }
+        // When at least MIN_READ_FILES_ENTRY_BODY_BYTES remains, clip large
+        // slices to `bodyBudget` at a line boundary; when less remains, still
+        // read unclipped so small files and dedup stubs can fit in the tail,
+        // letting the final byte check below omit slices that do not fit.
+        const sliceCapBytes =
+          bodyBudget >= MIN_READ_FILES_ENTRY_BODY_BYTES
+            ? bodyBudget
+            : parts.length === 0
+              ? MIN_READ_FILES_ENTRY_BODY_BYTES
+              : MAX_READ_BYTES;
         const res = readSingleFileSlice(
           entry.path,
           entry.startLine,
           entry.endLine,
-          Math.max(MIN_READ_FILES_ENTRY_BODY_BYTES, bodyBudget),
+          sliceCapBytes,
         );
         const part = res.isError
           ? `Error reading ${entry.path}: ${res.text}`

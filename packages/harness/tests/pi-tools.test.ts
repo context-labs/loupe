@@ -286,11 +286,11 @@ describe("read_files batch tool", () => {
     const line = "q".repeat(130);
     const body = Array.from({ length: 400 }, () => line).join("\n");
     writeFileSync(join(workdir, "huge.ts"), body);
-    writeFileSync(join(workdir, "small.ts"), "export const s = 1;\n");
+    writeFileSync(join(workdir, "second.ts"), "s".repeat(4_000));
     const tools = toolsFor(workdir);
     const text = textOf(
       await getTool(tools, "read_files").execute("c1", {
-        files: [{ path: "huge.ts" }, { path: "small.ts" }],
+        files: [{ path: "huge.ts" }, { path: "second.ts" }],
       }),
     );
     expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
@@ -299,7 +299,7 @@ describe("read_files batch tool", () => {
     expect(text).toMatch(/File: huge\.ts \(lines 1-\d+ of 400\)/);
     expect(text).toContain(`1: ${line}`);
     expect(text).toContain("startLine=");
-    expect(text).toContain("1 file(s) not read: small.ts");
+    expect(text).toContain("1 file(s) not read: second.ts");
   });
 
   it("keeps read_files output within the cap for random batches (seeded property)", async () => {
@@ -457,6 +457,31 @@ describe("read_files batch tool", () => {
     expect(batch).toContain("[REDACTED]");
     // Not even a partial prefix of the secret may survive across the truncation cut.
     expect(batch).not.toContain("sk-boundary-secret");
+  });
+
+  it("still includes a small file when less than 2 KiB remains in the batch budget", async () => {
+    const workdir = makeTempDir();
+    // Construct f1.ts to consume ~47 KiB (leaving ~1 KiB < 2 KiB in the 48 KiB batch cap).
+    const line = "k".repeat(115);
+    writeFileSync(
+      join(workdir, "f1.ts"),
+      Array.from({ length: 400 }, () => line).join("\n"),
+    );
+    writeFileSync(join(workdir, "tiny.ts"), "export const tiny = 42;\n");
+
+    const tools = toolsFor(workdir);
+    const batch = textOf(
+      await getTool(tools, "read_files").execute("c1", {
+        files: [{ path: "f1.ts" }, { path: "tiny.ts" }],
+      }),
+    );
+    expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(
+      MAX_READ_FILES_BATCH_BYTES,
+    );
+    expect(batch).toContain("File: f1.ts (lines 1-400 of 400)");
+    expect(batch).toContain("File: tiny.ts");
+    expect(batch).toContain("export const tiny = 42;");
+    expect(batch).not.toContain("not read: tiny.ts");
   });
 });
 
