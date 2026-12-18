@@ -8383,6 +8383,38 @@ export async function upsertCombinedSummary(
       },
     );
   }
+  // When this run wrote a SHA-less degraded marker (e.g. a same-head rerun
+  // where `priorSha` was omitted) and an older complete `sha=` baseline is
+  // retained for the same reviewer, embed that retained `sha=` onto the
+  // degraded marker instead of appending a separate trailing clean `sha=`
+  // marker that would mask this run's `truncatedStreak` and `partial-patches`.
+  for (const degToken of newRunDegradedShalessReviewers) {
+    if (!degToken) continue;
+    const retained = latestRetainedByReviewer.get(degToken);
+    if (!retained) continue;
+    const shaMatch = /^<!-- loupe:summary:[^\s]+ sha=([0-9a-f]{40}) -->$/.exec(
+      retained,
+    );
+    const retainedSha = shaMatch?.[1];
+    if (!retainedSha) continue;
+    const escapedToken = degToken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const degMarkerRe = new RegExp(
+      `<!-- loupe:summary:${escapedToken} degraded=1 attemptedSha=([0-9a-f]{7,40}) -->`,
+      "g",
+    );
+    let embedded = false;
+    mergedBody = mergedBody.replace(
+      degMarkerRe,
+      (_full, attemptedSha: string) => {
+        embedded = true;
+        return `<!-- loupe:summary:${degToken} sha=${retainedSha} degraded=1 attemptedSha=${attemptedSha} -->`;
+      },
+    );
+    if (embedded) {
+      latestRetainedByReviewer.delete(degToken);
+      latestRetainedPatchesByReviewer.delete(degToken);
+    }
+  }
   if (supersededDegradedUpdates.size > 0) {
     let consolidatedAnySection = false;
     for (const [token, update] of supersededDegradedUpdates) {

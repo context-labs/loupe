@@ -1678,4 +1678,195 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       expect(fullState.state.reviewers.code).toEqual({ b: 0, u: 0 });
     }
   });
+
+  it("embeds retained baseline SHA onto degraded marker on same-head combined reruns so streak and partial patches survive", async () => {
+    const repo = initMultiCommitRepo();
+    const logger = makeLogger();
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+    }> = [];
+    const allPaths = [
+      "pkg-a/one.ts",
+      "pkg-a/two.ts",
+      "pkg-b/three.ts",
+      "pkg-b/four.ts",
+    ];
+    try {
+      repo.git(["checkout", repo.head1]);
+      const filesAtHead1 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head1, p),
+      }));
+      const octokit = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head1,
+        files: filesAtHead1,
+        issueComments,
+      });
+
+      // 1. Clean combined summary establishes baseline sha=head1.
+      const cleanHarness: Harness = {
+        name: "fake-clean",
+        credentialKeys: [],
+        available: async () => true,
+        review: async () =>
+          JSON.stringify({ summary: "Clean.", findings: [], concerns: [] }),
+      };
+      const baseReq = {
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 20 },
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        model: "openai/gpt-6.2-sol",
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        incremental: { patchIdSkip: "on" },
+        logger,
+      } as const;
+      const pClean = await produceReview({ ...baseReq, harness: cleanHarness });
+      const cleanSec = await postReview(
+        octokit,
+        baseReq.ref,
+        pClean.review,
+        pClean.inline,
+        pClean.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pClean.headSha,
+          diagnostics: pClean.diagnostics,
+          patchState: pClean.patchState,
+          fileCount: pClean.fileCount,
+          deferSummary: true,
+        },
+      );
+      await upsertCombinedSummary(
+        octokit,
+        baseReq.ref,
+        `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n${cleanSec}\n<!-- loupe:section:code:end -->`,
+      );
+
+      // 2. First same-head rerun at head1 (`priorSha` omitted) hits turn-cap on shard 2.
+      const truncHarness: Harness = {
+        name: "fake-same-head-trunc",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.phase?.includes("/s2")) {
+            ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          }
+          return JSON.stringify({
+            summary: "Turn-capped on shard 2.",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+      const pRetry1 = await produceReview({
+        ...baseReq,
+        harness: truncHarness,
+      });
+      expect(pRetry1.priorSha).toBeUndefined();
+      expect(pRetry1.truncatedStreak).toBe(1);
+      expect(pRetry1.advanceDegradedCheckpoint).toBeUndefined();
+      expect(pRetry1.partialPatchState).toBeDefined();
+      const retrySec1 = await postReview(
+        octokit,
+        baseReq.ref,
+        pRetry1.review,
+        pRetry1.inline,
+        pRetry1.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pRetry1.headSha,
+          priorSha: pRetry1.priorSha,
+          diagnostics: pRetry1.diagnostics,
+          partialPatchState: pRetry1.partialPatchState,
+          truncatedStreak: pRetry1.truncatedStreak,
+          advanceDegradedCheckpoint: pRetry1.advanceDegradedCheckpoint,
+          fileCount: pRetry1.fileCount,
+          deferSummary: true,
+        },
+      );
+      const upserted1 = await upsertCombinedSummary(
+        octokit,
+        baseReq.ref,
+        `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n${retrySec1}\n<!-- loupe:section:code:end -->`,
+      );
+      // Retained sha=head1 is embedded onto the degraded marker; no trailing clean sha= marker masks it.
+      expect(upserted1.body).toContain(
+        `<!-- loupe:summary:code sha=${repo.head1} degraded=1 attemptedSha=${repo.head1} -->`,
+      );
+      expect(upserted1.body).not.toContain(
+        `<!-- loupe:summary:code sha=${repo.head1} -->`,
+      );
+      const cp1 = await getLastReviewedCheckpoint(octokit, baseReq.ref, "code");
+      expect(cp1.unknown).toBe(false);
+      if (!cp1.unknown) {
+        expect(cp1.sha).toBe(repo.head1);
+        expect(cp1.truncatedStreak).toBe(1);
+        expect(cp1.partialPatches).toBeDefined();
+      }
+
+      // 3. Second same-head rerun at head1 sees priorTruncatedStreak=1 and advances instead of looping at streak=0.
+      const pRetry2 = await produceReview({
+        ...baseReq,
+        harness: {
+          name: "fake-same-head-trunc-2",
+          credentialKeys: [],
+          available: async () => true,
+          review: async (ctx: HarnessContext) => {
+            ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+            return JSON.stringify({
+              summary: "Turn-capped again.",
+              findings: [],
+              concerns: [],
+            });
+          },
+        },
+      });
+      expect(pRetry2.advanceDegradedCheckpoint).toBe(true);
+      expect(pRetry2.diagnostics.truncatedCheckpointAdvanced).toBe(true);
+      expect(pRetry2.truncatedStreak).toBeUndefined();
+      const retrySec2 = await postReview(
+        octokit,
+        baseReq.ref,
+        pRetry2.review,
+        pRetry2.inline,
+        pRetry2.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: pRetry2.headSha,
+          priorSha: pRetry2.priorSha,
+          diagnostics: pRetry2.diagnostics,
+          truncatedStreak: pRetry2.truncatedStreak,
+          advanceDegradedCheckpoint: pRetry2.advanceDegradedCheckpoint,
+          fileCount: pRetry2.fileCount,
+          deferSummary: true,
+        },
+      );
+      await upsertCombinedSummary(
+        octokit,
+        baseReq.ref,
+        `## 🔍 Loupe review\n\n<!-- loupe:section:code:start -->\n${retrySec2}\n<!-- loupe:section:code:end -->`,
+      );
+      const cp2 = await getLastReviewedCheckpoint(octokit, baseReq.ref, "code");
+      expect(cp2.unknown).toBe(false);
+      if (!cp2.unknown) {
+        expect(cp2.sha).toBe(repo.head1);
+        expect(cp2.truncatedStreak).toBeUndefined();
+      }
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
 });
