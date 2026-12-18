@@ -1015,6 +1015,21 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     expect(
       Math.max(...highCapShards.map((s) => s.files.length)),
     ).toBeLessThanOrEqual(41);
+
+    // With maxShards=2, a 20k code file + 70 snapshots in another dir merges the 30-snap
+    // overflow bin with the code bin (within all budgets) rather than overloading to 70 snaps.
+    const codePlus70Snaps: DiffFile[] = [
+      { path: "src/app.ts", patch: makePatch("x".repeat(20_000)) },
+      ...fourHundredSnaps.slice(0, 70),
+    ];
+    const balancedTwoShards = partitionFilesIntoShards(codePlus70Snaps, {
+      config: resolveShardingConfig({ maxShards: 2 }),
+    });
+    expect(balancedTwoShards).toHaveLength(2);
+    const snapCountsPerShard = balancedTwoShards.map(
+      (s) => s.files.filter((f) => isShardExcludedDiffPath(f.path)).length,
+    );
+    expect(Math.max(...snapCountsPerShard)).toBeLessThanOrEqual(40);
   });
 
   it("reports measuredSource 'delta' on incremental pushes even when newly added files have git header overhead", () => {
@@ -1259,6 +1274,31 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
       "b".repeat(40),
     );
     expect(pureRename.compareDeltaDiff).toContain("src/small.ts");
+
+    // Patchless `status: "modified", changes: 0` (e.g. binary-to-text) must bail out so
+    // callers fall back to full rendered diff sizing instead of skipping that file.
+    const patchlessZeroChangeMod = await changedFilesBetweenDetailed(
+      baseOctokit({
+        status: "ahead",
+        files: [
+          {
+            filename: "src/binary-to-text.ts",
+            status: "modified",
+            changes: 0,
+          },
+          {
+            filename: "src/small.ts",
+            status: "modified",
+            changes: 1,
+            patch: "@@ -1 +1 @@\n-a\n+b",
+          },
+        ],
+      }),
+      { owner: "o", repo: "r", pull_number: 1 },
+      "a".repeat(40),
+      "b".repeat(40),
+    );
+    expect(patchlessZeroChangeMod.compareDeltaDiff).toBeUndefined();
 
     // Diverged (rebased/force-pushed) comparison must not reuse three-dot patches as base..head.
     const diverged = await changedFilesBetweenDetailed(

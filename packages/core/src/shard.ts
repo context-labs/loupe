@@ -648,6 +648,7 @@ export function partitionFilesIntoShards(
     if (!smallest) break;
 
     let partnerIdx = 0;
+    let bestFitsBudget = false;
     let bestScore = Number.NEGATIVE_INFINITY;
     let bestResultingExcluded = Number.POSITIVE_INFINITY;
     let bestResultingFiles = Number.POSITIVE_INFINITY;
@@ -658,26 +659,35 @@ export function partitionFilesIntoShards(
         candidate.primaryDir,
         smallest.primaryDir,
       );
+      const resultingSized = candidate.sizedCount + smallest.sizedCount;
       const resultingExcluded =
         candidate.excludedCount + smallest.excludedCount;
+      const resultingDiffChars = candidate.diffChars + smallest.diffChars;
       const resultingFiles = candidate.files.length + smallest.files.length;
+      const fitsBudget =
+        resultingSized <= config.maxFiles &&
+        resultingExcluded <= maxExcludedPerShard &&
+        resultingDiffChars <= config.maxDiffChars;
       const excludedOverflowPenalty =
         smallest.excludedCount > 0
           ? Math.max(0, resultingExcluded - DEFAULT_SHARD_MAX_EXCLUDED_FILES) *
             200
           : 0;
-      // Prefer lighter target bins first, penalizing excluded-file overflow so
-      // generated/snapshot overflow spreads across shards instead of piling
-      // onto bin 0, and break ties by shared directory prefix and smaller bin size.
+      // Prefer merge partners that stay within all shard budgets first, then
+      // lighter target bins with minimal excluded-file overflow and shared
+      // directory prefix.
       const score =
         -candidate.diffChars + prefix * 2_000 - excludedOverflowPenalty;
-      if (
-        score > bestScore ||
-        (score === bestScore &&
-          (resultingExcluded < bestResultingExcluded ||
-            (resultingExcluded === bestResultingExcluded &&
-              resultingFiles < bestResultingFiles)))
-      ) {
+      const better =
+        (fitsBudget && !bestFitsBudget) ||
+        (fitsBudget === bestFitsBudget &&
+          (score > bestScore ||
+            (score === bestScore &&
+              (resultingExcluded < bestResultingExcluded ||
+                (resultingExcluded === bestResultingExcluded &&
+                  resultingFiles < bestResultingFiles)))));
+      if (better) {
+        bestFitsBudget = fitsBudget;
         bestScore = score;
         bestResultingExcluded = resultingExcluded;
         bestResultingFiles = resultingFiles;

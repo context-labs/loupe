@@ -2499,6 +2499,201 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     expect(sameUrlRow?.findings).toHaveLength(1);
     expect(sameUrlRow?.findings?.[0]?.title).toBe("Rephrased blocker title");
 
+    // Fresh failure section is preserved (error text + Failed status) while carrying
+    // prior standalone degraded checkpoint, streak, and unanchored blocker.
+    const freshFailComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 62,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe review · ✅ No issues",
+          "<!-- loupe:section:code:start -->",
+          "### code · ✅ No issues",
+          encodeSummaryRow({
+            verdict: "✅ No issues",
+            scope: "4 files",
+            sha: head1,
+            clean: true,
+          }),
+          `<!-- loupe:summary:code sha=${head1} -->`,
+          "<!-- loupe:section:code:end -->",
+          makeCombinedSummaryMarker(),
+        ].join("\n\n"),
+      },
+      {
+        id: 63,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T12:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker · ⚠️ degraded",
+          "**Concerns**\n- **Blocker**: standalone blocker before failure",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker · ⚠️ degraded",
+            scope: "4 files",
+            sha: head2,
+            blockers: 1,
+            unanchoredBlockers: 1,
+            degraded: true,
+            truncatedStreak: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1, d: 1 } },
+          }),
+          `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokitFreshFail = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments: freshFailComments,
+    });
+    const freshFailUpsert = await upsertCombinedSummary(
+      octokitFreshFail,
+      { owner: "o", repo: "r", pull_number: 28 },
+      [
+        "## 🔍 Loupe review · ⚠️ 1 failed",
+        "<!-- loupe:section:code:start -->",
+        "### code · ⚠️ Failed",
+        "Harness crashed with HTTP 503.",
+        encodeSummaryRow({
+          verdict: "⚠️ Failed",
+          scope: "4 files",
+          failed: true,
+        }),
+        "<!-- loupe:section:code:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    expect(freshFailUpsert.body).toContain("Harness crashed with HTTP 503.");
+    expect(freshFailUpsert.body).toContain(
+      `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
+    );
+    const freshFailSec =
+      /<!-- loupe:section:code:start -->\n([\s\S]*?)\n<!-- loupe:section:code:end -->/.exec(
+        freshFailUpsert.body,
+      )?.[1] ?? "";
+    const freshFailRow = parseSummaryRow(freshFailSec);
+    expect(freshFailRow?.failed).toBe(true);
+    expect(freshFailRow?.verdict).toBe("🔴 1 blocker · ⚠️ Failed");
+    expect(freshFailRow?.truncatedStreak).toBe(1);
+    const freshFailState = parseSummaryState(freshFailUpsert.body);
+    expect(freshFailState.found).toBe(true);
+    if (freshFailState.found && freshFailState.valid) {
+      expect(freshFailState.state.reviewers.code).toEqual({
+        b: 1,
+        u: 1,
+        f: 1,
+      });
+    }
+
+    // Restored older scope-cleared section (pending reviewer) must NOT drop a
+    // strictly newer standalone blocker before retiring the standalone comment.
+    const restoredScopeClearComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 64,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe review · ➖ Not run",
+          "<!-- loupe:section:code:start -->",
+          "### code · ➖ Not run",
+          makeBaselineResetMarker("code"),
+          encodeSummaryRow({
+            verdict: "➖ Not run",
+            scope: "No changed files in scope.",
+            notRun: true,
+            blockers: 0,
+            unanchoredBlockers: 0,
+          }),
+          "<!-- loupe:stub:scope-cleared -->",
+          "<!-- loupe:section:code:end -->",
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 0, u: 0 } },
+          }),
+          makeCombinedSummaryMarker(),
+        ].join("\n\n"),
+      },
+      {
+        id: 65,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T12:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker",
+          "**Concerns**\n- **Blocker**: newer standalone blocker after older scope-clear",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "2 files",
+            sha: head2,
+            blockers: 1,
+            unanchoredBlockers: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1 } },
+          }),
+          `<!-- loupe:summary:code sha=${head2} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokitRestoredScopeClear = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments: restoredScopeClearComments,
+    });
+    const restoredScopeClearUpsert = await upsertCombinedSummary(
+      octokitRestoredScopeClear,
+      { owner: "o", repo: "r", pull_number: 29 },
+      [
+        "## 🔍 Loupe review",
+        "<!-- loupe:section:code:start -->",
+        "### code",
+        "<!-- loupe:stub:pending -->",
+        "<!-- loupe:section:code:end -->",
+        "<!-- loupe:section:docs:start -->",
+        "### docs · ✅ No issues",
+        encodeSummaryRow({
+          verdict: "✅ No issues",
+          scope: "1 file",
+          clean: true,
+        }),
+        `<!-- loupe:summary:docs sha=${head2} -->`,
+        "<!-- loupe:section:docs:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    expect(restoredScopeClearUpsert.body.split("\n")[0]).toContain(
+      "🔴 1 blocker",
+    );
+    const restoredScopeClearState = parseSummaryState(
+      restoredScopeClearUpsert.body,
+    );
+    expect(restoredScopeClearState.found).toBe(true);
+    if (restoredScopeClearState.found && restoredScopeClearState.valid) {
+      expect(restoredScopeClearState.state.reviewers.code).toEqual({
+        b: 1,
+        u: 1,
+      });
+    }
+    expect(restoredScopeClearComments[1]?.body).toContain(
+      "<!-- loupe:summary:stale -->",
+    );
+
     // A subsequent clean delta run still carries the unanchored blocker forward.
     const cleanDeltaCombined = [
       "## 🔍 Loupe review · ✅ No issues",
