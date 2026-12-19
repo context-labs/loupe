@@ -394,6 +394,10 @@ function reconcileResultWithPublishMeta(
       ? publishMeta.overflow
       : result.overflow.filter((f) => !postedInline.includes(f));
   const postedDropped = publishMeta.effectiveDropped ?? result.dropped;
+  const preVerifyCapped = Math.max(
+    0,
+    result.diagnostics.cappedDropped - result.overflow.length,
+  );
   return {
     ...result,
     inline: postedInline,
@@ -409,7 +413,7 @@ function reconcileResultWithPublishMeta(
       : {}),
     diagnostics: {
       ...result.diagnostics,
-      cappedDropped: postedOverflow.length,
+      cappedDropped: preVerifyCapped + postedOverflow.length,
       offDiff: postedDropped.length,
     },
     requestedChanges: publishMeta.requestedChanges || extraRequestedChanges,

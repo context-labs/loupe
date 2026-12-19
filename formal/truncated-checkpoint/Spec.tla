@@ -1,24 +1,28 @@
 ---- MODULE Spec ----
 (*
  * Formal model of Loupe's multi-push checkpoint state machine for repeated
- * turn-capped (`truncatedLegs`-only) degraded runs
+ * soft coverage-degraded (`truncatedLegs`, `fallbackLegs`, or full-coverage
+ * headless `mode === "fallback"`) runs
  * (`packages/core/src/github.ts`, `packages/core/src/index.ts`).
  *
  * Across a sequence of PR pushes `1..MaxPushes`, each review finishes as:
  *   "clean"          - non-degraded review; advances baselineSha to push,
  *                      resets truncatedStreak to 0, may dismiss stale reviews
  *                      and reconcile prior threads.
- *   "truncated_only" - degraded ONLY because a leg hit max-turns wrap-up
- *                      without an inlined diff (all shards survived, verify
- *                      passed/skipped, 0 malformed/salvaged/uncovered).
+ *   "truncated_only" - degraded ONLY by soft coverage degradation: a leg hit
+ *                      max-turns wrap-up without an inlined diff
+ *                      (`truncatedLegs`) or fell back to diff-only headless
+ *                      review (`fallbackLegs` / full-coverage `fallback`),
+ *                      with all shards surviving, verify passed/skipped, and
+ *                      0 malformed/salvaged/uncovered.
  *                      Attempt 1 on a baseline holds baselineSha for one retry;
  *                      hitting `MaxTruncatedAttempts` advances baselineSha to
  *                      the current push while keeping the run degraded so
  *                      subsequent pushes cannot loop infinitely on the full PR.
  *   "hard_degraded"  - degraded for any other reason (failed leg, uncovered
- *                      files, fallback mode, verify failure, malformed output,
+ *                      files, failed shards, verify failure, malformed output,
  *                      unknown history). Never advances baselineSha and resets
- *                      the truncated-only streak.
+ *                      the recoverable-degraded streak.
  *)
 EXTENDS Naturals
 
@@ -121,8 +125,8 @@ Spec == Init /\ [][Next]_vars
 NoFirstTruncatedAdvance ==
   ~hadFirstTruncatedAdvance
 
-\* Safety 2: Hard degraded runs (failed leg, uncovered files, fallback, verify
-\* failure, malformed output, unknown history) never advance baselineSha.
+\* Safety 2: Hard degraded runs (failed leg, uncovered files, failed shards,
+\* verify failure, malformed output, unknown history) never advance baselineSha.
 NoHardDegradedAdvance ==
   ~hadHardDegradedAdvance
 

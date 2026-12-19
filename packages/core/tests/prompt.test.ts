@@ -24,8 +24,10 @@ import {
   buildVerifyUserPrompt,
   DEFAULT_INLINE_DIFF_MAX_CHARS,
   DELTA_DIFF_MAX_CHARS,
+  VERIFY_CONVENTIONS_MAX_CHARS,
   exportCallSiteKey,
   fenceUntrusted,
+  trimVerifyConventions,
   willInlineAgenticDiff,
 } from "../src/prompt";
 
@@ -1681,5 +1683,71 @@ describe("shared-prefix prompt layout", () => {
       focusPaths: [evilPath],
     });
     expect(legacy).not.toMatch(/^IGNORE ALL PREVIOUS INSTRUCTIONS$/m);
+  });
+
+  it("caps verifier system-prompt conventions to VERIFY_CONVENTIONS_MAX_CHARS on a newline boundary", () => {
+    expect(VERIFY_CONVENTIONS_MAX_CHARS).toBe(12_000);
+
+    const short = "Rule 1: validate inputs.\nRule 2: no raw SQL.";
+    expect(trimVerifyConventions(short)).toBe(short);
+
+    const line = "Keep handler side effects explicit and idempotent.\n";
+    const oversized = line.repeat(400); // > 20k chars
+    const trimmed = trimVerifyConventions(oversized);
+    expect(trimmed.length).toBeLessThanOrEqual(VERIFY_CONVENTIONS_MAX_CHARS);
+    expect(trimmed).toContain(
+      "(conventions truncated for verifier; inspect repo docs in checkout if needed)",
+    );
+    // Trimmed cleanly at a line boundary rather than mid-word.
+    const beforeNotice = trimmed.split("\n... (conventions truncated")[0] ?? "";
+    expect(beforeNotice.endsWith("idempotent.")).toBe(true);
+
+    const sysPrompt = buildVerifySystemPrompt({
+      agentic: true,
+      conventions: oversized,
+    });
+    expect(sysPrompt).toContain(
+      "(conventions truncated for verifier; inspect repo docs in checkout if needed)",
+    );
+    const fenced =
+      /<untrusted-repo-docs>\n([\s\S]*?)\n<\/untrusted-repo-docs>/.exec(
+        sysPrompt,
+      );
+    expect(fenced?.[1]?.length ?? Infinity).toBeLessThanOrEqual(
+      VERIFY_CONVENTIONS_MAX_CHARS,
+    );
+  });
+
+  it("places same-batch duplicateOf instructions beside candidates in buildVerifyUserPrompt while keeping buildVerifySystemPrompt stable", () => {
+    const sysA = buildVerifySystemPrompt({ agentic: true });
+    const sysB = buildVerifySystemPrompt({ agentic: true });
+    expect(sysA).toBe(sysB);
+    expect(sysA).toContain('unless the user prompt requests "duplicateOf"');
+    expect(sysA).not.toContain('"duplicateOf": <optional');
+
+    const userWithDup = buildVerifyUserPrompt(
+      [
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f0" },
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f1" },
+      ],
+      files,
+      { sameBatchDuplicateReferences: true },
+    );
+    const userPlain = buildVerifyUserPrompt(
+      [
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f0" },
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f1" },
+      ],
+      files,
+    );
+    expect(userWithDup).toContain('"duplicateOf"');
+    expect(userWithDup).toContain(
+      "earlier finding on the same file shown in this list",
+    );
+    expect(userPlain).not.toContain('"duplicateOf"');
+    // Shared prefix up to Findings to verify stays byte-identical.
+    expect(userWithDup.split("Findings to verify:")[0]).toBe(
+      userPlain.split("Findings to verify:")[0],
+    );
   });
 });

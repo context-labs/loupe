@@ -1,0 +1,907 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { Harness, HarnessContext } from "@loupe/harness";
+import type { Logger } from "@loupe/logger";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  DEFAULT_VERIFY_REASONING,
+  buildVerifyShards,
+  produceReview,
+  resolveEffectiveVerifyReasoning,
+  runReview,
+  type Finding,
+  type ReviewRequest,
+} from "../src/index";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeCheckout(): string {
+  const dir = mkdtempSync(join(tmpdir(), "loupe-verify-fanout-"));
+  tempDirs.push(dir);
+  mkdirSync(join(dir, "svc"), { recursive: true });
+  writeFileSync(
+    join(dir, "svc/a.ts"),
+    "export function a(x: string) {\n  return x.trim();\n}\n",
+  );
+  writeFileSync(
+    join(dir, "svc/b.ts"),
+    "export function b(items: number[]) {\n  return items[0];\n}\n",
+  );
+  writeFileSync(
+    join(dir, "svc/c.ts"),
+    "export function c(flag: boolean) {\n  return flag ? 1 : 0;\n}\n",
+  );
+  return dir;
+}
+
+const BASE_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+function makeOctokit() {
+  const files = [
+    {
+      filename: "svc/a.ts",
+      patch:
+        "@@ -1,2 +1,3 @@\n export function a(x: string) {\n+  return x.trim();\n }",
+    },
+    {
+      filename: "svc/b.ts",
+      patch:
+        "@@ -1,2 +1,3 @@\n export function b(items: number[]) {\n+  return items[0];\n }",
+    },
+    {
+      filename: "svc/c.ts",
+      patch:
+        "@@ -1,2 +1,3 @@\n export function c(flag: boolean) {\n+  return flag ? 1 : 0;\n }",
+    },
+  ];
+  const api = {
+    paginate: vi.fn(
+      async (
+        fn: (params: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+        params: Record<string, unknown>,
+      ) => {
+        const res = await fn(params);
+        return res.data;
+      },
+    ),
+    pulls: {
+      get: vi.fn().mockResolvedValue({
+        data: {
+          title: "feat: verify fanout test",
+          body: "Tests verification fanout optimizations.",
+          state: "open",
+          merged: false,
+          changed_files: files.length,
+          head: { sha: HEAD_SHA },
+          base: { sha: BASE_SHA },
+        },
+      }),
+      listFiles: vi.fn().mockResolvedValue({ data: files }),
+      listReviews: vi.fn().mockResolvedValue({ data: [] }),
+      listReviewComments: vi.fn().mockResolvedValue({ data: [] }),
+      createReview: vi.fn().mockResolvedValue({ data: { id: 101 } }),
+      dismissReview: vi.fn().mockResolvedValue({ data: {} }),
+      updateReviewComment: vi.fn().mockResolvedValue({ data: {} }),
+    },
+    issues: {
+      listComments: vi.fn().mockResolvedValue({ data: [] }),
+      createComment: vi.fn().mockResolvedValue({ data: { id: 202 } }),
+      updateComment: vi.fn().mockResolvedValue({ data: { id: 202 } }),
+    },
+    repos: {
+      getContent: vi.fn().mockRejectedValue({ status: 404 }),
+      compareCommits: vi.fn().mockResolvedValue({ data: { files } }),
+    },
+    users: {
+      getAuthenticated: vi.fn().mockResolvedValue({ data: { login: "loupe" } }),
+    },
+    graphql: vi.fn().mockResolvedValue({
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            nodes: [],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      },
+    }),
+  };
+  return api;
+}
+
+const logger: Logger = {
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+  child: () => logger,
+};
+
+function makeRequest(
+  octokit: ReturnType<typeof makeOctokit>,
+  harness: Harness,
+  workdir: string,
+  extra: Partial<ReviewRequest> = {},
+): ReviewRequest {
+  return {
+    octokit: octokit as never,
+    ref: { owner: "acme", repo: "app", pull_number: 7 },
+    harness,
+    workdir,
+    harnessEnv: {},
+    conventionPaths: [],
+    dirs: ["svc"],
+    reviewerName: "code",
+    hotspots: false,
+    logger,
+    ...extra,
+  };
+}
+
+function reviewJson(findings: object[], concerns: object[] = []): string {
+  return JSON.stringify({
+    summary: "reviewed",
+    findings,
+    concerns,
+    highlights: [],
+  });
+}
+
+function confirmAllInPrompt(userPrompt: string): string {
+  const ids = [...userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+    Number(m[1]),
+  );
+  return JSON.stringify({
+    verdicts: ids.map((index) => ({ index, real: true, reason: "confirmed" })),
+  });
+}
+
+describe("verify fanout optimizations", () => {
+  it("applies comment cap before verification while always verifying every blocker", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: HarnessContext[] = [];
+    const findings = [
+      { path: "svc/a.ts", line: 2, severity: "warning", body: "warn-0" },
+      { path: "svc/b.ts", line: 2, severity: "warning", body: "warn-1" },
+      { path: "svc/c.ts", line: 2, severity: "warning", body: "warn-2" },
+      { path: "svc/a.ts", line: 2, severity: "blocker", body: "blocker-0" },
+      { path: "svc/b.ts", line: 2, severity: "blocker", body: "blocker-1" },
+      { path: "svc/c.ts", line: 2, severity: "blocker", body: "blocker-2" },
+    ];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        return reviewJson(findings);
+      },
+    };
+
+    // maxComments=2 with 3 blockers + 3 warnings: all 3 blockers MUST still be
+    // verified, while none of the 3 warnings burn verifier calls.
+    const result = await runReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        maxComments: 2,
+      }),
+    );
+
+    expect(verifyCalls).toHaveLength(1);
+    const prompt = verifyCalls[0]?.userPrompt ?? "";
+    expect(prompt).toContain("blocker-0");
+    expect(prompt).toContain("blocker-1");
+    expect(prompt).toContain("blocker-2");
+    expect(prompt).not.toContain("warn-0");
+    expect(prompt).not.toContain("warn-1");
+    expect(prompt).not.toContain("warn-2");
+    // Publish cap posts 2 verified blockers inline and puts the 3rd verified
+    // blocker in overflow (never surfacing the 3 unverified warnings); total
+    // cappedDropped reflects 3 pre-verify capped warnings + 1 publish overflow.
+    expect(result.inlineCount).toBe(2);
+    expect(result.overflow).toHaveLength(1);
+    expect(result.overflow[0]?.severity).toBe("blocker");
+    expect(result.diagnostics.cappedDropped).toBe(4);
+    expect(result.requestedChanges).toBe(true);
+  });
+
+  it("caps minority warning verification candidates to remaining slots while verifying all minority blockers", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Shared warning",
+              body: "Shared warning agreed by both models.",
+            },
+            {
+              path: "svc/b.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Minority blocker",
+              body: "Critical null dereference seen by gpt-5.4 only.",
+            },
+            {
+              path: "svc/c.ts",
+              line: 2,
+              severity: "warning",
+              title: "Minority warning beyond cap",
+              body: "Minority warning that exceeds remaining maxComments slots.",
+            },
+          ]);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Shared warning",
+            body: "Shared warning agreed by both models.",
+          },
+        ]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        verifyModel: "google/gemini-2.5-pro",
+        maxComments: 2,
+      }),
+    );
+
+    // 1 shared warning + 1 minority blocker fill maxComments=2, so the minority
+    // warning does not burn a verifier slot, and majority + minority merge into 1 call.
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.userPrompt).toContain("Shared warning");
+    expect(verifyCalls[0]?.userPrompt).toContain("Minority blocker");
+    expect(verifyCalls[0]?.userPrompt).not.toContain(
+      "Minority warning beyond cap",
+    );
+    expect(produced.inline.map((f) => f.title)).toEqual([
+      "Shared warning",
+      "Minority blocker",
+    ]);
+    expect(produced.uncertain.map((f) => f.title)).toEqual([
+      "Minority warning beyond cap",
+    ]);
+    expect(produced.preVerifyCappedFindings?.map((f) => f.title)).toEqual([
+      "Minority warning beyond cap",
+    ]);
+  });
+
+  it("skips agentic verification on nit findings and nit concerns", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        return reviewJson(
+          [
+            { path: "svc/a.ts", line: 2, severity: "nit", body: "naming nit" },
+            { path: "svc/b.ts", line: 2, severity: "nit", body: "style nit" },
+          ],
+          [
+            {
+              severity: "nit",
+              title: "Minor style concern",
+              detail: "Consider consistent naming across helpers.",
+            },
+          ],
+        );
+      },
+    };
+
+    const onlyNits = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        profile: "assertive",
+      }),
+    );
+
+    expect(verifyCalls).toHaveLength(0);
+    expect(onlyNits.diagnostics.verify).toBe("skipped");
+    expect(onlyNits.inline).toHaveLength(2);
+    expect(onlyNits.review.concerns).toHaveLength(1);
+
+    // Mixed batch: only the warning hits the verifier; the nit passes through unchanged.
+    const mixedVerifyCalls: HarnessContext[] = [];
+    const mixedHarness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          mixedVerifyCalls.push(ctx);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        return reviewJson([
+          { path: "svc/a.ts", line: 2, severity: "nit", body: "keep-nit" },
+          {
+            path: "svc/b.ts",
+            line: 2,
+            severity: "warning",
+            body: "verify-warning",
+          },
+        ]);
+      },
+    };
+    const mixed = await produceReview(
+      makeRequest(octokit, mixedHarness, makeCheckout(), {
+        profile: "assertive",
+      }),
+    );
+    expect(mixedVerifyCalls).toHaveLength(1);
+    expect(mixedVerifyCalls[0]?.userPrompt).toContain("verify-warning");
+    expect(mixedVerifyCalls[0]?.userPrompt).not.toContain("keep-nit");
+    expect(mixed.diagnostics.verify).toBe("passed");
+    expect(mixed.inline.map((f) => f.body)).toEqual([
+      "keep-nit",
+      "verify-warning",
+    ]);
+  });
+
+  it("merges majority and minority verification sharing a verifier into 1 call with same-batch duplicateOf dedup", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          // #0 = majority warning on svc/a.ts:2
+          // #1 = minority duplicate on svc/a.ts:2 (duplicateOf: 0)
+          // #2 = distinct minority warning on svc/b.ts:2
+          return JSON.stringify({
+            verdicts: [
+              { index: 0, real: true, reason: "confirmed majority" },
+              {
+                index: 1,
+                real: true,
+                duplicateOf: 0,
+                reason: "same root cause as #0",
+              },
+              { index: 2, real: true, reason: "confirmed distinct minority" },
+            ],
+          });
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Trim called on nullable input",
+              body: "x.trim() throws if caller passes undefined.",
+            },
+            {
+              path: "svc/b.ts",
+              line: 2,
+              severity: "warning",
+              title: "Empty array indexing",
+              body: "items[0] returns undefined when items is empty.",
+            },
+          ]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Trim called on nullable input",
+              body: "x.trim() throws if caller passes undefined.",
+            },
+          ]);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "blocker",
+            title: "Crash when argument is missing",
+            body: "Unchecked dereference during string sanitization.",
+          },
+        ]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+        verifyModel: "google/gemini-2.5-pro",
+      }),
+    );
+
+    // Majority + both minority findings share verifyModel -> 1 single verifier call.
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.userPrompt).toContain(
+      "earlier finding on the same file shown in this list",
+    );
+    expect(verifyCalls[0]?.systemPrompt).not.toContain(
+      '"duplicateOf": <optional',
+    );
+    expect(produced.diagnostics.verify).toBe("passed");
+    expect(produced.diagnostics.minorityDeduped).toBe(1);
+    expect(produced.inline).toHaveLength(2);
+    // Duplicate minority blocker merged into majority #0 and upgraded severity to blocker.
+    expect(produced.inline[0]?.severity).toBe("blocker");
+    expect(produced.inline[0]?.consensus?.agreedModels).toEqual([
+      "openai/gpt-5.4",
+      "anthropic/claude-opus-4-6",
+      "google/gemini-2.5-pro",
+    ]);
+    expect(produced.inline[1]?.title).toBe("Empty array indexing");
+    expect(produced.inline[1]?.consensus?.verifiedMinority).toBe(true);
+    expect(produced.uncertain).toEqual([]);
+  });
+
+  it("keeps small multi-file batches in 1 bounded verifier shard (no per-file explosion)", () => {
+    const mk = (path: string, idx: number): Finding => ({
+      path,
+      line: 2,
+      severity: "warning",
+      body: `finding-${idx}`,
+    });
+    const threeFiles = [
+      mk("svc/a.ts", 0),
+      mk("svc/b.ts", 1),
+      mk("svc/c.ts", 2),
+    ];
+    const shards = buildVerifyShards(threeFiles, []);
+    expect(shards).toHaveLength(1);
+    expect(shards[0]?.findingIndices).toEqual([0, 1, 2]);
+  });
+
+  it("defaults verifyReasoning to medium, escalates to high on blockers or cross-model disputes, honors explicit overrides, and preserves low", async () => {
+    expect(DEFAULT_VERIFY_REASONING).toBe("medium");
+
+    const warn: Finding = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "warning",
+      body: "warning",
+    };
+    const blocker: Finding = {
+      path: "svc/a.ts",
+      line: 2,
+      severity: "blocker",
+      body: "blocker",
+    };
+    const partialAgreementWarn: Finding = {
+      ...warn,
+      consensus: {
+        agreedModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        panelModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+        agreement: 2 / 3,
+      },
+    };
+    const unanimousWarn: Finding = {
+      ...warn,
+      consensus: {
+        agreedModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        agreement: 1,
+      },
+    };
+
+    expect(
+      resolveEffectiveVerifyReasoning({
+        fallbackReasoning: "high",
+        findings: [unanimousWarn],
+        concerns: [],
+      }),
+    ).toBe("medium");
+    expect(
+      resolveEffectiveVerifyReasoning({
+        fallbackReasoning: "high",
+        findings: [blocker],
+        concerns: [],
+      }),
+    ).toBe("high");
+    expect(
+      resolveEffectiveVerifyReasoning({
+        fallbackReasoning: "high",
+        findings: [warn],
+        concerns: [],
+        hasCrossModelDispute: true,
+      }),
+    ).toBe("high");
+    expect(
+      resolveEffectiveVerifyReasoning({
+        fallbackReasoning: "high",
+        findings: [partialAgreementWarn],
+        concerns: [],
+      }),
+    ).toBe("high");
+    expect(
+      resolveEffectiveVerifyReasoning({
+        explicitVerifyReasoning: "medium",
+        fallbackReasoning: "high",
+        findings: [blocker],
+        concerns: [],
+        hasCrossModelDispute: true,
+      }),
+    ).toBe("medium");
+    expect(
+      resolveEffectiveVerifyReasoning({
+        fallbackReasoning: "low",
+        findings: [blocker],
+        concerns: [],
+        hasCrossModelDispute: true,
+      }),
+    ).toBe("low");
+
+    // End-to-end check: primary reasoning="high" with unanimous warning uses
+    // verify reasoning="medium", while a blocker escalates to "high".
+    const observedVerifyReasonings: Array<string | undefined> = [];
+    const makeHarness = (severity: "warning" | "blocker"): Harness => ({
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          observedVerifyReasonings.push(ctx.reasoning);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        return reviewJson([
+          { path: "svc/a.ts", line: 2, severity, body: `issue-${severity}` },
+        ]);
+      },
+    });
+
+    await produceReview(
+      makeRequest(makeOctokit(), makeHarness("warning"), makeCheckout(), {
+        reasoning: "high",
+      }),
+    );
+    await produceReview(
+      makeRequest(makeOctokit(), makeHarness("blocker"), makeCheckout(), {
+        reasoning: "high",
+      }),
+    );
+    await produceReview(
+      makeRequest(makeOctokit(), makeHarness("blocker"), makeCheckout(), {
+        reasoning: "high",
+        verifyReasoning: "medium",
+      }),
+    );
+
+    expect(observedVerifyReasonings).toEqual(["medium", "high", "medium"]);
+  });
+
+  it("rejects out-of-shard duplicateOf references in sharded merged batches and merges same-shard minority duplicates", async () => {
+    const octokit = makeOctokit();
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+            Number(m[1]),
+          );
+          // Shard 0 has [0, 1, 2] (3 majority warnings on svc/a.ts).
+          // Shard 1 has [3, 4] (2 minority blockers on svc/a.ts).
+          // #3 emits an invalid out-of-shard duplicateOf: 0 (must be IGNORED
+          // so blocker #3 is NOT erased); #4 emits a valid in-shard
+          // duplicateOf: 3 (merges into #3).
+          return JSON.stringify({
+            verdicts: ids.map((index) => ({
+              index,
+              real: true,
+              ...(index === 3 ? { duplicateOf: 0 } : {}),
+              ...(index === 4 ? { duplicateOf: 3 } : {}),
+            })),
+          });
+        }
+        const threeMajority = [
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Missing trim fallback",
+            body: "Null input crashes string normalization in trim helper.",
+          },
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Unbounded retry loop",
+            body: "Backoff scheduler never terminates when upstream keeps failing.",
+          },
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Leaked file descriptor",
+            body: "Temporary socket stays open after timeout cancellation.",
+          },
+        ];
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            ...threeMajority,
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Auth bypass blocker",
+              body: "Critical auth bypass seen only by gpt-5.4.",
+            },
+          ]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([
+            ...threeMajority,
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Anonymous token acceptance",
+              body: "Unchecked session cookie lets unauthenticated caller proceed.",
+            },
+          ]);
+        }
+        return reviewJson(threeMajority);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+        verifyModel: "google/gemini-2.5-pro",
+      }),
+    );
+
+    // 3 majority warnings + 1 promoted minority blocker (#3 preserved despite
+    // out-of-shard duplicateOf: 0, #4 merged into #3 via in-shard duplicateOf: 3).
+    expect(produced.inline).toHaveLength(4);
+    expect(produced.inline.slice(0, 3).map((f) => f.severity)).toEqual([
+      "warning",
+      "warning",
+      "warning",
+    ]);
+    expect(produced.inline[3]?.severity).toBe("blocker");
+    expect(produced.inline[3]?.title).toBe("Auth bypass blocker");
+    expect(produced.inline[3]?.consensus?.agreedModels).toEqual([
+      "openai/gpt-5.4",
+      "anthropic/claude-opus-4-6",
+    ]);
+    expect(produced.diagnostics.minorityDeduped).toBe(1);
+    expect(produced.uncertain).toEqual([]);
+  });
+
+  it("carries pre-verify capped warnings for thread reconciliation so active open threads are not falsely resolved", async () => {
+    const octokit = makeOctokit();
+    const resolveMutations: unknown[] = [];
+    // Simulate an already-open Loupe thread on svc/b.ts:2 matching the 2nd
+    // warning that will fall below maxComments=1 before verification.
+    octokit.graphql = vi
+      .fn()
+      .mockImplementation(async (query: string, vars: unknown) => {
+        if (query.includes("resolveReviewThread")) {
+          resolveMutations.push(vars);
+          return { resolveReviewThread: { thread: { isResolved: true } } };
+        }
+        return {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: "PRRT_open_capped_warning",
+                    isResolved: false,
+                    isOutdated: false,
+                    viewerCanResolve: true,
+                    path: "svc/b.ts",
+                    line: 2,
+                    originalLine: 2,
+                    comments: {
+                      nodes: [
+                        {
+                          databaseId: 501,
+                          author: { login: "loupe" },
+                          body: [
+                            "#### 🟡 Unchecked index access",
+                            "<sub>**Warning** · `code`</sub>",
+                            "",
+                            "items[0] returns undefined on empty array.",
+                            "",
+                            `<!-- loupe:code sha=${BASE_SHA} -->`,
+                          ].join("\n"),
+                        },
+                      ],
+                    },
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      });
+
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Trim on nullable input",
+            body: "x.trim() throws on undefined input.",
+          },
+          {
+            path: "svc/b.ts",
+            line: 2,
+            severity: "warning",
+            title: "Unchecked index access",
+            body: "items[0] returns undefined on empty array.",
+          },
+        ]);
+      },
+    };
+
+    const result = await runReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        maxComments: 1,
+      }),
+    );
+
+    // Only warning #1 hit the verifier; warning #2 was capped pre-verify, did
+    // not leak into overflow, and kept its prior open thread from resolving.
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.userPrompt).toContain("Trim on nullable input");
+    expect(verifyCalls[0]?.userPrompt).not.toContain("Unchecked index access");
+    expect(result.inlineCount).toBe(1);
+    expect(result.overflow).toHaveLength(0);
+    expect(result.diagnostics.cappedDropped).toBe(1);
+    expect(resolveMutations).toHaveLength(0);
+  });
+
+  it("includes same-batch duplicateOf guidance when two minority findings share a file disjoint from majority findings", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          // #0 = majority warning on svc/a.ts
+          // #1 = minority warning on svc/b.ts (gpt-5.4)
+          // #2 = minority blocker on svc/b.ts (claude) duplicating #1
+          return JSON.stringify({
+            verdicts: [
+              { index: 0, real: true },
+              { index: 1, real: true },
+              { index: 2, real: true, duplicateOf: 1 },
+            ],
+          });
+        }
+        const sharedA = {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "warning",
+          title: "Trim nullable string",
+          body: "x.trim() throws when x is undefined.",
+        };
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            sharedA,
+            {
+              path: "svc/b.ts",
+              line: 2,
+              severity: "warning",
+              title: "Unchecked first element",
+              body: "items[0] returns undefined when array is empty.",
+            },
+          ]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([
+            sharedA,
+            {
+              path: "svc/b.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Crash on empty collection indexing",
+              body: "Direct slot access fails downstream when collection has zero entries.",
+            },
+          ]);
+        }
+        return reviewJson([sharedA]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+        verifyModel: "google/gemini-2.5-pro",
+      }),
+    );
+
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.userPrompt).toContain(
+      "earlier finding on the same file shown in this list",
+    );
+    expect(produced.inline).toHaveLength(2);
+    expect(produced.inline[1]?.severity).toBe("blocker");
+    expect(produced.diagnostics.minorityDeduped).toBe(1);
+  });
+});

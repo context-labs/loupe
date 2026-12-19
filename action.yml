@@ -68,7 +68,7 @@ inputs:
     required: false
     default: ""
   verify-reasoning:
-    description: "Optional reasoning effort for the verification pass (low, medium, high). Overrides per-reviewer and top-level .loupe.json; unset = same as reasoning."
+    description: "Optional reasoning effort for the verification pass (low, medium, high). Overrides per-reviewer and top-level .loupe.json; unset defaults to medium (preserving low fallback reasoning, escalating to high on blockers or cross-model disputes)."
     required: false
     default: ""
   full:
