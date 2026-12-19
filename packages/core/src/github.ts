@@ -43,10 +43,13 @@ export {
 } from "./github-actor";
 import { stripDiffPrefix } from "./local";
 import {
+  encodePartialPatchesMarker,
   encodePatchesMarker,
+  parseLastPartialPatchesMarker,
   parseLastPatchesMarker,
   type PersistedPatchState,
 } from "./patch-id";
+import { isShardExcludedDiffPath } from "./shard";
 import {
   enrichMarkdownCitations,
   formatAggregateAiAgentPromptDrawer,
@@ -396,16 +399,95 @@ export type LastReviewed =
   | { readonly unknown: true; readonly reason: string };
 
 /**
- * The head SHA this reviewer last reviewed, read from its persistent summary
- * comment. Legacy review-body markers remain a fallback for existing PRs.
+ * Extended checkpoint state read by `produceReview` for incremental baseline
+ * and turn-capped (`truncatedLegs`) stuck-replay handling.
  */
-export async function getLastReviewed(
+export type LastReviewedCheckpoint =
+  | {
+      readonly unknown: false;
+      readonly sha?: string;
+      readonly patches?: PersistedPatchState;
+      /** Non-truncated completed file patches from a prior turn-capped run. */
+      readonly partialPatches?: PersistedPatchState;
+      /** Head SHA attempted by the latest degraded summary marker, when present. */
+      readonly degradedAttemptSha?: string;
+      /** Consecutive `truncatedLegs`-only degraded runs stuck on the same baseline. */
+      readonly truncatedStreak?: number;
+    }
+  | { readonly unknown: true; readonly reason: string };
+
+function inferLegacyTruncatedOnlyStreak(sectionBody: string): number {
+  if (!/\*\*Turn-capped:\*\*/.test(sectionBody)) return 0;
+  // Bail out if the degraded summary also reports any non-truncation failure.
+  if (
+    /\*\*Ensemble:\*\*\s*⚠️ degraded/i.test(sectionBody) ||
+    /\*\*Coverage:\*\*\s*⚠️/i.test(sectionBody) ||
+    /uncovered file\(s\)/i.test(sectionBody) ||
+    /\*\*Mode:\*\*[^\n]*fallback/i.test(sectionBody) ||
+    /\*\*Verification:\*\*[^\n]*(?:failed|invalid)/i.test(sectionBody) ||
+    /\*\*Filtered:\*\*[^\n]*malformed/i.test(sectionBody) ||
+    /salvaged/i.test(sectionBody) ||
+    /\*\*Scope:\*\*[^\n]*unknown/i.test(sectionBody)
+  ) {
+    return 0;
+  }
+  return 1;
+}
+
+function readDegradedTruncatedMetadata(
+  commentBody: string | null | undefined,
+  reviewerName: string | undefined,
+  normalizedScope: string | undefined,
+  attemptedSha: string | undefined,
+): {
+  readonly truncatedStreak: number;
+  readonly partialPatches?: PersistedPatchState;
+} {
+  if (!commentBody) return { truncatedStreak: 0 };
+  const reviewerKey = reviewerName ?? "default";
+  const isCombined = isAnyCombinedSummaryMarker(commentBody);
+  const sectionBody = isCombined
+    ? priorReviewerSection(commentBody, reviewerKey, normalizedScope)
+    : commentBody;
+  if (!sectionBody) return { truncatedStreak: 0 };
+  const row = parseSummaryRow(sectionBody);
+  let truncatedStreak = 0;
+  if (row?.truncatedCheckpointAdvanced) {
+    truncatedStreak = 0;
+  } else if (row?.truncatedStreak !== undefined) {
+    truncatedStreak =
+      Number.isInteger(row.truncatedStreak) && row.truncatedStreak > 0
+        ? row.truncatedStreak
+        : 0;
+  } else if (attemptedSha) {
+    truncatedStreak = inferLegacyTruncatedOnlyStreak(sectionBody);
+  }
+  const partialPatches =
+    truncatedStreak > 0
+      ? parseLastPartialPatchesMarker(
+          sectionBody,
+          reviewerName,
+          normalizedScope,
+        )
+      : undefined;
+  return {
+    truncatedStreak,
+    ...(partialPatches ? { partialPatches } : {}),
+  };
+}
+
+/**
+ * Extended variant of {@link getLastReviewed} that also surfaces consecutive
+ * turn-capped (`truncatedLegs`) streak metadata and partial non-truncated file
+ * patches so repeated pushes cannot loop indefinitely on a stuck baseline.
+ */
+export async function getLastReviewedCheckpoint(
   octokit: Octokit,
   ref: PullRef,
   reviewerName: string | undefined,
   prefetchedHistory?: PullHistory,
   scope?: string,
-): Promise<LastReviewed> {
+): Promise<LastReviewedCheckpoint> {
   try {
     const normalizedScope = normalizeCommentScope(scope);
     const self = prefetchedHistory?.self ?? (await getSelfLogin(octokit));
@@ -420,24 +502,39 @@ export async function getLastReviewed(
       if (hasMarkerLine(comment.body, reset)) return { unknown: false };
       const parsed = parseLastMarker(comment.body, summaryPrefix);
       if (parsed.found) {
+        if (parsed.degraded) {
+          const meta = readDegradedTruncatedMetadata(
+            comment.body,
+            reviewerName,
+            normalizedScope,
+            parsed.attemptedSha,
+          );
+          return {
+            unknown: false,
+            ...(parsed.sha ? { sha: parsed.sha } : {}),
+            ...(parsed.attemptedSha
+              ? { degradedAttemptSha: parsed.attemptedSha }
+              : {}),
+            ...(meta.truncatedStreak > 0
+              ? { truncatedStreak: meta.truncatedStreak }
+              : {}),
+            ...(meta.partialPatches
+              ? { partialPatches: meta.partialPatches }
+              : {}),
+          };
+        }
         if (parsed.sha) {
-          // Never trust persisted patch IDs from a degraded summary comment.
-          const patches = parsed.degraded
-            ? undefined
-            : parseLastPatchesMarker(
-                comment.body,
-                reviewerName,
-                normalizedScope,
-              );
+          const patches = parseLastPatchesMarker(
+            comment.body,
+            reviewerName,
+            normalizedScope,
+          );
           return {
             unknown: false,
             sha: parsed.sha,
             ...(patches ? { patches } : {}),
           };
         }
-        // A sha-less degraded summary marker means no complete baseline exists:
-        // stop here rather than fall back to older summaries or review bodies.
-        if (parsed.degraded) return { unknown: false };
       }
     }
 
@@ -480,6 +577,32 @@ export async function getLastReviewed(
     };
   }
   return { unknown: false };
+}
+
+/**
+ * The head SHA this reviewer last reviewed, read from its persistent summary
+ * comment. Legacy review-body markers remain a fallback for existing PRs.
+ */
+export async function getLastReviewed(
+  octokit: Octokit,
+  ref: PullRef,
+  reviewerName: string | undefined,
+  prefetchedHistory?: PullHistory,
+  scope?: string,
+): Promise<LastReviewed> {
+  const checkpoint = await getLastReviewedCheckpoint(
+    octokit,
+    ref,
+    reviewerName,
+    prefetchedHistory,
+    scope,
+  );
+  if (checkpoint.unknown) return checkpoint;
+  return {
+    unknown: false,
+    ...(checkpoint.sha ? { sha: checkpoint.sha } : {}),
+    ...(checkpoint.patches ? { patches: checkpoint.patches } : {}),
+  };
 }
 
 /** Post a top-level PR comment (used for chat replies). Returns the comment id. */
@@ -955,7 +1078,83 @@ export function isLineNearTouched(
  * old path are swept by `snapshotPriorComments` (via `headPaths`), which covers
  * renames, delete+add rewrites, deletions, and full reviews alike.
  */
-export async function changedFilesBetween(
+function quoteGitDiffHeaderPath(prefix: "a/" | "b/", path: string): string {
+  const full = `${prefix}${path}`;
+  const bytes = Buffer.from(full, "utf8");
+  let needsQuote = false;
+  for (const byte of bytes) {
+    if (byte <= 0x20 || byte >= 0x7f || byte === 0x22 || byte === 0x5c) {
+      needsQuote = true;
+      break;
+    }
+  }
+  if (!needsQuote) return full;
+  let escaped = "";
+  for (const byte of bytes) {
+    if (byte === 0x22) escaped += '\\"';
+    else if (byte === 0x5c) escaped += "\\\\";
+    else if (byte === 0x0a) escaped += "\\n";
+    else if (byte === 0x0d) escaped += "\\r";
+    else if (byte === 0x09) escaped += "\\t";
+    else if (byte < 0x20 || byte >= 0x7f) {
+      escaped += `\\${byte.toString(8).padStart(3, "0")}`;
+    } else {
+      escaped += String.fromCharCode(byte);
+    }
+  }
+  return `"${escaped}"`;
+}
+
+function buildCompareDeltaDiff(
+  files: readonly {
+    readonly filename: string;
+    readonly patch?: string;
+    readonly status?: string;
+    readonly changes?: number;
+  }[],
+): string | undefined {
+  if (files.length === 0) return undefined;
+  const sections: string[] = [];
+  for (const f of files) {
+    if (f.patch) {
+      const aPath = quoteGitDiffHeaderPath("a/", f.filename);
+      const bPath = quoteGitDiffHeaderPath("b/", f.filename);
+      const patchBody = f.patch.endsWith("\n") ? f.patch : `${f.patch}\n`;
+      sections.push(
+        `diff --git ${aPath} ${bPath}\n--- ${aPath}\n+++ ${bPath}\n${patchBody}`,
+      );
+      continue;
+    }
+    // If GitHub omitted the patch on a non-excluded file, bail out unless it is
+    // an exact zero-change rename (`status === "renamed" && changes === 0`).
+    // GitHub can report binary-to-text modifications with `changes: 0` and no
+    // patch even when the cumulative PR diff is large text.
+    if (
+      !isShardExcludedDiffPath(f.filename) &&
+      (f.changes !== 0 || f.status !== "renamed")
+    ) {
+      return undefined;
+    }
+  }
+  if (sections.length === 0) {
+    return files.every((f) => isShardExcludedDiffPath(f.filename))
+      ? ""
+      : undefined;
+  }
+  return sections.join("");
+}
+
+export type ChangedFilesBetweenResult = {
+  readonly paths: Set<string>;
+  /**
+   * Optional unified `base..head` delta diff reconstructed from GitHub's
+   * `repos.compareCommits` file patches (used as a fallback for incremental
+   * sharding/prompting when `base` is absent from a shallow local checkout).
+   */
+  readonly compareDeltaDiff?: string;
+};
+
+export async function changedFilesBetweenDetailed(
   octokit: Octokit,
   ref: PullRef,
   base: string,
@@ -965,8 +1164,16 @@ export async function changedFilesBetween(
     readonly token?: string;
     readonly logger?: Logger;
   },
-): Promise<Set<string>> {
-  let files: readonly { readonly filename: string }[] | undefined;
+): Promise<ChangedFilesBetweenResult> {
+  let files:
+    | readonly {
+        readonly filename: string;
+        readonly patch?: string;
+        readonly status?: string;
+        readonly changes?: number;
+      }[]
+    | undefined;
+  let compareStatus: string | undefined;
   let compareErr: unknown;
   try {
     const { data } = await octokit.repos.compareCommits({
@@ -976,6 +1183,7 @@ export async function changedFilesBetween(
       head,
     });
     files = data.files ?? [];
+    compareStatus = data.status;
   } catch (err) {
     compareErr = err;
   }
@@ -1000,7 +1208,7 @@ export async function changedFilesBetween(
           changedFiles: gitDelta.size,
         },
       );
-      return gitDelta;
+      return { paths: gitDelta };
     }
     if (compareErr !== undefined) {
       throw compareErr;
@@ -1009,7 +1217,39 @@ export async function changedFilesBetween(
       `compare ${base.slice(0, 7)}..${head.slice(0, 7)} returned ${files?.length ?? COMPARE_FILE_CAP} files (GitHub cap); delta may be incomplete`,
     );
   }
-  return new Set((files ?? []).map((f) => f.filename));
+  const safeFiles = files ?? [];
+  // GitHub's three-dot compare diffs from mergeBase(base, head)..head. Only
+  // reuse its patches as `base..head` when ancestry is linear (`ahead` or
+  // `identical`), never on `diverged`/`behind` force-pushes or rebases.
+  const compareDeltaDiff =
+    compareStatus === "ahead" || compareStatus === "identical"
+      ? buildCompareDeltaDiff(safeFiles)
+      : undefined;
+  return {
+    paths: new Set(safeFiles.map((f) => f.filename)),
+    ...(compareDeltaDiff !== undefined ? { compareDeltaDiff } : {}),
+  };
+}
+
+export async function changedFilesBetween(
+  octokit: Octokit,
+  ref: PullRef,
+  base: string,
+  head: string,
+  opts?: {
+    readonly workdir?: string;
+    readonly token?: string;
+    readonly logger?: Logger;
+  },
+): Promise<Set<string>> {
+  const result = await changedFilesBetweenDetailed(
+    octokit,
+    ref,
+    base,
+    head,
+    opts,
+  );
+  return result.paths;
 }
 
 /**
@@ -1573,6 +1813,7 @@ type ParsedMarker =
   | {
       readonly found: true;
       readonly sha?: string;
+      readonly attemptedSha?: string;
       readonly degraded: boolean;
     };
 
@@ -1592,9 +1833,10 @@ function parseLastMarker(
   if (end < 0) return { found: false };
   const attrs = body.slice(contentStart, end).trim();
   const isDegradedMarker = /(?:^|\s)degraded=1(?:\s|$)/.test(attrs);
-  const hasAttemptedSha = /(?:^|\s)attemptedSha=[0-9a-f]{7,40}(?:\s|$)/.test(
+  const attemptedSha = /(?:^|\s)attemptedSha=([0-9a-f]{7,40})(?:\s|$)/.exec(
     attrs,
-  );
+  )?.[1];
+  const hasAttemptedSha = attemptedSha !== undefined;
   // Require a standalone marker line before treating a sha-less degraded marker
   // as authoritative, so an inline quote in prose cannot suppress fallback.
   const lineStart = start === 0 ? 0 : body.lastIndexOf("\n", start - 1) + 1;
@@ -1612,6 +1854,7 @@ function parseLastMarker(
   return {
     found: true,
     ...(sha ? { sha } : {}),
+    ...(attemptedSha ? { attemptedSha } : {}),
     degraded: isDegradedMarker && isStandaloneLine,
   };
 }
@@ -1741,6 +1984,57 @@ function parseTrustedStandaloneFooter(
   return {
     ...(sha ? { sha } : {}),
     ...(state ? { state } : {}),
+  };
+}
+
+/**
+ * Checkpoint-neutral footer marker for ad-hoc scope-filtered (`--dir`) runs.
+ * Intentionally does NOT match `<!-- loupe:summary:... -->` or legacy
+ * `<!-- loupe:<reviewer> sha=... -->` so incremental baseline lookup ignores
+ * it, while `dismissStaleReviews`, `postReview`, and `upsertCombinedSummary`
+ * still read its trusted `loupe:state` footer for blockers and `reviewIds`.
+ */
+export function makeScopedSummaryMarker(
+  reviewerName?: string,
+  headSha?: string,
+  scope?: string,
+): string {
+  const token = scopedReviewerKey(reviewerName, scope);
+  return headSha
+    ? `<!-- loupe:scoped-summary:${token} sha=${headSha} -->`
+    : `<!-- loupe:scoped-summary:${token} -->`;
+}
+
+/**
+ * Strictly parse one of Loupe's OWN scoped (`--dir`) summary comments.
+ * Requires Loupe's standalone heading on line 1 and the exact
+ * `<!-- loupe:scoped-summary:<token> ... -->` marker on the last line,
+ * reading persisted state only from the protected footer line above it.
+ */
+export function parseAnyTrustedScopedSummary(body: string | null | undefined):
+  | {
+      readonly sha?: string;
+      readonly state?: PersistedSummaryState;
+      readonly scope?: string;
+      readonly reviewer: string;
+    }
+  | undefined {
+  if (!body) return undefined;
+  const lines = summaryLines(body);
+  if (!STANDALONE_SUMMARY_HEADING_RE.test(lines[0] ?? "")) return undefined;
+  const match =
+    /^<!-- loupe:scoped-summary:([^\s]+)(?: sha=([0-9a-f]{40}))? -->$/.exec(
+      lines[lines.length - 1] ?? "",
+    );
+  if (!match?.[1]) return undefined;
+  const parsed = parseSummaryMarkerToken(match[1]);
+  if (!parsed) return undefined;
+  const state = protectedStateAbove(lines, lines.length - 1);
+  return {
+    ...(match[2] ? { sha: match[2] } : {}),
+    ...(state ? { state } : {}),
+    ...(parsed.scope ? { scope: parsed.scope } : {}),
+    reviewer: parsed.reviewer,
   };
 }
 
@@ -4373,8 +4667,14 @@ export type ReviewDiagnostics = {
   readonly patchIdSkipped?: number;
   /** Number of delta files that would have been skipped in `patchIdSkip: "shadow"` mode. */
   readonly patchIdShadowWouldSkip?: number;
-  /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (observability only). */
+  /** Ensemble or single-model legs that hit a forced max-turns wrap-up without an inlined diff (degrades coverage). */
   readonly truncatedLegs?: readonly string[];
+  /** Count of active focus files not cleanly covered by all legs on a turn-capped run. */
+  readonly truncatedFiles?: number;
+  /** Number of per-leg shard executions that failed after retry (even when a sibling ensemble leg still covered those files). */
+  readonly failedShards?: number;
+  /** True when the incremental checkpoint advanced after repeated turn-capped runs on the same baseline. */
+  readonly truncatedCheckpointAdvanced?: boolean;
   /** Optional wall-clock runtime of this reviewer in milliseconds. */
   readonly durationMs?: number;
   /** Primary model id for single-model reviews. */
@@ -4462,6 +4762,77 @@ export function isDegraded(d: ReviewDiagnostics): boolean {
     (d.truncatedLegs?.length ?? 0) > 0 ||
     (d.uncoveredFiles ?? 0) > 0
   );
+}
+
+/**
+ * Default cap on consecutive turn-capped (`truncatedLegs`-only) runs stuck on
+ * the same incremental baseline before advancing `sha=` to `headSha` (while
+ * still marking the run degraded). Attempt 1 holds the baseline so transient
+ * turn-caps get one full retry; attempt 2 advances the checkpoint so follow-up
+ * pushes only review new changes instead of looping forever on the full diff.
+ */
+export const DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS = 2;
+
+/**
+ * True when turn-cap wrap-up (`truncatedLegs`) is the ONLY reason the run is
+ * degraded (no crashed legs, no uncovered files, no fallback mode, no verify
+ * failure, no malformed/salvaged drops, and known incremental history).
+ */
+export function isTruncatedOnlyDegraded(d: ReviewDiagnostics): boolean {
+  return (
+    (d.truncatedLegs?.length ?? 0) > 0 &&
+    d.mode !== "fallback" &&
+    d.verify !== "invalid" &&
+    d.verify !== "failed" &&
+    d.incremental !== "unknown" &&
+    d.malformedDropped.findings + d.malformedDropped.concerns === 0 &&
+    d.salvagedFindings === 0 &&
+    d.degradedLegs.length === 0 &&
+    (d.fallbackLegs?.length ?? 0) === 0 &&
+    (d.uncoveredFiles ?? 0) === 0 &&
+    (d.failedShards ?? 0) === 0
+  );
+}
+
+export type TruncatedCheckpointDecision = {
+  /** Advance `sha=` to `headSha` on the degraded marker to break stuck-baseline replay loops. */
+  readonly advanceCheckpoint: boolean;
+  /** Next consecutive truncated-only streak persisted on the summary row (0 when clean, hard-degraded, or just advanced). */
+  readonly nextTruncatedStreak: number;
+};
+
+/**
+ * Pure state-machine transition deciding whether a `truncatedLegs`-only
+ * degraded run holds its prior baseline for retry or advances `sha=` to
+ * `headSha` to bound consecutive stuck-baseline replays.
+ */
+export function resolveTruncatedCheckpointDecision(input: {
+  readonly diagnostics: ReviewDiagnostics;
+  readonly priorTruncatedStreak: number;
+  readonly maxAttempts?: number;
+  /** Ad-hoc scope-filtered runs (e.g. CLI `--dir`) must not consume, increment, reset, or advance the reviewer-wide baseline. */
+  readonly scopeFiltered?: boolean;
+}): TruncatedCheckpointDecision {
+  const prior =
+    Number.isFinite(input.priorTruncatedStreak) &&
+    input.priorTruncatedStreak > 0
+      ? Math.floor(input.priorTruncatedStreak)
+      : 0;
+  if (input.scopeFiltered) {
+    return { advanceCheckpoint: false, nextTruncatedStreak: prior };
+  }
+  if (!isTruncatedOnlyDegraded(input.diagnostics)) {
+    return { advanceCheckpoint: false, nextTruncatedStreak: 0 };
+  }
+  const cap = Math.max(
+    1,
+    Math.floor(input.maxAttempts ?? DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS),
+  );
+  const next = prior + 1;
+  if (next >= cap) {
+    return { advanceCheckpoint: true, nextTruncatedStreak: 0 };
+  }
+  return { advanceCheckpoint: false, nextTruncatedStreak: next };
 }
 
 function filteredDiagnosticItems(d: ReviewDiagnostics): string[] {
@@ -4592,8 +4963,15 @@ export function renderDiagnostics(
   }
   if (d.truncatedLegs && d.truncatedLegs.length > 0) {
     const cleanTruncated = formatEnsembleLegIds(d.truncatedLegs);
+    const incompleteFilesNote =
+      (d.truncatedFiles ?? 0) > 0
+        ? `; ${d.truncatedFiles} incomplete file(s)`
+        : "";
+    const checkpointNote = d.truncatedCheckpointAdvanced
+      ? "; checkpoint advanced after repeated turn-capped runs so subsequent pushes only review new changes (run `@loupe review` for a full re-review)"
+      : "";
     rows.push(
-      `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up)`,
+      `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up${incompleteFilesNote}${checkpointNote})`,
     );
   }
   const metrics = formatRunMetrics(d);
@@ -5025,6 +5403,10 @@ export type CombinedSummaryRow = {
   readonly nits?: number;
   readonly failed?: boolean;
   readonly degraded?: boolean;
+  /** Consecutive turn-capped-only degraded attempts stuck on the same baseline. */
+  readonly truncatedStreak?: number;
+  /** True when the incremental checkpoint advanced after repeated turn-capped runs. */
+  readonly truncatedCheckpointAdvanced?: boolean;
   readonly skipped?: boolean;
   readonly notRun?: boolean;
   readonly running?: boolean;
@@ -5076,6 +5458,8 @@ const summaryRowSchema = z.object({
   nits: z.number().int().nonnegative().optional(),
   failed: z.boolean().optional(),
   degraded: z.boolean().optional(),
+  truncatedStreak: z.number().int().nonnegative().optional(),
+  truncatedCheckpointAdvanced: z.boolean().optional(),
   skipped: z.boolean().optional(),
   notRun: z.boolean().optional(),
   running: z.boolean().optional(),
@@ -5267,6 +5651,304 @@ function injectCarriedUnanchoredIntoSection(
   const start = lastMatch.index;
   const end = start + lastMatch[0].length;
   return `${content.slice(0, start)}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
+}
+
+function injectCarriedStandaloneUnanchoredIntoSection(
+  content: string,
+  carriedUnanchored: number,
+  carriedDetails?: ReadonlyArray<{
+    readonly visibleBody?: string;
+    readonly commentUrl?: string;
+  }>,
+): string {
+  if (carriedUnanchored <= 0) return content;
+  const row = parseSummaryRow(content);
+  if (!row) return content;
+  const counts = rowCounts(row);
+  const currentUnanchored =
+    row.unanchoredBlockers !== undefined
+      ? row.unanchoredBlockers
+      : hasUnanchoredBlockerMarkup(content)
+        ? Math.max(counts.blockers, 1)
+        : 0;
+  const addedCarry = Math.max(0, carriedUnanchored - currentUnanchored);
+  const alreadyCarried = row.carriedUnanchoredBlockers ?? 0;
+  const mergedUnanchored = Math.max(currentUnanchored, carriedUnanchored);
+  const mergedBlockers = Math.max(
+    counts.blockers + alreadyCarried + addedCarry,
+    mergedUnanchored,
+  );
+  let detailBlock = "";
+  for (const detail of carriedDetails ?? []) {
+    const bodySnippet = detail.visibleBody?.trim();
+    const commentLink = detail.commentUrl
+      ? `[prior standalone review](${detail.commentUrl})`
+      : "prior standalone review";
+    if (bodySnippet) {
+      const escapedSnippet = escapeDetailsMarkup(bodySnippet);
+      if (
+        !content.includes(bodySnippet) &&
+        !content.includes(escapedSnippet) &&
+        !detailBlock.includes(escapedSnippet)
+      ) {
+        detailBlock += `<details><summary>Carried blocker details from prior standalone review</summary>\n\nCarried from ${commentLink}:\n\n${escapedSnippet}\n\n</details>\n\n`;
+      }
+    } else if (
+      detail.commentUrl &&
+      !content.includes(detail.commentUrl) &&
+      !detailBlock.includes(detail.commentUrl)
+    ) {
+      detailBlock += `> ⚠️ Carried unanchored blocker from ${commentLink}.\n\n`;
+    }
+  }
+  if (
+    !detailBlock &&
+    addedCarry === 0 &&
+    alreadyCarried === 0 &&
+    counts.blockers >= mergedBlockers &&
+    !row.clean &&
+    /blocker/i.test(row.verdict)
+  ) {
+    return content;
+  }
+  const isRestoredScopeCleared = isScopeClearedSection(content, row);
+  const {
+    carriedUnanchoredBlockers: _droppedCarried,
+    notRun: existingNotRun,
+    ...restRow
+  } = row;
+  let mergedVerdict = row.verdict;
+  if (mergedBlockers > 0) {
+    if (/🔴\s*\d+\s*blockers?/i.test(mergedVerdict)) {
+      mergedVerdict = mergedVerdict.replace(
+        /🔴\s*\d+\s*blockers?/i,
+        `🔴 ${pluralize(mergedBlockers, "blocker")}`,
+      );
+    } else if (!/blocker/i.test(mergedVerdict)) {
+      if (
+        !isRestoredScopeCleared &&
+        (counts.failed || counts.skipped || counts.running || counts.notRun)
+      ) {
+        mergedVerdict = `🔴 ${pluralize(mergedBlockers, "blocker")} · ${mergedVerdict}`;
+      } else {
+        mergedVerdict = counts.degraded
+          ? `🔴 ${pluralize(mergedBlockers, "blocker")} · ⚠️ degraded`
+          : `🔴 ${pluralize(mergedBlockers, "blocker")}`;
+      }
+    }
+  }
+  const updatedRow: CombinedSummaryRow = {
+    ...restRow,
+    ...(!isRestoredScopeCleared && existingNotRun !== undefined
+      ? { notRun: existingNotRun }
+      : {}),
+    verdict: mergedVerdict,
+    blockers: mergedBlockers,
+    unanchoredBlockers: mergedUnanchored,
+    clean: false,
+  };
+  const re = /<!-- loupe:row:\{[^\n]*?\} -->/g;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(content)) !== null) {
+    lastMatch = match;
+  }
+  if (!lastMatch) return content;
+  const start = lastMatch.index;
+  const end = start + lastMatch[0].length;
+  const withRow = `${content.slice(0, start)}${detailBlock}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
+  return isRestoredScopeCleared
+    ? withRow.replace(/\n?<!-- loupe:stub:scope-cleared -->/g, "")
+    : withRow;
+}
+
+type SupersededDegradedUpdate = {
+  readonly reviewer: string;
+  readonly marker: string;
+  readonly truncatedStreak: number;
+  readonly partialPatchesMarker?: string;
+  readonly row?: CombinedSummaryRow;
+  readonly state?: PersistedReviewerState;
+  readonly unanchoredBlockers: number;
+  readonly visibleBody: string;
+  readonly hadDeltaMarker: boolean;
+};
+
+const LOUPE_MACHINE_MARKER_RE =
+  /\n?<!-- loupe:(?:row:\{[^\n]*?\}|delta|state:\{[^\n]*?\}|summary:[^\n]*|patches:[^\n]*|partial-patches:[^\n]*|baseline-reset:[^\n]*|stub:[^\n]*) -->/g;
+
+function extractStandaloneSectionBody(commentBody: string): string {
+  let text = commentBody.replace(LOUPE_MACHINE_MARKER_RE, "").trim();
+  text = text.replace(/^## 🔍 [^\n]*(?:\n+<sub>[^\n]*<\/sub>)?\n*/, "");
+  text = text.replace(
+    /^> \[!(?:CAUTION|WARNING|NOTE|IMPORTANT)\]\n(?:>[^\n]*\n?)*\n*/,
+    "",
+  );
+  text = text.replace(
+    /^<sub>(?:[^<\n]*?(?:open|resolved|Commit)[^<\n]*)<\/sub>\n*/,
+    "",
+  );
+  text = text.replace(/\n*<sub>Reviewed \[[^\n]*<\/sub>\s*$/, "");
+  text = text.replace(
+    /\n*<details>\s*\n<summary>Prompt for AI agent[^<]*<\/summary>[\s\S]*?<\/details>\s*$/,
+    "",
+  );
+  return text.trim();
+}
+
+function stripSectionChromeForPreservation(sectionContent: string): string {
+  return sectionContent
+    .replace(LOUPE_MACHINE_MARKER_RE, "")
+    .replace(/^#{2,4}\s+[^\n]*\n*/, "")
+    .replace(/^> ℹ️ Not updated in this run\.\n*/, "")
+    .trim();
+}
+
+function mergeSummaryFindings(
+  newer?: readonly SummaryFindingRow[],
+  older?: readonly SummaryFindingRow[],
+): readonly SummaryFindingRow[] | undefined {
+  const seen = new Set<string>();
+  const merged: SummaryFindingRow[] = [];
+  for (const list of [newer, older]) {
+    for (const f of list ?? []) {
+      const key = f.url
+        ? `url\0${f.url}`
+        : `${f.severity}\0${f.path}\0${f.line}\0${f.title}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(f);
+    }
+  }
+  return merged.length > 0 ? merged : undefined;
+}
+
+function mergeSupersededDegradedSection(
+  existingSection: string | undefined,
+  update: SupersededDegradedUpdate,
+  ref: PullRef,
+  scope: string | undefined,
+  priorReviewerState: PersistedReviewerState | undefined,
+): string {
+  const existingRow = existingSection
+    ? (parseSummaryRow(existingSection) ??
+      inferLegacySummaryRow(update.reviewer, existingSection, ref, scope))
+    : undefined;
+  const existingCounts = existingRow ? rowCounts(existingRow) : undefined;
+  const updateCounts = update.row ? rowCounts(update.row) : undefined;
+  const existingUnanchored = existingSection
+    ? extractPriorUnanchoredBlockers(existingSection, priorReviewerState)
+    : 0;
+  const mergedUnanchored = Math.max(
+    existingUnanchored,
+    update.unanchoredBlockers,
+  );
+  const mergedFindings = mergeSummaryFindings(
+    update.row?.findings,
+    existingRow?.findings,
+  );
+  const existingTotalBlockers =
+    (existingCounts?.blockers ?? 0) +
+    (existingRow?.carriedUnanchoredBlockers ?? 0);
+  const updateTotalBlockers =
+    (updateCounts?.blockers ?? 0) +
+    (update.row?.carriedUnanchoredBlockers ?? 0);
+  const mergedAnchoredBlockers = Math.max(
+    (mergedFindings ?? []).filter(
+      (f) => f.severity === "blocker" && Boolean(f.url),
+    ).length,
+    Math.max(0, (existingCounts?.blockers ?? 0) - existingUnanchored),
+    Math.max(0, (updateCounts?.blockers ?? 0) - update.unanchoredBlockers),
+  );
+  const mergedBlockers = Math.max(
+    existingTotalBlockers,
+    updateTotalBlockers,
+    update.state?.b ?? 0,
+    mergedAnchoredBlockers + mergedUnanchored,
+  );
+  const mergedWarnings = Math.max(
+    existingCounts?.warnings ?? 0,
+    updateCounts?.warnings ?? 0,
+  );
+  const mergedNits = Math.max(
+    existingCounts?.nits ?? 0,
+    updateCounts?.nits ?? 0,
+  );
+  const baseRow: CombinedSummaryRow = update.row ??
+    existingRow ?? {
+      verdict: "⚠️ degraded run",
+      scope: "\u2014",
+    };
+  const {
+    truncatedCheckpointAdvanced: _droppedAdvanced,
+    carriedUnanchoredBlockers: _droppedCarried,
+    clean: _droppedClean,
+    notRun: _droppedNotRun,
+    ...restRow
+  } = baseRow;
+  let mergedVerdict = baseRow.verdict;
+  if (mergedBlockers > 0) {
+    if (/🔴\s*\d+\s*blockers?/i.test(mergedVerdict)) {
+      mergedVerdict = mergedVerdict.replace(
+        /🔴\s*\d+\s*blockers?/i,
+        `🔴 ${pluralize(mergedBlockers, "blocker")}`,
+      );
+    } else if (!/blocker/i.test(mergedVerdict)) {
+      mergedVerdict = `🔴 ${pluralize(mergedBlockers, "blocker")} · ⚠️ degraded`;
+    }
+  } else if (mergedVerdict === "✅ No issues") {
+    mergedVerdict = "⚠️ degraded run";
+  }
+  const mergedRow: CombinedSummaryRow = {
+    ...restRow,
+    verdict: mergedVerdict,
+    blockers: mergedBlockers,
+    ...(mergedBlockers > 0 || mergedUnanchored > 0
+      ? { unanchoredBlockers: mergedUnanchored }
+      : {}),
+    warnings: mergedWarnings,
+    nits: mergedNits,
+    degraded: true,
+    truncatedStreak: update.truncatedStreak,
+    clean: false,
+    ...(mergedFindings ? { findings: mergedFindings } : {}),
+  };
+
+  const parts: string[] = [
+    `### ${update.reviewer} · ${mergedVerdict}`,
+    "> ℹ️ Not updated in this run.",
+  ];
+  const existingVisible = existingSection
+    ? stripSectionChromeForPreservation(existingSection)
+    : "";
+  if (update.visibleBody) {
+    parts.push(update.visibleBody);
+    if (
+      existingSection &&
+      hasUnanchoredBlockerMarkup(existingSection) &&
+      existingVisible &&
+      !update.visibleBody.includes(existingVisible)
+    ) {
+      parts.push(
+        `<details><summary>Previous review details</summary>\n\n${escapeDetailsMarkup(existingVisible)}\n\n</details>`,
+      );
+    }
+  } else if (existingVisible) {
+    parts.push(existingVisible);
+  }
+
+  const preserveDeltaMarker =
+    update.hadDeltaMarker ||
+    Boolean(existingSection?.includes(DELTA_RUN_MARKER)) ||
+    mergedUnanchored > 0;
+  const trailingMarkers = [
+    encodeSummaryRow(mergedRow),
+    ...(preserveDeltaMarker ? [DELTA_RUN_MARKER] : []),
+    ...(update.partialPatchesMarker ? [update.partialPatchesMarker] : []),
+    update.marker,
+  ].join("\n");
+  parts.push(trailingMarkers);
+  return parts.join("\n\n");
 }
 
 /** Encode overview-table row metadata inside a hidden HTML comment. */
@@ -6070,7 +6752,9 @@ function compactOversizedSections(body: string, maxChars: number): string {
         .map((m) => m[0])
         .filter(
           (marker) =>
-            !stripRowFindings || !marker.startsWith("<!-- loupe:patches:"),
+            !stripRowFindings ||
+            (!marker.startsWith("<!-- loupe:patches:") &&
+              !marker.startsWith("<!-- loupe:partial-patches:")),
         )
         .map((marker) =>
           stripRowFindings ? stripFindingsFromRowMarker(marker) : marker,
@@ -6253,10 +6937,16 @@ type RenderReviewBodyInput = {
   readonly demotedBy422?: readonly Finding[];
   /** Unanchored blockers carried forward from a prior summary on delta runs. */
   readonly carriedUnanchoredBlockers?: number;
+  /** Partial run (scope-filtered or partial-patch skip): emit delta marker so combined summaries never clear prior unanchored blockers. */
+  readonly preservePriorUnanchored?: boolean;
   /** Protected state marker appended in the standalone footer (survives 65k cap). */
   readonly standaloneStateMarker?: string;
-  /** Compact persisted per-file patch-id marker (omitted on degraded runs). */
+  /** Compact persisted per-file patch-id marker (or partial non-truncated marker on turn-capped runs). */
   readonly patchesMarker?: string;
+  /** Consecutive turn-capped-only degraded streak persisted on the summary row. */
+  readonly truncatedStreak?: number;
+  /** True when the degraded checkpoint advanced to `headSha` after repeated turn-capped runs. */
+  readonly truncatedCheckpointAdvanced?: boolean;
   readonly diagnostics: ReviewDiagnostics | undefined;
   readonly degraded: boolean;
   readonly headSha: string;
@@ -6308,8 +6998,11 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     dropped,
     demotedBy422 = [],
     carriedUnanchoredBlockers = 0,
+    preservePriorUnanchored = false,
     standaloneStateMarker,
     patchesMarker,
+    truncatedStreak,
+    truncatedCheckpointAdvanced,
     diagnostics,
     degraded,
     headSha,
@@ -6334,7 +7027,8 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     currentUnanchoredBlockers + Math.max(0, carriedUnanchoredBlockers);
   const isDeltaRun =
     diagnostics !== undefined && diagnostics.incremental !== "full";
-  const deltaMarker = isDeltaRun ? DELTA_RUN_MARKER : "";
+  const deltaMarker =
+    isDeltaRun || preservePriorUnanchored ? DELTA_RUN_MARKER : "";
   const filteredCleanSummary =
     counts.blockers + counts.warnings + counts.nits === 0 &&
     dropped.length === 0
@@ -6442,6 +7136,12 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     warnings: counts.warnings,
     nits: counts.nits,
     ...(degraded ? { degraded: true } : {}),
+    ...(!truncatedCheckpointAdvanced && truncatedStreak !== undefined
+      ? { truncatedStreak }
+      : {}),
+    ...(degraded && truncatedCheckpointAdvanced
+      ? { truncatedCheckpointAdvanced: true }
+      : {}),
     clean: isCleanCollapsible,
     ...(cleanRowModel ? { model: cleanRowModel } : {}),
     ...(cleanRowPanelModels && cleanRowPanelModels.length > 0
@@ -6488,7 +7188,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         rowMarker,
         ...(deltaMarker ? [deltaMarker] : []),
         ...(patchesMarker ? [patchesMarker] : []),
-        summaryTag,
+        ...(summaryTag ? [summaryTag] : []),
       ].join("\n"),
     );
     return inner.join("\n\n");
@@ -6696,7 +7396,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         rowMarker,
         ...(deltaMarker ? [deltaMarker] : []),
         ...(patchesMarker ? [patchesMarker] : []),
-        summaryTag,
+        ...(summaryTag ? [summaryTag] : []),
       ].join("\n"),
     );
     return parts.join("\n\n");
@@ -6712,7 +7412,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     ...(deltaMarker ? [deltaMarker] : []),
     ...(patchesMarker ? [patchesMarker] : []),
     ...(standaloneStateMarker ? [standaloneStateMarker] : []),
-    summaryTag,
+    ...(summaryTag ? [summaryTag] : []),
   ].join("\n");
   const standaloneFooter = `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${protectedMarkers}`;
 
@@ -6750,14 +7450,19 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   }
   const minimalFooter = [
     ...(standaloneStateMarker ? [standaloneStateMarker] : []),
-    summaryTag,
+    ...(summaryTag ? [summaryTag] : []),
   ].join("\n");
   const maxHead = Math.max(
     0,
-    MAX_STANDALONE_SUMMARY_CHARS - minimalFooter.length - 2,
+    MAX_STANDALONE_SUMMARY_CHARS -
+      (minimalFooter ? minimalFooter.length + 2 : 0),
   );
   const head = (parts[0] ?? `## 🔍 ${title}`).slice(0, maxHead);
-  return head ? `${head}\n\n${minimalFooter}` : minimalFooter;
+  return minimalFooter
+    ? head
+      ? `${head}\n\n${minimalFooter}`
+      : minimalFooter
+    : head;
 }
 
 /**
@@ -6863,14 +7568,32 @@ export async function clearScopeClearedStandaloneSummary(
     );
     return footer !== undefined;
   });
-  if (!prior || !footer) {
-    // No-op without a prior standalone summary unless this scoped bot run has
-    // an orphaned prior-head CHANGES_REQUESTED review for `(scope, reviewer)`
-    // (e.g. a first run crashed after submitting the review and before writing
-    // its summary). Creating the clearance summary only in that case avoids
-    // commenting on unrelated PRs while letting dismissal clear the orphan.
-    let hasOrphanedScopedReview = false;
+  const expectedReviewerKey = opts.reviewerName ?? "default";
+  const activeScopedSummaries = comments.filter((comment) => {
     if (
+      !isSameActor(comment.user?.login, self) ||
+      typeof comment.body !== "string" ||
+      comment.body.includes("<!-- loupe:summary:stale -->")
+    ) {
+      return false;
+    }
+    const parsed = parseAnyTrustedScopedSummary(comment.body);
+    return (
+      parsed !== undefined &&
+      parsed.reviewer === expectedReviewerKey &&
+      parsed.scope === normalizedScope
+    );
+  });
+  if (!prior || !footer) {
+    // No-op without a prior standalone summary unless this run has active
+    // same-reviewer scoped summaries to retire or a scoped bot run has an
+    // orphaned prior-head CHANGES_REQUESTED review for `(scope, reviewer)`
+    // (e.g. a first run crashed after submitting the review and before writing
+    // its summary). Creating the clearance summary only in those cases avoids
+    // commenting on unrelated PRs while letting dismissal clear blockers.
+    let hasOrphanedScopedReview = activeScopedSummaries.length > 0;
+    if (
+      !hasOrphanedScopedReview &&
       normalizedScope &&
       isBotLogin(self) &&
       typeof octokit.paginate === "function" &&
@@ -6938,7 +7661,18 @@ export async function clearScopeClearedStandaloneSummary(
       return false;
     }
   }
-  const reviewIds = mergePersistedReviewIds(footer?.state?.reviewIds ?? [], []);
+  const scopedReviewIds: number[] = [];
+  for (const scopedComment of activeScopedSummaries) {
+    if (typeof scopedComment.body !== "string") continue;
+    const parsedScoped = parseAnyTrustedScopedSummary(scopedComment.body);
+    if (parsedScoped?.state?.reviewIds) {
+      scopedReviewIds.push(...parsedScoped.state.reviewIds);
+    }
+  }
+  const reviewIds = mergePersistedReviewIds(
+    footer?.state?.reviewIds ?? [],
+    scopedReviewIds,
+  );
   const title = opts.reviewerName
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
@@ -6998,6 +7732,22 @@ export async function clearScopeClearedStandaloneSummary(
         reviewer: opts.reviewerName ?? "default",
       },
     );
+  }
+  for (const scopedComment of activeScopedSummaries) {
+    if (typeof scopedComment.body !== "string") continue;
+    try {
+      await octokit.issues.updateComment({
+        owner: ref.owner,
+        repo: ref.repo,
+        comment_id: scopedComment.id,
+        body: `${scopedComment.body}\n\n> ℹ️ Superseded by empty-scope clearance.\n<!-- loupe:summary:stale -->`,
+      });
+    } catch (err) {
+      logger.warn("Could not mark superseded scoped summary stale", {
+        commentId: scopedComment.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
   return true;
 }
@@ -7088,6 +7838,19 @@ export type PostReviewOptions = {
   readonly gitToken?: string;
   /** Compact per-file patch-id snapshot persisted for rebase-immune incremental skipping (omitted on degraded runs). */
   readonly patchState?: PersistedPatchState;
+  /** Non-truncated completed file patch-ids persisted on `truncatedLegs`-only degraded runs. */
+  readonly partialPatchState?: PersistedPatchState;
+  /** Consecutive turn-capped-only degraded attempts stuck on the same baseline. */
+  readonly truncatedStreak?: number;
+  /** Advance `sha=` to `headSha` on a `truncatedLegs`-only degraded marker after hitting the replay cap. */
+  readonly advanceDegradedCheckpoint?: boolean;
+  /**
+   * Ad-hoc scoped (`--dir`) run: read the latest reviewer-wide checkpoint at
+   * publication and re-emit it verbatim (whether this scoped run was clean,
+   * turn-capped, or hard-degraded) so files outside `--dir` are never skipped
+   * and concurrent unfiltered updates on the same head are never clobbered.
+   */
+  readonly preserveScopedCheckpoint?: boolean;
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
   /**
@@ -7485,6 +8248,19 @@ export async function upsertCombinedSummary(
       }
     }
   }
+  // Track reviewers that actually published a fresh section in this run's
+  // `body` (excluding pending/not-run/skipped stubs, whose sections are
+  // restored from `prior` without necessarily adding `Not updated in this run`).
+  const freshlyPublishedReviewers = new Set<string>();
+  for (const match of body.matchAll(
+    /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
+  )) {
+    const rev = match[1];
+    const sec = match[2];
+    if (rev && sec !== undefined && !isNoUpdateStub(sec)) {
+      freshlyPublishedReviewers.add(rev);
+    }
+  }
   let preservedBody = preserveSkippedSummarySections(
     body,
     prior?.body ?? undefined,
@@ -7515,6 +8291,17 @@ export async function upsertCombinedSummary(
       ),
     ].map((match) => match[1] ?? match[2]),
   );
+  // A SHA-less degraded summary from this run already has no baseline SHA; do
+  // not retain an older `baseline-reset` marker alongside it (that would mask
+  // the degraded attempt's `truncatedStreak` and `partial-patches` on the next
+  // run), while still allowing an older complete `sha=` baseline to carry over.
+  const newRunDegradedShalessReviewers = new Set(
+    [
+      ...body.matchAll(
+        /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=[0-9a-f]{7,40} -->/g,
+      ),
+    ].map((match) => match[1]),
+  );
   const currentReviewers = new Set(
     [
       ...mergedBody.matchAll(
@@ -7522,15 +8309,95 @@ export async function upsertCombinedSummary(
       ),
     ].map((match) => match[1] ?? match[2]),
   );
+  const preservedShalessDegradedTokens = new Set(
+    [
+      ...mergedBody.matchAll(
+        /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=[0-9a-f]{7,40} -->/g,
+      ),
+    ]
+      .map((match) => match[1])
+      .filter(
+        (token): token is string =>
+          Boolean(token) &&
+          !newRunReviewers.has(token) &&
+          !newRunDegradedShalessReviewers.has(token),
+      ),
+  );
   // Retain at most one marker per reviewer not present in this run, always
   // keeping the most recent marker (preferring active comments over stale
   // comments and newer update timestamps over older ones, matching
   // `getLastReviewed` recency) so neither combined nor same-scope standalone
   // summaries can roll back a newer baseline or reset. Sibling scopes'
   // combined and standalone comments are excluded so markers never leak.
+  const priorState = prior ? priorTrusted?.state : undefined;
+  const parseLegacySummaryComment = (
+    commentBody: string,
+  ): { readonly reviewer: string; readonly scope?: string } | undefined => {
+    if (
+      isAnyCombinedSummaryMarker(commentBody) ||
+      commentBody.includes("<!-- loupe:summary:stale -->")
+    ) {
+      return undefined;
+    }
+    const match =
+      /(?:^|\n)<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->\s*$/.exec(
+        commentBody.trim(),
+      );
+    if (!match?.[1]) return undefined;
+    const parsed = parseSummaryMarkerToken(match[1]);
+    if (!parsed || parsed.scope !== scope) return undefined;
+    return parsed;
+  };
+  const isLegacySummaryComment = (commentBody: string): boolean =>
+    parseLegacySummaryComment(commentBody) !== undefined;
   const latestRetainedByReviewer = new Map<string, string>();
   const latestRetainedPatchesByReviewer = new Map<string, string>();
   const supersededPreservedTokens = new Set<string>();
+  const supersededDegradedUpdates = new Map<string, SupersededDegradedUpdate>();
+  const buildSupersededDegradedUpdate = (
+    commentBody: string,
+    reviewer: string,
+    attemptedSha: string,
+    baselineSha: string | undefined,
+  ): SupersededDegradedUpdate => {
+    const normalizedRev = reviewer === "default" ? undefined : reviewer;
+    const meta = readDegradedTruncatedMetadata(
+      commentBody,
+      normalizedRev,
+      scope,
+      attemptedSha,
+    );
+    const partialPatchesMarker = meta.partialPatches
+      ? encodePartialPatchesMarker(
+          normalizedRev,
+          meta.partialPatches,
+          scope ? { scope } : undefined,
+        )
+      : undefined;
+    const trusted = parseAnyTrustedStandaloneSummary(commentBody);
+    const state = trusted?.state?.reviewers[reviewer];
+    const row = parseSummaryRow(commentBody);
+    const unanchoredBlockers = extractPriorUnanchoredBlockers(
+      commentBody,
+      state,
+    );
+    return {
+      reviewer,
+      marker: makeDegradedSummaryMarker(
+        normalizedRev,
+        attemptedSha,
+        baselineSha,
+        scope,
+      ),
+      truncatedStreak: meta.truncatedStreak,
+      ...(partialPatchesMarker ? { partialPatchesMarker } : {}),
+      ...(row ? { row } : {}),
+      ...(state ? { state } : {}),
+      unanchoredBlockers,
+      visibleBody: extractStandaloneSectionBody(commentBody),
+      hadDeltaMarker: commentBody.includes(DELTA_RUN_MARKER),
+    };
+  };
   const activeSelfComments = selfComments.filter(
     (comment) => !comment.body?.includes("<!-- loupe:summary:stale -->"),
   );
@@ -7593,11 +8460,16 @@ export async function upsertCombinedSummary(
       stamp !== undefined &&
       (stamp > priorTimestamp ||
         (stamp === priorTimestamp && commentIndex > priorCommentIndex));
+    const isNewerStandaloneToRetire =
+      typeof comment.body === "string" &&
+      isLegacySummaryComment(comment.body) &&
+      (!prior || isStrictlyNewerThanPrior);
     for (const match of comment.body?.matchAll(
-      /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
+      /<!-- loupe:summary:([^\s]+) sha=([0-9a-f]{40})(?: degraded=1 attemptedSha=([0-9a-f]{7,40}))? -->/g,
     ) ?? []) {
       const token = match[1];
       const sha = match[2];
+      const attemptedSha = match[3];
       if (!token || !sha || newRunReviewers.has(token)) {
         continue;
       }
@@ -7605,10 +8477,39 @@ export async function upsertCombinedSummary(
       if (!parsedToken || parsedToken.scope !== scope) {
         continue;
       }
-      const isDegraded = match[0].includes("degraded=1");
-      if (currentReviewers.has(token)) {
+      const isDegraded = attemptedSha !== undefined;
+      if (
+        isDegraded &&
+        isNewerStandaloneToRetire &&
+        !newRunDegradedShalessReviewers.has(token) &&
+        typeof comment.body === "string"
+      ) {
+        if (
+          currentReviewers.has(token) ||
+          preservedShalessDegradedTokens.has(token)
+        ) {
+          supersededPreservedTokens.add(token);
+        }
+        latestRetainedByReviewer.delete(token);
+        latestRetainedPatchesByReviewer.delete(token);
+        supersededDegradedUpdates.set(
+          token,
+          buildSupersededDegradedUpdate(
+            comment.body,
+            parsedToken.reviewer,
+            attemptedSha,
+            sha,
+          ),
+        );
+        continue;
+      }
+      if (
+        currentReviewers.has(token) ||
+        preservedShalessDegradedTokens.has(token)
+      ) {
         if (isStrictlyNewerThanPrior) {
           supersededPreservedTokens.add(token);
+          supersededDegradedUpdates.delete(token);
           latestRetainedByReviewer.set(
             token,
             makeSummaryMarker(parsedToken.reviewer, sha, scope),
@@ -7622,6 +8523,7 @@ export async function upsertCombinedSummary(
         }
         continue;
       }
+      supersededDegradedUpdates.delete(token);
       latestRetainedByReviewer.set(
         token,
         makeSummaryMarker(parsedToken.reviewer, sha, scope),
@@ -7637,12 +8539,26 @@ export async function upsertCombinedSummary(
       /<!-- loupe:baseline-reset:([^\s]+) -->/g,
     ) ?? []) {
       const resetToken = resetMatch[1];
-      if (!resetToken || newRunReviewers.has(resetToken)) continue;
+      if (!resetToken || newRunReviewers.has(resetToken)) {
+        continue;
+      }
       const parsedReset = parseSummaryMarkerToken(resetToken);
       if (!parsedReset || parsedReset.scope !== scope) continue;
-      if (currentReviewers.has(resetToken)) {
+      if (newRunDegradedShalessReviewers.has(resetToken)) {
+        // A newer baseline-reset invalidates any older retained `sha=` from
+        // earlier comments, without appending a stale baseline-reset marker
+        // that would mask this run's SHA-less degraded streak/partial patches.
+        latestRetainedByReviewer.delete(resetToken);
+        latestRetainedPatchesByReviewer.delete(resetToken);
+        continue;
+      }
+      if (
+        currentReviewers.has(resetToken) ||
+        preservedShalessDegradedTokens.has(resetToken)
+      ) {
         if (isStrictlyNewerThanPrior) {
           supersededPreservedTokens.add(resetToken);
+          supersededDegradedUpdates.delete(resetToken);
           latestRetainedByReviewer.set(
             resetToken,
             makeBaselineResetMarker(parsedReset.reviewer, scope),
@@ -7651,16 +8567,61 @@ export async function upsertCombinedSummary(
         }
         continue;
       }
+      supersededDegradedUpdates.delete(resetToken);
       latestRetainedByReviewer.set(
         resetToken,
         makeBaselineResetMarker(parsedReset.reviewer, scope),
       );
       latestRetainedPatchesByReviewer.delete(resetToken);
     }
+    for (const degMatch of comment.body?.matchAll(
+      /<!-- loupe:summary:([^\s]+) degraded=1 attemptedSha=([0-9a-f]{7,40}) -->/g,
+    ) ?? []) {
+      const degToken = degMatch[1];
+      const attemptedSha = degMatch[2];
+      if (!degToken || !attemptedSha || newRunReviewers.has(degToken)) continue;
+      const parsedDeg = parseSummaryMarkerToken(degToken);
+      if (!parsedDeg || parsedDeg.scope !== scope) continue;
+      if (
+        isNewerStandaloneToRetire &&
+        !newRunDegradedShalessReviewers.has(degToken) &&
+        typeof comment.body === "string"
+      ) {
+        if (
+          currentReviewers.has(degToken) ||
+          preservedShalessDegradedTokens.has(degToken)
+        ) {
+          supersededPreservedTokens.add(degToken);
+        }
+        latestRetainedByReviewer.delete(degToken);
+        latestRetainedPatchesByReviewer.delete(degToken);
+        supersededDegradedUpdates.set(
+          degToken,
+          buildSupersededDegradedUpdate(
+            comment.body,
+            parsedDeg.reviewer,
+            attemptedSha,
+            undefined,
+          ),
+        );
+        continue;
+      }
+      if (
+        currentReviewers.has(degToken) ||
+        preservedShalessDegradedTokens.has(degToken)
+      ) {
+        continue;
+      }
+      // A newer SHA-less degraded marker means no complete baseline exists at
+      // this point in history; clear any older retained `sha=` so subsequent
+      // upserts (e.g., streaming progressive + final) cannot resurrect it.
+      latestRetainedByReviewer.delete(degToken);
+      latestRetainedPatchesByReviewer.delete(degToken);
+    }
   }
   if (supersededPreservedTokens.size > 0) {
     mergedBody = mergedBody.replace(
-      /\n?<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->|\n?<!-- loupe:patches:([^\s]+) [^\n]*-->/g,
+      /\n?<!-- loupe:summary:([^\s]+) (?:sha=[0-9a-f]{40}(?: degraded=1 attemptedSha=[0-9a-f]{7,40})?|degraded=1 attemptedSha=[0-9a-f]{7,40}) -->|\n?<!-- loupe:baseline-reset:([^\s]+) -->|\n?<!-- loupe:(?:partial-)?patches:([^\s]+) [^\n]*-->/g,
       (
         full,
         summaryToken: string | undefined,
@@ -7672,29 +8633,275 @@ export async function upsertCombinedSummary(
       },
     );
   }
-
-  const isLegacySummaryComment = (commentBody: string): boolean => {
-    if (
-      isAnyCombinedSummaryMarker(commentBody) ||
-      commentBody.includes("<!-- loupe:summary:stale -->")
-    ) {
-      return false;
+  // When this run wrote a SHA-less degraded marker (e.g. a same-head rerun
+  // where `priorSha` was omitted) and an older complete `sha=` baseline is
+  // retained for the same reviewer, embed that retained `sha=` onto the
+  // degraded marker instead of appending a separate trailing clean `sha=`
+  // marker that would mask this run's `truncatedStreak` and `partial-patches`.
+  for (const degToken of newRunDegradedShalessReviewers) {
+    if (!degToken) continue;
+    const retained = latestRetainedByReviewer.get(degToken);
+    if (!retained) continue;
+    const shaMatch = /^<!-- loupe:summary:[^\s]+ sha=([0-9a-f]{40}) -->$/.exec(
+      retained,
+    );
+    const retainedSha = shaMatch?.[1];
+    if (!retainedSha) continue;
+    const escapedToken = degToken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const degMarkerRe = new RegExp(
+      `<!-- loupe:summary:${escapedToken} degraded=1 attemptedSha=([0-9a-f]{7,40}) -->`,
+      "g",
+    );
+    let embedded = false;
+    mergedBody = mergedBody.replace(
+      degMarkerRe,
+      (_full, attemptedSha: string) => {
+        embedded = true;
+        return `<!-- loupe:summary:${degToken} sha=${retainedSha} degraded=1 attemptedSha=${attemptedSha} -->`;
+      },
+    );
+    if (embedded) {
+      latestRetainedByReviewer.delete(degToken);
+      latestRetainedPatchesByReviewer.delete(degToken);
     }
-    const match =
-      /(?:^|\n)<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->\s*$/.exec(
-        commentBody.trim(),
+  }
+  if (supersededDegradedUpdates.size > 0) {
+    let consolidatedAnySection = false;
+    for (const [token, update] of supersededDegradedUpdates) {
+      const escapedRev = update.reviewer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const sectionRe = new RegExp(
+        `(<!-- loupe:section:${escapedRev}:start -->\\n)([\\s\\S]*?)(\\n<!-- loupe:section:${escapedRev}:end -->)`,
       );
-    if (!match?.[1]) return false;
-    const parsed = parseSummaryMarkerToken(match[1]);
-    if (!parsed) return false;
-    return parsed.scope === scope;
+      const sectionMatch = sectionRe.exec(mergedBody);
+      if (sectionMatch && sectionMatch[2] !== undefined) {
+        if (freshlyPublishedReviewers.has(update.reviewer)) {
+          // Keep the incoming fresh section (e.g. a fresh failure row and error
+          // text) intact while preserving the prior baseline checkpoint; a fresh
+          // failure breaks consecutive turn-cap streaks so persist streak 0 and
+          // drop partial patches (unanchored blockers are carried below).
+          let preservedFresh = sectionMatch[2];
+          const freshRow = parseSummaryRow(preservedFresh);
+          const isFreshFailure = Boolean(
+            freshRow && rowCounts(freshRow).failed,
+          );
+          const effectiveStreak = isFreshFailure ? 0 : update.truncatedStreak;
+          if (freshRow && freshRow.truncatedStreak === undefined) {
+            const re = /<!-- loupe:row:\{[^\n]*?\} -->/g;
+            let lastRowMatch: RegExpExecArray | null = null;
+            let rowMatch: RegExpExecArray | null;
+            while ((rowMatch = re.exec(preservedFresh)) !== null) {
+              lastRowMatch = rowMatch;
+            }
+            if (lastRowMatch) {
+              preservedFresh = `${preservedFresh.slice(0, lastRowMatch.index)}${encodeSummaryRow({ ...freshRow, truncatedStreak: effectiveStreak })}${preservedFresh.slice(lastRowMatch.index + lastRowMatch[0].length)}`;
+            }
+          }
+          const trailingMarkers = [
+            ...(!isFreshFailure && update.partialPatchesMarker
+              ? [update.partialPatchesMarker]
+              : []),
+            update.marker,
+          ].join("\n");
+          preservedFresh = `${preservedFresh.trimEnd()}\n${trailingMarkers}`;
+          mergedBody = mergedBody.replace(
+            sectionRe,
+            `$1${preservedFresh.replace(/\$/g, "$$$$")}$3`,
+          );
+          consolidatedAnySection = true;
+          continue;
+        }
+        const mergedSection = mergeSupersededDegradedSection(
+          sectionMatch[2],
+          update,
+          ref,
+          scope,
+          priorState?.reviewers[update.reviewer],
+        );
+        mergedBody = mergedBody.replace(
+          sectionRe,
+          `$1${mergedSection.replace(/\$/g, "$$$$")}$3`,
+        );
+        consolidatedAnySection = true;
+      } else if (/<!-- loupe:section:[^\s]+:start -->/.test(mergedBody)) {
+        const mergedSection = mergeSupersededDegradedSection(
+          undefined,
+          update,
+          ref,
+          scope,
+          priorState?.reviewers[update.reviewer],
+        );
+        mergedBody = `${mergedBody.trimEnd()}\n\n<!-- loupe:section:${update.reviewer}:start -->\n${mergedSection}\n<!-- loupe:section:${update.reviewer}:end -->`;
+        consolidatedAnySection = true;
+      } else {
+        latestRetainedByReviewer.set(token, update.marker);
+        if (update.partialPatchesMarker) {
+          latestRetainedPatchesByReviewer.set(
+            token,
+            update.partialPatchesMarker,
+          );
+        }
+      }
+    }
+    if (consolidatedAnySection) {
+      mergedBody = refreshCombinedOverview(mergedBody, ref, scopeOpts);
+    }
+  }
+
+  // Collect unanchored blockers from active same-scope standalone summaries
+  // that this upsert is about to retire as stale so degraded/delta combined
+  // sections never drop prior standalone blockers (only a clean full
+  // reassessment or scope-clear may discard them).
+  type ActiveStandaloneEntry = {
+    readonly unanchoredBlockers: number;
+    readonly state?: PersistedReviewerState;
+    readonly isStrictlyNewerThanPrior: boolean;
+    readonly isScoped: boolean;
+    readonly visibleBody: string;
+    readonly commentUrl: string;
   };
+  const activeStandaloneEntries = new Map<string, ActiveStandaloneEntry[]>();
+  const consolidatedScopedCommentIds = new Set<number>();
+  for (const comment of activeSelfComments) {
+    if (comment.id === prior?.id || typeof comment.body !== "string") {
+      continue;
+    }
+    const parsedLegacy = parseLegacySummaryComment(comment.body);
+    const trustedScoped = !parsedLegacy
+      ? parseAnyTrustedScopedSummary(comment.body)
+      : undefined;
+    const matchedScoped =
+      trustedScoped && trustedScoped.scope === scope
+        ? trustedScoped
+        : undefined;
+    const reviewerKey = parsedLegacy?.reviewer ?? matchedScoped?.reviewer;
+    if (!reviewerKey) continue;
+    if (matchedScoped) {
+      consolidatedScopedCommentIds.add(comment.id);
+    }
+    const stamp = commentTimestamp(comment);
+    const commentIndex = commentIndexByRef.get(comment) ?? -1;
+    const isStrictlyNewerThanPrior =
+      priorTimestamp !== undefined && stamp !== undefined
+        ? stamp > priorTimestamp ||
+          (stamp === priorTimestamp && commentIndex > priorCommentIndex)
+        : priorCommentIndex >= 0 && commentIndex > priorCommentIndex;
+    const trusted = parsedLegacy
+      ? parseAnyTrustedStandaloneSummary(comment.body)
+      : matchedScoped;
+    const state = trusted?.state?.reviewers[reviewerKey];
+    const unanchoredBlockers = extractPriorUnanchoredBlockers(
+      comment.body,
+      state,
+    );
+    const list = activeStandaloneEntries.get(reviewerKey) ?? [];
+    list.push({
+      unanchoredBlockers,
+      ...(state ? { state } : {}),
+      isStrictlyNewerThanPrior,
+      isScoped: Boolean(matchedScoped),
+      visibleBody: extractStandaloneSectionBody(comment.body),
+      commentUrl: `https://github.com/${ref.owner}/${ref.repo}/pull/${ref.pull_number}#issuecomment-${comment.id}`,
+    });
+    activeStandaloneEntries.set(reviewerKey, list);
+  }
+
+  const summarizeStandaloneCarries = (
+    entries: readonly ActiveStandaloneEntry[],
+    priorCleared: boolean,
+  ): {
+    readonly count: number;
+    readonly sources: ReadonlyArray<{
+      readonly visibleBody: string;
+      readonly commentUrl: string;
+    }>;
+  } => {
+    let legacyMax = 0;
+    let legacySource:
+      | { readonly visibleBody: string; readonly commentUrl: string }
+      | undefined;
+    let scopedSum = 0;
+    const scopedSources: Array<{
+      readonly visibleBody: string;
+      readonly commentUrl: string;
+    }> = [];
+    for (const entry of entries) {
+      if (priorCleared && !entry.isStrictlyNewerThanPrior) continue;
+      if (entry.unanchoredBlockers <= 0) continue;
+      if (entry.isScoped) {
+        scopedSum += entry.unanchoredBlockers;
+        scopedSources.push({
+          visibleBody: entry.visibleBody,
+          commentUrl: entry.commentUrl,
+        });
+      } else if (entry.unanchoredBlockers >= legacyMax) {
+        legacyMax = entry.unanchoredBlockers;
+        legacySource = {
+          visibleBody: entry.visibleBody,
+          commentUrl: entry.commentUrl,
+        };
+      }
+    }
+    return {
+      count: Math.max(legacyMax, scopedSum),
+      sources: [...(legacySource ? [legacySource] : []), ...scopedSources],
+    };
+  };
+
+  // Apply standalone unanchored blocker carries to affected sections BEFORE
+  // rebuilding the overview and persisted state footer so overview counts,
+  // visible verdicts, check-run aggregation, and `loupe:state` all agree.
+  if (activeStandaloneEntries.size > 0) {
+    let injectedStandaloneCarry = false;
+    mergedBody = mergedBody.replace(
+      /(<!-- loupe:section:([^\s]+):start -->\n)([\s\S]*?)(\n<!-- loupe:section:\2:end -->)/g,
+      (full, start: string, reviewer: string, content: string, end: string) => {
+        const entries = activeStandaloneEntries.get(reviewer);
+        if (!entries || entries.length === 0) return full;
+        const parsedRow = parseSummaryRow(content);
+        const row =
+          parsedRow ?? inferLegacySummaryRow(reviewer, content, ref, scope);
+        const persisted = rowToPersistedReviewerState(row, content);
+        const isFreshScopeClear =
+          freshlyPublishedReviewers.has(reviewer) &&
+          isScopeClearedSection(content, row);
+        const cannotClearPriorUnanchored =
+          !isFreshScopeClear &&
+          (!freshlyPublishedReviewers.has(reviewer) ||
+            content.includes(DELTA_RUN_MARKER) ||
+            content.includes("> ℹ️ Not updated in this run.") ||
+            isNoUpdateStub(content) ||
+            Boolean(row.notRun) ||
+            persisted.f === 1 ||
+            persisted.d === 1 ||
+            persisted.s === 1 ||
+            persisted.r === 1);
+        if (!cannotClearPriorUnanchored) return full;
+        const { count: carriedFromStandalone, sources: carriedSources } =
+          summarizeStandaloneCarries(
+            entries,
+            priorClearedReviewers.has(reviewer),
+          );
+        if (carriedFromStandalone <= 0) return full;
+        const updated = injectCarriedStandaloneUnanchoredIntoSection(
+          content,
+          carriedFromStandalone,
+          carriedSources,
+        );
+        if (updated === content) return full;
+        injectedStandaloneCarry = true;
+        return `${start}${updated}${end}`;
+      },
+    );
+    if (injectedStandaloneCarry) {
+      mergedBody = refreshCombinedOverview(mergedBody, ref, scopeOpts);
+    }
+  }
 
   // Build compact protected state footer surviving the 65,000-char body cap.
   // Prior state comes only from trusted same-scope combined summaries (the
   // selected `prior` plus any duplicate combined summaries created by a
-  // concurrent first-run race).
-  const priorState = prior ? priorTrusted?.state : undefined;
+  // concurrent first-run race) plus any active same-scope standalone summaries
+  // being retired into this combined summary.
   const persistedReviewers: Record<string, PersistedReviewerState> = {};
   for (const match of mergedBody.matchAll(
     /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g,
@@ -7710,9 +8917,14 @@ export async function upsertCombinedSummary(
     // where no PR file remains in this reviewer's scope) may clear prior
     // unanchored blockers. Failed, degraded, skipped, running, no-delta
     // not-run, and delta sections carry forward any prior unanchored count.
+    const isFreshScopeClear =
+      freshlyPublishedReviewers.has(reviewer) &&
+      isScopeClearedSection(content, row);
     const cannotClearPriorUnanchored =
-      !isScopeClearedSection(content, row) &&
-      (content.includes(DELTA_RUN_MARKER) ||
+      !isFreshScopeClear &&
+      (!freshlyPublishedReviewers.has(reviewer) ||
+        content.includes(DELTA_RUN_MARKER) ||
+        content.includes("> ℹ️ Not updated in this run.") ||
         isNoUpdateStub(content) ||
         Boolean(row.notRun) ||
         persisted.f === 1 ||
@@ -7743,11 +8955,17 @@ export async function upsertCombinedSummary(
           );
         }
       }
+      const { count: standaloneCarryCount } = summarizeStandaloneCarries(
+        activeStandaloneEntries.get(reviewer) ?? [],
+        priorClearedReviewers.has(reviewer),
+      );
+      carried = Math.max(carried, standaloneCarryCount);
       if (carried > persisted.u) {
+        const addedCarry = carried - persisted.u;
         persisted = {
           ...persisted,
           u: carried,
-          b: Math.max(persisted.b, carried),
+          b: Math.max(persisted.b + addedCarry, carried),
         };
       }
     }
@@ -7783,6 +9001,27 @@ export async function upsertCombinedSummary(
   if (priorState) {
     for (const [reviewer, state] of Object.entries(priorState.reviewers)) {
       retainBlockingReviewer(reviewer, state);
+    }
+  }
+  for (const [reviewer, entries] of activeStandaloneEntries) {
+    for (const entry of entries) {
+      if (
+        !priorClearedReviewers.has(reviewer) ||
+        entry.isStrictlyNewerThanPrior
+      ) {
+        const b = Math.max(entry.state?.b ?? 0, entry.unanchoredBlockers);
+        const u = Math.max(entry.state?.u ?? 0, entry.unanchoredBlockers);
+        if (b > 0 || u > 0) {
+          retainBlockingReviewer(reviewer, {
+            b,
+            u,
+            ...(entry.state?.f === 1 ? { f: 1 as const } : {}),
+            ...(entry.state?.d === 1 ? { d: 1 as const } : {}),
+            ...(entry.state?.s === 1 ? { s: 1 as const } : {}),
+            ...(entry.state?.r === 1 ? { r: 1 as const } : {}),
+          });
+        }
+      }
     }
   }
   for (const dup of duplicateCombinedSummaries) {
@@ -7832,14 +9071,22 @@ export async function upsertCombinedSummary(
     if (comment.id === prior?.id || typeof comment.body !== "string") {
       continue;
     }
-    if (!isLegacySummaryComment(comment.body)) {
+    if (isLegacySummaryComment(comment.body)) {
+      // Strict standalone structure (Loupe heading first, protected footer
+      // last): quoted or prose-wrapped markers never import review IDs.
+      const trusted = parseAnyTrustedStandaloneSummary(comment.body);
+      if (trusted && trusted.scope === scope && trusted.state?.reviewIds) {
+        priorReviewIds.push(...trusted.state.reviewIds);
+      }
       continue;
     }
-    // Strict standalone structure (Loupe heading first, protected footer
-    // last): quoted or prose-wrapped markers never import review IDs.
-    const trusted = parseAnyTrustedStandaloneSummary(comment.body);
-    if (trusted && trusted.scope === scope && trusted.state?.reviewIds) {
-      priorReviewIds.push(...trusted.state.reviewIds);
+    const trustedScoped = parseAnyTrustedScopedSummary(comment.body);
+    if (
+      trustedScoped &&
+      trustedScoped.scope === scope &&
+      trustedScoped.state?.reviewIds
+    ) {
+      priorReviewIds.push(...trustedScoped.state.reviewIds);
     }
   }
   const mergedReviewIds = mergePersistedReviewIds(
@@ -7967,11 +9214,14 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
       isExactActor(comment.user?.login, self) &&
       typeof comment.body === "string" &&
       (isLegacySummaryComment(comment.body) ||
+        consolidatedScopedCommentIds.has(comment.id) ||
         duplicateCombinedIds.has(comment.id))
     ) {
       const staleNotice = duplicateCombinedIds.has(comment.id)
         ? "> ℹ️ This duplicate Loupe summary has been consolidated into the main summary."
-        : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
+        : consolidatedScopedCommentIds.has(comment.id)
+          ? "> ℹ️ This scoped Loupe summary has been consolidated into the main summary."
+          : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
       try {
         await octokit.issues.updateComment({
           owner: ref.owner,
@@ -9189,9 +10439,51 @@ export async function postReview(
   let carriedUnanchoredBlockers = 0;
   let standaloneStateMarker: string | undefined;
 
-  if (!opts.deferSummary) {
+  let activeScopedToRetire: Array<{
+    readonly id: number;
+    readonly body: string;
+  }> = [];
+
+  // Scoped runs (`--dir` / `preserveScopedCheckpoint`) publish separately
+  // with a checkpoint-neutral `loupe:scoped-summary` footer carrying blockers
+  // and `reviewIds` for dismissal without ever reading-then-overwriting the
+  // authoritative standalone summary (zero TOCTOU race with concurrent
+  // unfiltered runs on the same PR head).
+  if (!opts.deferSummary && opts.preserveScopedCheckpoint) {
+    const standaloneReviewerKey = opts.reviewerName ?? "default";
+    const currentBlockers = [
+      ...effectiveInline,
+      ...overflow,
+      ...review.concerns,
+      ...demotedBy422,
+    ].filter((f) => f.severity === "blocker").length;
+    const currentUnanchoredBlockers = [
+      ...overflow,
+      ...review.concerns,
+      ...demotedBy422,
+    ].filter((f) => f.severity === "blocker").length;
+    standaloneStateMarker = encodeSummaryState({
+      v: 1,
+      reviewers: {
+        [standaloneReviewerKey]: {
+          b: Math.max(currentBlockers, currentUnanchoredBlockers),
+          u: currentUnanchoredBlockers,
+          ...(degraded ? { d: 1 as const } : {}),
+        },
+      },
+      ...(createdRequestChangesReviewIds.length > 0
+        ? {
+            reviewIds: mergePersistedReviewIds(
+              [],
+              createdRequestChangesReviewIds,
+            ),
+          }
+        : {}),
+    });
+  } else if (!opts.deferSummary) {
     const self = await getSelfLogin(octokit);
     const comments = await listIssueComments(octokit, ref);
+    const standaloneReviewerKey = opts.reviewerName ?? "default";
     // Only a comment with Loupe's own standalone structure (heading first,
     // protected footer last) is this reviewer's prior summary: a shared-PAT
     // comment quoting the marker is never overwritten or trusted for state.
@@ -9209,8 +10501,22 @@ export async function postReview(
             commentScope,
           ) !== undefined,
       );
+    const activeScopedSummaries = comments.filter((comment) => {
+      if (
+        comment.user?.login !== self ||
+        typeof comment.body !== "string" ||
+        comment.body.includes("<!-- loupe:summary:stale -->")
+      ) {
+        return false;
+      }
+      const parsed = parseAnyTrustedScopedSummary(comment.body);
+      return (
+        parsed !== undefined &&
+        parsed.reviewer === standaloneReviewerKey &&
+        parsed.scope === commentScope
+      );
+    });
     const priorBody = priorStandaloneSummary?.body ?? undefined;
-    const standaloneReviewerKey = opts.reviewerName ?? "default";
     // Import recorded review IDs (dismissal provenance) and prior state only
     // from Loupe's own protected footer, never from a quoted state marker.
     const trustedPriorFooter = parseTrustedStandaloneFooter(
@@ -9223,14 +10529,44 @@ export async function postReview(
     const isDeltaRun =
       effectiveDiagnostics !== undefined &&
       effectiveDiagnostics.incremental !== "full";
-    if ((isDeltaRun || degraded || opts.preservePriorUnanchored) && priorBody) {
+    const cannotClearPrior =
+      isDeltaRun || degraded || Boolean(opts.preservePriorUnanchored);
+    if (cannotClearPrior && priorBody) {
       carriedUnanchoredBlockers = extractPriorUnanchoredBlockers(
         priorBody,
         priorState?.reviewers[standaloneReviewerKey],
       );
     }
+    const priorReviewIds: number[] = [
+      ...(trustedPriorFooter?.state?.reviewIds ?? []),
+    ];
+    for (const scopedComment of activeScopedSummaries) {
+      if (typeof scopedComment.body !== "string") continue;
+      const trustedScoped = parseAnyTrustedScopedSummary(scopedComment.body);
+      if (trustedScoped?.state?.reviewIds) {
+        priorReviewIds.push(...trustedScoped.state.reviewIds);
+      }
+      if (cannotClearPrior) {
+        const scopedUnanchored = extractPriorUnanchoredBlockers(
+          scopedComment.body,
+          trustedScoped?.state?.reviewers[standaloneReviewerKey],
+        );
+        carriedUnanchoredBlockers = Math.max(
+          carriedUnanchoredBlockers,
+          scopedUnanchored,
+        );
+      }
+    }
+    if (!cannotClearPrior && activeScopedSummaries.length > 0) {
+      activeScopedToRetire = activeScopedSummaries
+        .filter(
+          (c): c is typeof c & { readonly body: string } =>
+            typeof c.body === "string",
+        )
+        .map((c) => ({ id: c.id, body: c.body }));
+    }
     const mergedReviewIds = mergePersistedReviewIds(
-      trustedPriorFooter?.state?.reviewIds ?? [],
+      priorReviewIds,
       createdRequestChangesReviewIds,
     );
     const currentBlockers = [
@@ -9256,30 +10592,61 @@ export async function postReview(
     });
   }
 
-  // Never advance the incremental baseline past a degraded review: keep the
-  // prior complete reviewed SHA when known (or omit `sha=` on a degraded first
-  // run) while still rendering `opts.headSha` visibly in the summary UI.
+  // Never advance the incremental baseline past a degraded review unless it is
+  // a repeated turn-capped (`truncatedLegs`-only) run that reached the replay
+  // cap; in that case advance `sha=` to `opts.headSha` while keeping
+  // `degraded=1 attemptedSha=<headSha>` so the run remains visibly degraded
+  // (neutral check-run, no stale dismissal, no ghost thread resolution).
+  const truncatedOnlyDegraded =
+    degraded &&
+    effectiveDiagnostics !== undefined &&
+    isTruncatedOnlyDegraded(effectiveDiagnostics);
+  const advanceTruncatedCheckpoint =
+    truncatedOnlyDegraded && Boolean(opts.advanceDegradedCheckpoint);
   const priorCompleteSha =
     opts.priorSha && GIT_FULL_SHA_RE.test(opts.priorSha)
       ? opts.priorSha
       : priorStandaloneSha && GIT_FULL_SHA_RE.test(priorStandaloneSha)
         ? priorStandaloneSha
         : undefined;
-  const summaryTag = degraded
-    ? makeDegradedSummaryMarker(
-        opts.reviewerName,
-        opts.headSha,
-        priorCompleteSha,
-        commentScope,
-      )
-    : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
-  const patchesMarker =
-    !degraded && opts.patchState
+  const degradedBaselineSha = advanceTruncatedCheckpoint
+    ? opts.headSha
+    : priorCompleteSha;
+  const summaryTag = opts.preserveScopedCheckpoint
+    ? opts.deferSummary
+      ? ""
+      : makeScopedSummaryMarker(opts.reviewerName, opts.headSha, commentScope)
+    : degraded
+      ? makeDegradedSummaryMarker(
+          opts.reviewerName,
+          opts.headSha,
+          degradedBaselineSha,
+          commentScope,
+        )
+      : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
+  const patchesMarker = opts.preserveScopedCheckpoint
+    ? undefined
+    : !degraded && opts.patchState
       ? encodePatchesMarker(
           opts.reviewerName,
           opts.patchState,
           commentScope ? { scope: commentScope } : undefined,
         )
+      : truncatedOnlyDegraded && opts.partialPatchState
+        ? encodePartialPatchesMarker(
+            opts.reviewerName,
+            opts.partialPatchState,
+            commentScope ? { scope: commentScope } : undefined,
+          )
+        : undefined;
+  const persistedTruncatedStreak = opts.preserveScopedCheckpoint
+    ? undefined
+    : degraded && !advanceTruncatedCheckpoint
+      ? truncatedOnlyDegraded &&
+        opts.truncatedStreak !== undefined &&
+        opts.truncatedStreak > 0
+        ? opts.truncatedStreak
+        : 0
       : undefined;
 
   const summaryBody = renderReviewBody({
@@ -9300,8 +10667,15 @@ export async function postReview(
     dropped: effectiveDropped,
     ...(demotedBy422.length > 0 ? { demotedBy422 } : {}),
     ...(carriedUnanchoredBlockers > 0 ? { carriedUnanchoredBlockers } : {}),
+    ...(opts.preservePriorUnanchored ? { preservePriorUnanchored: true } : {}),
     ...(standaloneStateMarker ? { standaloneStateMarker } : {}),
     ...(patchesMarker ? { patchesMarker } : {}),
+    ...(persistedTruncatedStreak !== undefined
+      ? { truncatedStreak: persistedTruncatedStreak }
+      : {}),
+    ...(advanceTruncatedCheckpoint
+      ? { truncatedCheckpointAdvanced: true }
+      : {}),
     diagnostics: effectiveDiagnostics,
     degraded,
     headSha: opts.headSha,
@@ -9333,6 +10707,21 @@ export async function postReview(
         issue_number: ref.pull_number,
         body: summaryBody,
       });
+    }
+    for (const staleScoped of activeScopedToRetire) {
+      try {
+        await octokit.issues.updateComment({
+          owner: ref.owner,
+          repo: ref.repo,
+          comment_id: staleScoped.id,
+          body: `${staleScoped.body}\n\n> ℹ️ Superseded by a full Loupe review.\n<!-- loupe:summary:stale -->`,
+        });
+      } catch (err) {
+        logger.warn("Could not mark superseded scoped summary stale", {
+          commentId: staleScoped.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 
@@ -9900,6 +11289,48 @@ function checkStandaloneSummaryBlocking(
     return undefined;
   }
   return "unparseable-standalone-summary";
+}
+
+function checkScopedSummaryBlocking(
+  body: string,
+  allowAnchoredInlineBlockers: boolean,
+): string | undefined {
+  const stateParsed = parseSummaryState(body);
+  if (stateParsed.found && !stateParsed.valid) {
+    return "unparseable-scoped-summary";
+  }
+  const validState =
+    stateParsed.found && stateParsed.valid ? stateParsed.state : undefined;
+  if (validState) {
+    for (const reviewerState of Object.values(validState.reviewers)) {
+      if (reviewerState.u > 0) return "preserved-unanchored-blockers";
+      if (!allowAnchoredInlineBlockers && reviewerState.b > 0) {
+        return "preserved-blockers";
+      }
+    }
+  }
+  const row = parseSummaryRow(body);
+  if (!row && body.includes("<!-- loupe:row:")) {
+    return "unparseable-scoped-summary";
+  }
+  if (row) {
+    const counts = rowCounts(row);
+    const unanchored =
+      row.unanchoredBlockers !== undefined
+        ? row.unanchoredBlockers
+        : hasUnanchoredBlockerMarkup(body)
+          ? Math.max(counts.blockers, 1)
+          : 0;
+    if (unanchored > 0) return "preserved-unanchored-blockers";
+    if (!allowAnchoredInlineBlockers && counts.blockers > 0) {
+      return "preserved-blockers";
+    }
+    return undefined;
+  }
+  if (hasUnanchoredBlockerMarkup(body)) {
+    return "preserved-unanchored-blockers";
+  }
+  return validState ? undefined : "unparseable-scoped-summary";
 }
 
 type ListedPullReview = {
@@ -10788,6 +12219,37 @@ export async function dismissStaleLoupeRequestChanges(
             ...(summaryTimeMs !== undefined ? { summaryTimeMs } : {}),
           });
         }
+      }
+    }
+
+    const scopedSummaries = issueComments.filter((c) => {
+      if (
+        !isExactActor(c.user?.login, self) ||
+        typeof c.body !== "string" ||
+        c.body.includes("<!-- loupe:summary:stale -->")
+      ) {
+        return false;
+      }
+      const parsed = parseAnyTrustedScopedSummary(c.body);
+      if (!parsed) return false;
+      return !scope || parsed.scope === scope;
+    });
+    for (const summary of scopedSummaries) {
+      if (typeof summary.body !== "string") continue;
+      const trustedScoped = parseAnyTrustedScopedSummary(summary.body);
+      if (!trustedScoped) continue;
+      foundSummary = true;
+      collectRecordedIds(trustedScoped.state);
+      const scopedReason = checkScopedSummaryBlocking(
+        summary.body,
+        allowAnchored,
+      );
+      if (scopedReason) {
+        logger.debug(
+          "Keeping Loupe REQUEST_CHANGES review: scoped summary still records blocking state",
+          { reason: scopedReason },
+        );
+        return { dismissedReviewIds: [], skippedReason: scopedReason };
       }
     }
 

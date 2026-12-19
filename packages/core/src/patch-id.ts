@@ -336,11 +336,12 @@ export function patchIdMatches(
 export function patchesMarkerPrefix(
   reviewerName: string | undefined,
   scope?: string,
+  kind: "patches" | "partial-patches" = "patches",
 ): string {
   const normalizedScope = normalizeCommentScope(scope);
   const key = reviewerName ?? "default";
   const token = normalizedScope ? `${normalizedScope}:${key}` : key;
-  return `<!-- loupe:patches:${token} `;
+  return `<!-- loupe:${kind}:${token} `;
 }
 
 const persistedPatchPayloadSchema = z
@@ -372,9 +373,10 @@ const persistedPatchPayloadSchema = z
  * comments never bloat; omitted files fail open and are reviewed normally on
  * the next push.
  */
-export function encodePatchesMarker(
+function encodePatchesMarkerWithKind(
   reviewerName: string | undefined,
   state: PersistedPatchState,
+  kind: "patches" | "partial-patches",
   opts?: {
     readonly maxChars?: number;
     readonly maxFiles?: number;
@@ -396,7 +398,7 @@ export function encodePatchesMarker(
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (entries.length === 0) return undefined;
 
-  const prefix = patchesMarkerPrefix(reviewerName, opts?.scope);
+  const prefix = patchesMarkerPrefix(reviewerName, opts?.scope, kind);
   const suffix = " -->";
   const packed: Record<string, string> = {};
   let count = 0;
@@ -422,17 +424,50 @@ export function encodePatchesMarker(
   return lastValidMarker;
 }
 
+export function encodePatchesMarker(
+  reviewerName: string | undefined,
+  state: PersistedPatchState,
+  opts?: {
+    readonly maxChars?: number;
+    readonly maxFiles?: number;
+    readonly scope?: string;
+  },
+): string | undefined {
+  return encodePatchesMarkerWithKind(reviewerName, state, "patches", opts);
+}
+
 /**
- * Parse the last standalone `<!-- loupe:patches:<reviewer> ... -->` marker
- * line from a comment body. Ignores inline quotes and malformed payloads.
+ * Encode a compact, size-bounded `<!-- loupe:partial-patches:<reviewer> ... -->`
+ * marker recording ONLY the non-truncated, cleanly-covered files from a
+ * turn-capped (`truncatedLegs`) review so the next push can skip already-covered
+ * shards while retrying truncated files. Kept distinct from `loupe:patches:` so
+ * generic degraded comments never leak full-baseline patch markers.
  */
-export function parseLastPatchesMarker(
+export function encodePartialPatchesMarker(
+  reviewerName: string | undefined,
+  state: PersistedPatchState,
+  opts?: {
+    readonly maxChars?: number;
+    readonly maxFiles?: number;
+    readonly scope?: string;
+  },
+): string | undefined {
+  return encodePatchesMarkerWithKind(
+    reviewerName,
+    state,
+    "partial-patches",
+    opts,
+  );
+}
+
+function parseLastPatchesMarkerWithKind(
   body: string | null | undefined,
   reviewerName: string | undefined,
+  kind: "patches" | "partial-patches",
   scope?: string,
 ): PersistedPatchState | undefined {
   if (!body) return undefined;
-  const prefix = patchesMarkerPrefix(reviewerName, scope);
+  const prefix = patchesMarkerPrefix(reviewerName, scope, kind);
   const suffix = " -->";
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -454,6 +489,35 @@ export function parseLastPatchesMarker(
     }
   }
   return undefined;
+}
+
+/**
+ * Parse the last standalone `<!-- loupe:patches:<reviewer> ... -->` marker
+ * line from a comment body. Ignores inline quotes and malformed payloads.
+ */
+export function parseLastPatchesMarker(
+  body: string | null | undefined,
+  reviewerName: string | undefined,
+  scope?: string,
+): PersistedPatchState | undefined {
+  return parseLastPatchesMarkerWithKind(body, reviewerName, "patches", scope);
+}
+
+/**
+ * Parse the last standalone `<!-- loupe:partial-patches:<reviewer> ... -->`
+ * marker line from a turn-capped degraded summary comment.
+ */
+export function parseLastPartialPatchesMarker(
+  body: string | null | undefined,
+  reviewerName: string | undefined,
+  scope?: string,
+): PersistedPatchState | undefined {
+  return parseLastPatchesMarkerWithKind(
+    body,
+    reviewerName,
+    "partial-patches",
+    scope,
+  );
 }
 
 type AstNode = {

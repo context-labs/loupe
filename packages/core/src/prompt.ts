@@ -714,15 +714,18 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       sharedFenceOpts,
     );
 
-    // Evaluate shared PR-level diff inlining independently of `focusPaths` so
-    // sibling reviewers (for example full vs incremental) keep an identical
-    // PR-shared prefix. Sharded passes always keep the shared PR tree + diff
-    // pointer in the shared prefix and put each shard's inline diff in the tail.
+    // Full (unfocused, unsharded) passes inline the full scoped diff in the
+    // shared prefix when it fits `inlineLimit` so concurrent full reviewers
+    // share KV cache over the diff. Sharded passes and incremental `focusPaths`
+    // passes keep only PR metadata + compact file tree + diff pointer in the
+    // shared prefix and inline only their assigned `focusPaths` hunks in the
+    // tail so incremental runs never embed un-reassessed PR diffs.
     const inlineLimit =
       input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
     const sharedFullDiff =
       input.diffPath &&
       !input.shard &&
+      !focusSet &&
       inlineLimit > 0 &&
       input.files.length > 0
         ? renderDiff(input.files)
@@ -730,6 +733,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
     const sharedDiffInlined =
       Boolean(input.diffPath) &&
       !input.shard &&
+      !focusSet &&
       inlineLimit > 0 &&
       input.files.length > 0 &&
       sharedFullDiff.length <= inlineLimit;
@@ -851,14 +855,11 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
     const deltaNote =
       input.focusPaths?.length && rawDeltaDiff
         ? (() => {
-            // When the full scoped diff is already inlined in the shared
-            // prefix, budget the delta diff into the remaining inline cap so
-            // total inlined diff characters never exceed `inlineLimit`.
-            const deltaCap = sharedDiffInlined
-              ? Math.min(
-                  DELTA_DIFF_MAX_CHARS,
-                  Math.max(0, inlineLimit - sharedFullDiff.length),
-                )
+            // Respect `inlineDiffMaxChars` on agentic runs so callers opting
+            // out (`0`) or setting a tight cap never get an oversized delta
+            // diff inlined into the tail.
+            const deltaCap = input.diffPath
+              ? Math.min(DELTA_DIFF_MAX_CHARS, Math.max(0, inlineLimit))
               : DELTA_DIFF_MAX_CHARS;
             if (deltaCap <= 0) return "";
             let boundedDeltaDiff: string;
@@ -866,10 +867,10 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
               boundedDeltaDiff = rawDeltaDiff;
             } else {
               const suffix = `\n... (truncated: delta diff exceeded ${deltaCap} chars)`;
-              if (sharedDiffInlined && deltaCap < suffix.length + 128) {
+              if (input.diffPath && deltaCap < suffix.length + 128) {
                 return "";
               }
-              const sliceLimit = sharedDiffInlined
+              const sliceLimit = input.diffPath
                 ? Math.max(0, deltaCap - suffix.length)
                 : deltaCap;
               boundedDeltaDiff = `${rawDeltaDiff.slice(0, sliceLimit).trimEnd()}${suffix}`;

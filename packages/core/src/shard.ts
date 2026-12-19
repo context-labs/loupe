@@ -3,6 +3,7 @@ import { basename, dirname } from "node:path";
 
 import type { CallSite, ChangedExport } from "./callsites";
 import { renderDiff, type DiffFile } from "./diff";
+import { DEFAULT_INLINE_DIFF_MAX_CHARS, DELTA_DIFF_MAX_CHARS } from "./prompt";
 
 /** Default maximum number of focus files per shard before splitting a large review. */
 export const DEFAULT_SHARD_MAX_FILES = 12;
@@ -75,48 +76,141 @@ export function resolveShardingConfig(
 }
 
 /**
- * Lockfiles and generated artifacts excluded from shard diff-size measurement
- * so a large lockfile or snapshot diff does not split a small code review into
- * unnecessary shards.
+ * Maximum excluded lockfiles/generated artifacts packed into a single shard
+ * before sharding still splits them so an extreme PR (e.g. 1 code file + 200
+ * snapshots) does not overload a single leg into turn-cap truncation.
+ */
+export const DEFAULT_SHARD_MAX_EXCLUDED_FILES = 40;
+
+/**
+ * Lockfiles and generated artifacts excluded from shard diff-size and
+ * `maxFiles` measurement (up to `DEFAULT_SHARD_MAX_EXCLUDED_FILES` per shard)
+ * so typical lockfiles or snapshots do not split a small code review into
+ * unnecessary shards while remaining reviewable when scoped.
  */
 const SHARD_EXCLUDED_DIFF_PATH_RE =
-  /(?:^|\/)(?:bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|mix\.lock|Cargo\.lock|routeTree\.gen\.ts)$|\.lock$|\.generated\.[^/]+$|\.snap$/i;
+  /(?:^|\/)(?:bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|mix\.lock|Cargo\.lock|routeTree\.gen\.ts)$|\.lock$|\.generated\.[^/]+$|\.gen\.(?:[cm]?[jt]sx?|d\.ts|go|rs|py|json)$|\.snap$/i;
 
-/** True when `filePath` is a lockfile or generated file excluded from shard `diffChars`. */
+/** True when `filePath` is a lockfile or generated file excluded from shard `diffChars` and `maxFiles`. */
 export function isShardExcludedDiffPath(filePath: string): boolean {
   return SHARD_EXCLUDED_DIFF_PATH_RE.test(filePath);
 }
 
 export type ShouldShardOptions = {
   /**
-   * Optional incremental `priorSha..headSha` unified diff. When available and
-   * smaller than the full `base..head` diff (excluding lockfiles/generated
-   * files), shard sizing measures the delta diff instead of the cumulative PR
-   * diff while keeping the full `pr.diff` on disk for cross-hunk context.
+   * Optional incremental `priorSha..headSha` unified diff. When available,
+   * shard sizing measures the incremental delta diff (bounded above by the
+   * full `base..head` diff) instead of the cumulative PR diff while keeping
+   * the full `pr.diff` on disk for cross-hunk context.
    */
   readonly deltaDiff?: string;
+  /**
+   * Effective inline-diff character budget (`DEFAULT_INLINE_DIFF_MAX_CHARS` by
+   * default). Used so the artifact exemption for `maxFiles` still splits when
+   * generated/snapshot diffs would otherwise push the rendered focus diff over
+   * the inline budget while the non-excluded source diff fits inline.
+   */
+  readonly inlineDiffMaxChars?: number;
 };
+
+function computeEffectiveInlineLimit(opts?: {
+  readonly deltaDiff?: string;
+  readonly inlineDiffMaxChars?: number;
+}): number {
+  const inlineLimit = opts?.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  if (inlineLimit <= 0) return 0;
+  const rawDeltaDiff = opts?.deltaDiff?.trim();
+  const boundedDeltaLen = rawDeltaDiff
+    ? Math.min(rawDeltaDiff.length, DELTA_DIFF_MAX_CHARS)
+    : 0;
+  return Math.max(0, inlineLimit - boundedDeltaLen);
+}
+
+function computeSourceInlineLimit(
+  opts:
+    | {
+        readonly deltaDiff?: string;
+        readonly inlineDiffMaxChars?: number;
+      }
+    | undefined,
+  sizedPathSet: ReadonlySet<string>,
+): number {
+  const filteredDelta = opts?.deltaDiff
+    ? filterDiffSectionsForPaths(opts.deltaDiff, sizedPathSet)
+    : undefined;
+  return computeEffectiveInlineLimit({
+    deltaDiff: filteredDelta,
+    inlineDiffMaxChars: opts?.inlineDiffMaxChars,
+  });
+}
+
+/**
+ * Measure a single `diff --git` section using `renderDiff`-comparable hunk
+ * length (`### <path>\n` + hunk lines), excluding git metadata headers
+ * (`diff --git`, `index`, `---`, `+++`, mode/rename headers) so newly-added
+ * incremental files do not exceed their `renderDiff` size due to header bytes.
+ */
+function normalizedDeltaSectionChars(section: string): number {
+  const trimmed = section.trim();
+  if (!trimmed) return 0;
+  const lines = trimmed.split("\n");
+  let firstHunkIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i]?.startsWith("@@ ")) {
+      firstHunkIdx = i;
+      break;
+    }
+  }
+  const paths = extractDiffSectionPaths(trimmed);
+  const labelPath = [...paths][paths.size - 1] ?? "";
+  const headerLen = labelPath ? `### ${labelPath}\n`.length : 0;
+  if (firstHunkIdx < 0) {
+    return headerLen > 0 ? headerLen + "(no patch)".length : 0;
+  }
+  return headerLen + lines.slice(firstHunkIdx).join("\n").length;
+}
+
+const BINARY_DIFF_SECTION_RE = /^(?:Binary files .+ differ|GIT binary patch)$/m;
 
 function measureFilteredDeltaChars(
   deltaDiff: string,
   sizedPathSet: ReadonlySet<string>,
 ): number | undefined {
-  if (!/^diff --git /m.test(deltaDiff)) {
-    return sizedPathSet.size > 0 ? deltaDiff.length : 0;
-  }
   if (sizedPathSet.size === 0) return 0;
-  const filtered = filterDiffSectionsForPaths(deltaDiff, sizedPathSet);
-  if (filtered !== undefined) return filtered.length;
+  if (!/^diff --git /m.test(deltaDiff)) {
+    return deltaDiff.trim().length;
+  }
   const sections = deltaDiff.split(/(?=^diff --git )/m).filter(Boolean);
-  const allExcluded =
-    sections.length > 0 &&
-    sections.every((sec) => {
-      const paths = extractDiffSectionPaths(sec);
-      return (
-        paths.size > 0 && [...paths].every((p) => isShardExcludedDiffPath(p))
-      );
-    });
-  return allExcluded ? 0 : undefined;
+  let matchedChars = 0;
+  let matchedCount = 0;
+  let excludedCount = 0;
+  for (const sec of sections) {
+    const paths = extractDiffSectionPaths(sec);
+    let matched = false;
+    for (const p of paths) {
+      if (sizedPathSet.has(p)) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      if (BINARY_DIFF_SECTION_RE.test(sec)) {
+        // A binary-to-text delta has no unified hunks even when the PR diff is
+        // large text; fail safe to full rendered diff sizing.
+        return undefined;
+      }
+      matchedChars += normalizedDeltaSectionChars(sec);
+      matchedCount += 1;
+    } else if (
+      paths.size > 0 &&
+      [...paths].every((p) => isShardExcludedDiffPath(p))
+    ) {
+      excludedCount += 1;
+    }
+  }
+  if (matchedCount > 0) return matchedChars;
+  if (sections.length > 0 && excludedCount === sections.length) return 0;
+  return undefined;
 }
 
 function measureDeltaCharsByPath(
@@ -126,7 +220,8 @@ function measureDeltaCharsByPath(
   if (!deltaDiff || !/^diff --git /m.test(deltaDiff)) return byPath;
   const sections = deltaDiff.split(/(?=^diff --git )/m).filter(Boolean);
   for (const section of sections) {
-    const len = section.trim().length;
+    if (BINARY_DIFF_SECTION_RE.test(section)) continue;
+    const len = normalizedDeltaSectionChars(section);
     for (const p of extractDiffSectionPaths(section)) {
       byPath.set(p, (byPath.get(p) ?? 0) + len);
     }
@@ -136,9 +231,10 @@ function measureDeltaCharsByPath(
 
 /**
  * Decide whether `focusFiles` should be partitioned into focused shards.
- * Excludes lockfiles and generated files from `diffChars`, and on incremental
- * runs prefers the smaller `deltaDiff` size when available so small follow-up
- * pushes on large PRs do not over-shard.
+ * Excludes lockfiles and generated files from both `diffChars` and the
+ * `maxFiles` threshold (while keeping them in `focusFiles` so they remain
+ * reviewable), and on incremental runs measures `deltaDiff` when available so
+ * small follow-up pushes on large PRs do not over-shard.
  */
 export function shouldShardReview(
   focusFiles: readonly DiffFile[],
@@ -153,6 +249,8 @@ export function shouldShardReview(
     return { shouldShard: false, totalDiffChars: 0 };
   }
   const sizedFiles = focusFiles.filter((f) => !isShardExcludedDiffPath(f.path));
+  const excludedCount = focusFiles.length - sizedFiles.length;
+  const maxExcludedPerShard = DEFAULT_SHARD_MAX_EXCLUDED_FILES;
   const fullDiffChars =
     sizedFiles.length > 0 ? renderDiff(sizedFiles).length : 0;
   const sizedPathSet = new Set(sizedFiles.map((f) => f.path));
@@ -160,14 +258,32 @@ export function shouldShardReview(
     opts?.deltaDiff !== undefined
       ? measureFilteredDeltaChars(opts.deltaDiff, sizedPathSet)
       : undefined;
-  const useDelta = deltaChars !== undefined && deltaChars < fullDiffChars;
-  const totalDiffChars = useDelta ? deltaChars : fullDiffChars;
+  const hasDelta = deltaChars !== undefined;
+  const totalDiffChars = hasDelta
+    ? Math.min(deltaChars, fullDiffChars)
+    : fullDiffChars;
+  const measuredSource = hasDelta ? "delta" : "full";
+  const inlineLimit = opts?.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  const combinedInlineLimit = computeEffectiveInlineLimit(opts);
+  const sourceInlineLimit = computeSourceInlineLimit(opts, sizedPathSet);
+  const inlineOverflowFromExcluded =
+    focusFiles.length > config.maxFiles &&
+    sizedFiles.length > 0 &&
+    excludedCount > 0 &&
+    inlineLimit > 0 &&
+    sourceInlineLimit > 0 &&
+    fullDiffChars <= sourceInlineLimit &&
+    (combinedInlineLimit === 0 ||
+      renderDiff(focusFiles).length > combinedInlineLimit);
   const shouldShard =
-    focusFiles.length > config.maxFiles || totalDiffChars > config.maxDiffChars;
+    sizedFiles.length > config.maxFiles ||
+    excludedCount > maxExcludedPerShard ||
+    totalDiffChars > config.maxDiffChars ||
+    inlineOverflowFromExcluded;
   return {
     shouldShard,
     totalDiffChars,
-    measuredSource: useDelta ? "delta" : "full",
+    measuredSource,
   };
 }
 
@@ -264,7 +380,10 @@ export function shardContentId(paths: readonly string[]): string {
 
 type FileCluster = {
   readonly files: DiffFile[];
+  sizedCount: number;
+  excludedCount: number;
   diffChars: number;
+  rawDiffChars: number;
   readonly primaryDir: string;
 };
 
@@ -288,6 +407,7 @@ export function partitionFilesIntoShards(
     readonly changedExports?: readonly ChangedExport[];
     readonly callSites?: ReadonlyMap<string, readonly CallSite[]>;
     readonly deltaDiff?: string;
+    readonly inlineDiffMaxChars?: number;
   },
 ): readonly ReviewShard[] {
   if (focusFiles.length === 0) return [];
@@ -296,7 +416,76 @@ export function partitionFilesIntoShards(
   );
   const { config } = opts;
 
-  if (!config.enabled || sortedFiles.length <= 1 || config.maxShards <= 1) {
+  const isSizedByIndex = sortedFiles.map(
+    (f) => !isShardExcludedDiffPath(f.path),
+  );
+  const totalSizedCount = isSizedByIndex.reduce(
+    (sum, sized) => sum + (sized ? 1 : 0),
+    0,
+  );
+  const totalExcludedCount = sortedFiles.length - totalSizedCount;
+  const maxExcludedPerShard = DEFAULT_SHARD_MAX_EXCLUDED_FILES;
+  const deltaByPath = opts.deltaDiff
+    ? measureDeltaCharsByPath(opts.deltaDiff)
+    : undefined;
+  const indexByPath = new Map<string, number>();
+  const charsByIndex: number[] = [];
+  const rawCharsByIndex: number[] = [];
+  let totalMeasuredChars = 0;
+  let totalSizedRawChars = 0;
+  let totalAllRawChars = 0;
+  sortedFiles.forEach((f, i) => {
+    indexByPath.set(f.path, i);
+    const fullChars = fileDiffChars(f);
+    rawCharsByIndex.push(fullChars);
+    totalAllRawChars += (i > 0 ? 2 : 0) + fullChars;
+    if (isShardExcludedDiffPath(f.path)) {
+      charsByIndex.push(0);
+    } else {
+      totalSizedRawChars += (totalSizedRawChars > 0 ? 2 : 0) + fullChars;
+      const deltaChars = deltaByPath?.get(f.path);
+      const measured =
+        deltaChars !== undefined ? Math.min(fullChars, deltaChars) : fullChars;
+      charsByIndex.push(measured);
+      totalMeasuredChars += measured;
+    }
+  });
+  const sizedPathSet = new Set(
+    sortedFiles.filter((_, i) => isSizedByIndex[i]).map((f) => f.path),
+  );
+  const inlineLimit = opts.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  const effectiveInlineLimit = computeEffectiveInlineLimit(opts);
+  const sourceInlineLimit = computeSourceInlineLimit(opts, sizedPathSet);
+  const splitExcludedForInline =
+    sortedFiles.length > config.maxFiles &&
+    totalSizedCount > 0 &&
+    totalExcludedCount > 0 &&
+    inlineLimit > 0 &&
+    sourceInlineLimit > 0 &&
+    totalSizedRawChars <= sourceInlineLimit &&
+    (effectiveInlineLimit === 0 || totalAllRawChars > effectiveInlineLimit);
+  const inlineLimitForFiles = (files: readonly DiffFile[]): number => {
+    if (inlineLimit <= 0) return 0;
+    if (!opts.deltaDiff) return inlineLimit;
+    const filtered = filterDiffSectionsForPaths(
+      opts.deltaDiff,
+      new Set(files.map((f) => f.path)),
+    );
+    return computeEffectiveInlineLimit({
+      deltaDiff: filtered,
+      inlineDiffMaxChars: opts.inlineDiffMaxChars,
+    });
+  };
+
+  if (
+    !config.enabled ||
+    sortedFiles.length <= 1 ||
+    (totalSizedCount <= 1 &&
+      totalExcludedCount <= maxExcludedPerShard &&
+      totalMeasuredChars <= config.maxDiffChars &&
+      !splitExcludedForInline) ||
+    config.maxShards <= 1
+  ) {
     const paths = sortedFiles.map((f) => f.path);
     return [
       {
@@ -310,25 +499,9 @@ export function partitionFilesIntoShards(
     ];
   }
 
-  const deltaByPath = opts.deltaDiff
-    ? measureDeltaCharsByPath(opts.deltaDiff)
-    : undefined;
-  const indexByPath = new Map<string, number>();
-  const charsByIndex: number[] = [];
-  sortedFiles.forEach((f, i) => {
-    indexByPath.set(f.path, i);
-    if (isShardExcludedDiffPath(f.path)) {
-      charsByIndex.push(0);
-    } else {
-      const fullChars = fileDiffChars(f);
-      const deltaChars = deltaByPath?.get(f.path);
-      charsByIndex.push(
-        deltaChars !== undefined ? Math.min(fullChars, deltaChars) : fullChars,
-      );
-    }
-  });
-
   const uf = new UnionFind(sortedFiles.length);
+  const canUnion = (a: number, b: number): boolean =>
+    !splitExcludedForInline || isSizedByIndex[a] === isSizedByIndex[b];
 
   // 1a. Union files linked by changed-export -> call-site edges within focusFiles.
   if (opts.changedExports && opts.callSites) {
@@ -340,7 +513,11 @@ export function partitionFilesIntoShards(
         opts.callSites.get(keyed) ?? opts.callSites.get(exp.name) ?? [];
       for (const site of sites) {
         const callerIdx = indexByPath.get(site.path);
-        if (callerIdx !== undefined && callerIdx !== exporterIdx) {
+        if (
+          callerIdx !== undefined &&
+          callerIdx !== exporterIdx &&
+          canUnion(exporterIdx, callerIdx)
+        ) {
           uf.union(exporterIdx, callerIdx);
         }
       }
@@ -365,7 +542,9 @@ export function partitionFilesIntoShards(
     const anchorSrc = srcIndices[0];
     if (anchorSrc === undefined) continue;
     for (const tIdx of testIndices) {
-      uf.union(anchorSrc, tIdx);
+      if (canUnion(anchorSrc, tIdx)) {
+        uf.union(anchorSrc, tIdx);
+      }
     }
   }
 
@@ -373,9 +552,12 @@ export function partitionFilesIntoShards(
   const byDir = new Map<string, number[]>();
   sortedFiles.forEach((f, i) => {
     const dir = dirname(f.path);
-    const list = byDir.get(dir);
+    const groupKey = splitExcludedForInline
+      ? `${isSizedByIndex[i] ? "s" : "e"}\0${dir}`
+      : dir;
+    const list = byDir.get(groupKey);
     if (list) list.push(i);
-    else byDir.set(dir, [i]);
+    else byDir.set(groupKey, [i]);
   });
   for (const indices of byDir.values()) {
     if (indices.length <= 1) continue;
@@ -383,7 +565,7 @@ export function partitionFilesIntoShards(
     if (first === undefined) continue;
     for (let k = 1; k < indices.length; k++) {
       const next = indices[k];
-      if (next !== undefined) uf.union(first, next);
+      if (next !== undefined && canUnion(first, next)) uf.union(first, next);
     }
   }
 
@@ -396,7 +578,7 @@ export function partitionFilesIntoShards(
     else compMap.set(root, [i]);
   }
 
-  // 3. Split any single component that exceeds maxFiles or maxDiffChars (when >1 file).
+  // 3. Split any single component that exceeds maxFiles, maxExcludedPerShard, or maxDiffChars.
   const chunks: FileCluster[] = [];
   for (const memberIndices of compMap.values()) {
     memberIndices.sort((a, b) => a - b);
@@ -404,49 +586,101 @@ export function partitionFilesIntoShards(
       (sum, idx) => sum + (charsByIndex[idx] ?? 0),
       0,
     );
+    const totalRawChars = memberIndices.reduce(
+      (sum, idx, pos) => sum + (pos > 0 ? 2 : 0) + (rawCharsByIndex[idx] ?? 0),
+      0,
+    );
+    const totalSized = memberIndices.reduce(
+      (sum, idx) => sum + (isSizedByIndex[idx] ? 1 : 0),
+      0,
+    );
+    const totalExcluded = memberIndices.length - totalSized;
+    const memberFiles = memberIndices
+      .map((idx) => sortedFiles[idx])
+      .filter((f): f is DiffFile => f !== undefined);
+    const compInlineLimit =
+      splitExcludedForInline && totalExcluded > 0
+        ? inlineLimitForFiles(memberFiles)
+        : 0;
+    const exceedsInlineRaw =
+      splitExcludedForInline &&
+      totalExcluded > 0 &&
+      (compInlineLimit === 0 || totalRawChars > compInlineLimit);
     if (
       memberIndices.length <= 1 ||
-      (memberIndices.length <= config.maxFiles &&
-        totalChars <= config.maxDiffChars)
+      (totalSized <= config.maxFiles &&
+        totalExcluded <= maxExcludedPerShard &&
+        totalChars <= config.maxDiffChars &&
+        !exceedsInlineRaw)
     ) {
-      const files = memberIndices
-        .map((idx) => sortedFiles[idx])
-        .filter((f): f is DiffFile => f !== undefined);
-      const firstPath = files[0]?.path ?? "";
+      const firstPath = memberFiles[0]?.path ?? "";
       chunks.push({
-        files,
+        files: memberFiles,
+        sizedCount: totalSized,
+        excludedCount: totalExcluded,
         diffChars: totalChars,
+        rawDiffChars: totalRawChars,
         primaryDir: dirname(firstPath),
       });
       continue;
     }
 
     let curFiles: DiffFile[] = [];
+    let curSized = 0;
+    let curExcluded = 0;
     let curChars = 0;
+    let curRawChars = 0;
     for (const idx of memberIndices) {
       const f = sortedFiles[idx];
       if (!f) continue;
+      const fSized = isSizedByIndex[idx] ? 1 : 0;
+      const fExcluded = fSized ? 0 : 1;
       const fChars = charsByIndex[idx] ?? 0;
+      const fRawChars = rawCharsByIndex[idx] ?? 0;
+      const nextRawChars =
+        curFiles.length > 0 ? curRawChars + 2 + fRawChars : fRawChars;
+      const nextInlineLimit =
+        exceedsInlineRaw && curFiles.length > 0
+          ? inlineLimitForFiles([...curFiles, f])
+          : compInlineLimit;
       const wouldExceed =
         curFiles.length > 0 &&
-        (curFiles.length + 1 > config.maxFiles ||
-          curChars + fChars > config.maxDiffChars);
+        ((fSized > 0 && curSized > 0 && curSized + fSized > config.maxFiles) ||
+          (fExcluded > 0 &&
+            curExcluded > 0 &&
+            curExcluded + fExcluded > maxExcludedPerShard) ||
+          curChars + fChars > config.maxDiffChars ||
+          (exceedsInlineRaw &&
+            (nextInlineLimit === 0 || nextRawChars > nextInlineLimit)));
       if (wouldExceed) {
         chunks.push({
           files: curFiles,
+          sizedCount: curSized,
+          excludedCount: curExcluded,
           diffChars: curChars,
+          rawDiffChars: curRawChars,
           primaryDir: dirname(curFiles[0]?.path ?? ""),
         });
         curFiles = [];
+        curSized = 0;
+        curExcluded = 0;
         curChars = 0;
+        curRawChars = 0;
       }
+      curRawChars =
+        curFiles.length > 0 ? curRawChars + 2 + fRawChars : fRawChars;
       curFiles.push(f);
+      curSized += fSized;
+      curExcluded += fExcluded;
       curChars += fChars;
     }
     if (curFiles.length > 0) {
       chunks.push({
         files: curFiles,
+        sizedCount: curSized,
+        excludedCount: curExcluded,
         diffChars: curChars,
+        rawDiffChars: curRawChars,
         primaryDir: dirname(curFiles[0]?.path ?? ""),
       });
     }
@@ -455,6 +689,10 @@ export function partitionFilesIntoShards(
   // 4. First-Fit Decreasing bin-packing preferring shared directory prefix.
   chunks.sort((a, b) => {
     if (b.diffChars !== a.diffChars) return b.diffChars - a.diffChars;
+    if (b.sizedCount !== a.sizedCount) return b.sizedCount - a.sizedCount;
+    if (b.excludedCount !== a.excludedCount) {
+      return b.excludedCount - a.excludedCount;
+    }
     const ap = a.files[0]?.path ?? "";
     const bp = b.files[0]?.path ?? "";
     return ap < bp ? -1 : ap > bp ? 1 : 0;
@@ -469,8 +707,37 @@ export function partitionFilesIntoShards(
     for (let i = 0; i < bins.length; i++) {
       const bin = bins[i];
       if (!bin) continue;
-      if (bin.files.length + chunk.files.length > config.maxFiles) continue;
-      if (bin.diffChars + chunk.diffChars > config.maxDiffChars) continue;
+      if (
+        chunk.sizedCount > 0 &&
+        bin.sizedCount + chunk.sizedCount > config.maxFiles
+      ) {
+        continue;
+      }
+      if (
+        chunk.excludedCount > 0 &&
+        bin.excludedCount + chunk.excludedCount > maxExcludedPerShard
+      ) {
+        continue;
+      }
+      if (bin.diffChars + chunk.diffChars > config.maxDiffChars) {
+        continue;
+      }
+      const combinedRawChars =
+        bin.files.length > 0 && chunk.files.length > 0
+          ? bin.rawDiffChars + 2 + chunk.rawDiffChars
+          : bin.rawDiffChars + chunk.rawDiffChars;
+      if (
+        splitExcludedForInline &&
+        bin.excludedCount + chunk.excludedCount > 0
+      ) {
+        const pairInlineLimit = inlineLimitForFiles([
+          ...bin.files,
+          ...chunk.files,
+        ]);
+        if (pairInlineLimit === 0 || combinedRawChars > pairInlineLimit) {
+          continue;
+        }
+      }
       const prefixDepth = commonPrefixDepth(bin.primaryDir, chunk.primaryDir);
       const remaining = config.maxDiffChars - (bin.diffChars + chunk.diffChars);
       if (
@@ -486,13 +753,20 @@ export function partitionFilesIntoShards(
     if (bestBinIdx >= 0) {
       const target = bins[bestBinIdx];
       if (target) {
+        const sep = target.files.length > 0 && chunk.files.length > 0 ? 2 : 0;
         target.files.push(...chunk.files);
+        target.sizedCount += chunk.sizedCount;
+        target.excludedCount += chunk.excludedCount;
         target.diffChars += chunk.diffChars;
+        target.rawDiffChars += sep + chunk.rawDiffChars;
       }
     } else {
       bins.push({
         files: [...chunk.files],
+        sizedCount: chunk.sizedCount,
+        excludedCount: chunk.excludedCount,
         diffChars: chunk.diffChars,
+        rawDiffChars: chunk.rawDiffChars,
         primaryDir: chunk.primaryDir,
       });
     }
@@ -500,7 +774,7 @@ export function partitionFilesIntoShards(
 
   // 5. Enforce maxShards cap by merging the lightest bin into its closest/lightest partner.
   while (bins.length > config.maxShards) {
-    // Pick the lightest bin (tie-break by fewest files, then path).
+    // Pick the lightest bin (tie-break by fewest sized files, then total files).
     let smallestIdx = 0;
     for (let i = 1; i < bins.length; i++) {
       const cur = bins[i];
@@ -509,7 +783,9 @@ export function partitionFilesIntoShards(
       if (
         cur.diffChars < best.diffChars ||
         (cur.diffChars === best.diffChars &&
-          cur.files.length < best.files.length)
+          (cur.sizedCount < best.sizedCount ||
+            (cur.sizedCount === best.sizedCount &&
+              cur.files.length < best.files.length)))
       ) {
         smallestIdx = i;
       }
@@ -518,7 +794,10 @@ export function partitionFilesIntoShards(
     if (!smallest) break;
 
     let partnerIdx = 0;
+    let bestFitsBudget = false;
     let bestScore = Number.NEGATIVE_INFINITY;
+    let bestResultingExcluded = Number.POSITIVE_INFINITY;
+    let bestResultingFiles = Number.POSITIVE_INFINITY;
     for (let i = 0; i < bins.length; i++) {
       const candidate = bins[i];
       if (!candidate) continue;
@@ -526,17 +805,67 @@ export function partitionFilesIntoShards(
         candidate.primaryDir,
         smallest.primaryDir,
       );
-      // Prefer lighter target bins first, breaking ties by shared directory prefix.
-      const score = -candidate.diffChars + prefix * 2_000;
-      if (score > bestScore) {
+      const resultingSized = candidate.sizedCount + smallest.sizedCount;
+      const resultingExcluded =
+        candidate.excludedCount + smallest.excludedCount;
+      const resultingDiffChars = candidate.diffChars + smallest.diffChars;
+      const resultingRawDiffChars =
+        candidate.files.length > 0 && smallest.files.length > 0
+          ? candidate.rawDiffChars + 2 + smallest.rawDiffChars
+          : candidate.rawDiffChars + smallest.rawDiffChars;
+      const resultingFiles = candidate.files.length + smallest.files.length;
+      const breaksSourceInline =
+        splitExcludedForInline &&
+        resultingSized > 0 &&
+        resultingExcluded > 0 &&
+        (() => {
+          const pairInlineLimit = inlineLimitForFiles([
+            ...candidate.files,
+            ...smallest.files,
+          ]);
+          return (
+            pairInlineLimit === 0 || resultingRawDiffChars > pairInlineLimit
+          );
+        })();
+      const fitsBudget =
+        resultingSized <= config.maxFiles &&
+        resultingExcluded <= maxExcludedPerShard &&
+        resultingDiffChars <= config.maxDiffChars &&
+        !breaksSourceInline;
+      const excludedOverflowPenalty =
+        smallest.excludedCount > 0
+          ? Math.max(0, resultingExcluded - DEFAULT_SHARD_MAX_EXCLUDED_FILES) *
+            200
+          : 0;
+      // Prefer merge partners that stay within all shard budgets first, then
+      // lighter target bins with minimal excluded-file overflow and shared
+      // directory prefix.
+      const score =
+        -candidate.diffChars + prefix * 2_000 - excludedOverflowPenalty;
+      const better =
+        (fitsBudget && !bestFitsBudget) ||
+        (fitsBudget === bestFitsBudget &&
+          (score > bestScore ||
+            (score === bestScore &&
+              (resultingExcluded < bestResultingExcluded ||
+                (resultingExcluded === bestResultingExcluded &&
+                  resultingFiles < bestResultingFiles)))));
+      if (better) {
+        bestFitsBudget = fitsBudget;
         bestScore = score;
+        bestResultingExcluded = resultingExcluded;
+        bestResultingFiles = resultingFiles;
         partnerIdx = i;
       }
     }
     const partner = bins[partnerIdx];
     if (partner) {
+      const sep = partner.files.length > 0 && smallest.files.length > 0 ? 2 : 0;
       partner.files.push(...smallest.files);
+      partner.sizedCount += smallest.sizedCount;
+      partner.excludedCount += smallest.excludedCount;
       partner.diffChars += smallest.diffChars;
+      partner.rawDiffChars += sep + smallest.rawDiffChars;
     }
   }
 
@@ -827,7 +1156,7 @@ function extractDiffGitLinePaths(line: string): readonly string[] {
   return out;
 }
 
-function extractDiffSectionPaths(section: string): Set<string> {
+export function extractDiffSectionPaths(section: string): Set<string> {
   const sectionPaths = new Set<string>();
   const lines = section.split("\n");
   for (const rawLine of lines) {

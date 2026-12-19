@@ -290,9 +290,12 @@ Two scopes:
   excludes uncovered paths from prior-thread cleanup and baseline advancement),
   optional `Coverage` (non-sharded defensive case when `uncoveredFiles > 0`),
   `Turn-capped` (when `truncatedLegs` is non-empty after a non-inlined leg hit
-  its turn-limit wrap-up, which marks the run degraded and blocks baseline
-  advancement and stale `REQUEST_CHANGES` dismissal; inlined wrap-up does not
-  populate `truncatedLegs` or degrade the run), and a
+  its turn-limit wrap-up, which marks the run degraded and always blocks stale
+  `REQUEST_CHANGES` dismissal; attempt 1 holds the prior baseline and may record
+  cleanly completed files in `loupe:partial-patches:`, while consecutive
+  turn-cap-only attempt 2 advances `sha=` on the degraded marker so large PRs
+  do not loop indefinitely; inlined wrap-up does not populate `truncatedLegs`
+  or degrade the run), and a
   conditional `Runtime` row (duration plus token/cache usage when reported). In
   combined
   summaries, passed (clean) reviewers group into one shared collapsed `<details>`

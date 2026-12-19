@@ -12,6 +12,7 @@ import {
   isAnyCombinedSummaryMarker,
   isBotLogin,
   isSameActor,
+  parseAnyTrustedScopedSummary,
   parseFindingModelMarker,
   parseSummaryMarkerToken,
   parseSummaryRow,
@@ -1517,8 +1518,13 @@ function parseIssueCommentsForStatus(
     if (!body) continue;
     if (!isLoupeActor(comment.author, selfLogin)) continue;
 
+    const isStaleSummary = body.includes("<!-- loupe:summary:stale -->");
+
     if (isAnyCombinedSummaryMarker(body)) {
       loupeReviewed = true;
+      if (isStaleSummary) {
+        continue;
+      }
       const sectionRe =
         /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g;
       let match: RegExpExecArray | null;
@@ -1543,20 +1549,28 @@ function parseIssueCommentsForStatus(
     }
 
     let reviewer: string | undefined;
-    for (const match of body.matchAll(
-      /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{7,40} -->/g,
-    )) {
-      const token = match[1];
-      if (!token) continue;
-      const parsed = parseSummaryMarkerToken(token);
-      if (parsed) {
-        reviewer = parsed.reviewer;
-        break;
+    const scopedBodyForParse = isStaleSummary
+      ? body.replace(/\n\n> ℹ️ [^\n]*\n<!-- loupe:summary:stale -->\s*$/, "")
+      : body;
+    const trustedScoped = parseAnyTrustedScopedSummary(scopedBodyForParse);
+    if (trustedScoped) {
+      reviewer = trustedScoped.reviewer;
+    } else {
+      for (const match of body.matchAll(
+        /<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{7,40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
+      )) {
+        const token = match[1];
+        if (!token) continue;
+        const parsed = parseSummaryMarkerToken(token);
+        if (parsed) {
+          reviewer = parsed.reviewer;
+          break;
+        }
       }
     }
     if (reviewer) {
       loupeReviewed = true;
-      if (body.includes("<!-- loupe:summary:stale -->")) {
+      if (isStaleSummary) {
         continue;
       }
       if (reviewerFilter && reviewer !== reviewerFilter) continue;
