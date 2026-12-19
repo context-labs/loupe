@@ -458,9 +458,10 @@ describe("verify fanout optimizations", () => {
 
     // Majority + both minority findings share verifyModel -> 1 single verifier call.
     expect(verifyCalls).toHaveLength(1);
-    expect(verifyCalls[0]?.systemPrompt).toContain(
+    expect(verifyCalls[0]?.userPrompt).toContain(
       "earlier finding on the same file shown in this list",
     );
+    expect(verifyCalls[0]?.systemPrompt).not.toContain('"duplicateOf"');
     expect(produced.diagnostics.verify).toBe("passed");
     expect(produced.diagnostics.minorityDeduped).toBe(1);
     expect(produced.inline).toHaveLength(2);
@@ -721,5 +722,103 @@ describe("verify fanout optimizations", () => {
     ]);
     expect(produced.diagnostics.minorityDeduped).toBe(1);
     expect(produced.uncertain).toEqual([]);
+  });
+
+  it("carries pre-verify capped warnings for thread reconciliation so active open threads are not falsely resolved", async () => {
+    const octokit = makeOctokit();
+    const resolveMutations: unknown[] = [];
+    // Simulate an already-open Loupe thread on svc/b.ts:2 matching the 2nd
+    // warning that will fall below maxComments=1 before verification.
+    octokit.graphql = vi
+      .fn()
+      .mockImplementation(async (query: string, vars: unknown) => {
+        if (query.includes("resolveReviewThread")) {
+          resolveMutations.push(vars);
+          return { resolveReviewThread: { thread: { isResolved: true } } };
+        }
+        return {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: "PRRT_open_capped_warning",
+                    isResolved: false,
+                    isOutdated: false,
+                    viewerCanResolve: true,
+                    path: "svc/b.ts",
+                    line: 2,
+                    originalLine: 2,
+                    comments: {
+                      nodes: [
+                        {
+                          databaseId: 501,
+                          author: { login: "loupe" },
+                          body: [
+                            "#### 🟡 Unchecked index access",
+                            "<sub>**Warning** · `code`</sub>",
+                            "",
+                            "items[0] returns undefined on empty array.",
+                            "",
+                            `<!-- loupe:code sha=${BASE_SHA} -->`,
+                          ].join("\n"),
+                        },
+                      ],
+                    },
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      });
+
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Trim on nullable input",
+            body: "x.trim() throws on undefined input.",
+          },
+          {
+            path: "svc/b.ts",
+            line: 2,
+            severity: "warning",
+            title: "Unchecked index access",
+            body: "items[0] returns undefined on empty array.",
+          },
+        ]);
+      },
+    };
+
+    const result = await runReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        maxComments: 1,
+      }),
+    );
+
+    // Only warning #1 hit the verifier; warning #2 was capped pre-verify, did
+    // not leak into overflow, and kept its prior open thread from resolving.
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.userPrompt).toContain("Trim on nullable input");
+    expect(verifyCalls[0]?.userPrompt).not.toContain("Unchecked index access");
+    expect(result.inlineCount).toBe(1);
+    expect(result.overflow).toHaveLength(0);
+    expect(result.diagnostics.cappedDropped).toBe(1);
+    expect(resolveMutations).toHaveLength(0);
   });
 });

@@ -1752,6 +1752,8 @@ export type ProducedReview = {
   readonly resolvedThreads?: readonly OpenLoupeFinding[];
   /** Findings suppressed by pre-verification dismissal filtering, retained for thread reconciliation. */
   readonly dismissedFindings?: readonly Finding[];
+  /** Warnings trimmed by the pre-verification comment cap, retained for thread reconciliation only so existing open threads are not falsely resolved. */
+  readonly preVerifyCappedFindings?: readonly Finding[];
   /**
    * Compact per-file `git patch-id --stable` state persisted alongside the
    * reviewer's summary marker on clean, non-degraded runs.
@@ -2212,6 +2214,7 @@ async function publishReviewDetailed(
   ];
   const suppressedForPost: readonly Finding[] = [
     ...(opts?.suppressedFindings ?? []),
+    ...(produced.preVerifyCappedFindings ?? []),
     ...dismissedForReconciliation,
   ];
   const dismissedDropped =
@@ -6001,13 +6004,15 @@ async function produceReviewCore(input: {
     }
 
     const commentCap = req.maxComments ?? DEFAULT_MAX_COMMENTS;
-    let preVerifyCappedDropped = 0;
+    const preVerifyCappedWarnings: Finding[] = [];
     if (req.verify !== false) {
       // Apply the comment cap before verification on verifiable severities so
       // warnings ranked below maxComments never burn verifier calls or leak
       // unverified into overflow. Always keep every blocker in the
       // verification set; nits bypass verification (0 verifier calls) and flow
       // cleanly into cross-reviewer dedup and publish-time overflow ranking.
+      // Retained in `preVerifyCappedFindings` for prior-thread reconciliation
+      // only so matching active open threads are never falsely marked fixed.
       const blockerCount = inline.filter(
         (f) => f.severity === "blocker",
       ).length;
@@ -6020,10 +6025,10 @@ async function produceReviewCore(input: {
           keptBeforeVerify.push(f);
           warningBudget -= 1;
         } else {
-          preVerifyCappedDropped += 1;
+          preVerifyCappedWarnings.push(f);
         }
       }
-      if (preVerifyCappedDropped > 0) {
+      if (preVerifyCappedWarnings.length > 0) {
         inline = keptBeforeVerify;
       }
     }
@@ -7328,7 +7333,7 @@ async function produceReviewCore(input: {
         ? { minorityDeduped: totalMinorityDeduped }
         : {}),
       offDiff: dropped.length,
-      cappedDropped: preVerifyCappedDropped,
+      cappedDropped: preVerifyCappedWarnings.length,
       salvagedFindings: counts.salvagedFindings,
       degradedLegs: combinedDegradedLegs,
       ...(fallbackLegs.length > 0 ? { fallbackLegs } : {}),
@@ -7475,6 +7480,9 @@ async function produceReviewCore(input: {
         : {}),
       ...(preVerifyDismissedFindings.length > 0
         ? { dismissedFindings: preVerifyDismissedFindings }
+        : {}),
+      ...(preVerifyCappedWarnings.length > 0
+        ? { preVerifyCappedFindings: preVerifyCappedWarnings }
         : {}),
       ...(nextPatchState ? { patchState: nextPatchState } : {}),
       ...(nextPartialPatchState
@@ -8152,7 +8160,6 @@ async function verifyInline(
     everystateAvailable: verifyEverystateAvailable,
     conventions: opts.conventions,
     allowDuplicateReferences: findings.some((f) => confirmedPaths.has(f.path)),
-    sameBatchDuplicateReferences: hasSameBatchDuplicatePaths,
   });
 
   const keepAllInShard = (
@@ -8267,6 +8274,7 @@ async function verifyInline(
                 changedExports: opts.changedExports,
                 concerns: shard.concerns,
                 confirmedFindings: opts.confirmedFindings,
+                sameBatchDuplicateReferences: hasSameBatchDuplicatePaths,
                 findingIndices: shard.findingIndices,
                 concernIndices: concernGlobalIds,
               }),

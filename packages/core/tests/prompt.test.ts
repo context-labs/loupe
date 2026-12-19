@@ -1718,19 +1718,35 @@ describe("shared-prefix prompt layout", () => {
     );
   });
 
-  it("advertises same-batch duplicateOf instructions when merged majority and minority findings share a batch", () => {
-    const mergedPrompt = buildVerifySystemPrompt({
-      agentic: true,
-      sameBatchDuplicateReferences: true,
-    });
-    expect(mergedPrompt).toContain('"duplicateOf"');
-    expect(mergedPrompt).toContain(
+  it("places same-batch duplicateOf instructions beside candidates in buildVerifyUserPrompt while keeping buildVerifySystemPrompt stable", () => {
+    const sysA = buildVerifySystemPrompt({ agentic: true });
+    const sysB = buildVerifySystemPrompt({ agentic: true });
+    expect(sysA).toBe(sysB);
+    expect(sysA).not.toContain('"duplicateOf"');
+
+    const userWithDup = buildVerifyUserPrompt(
+      [
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f0" },
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f1" },
+      ],
+      files,
+      { sameBatchDuplicateReferences: true },
+    );
+    const userPlain = buildVerifyUserPrompt(
+      [
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f0" },
+        { path: "src/a.ts", line: 2, severity: "warning", body: "f1" },
+      ],
+      files,
+    );
+    expect(userWithDup).toContain('"duplicateOf"');
+    expect(userWithDup).toContain(
       "earlier finding on the same file shown in this list",
     );
-
-    const plainPrompt = buildVerifySystemPrompt({
-      agentic: true,
-    });
-    expect(plainPrompt).not.toContain('"duplicateOf"');
+    expect(userPlain).not.toContain('"duplicateOf"');
+    // Shared prefix up to Findings to verify stays byte-identical.
+    expect(userWithDup.split("Findings to verify:")[0]).toBe(
+      userPlain.split("Findings to verify:")[0],
+    );
   });
 });

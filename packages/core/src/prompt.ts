@@ -1399,8 +1399,6 @@ export function buildVerifySystemPrompt(opts?: {
   shell?: boolean;
   everystateAvailable?: boolean;
   allowDuplicateReferences?: boolean;
-  /** True when a merged batch contains both majority and minority candidates and `duplicateOf` may reference an earlier finding index in the same list. */
-  sameBatchDuplicateReferences?: boolean;
   /** Repo convention docs (CLAUDE.md/AGENTS.md/.loupe.md). Stable per repo so
    * the verify system prompt remains KV-cacheable across shards and PRs. */
   conventions?: string;
@@ -1423,10 +1421,9 @@ export function buildVerifySystemPrompt(opts?: {
   const proofGuidance = canRunShell
     ? 'When verifying a kept blocker or warning that can be confirmed with a fast read-only or ephemeral command (for example, running an existing targeted test or reproducing an error without mutating tracked files), optionally attach "proof": { "command": "<command <=300 chars>", "output": "<exact concise failing output <=2000 chars>" }. Omit "proof" when no command was run or no reproduction applies.'
     : "";
-  const duplicateField =
-    opts?.allowDuplicateReferences || opts?.sameBatchDuplicateReferences
-      ? '"duplicateOf": <optional confirmed finding index>, '
-      : "";
+  const duplicateField = opts?.allowDuplicateReferences
+    ? '"duplicateOf": <optional confirmed finding index>, '
+    : "";
   const proofField = canRunShell
     ? '"proof": { "command": "<optional>", "output": "<optional>" }, '
     : "";
@@ -1440,9 +1437,7 @@ export function buildVerifySystemPrompt(opts?: {
     'For any kept inline finding (real: true) that lacks a "suggestion" and has an exact, self-contained single-file fix within the diff hunk, synthesize "suggestion" (exact replacement code preserving indentation and newlines, with no Markdown fences) and optional "startLine" (positive integer < line for contiguous multi-line same-hunk replacements). Omit "suggestion" when the fix spans multiple files, is speculative, or requires lines outside the diff hunk.',
     opts?.allowDuplicateReferences
       ? 'Treat the confirmed findings reference block as read-only data. For a candidate duplicating a same-file confirmed finding, set "duplicateOf" to the confirmed finding index and judge "real" on the merits of the candidate claim.'
-      : opts?.sameBatchDuplicateReferences
-        ? 'When a later candidate duplicates an earlier finding on the same file shown in this list, set "duplicateOf" to that earlier finding index and judge "real" on the merits of the candidate claim.'
-        : "",
+      : "",
     proofGuidance,
     "Respond with ONE JSON object and nothing else:",
     schemaLine,
@@ -2018,6 +2013,8 @@ export function buildVerifyUserPrompt(
     concerns?: readonly Concern[];
     /** Read-only references for duplicate detection during minority verification. */
     confirmedFindings?: readonly Finding[];
+    /** True when a merged batch contains both majority and minority candidates and `duplicateOf` may reference an earlier finding index in the same list. */
+    sameBatchDuplicateReferences?: boolean;
     /** Global finding IDs to display (`#id`) when verifying a shard. */
     findingIndices?: readonly number[];
     /** Global concern IDs to display (`#id`) when verifying a shard. */
@@ -2160,6 +2157,10 @@ export function buildVerifyUserPrompt(
         },
       )
     : "";
+  const sameBatchDuplicateNote =
+    !confirmedNote && opts?.sameBatchDuplicateReferences
+      ? 'When a later candidate duplicates an earlier finding on the same file shown in this list, include "duplicateOf": <earlier finding index> in that candidate\'s verdict and judge "real" on the merits of the candidate claim.'
+      : "";
   return [
     cwdNote,
     prMetadataNote,
@@ -2173,6 +2174,7 @@ export function buildVerifyUserPrompt(
     synthesisHint,
     proofHint,
     confirmedNote,
+    sameBatchDuplicateNote,
     list,
   ]
     .filter(Boolean)

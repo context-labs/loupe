@@ -417,18 +417,17 @@ export type LastReviewedCheckpoint =
   | { readonly unknown: true; readonly reason: string };
 
 function inferLegacyTruncatedOnlyStreak(sectionBody: string): number {
-  const hasSoftCoverageDegradation =
-    /\*\*Turn-capped:\*\*/.test(sectionBody) ||
-    /fell back to diff-only/i.test(sectionBody) ||
-    /\*\*Mode:\*\*[^\n]*fallback/i.test(sectionBody);
-  if (!hasSoftCoverageDegradation) return 0;
-  // Bail out if the degraded summary also reports any hard failure.
+  // Only infer legacy streak=1 for Turn-capped summaries that have no other
+  // degradation. Legacy fallback summaries did not serialize `failedShards`, so
+  // they cannot rule out partial shard or fallback-batch failures and must
+  // start at 0 until a new run writes a structured `truncatedStreak` row.
+  if (!/\*\*Turn-capped:\*\*/.test(sectionBody)) return 0;
+  // Bail out if the degraded summary also reports any non-truncation failure.
   if (
-    /failed and dropped/i.test(sectionBody) ||
-    (/\*\*Ensemble:\*\*\s*⚠️ degraded/i.test(sectionBody) &&
-      !/fell back to diff-only/i.test(sectionBody)) ||
+    /\*\*Ensemble:\*\*\s*⚠️ degraded/i.test(sectionBody) ||
     /\*\*Coverage:\*\*\s*⚠️/i.test(sectionBody) ||
     /uncovered file\(s\)/i.test(sectionBody) ||
+    /\*\*Mode:\*\*[^\n]*fallback/i.test(sectionBody) ||
     /\*\*Verification:\*\*[^\n]*(?:failed|invalid)/i.test(sectionBody) ||
     /\*\*Filtered:\*\*[^\n]*malformed/i.test(sectionBody) ||
     /salvaged/i.test(sectionBody) ||

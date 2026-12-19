@@ -4187,7 +4187,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     }
   });
 
-  it("infers legacy streak=1 from pre-streak degraded fallback summary comments (excluding mixed hard failures)", async () => {
+  it("does not infer legacy streak from pre-streak fallback summary comments that cannot rule out failed shards", async () => {
     const priorSha = "1111111111111111111111111111111111111111";
     const attemptedSha = "2222222222222222222222222222222222222222";
     const octokitFallbackOnly = makeOctokit({
@@ -4213,7 +4213,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     expect(cpFallbackOnly.unknown).toBe(false);
     if (!cpFallbackOnly.unknown) {
       expect(cpFallbackOnly.sha).toBe(priorSha);
-      expect(cpFallbackOnly.truncatedStreak).toBe(1);
+      expect(cpFallbackOnly.truncatedStreak).toBeUndefined();
     }
 
     // Mixed fallback + failed-and-dropped leg is a hard degradation -> streak stays undefined.
