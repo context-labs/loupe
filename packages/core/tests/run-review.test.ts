@@ -750,7 +750,7 @@ describe("comment cap", () => {
     expect(body).not.toContain("Additional findings");
   });
 
-  it("caps after the verification pass: findings rejected by verify never reach the cap", async () => {
+  it("caps before the verification pass: findings beyond maxComments never burn verifier calls", async () => {
     const api = fakeOctokit({});
     const six = Array.from({ length: 6 }, (_, i) => ({
       path: i % 2 === 0 ? "svc/a.ts" : "svc/b.ts",
@@ -758,26 +758,44 @@ describe("comment cap", () => {
       severity: "warning",
       body: `w${i}`,
     }));
-    const { harness } = fakeHarness({
-      agentic: reviewJson(six),
-      // Verify keeps only findings #0 and #2; the other four are rejected.
-      verify: JSON.stringify({
-        verdicts: six.map((_, i) => ({ index: i, real: i === 0 || i === 2 })),
-      }),
-    });
+    const verifiedPrompts: string[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifiedPrompts.push(ctx.userPrompt);
+          const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+            Number(m[1]),
+          );
+          return JSON.stringify({
+            verdicts: ids.map((index) => ({
+              index,
+              real: index === 0 || index === 2,
+            })),
+          });
+        }
+        return reviewJson(six);
+      },
+    };
     const result = await runReview(
       request(api, harness, checkout(), {
         maxComments: 5,
       }),
     );
 
-    // If the cap ran before verify, six findings would first be demoted to
-    // five and one would spill; running after verify, two survive and the
-    // cap never engages.
+    // Pre-verify cap ranks the top 5 warnings into verification and drops the
+    // 6th pre-verify (counted in cappedDropped without burning a verifier call
+    // or surfacing an unverified warning in Additional findings).
+    expect(verifiedPrompts.join("\n")).not.toContain("w5");
     expect(result.diagnostics.verify).toBe("passed");
-    expect(result.diagnostics.verifyDropped).toBe(4);
+    expect(result.diagnostics.verifyDropped).toBe(3);
     expect(result.inlineCount).toBe(2);
-    expect(result.diagnostics.cappedDropped).toBe(0);
+    expect(result.overflow).toHaveLength(0);
+    expect(result.diagnostics.cappedDropped).toBe(1);
     const body = (
       api.issues.createComment.mock.calls[0]![0] as {
         body: string;
@@ -3430,15 +3448,12 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       buildVerifyShards(singleFile, []).map((s) => s.findingIndices),
     ).toEqual([[0, 1, 2], [3]]);
 
-    // Small batches stay together unless agentic minority verification
-    // assigns a file per shard. Same-file candidates always stay together here.
+    // Small batches (< VERIFY_SHARD_MIN_FINDINGS) stay in one bounded shard
+    // instead of splitting 1 session per file.
     const small = [mk("src/a.ts", 0), mk("src/b.ts", 1), mk("src/a.ts", 2)];
     expect(buildVerifyShards(small, []).map((s) => s.findingIndices)).toEqual([
       [0, 1, 2],
     ]);
-    expect(
-      buildVerifyShards(small, [], true).map((s) => s.findingIndices),
-    ).toEqual([[0, 2], [1]]);
   });
 
   it("passes fenced repo conventions, PR title/description, and matching pathInstructions to the verifier with a shared prefix across shards", async () => {
@@ -3899,10 +3914,6 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
   it("promotes high-severity minority findings ONLY on explicit real:true verdict using a cross-family panel verifier and drops refuted ones", async () => {
     const api = fakeOctokit({});
     const verifyCalls: HarnessContext[] = [];
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
     const harness: Harness = {
       name: "whip",
       credentialKeys: [],
@@ -3912,14 +3923,11 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
           ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
         ) {
           verifyCalls.push(ctx);
-          await gate;
           // Finding #0 (svc/a.ts:2 blocker) confirmed real:true; finding #1 (svc/b.ts:11 warning) refuted real:false.
-          const first = ctx.phase?.endsWith("shard-0");
           return JSON.stringify({
             verdicts: [
-              first
-                ? { index: 0, real: true, reason: "reproduced null crash" }
-                : { index: 1, real: false, reason: "guarded by caller" },
+              { index: 0, real: true, reason: "reproduced null crash" },
+              { index: 1, real: false, reason: "guarded by caller" },
             ],
           });
         }
@@ -3952,27 +3960,19 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       },
     };
 
-    const pending = produceReview(
+    const produced = await produceReview(
       request(api, harness, checkout(), {
         profile: "assertive",
         ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
       }),
     );
 
-    try {
-      await vi.waitFor(() => expect(verifyCalls).toHaveLength(2));
-    } finally {
-      release();
-    }
-    const produced = await pending;
-    // Auto-selected cross-family surviving leg (anthropic/claude-opus-4-6) verified gpt-5.4's high-severity minorities (blocker + warning, NOT nit).
-    for (const [id, call] of verifyCalls.entries()) {
-      expect(call.model).toBe("anthropic/claude-opus-4-6");
-      expect(call.userPrompt).toContain("svc/a.ts:2");
-      expect(call.userPrompt).toContain("svc/b.ts:11");
-      expect(call.userPrompt).not.toContain("Minor naming nit");
-      expect(call.userPrompt).toContain(`Assigned indices: #${id}.`);
-    }
+    // Small multi-file minority batch stays in 1 bounded verifier call (no 1-session-per-file explosion).
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]!.model).toBe("anthropic/claude-opus-4-6");
+    expect(verifyCalls[0]!.userPrompt).toContain("svc/a.ts:2");
+    expect(verifyCalls[0]!.userPrompt).toContain("svc/b.ts:11");
+    expect(verifyCalls[0]!.userPrompt).not.toContain("Minor naming nit");
 
     // Confirmed blocker promoted with verifiedMinority: true; refuted warning dropped from uncertain; nit stays in uncertain.
     expect(produced.inline).toHaveLength(1);
@@ -4014,7 +4014,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(postedInline).not.toContain("🤝");
   });
 
-  it("ignores peer verdicts and retries only the failed minority file", async () => {
+  it("ignores peer verdicts and retries only the failed minority shard", async () => {
     const phases: string[] = [];
     const harness: Harness = {
       name: "whip",
@@ -4024,8 +4024,8 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         if (ctx.phase?.startsWith("verify-minority/")) {
           phases.push(ctx.phase);
           if (ctx.phase.endsWith("shard-1")) throw new Error("unavailable");
-          // The first verifier also judged its peer. That cannot promote it.
-          return verifyAll(2);
+          // The first shard also judged its peer shard's finding. That cannot promote it.
+          return verifyAll(4);
         }
         return reviewJson(
           ctx.model === "openai/gpt-5.4"
@@ -4034,13 +4034,29 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
                   path: "svc/a.ts",
                   line: 2,
                   severity: "blocker",
-                  body: "Null dereference.",
+                  title: "Null dereference",
+                  body: "Null dereference on empty object.",
+                },
+                {
+                  path: "svc/a.ts",
+                  line: 2,
+                  severity: "warning",
+                  title: "Unclosed handle",
+                  body: "Resource handle leaked on throw.",
+                },
+                {
+                  path: "svc/a.ts",
+                  line: 2,
+                  severity: "warning",
+                  title: "Race condition",
+                  body: "Shared counter mutated concurrently.",
                 },
                 {
                   path: "svc/b.ts",
                   line: 11,
                   severity: "warning",
-                  body: "Missing bounds check.",
+                  title: "Missing bounds check",
+                  body: "Missing bounds check before indexing.",
                 },
               ]
             : [],
@@ -4057,7 +4073,11 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       "shard-1",
       "shard-1",
     ]);
-    expect(produced.inline.map((f) => f.path)).toEqual(["svc/a.ts"]);
+    expect(produced.inline.map((f) => f.path)).toEqual([
+      "svc/a.ts",
+      "svc/a.ts",
+      "svc/a.ts",
+    ]);
     expect(produced.uncertain.map((f) => f.path)).toEqual(["svc/b.ts"]);
     expect(produced.diagnostics.verify).toBe("failed");
   });
@@ -4623,11 +4643,15 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
           const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
             Number(m[1]),
           );
+          const isDupMinority = ctx.userPrompt.includes(
+            "Swallowed async failure in caller",
+          );
           return JSON.stringify({
             verdicts: ids.map((index) => ({
               index,
               real: true,
               reason: "Confirmed",
+              ...(isDupMinority ? { duplicateOf: 0 } : {}),
             })),
           });
         }
@@ -4638,11 +4662,15 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
           return reviewJson([majorityFinding]);
         }
         // Third leg raises a differently worded variant on same line that lands
-        // in uncertain or tests promoted dedup when merged against inline.
+        // in uncertain, so majority (gpt + claude -> gemini verifier) and
+        // minority (gpt -> claude verifier, gemini -> gpt verifier) run
+        // concurrently across distinct verifier targets, and promoted duplicate
+        // dedupes against inline.
         return reviewJson([
           {
             ...minorityDup,
             line: 2,
+            title: "Swallowed async failure in caller",
             body: "Completely different phrasing for rejection crash in selectThing handler.",
           },
         ]);
@@ -5079,6 +5107,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       });
 
     // Case A: distinct issues on adjacent lines 41 (confirmed warning) and 42 (verified minority blocker).
+    let distinctVerifyCalls = 0;
     const harnessDistinct: Harness = {
       name: "whip",
       credentialKeys: [],
@@ -5087,7 +5116,13 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         if (
           ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
         ) {
-          return verifyAll(1);
+          distinctVerifyCalls++;
+          const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+            Number(m[1]),
+          );
+          return JSON.stringify({
+            verdicts: ids.map((index) => ({ index, real: true })),
+          });
         }
         if (ctx.model === "openai/gpt-5.4") {
           return reviewJson([
@@ -5124,6 +5159,8 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
       }),
     );
+    // Majority warning and minority blocker share claude-opus-4-6 and run in 1 merged verifier call.
+    expect(distinctVerifyCalls).toBe(1);
     expect(distinctRes.inline).toHaveLength(2);
     expect(distinctRes.inline.map((f) => f.severity)).toEqual([
       "warning",

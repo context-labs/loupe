@@ -1363,14 +1363,44 @@ violations of the provided repository conventions or pathInstructions (do not
 reject documented rules as mere style), and calibrate inflated severities down
 when warranted.`.trim();
 
+/** Maximum repo conventions characters included in the verifier system prompt. */
+export const VERIFY_CONVENTIONS_MAX_CHARS = 12_000;
+
+const VERIFY_CONVENTIONS_TRUNCATED_SUFFIX =
+  "\n... (conventions truncated for verifier; inspect repo docs in checkout if needed)";
+
+/**
+ * Trim repository conventions to fit within the verifier's character budget,
+ * preferring a nearby newline boundary so lines are not sliced mid-sentence.
+ */
+export function trimVerifyConventions(
+  text: string,
+  maxChars: number = VERIFY_CONVENTIONS_MAX_CHARS,
+): string {
+  const trimmed = text.trim();
+  if (maxChars <= 0 || trimmed.length <= maxChars) return trimmed;
+  const suffix =
+    VERIFY_CONVENTIONS_TRUNCATED_SUFFIX.length < maxChars
+      ? VERIFY_CONVENTIONS_TRUNCATED_SUFFIX
+      : "";
+  const budget = Math.max(0, maxChars - suffix.length);
+  if (budget === 0) return trimmed.slice(0, maxChars);
+  let cut = budget;
+  const lastNewline = trimmed.lastIndexOf("\n", budget);
+  if (lastNewline > Math.max(0, budget - 500)) {
+    cut = lastNewline;
+  }
+  return `${trimmed.slice(0, cut).trimEnd()}${suffix}`;
+}
+
 export function buildVerifySystemPrompt(opts?: {
   agentic?: boolean;
   /** Whether the harness exposes shell command execution (defaults to `true`). */
   shell?: boolean;
   everystateAvailable?: boolean;
   allowDuplicateReferences?: boolean;
-  /** The full candidate list is shared for cross-file duplicate checks. */
-  shareCandidates?: boolean;
+  /** True when a merged batch contains both majority and minority candidates and `duplicateOf` may reference an earlier finding index in the same list. */
+  sameBatchDuplicateReferences?: boolean;
   /** Repo convention docs (CLAUDE.md/AGENTS.md/.loupe.md). Stable per repo so
    * the verify system prompt remains KV-cacheable across shards and PRs. */
   conventions?: string;
@@ -1379,10 +1409,13 @@ export function buildVerifySystemPrompt(opts?: {
   const directive = opts?.agentic
     ? AGENTIC_VERIFY_DIRECTIVE
     : HEADLESS_VERIFY_DIRECTIVE;
-  const conventionsBlock = opts?.conventions?.trim()
+  const trimmedConventions = opts?.conventions?.trim()
+    ? trimVerifyConventions(opts.conventions)
+    : "";
+  const conventionsBlock = trimmedConventions
     ? fenceUntrusted(
         "Repository conventions enforced by reviewers (reference data; preserve confirmed violations of these rules):",
-        opts.conventions.trim(),
+        trimmedConventions,
       )
     : "";
   const everystateBlock =
@@ -1390,9 +1423,10 @@ export function buildVerifySystemPrompt(opts?: {
   const proofGuidance = canRunShell
     ? 'When verifying a kept blocker or warning that can be confirmed with a fast read-only or ephemeral command (for example, running an existing targeted test or reproducing an error without mutating tracked files), optionally attach "proof": { "command": "<command <=300 chars>", "output": "<exact concise failing output <=2000 chars>" }. Omit "proof" when no command was run or no reproduction applies.'
     : "";
-  const duplicateField = opts?.allowDuplicateReferences
-    ? '"duplicateOf": <optional confirmed finding index>, '
-    : "";
+  const duplicateField =
+    opts?.allowDuplicateReferences || opts?.sameBatchDuplicateReferences
+      ? '"duplicateOf": <optional confirmed finding index>, '
+      : "";
   const proofField = canRunShell
     ? '"proof": { "command": "<optional>", "output": "<optional>" }, '
     : "";
@@ -1406,13 +1440,13 @@ export function buildVerifySystemPrompt(opts?: {
     'For any kept inline finding (real: true) that lacks a "suggestion" and has an exact, self-contained single-file fix within the diff hunk, synthesize "suggestion" (exact replacement code preserving indentation and newlines, with no Markdown fences) and optional "startLine" (positive integer < line for contiguous multi-line same-hunk replacements). Omit "suggestion" when the fix spans multiple files, is speculative, or requires lines outside the diff hunk.',
     opts?.allowDuplicateReferences
       ? 'Treat the confirmed findings reference block as read-only data. For a candidate duplicating a same-file confirmed finding, set "duplicateOf" to the confirmed finding index and judge "real" on the merits of the candidate claim.'
-      : "",
+      : opts?.sameBatchDuplicateReferences
+        ? 'When a later candidate duplicates an earlier finding on the same file shown in this list, set "duplicateOf" to that earlier finding index and judge "real" on the merits of the candidate claim.'
+        : "",
     proofGuidance,
     "Respond with ONE JSON object and nothing else:",
     schemaLine,
-    opts?.shareCandidates
-      ? "Read the full list for context and duplicate checks. Perform all checks and return a verdict for every index assigned at the end of the message and only those indices. For duplicate claims, retain the strongest supported claim, breaking ties by lowest index."
-      : "Include a verdict for every finding index.",
+    "Include a verdict for every finding index.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1986,8 +2020,6 @@ export function buildVerifyUserPrompt(
     confirmedFindings?: readonly Finding[];
     /** Global finding IDs to display (`#id`) when verifying a shard. */
     findingIndices?: readonly number[];
-    /** Subset to judge when the full list is included for context. */
-    assignedIndices?: readonly number[];
     /** Global concern IDs to display (`#id`) when verifying a shard. */
     concernIndices?: readonly number[];
   },
@@ -2142,9 +2174,6 @@ export function buildVerifyUserPrompt(
     proofHint,
     confirmedNote,
     list,
-    opts?.assignedIndices
-      ? `Assigned indices: ${opts.assignedIndices.map((id) => `#${id}`).join(", ")}.`
-      : "",
   ]
     .filter(Boolean)
     .join("\n\n");

@@ -11,7 +11,8 @@ Models Loupe's sharded multi-leg review coverage, `refreshPaths` pruning, degrad
 | `refreshShards` | `effectiveRefreshPaths` (`refreshPaths` minus `uncoveredPaths`) in `packages/core/src/index.ts` |
 | `resolvedThreads` | `reconcilePriorThreads` scoped to `produced.refreshPaths` (skipped when `degraded`) in `packages/core/src/github.ts` |
 | `truncatedLegs` | `truncatedLegs` populated from `wrapUpHit && !diffInlined` in `packages/core/src/index.ts` |
-| `degraded` | `isDegraded(diagnostics)` (`degradedLegs`, `truncatedLegs`, `uncoveredFiles > 0`, etc.) in `packages/core/src/github.ts` |
+| `fallbackLegs` | `fallbackLegs` populated from `ranFallback` (diff-only headless fallback) in `packages/core/src/index.ts` |
+| `degraded` | `isDegraded(diagnostics)` (`degradedLegs`, `truncatedLegs`, `fallbackLegs`, `uncoveredFiles > 0`, etc.) in `packages/core/src/github.ts` |
 | `baselineAdvanced` / `staleDismissed` | `degraded=1 attemptedSha=` guard, `resolveTruncatedCheckpointDecision` bounded attempt-2 retry exception (see also `formal/truncated-checkpoint`), and `!isDegraded(published.diagnostics)` gate in `packages/core/src/github.ts` and `packages/core/src/index.ts` |
 
 ## Configs

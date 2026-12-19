@@ -22,6 +22,7 @@ import {
   encodeSummaryState,
   getLastReviewed,
   getLastReviewedCheckpoint,
+  isBoundedRecoverableDegraded,
   isDegraded,
   isTruncatedOnlyDegraded,
   makeBaselineResetMarker,
@@ -3912,6 +3913,470 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       }
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies fallbackLegs and full-coverage mode=fallback as bounded-recoverable degraded (excluding hard failures)", () => {
+    const base: ReviewDiagnostics = {
+      mode: "agentic",
+      verify: "skipped",
+      incremental: "full",
+      malformedDropped: { findings: 0, concerns: 0 },
+      outOfScopeDropped: 0,
+      profileDropped: 0,
+      verifyDropped: 0,
+      dismissedDropped: 0,
+      crossReviewerDropped: 0,
+      offDiff: 0,
+      cappedDropped: 0,
+      salvagedFindings: 0,
+      degradedLegs: [],
+      durationMs: 100,
+      harness: "pi",
+    };
+
+    expect(isBoundedRecoverableDegraded(base)).toBe(false);
+    expect(
+      isBoundedRecoverableDegraded({ ...base, fallbackLegs: ["model-a"] }),
+    ).toBe(true);
+    expect(isBoundedRecoverableDegraded({ ...base, mode: "fallback" })).toBe(
+      true,
+    );
+    expect(
+      isBoundedRecoverableDegraded({
+        ...base,
+        fallbackLegs: ["model-a"],
+        degradedLegs: ["model-b"],
+      }),
+    ).toBe(false);
+    expect(
+      isBoundedRecoverableDegraded({
+        ...base,
+        fallbackLegs: ["model-a"],
+        uncoveredFiles: 1,
+      }),
+    ).toBe(false);
+    expect(
+      isBoundedRecoverableDegraded({
+        ...base,
+        fallbackLegs: ["model-a"],
+        failedShards: 1,
+      }),
+    ).toBe(false);
+    expect(
+      isBoundedRecoverableDegraded({
+        ...base,
+        mode: "fallback",
+        verify: "failed",
+      }),
+    ).toBe(false);
+
+    // Decision state machine: attempt 1 holds baseline (streak=1), attempt 2 advances (streak=0).
+    const d1 = resolveTruncatedCheckpointDecision({
+      diagnostics: { ...base, fallbackLegs: ["model-a"] },
+      priorTruncatedStreak: 0,
+    });
+    expect(d1).toEqual({ advanceCheckpoint: false, nextTruncatedStreak: 1 });
+
+    const d2 = resolveTruncatedCheckpointDecision({
+      diagnostics: { ...base, fallbackLegs: ["model-a"] },
+      priorTruncatedStreak: 1,
+    });
+    expect(d2).toEqual({ advanceCheckpoint: true, nextTruncatedStreak: 0 });
+
+    const diagRendered = renderDiagnostics({
+      ...base,
+      fallbackLegs: ["model-a"],
+      truncatedCheckpointAdvanced: true,
+    });
+    expect(diagRendered).toContain(
+      "advanced after repeated degraded fallback runs",
+    );
+  });
+
+  it("bounds repeated fallbackLegs degraded runs: attempt 1 saves non-fallback partial patches, attempt 2 advances sha= while staying degraded", async () => {
+    const repo = initMultiCommitRepo();
+    try {
+      const allPaths = [
+        "pkg-a/one.ts",
+        "pkg-a/two.ts",
+        "pkg-b/three.ts",
+        "pkg-b/four.ts",
+      ];
+      repo.git(["checkout", repo.head2]);
+      const filesAtHead2 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head2, p),
+      }));
+
+      const issueComments: {
+        id: number;
+        body: string;
+        user: { login: string };
+      }[] = [
+        {
+          id: 1,
+          user: { login: "bot" },
+          body: [
+            "Clean baseline",
+            `<!-- loupe:summary:code sha=${repo.head1} -->`,
+          ].join("\n\n"),
+        },
+      ];
+      const logger = makeLogger();
+
+      // Always fail shard 2 agentically on model-a so it falls back to diff-only,
+      // while shard 1 completes cleanly agentically on both legs.
+      const fallbackHarness: Harness = {
+        name: "fake-fallback-bounded",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (
+            ctx.model === "model-a" &&
+            ctx.agentic &&
+            ctx.phase?.includes("/s2")
+          ) {
+            throw new Error("transient tool failure on shard 2");
+          }
+          return JSON.stringify({
+            summary: "ok",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+
+      // Attempt 1 (head2): holds sha=head1, persists truncatedStreak=1 and
+      // partialPatchState containing ONLY shard 1 (excluding the fallback shard 2).
+      const octokit1 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head2,
+        files: filesAtHead2,
+        issueComments,
+        compareMap: new Map([[`${repo.head1}..${repo.head2}`, filesAtHead2]]),
+      });
+      const p1 = await produceReview({
+        octokit: octokit1,
+        ref: { owner: "o", repo: "r", pull_number: 61 },
+        harness: fallbackHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        ensembleModels: ["model-a", "model-b"],
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        incremental: { patchIdSkip: "on" },
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        logger,
+      });
+
+      expect(p1.diagnostics.fallbackLegs).toEqual(["model-a"]);
+      expect(p1.diagnostics.uncoveredFiles).toBeUndefined();
+      expect(isDegraded(p1.diagnostics)).toBe(true);
+      expect(isBoundedRecoverableDegraded(p1.diagnostics)).toBe(true);
+      expect(p1.advanceDegradedCheckpoint).toBeUndefined();
+      expect(p1.truncatedStreak).toBe(1);
+      expect(p1.partialPatchState).toBeDefined();
+      expect(
+        Object.keys(p1.partialPatchState?.filePatchIds ?? {}).sort(),
+      ).toEqual(["pkg-a/one.ts", "pkg-a/two.ts"]);
+
+      await postReview(
+        octokit1,
+        { owner: "o", repo: "r", pull_number: 61 },
+        p1.review,
+        p1.inline,
+        p1.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: p1.headSha,
+          priorSha: p1.priorSha,
+          diagnostics: p1.diagnostics,
+          truncatedStreak: p1.truncatedStreak,
+          advanceDegradedCheckpoint: p1.advanceDegradedCheckpoint,
+          partialPatchState: p1.partialPatchState,
+          fileCount: p1.fileCount,
+        },
+      );
+
+      const cp1 = await getLastReviewedCheckpoint(
+        octokit1,
+        { owner: "o", repo: "r", pull_number: 61 },
+        "code",
+      );
+      expect(cp1.unknown).toBe(false);
+      if (!cp1.unknown) {
+        expect(cp1.sha).toBe(repo.head1);
+        expect(cp1.truncatedStreak).toBe(1);
+        expect(cp1.partialPatches).toBeDefined();
+      }
+
+      // Attempt 2 (head3): still hits fallbackLegs -> advances sha=head3 on the
+      // degraded marker while staying degraded (no stale dismissal / ghost resolve).
+      repo.git(["checkout", repo.head3]);
+      const filesAtHead3 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head3, p),
+      }));
+      const octokit2 = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head3,
+        files: filesAtHead3,
+        issueComments,
+        compareMap: new Map([[`${repo.head1}..${repo.head3}`, filesAtHead3]]),
+      });
+      const p2 = await produceReview({
+        octokit: octokit2,
+        ref: { owner: "o", repo: "r", pull_number: 61 },
+        harness: fallbackHarness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        ensembleModels: ["model-a", "model-b"],
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        incremental: { patchIdSkip: "on" },
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        logger,
+      });
+
+      expect(p2.diagnostics.fallbackLegs).toEqual(["model-a"]);
+      expect(p2.diagnostics.truncatedCheckpointAdvanced).toBe(true);
+      expect(p2.advanceDegradedCheckpoint).toBe(true);
+      expect(p2.truncatedStreak).toBeUndefined();
+
+      await postReview(
+        octokit2,
+        { owner: "o", repo: "r", pull_number: 61 },
+        p2.review,
+        p2.inline,
+        p2.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: p2.headSha,
+          priorSha: p2.priorSha,
+          diagnostics: p2.diagnostics,
+          truncatedStreak: p2.truncatedStreak,
+          advanceDegradedCheckpoint: p2.advanceDegradedCheckpoint,
+          partialPatchState: p2.partialPatchState,
+          fileCount: p2.fileCount,
+        },
+      );
+
+      const cp2 = await getLastReviewedCheckpoint(
+        octokit2,
+        { owner: "o", repo: "r", pull_number: 61 },
+        "code",
+      );
+      expect(cp2.unknown).toBe(false);
+      if (!cp2.unknown) {
+        expect(cp2.sha).toBe(repo.head3);
+        expect(cp2.truncatedStreak).toBeUndefined();
+      }
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("infers legacy streak=1 from pre-streak degraded fallback summary comments (excluding mixed hard failures)", async () => {
+    const priorSha = "1111111111111111111111111111111111111111";
+    const attemptedSha = "2222222222222222222222222222222222222222";
+    const octokitFallbackOnly = makeOctokit({
+      baseSha: priorSha,
+      headSha: attemptedSha,
+      files: [],
+      issueComments: [
+        {
+          id: 1,
+          user: { login: "bot" },
+          body: [
+            "- **Ensemble:** ⚠️ degraded (1 model(s) fell back to diff-only: model-a)",
+            `<!-- loupe:summary:code sha=${priorSha} degraded=1 attemptedSha=${attemptedSha} -->`,
+          ].join("\n\n"),
+        },
+      ],
+    });
+    const cpFallbackOnly = await getLastReviewedCheckpoint(
+      octokitFallbackOnly,
+      { owner: "o", repo: "r", pull_number: 62 },
+      "code",
+    );
+    expect(cpFallbackOnly.unknown).toBe(false);
+    if (!cpFallbackOnly.unknown) {
+      expect(cpFallbackOnly.sha).toBe(priorSha);
+      expect(cpFallbackOnly.truncatedStreak).toBe(1);
+    }
+
+    // Mixed fallback + failed-and-dropped leg is a hard degradation -> streak stays undefined.
+    const octokitMixedHard = makeOctokit({
+      baseSha: priorSha,
+      headSha: attemptedSha,
+      files: [],
+      issueComments: [
+        {
+          id: 1,
+          user: { login: "bot" },
+          body: [
+            "- **Ensemble:** ⚠️ degraded (1 model(s) failed and dropped: model-b; 1 model(s) fell back to diff-only: model-a)",
+            `<!-- loupe:summary:code sha=${priorSha} degraded=1 attemptedSha=${attemptedSha} -->`,
+          ].join("\n\n"),
+        },
+      ],
+    });
+    const cpMixedHard = await getLastReviewedCheckpoint(
+      octokitMixedHard,
+      { owner: "o", repo: "r", pull_number: 63 },
+      "code",
+    );
+    expect(cpMixedHard.unknown).toBe(false);
+    if (!cpMixedHard.unknown) {
+      expect(cpMixedHard.truncatedStreak).toBeUndefined();
+    }
+  });
+
+  it("refuses to advance fallback checkpoint when headless fallback saw a missing-patch file or a partial fallback batch failed", async () => {
+    const priorSha = "1111111111111111111111111111111111111111";
+    const headSha = "2222222222222222222222222222222222222222";
+    const logger = makeLogger();
+
+    // Case 1: missing-patch file (patch: undefined) on headless fallback ->
+    // must count as uncovered (never advance checkpoint without seeing code).
+    const repo1 = initMultiCommitRepo();
+    try {
+      const filesMissingPatch = [
+        { filename: "src/huge.ts", patch: undefined as unknown as string },
+      ];
+      const octokit1 = makeOctokit({
+        baseSha: repo1.baseSha,
+        headSha: repo1.head2,
+        files: filesMissingPatch,
+        issueComments: [
+          {
+            id: 1,
+            user: { login: "bot" },
+            body: [
+              encodeSummaryRow({
+                verdict: "⚠️ degraded",
+                scope: "1 file",
+                sha: repo1.head2,
+                degraded: true,
+                truncatedStreak: 1,
+              }),
+              `<!-- loupe:summary:code sha=${repo1.head1} degraded=1 attemptedSha=${repo1.head2} -->`,
+            ].join("\n\n"),
+          },
+        ],
+        compareMap: new Map([
+          [`${repo1.head1}..${repo1.head2}`, filesMissingPatch],
+        ]),
+      });
+      const fallbackOnlyHarness: Harness = {
+        name: "fake-missing-patch-fallback",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.agentic) throw new Error("agentic failed");
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+      const pMissing = await produceReview({
+        octokit: octokit1,
+        ref: { owner: "o", repo: "r", pull_number: 64 },
+        harness: fallbackOnlyHarness,
+        workdir: repo1.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        agentic: true,
+        verify: false,
+        hotspots: false,
+        logger,
+      });
+      expect(pMissing.diagnostics.mode).toBe("fallback");
+      expect(pMissing.diagnostics.uncoveredFiles).toBe(1);
+      expect(isBoundedRecoverableDegraded(pMissing.diagnostics)).toBe(false);
+      expect(pMissing.advanceDegradedCheckpoint).toBeUndefined();
+    } finally {
+      rmSync(repo1.dir, { recursive: true, force: true });
+    }
+
+    // Case 2: multi-batch headless fallback where batch 2 fails while sibling
+    // leg covers all files -> failedShards > 0 prevents checkpoint advance.
+    const repo2 = initMultiCommitRepo();
+    try {
+      const bigPatchA = `@@ -1,1 +1,2 @@\n const a = 0;\n+const padA = "${"a".repeat(120_000)}";`;
+      const bigPatchB = `@@ -1,1 +1,2 @@\n const b = 0;\n+const padB = "${"b".repeat(120_000)}";`;
+      const bigFiles = [
+        { filename: "src/a.ts", patch: bigPatchA },
+        { filename: "src/b.ts", patch: bigPatchB },
+      ];
+      const octokit2 = makeOctokit({
+        baseSha: priorSha,
+        headSha,
+        files: bigFiles,
+        issueComments: [
+          {
+            id: 1,
+            user: { login: "bot" },
+            body: [
+              encodeSummaryRow({
+                verdict: "⚠️ degraded",
+                scope: "2 files",
+                sha: headSha,
+                degraded: true,
+                truncatedStreak: 1,
+              }),
+              `<!-- loupe:summary:code sha=${priorSha} degraded=1 attemptedSha=${headSha} -->`,
+            ].join("\n\n"),
+          },
+        ],
+        compareMap: new Map([[`${priorSha}..${headSha}`, bigFiles]]),
+      });
+      const partialBatchFallbackHarness: Harness = {
+        name: "fake-partial-batch-fallback",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.model === "model-a" && ctx.agentic) {
+            throw new Error("agentic failed on model-a");
+          }
+          if (ctx.model === "model-a" && ctx.phase?.includes("/b2")) {
+            throw new HarnessError("fallback batch 2 failed", "quota");
+          }
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+      const pBatchFail = await produceReview({
+        octokit: octokit2,
+        ref: { owner: "o", repo: "r", pull_number: 65 },
+        harness: partialBatchFallbackHarness,
+        workdir: repo2.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        ensembleModels: ["model-a", "model-b"],
+        agentic: true,
+        verify: false,
+        hotspots: false,
+        sharding: false,
+        logger,
+      });
+      expect(pBatchFail.diagnostics.fallbackLegs).toEqual(["model-a"]);
+      expect(pBatchFail.diagnostics.uncoveredFiles).toBeUndefined();
+      expect(pBatchFail.diagnostics.failedShards).toBe(1);
+      expect(isBoundedRecoverableDegraded(pBatchFail.diagnostics)).toBe(false);
+      expect(pBatchFail.advanceDegradedCheckpoint).toBeUndefined();
+    } finally {
+      rmSync(repo2.dir, { recursive: true, force: true });
     }
   });
 });
