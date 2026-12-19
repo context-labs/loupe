@@ -1687,7 +1687,9 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       });
       expect(pUnknownHistory.preserveScopedCheckpoint).toBe(true);
       const summaryBeforeOutage = issueComments[0]?.body;
-      // Still failing at publication -> leaves existing standalone summary untouched.
+      const commentCountBeforeOutage = issueComments.length;
+      // Even when history lookup failed, scoped publication posts a separate
+      // marker-less comment and leaves the authoritative standalone summary untouched.
       await postReview(
         octokitTransientFail,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1705,22 +1707,11 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
         },
       );
       expect(issueComments[0]?.body).toBe(summaryBeforeOutage);
-      // Recovered at publication -> re-reads fresh checkpoint and preserves it verbatim.
-      await postReview(
-        octokit3,
-        { owner: "o", repo: "r", pull_number: 18 },
-        pUnknownHistory.review,
-        pUnknownHistory.inline,
-        pUnknownHistory.dropped,
-        logger,
-        {
-          reviewerName: "code",
-          headSha: pUnknownHistory.headSha,
-          diagnostics: pUnknownHistory.diagnostics,
-          preserveScopedCheckpoint: pUnknownHistory.preserveScopedCheckpoint,
-          preservePriorUnanchored: pUnknownHistory.preservePriorUnanchored,
-          fileCount: pUnknownHistory.fileCount,
-        },
+      expect(issueComments.length).toBe(commentCountBeforeOutage + 1);
+      expect(issueComments.at(-1)?.body).not.toContain("<!-- loupe:summary:");
+      expect(issueComments.at(-1)?.body).not.toContain("<!-- loupe:patches:");
+      expect(issueComments.at(-1)?.body).not.toContain(
+        "<!-- loupe:partial-patches:",
       );
 
       // Reviewer-wide recovery state is completely intact for the next unfiltered retry.
@@ -1739,7 +1730,8 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
 
       // Concurrent same-head race: start a `--dir` run while streak=1, then an unfiltered
       // hard-degraded run resets streak=0 on the same head before the `--dir` run publishes.
-      // Publication must read the latest checkpoint (streak=0), never replay stale streak=1.
+      // Scoped publication publishes separately without touching the authoritative summary
+      // comment (`updateComment` is never called), preventing any TOCTOU rollback.
       const pInFlightScoped = await produceReview({
         ...baseReq,
         octokit: octokit3,
@@ -1769,6 +1761,10 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           fileCount: pConcurrentUnfilteredHard.fileCount,
         },
       );
+      const authoritativeBodyAfterUnfiltered = issueComments[0]?.body;
+      const updateCallsBeforeScoped = (
+        octokit3.issues.updateComment as unknown as ReturnType<typeof vi.fn>
+      ).mock.calls.length;
       await postReview(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1785,6 +1781,11 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           fileCount: pInFlightScoped.fileCount,
         },
       );
+      expect(issueComments[0]?.body).toBe(authoritativeBodyAfterUnfiltered);
+      expect(
+        (octokit3.issues.updateComment as unknown as ReturnType<typeof vi.fn>)
+          .mock.calls.length,
+      ).toBe(updateCallsBeforeScoped);
       const cpAfterRace = await getLastReviewedCheckpoint(
         octokit3,
         { owner: "o", repo: "r", pull_number: 18 },
@@ -1798,7 +1799,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       }
 
       // Legacy review-body checkpoint (no summary comments yet) is also preserved
-      // when publishing a `--dir` run instead of being masked by a SHA-less marker.
+      // because scoped publication omits reviewer-wide checkpoint markers.
       const legacyComments: Array<{
         id: number;
         body: string;
@@ -1854,9 +1855,7 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
           fileCount: 2,
         },
       );
-      expect(legacyComments[0]?.body).toContain(
-        `<!-- loupe:summary:code sha=${repo.head1} -->`,
-      );
+      expect(legacyComments[0]?.body).not.toContain("<!-- loupe:summary:");
       const cpLegacy = await getLastReviewedCheckpoint(
         octokitLegacy,
         { owner: "o", repo: "r", pull_number: 30 },

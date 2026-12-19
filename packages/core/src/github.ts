@@ -7127,7 +7127,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
         rowMarker,
         ...(deltaMarker ? [deltaMarker] : []),
         ...(patchesMarker ? [patchesMarker] : []),
-        summaryTag,
+        ...(summaryTag ? [summaryTag] : []),
       ].join("\n"),
     );
     return inner.join("\n\n");
@@ -7351,7 +7351,7 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
     ...(deltaMarker ? [deltaMarker] : []),
     ...(patchesMarker ? [patchesMarker] : []),
     ...(standaloneStateMarker ? [standaloneStateMarker] : []),
-    summaryTag,
+    ...(summaryTag ? [summaryTag] : []),
   ].join("\n");
   const standaloneFooter = `<sub>Reviewed ${commitLink} · ${actionHint}</sub>\n\n${protectedMarkers}`;
 
@@ -7389,14 +7389,19 @@ function renderReviewBody(input: RenderReviewBodyInput): string {
   }
   const minimalFooter = [
     ...(standaloneStateMarker ? [standaloneStateMarker] : []),
-    summaryTag,
+    ...(summaryTag ? [summaryTag] : []),
   ].join("\n");
   const maxHead = Math.max(
     0,
-    MAX_STANDALONE_SUMMARY_CHARS - minimalFooter.length - 2,
+    MAX_STANDALONE_SUMMARY_CHARS -
+      (minimalFooter ? minimalFooter.length + 2 : 0),
   );
   const head = (parts[0] ?? `## 🔍 ${title}`).slice(0, maxHead);
-  return head ? `${head}\n\n${minimalFooter}` : minimalFooter;
+  return minimalFooter
+    ? head
+      ? `${head}\n\n${minimalFooter}`
+      : minimalFooter
+    : head;
 }
 
 /**
@@ -10280,141 +10285,75 @@ export async function postReview(
   let carriedUnanchoredBlockers = 0;
   let standaloneStateMarker: string | undefined;
 
-  let knownScopedCheckpoint:
-    | {
-        readonly sha?: string;
-        readonly degradedAttemptSha?: string;
-        readonly truncatedStreak?: number;
-        readonly patches?: PersistedPatchState;
-        readonly partialPatches?: PersistedPatchState;
-      }
-    | undefined;
-  let scopedCheckpointUnrecoverable = Boolean(
-    opts.preserveScopedCheckpoint && opts.deferSummary,
-  );
-
-  if (!opts.deferSummary) {
-    let self: string | undefined;
-    let comments: Awaited<ReturnType<typeof listIssueComments>> | undefined;
-    if (opts.preserveScopedCheckpoint) {
-      try {
-        self = await getSelfLogin(octokit);
-        comments = await listIssueComments(octokit, ref);
-        // Extract the reviewer-wide checkpoint from the EXACT SAME comments
-        // snapshot used to choose `priorStandaloneSummary`, avoiding any
-        // extra list round-trip or read-then-read drift.
-        const fresh = await getLastReviewedCheckpoint(
-          octokit,
-          ref,
-          opts.reviewerName,
-          { self, issueComments: comments },
-          commentScope,
-        );
-        if (!fresh.unknown) {
-          knownScopedCheckpoint = {
-            ...(fresh.sha ? { sha: fresh.sha } : {}),
-            ...(fresh.degradedAttemptSha
-              ? { degradedAttemptSha: fresh.degradedAttemptSha }
-              : {}),
-            ...(fresh.truncatedStreak !== undefined
-              ? { truncatedStreak: fresh.truncatedStreak }
-              : {}),
-            ...(fresh.patches ? { patches: fresh.patches } : {}),
-            ...(fresh.partialPatches
-              ? { partialPatches: fresh.partialPatches }
-              : {}),
-          };
-        } else {
-          scopedCheckpointUnrecoverable = true;
-          logger.warn(
-            "Could not read prior reviewer checkpoint at publication for scoped run; leaving existing summary untouched",
-            {
-              reviewer: opts.reviewerName ?? "default",
-              error: fresh.reason,
-            },
-          );
-        }
-      } catch (err) {
-        scopedCheckpointUnrecoverable = true;
-        logger.warn(
-          "Could not read prior reviewer checkpoint at publication for scoped run; leaving existing summary untouched",
-          {
-            reviewer: opts.reviewerName ?? "default",
-            error: err instanceof Error ? err.message : String(err),
-          },
-        );
-      }
-    } else {
-      self = await getSelfLogin(octokit);
-      comments = await listIssueComments(octokit, ref);
-    }
-    if (!scopedCheckpointUnrecoverable && self !== undefined && comments) {
-      // Only a comment with Loupe's own standalone structure (heading first,
-      // protected footer last) is this reviewer's prior summary: a shared-PAT
-      // comment quoting the marker is never overwritten or trusted for state.
-      priorStandaloneSummary = [...comments]
-        .reverse()
-        .find(
-          (comment) =>
-            comment.user?.login === self &&
-            typeof comment.body === "string" &&
-            !isAnyCombinedSummaryMarker(comment.body) &&
-            !comment.body.includes("<!-- loupe:summary:stale -->") &&
-            parseTrustedStandaloneFooter(
-              comment.body,
-              opts.reviewerName,
-              commentScope,
-            ) !== undefined,
-        );
-      const priorBody = priorStandaloneSummary?.body ?? undefined;
-      const standaloneReviewerKey = opts.reviewerName ?? "default";
-      // Import recorded review IDs (dismissal provenance) and prior state only
-      // from Loupe's own protected footer, never from a quoted state marker.
-      const trustedPriorFooter = parseTrustedStandaloneFooter(
+  // Scoped runs (`--dir` / `preserveScopedCheckpoint`) publish separately
+  // without reviewer-wide checkpoint markers and never read-then-overwrite the
+  // authoritative standalone summary, avoiding any TOCTOU rollback against
+  // concurrent unfiltered runs on the same PR head.
+  if (!opts.deferSummary && !opts.preserveScopedCheckpoint) {
+    const self = await getSelfLogin(octokit);
+    const comments = await listIssueComments(octokit, ref);
+    // Only a comment with Loupe's own standalone structure (heading first,
+    // protected footer last) is this reviewer's prior summary: a shared-PAT
+    // comment quoting the marker is never overwritten or trusted for state.
+    priorStandaloneSummary = [...comments]
+      .reverse()
+      .find(
+        (comment) =>
+          comment.user?.login === self &&
+          typeof comment.body === "string" &&
+          !isAnyCombinedSummaryMarker(comment.body) &&
+          !comment.body.includes("<!-- loupe:summary:stale -->") &&
+          parseTrustedStandaloneFooter(
+            comment.body,
+            opts.reviewerName,
+            commentScope,
+          ) !== undefined,
+      );
+    const priorBody = priorStandaloneSummary?.body ?? undefined;
+    const standaloneReviewerKey = opts.reviewerName ?? "default";
+    // Import recorded review IDs (dismissal provenance) and prior state only
+    // from Loupe's own protected footer, never from a quoted state marker.
+    const trustedPriorFooter = parseTrustedStandaloneFooter(
+      priorBody,
+      opts.reviewerName,
+      commentScope,
+    );
+    priorStandaloneSha = trustedPriorFooter?.sha;
+    const priorState = trustedPriorFooter?.state;
+    const isDeltaRun =
+      effectiveDiagnostics !== undefined &&
+      effectiveDiagnostics.incremental !== "full";
+    if ((isDeltaRun || degraded || opts.preservePriorUnanchored) && priorBody) {
+      carriedUnanchoredBlockers = extractPriorUnanchoredBlockers(
         priorBody,
-        opts.reviewerName,
-        commentScope,
+        priorState?.reviewers[standaloneReviewerKey],
       );
-      priorStandaloneSha = trustedPriorFooter?.sha;
-      const priorState = trustedPriorFooter?.state;
-      const isDeltaRun =
-        effectiveDiagnostics !== undefined &&
-        effectiveDiagnostics.incremental !== "full";
-      if (
-        (isDeltaRun || degraded || opts.preservePriorUnanchored) &&
-        priorBody
-      ) {
-        carriedUnanchoredBlockers = extractPriorUnanchoredBlockers(
-          priorBody,
-          priorState?.reviewers[standaloneReviewerKey],
-        );
-      }
-      const mergedReviewIds = mergePersistedReviewIds(
-        trustedPriorFooter?.state?.reviewIds ?? [],
-        createdRequestChangesReviewIds,
-      );
-      const currentBlockers = [
-        ...effectiveInline,
-        ...overflow,
-        ...review.concerns,
-        ...demotedBy422,
-      ].filter((f) => f.severity === "blocker").length;
-      const currentUnanchoredBlockers =
-        [...overflow, ...review.concerns, ...demotedBy422].filter(
-          (f) => f.severity === "blocker",
-        ).length + carriedUnanchoredBlockers;
-      standaloneStateMarker = encodeSummaryState({
-        v: 1,
-        reviewers: {
-          [standaloneReviewerKey]: {
-            b: Math.max(currentBlockers, currentUnanchoredBlockers),
-            u: currentUnanchoredBlockers,
-            ...(degraded ? { d: 1 as const } : {}),
-          },
-        },
-        ...(mergedReviewIds.length > 0 ? { reviewIds: mergedReviewIds } : {}),
-      });
     }
+    const mergedReviewIds = mergePersistedReviewIds(
+      trustedPriorFooter?.state?.reviewIds ?? [],
+      createdRequestChangesReviewIds,
+    );
+    const currentBlockers = [
+      ...effectiveInline,
+      ...overflow,
+      ...review.concerns,
+      ...demotedBy422,
+    ].filter((f) => f.severity === "blocker").length;
+    const currentUnanchoredBlockers =
+      [...overflow, ...review.concerns, ...demotedBy422].filter(
+        (f) => f.severity === "blocker",
+      ).length + carriedUnanchoredBlockers;
+    standaloneStateMarker = encodeSummaryState({
+      v: 1,
+      reviewers: {
+        [standaloneReviewerKey]: {
+          b: Math.max(currentBlockers, currentUnanchoredBlockers),
+          u: currentUnanchoredBlockers,
+          ...(degraded ? { d: 1 as const } : {}),
+        },
+      },
+      ...(mergedReviewIds.length > 0 ? { reviewIds: mergedReviewIds } : {}),
+    });
   }
 
   // Never advance the incremental baseline past a degraded review unless it is
@@ -10437,95 +10376,40 @@ export async function postReview(
   const degradedBaselineSha = advanceTruncatedCheckpoint
     ? opts.headSha
     : priorCompleteSha;
-  const scopedBaselineSha =
-    knownScopedCheckpoint?.sha &&
-    GIT_FULL_SHA_RE.test(knownScopedCheckpoint.sha)
-      ? knownScopedCheckpoint.sha
-      : undefined;
-  const scopedAttemptSha =
-    knownScopedCheckpoint?.degradedAttemptSha &&
-    /^[0-9a-f]{7,40}$/i.test(knownScopedCheckpoint.degradedAttemptSha)
-      ? knownScopedCheckpoint.degradedAttemptSha
-      : undefined;
-  const summaryTag = scopedCheckpointUnrecoverable
+  const summaryTag = opts.preserveScopedCheckpoint
     ? ""
-    : knownScopedCheckpoint
-      ? scopedAttemptSha
-        ? makeDegradedSummaryMarker(
-            opts.reviewerName,
-            scopedAttemptSha,
-            scopedBaselineSha,
-            commentScope,
-          )
-        : scopedBaselineSha
-          ? makeSummaryMarker(
-              opts.reviewerName,
-              scopedBaselineSha,
-              commentScope,
-            )
-          : makeDegradedSummaryMarker(
-              opts.reviewerName,
-              opts.headSha,
-              undefined,
-              commentScope,
-            )
-      : degraded
-        ? makeDegradedSummaryMarker(
-            opts.reviewerName,
-            opts.headSha,
-            degradedBaselineSha,
-            commentScope,
-          )
-        : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
-  const patchesMarker = scopedCheckpointUnrecoverable
+    : degraded
+      ? makeDegradedSummaryMarker(
+          opts.reviewerName,
+          opts.headSha,
+          degradedBaselineSha,
+          commentScope,
+        )
+      : makeSummaryMarker(opts.reviewerName, opts.headSha, commentScope);
+  const patchesMarker = opts.preserveScopedCheckpoint
     ? undefined
-    : knownScopedCheckpoint
-      ? scopedAttemptSha
-        ? knownScopedCheckpoint.partialPatches
-          ? encodePartialPatchesMarker(
-              opts.reviewerName,
-              knownScopedCheckpoint.partialPatches,
-              commentScope ? { scope: commentScope } : undefined,
-            )
-          : undefined
-        : scopedBaselineSha && knownScopedCheckpoint.patches
-          ? encodePatchesMarker(
-              opts.reviewerName,
-              knownScopedCheckpoint.patches,
-              commentScope ? { scope: commentScope } : undefined,
-            )
-          : undefined
-      : !degraded && opts.patchState
-        ? encodePatchesMarker(
+    : !degraded && opts.patchState
+      ? encodePatchesMarker(
+          opts.reviewerName,
+          opts.patchState,
+          commentScope ? { scope: commentScope } : undefined,
+        )
+      : truncatedOnlyDegraded && opts.partialPatchState
+        ? encodePartialPatchesMarker(
             opts.reviewerName,
-            opts.patchState,
+            opts.partialPatchState,
             commentScope ? { scope: commentScope } : undefined,
           )
-        : truncatedOnlyDegraded && opts.partialPatchState
-          ? encodePartialPatchesMarker(
-              opts.reviewerName,
-              opts.partialPatchState,
-              commentScope ? { scope: commentScope } : undefined,
-            )
-          : undefined;
-  const persistedTruncatedStreak = scopedCheckpointUnrecoverable
-    ? undefined
-    : knownScopedCheckpoint
-      ? scopedAttemptSha
-        ? knownScopedCheckpoint.truncatedStreak !== undefined &&
-          knownScopedCheckpoint.truncatedStreak > 0
-          ? knownScopedCheckpoint.truncatedStreak
-          : 0
-        : !scopedBaselineSha
-          ? 0
-          : undefined
-      : degraded && !advanceTruncatedCheckpoint
-        ? truncatedOnlyDegraded &&
-          opts.truncatedStreak !== undefined &&
-          opts.truncatedStreak > 0
-          ? opts.truncatedStreak
-          : 0
         : undefined;
+  const persistedTruncatedStreak = opts.preserveScopedCheckpoint
+    ? undefined
+    : degraded && !advanceTruncatedCheckpoint
+      ? truncatedOnlyDegraded &&
+        opts.truncatedStreak !== undefined &&
+        opts.truncatedStreak > 0
+        ? opts.truncatedStreak
+        : 0
+      : undefined;
 
   const summaryBody = renderReviewBody({
     ref,
@@ -10570,7 +10454,7 @@ export async function postReview(
     combined: Boolean(opts.deferSummary),
   });
 
-  if (!opts.deferSummary && !scopedCheckpointUnrecoverable) {
+  if (!opts.deferSummary) {
     if (priorStandaloneSummary) {
       await octokit.issues.updateComment({
         owner: ref.owner,
