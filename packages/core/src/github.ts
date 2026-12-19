@@ -5624,7 +5624,24 @@ function injectCarriedStandaloneUnanchoredIntoSection(
     counts.blockers + alreadyCarried + addedCarry,
     mergedUnanchored,
   );
+  let detailBlock = "";
+  const bodySnippet = carriedDetails?.visibleBody?.trim();
+  const commentLink = carriedDetails?.commentUrl
+    ? `[prior standalone review](${carriedDetails.commentUrl})`
+    : "prior standalone review";
+  if (bodySnippet) {
+    const escapedSnippet = escapeDetailsMarkup(bodySnippet);
+    if (!content.includes(bodySnippet) && !content.includes(escapedSnippet)) {
+      detailBlock = `<details><summary>Carried blocker details from prior standalone review</summary>\n\nCarried from ${commentLink}:\n\n${escapedSnippet}\n\n</details>\n\n`;
+    }
+  } else if (
+    carriedDetails?.commentUrl &&
+    !content.includes(carriedDetails.commentUrl)
+  ) {
+    detailBlock = `> ⚠️ Carried unanchored blocker from ${commentLink}.\n\n`;
+  }
   if (
+    !detailBlock &&
     addedCarry === 0 &&
     alreadyCarried === 0 &&
     counts.blockers >= mergedBlockers &&
@@ -5678,19 +5695,6 @@ function injectCarriedStandaloneUnanchoredIntoSection(
   if (!lastMatch) return content;
   const start = lastMatch.index;
   const end = start + lastMatch[0].length;
-  let detailBlock = "";
-  const bodySnippet = carriedDetails?.visibleBody?.trim();
-  const commentLink = carriedDetails?.commentUrl
-    ? `[prior standalone review](${carriedDetails.commentUrl})`
-    : "prior standalone review";
-  if (bodySnippet && !content.includes(bodySnippet)) {
-    detailBlock = `<details><summary>Carried blocker details from prior standalone review</summary>\n\nCarried from ${commentLink}:\n\n${escapeDetailsMarkup(bodySnippet)}\n\n</details>\n\n`;
-  } else if (
-    carriedDetails?.commentUrl &&
-    !content.includes(carriedDetails.commentUrl)
-  ) {
-    detailBlock = `> ⚠️ Carried unanchored blocker from ${commentLink}.\n\n`;
-  }
   const withRow = `${content.slice(0, start)}${detailBlock}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
   return isRestoredScopeCleared
     ? withRow.replace(/\n?<!-- loupe:stub:scope-cleared -->/g, "")
@@ -8726,7 +8730,7 @@ export async function upsertCombinedSummary(
             }
           }
         }
-        if (carriedFromStandalone <= persisted.u) return full;
+        if (carriedFromStandalone <= 0) return full;
         const updated = injectCarriedStandaloneUnanchoredIntoSection(
           content,
           carriedFromStandalone,

@@ -2775,6 +2775,71 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       "<!-- loupe:summary:stale -->",
     );
 
+    // Equal unanchored counts (1 standalone concern A + 1 fresh delta concern B) still
+    // carry A's details and link before retiring the standalone comment.
+    const equalCountComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [
+      {
+        id: 66,
+        user: { login: "bot" },
+        updated_at: "2026-12-18T11:00:00Z",
+        body: [
+          "## 🔍 Loupe · code · 🔴 1 blocker",
+          "**Concerns**\n- **Blocker**: standalone concern A",
+          encodeSummaryRow({
+            verdict: "🔴 1 blocker",
+            scope: "2 files",
+            sha: head1,
+            blockers: 1,
+            unanchoredBlockers: 1,
+          }),
+          encodeSummaryState({
+            v: 1,
+            reviewers: { code: { b: 1, u: 1 } },
+          }),
+          `<!-- loupe:summary:code sha=${head1} -->`,
+        ].join("\n\n"),
+      },
+    ];
+    const octokitEqualCount = makeOctokit({
+      baseSha: "0".repeat(40),
+      headSha: head2,
+      files: [],
+      issueComments: equalCountComments,
+    });
+    const equalCountUpsert = await upsertCombinedSummary(
+      octokitEqualCount,
+      { owner: "o", repo: "r", pull_number: 31 },
+      [
+        "## 🔍 Loupe review · 🔴 1 blocker",
+        "<!-- loupe:section:code:start -->",
+        "### code · 🔴 1 blocker",
+        "**Concerns**\n- **Blocker**: fresh delta concern B",
+        encodeSummaryRow({
+          verdict: "🔴 1 blocker",
+          scope: "1 file",
+          sha: head2,
+          priorSha: head1,
+          blockers: 1,
+          unanchoredBlockers: 1,
+        }),
+        "<!-- loupe:delta -->",
+        `<!-- loupe:summary:code sha=${head2} -->`,
+        "<!-- loupe:section:code:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    expect(equalCountUpsert.body).toContain("fresh delta concern B");
+    expect(equalCountUpsert.body).toContain("standalone concern A");
+    expect(equalCountUpsert.body).toContain("#issuecomment-66");
+    expect(equalCountComments[0]?.body).toContain(
+      "<!-- loupe:summary:stale -->",
+    );
+
     // A subsequent clean delta run still carries the unanchored blocker forward.
     const cleanDeltaCombined = [
       "## 🔍 Loupe review · ✅ No issues",
