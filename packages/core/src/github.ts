@@ -5602,6 +5602,10 @@ function injectCarriedUnanchoredIntoSection(
 function injectCarriedStandaloneUnanchoredIntoSection(
   content: string,
   carriedUnanchored: number,
+  carriedDetails?: {
+    readonly visibleBody?: string;
+    readonly commentUrl?: string;
+  },
 ): string {
   if (carriedUnanchored <= 0) return content;
   const row = parseSummaryRow(content);
@@ -5674,7 +5678,20 @@ function injectCarriedStandaloneUnanchoredIntoSection(
   if (!lastMatch) return content;
   const start = lastMatch.index;
   const end = start + lastMatch[0].length;
-  const withRow = `${content.slice(0, start)}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
+  let detailBlock = "";
+  const bodySnippet = carriedDetails?.visibleBody?.trim();
+  const commentLink = carriedDetails?.commentUrl
+    ? `[prior standalone review](${carriedDetails.commentUrl})`
+    : "prior standalone review";
+  if (bodySnippet && !content.includes(bodySnippet)) {
+    detailBlock = `<details><summary>Carried blocker details from prior standalone review</summary>\n\nCarried from ${commentLink}:\n\n${escapeDetailsMarkup(bodySnippet)}\n\n</details>\n\n`;
+  } else if (
+    carriedDetails?.commentUrl &&
+    !content.includes(carriedDetails.commentUrl)
+  ) {
+    detailBlock = `> ⚠️ Carried unanchored blocker from ${commentLink}.\n\n`;
+  }
+  const withRow = `${content.slice(0, start)}${detailBlock}${encodeSummaryRow(updatedRow)}${content.slice(end)}`;
   return isRestoredScopeCleared
     ? withRow.replace(/\n?<!-- loupe:stub:scope-cleared -->/g, "")
     : withRow;
@@ -8544,10 +8561,15 @@ export async function upsertCombinedSummary(
       if (sectionMatch && sectionMatch[2] !== undefined) {
         if (freshlyPublishedReviewers.has(update.reviewer)) {
           // Keep the incoming fresh section (e.g. a fresh failure row and error
-          // text) intact while preserving the standalone checkpoint markers and
-          // truncation streak; unanchored blockers are carried by the pass below.
+          // text) intact while preserving the prior baseline checkpoint; a fresh
+          // failure breaks consecutive turn-cap streaks so persist streak 0 and
+          // drop partial patches (unanchored blockers are carried below).
           let preservedFresh = sectionMatch[2];
           const freshRow = parseSummaryRow(preservedFresh);
+          const isFreshFailure = Boolean(
+            freshRow && rowCounts(freshRow).failed,
+          );
+          const effectiveStreak = isFreshFailure ? 0 : update.truncatedStreak;
           if (freshRow && freshRow.truncatedStreak === undefined) {
             const re = /<!-- loupe:row:\{[^\n]*?\} -->/g;
             let lastRowMatch: RegExpExecArray | null = null;
@@ -8556,11 +8578,11 @@ export async function upsertCombinedSummary(
               lastRowMatch = rowMatch;
             }
             if (lastRowMatch) {
-              preservedFresh = `${preservedFresh.slice(0, lastRowMatch.index)}${encodeSummaryRow({ ...freshRow, truncatedStreak: update.truncatedStreak })}${preservedFresh.slice(lastRowMatch.index + lastRowMatch[0].length)}`;
+              preservedFresh = `${preservedFresh.slice(0, lastRowMatch.index)}${encodeSummaryRow({ ...freshRow, truncatedStreak: effectiveStreak })}${preservedFresh.slice(lastRowMatch.index + lastRowMatch[0].length)}`;
             }
           }
           const trailingMarkers = [
-            ...(update.partialPatchesMarker
+            ...(!isFreshFailure && update.partialPatchesMarker
               ? [update.partialPatchesMarker]
               : []),
             update.marker,
@@ -8620,6 +8642,8 @@ export async function upsertCombinedSummary(
       readonly unanchoredBlockers: number;
       readonly state?: PersistedReviewerState;
       readonly isStrictlyNewerThanPrior: boolean;
+      readonly visibleBody: string;
+      readonly commentUrl: string;
     }>
   >();
   for (const comment of activeSelfComments) {
@@ -8646,6 +8670,8 @@ export async function upsertCombinedSummary(
       unanchoredBlockers,
       ...(state ? { state } : {}),
       isStrictlyNewerThanPrior,
+      visibleBody: extractStandaloneSectionBody(comment.body),
+      commentUrl: `https://github.com/${ref.owner}/${ref.repo}/pull/${ref.pull_number}#issuecomment-${comment.id}`,
     });
     activeStandaloneEntries.set(parsedLegacy.reviewer, list);
   }
@@ -8680,21 +8706,31 @@ export async function upsertCombinedSummary(
             persisted.r === 1);
         if (!cannotClearPriorUnanchored) return full;
         let carriedFromStandalone = 0;
+        let carriedSource:
+          | { readonly visibleBody: string; readonly commentUrl: string }
+          | undefined;
         for (const entry of entries) {
           if (
             !priorClearedReviewers.has(reviewer) ||
             entry.isStrictlyNewerThanPrior
           ) {
-            carriedFromStandalone = Math.max(
-              carriedFromStandalone,
-              entry.unanchoredBlockers,
-            );
+            if (
+              entry.unanchoredBlockers >= carriedFromStandalone &&
+              entry.unanchoredBlockers > 0
+            ) {
+              carriedFromStandalone = entry.unanchoredBlockers;
+              carriedSource = {
+                visibleBody: entry.visibleBody,
+                commentUrl: entry.commentUrl,
+              };
+            }
           }
         }
         if (carriedFromStandalone <= persisted.u) return full;
         const updated = injectCarriedStandaloneUnanchoredIntoSection(
           content,
           carriedFromStandalone,
+          carriedSource,
         );
         if (updated === content) return full;
         injectedStandaloneCarry = true;

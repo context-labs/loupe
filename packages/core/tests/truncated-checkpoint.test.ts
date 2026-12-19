@@ -2016,6 +2016,10 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       "No issues",
     );
     expect(cleanDeltaReplacingStandalone.body).toContain("> [!CAUTION]");
+    expect(cleanDeltaReplacingStandalone.body).toContain(
+      "unanchored standalone blocker",
+    );
+    expect(cleanDeltaReplacingStandalone.body).toContain("#issuecomment-51");
     expect(deltaOnlyComments[0]?.body).toContain(
       "<!-- loupe:summary:stale -->",
     );
@@ -2613,6 +2617,10 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
             v: 1,
             reviewers: { code: { b: 1, u: 1, d: 1 } },
           }),
+          encodePartialPatchesMarker("code", {
+            baseSha: "0".repeat(40),
+            filePatchIds: { "src/a.ts": "1234567890abcdef.abcdef1234567890" },
+          })!,
           `<!-- loupe:summary:code degraded=1 attemptedSha=${head2} -->`,
         ].join("\n\n"),
       },
@@ -2651,7 +2659,13 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     const freshFailRow = parseSummaryRow(freshFailSec);
     expect(freshFailRow?.failed).toBe(true);
     expect(freshFailRow?.verdict).toBe("🔴 1 blocker · ⚠️ Failed");
-    expect(freshFailRow?.truncatedStreak).toBe(1);
+    // Fresh failure breaks consecutive turn-cap streak (0) and drops partial patches.
+    expect(freshFailRow?.truncatedStreak).toBe(0);
+    expect(freshFailUpsert.body).not.toContain(
+      "<!-- loupe:partial-patches:code ",
+    );
+    expect(freshFailUpsert.body).toContain("standalone blocker before failure");
+    expect(freshFailUpsert.body).toContain("#issuecomment-63");
     const freshFailState = parseSummaryState(freshFailUpsert.body);
     expect(freshFailState.found).toBe(true);
     if (freshFailState.found && freshFailState.valid) {
