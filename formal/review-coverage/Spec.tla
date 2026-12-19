@@ -40,23 +40,26 @@ Shards == {1, 2}
 
 VARIABLES
   phase,            \* "run" | "merge" | "published" | "aborted"
+  priorTruncatedStreak, \* 0 (attempt 1) or 1 (consecutive turn-cap-only retry attempt 2)
   shardOutcome,     \* [Legs -> [Shards -> "pending" | "ok" | "ok_wrapup_inlined" | "ok_wrapup_truncated" | "failed"]]
   coveredShards,    \* subset of Shards covered by >= 1 surviving leg
   refreshShards,    \* subset of Shards eligible for prior-thread reconciliation
   resolvedThreads,  \* subset of Shards whose prior open threads were resolved
   failedLegs,       \* subset of Legs whose shards all failed
   truncatedLegs,    \* subset of Legs with any "ok_wrapup_truncated" shard
-  degraded,         \* BOOLEAN (blocks baseline advance & stale dismissal)
+  degraded,         \* BOOLEAN (blocks stale dismissal & thread resolution; blocks baseline advance except bounded retry cap)
   baselineAdvanced, \* BOOLEAN (sha= marker advanced to current head)
   staleDismissed    \* BOOLEAN (prior REQUEST_CHANGES review dismissed)
 
-vars == <<phase, shardOutcome, coveredShards, refreshShards, resolvedThreads,
-          failedLegs, truncatedLegs, degraded, baselineAdvanced, staleDismissed>>
+vars == <<phase, priorTruncatedStreak, shardOutcome, coveredShards, refreshShards,
+          resolvedThreads, failedLegs, truncatedLegs, degraded, baselineAdvanced,
+          staleDismissed>>
 
 Outcomes == {"pending", "ok", "ok_wrapup_inlined", "ok_wrapup_truncated", "failed"}
 
 TypeOK ==
   /\ phase \in {"run", "merge", "published", "aborted"}
+  /\ priorTruncatedStreak \in {0, 1}
   /\ shardOutcome \in [Legs -> [Shards -> Outcomes]]
   /\ coveredShards \subseteq Shards
   /\ refreshShards \subseteq Shards
@@ -69,6 +72,7 @@ TypeOK ==
 
 Init ==
   /\ phase = "run"
+  /\ priorTruncatedStreak \in {0, 1}
   /\ shardOutcome = [l \in Legs |-> [s \in Shards |-> "pending"]]
   /\ coveredShards = {}
   /\ refreshShards = {}
@@ -89,14 +93,17 @@ SettleShard(l, s, res) ==
   /\ LET nextOutcomes == [shardOutcome EXCEPT ![l][s] = res]
      IN /\ shardOutcome' = nextOutcomes
         /\ phase' = IF AllShardsSettled(nextOutcomes) THEN "merge" ELSE "run"
-  /\ UNCHANGED <<coveredShards, refreshShards, resolvedThreads, failedLegs,
-                 truncatedLegs, degraded, baselineAdvanced, staleDismissed>>
+  /\ UNCHANGED <<priorTruncatedStreak, coveredShards, refreshShards, resolvedThreads,
+                 failedLegs, truncatedLegs, degraded, baselineAdvanced, staleDismissed>>
 
 SurvivingShard(l, s) ==
   shardOutcome[l][s] \in {"ok", "ok_wrapup_inlined", "ok_wrapup_truncated"}
 
 LegSurvived(l) ==
   \E s \in Shards : SurvivingShard(l, s)
+
+AnyShardFailed ==
+  \E l \in Legs, s \in Shards : shardOutcome[l][s] = "failed"
 
 MergeAndPublish ==
   /\ phase = "merge"
@@ -112,11 +119,18 @@ MergeAndPublish ==
            \/ (DegradeOnUncovered /\ uncovered # {})
            \/ (DegradeOnTruncated /\ tLegs # {})
            \/ (DegradeOnInlinedWrapUp /\ iLegs # {})
+         boundedTruncatedAdvance ==
+           /\ DegradeOnTruncated
+           /\ priorTruncatedStreak = 1
+           /\ tLegs # {}
+           /\ fLegs = {}
+           /\ ~AnyShardFailed
+           /\ uncovered = {}
      IN IF survLegs = {}
         THEN /\ phase' = "aborted"
              /\ failedLegs' = fLegs
-             /\ UNCHANGED <<shardOutcome, coveredShards, refreshShards,
-                            resolvedThreads, truncatedLegs, degraded,
+             /\ UNCHANGED <<priorTruncatedStreak, shardOutcome, coveredShards,
+                            refreshShards, resolvedThreads, truncatedLegs, degraded,
                             baselineAdvanced, staleDismissed>>
         ELSE /\ phase' = "published"
              /\ coveredShards' = covered
@@ -125,9 +139,9 @@ MergeAndPublish ==
              /\ failedLegs' = fLegs
              /\ truncatedLegs' = tLegs
              /\ degraded' = isDeg
-             /\ baselineAdvanced' = ~isDeg
+             /\ baselineAdvanced' = (~isDeg \/ boundedTruncatedAdvance)
              /\ staleDismissed' = ~isDeg
-             /\ UNCHANGED shardOutcome
+             /\ UNCHANGED <<priorTruncatedStreak, shardOutcome>>
 
 Next ==
   \/ \E l \in Legs, s \in Shards, res \in {"ok", "ok_wrapup_inlined", "ok_wrapup_truncated", "failed"} :
@@ -140,12 +154,18 @@ Spec == Init /\ [][Next]_vars
 NoGhostResolution ==
   phase = "published" => (resolvedThreads \subseteq coveredShards)
 
-\* Safety 2: If any shard went uncovered by all surviving legs OR any surviving
-\* leg was turn-capped without an inlined diff, neither the incremental
-\* baseline sha= nor stale REQUEST_CHANGES dismissal may advance.
+\* Safety 2: Uncovered shards NEVER advance baseline sha= or dismiss stale
+\* REQUEST_CHANGES. Turn-capped runs NEVER dismiss stale REQUEST_CHANGES, and
+\* never advance baseline sha= on attempt 1 (or when co-occurring with failed
+\* legs or any failed shard); only a consecutive turn-cap-only retry (attempt
+\* 2, modeled in full across pushes in formal/truncated-checkpoint) may advance
+\* sha= while staying degraded.
 NoPrematureBaselineOrDismissal ==
-  (phase = "published" /\ (coveredShards # Shards \/ truncatedLegs # {})) =>
-    (~baselineAdvanced /\ ~staleDismissed)
+  phase = "published" =>
+    /\ (coveredShards # Shards => (~baselineAdvanced /\ ~staleDismissed))
+    /\ (truncatedLegs # {} =>
+          /\ ~staleDismissed
+          /\ ((priorTruncatedStreak = 0 \/ failedLegs # {} \/ AnyShardFailed) => ~baselineAdvanced))
 
 \* Safety 3 (anti-livelock): When all legs survived, every shard was covered,
 \* and no leg hit non-inlined turn-limit truncation (inlined wrap-up is safe

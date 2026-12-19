@@ -6521,10 +6521,14 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     );
     expect(res.scopeCleared).toBeUndefined();
     expect(api.calls).not.toContain("dismissReview:777");
-    const written = String(
-      api.issues.updateComment.mock.calls.at(-1)?.[0]?.body ?? "",
+    // Scoped runs publish a separate marker-less comment and leave the
+    // authoritative summary (and its prior unanchored blockers) untouched.
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
+    expect(api.issues.createComment).toHaveBeenCalledTimes(1);
+    const created = String(
+      api.issues.createComment.mock.calls[0]?.[0]?.body ?? "",
     );
-    expect(parseSummaryRow(written)?.unanchoredBlockers).toBe(1);
+    expect(created).not.toContain("<!-- loupe:summary:");
   });
 
   it("no-delta keeps prior findings: no scope-cleared flag, no sweep of live threads, no dismissal", async () => {
