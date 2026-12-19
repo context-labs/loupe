@@ -605,8 +605,7 @@ export function partitionFilesIntoShards(
     const exceedsInlineRaw =
       splitExcludedForInline &&
       totalExcluded > 0 &&
-      compInlineLimit > 0 &&
-      totalRawChars > compInlineLimit;
+      (compInlineLimit === 0 || totalRawChars > compInlineLimit);
     if (
       memberIndices.length <= 1 ||
       (totalSized <= config.maxFiles &&
@@ -735,11 +734,7 @@ export function partitionFilesIntoShards(
           ...bin.files,
           ...chunk.files,
         ]);
-        if (
-          pairInlineLimit === 0
-            ? bin.sizedCount + chunk.sizedCount > 0
-            : combinedRawChars > pairInlineLimit
-        ) {
+        if (pairInlineLimit === 0 || combinedRawChars > pairInlineLimit) {
           continue;
         }
       }

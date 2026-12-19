@@ -1667,5 +1667,54 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
         }).inlined,
       ).toBe(true);
     }
+
+    // Exhausted remaining inline budget (`compInlineLimit === 0` when artifact deltas
+    // collectively consume the full inlineDiffMaxChars) still splits artifact groups
+    // during component splitting and bin packing when smaller groups fit inline.
+    const exhaustedBudgetFiles: DiffFile[] = [
+      { path: "src/app.ts", patch: makePatch("a".repeat(2_000)) },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        path: `src/snap-${String(i).padStart(2, "0")}.test.tsx.snap`,
+        patch: makePatch("s".repeat(1_000)),
+      })),
+    ];
+    const exhaustedDelta = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ a/src/app.ts",
+      "@@ -1 +1,2 @@",
+      `+${"a".repeat(1_000)}`,
+      "diff --git a/src/snap-00.test.tsx.snap b/src/snap-00.test.tsx.snap",
+      "--- a/src/snap-00.test.tsx.snap",
+      "+++ a/src/snap-00.test.tsx.snap",
+      "@@ -1 +1,2 @@",
+      `+${"d".repeat(6_000)}`,
+      "diff --git a/src/snap-06.test.tsx.snap b/src/snap-06.test.tsx.snap",
+      "--- a/src/snap-06.test.tsx.snap",
+      "+++ a/src/snap-06.test.tsx.snap",
+      "@@ -1 +1,2 @@",
+      `+${"d".repeat(6_000)}`,
+      "",
+    ].join("\n");
+    const exhaustedShards = partitionFilesIntoShards(exhaustedBudgetFiles, {
+      config: resolveShardingConfig({ maxFiles: 12, maxShards: 4 }),
+      deltaDiff: exhaustedDelta,
+      inlineDiffMaxChars: 10_000,
+    });
+    expect(exhaustedShards.length).toBeGreaterThanOrEqual(3);
+    for (const shard of exhaustedShards) {
+      expect(
+        willInlineAgenticDiff({
+          files: exhaustedBudgetFiles,
+          diffPath: "/tmp/pr.diff",
+          focusPaths: shard.paths,
+          deltaDiff: filterDiffSectionsForPaths(
+            exhaustedDelta,
+            new Set(shard.paths),
+          ),
+          inlineDiffMaxChars: 10_000,
+        }).inlined,
+      ).toBe(true);
+    }
   });
 });
