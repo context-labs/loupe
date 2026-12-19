@@ -7561,14 +7561,32 @@ export async function clearScopeClearedStandaloneSummary(
     );
     return footer !== undefined;
   });
-  if (!prior || !footer) {
-    // No-op without a prior standalone summary unless this scoped bot run has
-    // an orphaned prior-head CHANGES_REQUESTED review for `(scope, reviewer)`
-    // (e.g. a first run crashed after submitting the review and before writing
-    // its summary). Creating the clearance summary only in that case avoids
-    // commenting on unrelated PRs while letting dismissal clear the orphan.
-    let hasOrphanedScopedReview = false;
+  const expectedReviewerKey = opts.reviewerName ?? "default";
+  const activeScopedSummaries = comments.filter((comment) => {
     if (
+      !isSameActor(comment.user?.login, self) ||
+      typeof comment.body !== "string" ||
+      comment.body.includes("<!-- loupe:summary:stale -->")
+    ) {
+      return false;
+    }
+    const parsed = parseAnyTrustedScopedSummary(comment.body);
+    return (
+      parsed !== undefined &&
+      parsed.reviewer === expectedReviewerKey &&
+      parsed.scope === normalizedScope
+    );
+  });
+  if (!prior || !footer) {
+    // No-op without a prior standalone summary unless this run has active
+    // same-reviewer scoped summaries to retire or a scoped bot run has an
+    // orphaned prior-head CHANGES_REQUESTED review for `(scope, reviewer)`
+    // (e.g. a first run crashed after submitting the review and before writing
+    // its summary). Creating the clearance summary only in those cases avoids
+    // commenting on unrelated PRs while letting dismissal clear blockers.
+    let hasOrphanedScopedReview = activeScopedSummaries.length > 0;
+    if (
+      !hasOrphanedScopedReview &&
       normalizedScope &&
       isBotLogin(self) &&
       typeof octokit.paginate === "function" &&
@@ -7636,7 +7654,18 @@ export async function clearScopeClearedStandaloneSummary(
       return false;
     }
   }
-  const reviewIds = mergePersistedReviewIds(footer?.state?.reviewIds ?? [], []);
+  const scopedReviewIds: number[] = [];
+  for (const scopedComment of activeScopedSummaries) {
+    if (typeof scopedComment.body !== "string") continue;
+    const parsedScoped = parseAnyTrustedScopedSummary(scopedComment.body);
+    if (parsedScoped?.state?.reviewIds) {
+      scopedReviewIds.push(...parsedScoped.state.reviewIds);
+    }
+  }
+  const reviewIds = mergePersistedReviewIds(
+    footer?.state?.reviewIds ?? [],
+    scopedReviewIds,
+  );
   const title = opts.reviewerName
     ? `Loupe · ${opts.reviewerName}`
     : "Loupe review";
@@ -7696,6 +7725,22 @@ export async function clearScopeClearedStandaloneSummary(
         reviewer: opts.reviewerName ?? "default",
       },
     );
+  }
+  for (const scopedComment of activeScopedSummaries) {
+    if (typeof scopedComment.body !== "string") continue;
+    try {
+      await octokit.issues.updateComment({
+        owner: ref.owner,
+        repo: ref.repo,
+        comment_id: scopedComment.id,
+        body: `${scopedComment.body}\n\n> ℹ️ Superseded by empty-scope clearance.\n<!-- loupe:summary:stale -->`,
+      });
+    } catch (err) {
+      logger.warn("Could not mark superseded scoped summary stale", {
+        commentId: scopedComment.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
   return true;
 }
@@ -12163,6 +12208,7 @@ export async function dismissStaleLoupeRequestChanges(
       if (typeof summary.body !== "string") continue;
       const trustedScoped = parseAnyTrustedScopedSummary(summary.body);
       if (!trustedScoped) continue;
+      foundSummary = true;
       collectRecordedIds(trustedScoped.state);
       const scopedReason = checkScopedSummaryBlocking(
         summary.body,

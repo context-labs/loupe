@@ -10,7 +10,10 @@ import {
 } from "@loupe/harness";
 import { describe, expect, it, vi } from "vitest";
 
-import { dismissStaleLoupeRequestChanges } from "../src/github";
+import {
+  clearScopeClearedStandaloneSummary,
+  dismissStaleLoupeRequestChanges,
+} from "../src/github";
 
 import {
   DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS,
@@ -3420,6 +3423,231 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     );
     expect(allowedDismiss.dismissedReviewIds).toEqual([scopedReviewId]);
     expect(dismissedIds).toEqual([scopedReviewId]);
+
+    // 6. Scoped-only PR (no authoritative summary): `@loupe dismiss` with
+    // `requireSummary: true` recognizes the scoped summary once its last inline
+    // blocker is cleared, and `clearScopeClearedStandaloneSummary` transfers
+    // review IDs and retires active scoped summaries when scope becomes empty.
+    const scopedOnlyComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+    }> = [];
+    const scopedOnlyReviews: Array<{
+      id: number;
+      state: string;
+      user: { login: string };
+      body: string;
+      commit_id: string;
+      submitted_at: string;
+    }> = [];
+    const scopedOnlyDismissed: number[] = [];
+    let scopedOnlyHead = head2;
+    const scopedOnlyOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "shared-user" },
+        })),
+      },
+      pulls: {
+        get: vi.fn(async () => ({
+          data: {
+            title: "Scoped-only PR",
+            body: "",
+            state: "open",
+            base: { sha: "0".repeat(40), ref: "main" },
+            head: { sha: scopedOnlyHead, ref: "feat" },
+            changed_files: 1,
+            user: { login: "author" },
+          },
+        })),
+        listFiles: vi.fn(),
+        listReviews: vi.fn(),
+        listReviewComments: vi.fn(),
+        createReview: vi.fn(
+          async (input: {
+            event?: string;
+            body?: string;
+            commit_id?: string;
+          }) => {
+            const id = 950 + scopedOnlyReviews.length + 1;
+            if (input.event === "REQUEST_CHANGES") {
+              scopedOnlyReviews.push({
+                id,
+                state: "CHANGES_REQUESTED",
+                user: { login: "shared-user" },
+                body: input.body ?? "",
+                commit_id: input.commit_id ?? head1,
+                submitted_at: "2026-12-18T11:05:00Z",
+              });
+            }
+            return { data: { id } };
+          },
+        ),
+        dismissReview: vi.fn(async (input: { review_id: number }) => {
+          scopedOnlyDismissed.push(input.review_id);
+          const r = scopedOnlyReviews.find((rev) => rev.id === input.review_id);
+          if (r) r.state = "DISMISSED";
+          return { data: {} };
+        }),
+      },
+      issues: {
+        listComments: vi.fn(),
+        createComment: vi.fn(async (input: { body: string }) => {
+          const id = 200 + scopedOnlyComments.length + 1;
+          scopedOnlyComments.push({
+            id,
+            body: input.body,
+            user: { login: "shared-user" },
+          });
+          return { data: { id } };
+        }),
+        updateComment: vi.fn(
+          async (input: { comment_id: number; body: string }) => {
+            const found = scopedOnlyComments.find(
+              (c) => c.id === input.comment_id,
+            );
+            if (found) found.body = input.body;
+            return { data: { id: input.comment_id } };
+          },
+        ),
+      },
+      graphql: vi.fn(async () => ({
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      })),
+      paginate: vi.fn(async (fn: unknown) => {
+        if (fn === scopedOnlyOctokit.issues.listComments) {
+          return [...scopedOnlyComments];
+        }
+        if (fn === scopedOnlyOctokit.pulls.listReviews) {
+          return [...scopedOnlyReviews];
+        }
+        if (fn === scopedOnlyOctokit.pulls.listReviewComments) return [];
+        return [];
+      }),
+    };
+    const scopedOnlyApi = scopedOnlyOctokit as unknown as Parameters<
+      typeof postReview
+    >[0];
+    // Post a scoped-only review with an ANCHORED blocker (u=0, b=1, reviewId #951).
+    await postReview(
+      scopedOnlyApi,
+      ref,
+      {
+        summary: "Scoped inline blocker.",
+        highlights: [],
+        findings: [
+          {
+            path: "pkg-a/one.ts",
+            line: 1,
+            severity: "blocker",
+            title: "Inline bug",
+            body: "Null deref",
+          },
+        ],
+        concerns: [],
+      },
+      [
+        {
+          path: "pkg-a/one.ts",
+          line: 1,
+          severity: "blocker",
+          title: "Inline bug",
+          body: "Null deref",
+        },
+      ],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: head1,
+        diagnostics: makeBaseDiagnostics(),
+        preserveScopedCheckpoint: true,
+        preservePriorUnanchored: true,
+        fileCount: 1,
+      },
+    );
+    expect(scopedOnlyReviews).toHaveLength(1);
+    const scopedOnlyReviewId = scopedOnlyReviews[0]!.id;
+    // Once inline threads are resolved, `requireSummary: true` succeeds on the scoped summary.
+    const scopedOnlyDismiss = await dismissStaleLoupeRequestChanges(
+      scopedOnlyApi,
+      ref,
+      logger,
+      {
+        runHeadSha: head2,
+        hasActiveBlockers: false,
+        incomplete: false,
+        degraded: false,
+        requireSummary: true,
+        allowAnchoredInlineBlockers: true,
+      },
+    );
+    expect(scopedOnlyDismiss.dismissedReviewIds).toEqual([scopedOnlyReviewId]);
+    expect(scopedOnlyDismissed).toEqual([scopedOnlyReviewId]);
+
+    // Now test empty-scope clearance retiring a scoped unanchored blocker and transferring its reviewId.
+    await postReview(
+      scopedOnlyApi,
+      ref,
+      {
+        summary: "Scoped unanchored blocker.",
+        highlights: [],
+        findings: [],
+        concerns: [
+          {
+            severity: "blocker",
+            title: "Scoped architecture concern",
+            detail: "Still open until files leave scope.",
+          },
+        ],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: head2,
+        diagnostics: makeBaseDiagnostics(),
+        preserveScopedCheckpoint: true,
+        preservePriorUnanchored: true,
+        fileCount: 1,
+      },
+    );
+    const secondScopedReviewId = scopedOnlyReviews[1]!.id;
+    scopedOnlyHead = head3;
+    const cleared = await clearScopeClearedStandaloneSummary(
+      scopedOnlyApi,
+      ref,
+      { reviewerName: "code", headSha: head3 },
+      logger,
+    );
+    expect(cleared).toBe(true);
+    // Scoped summaries were marked stale and the new scope-cleared summary holds secondScopedReviewId.
+    expect(scopedOnlyComments[1]!.body).toContain(
+      "<!-- loupe:summary:stale -->",
+    );
+    const clearDismiss = await dismissStaleLoupeRequestChanges(
+      scopedOnlyApi,
+      ref,
+      logger,
+      {
+        runHeadSha: head3,
+        hasActiveBlockers: false,
+        incomplete: false,
+        degraded: false,
+        requireSummary: true,
+        allowAnchoredInlineBlockers: true,
+      },
+    );
+    expect(clearDismiss.dismissedReviewIds).toEqual([secondScopedReviewId]);
   });
 
   it("resets truncatedStreak without advancing checkpoint when a surviving ensemble leg had a failed shard", async () => {

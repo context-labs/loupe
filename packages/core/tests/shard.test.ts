@@ -1569,5 +1569,55 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     expect(shouldShardReview(smallSnapshotsPlusSource, cfg).shouldShard).toBe(
       false,
     );
+
+    // Incremental delta where snapshot delta consumes the 20 KB delta budget:
+    // 42 KB cumulative source diff (1 KB source delta) + 12 snapshots (10 KB total,
+    // 20 KB snapshot delta) still splits so the source shard stays inlineable using
+    // its source-filtered delta budget (42 KB + 1 KB <= 60 KB).
+    const sourcePlusTwelveSnaps: DiffFile[] = [
+      { path: "src/core.ts", patch: makePatch("x".repeat(42_000)) },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        path: `src/view-${String(i).padStart(2, "0")}.test.tsx.snap`,
+        patch: makePatch("s".repeat(800)),
+      })),
+    ];
+    const incrementalDelta = [
+      "diff --git a/src/core.ts b/src/core.ts",
+      "--- a/src/core.ts",
+      "+++ b/src/core.ts",
+      "@@ -1 +1,2 @@",
+      `+${"e".repeat(1_000)}`,
+      "diff --git a/src/view-00.test.tsx.snap b/src/view-00.test.tsx.snap",
+      "--- a/src/view-00.test.tsx.snap",
+      "+++ b/src/view-00.test.tsx.snap",
+      "@@ -1 +1,2 @@",
+      `+${"d".repeat(20_000)}`,
+      "",
+    ].join("\n");
+    expect(
+      shouldShardReview(sourcePlusTwelveSnaps, cfg, {
+        deltaDiff: incrementalDelta,
+      }).shouldShard,
+    ).toBe(true);
+    const deltaSplitShards = partitionFilesIntoShards(sourcePlusTwelveSnaps, {
+      config: cfg,
+      deltaDiff: incrementalDelta,
+    });
+    expect(deltaSplitShards).toHaveLength(2);
+    const isolatedSourceShard = deltaSplitShards.find((s) =>
+      s.paths.includes("src/core.ts"),
+    );
+    expect(isolatedSourceShard?.paths).toEqual(["src/core.ts"]);
+    expect(
+      willInlineAgenticDiff({
+        files: sourcePlusTwelveSnaps,
+        diffPath: "/tmp/pr.diff",
+        focusPaths: isolatedSourceShard?.paths,
+        deltaDiff: filterDiffSectionsForPaths(
+          incrementalDelta,
+          new Set(isolatedSourceShard?.paths ?? []),
+        ),
+      }).inlined,
+    ).toBe(true);
   });
 });

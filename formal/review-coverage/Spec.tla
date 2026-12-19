@@ -102,6 +102,9 @@ SurvivingShard(l, s) ==
 LegSurvived(l) ==
   \E s \in Shards : SurvivingShard(l, s)
 
+AnyShardFailed ==
+  \E l \in Legs, s \in Shards : shardOutcome[l][s] = "failed"
+
 MergeAndPublish ==
   /\ phase = "merge"
   /\ LET survLegs == {l \in Legs : LegSurvived(l)}
@@ -121,6 +124,7 @@ MergeAndPublish ==
            /\ priorTruncatedStreak = 1
            /\ tLegs # {}
            /\ fLegs = {}
+           /\ ~AnyShardFailed
            /\ uncovered = {}
      IN IF survLegs = {}
         THEN /\ phase' = "aborted"
@@ -153,15 +157,15 @@ NoGhostResolution ==
 \* Safety 2: Uncovered shards NEVER advance baseline sha= or dismiss stale
 \* REQUEST_CHANGES. Turn-capped runs NEVER dismiss stale REQUEST_CHANGES, and
 \* never advance baseline sha= on attempt 1 (or when co-occurring with failed
-\* legs); only a consecutive turn-cap-only retry (attempt 2, modeled in full
-\* across pushes in formal/truncated-checkpoint) may advance sha= while staying
-\* degraded.
+\* legs or any failed shard); only a consecutive turn-cap-only retry (attempt
+\* 2, modeled in full across pushes in formal/truncated-checkpoint) may advance
+\* sha= while staying degraded.
 NoPrematureBaselineOrDismissal ==
   phase = "published" =>
     /\ (coveredShards # Shards => (~baselineAdvanced /\ ~staleDismissed))
     /\ (truncatedLegs # {} =>
           /\ ~staleDismissed
-          /\ ((priorTruncatedStreak = 0 \/ failedLegs # {}) => ~baselineAdvanced))
+          /\ ((priorTruncatedStreak = 0 \/ failedLegs # {} \/ AnyShardFailed) => ~baselineAdvanced))
 
 \* Safety 3 (anti-livelock): When all legs survived, every shard was covered,
 \* and no leg hit non-inlined turn-limit truncation (inlined wrap-up is safe

@@ -126,6 +126,24 @@ function computeEffectiveInlineLimit(opts?: {
   return Math.max(0, inlineLimit - boundedDeltaLen);
 }
 
+function computeSourceInlineLimit(
+  opts:
+    | {
+        readonly deltaDiff?: string;
+        readonly inlineDiffMaxChars?: number;
+      }
+    | undefined,
+  sizedPathSet: ReadonlySet<string>,
+): number {
+  const filteredDelta = opts?.deltaDiff
+    ? filterDiffSectionsForPaths(opts.deltaDiff, sizedPathSet)
+    : undefined;
+  return computeEffectiveInlineLimit({
+    deltaDiff: filteredDelta,
+    inlineDiffMaxChars: opts?.inlineDiffMaxChars,
+  });
+}
+
 /**
  * Measure a single `diff --git` section using `renderDiff`-comparable hunk
  * length (`### <path>\n` + hunk lines), excluding git metadata headers
@@ -245,14 +263,18 @@ export function shouldShardReview(
     ? Math.min(deltaChars, fullDiffChars)
     : fullDiffChars;
   const measuredSource = hasDelta ? "delta" : "full";
-  const effectiveInlineLimit = computeEffectiveInlineLimit(opts);
+  const inlineLimit = opts?.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
+  const combinedInlineLimit = computeEffectiveInlineLimit(opts);
+  const sourceInlineLimit = computeSourceInlineLimit(opts, sizedPathSet);
   const inlineOverflowFromExcluded =
     focusFiles.length > config.maxFiles &&
     sizedFiles.length > 0 &&
     excludedCount > 0 &&
-    effectiveInlineLimit > 0 &&
-    fullDiffChars <= effectiveInlineLimit &&
-    renderDiff(focusFiles).length > effectiveInlineLimit;
+    inlineLimit > 0 &&
+    sourceInlineLimit > 0 &&
+    fullDiffChars <= sourceInlineLimit &&
+    (combinedInlineLimit === 0 ||
+      renderDiff(focusFiles).length > combinedInlineLimit);
   const shouldShard =
     sizedFiles.length > config.maxFiles ||
     excludedCount > maxExcludedPerShard ||
@@ -428,14 +450,20 @@ export function partitionFilesIntoShards(
       totalMeasuredChars += measured;
     }
   });
+  const sizedPathSet = new Set(
+    sortedFiles.filter((_, i) => isSizedByIndex[i]).map((f) => f.path),
+  );
+  const inlineLimit = opts.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
   const effectiveInlineLimit = computeEffectiveInlineLimit(opts);
+  const sourceInlineLimit = computeSourceInlineLimit(opts, sizedPathSet);
   const splitExcludedForInline =
     sortedFiles.length > config.maxFiles &&
     totalSizedCount > 0 &&
     totalExcludedCount > 0 &&
-    effectiveInlineLimit > 0 &&
-    totalSizedRawChars <= effectiveInlineLimit &&
-    totalAllRawChars > effectiveInlineLimit;
+    inlineLimit > 0 &&
+    sourceInlineLimit > 0 &&
+    totalSizedRawChars <= sourceInlineLimit &&
+    (effectiveInlineLimit === 0 || totalAllRawChars > effectiveInlineLimit);
 
   if (
     !config.enabled ||
@@ -558,6 +586,7 @@ export function partitionFilesIntoShards(
     const exceedsInlineRaw =
       splitExcludedForInline &&
       totalExcluded > 0 &&
+      effectiveInlineLimit > 0 &&
       totalRawChars > effectiveInlineLimit;
     if (
       memberIndices.length <= 1 ||
@@ -680,7 +709,9 @@ export function partitionFilesIntoShards(
       if (
         splitExcludedForInline &&
         bin.excludedCount + chunk.excludedCount > 0 &&
-        combinedRawChars > effectiveInlineLimit
+        (effectiveInlineLimit === 0
+          ? bin.sizedCount + chunk.sizedCount > 0
+          : combinedRawChars > effectiveInlineLimit)
       ) {
         continue;
       }
@@ -764,7 +795,8 @@ export function partitionFilesIntoShards(
         splitExcludedForInline &&
         resultingSized > 0 &&
         resultingExcluded > 0 &&
-        resultingRawDiffChars > effectiveInlineLimit;
+        (effectiveInlineLimit === 0 ||
+          resultingRawDiffChars > effectiveInlineLimit);
       const fitsBudget =
         resultingSized <= config.maxFiles &&
         resultingExcluded <= maxExcludedPerShard &&
