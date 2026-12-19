@@ -294,6 +294,9 @@ describe("verify fanout optimizations", () => {
     expect(produced.uncertain.map((f) => f.title)).toEqual([
       "Minority warning beyond cap",
     ]);
+    expect(produced.preVerifyCappedFindings?.map((f) => f.title)).toEqual([
+      "Minority warning beyond cap",
+    ]);
   });
 
   it("skips agentic verification on nit findings and nit concerns", async () => {
@@ -461,7 +464,9 @@ describe("verify fanout optimizations", () => {
     expect(verifyCalls[0]?.userPrompt).toContain(
       "earlier finding on the same file shown in this list",
     );
-    expect(verifyCalls[0]?.systemPrompt).not.toContain('"duplicateOf"');
+    expect(verifyCalls[0]?.systemPrompt).not.toContain(
+      '"duplicateOf": <optional',
+    );
     expect(produced.diagnostics.verify).toBe("passed");
     expect(produced.diagnostics.minorityDeduped).toBe(1);
     expect(produced.inline).toHaveLength(2);

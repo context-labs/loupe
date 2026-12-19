@@ -6015,6 +6015,7 @@ async function produceReviewCore(input: {
 
     const commentCap = req.maxComments ?? DEFAULT_MAX_COMMENTS;
     const preVerifyCappedWarnings: Finding[] = [];
+    const preVerifyReconciliationFindings: Finding[] = [];
     if (req.verify !== false) {
       // Apply the comment cap before verification on verifiable severities so
       // warnings ranked below maxComments never burn verifier calls or leak
@@ -6036,6 +6037,7 @@ async function produceReviewCore(input: {
           warningBudget -= 1;
         } else {
           preVerifyCappedWarnings.push(f);
+          preVerifyReconciliationFindings.push(f);
         }
       }
       if (preVerifyCappedWarnings.length > 0) {
@@ -6336,7 +6338,10 @@ async function produceReviewCore(input: {
         );
         uncertain.forEach((f, idx) => {
           if (f.severity !== "warning") return;
-          if (remainingMinorityWarningSlots <= 0) return;
+          if (remainingMinorityWarningSlots <= 0) {
+            preVerifyReconciliationFindings.push(f);
+            return;
+          }
           const target = pickNonAuthorVerifier(findingAuthorVoters(f), false);
           if (!target) {
             skippedUnverifiableMinority += 1;
@@ -7491,8 +7496,8 @@ async function produceReviewCore(input: {
       ...(preVerifyDismissedFindings.length > 0
         ? { dismissedFindings: preVerifyDismissedFindings }
         : {}),
-      ...(preVerifyCappedWarnings.length > 0
-        ? { preVerifyCappedFindings: preVerifyCappedWarnings }
+      ...(preVerifyReconciliationFindings.length > 0
+        ? { preVerifyCappedFindings: preVerifyReconciliationFindings }
         : {}),
       ...(nextPatchState ? { patchState: nextPatchState } : {}),
       ...(nextPartialPatchState

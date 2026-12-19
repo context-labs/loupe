@@ -1722,7 +1722,8 @@ describe("shared-prefix prompt layout", () => {
     const sysA = buildVerifySystemPrompt({ agentic: true });
     const sysB = buildVerifySystemPrompt({ agentic: true });
     expect(sysA).toBe(sysB);
-    expect(sysA).not.toContain('"duplicateOf"');
+    expect(sysA).toContain('unless the user prompt requests "duplicateOf"');
+    expect(sysA).not.toContain('"duplicateOf": <optional');
 
     const userWithDup = buildVerifyUserPrompt(
       [
