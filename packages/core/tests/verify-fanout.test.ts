@@ -821,4 +821,82 @@ describe("verify fanout optimizations", () => {
     expect(result.diagnostics.cappedDropped).toBe(1);
     expect(resolveMutations).toHaveLength(0);
   });
+
+  it("includes same-batch duplicateOf guidance when two minority findings share a file disjoint from majority findings", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: HarnessContext[] = [];
+    const harness: Harness = {
+      name: "whip",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push(ctx);
+          // #0 = majority warning on svc/a.ts
+          // #1 = minority warning on svc/b.ts (gpt-5.4)
+          // #2 = minority blocker on svc/b.ts (claude) duplicating #1
+          return JSON.stringify({
+            verdicts: [
+              { index: 0, real: true },
+              { index: 1, real: true },
+              { index: 2, real: true, duplicateOf: 1 },
+            ],
+          });
+        }
+        const sharedA = {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "warning",
+          title: "Trim nullable string",
+          body: "x.trim() throws when x is undefined.",
+        };
+        if (ctx.model === "openai/gpt-5.4") {
+          return reviewJson([
+            sharedA,
+            {
+              path: "svc/b.ts",
+              line: 2,
+              severity: "warning",
+              title: "Unchecked first element",
+              body: "items[0] returns undefined when array is empty.",
+            },
+          ]);
+        }
+        if (ctx.model === "anthropic/claude-opus-4-6") {
+          return reviewJson([
+            sharedA,
+            {
+              path: "svc/b.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Crash on empty collection indexing",
+              body: "Direct slot access fails downstream when collection has zero entries.",
+            },
+          ]);
+        }
+        return reviewJson([sharedA]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-2.5-pro",
+        ],
+        verifyModel: "google/gemini-2.5-pro",
+      }),
+    );
+
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.userPrompt).toContain(
+      "earlier finding on the same file shown in this list",
+    );
+    expect(produced.inline).toHaveLength(2);
+    expect(produced.inline[1]?.severity).toBe("blocker");
+    expect(produced.diagnostics.minorityDeduped).toBe(1);
+  });
 });

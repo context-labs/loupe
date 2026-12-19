@@ -5117,6 +5117,16 @@ async function produceReviewCore(input: {
           fallbackCoveredPaths = shown;
           fallbackPatchCoveredPaths = shown;
         }
+        if (
+          failedFallbackBatchCount === 0 &&
+          fallbackCoveredPaths !== undefined &&
+          fallbackFiles.some((f) => !fallbackCoveredPaths?.has(f.path))
+        ) {
+          // Incomplete fallback coverage (truncated or missing patch) marks
+          // this fallback shard failed so sibling ensemble coverage cannot
+          // mask it into advancing the checkpoint.
+          failedFallbackBatchCount = 1;
+        }
         ranAgentic = false;
         ranFallback = true;
       }
@@ -8142,16 +8152,6 @@ async function verifyInline(
   );
   const confirmedPaths = new Set(opts.confirmedFindings?.map((f) => f.path));
   const sameBatchBaseCount = opts.sameBatchDuplicateBaseCount;
-  const sameBatchBasePaths =
-    sameBatchBaseCount !== undefined
-      ? new Set(findings.slice(0, sameBatchBaseCount).map((f) => f.path))
-      : undefined;
-  const hasSameBatchDuplicatePaths =
-    sameBatchBaseCount !== undefined &&
-    sameBatchBasePaths !== undefined &&
-    findings
-      .slice(sameBatchBaseCount)
-      .some((f) => sameBatchBasePaths.has(f.path));
   const shards = buildVerifyShards(findings, concerns);
   const sharded = shards.length > 1;
   const systemPrompt = buildVerifySystemPrompt({
@@ -8206,6 +8206,20 @@ async function verifyInline(
     const shardHasMinority =
       minorityStartIdx !== undefined &&
       shard.findingIndices.some((idx) => idx >= minorityStartIdx);
+    const shardHasSameBatchDuplicates = (() => {
+      if (sameBatchBaseCount === undefined) return false;
+      const seenPaths = new Set<string>();
+      for (let i = 0; i < shard.findings.length; i++) {
+        const f = shard.findings[i];
+        const gIdx = shard.findingIndices[i];
+        if (!f || gIdx === undefined) continue;
+        if (gIdx >= sameBatchBaseCount && seenPaths.has(f.path)) {
+          return true;
+        }
+        seenPaths.add(f.path);
+      }
+      return false;
+    })();
     const shardVerifyReasoning = resolveEffectiveVerifyReasoning({
       explicitVerifyReasoning: req.verifyReasoning,
       fallbackReasoning: fallbackVerifyReasoning,
@@ -8274,7 +8288,7 @@ async function verifyInline(
                 changedExports: opts.changedExports,
                 concerns: shard.concerns,
                 confirmedFindings: opts.confirmedFindings,
-                sameBatchDuplicateReferences: hasSameBatchDuplicatePaths,
+                sameBatchDuplicateReferences: shardHasSameBatchDuplicates,
                 findingIndices: shard.findingIndices,
                 concernIndices: concernGlobalIds,
               }),

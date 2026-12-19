@@ -4378,5 +4378,73 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
     } finally {
       rmSync(repo2.dir, { recursive: true, force: true });
     }
+
+    // Case 3: single-file oversized patch truncated during headless fallback on
+    // leg 1 while sibling leg 2 covers it agentically -> failedShards > 0
+    // prevents checkpoint advancement despite uncoveredFiles === 0.
+    const repo3 = initMultiCommitRepo();
+    try {
+      const oversizedPatch = `@@ -1,1 +1,2 @@\n const huge = 0;\n+const payload = "${"z".repeat(200_000)}";`;
+      const oversizedFiles = [
+        { filename: "src/huge.ts", patch: oversizedPatch },
+      ];
+      const octokit3 = makeOctokit({
+        baseSha: priorSha,
+        headSha,
+        files: oversizedFiles,
+        issueComments: [
+          {
+            id: 1,
+            user: { login: "bot" },
+            body: [
+              encodeSummaryRow({
+                verdict: "⚠️ degraded",
+                scope: "1 file",
+                sha: headSha,
+                degraded: true,
+                truncatedStreak: 1,
+              }),
+              `<!-- loupe:summary:code sha=${priorSha} degraded=1 attemptedSha=${headSha} -->`,
+            ].join("\n\n"),
+          },
+        ],
+        compareMap: new Map([[`${priorSha}..${headSha}`, oversizedFiles]]),
+      });
+      const truncatedFallbackEnsemble: Harness = {
+        name: "fake-truncated-fallback-ensemble",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.model === "model-a" && ctx.agentic) {
+            throw new Error("agentic failed on model-a");
+          }
+          return JSON.stringify({ summary: "ok", findings: [], concerns: [] });
+        },
+      };
+      const pTruncatedFallback = await produceReview({
+        octokit: octokit3,
+        ref: { owner: "o", repo: "r", pull_number: 66 },
+        harness: truncatedFallbackEnsemble,
+        workdir: repo3.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        ensembleModels: ["model-a", "model-b"],
+        agentic: true,
+        verify: false,
+        hotspots: false,
+        sharding: false,
+        logger,
+      });
+      expect(pTruncatedFallback.diagnostics.fallbackLegs).toEqual(["model-a"]);
+      expect(pTruncatedFallback.diagnostics.uncoveredFiles).toBeUndefined();
+      expect(pTruncatedFallback.diagnostics.failedShards).toBe(1);
+      expect(isBoundedRecoverableDegraded(pTruncatedFallback.diagnostics)).toBe(
+        false,
+      );
+      expect(pTruncatedFallback.advanceDegradedCheckpoint).toBeUndefined();
+    } finally {
+      rmSync(repo3.dir, { recursive: true, force: true });
+    }
   });
 });
