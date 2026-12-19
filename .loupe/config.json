@@ -2,14 +2,14 @@
   "harness": "pi",
   "model": "litellm:claude-sonnet-5-5",
   "verifyHarness": "pi",
-  "verifyModel": "litellm:gemini-4-neon",
-  "verifyReasoning": "high",
+  "verifyModel": "litellm:gemini-4-hydrogen",
+  "verifyReasoning": "medium",
   "timezone": "PST",
   "maxTurns": 15,
   "streamingPublication": true,
   "promptLayout": "shared-prefix",
   "incremental": {
-    "patchIdSkip": "shadow"
+    "patchIdSkip": "on"
   },
   "whip": {
     "provider": {
@@ -37,10 +37,10 @@
       "gemini-4-hydrogen"
     ],
     "fallbackModels": [
-      "litellm:gemini-4-neon",
-      "litellm:claude-sonnet-5-5",
       "litellm:gpt-6.2-sol",
-      "litellm:gemini-4-hydrogen"
+      "litellm:claude-sonnet-5-5",
+      "litellm:gemini-4-hydrogen",
+      "litellm:gemini-4-neon"
     ],
     "modelOverrides": {
       "gpt-6.2-sol": {
@@ -77,7 +77,7 @@
       ],
       "reasoning": "medium",
       "verifyHarness": "pi",
-      "verifyModel": "litellm:gemini-4-neon",
+      "verifyModel": "litellm:gemini-4-hydrogen",
       "ensemble": [
         {
           "model": "litellm:gpt-6.2-sol",
