@@ -18,6 +18,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { DiffFile } from "../src/diff";
 import {
+  DEFAULT_INLINE_DIFF_MAX_CHARS,
+  willInlineAgenticDiff,
+} from "../src/prompt";
+import {
   changedFilesBetweenDetailed,
   createConcurrencyLimiter,
   createReviewRunCache,
@@ -1509,5 +1513,61 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("retains sharding when >maxFiles same-directory snapshots would push rendered focus diff over the inline budget while source diff fits inline", () => {
+    const cfg = resolveShardingConfig();
+    const snapshotsPlusSource: DiffFile[] = [
+      ...Array.from({ length: 13 }, (_, i) => ({
+        path: `src/comp-${String(i).padStart(2, "0")}.test.tsx.snap`,
+        patch: makePatch("s".repeat(4_500)),
+      })),
+      { path: "src/app.ts", patch: makePatch("a".repeat(4_000)) },
+      { path: "src/util.ts", patch: makePatch("b".repeat(4_000)) },
+    ];
+
+    // Total rendered diff (~67 KB) exceeds DEFAULT_INLINE_DIFF_MAX_CHARS (60 KB),
+    // while the 2 source files (~8 KB) fit inline, so the maxFiles exemption retains
+    // the split and isolates the source shard so both shards stay inlineable.
+    const decision = shouldShardReview(snapshotsPlusSource, cfg);
+    expect(decision.shouldShard).toBe(true);
+
+    const shards = partitionFilesIntoShards(snapshotsPlusSource, {
+      config: cfg,
+    });
+    expect(shards).toHaveLength(2);
+    const sourceShard = shards.find((s) => s.paths.includes("src/app.ts"));
+    const snapShard = shards.find((s) =>
+      s.paths.includes("src/comp-00.test.tsx.snap"),
+    );
+    expect(sourceShard?.paths).toEqual(["src/app.ts", "src/util.ts"]);
+    expect(sourceShard?.diffChars).toBeLessThanOrEqual(
+      DEFAULT_INLINE_DIFF_MAX_CHARS,
+    );
+    expect(snapShard?.files).toHaveLength(13);
+    expect(snapShard?.diffChars).toBeLessThanOrEqual(
+      DEFAULT_INLINE_DIFF_MAX_CHARS,
+    );
+    expect(
+      willInlineAgenticDiff({
+        files: snapshotsPlusSource,
+        diffPath: "/tmp/pr.diff",
+        focusPaths: sourceShard?.paths,
+      }).inlined,
+    ).toBe(true);
+
+    // Contrast: 13 small snapshots + 2 source files fitting well under the 60 KB
+    // inline budget still stay unsharded under the maxFiles artifact exemption.
+    const smallSnapshotsPlusSource: DiffFile[] = [
+      ...Array.from({ length: 13 }, (_, i) => ({
+        path: `src/comp-${String(i).padStart(2, "0")}.test.tsx.snap`,
+        patch: makePatch(`snapshot ${i}`),
+      })),
+      { path: "src/app.ts", patch: makePatch("export const a = 1;") },
+      { path: "src/util.ts", patch: makePatch("export const b = 2;") },
+    ];
+    expect(shouldShardReview(smallSnapshotsPlusSource, cfg).shouldShard).toBe(
+      false,
+    );
   });
 });

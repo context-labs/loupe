@@ -4206,6 +4206,9 @@ async function produceReviewCore(input: {
       agentic && hasCheckout && diffPath
         ? shouldShardReview(activeFiles, resolvedSharding, {
             deltaDiff: activeDeltaDiff,
+            ...(req.inlineDiffMaxChars !== undefined
+              ? { inlineDiffMaxChars: req.inlineDiffMaxChars }
+              : {}),
           })
         : {
             shouldShard: false,
@@ -4218,6 +4221,9 @@ async function produceReviewCore(input: {
           changedExports: repoChangedExports,
           callSites: repoCallSites,
           deltaDiff: activeDeltaDiff,
+          ...(req.inlineDiffMaxChars !== undefined
+            ? { inlineDiffMaxChars: req.inlineDiffMaxChars }
+            : {}),
         })
       : [];
     const isSharded = reviewShards.length > 1;
@@ -5208,6 +5214,7 @@ async function produceReviewCore(input: {
       resolvedModel: string | undefined;
       ranFallback: boolean;
       truncated: boolean;
+      failedShardCount: number;
       coveredPaths: ReadonlySet<string>;
       patchCoveredPaths: ReadonlySet<string>;
     }> => {
@@ -5228,6 +5235,7 @@ async function produceReviewCore(input: {
           resolvedModel: res.resolvedModel,
           ranFallback: res.ranFallback,
           truncated,
+          failedShardCount: 0,
           coveredPaths: usedHeadless
             ? (res.fallbackCoveredPaths ?? shownPaths)
             : shownPaths,
@@ -5373,6 +5381,7 @@ async function produceReviewCore(input: {
         resolvedModel,
         ranFallback: surviving.some((s) => s.res.ranFallback),
         truncated: surviving.some((s) => s.res.wrapUpHit && !s.res.diffInlined),
+        failedShardCount: failedShards.length,
         coveredPaths,
         patchCoveredPaths,
       };
@@ -5436,6 +5445,7 @@ async function produceReviewCore(input: {
     let failedLegs: string[] = [];
     let fallbackLegs: string[] = [];
     let truncatedLegs: string[] = [];
+    let failedShardCount = 0;
     const coveredByAnyLeg = new Set<string>();
     const patchCoveredByAnyLeg = new Set<string>();
     const patchCoveredByAllLegs = new Set<string>();
@@ -5580,6 +5590,7 @@ async function produceReviewCore(input: {
         dropped: Note[];
         ranFallback: boolean;
         truncated: boolean;
+        failedShardCount: number;
         coveredPaths: ReadonlySet<string>;
         patchCoveredPaths: ReadonlySet<string>;
       }[] = [];
@@ -5605,6 +5616,7 @@ async function produceReviewCore(input: {
             dropped: result.value.dropped,
             ranFallback: result.value.ranFallback,
             truncated: result.value.truncated,
+            failedShardCount: result.value.failedShardCount,
             coveredPaths: result.value.coveredPaths,
             patchCoveredPaths: result.value.patchCoveredPaths,
           });
@@ -5670,6 +5682,7 @@ async function produceReviewCore(input: {
         .map(
           (r) => ensemblePanelVoterIds?.[r.legIndex] ?? r.leg.effectiveModel,
         );
+      failedShardCount = runs.reduce((sum, r) => sum + r.failedShardCount, 0);
       // Only files cleanly covered by EVERY configured panel voter may enter
       // `partialPatchState`, so partial-patch skip on retry never bypasses
       // ensemble quorum for a file where one voter truncated.
@@ -5721,6 +5734,7 @@ async function produceReviewCore(input: {
       if (one.truncated) {
         truncatedLegs = [singleResolvedModel ?? req.harness.name];
       }
+      failedShardCount = one.failedShardCount;
       counts.mode = one.ranFallback
         ? "fallback"
         : agentic
@@ -7212,6 +7226,7 @@ async function produceReviewCore(input: {
       ...(truncatedIncompletePaths.length > 0
         ? { truncatedFiles: truncatedIncompletePaths.length }
         : {}),
+      ...(failedShardCount > 0 ? { failedShards: failedShardCount } : {}),
       durationMs,
       harness: req.harness.name,
       ...(resolvedSingleModel ? { model: resolvedSingleModel } : {}),

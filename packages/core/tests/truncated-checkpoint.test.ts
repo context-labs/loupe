@@ -3,8 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { Harness, HarnessContext } from "@loupe/harness";
+import {
+  HarnessError,
+  type Harness,
+  type HarnessContext,
+} from "@loupe/harness";
 import { describe, expect, it, vi } from "vitest";
+
+import { dismissStaleLoupeRequestChanges } from "../src/github";
 
 import {
   DEFAULT_MAX_TRUNCATED_CHECKPOINT_ATTEMPTS,
@@ -1708,6 +1714,9 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       );
       expect(issueComments[0]?.body).toBe(summaryBeforeOutage);
       expect(issueComments.length).toBe(commentCountBeforeOutage + 1);
+      expect(issueComments.at(-1)?.body).toContain(
+        `<!-- loupe:scoped-summary:code sha=${repo.head3} -->`,
+      );
       expect(issueComments.at(-1)?.body).not.toContain("<!-- loupe:summary:");
       expect(issueComments.at(-1)?.body).not.toContain("<!-- loupe:patches:");
       expect(issueComments.at(-1)?.body).not.toContain(
@@ -3083,6 +3092,454 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       if (!cp2.unknown) {
         expect(cp2.sha).toBe(repo.head1);
         expect(cp2.truncatedStreak).toBeUndefined();
+      }
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists scoped review IDs and unanchored blockers for dismissal across deltas until a full review clears them", async () => {
+    const head1 = "a".repeat(40);
+    const head2 = "b".repeat(40);
+    const head3 = "c".repeat(40);
+    const logger = makeLogger();
+    const issueComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [];
+    const reviews: Array<{
+      id: number;
+      state: string;
+      user: { login: string };
+      body: string;
+      commit_id: string;
+      submitted_at: string;
+    }> = [];
+    const dismissedIds: number[] = [];
+
+    // Use a non-bot PAT login ("shared-user") to prove scoped reviewIds are
+    // preserved for non-bot PAT provenance during stale-review dismissal.
+    const makeDismissalOctokit = (headSha: string) => {
+      const octokit = {
+        users: {
+          getAuthenticated: vi.fn(async () => ({
+            data: { login: "shared-user" },
+          })),
+        },
+        pulls: {
+          get: vi.fn(async () => ({
+            data: {
+              title: "Scoped blocker lifecycle PR",
+              body: "",
+              state: "open",
+              base: { sha: "0".repeat(40), ref: "main" },
+              head: { sha: headSha, ref: "feat" },
+              changed_files: 2,
+              user: { login: "author" },
+            },
+          })),
+          listFiles: vi.fn(),
+          listReviews: vi.fn(),
+          listReviewComments: vi.fn(),
+          createReview: vi.fn(
+            async (input: {
+              event?: string;
+              body?: string;
+              commit_id?: string;
+            }) => {
+              const id = 900 + reviews.length + 1;
+              if (input.event === "REQUEST_CHANGES") {
+                reviews.push({
+                  id,
+                  state: "CHANGES_REQUESTED",
+                  user: { login: "shared-user" },
+                  body: input.body ?? "",
+                  commit_id: input.commit_id ?? headSha,
+                  submitted_at: "2026-12-18T11:05:00Z",
+                });
+              }
+              return { data: { id } };
+            },
+          ),
+          dismissReview: vi.fn(async (input: { review_id: number }) => {
+            dismissedIds.push(input.review_id);
+            const r = reviews.find((rev) => rev.id === input.review_id);
+            if (r) r.state = "DISMISSED";
+            return { data: {} };
+          }),
+        },
+        issues: {
+          listComments: vi.fn(),
+          createComment: vi.fn(async (input: { body: string }) => {
+            const id = 100 + issueComments.length + 1;
+            issueComments.push({
+              id,
+              body: input.body,
+              user: { login: "shared-user" },
+              updated_at: `2026-12-18T11:${String(10 + issueComments.length).padStart(2, "0")}:00Z`,
+            });
+            return { data: { id } };
+          }),
+          updateComment: vi.fn(
+            async (input: { comment_id: number; body: string }) => {
+              const found = issueComments.find(
+                (c) => c.id === input.comment_id,
+              );
+              if (found) found.body = input.body;
+              return { data: { id: input.comment_id } };
+            },
+          ),
+        },
+        graphql: vi.fn(async () => ({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+            },
+          },
+        })),
+        paginate: vi.fn(async (fn: unknown) => {
+          if (fn === octokit.issues.listComments) return [...issueComments];
+          if (fn === octokit.pulls.listReviews) return [...reviews];
+          if (fn === octokit.pulls.listReviewComments) return [];
+          return [];
+        }),
+      };
+      return octokit as unknown as Parameters<typeof postReview>[0];
+    };
+
+    const ref = { owner: "o", repo: "r", pull_number: 55 };
+    const octokit1 = makeDismissalOctokit(head1);
+
+    // 1. Initial unfiltered clean review establishes authoritative baseline head1.
+    await postReview(
+      octokit1,
+      ref,
+      { summary: "Clean initial.", highlights: [], findings: [], concerns: [] },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: head1,
+        diagnostics: makeBaseDiagnostics(),
+        fileCount: 2,
+      },
+    );
+    expect(issueComments).toHaveLength(1);
+    const authoritativeCommentId = issueComments[0]!.id;
+
+    // 2. Scoped `--dir --full` run on head1 raises an unanchored blocker + REQUEST_CHANGES #901.
+    await postReview(
+      octokit1,
+      ref,
+      {
+        summary: "Scoped blocker found.",
+        highlights: [],
+        findings: [],
+        concerns: [
+          {
+            severity: "blocker",
+            title: "Scoped unanchored blocker",
+            detail: "Missing auth check in scoped dir.",
+          },
+        ],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: head1,
+        diagnostics: makeBaseDiagnostics(),
+        preserveScopedCheckpoint: true,
+        preservePriorUnanchored: true,
+        fileCount: 1,
+      },
+    );
+    expect(issueComments).toHaveLength(2);
+    expect(reviews).toHaveLength(1);
+    const scopedReviewId = reviews[0]!.id;
+    const scopedCommentBody = issueComments[1]!.body;
+    expect(scopedCommentBody).toContain(
+      `<!-- loupe:scoped-summary:code sha=${head1} -->`,
+    );
+    expect(scopedCommentBody).not.toContain("<!-- loupe:summary:");
+    const parsedScopedState = parseSummaryState(scopedCommentBody);
+    expect(parsedScopedState.found && parsedScopedState.valid).toBe(true);
+    if (parsedScopedState.found && parsedScopedState.valid) {
+      expect(parsedScopedState.state.reviewIds).toContain(scopedReviewId);
+    }
+    // Reviewer-wide checkpoint still points strictly at the authoritative summary.
+    expect(await getLastReviewedCheckpoint(octokit1, ref, "code")).toEqual({
+      unknown: false,
+      sha: head1,
+    });
+
+    // 3. A clean standalone DELTA touching another directory carries the scoped
+    // unanchored blocker and refuses to dismiss REQUEST_CHANGES #901.
+    const octokit2 = makeDismissalOctokit(head2);
+    await postReview(
+      octokit2,
+      ref,
+      {
+        summary: "Clean delta on other dir.",
+        highlights: [],
+        findings: [],
+        concerns: [],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: head2,
+        priorSha: head1,
+        diagnostics: makeBaseDiagnostics({ incremental: "delta" }),
+        fileCount: 1,
+      },
+    );
+    expect(issueComments[0]!.id).toBe(authoritativeCommentId);
+    expect(parseSummaryRow(issueComments[0]!.body)?.unanchoredBlockers).toBe(1);
+    expect(issueComments[1]!.body).not.toContain(
+      "<!-- loupe:summary:stale -->",
+    );
+
+    const blockedStandaloneDismiss = await dismissStaleLoupeRequestChanges(
+      octokit2,
+      ref,
+      logger,
+      {
+        runHeadSha: head2,
+        hasActiveBlockers: false,
+        incomplete: false,
+        degraded: false,
+        allowAnchoredInlineBlockers: true,
+      },
+    );
+    expect(blockedStandaloneDismiss.dismissedReviewIds).toEqual([]);
+    expect(blockedStandaloneDismiss.skippedReason).toBe(
+      "preserved-unanchored-blockers",
+    );
+
+    // 4. Combined summary delta also carries the scoped unanchored blocker AND
+    // reviewIds so `dismissStaleLoupeRequestChanges` with `combinedSummaryBody`
+    // refuses to dismiss #901.
+    const combinedDelta = await upsertCombinedSummary(
+      octokit2,
+      ref,
+      [
+        "## 🔍 Loupe review · ✅ No issues",
+        "<!-- loupe:section:code:start -->",
+        "### code · ✅ No issues",
+        encodeSummaryRow({
+          verdict: "✅ No issues",
+          scope: "1 file",
+          sha: head2,
+          priorSha: head1,
+          blockers: 0,
+          unanchoredBlockers: 0,
+          clean: true,
+        }),
+        "<!-- loupe:delta -->",
+        `<!-- loupe:summary:code sha=${head2} -->`,
+        "<!-- loupe:section:code:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    const parsedDeltaState = parseSummaryState(combinedDelta.body);
+    expect(parsedDeltaState.found && parsedDeltaState.valid).toBe(true);
+    if (parsedDeltaState.found && parsedDeltaState.valid) {
+      expect(parsedDeltaState.state.reviewers.code?.u).toBe(1);
+      expect(parsedDeltaState.state.reviewIds).toContain(scopedReviewId);
+    }
+    const blockedCombinedDismiss = await dismissStaleLoupeRequestChanges(
+      octokit2,
+      ref,
+      logger,
+      {
+        runHeadSha: head2,
+        hasActiveBlockers: false,
+        incomplete: false,
+        degraded: false,
+        allowAnchoredInlineBlockers: true,
+        combinedSummaryBody: combinedDelta.body,
+      },
+    );
+    expect(blockedCombinedDismiss.dismissedReviewIds).toEqual([]);
+    expect(blockedCombinedDismiss.skippedReason).toBe(
+      "preserved-unanchored-blockers",
+    );
+
+    // 5. A clean FULL reassessment on head3 clears the blocker while keeping
+    // the scoped review ID #901, allowing dismissal even under a non-bot PAT.
+    const octokit3 = makeDismissalOctokit(head3);
+    const combinedFullClean = await upsertCombinedSummary(
+      octokit3,
+      ref,
+      [
+        "## 🔍 Loupe review · ✅ No issues",
+        "<!-- loupe:section:code:start -->",
+        "### code · ✅ No issues",
+        encodeSummaryRow({
+          verdict: "✅ No issues",
+          scope: "2 files",
+          sha: head3,
+          blockers: 0,
+          unanchoredBlockers: 0,
+          clean: true,
+        }),
+        `<!-- loupe:summary:code sha=${head3} -->`,
+        "<!-- loupe:section:code:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    const parsedFullState = parseSummaryState(combinedFullClean.body);
+    expect(parsedFullState.found && parsedFullState.valid).toBe(true);
+    if (parsedFullState.found && parsedFullState.valid) {
+      expect(parsedFullState.state.reviewers.code?.u).toBe(0);
+      expect(parsedFullState.state.reviewIds).toContain(scopedReviewId);
+    }
+
+    const allowedDismiss = await dismissStaleLoupeRequestChanges(
+      octokit3,
+      ref,
+      logger,
+      {
+        runHeadSha: head3,
+        hasActiveBlockers: false,
+        incomplete: false,
+        degraded: false,
+        allowAnchoredInlineBlockers: true,
+        combinedSummaryBody: combinedFullClean.body,
+      },
+    );
+    expect(allowedDismiss.dismissedReviewIds).toEqual([scopedReviewId]);
+    expect(dismissedIds).toEqual([scopedReviewId]);
+  });
+
+  it("resets truncatedStreak without advancing checkpoint when a surviving ensemble leg had a failed shard", async () => {
+    const repo = initMultiCommitRepo();
+    try {
+      repo.git(["checkout", repo.head3]);
+      const allPaths = [
+        "pkg-a/one.ts",
+        "pkg-a/two.ts",
+        "pkg-b/three.ts",
+        "pkg-b/four.ts",
+      ];
+      const filesAtHead3 = allPaths.map((p) => ({
+        filename: p,
+        patch: repo.patchFor(repo.baseSha, repo.head3, p),
+      }));
+      const issueComments = [
+        {
+          id: 40,
+          user: { login: "bot" },
+          body: [
+            "## 🔍 Loupe · code · ⚠️ degraded",
+            encodeSummaryRow({
+              verdict: "⚠️ degraded",
+              scope: "4 files",
+              sha: repo.head3,
+              degraded: true,
+              truncatedStreak: 1,
+            }),
+            `<!-- loupe:summary:code sha=${repo.head1} degraded=1 attemptedSha=${repo.head3} -->`,
+          ].join("\n\n"),
+        },
+      ];
+      const octokit = makeOctokit({
+        baseSha: repo.baseSha,
+        headSha: repo.head3,
+        files: filesAtHead3,
+        issueComments,
+        compareMap: new Map([[`${repo.head1}..${repo.head3}`, filesAtHead3]]),
+      });
+      const logger = makeLogger();
+
+      // Leg 1 ("model-a"): turn-caps on shard 1 AND fails shard 2 after retry.
+      // Leg 2 ("model-b"): completes both shards cleanly (so uncoveredFiles === 0
+      // and degradedLegs === [], yet shard 2 lost a panel vote).
+      const harness: Harness = {
+        name: "fake-mixed-fail-trunc",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx: HarnessContext) => {
+          if (ctx.model === "model-a" && ctx.phase?.includes("/s2")) {
+            throw new HarnessError("quota exhausted on shard 2", "quota");
+          }
+          if (ctx.model === "model-a" && ctx.phase?.includes("/s1")) {
+            ctx.trace?.({ type: "done", text: "", wrapUpHit: true });
+          }
+          return JSON.stringify({
+            summary: "ok",
+            findings: [],
+            concerns: [],
+          });
+        },
+      };
+
+      const produced = await produceReview({
+        octokit,
+        ref: { owner: "o", repo: "r", pull_number: 56 },
+        harness,
+        workdir: repo.dir,
+        harnessEnv: {},
+        conventionPaths: [],
+        reviewerName: "code",
+        ensembleModels: ["model-a", "model-b"],
+        agentic: true,
+        inlineDiffMaxChars: 0,
+        verify: false,
+        hotspots: false,
+        sharding: { maxFiles: 2, maxDiffChars: 10_000, maxShards: 2 },
+        logger,
+      });
+
+      expect(produced.diagnostics.shardCount).toBe(2);
+      expect(produced.diagnostics.uncoveredFiles).toBeUndefined();
+      expect(produced.diagnostics.degradedLegs).toEqual([]);
+      expect(produced.diagnostics.truncatedLegs).toEqual(["model-a"]);
+      expect(produced.diagnostics.failedShards).toBe(1);
+      expect(isDegraded(produced.diagnostics)).toBe(true);
+      expect(isTruncatedOnlyDegraded(produced.diagnostics)).toBe(false);
+      expect(produced.advanceDegradedCheckpoint).toBeUndefined();
+      expect(produced.truncatedStreak).toBeUndefined();
+      expect(produced.partialPatchState).toBeUndefined();
+
+      await postReview(
+        octokit,
+        { owner: "o", repo: "r", pull_number: 56 },
+        produced.review,
+        produced.inline,
+        produced.dropped,
+        logger,
+        {
+          reviewerName: "code",
+          headSha: produced.headSha,
+          priorSha: produced.priorSha,
+          diagnostics: produced.diagnostics,
+          truncatedStreak: produced.truncatedStreak,
+          advanceDegradedCheckpoint: produced.advanceDegradedCheckpoint,
+          partialPatchState: produced.partialPatchState,
+          fileCount: produced.fileCount,
+        },
+      );
+      const cp = await getLastReviewedCheckpoint(
+        octokit,
+        { owner: "o", repo: "r", pull_number: 56 },
+        "code",
+      );
+      expect(cp.unknown).toBe(false);
+      if (!cp.unknown) {
+        expect(cp.sha).toBe(repo.head1);
+        expect(cp.truncatedStreak).toBeUndefined();
+        expect(cp.partialPatches).toBeUndefined();
       }
     } finally {
       rmSync(repo.dir, { recursive: true, force: true });
