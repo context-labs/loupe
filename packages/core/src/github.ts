@@ -2011,7 +2011,7 @@ export function makeScopedSummaryMarker(
  * `<!-- loupe:scoped-summary:<token> ... -->` marker on the last line,
  * reading persisted state only from the protected footer line above it.
  */
-function parseAnyTrustedScopedSummary(body: string | null | undefined):
+export function parseAnyTrustedScopedSummary(body: string | null | undefined):
   | {
       readonly sha?: string;
       readonly state?: PersistedSummaryState;

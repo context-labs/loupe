@@ -1619,5 +1619,53 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
         ),
       }).inlined,
     ).toBe(true);
+
+    // Per-shard delta budgeting: 30 KB source (18 KB source delta) + 12 snapshots
+    // totaling 42 KB (2 KB snapshot delta) splits into exactly 2 shards (1 source,
+    // 1 snapshot) because the snapshot shard pays only its own 2 KB delta (42 + 2 <= 60 KB),
+    // not the unrelated 18 KB source delta.
+    const perShardDeltaFiles: DiffFile[] = [
+      { path: "src/engine.ts", patch: makePatch("x".repeat(30_000)) },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        path: `src/snap-${String(i).padStart(2, "0")}.test.tsx.snap`,
+        patch: makePatch("s".repeat(3_400)),
+      })),
+    ];
+    const perShardDelta = [
+      "diff --git a/src/engine.ts b/src/engine.ts",
+      "--- a/src/engine.ts",
+      "+++ b/src/engine.ts",
+      "@@ -1 +1,2 @@",
+      `+${"e".repeat(18_000)}`,
+      "diff --git a/src/snap-00.test.tsx.snap b/src/snap-00.test.tsx.snap",
+      "--- a/src/snap-00.test.tsx.snap",
+      "+++ b/src/snap-00.test.tsx.snap",
+      "@@ -1 +1,2 @@",
+      `+${"d".repeat(2_000)}`,
+      "",
+    ].join("\n");
+    expect(
+      shouldShardReview(perShardDeltaFiles, cfg, {
+        deltaDiff: perShardDelta,
+      }).shouldShard,
+    ).toBe(true);
+    const perShardPartition = partitionFilesIntoShards(perShardDeltaFiles, {
+      config: cfg,
+      deltaDiff: perShardDelta,
+    });
+    expect(perShardPartition).toHaveLength(2);
+    for (const shard of perShardPartition) {
+      expect(
+        willInlineAgenticDiff({
+          files: perShardDeltaFiles,
+          diffPath: "/tmp/pr.diff",
+          focusPaths: shard.paths,
+          deltaDiff: filterDiffSectionsForPaths(
+            perShardDelta,
+            new Set(shard.paths),
+          ),
+        }).inlined,
+      ).toBe(true);
+    }
   });
 });

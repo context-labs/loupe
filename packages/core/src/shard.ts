@@ -464,6 +464,18 @@ export function partitionFilesIntoShards(
     sourceInlineLimit > 0 &&
     totalSizedRawChars <= sourceInlineLimit &&
     (effectiveInlineLimit === 0 || totalAllRawChars > effectiveInlineLimit);
+  const inlineLimitForFiles = (files: readonly DiffFile[]): number => {
+    if (inlineLimit <= 0) return 0;
+    if (!opts.deltaDiff) return inlineLimit;
+    const filtered = filterDiffSectionsForPaths(
+      opts.deltaDiff,
+      new Set(files.map((f) => f.path)),
+    );
+    return computeEffectiveInlineLimit({
+      deltaDiff: filtered,
+      inlineDiffMaxChars: opts.inlineDiffMaxChars,
+    });
+  };
 
   if (
     !config.enabled ||
@@ -583,11 +595,18 @@ export function partitionFilesIntoShards(
       0,
     );
     const totalExcluded = memberIndices.length - totalSized;
+    const memberFiles = memberIndices
+      .map((idx) => sortedFiles[idx])
+      .filter((f): f is DiffFile => f !== undefined);
+    const compInlineLimit =
+      splitExcludedForInline && totalExcluded > 0
+        ? inlineLimitForFiles(memberFiles)
+        : 0;
     const exceedsInlineRaw =
       splitExcludedForInline &&
       totalExcluded > 0 &&
-      effectiveInlineLimit > 0 &&
-      totalRawChars > effectiveInlineLimit;
+      compInlineLimit > 0 &&
+      totalRawChars > compInlineLimit;
     if (
       memberIndices.length <= 1 ||
       (totalSized <= config.maxFiles &&
@@ -595,12 +614,9 @@ export function partitionFilesIntoShards(
         totalChars <= config.maxDiffChars &&
         !exceedsInlineRaw)
     ) {
-      const files = memberIndices
-        .map((idx) => sortedFiles[idx])
-        .filter((f): f is DiffFile => f !== undefined);
-      const firstPath = files[0]?.path ?? "";
+      const firstPath = memberFiles[0]?.path ?? "";
       chunks.push({
-        files,
+        files: memberFiles,
         sizedCount: totalSized,
         excludedCount: totalExcluded,
         diffChars: totalChars,
@@ -624,6 +640,10 @@ export function partitionFilesIntoShards(
       const fRawChars = rawCharsByIndex[idx] ?? 0;
       const nextRawChars =
         curFiles.length > 0 ? curRawChars + 2 + fRawChars : fRawChars;
+      const nextInlineLimit =
+        exceedsInlineRaw && curFiles.length > 0
+          ? inlineLimitForFiles([...curFiles, f])
+          : compInlineLimit;
       const wouldExceed =
         curFiles.length > 0 &&
         ((fSized > 0 && curSized > 0 && curSized + fSized > config.maxFiles) ||
@@ -631,7 +651,8 @@ export function partitionFilesIntoShards(
             curExcluded > 0 &&
             curExcluded + fExcluded > maxExcludedPerShard) ||
           curChars + fChars > config.maxDiffChars ||
-          (exceedsInlineRaw && nextRawChars > effectiveInlineLimit));
+          (exceedsInlineRaw &&
+            (nextInlineLimit === 0 || nextRawChars > nextInlineLimit)));
       if (wouldExceed) {
         chunks.push({
           files: curFiles,
@@ -708,12 +729,19 @@ export function partitionFilesIntoShards(
           : bin.rawDiffChars + chunk.rawDiffChars;
       if (
         splitExcludedForInline &&
-        bin.excludedCount + chunk.excludedCount > 0 &&
-        (effectiveInlineLimit === 0
-          ? bin.sizedCount + chunk.sizedCount > 0
-          : combinedRawChars > effectiveInlineLimit)
+        bin.excludedCount + chunk.excludedCount > 0
       ) {
-        continue;
+        const pairInlineLimit = inlineLimitForFiles([
+          ...bin.files,
+          ...chunk.files,
+        ]);
+        if (
+          pairInlineLimit === 0
+            ? bin.sizedCount + chunk.sizedCount > 0
+            : combinedRawChars > pairInlineLimit
+        ) {
+          continue;
+        }
       }
       const prefixDepth = commonPrefixDepth(bin.primaryDir, chunk.primaryDir);
       const remaining = config.maxDiffChars - (bin.diffChars + chunk.diffChars);
@@ -795,8 +823,15 @@ export function partitionFilesIntoShards(
         splitExcludedForInline &&
         resultingSized > 0 &&
         resultingExcluded > 0 &&
-        (effectiveInlineLimit === 0 ||
-          resultingRawDiffChars > effectiveInlineLimit);
+        (() => {
+          const pairInlineLimit = inlineLimitForFiles([
+            ...candidate.files,
+            ...smallest.files,
+          ]);
+          return (
+            pairInlineLimit === 0 || resultingRawDiffChars > pairInlineLimit
+          );
+        })();
       const fitsBudget =
         resultingSized <= config.maxFiles &&
         resultingExcluded <= maxExcludedPerShard &&

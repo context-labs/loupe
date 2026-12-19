@@ -2486,4 +2486,65 @@ describe("verified Loupe lifecycle replies in scorecard outcomes", () => {
       expect(real?.outcome).toBe("fixed");
     },
   );
+
+  it("recognizes trusted loupe:scoped-summary footers for scorecard coverage and degraded status", async () => {
+    const sha = "f".repeat(40);
+    const graphql = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 99,
+              title: "fix: scoped-only review coverage",
+              url: "https://github.com/acme/app/pull/99",
+              state: "OPEN",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              baseRefOid: sha,
+              headRefOid: sha,
+              files: { nodes: [{ path: "src/app.ts" }] },
+              commits: { nodes: [] },
+              comments: {
+                nodes: [
+                  {
+                    body: [
+                      "## 🔍 Loupe · code · ⚠️ degraded",
+                      "Scoped summary body.",
+                      `<!-- loupe:scoped-summary:code sha=${sha} -->`,
+                    ].join("\n\n"),
+                    author: {
+                      __typename: "Bot",
+                      login: "github-actions[bot]",
+                    },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+            },
+          ],
+        },
+      },
+    }));
+
+    const prs = await harvestPullRequestOutcomes(
+      {
+        graphql,
+        users: {
+          getAuthenticated: async () => ({
+            data: { login: "github-actions[bot]" },
+          }),
+        },
+      } as unknown as Octokit,
+      { owner: "acme", repo: "app", limit: 5, states: ["OPEN"] },
+    );
+
+    expect(prs).toHaveLength(1);
+    expect(prs[0]?.loupeReviewed).toBe(true);
+    expect(prs[0]?.degradedReviewers).toEqual(["code"]);
+  });
 });

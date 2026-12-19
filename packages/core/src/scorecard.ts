@@ -12,6 +12,7 @@ import {
   isAnyCombinedSummaryMarker,
   isBotLogin,
   isSameActor,
+  parseAnyTrustedScopedSummary,
   parseFindingModelMarker,
   parseSummaryMarkerToken,
   parseSummaryRow,
@@ -1543,20 +1544,29 @@ function parseIssueCommentsForStatus(
     }
 
     let reviewer: string | undefined;
-    for (const match of body.matchAll(
-      /<!-- loupe:summary:([^\s]+) sha=[0-9a-f]{7,40} -->/g,
-    )) {
-      const token = match[1];
-      if (!token) continue;
-      const parsed = parseSummaryMarkerToken(token);
-      if (parsed) {
-        reviewer = parsed.reviewer;
-        break;
+    const isStaleSummary = body.includes("<!-- loupe:summary:stale -->");
+    const scopedBodyForParse = isStaleSummary
+      ? body.replace(/\n\n> ℹ️ [^\n]*\n<!-- loupe:summary:stale -->\s*$/, "")
+      : body;
+    const trustedScoped = parseAnyTrustedScopedSummary(scopedBodyForParse);
+    if (trustedScoped) {
+      reviewer = trustedScoped.reviewer;
+    } else {
+      for (const match of body.matchAll(
+        /<!-- loupe:summary:([^\s]+)(?: sha=[0-9a-f]{7,40})?(?: degraded=1 attemptedSha=[0-9a-f]{7,40})? -->/g,
+      )) {
+        const token = match[1];
+        if (!token) continue;
+        const parsed = parseSummaryMarkerToken(token);
+        if (parsed) {
+          reviewer = parsed.reviewer;
+          break;
+        }
       }
     }
     if (reviewer) {
       loupeReviewed = true;
-      if (body.includes("<!-- loupe:summary:stale -->")) {
+      if (isStaleSummary) {
         continue;
       }
       if (reviewerFilter && reviewer !== reviewerFilter) continue;
