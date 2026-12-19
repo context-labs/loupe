@@ -3648,6 +3648,147 @@ describe("end-to-end truncatedLegs checkpoint recovery & partial patch-id skippi
       },
     );
     expect(clearDismiss.dismissedReviewIds).toEqual([secondScopedReviewId]);
+
+    // 7. Two separate `--dir` scoped runs for the same reviewer each reporting a
+    // distinct unanchored blocker: combined delta consolidation preserves BOTH
+    // blocker counts (u=2) and BOTH source links/details before marking them stale.
+    const multiScopedComments: Array<{
+      id: number;
+      body: string;
+      user: { login: string };
+      updated_at?: string;
+    }> = [];
+    const multiScopedOctokit = {
+      users: {
+        getAuthenticated: vi.fn(async () => ({
+          data: { login: "shared-user" },
+        })),
+      },
+      pulls: {
+        createReview: vi.fn(async () => ({ data: { id: 980 } })),
+      },
+      issues: {
+        listComments: vi.fn(),
+        createComment: vi.fn(async (input: { body: string }) => {
+          const id = 300 + multiScopedComments.length + 1;
+          multiScopedComments.push({
+            id,
+            body: input.body,
+            user: { login: "shared-user" },
+            updated_at: `2026-12-18T12:0${multiScopedComments.length}:00Z`,
+          });
+          return { data: { id } };
+        }),
+        updateComment: vi.fn(
+          async (input: { comment_id: number; body: string }) => {
+            const found = multiScopedComments.find(
+              (c) => c.id === input.comment_id,
+            );
+            if (found) found.body = input.body;
+            return { data: { id: input.comment_id } };
+          },
+        ),
+      },
+      paginate: vi.fn(async (fn: unknown) => {
+        if (fn === multiScopedOctokit.issues.listComments) {
+          return [...multiScopedComments];
+        }
+        return [];
+      }),
+    } as unknown as Parameters<typeof postReview>[0];
+
+    await postReview(
+      multiScopedOctokit,
+      ref,
+      {
+        summary: "Scoped dir A blocker.",
+        highlights: [],
+        findings: [],
+        concerns: [
+          {
+            severity: "blocker",
+            title: "Dir A concern",
+            detail: "Distinct blocker in dir A.",
+          },
+        ],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: head1,
+        diagnostics: makeBaseDiagnostics(),
+        preserveScopedCheckpoint: true,
+        preservePriorUnanchored: true,
+        fileCount: 1,
+      },
+    );
+    await postReview(
+      multiScopedOctokit,
+      ref,
+      {
+        summary: "Scoped dir B blocker.",
+        highlights: [],
+        findings: [],
+        concerns: [
+          {
+            severity: "blocker",
+            title: "Dir B concern",
+            detail: "Distinct blocker in dir B.",
+          },
+        ],
+      },
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: head1,
+        diagnostics: makeBaseDiagnostics(),
+        preserveScopedCheckpoint: true,
+        preservePriorUnanchored: true,
+        fileCount: 1,
+      },
+    );
+    const mergedMultiScoped = await upsertCombinedSummary(
+      multiScopedOctokit,
+      ref,
+      [
+        "## 🔍 Loupe review · ✅ No issues",
+        "<!-- loupe:section:code:start -->",
+        "### code · ✅ No issues",
+        encodeSummaryRow({
+          verdict: "✅ No issues",
+          scope: "1 file",
+          sha: head2,
+          priorSha: head1,
+          blockers: 0,
+          unanchoredBlockers: 0,
+          clean: true,
+        }),
+        "<!-- loupe:delta -->",
+        `<!-- loupe:summary:code sha=${head2} -->`,
+        "<!-- loupe:section:code:end -->",
+        makeCombinedSummaryMarker(),
+      ].join("\n"),
+    );
+    expect(mergedMultiScoped.body).toContain("Distinct blocker in dir A.");
+    expect(mergedMultiScoped.body).toContain("Distinct blocker in dir B.");
+    expect(mergedMultiScoped.body).toContain("#issuecomment-301");
+    expect(mergedMultiScoped.body).toContain("#issuecomment-302");
+    const parsedMultiState = parseSummaryState(mergedMultiScoped.body);
+    expect(parsedMultiState.found && parsedMultiState.valid).toBe(true);
+    if (parsedMultiState.found && parsedMultiState.valid) {
+      expect(parsedMultiState.state.reviewers.code?.u).toBe(2);
+      expect(parsedMultiState.state.reviewers.code?.b).toBe(2);
+    }
+    expect(multiScopedComments[0]!.body).toContain(
+      "<!-- loupe:summary:stale -->",
+    );
+    expect(multiScopedComments[1]!.body).toContain(
+      "<!-- loupe:summary:stale -->",
+    );
   });
 
   it("resets truncatedStreak without advancing checkpoint when a surviving ensemble leg had a failed shard", async () => {

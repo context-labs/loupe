@@ -5656,10 +5656,10 @@ function injectCarriedUnanchoredIntoSection(
 function injectCarriedStandaloneUnanchoredIntoSection(
   content: string,
   carriedUnanchored: number,
-  carriedDetails?: {
+  carriedDetails?: ReadonlyArray<{
     readonly visibleBody?: string;
     readonly commentUrl?: string;
-  },
+  }>,
 ): string {
   if (carriedUnanchored <= 0) return content;
   const row = parseSummaryRow(content);
@@ -5679,20 +5679,27 @@ function injectCarriedStandaloneUnanchoredIntoSection(
     mergedUnanchored,
   );
   let detailBlock = "";
-  const bodySnippet = carriedDetails?.visibleBody?.trim();
-  const commentLink = carriedDetails?.commentUrl
-    ? `[prior standalone review](${carriedDetails.commentUrl})`
-    : "prior standalone review";
-  if (bodySnippet) {
-    const escapedSnippet = escapeDetailsMarkup(bodySnippet);
-    if (!content.includes(bodySnippet) && !content.includes(escapedSnippet)) {
-      detailBlock = `<details><summary>Carried blocker details from prior standalone review</summary>\n\nCarried from ${commentLink}:\n\n${escapedSnippet}\n\n</details>\n\n`;
+  for (const detail of carriedDetails ?? []) {
+    const bodySnippet = detail.visibleBody?.trim();
+    const commentLink = detail.commentUrl
+      ? `[prior standalone review](${detail.commentUrl})`
+      : "prior standalone review";
+    if (bodySnippet) {
+      const escapedSnippet = escapeDetailsMarkup(bodySnippet);
+      if (
+        !content.includes(bodySnippet) &&
+        !content.includes(escapedSnippet) &&
+        !detailBlock.includes(escapedSnippet)
+      ) {
+        detailBlock += `<details><summary>Carried blocker details from prior standalone review</summary>\n\nCarried from ${commentLink}:\n\n${escapedSnippet}\n\n</details>\n\n`;
+      }
+    } else if (
+      detail.commentUrl &&
+      !content.includes(detail.commentUrl) &&
+      !detailBlock.includes(detail.commentUrl)
+    ) {
+      detailBlock += `> ⚠️ Carried unanchored blocker from ${commentLink}.\n\n`;
     }
-  } else if (
-    carriedDetails?.commentUrl &&
-    !content.includes(carriedDetails.commentUrl)
-  ) {
-    detailBlock = `> ⚠️ Carried unanchored blocker from ${commentLink}.\n\n`;
   }
   if (
     !detailBlock &&
@@ -8744,16 +8751,15 @@ export async function upsertCombinedSummary(
   // that this upsert is about to retire as stale so degraded/delta combined
   // sections never drop prior standalone blockers (only a clean full
   // reassessment or scope-clear may discard them).
-  const activeStandaloneEntries = new Map<
-    string,
-    Array<{
-      readonly unanchoredBlockers: number;
-      readonly state?: PersistedReviewerState;
-      readonly isStrictlyNewerThanPrior: boolean;
-      readonly visibleBody: string;
-      readonly commentUrl: string;
-    }>
-  >();
+  type ActiveStandaloneEntry = {
+    readonly unanchoredBlockers: number;
+    readonly state?: PersistedReviewerState;
+    readonly isStrictlyNewerThanPrior: boolean;
+    readonly isScoped: boolean;
+    readonly visibleBody: string;
+    readonly commentUrl: string;
+  };
+  const activeStandaloneEntries = new Map<string, ActiveStandaloneEntry[]>();
   const consolidatedScopedCommentIds = new Set<number>();
   for (const comment of activeSelfComments) {
     if (comment.id === prior?.id || typeof comment.body !== "string") {
@@ -8792,11 +8798,54 @@ export async function upsertCombinedSummary(
       unanchoredBlockers,
       ...(state ? { state } : {}),
       isStrictlyNewerThanPrior,
+      isScoped: Boolean(matchedScoped),
       visibleBody: extractStandaloneSectionBody(comment.body),
       commentUrl: `https://github.com/${ref.owner}/${ref.repo}/pull/${ref.pull_number}#issuecomment-${comment.id}`,
     });
     activeStandaloneEntries.set(reviewerKey, list);
   }
+
+  const summarizeStandaloneCarries = (
+    entries: readonly ActiveStandaloneEntry[],
+    priorCleared: boolean,
+  ): {
+    readonly count: number;
+    readonly sources: ReadonlyArray<{
+      readonly visibleBody: string;
+      readonly commentUrl: string;
+    }>;
+  } => {
+    let legacyMax = 0;
+    let legacySource:
+      | { readonly visibleBody: string; readonly commentUrl: string }
+      | undefined;
+    let scopedSum = 0;
+    const scopedSources: Array<{
+      readonly visibleBody: string;
+      readonly commentUrl: string;
+    }> = [];
+    for (const entry of entries) {
+      if (priorCleared && !entry.isStrictlyNewerThanPrior) continue;
+      if (entry.unanchoredBlockers <= 0) continue;
+      if (entry.isScoped) {
+        scopedSum += entry.unanchoredBlockers;
+        scopedSources.push({
+          visibleBody: entry.visibleBody,
+          commentUrl: entry.commentUrl,
+        });
+      } else if (entry.unanchoredBlockers >= legacyMax) {
+        legacyMax = entry.unanchoredBlockers;
+        legacySource = {
+          visibleBody: entry.visibleBody,
+          commentUrl: entry.commentUrl,
+        };
+      }
+    }
+    return {
+      count: Math.max(legacyMax, scopedSum),
+      sources: [...(legacySource ? [legacySource] : []), ...scopedSources],
+    };
+  };
 
   // Apply standalone unanchored blocker carries to affected sections BEFORE
   // rebuilding the overview and persisted state footer so overview counts,
@@ -8827,32 +8876,16 @@ export async function upsertCombinedSummary(
             persisted.s === 1 ||
             persisted.r === 1);
         if (!cannotClearPriorUnanchored) return full;
-        let carriedFromStandalone = 0;
-        let carriedSource:
-          | { readonly visibleBody: string; readonly commentUrl: string }
-          | undefined;
-        for (const entry of entries) {
-          if (
-            !priorClearedReviewers.has(reviewer) ||
-            entry.isStrictlyNewerThanPrior
-          ) {
-            if (
-              entry.unanchoredBlockers >= carriedFromStandalone &&
-              entry.unanchoredBlockers > 0
-            ) {
-              carriedFromStandalone = entry.unanchoredBlockers;
-              carriedSource = {
-                visibleBody: entry.visibleBody,
-                commentUrl: entry.commentUrl,
-              };
-            }
-          }
-        }
+        const { count: carriedFromStandalone, sources: carriedSources } =
+          summarizeStandaloneCarries(
+            entries,
+            priorClearedReviewers.has(reviewer),
+          );
         if (carriedFromStandalone <= 0) return full;
         const updated = injectCarriedStandaloneUnanchoredIntoSection(
           content,
           carriedFromStandalone,
-          carriedSource,
+          carriedSources,
         );
         if (updated === content) return full;
         injectedStandaloneCarry = true;
@@ -8922,14 +8955,11 @@ export async function upsertCombinedSummary(
           );
         }
       }
-      for (const entry of activeStandaloneEntries.get(reviewer) ?? []) {
-        if (
-          !priorClearedReviewers.has(reviewer) ||
-          entry.isStrictlyNewerThanPrior
-        ) {
-          carried = Math.max(carried, entry.unanchoredBlockers);
-        }
-      }
+      const { count: standaloneCarryCount } = summarizeStandaloneCarries(
+        activeStandaloneEntries.get(reviewer) ?? [],
+        priorClearedReviewers.has(reviewer),
+      );
+      carried = Math.max(carried, standaloneCarryCount);
       if (carried > persisted.u) {
         const addedCarry = carried - persisted.u;
         persisted = {

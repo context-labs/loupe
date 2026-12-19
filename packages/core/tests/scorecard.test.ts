@@ -2546,5 +2546,80 @@ describe("verified Loupe lifecycle replies in scorecard outcomes", () => {
     expect(prs).toHaveLength(1);
     expect(prs[0]?.loupeReviewed).toBe(true);
     expect(prs[0]?.degradedReviewers).toEqual(["code"]);
+
+    // A stale duplicate combined summary with failed/degraded rows superseded by a
+    // clean combined summary must not report the PR as failed or degraded.
+    const graphqlStaleCombined = vi.fn(async () => ({
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 100,
+              title: "fix: stale combined duplicate",
+              url: "https://github.com/acme/app/pull/100",
+              state: "OPEN",
+              createdAt: "2026-04-01T00:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              baseRefOid: sha,
+              headRefOid: sha,
+              files: { nodes: [{ path: "src/app.ts" }] },
+              commits: { nodes: [] },
+              comments: {
+                nodes: [
+                  {
+                    body: [
+                      "## 🔍 Loupe review · ⚠️ degraded",
+                      "<!-- loupe:section:code:start -->",
+                      "### code · ⚠️ Reviewer failed: timeout",
+                      "<!-- loupe:section:code:end -->",
+                      "<!-- loupe:summary:combined -->",
+                      "> ℹ️ This duplicate Loupe summary has been consolidated into the main summary.\n<!-- loupe:summary:stale -->",
+                    ].join("\n"),
+                    author: {
+                      __typename: "Bot",
+                      login: "github-actions[bot]",
+                    },
+                  },
+                  {
+                    body: [
+                      "## 🔍 Loupe review · ✅ No issues",
+                      "<!-- loupe:section:code:start -->",
+                      "### code · ✅ No issues",
+                      "<!-- loupe:section:code:end -->",
+                      "<!-- loupe:summary:combined -->",
+                    ].join("\n"),
+                    author: {
+                      __typename: "Bot",
+                      login: "github-actions[bot]",
+                    },
+                  },
+                ],
+              },
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+            },
+          ],
+        },
+      },
+    }));
+    const staleCombinedPrs = await harvestPullRequestOutcomes(
+      {
+        graphql: graphqlStaleCombined,
+        users: {
+          getAuthenticated: async () => ({
+            data: { login: "github-actions[bot]" },
+          }),
+        },
+      } as unknown as Octokit,
+      { owner: "acme", repo: "app", limit: 5, states: ["OPEN"] },
+    );
+    expect(staleCombinedPrs).toHaveLength(1);
+    expect(staleCombinedPrs[0]?.loupeReviewed).toBe(true);
+    expect(staleCombinedPrs[0]?.failedReviewers).toEqual([]);
+    expect(staleCombinedPrs[0]?.degradedReviewers).toEqual([]);
   });
 });

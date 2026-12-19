@@ -1518,8 +1518,13 @@ function parseIssueCommentsForStatus(
     if (!body) continue;
     if (!isLoupeActor(comment.author, selfLogin)) continue;
 
+    const isStaleSummary = body.includes("<!-- loupe:summary:stale -->");
+
     if (isAnyCombinedSummaryMarker(body)) {
       loupeReviewed = true;
+      if (isStaleSummary) {
+        continue;
+      }
       const sectionRe =
         /<!-- loupe:section:([^\s]+):start -->\n([\s\S]*?)\n<!-- loupe:section:\1:end -->/g;
       let match: RegExpExecArray | null;
@@ -1544,7 +1549,6 @@ function parseIssueCommentsForStatus(
     }
 
     let reviewer: string | undefined;
-    const isStaleSummary = body.includes("<!-- loupe:summary:stale -->");
     const scopedBodyForParse = isStaleSummary
       ? body.replace(/\n\n> ℹ️ [^\n]*\n<!-- loupe:summary:stale -->\s*$/, "")
       : body;
