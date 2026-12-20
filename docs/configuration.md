@@ -40,7 +40,7 @@ whose globs match a changed file and posts each as its own labeled review
 | `reasoning`              | no       | `low` \| `medium` \| `high`. Passed to the harness natively (whip `defaultEffort` in the materialized `WHIP_HOME`, `claude --effort`, codex `model_reasoning_effort`) and noted in the prompt. Unset = the harness's own default. An explicit Action input / `LOUPE_REASONING` env var outranks this per-reviewer value. whip without a `whip` config block keeps its own default effort; only the prompt note applies. When an agentic primary run fails with `kind: "timeout"`, the headless diff-only fallback lowers `xhigh`, `high`, or `medium` reasoning to `low` (never raising `low`, `minimal`, `none`, or unset values). |
 | `verifyHarness`          | no       | `whip` \| `pi` \| `claude` \| `codex`. Overrides the harness for the verification pass (so verification can run on a different harness than the primary leg(s)). Also a top-level default and the `verify-harness` Action input / `LOUPE_VERIFY_HARNESS` env var. Precedence: explicit Action input / env > per-reviewer > top-level config; unset falls back to the reviewer's `harness` (or, on an `ensemble` when both `verifyModel` and `verifyHarness` are unset, prefers a non-author surviving leg per item and falls back to the reviewer's default verifier when none exists, such as unanimous consensus). |
 | `verifyModel`            | no       | Overrides the model for the verification pass (cross-model verification). Also a top-level default and the `verify-model` Action input / `LOUPE_VERIFY_MODEL` env var. Precedence: explicit Action input / env > per-reviewer > top-level config; unset falls back to the reviewer's `model` (or, on an `ensemble` when both `verifyModel` and `verifyHarness` are unset, prefers a non-author surviving leg per item in family, model, then voter order, falling back to the reviewer's default verifier when no non-author survivor exists, such as unanimous consensus). |
-| `verifyReasoning`        | no       | `low` \| `medium` \| `high`. Overrides the reasoning effort for the verification pass. Also a top-level default and the `verify-reasoning` Action input / `LOUPE_VERIFY_REASONING` env var. Precedence: explicit Action input / env > per-reviewer > top-level config; unset falls back to the reviewer's `reasoning`.                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `verifyReasoning`        | no       | `low` \| `medium` \| `high`. Overrides the reasoning effort for the verification pass. Also a top-level default and the `verify-reasoning` Action input / `LOUPE_VERIFY_REASONING` env var. Precedence: explicit Action input / env > per-reviewer > top-level config. When unset, verification defaults to `medium` (preserving `low` when the reviewer/leg fallback reasoning is `low`) and escalates to `high` on shards containing a `blocker` or cross-model disagreement. |
 | `agentic`                | no       | `false` to run one-shot; omitted = agentic (the default).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `profile`                | no       | Noise profile: `quiet` (blockers) \| `chill` (default) \| `assertive` (all). Precedence: explicit Action input / `LOUPE_PROFILE` env > per-reviewer > top-level config. |
 | `verify`                 | no       | `false` to skip the verification pass (default `true`). Supported at both top level and per reviewer. For the GitHub Action, precedence is per-reviewer `verify` -> explicit Action input / env -> top-level `verify` -> `true`; for the CLI, precedence is explicit CLI flag -> per-reviewer `verify` -> top-level `verify` -> `true`. |
@@ -60,7 +60,7 @@ whose globs match a changed file and posts each as its own labeled review
 | `promptLayout`           | no       | `legacy` (default) \| `shared-prefix`. `legacy` keeps the original prompt ordering unchanged. `shared-prefix` places global static instructions in the system prompt and PR-shared context (metadata, file tree, inline diff, call sites, formal specs, type-check diagnostics, precedents, hotspots, incident memory, prior resolved discussions) ahead of a fenced `<reviewer-instructions>` and shard/delta tail, shares a `(repo, headSha, targetRoute)` prompt-cache key across concurrent reviewers and shards (using the harness-resolved provider/endpoint/model target so direct and gateway routes stay distinct), and adds an Anthropic `cache_control` breakpoint at the shared user prefix boundary (respecting the 4-block limit). Supported at both top level and per reviewer (precedence: explicit Action input / `LOUPE_PROMPT_LAYOUT` env / CLI `--prompt-layout` > per-reviewer > top-level config > `legacy`). |
 | `prewarmPrefix`          | no       | Boolean (requires `promptLayout: "shared-prefix"`; defaults to `true` there and is ignored under `promptLayout: "legacy"`). When enabled and 2+ planned detector sessions share `(harness, targetRoute, sharedPrefixHash)` (matching tool mode, reasoning, system prompt, and shared user prefix across concurrent Action/CLI/MCP reviewers or parallel shards), sends one non-fatal, 15s-timed minimal warm-up call (`maxTokens: 1`, or `16` on `*-responses` APIs, `maxRetries: 0`, matching detector reasoning while skipping budget-based Anthropic thinking models whose cache budget depends on `max_tokens`, and attributing warm-up usage to the issuing session's totals) before launching the parallel fan-out so concurrent legs hit warm cache reads instead of racing on simultaneous cold writes. Supported at both top level and per reviewer (precedence: explicit Action input / `LOUPE_PREWARM_PREFIX` env / CLI `--prewarm-prefix` or `--no-prewarm-prefix` > per-reviewer > top-level config). |
 | `priorComments`          | no       | What happens to this reviewer's earlier inline threads on a re-review: `resolve` (default: stateful thread reconciliation that keeps matching still-unfixed open discussions intact, edits kept root comments in place only on genuine upgrades, and resolves fixed threads with history preserved) \| `delete` (opt-in: delete prior comments before re-posting) \| `keep` (leave prior threads untouched so new comments accumulate). Also a top-level default and the `prior-comments` Action input / `--prior-comments` flag (precedence: explicit Action input / `LOUPE_PRIOR_COMMENTS` env > per-reviewer > top-level config). |
-| `maxComments`            | no       | Max inline comments posted (default 10). Extras are ranked out by severity and listed in a collapsed "Additional findings" section of the summary; a demoted blocker still requests changes. Failed severity-escalation fallback comments are preserved inline ahead of normal cap ranking and can cause a review to exceed `maxComments`. Also a top-level default and the `max-comments` Action input / `--max-comments` flag (precedence: explicit Action input / `LOUPE_MAX_COMMENTS` env > per-reviewer > top-level config). |
+| `maxComments`            | no       | Max inline comments posted (default 10). Applied before verification on `warning` findings (keeping every `blocker` in the verification set, and leaving `nit`s untouched since they skip verification) so excess warnings do not burn verifier calls or surface unverified; applied again at publish time where remaining extras are ranked out by severity (`blocker` > `warning` > `nit`) and listed in a collapsed "Additional findings" section of the summary; a demoted blocker still requests changes. Failed severity-escalation fallback comments are preserved inline ahead of normal cap ranking and can cause a review to exceed `maxComments`. Also a top-level default and the `max-comments` Action input / `--max-comments` flag (precedence: explicit Action input / `LOUPE_MAX_COMMENTS` env > per-reviewer > top-level config). |
 | `inlineDiffMaxChars`     | no       | Max rendered unified diff size (characters) to inline directly into agentic user prompts (default `60000`; `0` disables inlining and always uses the file tree + on-disk `pr.diff` pointer). Evaluated against the active focus files (reassessed delta files or assigned shard files) so follow-up commits and shards stay inlined even on large PRs. Supported at both top level and per reviewer. |
 | `sharding`               | no       | Automatic review sharding for large agentic PRs (enabled by default). Set `false` to disable, or pass `{ maxFiles?, maxDiffChars?, maxShards?, concurrency? }` (defaults: `maxFiles: 12`, `maxDiffChars: 45000`, `maxShards: 6`, `concurrency: 3`) to override thresholds. Excludes lockfiles (`*.lock`, `bun.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `mix.lock`, `Cargo.lock`) and generated files (`*.generated.*`, `*.snap`, `routeTree.gen.ts`) from diff size measurement, and measures incremental pushes against the smaller `deltaDiff` size when available while keeping the full `pr.diff` on disk. Partitions focus files deterministically by call-site coupling, test-to-source pairing, and directory proximity so each shard fits within the inline diff budget while keeping the full PR file tree as a shared prompt-cache prefix. Supported at both top level and per reviewer. |
 | `incremental`            | no       | Incremental review controls: `{ patchIdSkip?: "off" | "shadow" | "on" }` (default `"shadow"`; precedence: `LOUPE_PATCH_ID_SKIP` env kill switch/override > `patch-id-skip` Action input > per-reviewer `incremental.patchIdSkip` > top-level `incremental.patchIdSkip` > `"shadow"`). Persists compact per-file composite patch fingerprints (`git patch-id --stable` paired with a rebase-immune whitespace-preserving strict fingerprint) and the actual PR merge-base SHA alongside the reviewer summary marker so rebased files whose patch did not change can be identified across line-number shifts without hiding whitespace/indentation edits. Fail-open semantic-conflict guards keep any file in review when either merge-base SHA is unknown, merge-base delta lookup fails or hits the 300-file cap, the base branch modified the file, a manifest, an imported dependency, or a changed-export call site, open-thread lookup fails or truncates, or the file has an open Loupe thread. Any configured `verifyCommand` for the scope must finish cleanly (`exit === 0`, zero diagnostics; timeouts or errors fail open). `"shadow"` logs structured `patchIdSkipShadow` telemetry without skipping; `"on"` skips eligible files while keeping them out of `refreshPaths`. Formally verified in `formal/patch-id-skip/Spec.tla`. Supported at both top level and per reviewer. |
@@ -206,14 +206,19 @@ Two scopes:
   `verify-reasoning` Action inputs) to run verification on a second harness or
   model family (cross-model verification); explicit `verifyModel` /
   `verifyHarness` always take precedence. When unset, single-model reviewers
-  fall back to the reviewer's own `harness` / `model` / `reasoning`, while
-  ensembles route majority findings/concerns and minority findings per
-  item by preferring a non-author surviving leg (another model family, then
-  another model, then another voter): majority findings/concerns fall back to
-  the reviewer's default verifier (or a surviving leg when `model` is unset)
-  when no non-author survivor exists (for example, unanimous consensus), while
-  minority findings skip verification and stay in `uncertain` when no explicit
-  verifier or non-author surviving leg exists. Whenever a real
+  fall back to the reviewer's own `harness` / `model` (with verifier reasoning
+  defaulting to `medium`, preserving `low` when fallback reasoning is `low`,
+  and escalating to `high` on shards with a `blocker` or cross-model
+  disagreement), while ensembles route majority findings/concerns and minority
+  findings per item by preferring a non-author surviving leg (another model
+  family, then another model, then another voter): majority findings/concerns
+  fall back to the reviewer's default verifier (or a surviving leg when `model`
+  is unset) when no non-author survivor exists (for example, unanimous
+  consensus), while minority findings skip verification and stay in `uncertain`
+  when no explicit verifier or non-author surviving leg exists. `nit` findings
+  and `nit` concerns bypass verification, and majority + minority items
+  targeting the same verifier are merged into a single verifier call (with
+  verifier system-prompt conventions trimmed to 12,000 chars). Whenever a real
   checkout exists (independent of whether the primary review ran agentic or
   headless), the verifier runs agentic: each candidate finding is warmed with
   its diff hunk, +/-30 lines of head-file context, and matching call sites, and
@@ -222,13 +227,13 @@ Two scopes:
   precedents, and prior resolved discussions to confirm or refute each item
   (e.g. whether an early return makes a crash unreachable, whether a caller
   nulls a value), so outside-diff claims are checked against the real code
-  instead of acquitting them. When 4 or more inline findings reach
-  verification, loupe groups findings by file path (in deterministic
-  first-appearance order) and packs them into parallel shards of up to 3
-  findings (concurrency 3) using global finding IDs and per-shard fail-open
-  isolation; stateless `whip` shards share the verifier's base `cacheKey` for
-  KV-cache prefix reuse while stateful harnesses like `pi` keep distinct
-  `:verify:<idx>` shard keys.
+  instead of acquitting them. Batches smaller than 4 findings stay in one
+  bounded verify call; when 4 or more inline findings reach verification, loupe
+  groups findings by file path (in deterministic first-appearance order) and
+  packs them into parallel shards of up to 3 findings (concurrency 3) using
+  global finding IDs and per-shard fail-open isolation; stateless `whip` shards
+  share the verifier's base `cacheKey` for KV-cache prefix reuse while stateful
+  harnesses like `pi` keep distinct `:verify:<idx>` shard keys.
   When a verifier shard returns non-empty malformed JSON or prose (excluding
   output consisting solely of closed or truncated leaked tool-call markup,
   which skips JSON repair and continues directly to the remaining retry and
@@ -259,13 +264,16 @@ Two scopes:
   filter across inline findings, PR-level `concerns` (pre- and
   post-verification), and off-diff notes.
 - **Comment cap**: at most `maxComments` (default 10) inline comments per
-  review. When there are more findings, they are ranked by severity
-  (`blocker` > `warning` > `nit`), the top ones go inline, and the rest are
-  listed in a collapsed "Additional findings" section of the summary so nothing
-  is lost without dominating the diff. A demoted blocker still yields a
-  REQUEST_CHANGES verdict. Failed severity-escalation fallback comments are
-  preserved inline ahead of normal cap ranking and can cause a review to exceed
-  `maxComments`.
+  review. Applied before verification on `warning` findings (always keeping
+  `blocker` findings in the verification set, capping minority `warning`
+  verification candidates to remaining slots, and dropping excess unverified
+  warnings before verification with `cappedDropped` telemetry) and again at
+  publish time: when there are more surviving findings, they are ranked by
+  severity (`blocker` > `warning` > `nit`), the top ones go inline, and the
+  rest are listed in a collapsed "Additional findings" section of the summary.
+  A demoted blocker still yields a REQUEST_CHANGES verdict. Failed
+  severity-escalation fallback comments are preserved inline ahead of normal cap
+  ranking and can cause a review to exceed `maxComments`.
 - **Path instructions** — per-glob natural-language guidance injected only when
   a matching file changed (e.g. "in `**/*.sql`, flag full-table locks").
 - **Incremental review** — on a re-review, loupe reassesses only the in-scope

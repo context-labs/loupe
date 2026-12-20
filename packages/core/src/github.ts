@@ -417,6 +417,10 @@ export type LastReviewedCheckpoint =
   | { readonly unknown: true; readonly reason: string };
 
 function inferLegacyTruncatedOnlyStreak(sectionBody: string): number {
+  // Only infer legacy streak=1 for Turn-capped summaries that have no other
+  // degradation. Legacy fallback summaries did not serialize `failedShards`, so
+  // they cannot rule out partial shard or fallback-batch failures and must
+  // start at 0 until a new run writes a structured `truncatedStreak` row.
   if (!/\*\*Turn-capped:\*\*/.test(sectionBody)) return 0;
   // Bail out if the degraded summary also reports any non-truncation failure.
   if (
@@ -4794,17 +4798,44 @@ export function isTruncatedOnlyDegraded(d: ReviewDiagnostics): boolean {
   );
 }
 
+/**
+ * True when soft coverage degradation (`truncatedLegs`, `fallbackLegs`, or
+ * full-coverage headless `mode === "fallback"`) is the ONLY reason the run is
+ * degraded (no crashed legs, no uncovered files, no failed shards, no verify
+ * failure, no malformed/salvaged drops, and known incremental history).
+ * Eligible for the bounded 2-attempt checkpoint advancement cap so repeated
+ * turn-caps or diff-only fallbacks cannot loop infinitely on the full diff.
+ */
+export function isBoundedRecoverableDegraded(d: ReviewDiagnostics): boolean {
+  const hasSoftCoverageDegradation =
+    (d.truncatedLegs?.length ?? 0) > 0 ||
+    (d.fallbackLegs?.length ?? 0) > 0 ||
+    d.mode === "fallback";
+  return (
+    hasSoftCoverageDegradation &&
+    d.verify !== "invalid" &&
+    d.verify !== "failed" &&
+    d.incremental !== "unknown" &&
+    d.malformedDropped.findings + d.malformedDropped.concerns === 0 &&
+    d.salvagedFindings === 0 &&
+    d.degradedLegs.length === 0 &&
+    (d.uncoveredFiles ?? 0) === 0 &&
+    (d.failedShards ?? 0) === 0
+  );
+}
+
 export type TruncatedCheckpointDecision = {
   /** Advance `sha=` to `headSha` on the degraded marker to break stuck-baseline replay loops. */
   readonly advanceCheckpoint: boolean;
-  /** Next consecutive truncated-only streak persisted on the summary row (0 when clean, hard-degraded, or just advanced). */
+  /** Next consecutive recoverable-degraded streak persisted on the summary row (0 when clean, hard-degraded, or just advanced). */
   readonly nextTruncatedStreak: number;
 };
 
 /**
- * Pure state-machine transition deciding whether a `truncatedLegs`-only
- * degraded run holds its prior baseline for retry or advances `sha=` to
- * `headSha` to bound consecutive stuck-baseline replays.
+ * Pure state-machine transition deciding whether a soft-degraded
+ * (`truncatedLegs` / `fallbackLegs` / full-coverage `fallback`) run holds its
+ * prior baseline for retry or advances `sha=` to `headSha` to bound
+ * consecutive stuck-baseline replays.
  */
 export function resolveTruncatedCheckpointDecision(input: {
   readonly diagnostics: ReviewDiagnostics;
@@ -4821,7 +4852,7 @@ export function resolveTruncatedCheckpointDecision(input: {
   if (input.scopeFiltered) {
     return { advanceCheckpoint: false, nextTruncatedStreak: prior };
   }
-  if (!isTruncatedOnlyDegraded(input.diagnostics)) {
+  if (!isBoundedRecoverableDegraded(input.diagnostics)) {
     return { advanceCheckpoint: false, nextTruncatedStreak: 0 };
   }
   const cap = Math.max(
@@ -4972,6 +5003,10 @@ export function renderDiagnostics(
       : "";
     rows.push(
       `- **Turn-capped:** ${cleanTruncated.join(", ")} (hit max-turns wrap-up${incompleteFilesNote}${checkpointNote})`,
+    );
+  } else if (d.truncatedCheckpointAdvanced) {
+    rows.push(
+      "- **Checkpoint:** advanced after repeated degraded fallback runs so subsequent pushes only review new changes (run `@loupe review` for a full re-review)",
     );
   }
   const metrics = formatRunMetrics(d);
@@ -10593,16 +10628,17 @@ export async function postReview(
   }
 
   // Never advance the incremental baseline past a degraded review unless it is
-  // a repeated turn-capped (`truncatedLegs`-only) run that reached the replay
-  // cap; in that case advance `sha=` to `opts.headSha` while keeping
-  // `degraded=1 attemptedSha=<headSha>` so the run remains visibly degraded
-  // (neutral check-run, no stale dismissal, no ghost thread resolution).
-  const truncatedOnlyDegraded =
+  // a repeated soft-degraded (`truncatedLegs` / `fallbackLegs` / full-coverage
+  // `fallback`) run that reached the replay cap; in that case advance `sha=` to
+  // `opts.headSha` while keeping `degraded=1 attemptedSha=<headSha>` so the run
+  // remains visibly degraded (neutral check-run, no stale dismissal, no ghost
+  // thread resolution).
+  const recoverableDegraded =
     degraded &&
     effectiveDiagnostics !== undefined &&
-    isTruncatedOnlyDegraded(effectiveDiagnostics);
+    isBoundedRecoverableDegraded(effectiveDiagnostics);
   const advanceTruncatedCheckpoint =
-    truncatedOnlyDegraded && Boolean(opts.advanceDegradedCheckpoint);
+    recoverableDegraded && Boolean(opts.advanceDegradedCheckpoint);
   const priorCompleteSha =
     opts.priorSha && GIT_FULL_SHA_RE.test(opts.priorSha)
       ? opts.priorSha
@@ -10632,7 +10668,7 @@ export async function postReview(
           opts.patchState,
           commentScope ? { scope: commentScope } : undefined,
         )
-      : truncatedOnlyDegraded && opts.partialPatchState
+      : recoverableDegraded && opts.partialPatchState
         ? encodePartialPatchesMarker(
             opts.reviewerName,
             opts.partialPatchState,
@@ -10642,7 +10678,7 @@ export async function postReview(
   const persistedTruncatedStreak = opts.preserveScopedCheckpoint
     ? undefined
     : degraded && !advanceTruncatedCheckpoint
-      ? truncatedOnlyDegraded &&
+      ? recoverableDegraded &&
         opts.truncatedStreak !== undefined &&
         opts.truncatedStreak > 0
         ? opts.truncatedStreak

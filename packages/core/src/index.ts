@@ -40,9 +40,9 @@ import {
   fetchPullContext,
   getLastReviewedCheckpoint,
   isBotLogin,
+  isBoundedRecoverableDegraded,
   isDegraded,
   isSemanticallyMatchingFinding,
-  isTruncatedOnlyDegraded,
   listOpenLoupeFindingsDetailed,
   listResolvedLoupeFindings,
   minimalGitEnv,
@@ -1752,6 +1752,8 @@ export type ProducedReview = {
   readonly resolvedThreads?: readonly OpenLoupeFinding[];
   /** Findings suppressed by pre-verification dismissal filtering, retained for thread reconciliation. */
   readonly dismissedFindings?: readonly Finding[];
+  /** Warnings trimmed by the pre-verification comment cap, retained for thread reconciliation only so existing open threads are not falsely resolved. */
+  readonly preVerifyCappedFindings?: readonly Finding[];
   /**
    * Compact per-file `git patch-id --stable` state persisted alongside the
    * reviewer's summary marker on clean, non-degraded runs.
@@ -1876,7 +1878,10 @@ export function reviewResultFromProduced(
     overflow: capped.overflow,
     concerns: produced.review.concerns,
     dropped: produced.dropped,
-    diagnostics: { ...diagnostics, cappedDropped: capped.overflow.length },
+    diagnostics: {
+      ...diagnostics,
+      cappedDropped: (diagnostics.cappedDropped ?? 0) + capped.overflow.length,
+    },
   };
 }
 
@@ -2209,6 +2214,7 @@ async function publishReviewDetailed(
   ];
   const suppressedForPost: readonly Finding[] = [
     ...(opts?.suppressedFindings ?? []),
+    ...(produced.preVerifyCappedFindings ?? []),
     ...dismissedForReconciliation,
   ];
   const dismissedDropped =
@@ -2233,7 +2239,7 @@ async function publishReviewDetailed(
     ...baseDiagnostics,
     dismissedDropped: baseDiagnostics.dismissedDropped + dismissedDropped,
     offDiff: droppedFiltered.kept.length,
-    cappedDropped: overflow.length,
+    cappedDropped: (baseDiagnostics.cappedDropped ?? 0) + overflow.length,
   };
   const commentCap = produced.commentCap ?? DEFAULT_MAX_COMMENTS;
   const blastRadius = !produced.review.diagram
@@ -4612,6 +4618,7 @@ async function produceReviewCore(input: {
       diffInlined: boolean;
       fallbackCoveredPaths?: ReadonlySet<string>;
       fallbackPatchCoveredPaths?: ReadonlySet<string>;
+      failedFallbackBatchCount?: number;
     };
 
     const produceOne = async (
@@ -4738,6 +4745,7 @@ async function produceReviewCore(input: {
       let resolvedFallbackModel: string | undefined;
       let fallbackCoveredPaths: ReadonlySet<string> | undefined;
       let fallbackPatchCoveredPaths: ReadonlySet<string> | undefined;
+      let failedFallbackBatchCount = 0;
       let rawPrimary: string | undefined;
       let primaryFailed = false;
       let primaryErr: unknown;
@@ -5063,10 +5071,11 @@ async function produceReviewCore(input: {
             ),
             salvagedFindings: batchParsed.flatMap((b) => b.salvagedFindings),
           };
+          failedFallbackBatchCount = failedBatchErrors.length;
           const covered = new Set<string>();
           for (const { batch } of survivingBatches) {
             for (const p of diffFilesIncludedInBudget(
-              batch,
+              batch.filter((f) => f.patch !== undefined),
               HEADLESS_DIFF_MAX_CHARS,
             )) {
               covered.add(p);
@@ -5102,11 +5111,21 @@ async function produceReviewCore(input: {
           });
           parsed = parseReviewOutput(fallbackRaw);
           const shown = diffFilesIncludedInBudget(
-            fallbackFiles,
+            fallbackFiles.filter((f) => f.patch !== undefined),
             HEADLESS_DIFF_MAX_CHARS,
           );
           fallbackCoveredPaths = shown;
           fallbackPatchCoveredPaths = shown;
+        }
+        if (
+          failedFallbackBatchCount === 0 &&
+          fallbackCoveredPaths !== undefined &&
+          fallbackFiles.some((f) => !fallbackCoveredPaths?.has(f.path))
+        ) {
+          // Incomplete fallback coverage (truncated or missing patch) marks
+          // this fallback shard failed so sibling ensemble coverage cannot
+          // mask it into advancing the checkpoint.
+          failedFallbackBatchCount = 1;
         }
         ranAgentic = false;
         ranFallback = true;
@@ -5201,6 +5220,7 @@ async function produceReviewCore(input: {
         diffInlined: Boolean(runOpts?.diffInlined),
         ...(fallbackCoveredPaths ? { fallbackCoveredPaths } : {}),
         ...(fallbackPatchCoveredPaths ? { fallbackPatchCoveredPaths } : {}),
+        ...(failedFallbackBatchCount > 0 ? { failedFallbackBatchCount } : {}),
       };
     };
 
@@ -5235,11 +5255,12 @@ async function produceReviewCore(input: {
           resolvedModel: res.resolvedModel,
           ranFallback: res.ranFallback,
           truncated,
-          failedShardCount: 0,
+          failedShardCount: res.failedFallbackBatchCount ?? 0,
           coveredPaths: usedHeadless
             ? (res.fallbackCoveredPaths ?? shownPaths)
             : shownPaths,
-          patchCoveredPaths: truncated ? new Set<string>() : shownPaths,
+          patchCoveredPaths:
+            truncated || res.ranFallback ? new Set<string>() : shownPaths,
         };
       }
       const limiter = getShardLimiter(leg);
@@ -5335,7 +5356,7 @@ async function produceReviewCore(input: {
           ? (s.res.fallbackCoveredPaths ?? shownPaths)
           : s.plan.shard.paths;
         for (const p of shardCovered) coveredPaths.add(p);
-        if (!shardTruncated) {
+        if (!shardTruncated && !s.res.ranFallback) {
           for (const p of shownPaths) patchCoveredPaths.add(p);
         }
       }
@@ -5381,7 +5402,12 @@ async function produceReviewCore(input: {
         resolvedModel,
         ranFallback: surviving.some((s) => s.res.ranFallback),
         truncated: surviving.some((s) => s.res.wrapUpHit && !s.res.diffInlined),
-        failedShardCount: failedShards.length,
+        failedShardCount:
+          failedShards.length +
+          surviving.reduce(
+            (sum, s) => sum + (s.res.failedFallbackBatchCount ?? 0),
+            0,
+          ),
         coveredPaths,
         patchCoveredPaths,
       };
@@ -5987,6 +6013,38 @@ async function produceReviewCore(input: {
       }
     }
 
+    const commentCap = req.maxComments ?? DEFAULT_MAX_COMMENTS;
+    const preVerifyCappedWarnings: Finding[] = [];
+    const preVerifyReconciliationFindings: Finding[] = [];
+    if (req.verify !== false) {
+      // Apply the comment cap before verification on verifiable severities so
+      // warnings ranked below maxComments never burn verifier calls or leak
+      // unverified into overflow. Always keep every blocker in the
+      // verification set; nits bypass verification (0 verifier calls) and flow
+      // cleanly into cross-reviewer dedup and publish-time overflow ranking.
+      // Retained in `preVerifyCappedFindings` for prior-thread reconciliation
+      // only so matching active open threads are never falsely marked fixed.
+      const blockerCount = inline.filter(
+        (f) => f.severity === "blocker",
+      ).length;
+      let warningBudget = Math.max(0, commentCap - blockerCount);
+      const keptBeforeVerify: Finding[] = [];
+      for (const f of inline) {
+        if (f.severity === "blocker" || f.severity === "nit") {
+          keptBeforeVerify.push(f);
+        } else if (warningBudget > 0) {
+          keptBeforeVerify.push(f);
+          warningBudget -= 1;
+        } else {
+          preVerifyCappedWarnings.push(f);
+          preVerifyReconciliationFindings.push(f);
+        }
+      }
+      if (preVerifyCappedWarnings.length > 0) {
+        inline = keptBeforeVerify;
+      }
+    }
+
     const baseVerifyOpts = {
       cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
       conventions: conventions.text || undefined,
@@ -6039,7 +6097,7 @@ async function produceReviewCore(input: {
         ? (req.verifyHarnessEnv ?? req.harnessEnv)
         : req.harnessEnv,
       model: req.verifyModel ?? req.model,
-      reasoning: req.verifyReasoning ?? req.reasoning,
+      reasoning: req.reasoning,
       maxTurns: req.maxTurns,
       cacheRetention: req.cacheRetention,
     };
@@ -6072,7 +6130,7 @@ async function produceReviewCore(input: {
       harness: leg.harness,
       harnessEnv: leg.harnessEnv,
       model: leg.effectiveModel,
-      reasoning: req.verifyReasoning ?? leg.reasoning,
+      reasoning: leg.reasoning,
       maxTurns: leg.maxTurns,
       cacheRetention: leg.cacheRetention,
     });
@@ -6196,29 +6254,104 @@ async function produceReviewCore(input: {
 
     // Verification pass: a second opinion that drops false positives and
     // calibrates over-inflated severities. Runs after both a single-model
-    // review and an ensemble merge. Majority verification and ensemble minority
-    // verification run concurrently via Promise.all to halve wall-clock latency.
-    const shouldVerifyMajority =
-      req.verify !== false && (inline.length > 0 || review.concerns.length > 0);
-    const minorityGroups = new Map<
-      string,
-      { target: EnsembleVerifierTarget; indices: number[] }
-    >();
+    // review and an ensemble merge. Nit findings and concerns skip agentic
+    // verification; majority and minority candidates targeting the same
+    // verifier share one verify call instead of spawning two sessions.
+    type VerifyGroup = {
+      readonly target: EnsembleVerifierTarget;
+      readonly majorityFindingIndices: number[];
+      readonly minorityFindingIndices: number[];
+      readonly concernIndices: number[];
+    };
+    const verifyGroups = new Map<string, VerifyGroup>();
+    const ensureVerifyGroup = (target: EnsembleVerifierTarget): VerifyGroup => {
+      let group = verifyGroups.get(target.key);
+      if (!group) {
+        group = {
+          target,
+          majorityFindingIndices: [],
+          minorityFindingIndices: [],
+          concernIndices: [],
+        };
+        verifyGroups.set(target.key, group);
+      }
+      return group;
+    };
+
+    const passthroughMajorityFindingIndices = new Set<number>();
+    const passthroughConcernIndices = new Set<number>();
+    let hasVerifiableMajority = false;
     let minorityCandidateCount = 0;
     let skippedUnverifiableMinority = 0;
-    if (ensembleLegs && req.verify !== false && uncertain.length > 0) {
-      uncertain.forEach((f, idx) => {
-        if (f.severity !== "blocker" && f.severity !== "warning") return;
-        const target = pickNonAuthorVerifier(findingAuthorVoters(f), false);
-        if (!target) {
-          skippedUnverifiableMinority += 1;
+
+    if (req.verify !== false) {
+      inline.forEach((f, idx) => {
+        if (f.severity === "nit") {
+          passthroughMajorityFindingIndices.add(idx);
           return;
         }
-        minorityCandidateCount += 1;
-        const group = minorityGroups.get(target.key);
-        if (group) group.indices.push(idx);
-        else minorityGroups.set(target.key, { target, indices: [idx] });
+        const target = pickNonAuthorVerifier(findingAuthorVoters(f), true);
+        if (target) {
+          ensureVerifyGroup(target).majorityFindingIndices.push(idx);
+          hasVerifiableMajority = true;
+        } else {
+          passthroughMajorityFindingIndices.add(idx);
+        }
       });
+      review.concerns.forEach((c, idx) => {
+        if (c.severity === "nit") {
+          passthroughConcernIndices.add(idx);
+          return;
+        }
+        const concernAuthors = c.model ? [normalizeModelId(c.model)] : [];
+        const target = pickNonAuthorVerifier(concernAuthors, true);
+        if (target) {
+          ensureVerifyGroup(target).concernIndices.push(idx);
+          hasVerifiableMajority = true;
+        } else {
+          passthroughConcernIndices.add(idx);
+        }
+      });
+
+      if (ensembleLegs && uncertain.length > 0) {
+        const majorityHighSeverityCount = inline.filter(
+          (f) => f.severity === "blocker" || f.severity === "warning",
+        ).length;
+        let verifiedMinorityBlockerCount = 0;
+        // Always verify every minority blocker (never skip verifying a blocker).
+        uncertain.forEach((f, idx) => {
+          if (f.severity !== "blocker") return;
+          const target = pickNonAuthorVerifier(findingAuthorVoters(f), false);
+          if (!target) {
+            skippedUnverifiableMinority += 1;
+            return;
+          }
+          minorityCandidateCount += 1;
+          verifiedMinorityBlockerCount += 1;
+          ensureVerifyGroup(target).minorityFindingIndices.push(idx);
+        });
+        // Cap minority warnings to remaining comment slots so excess warnings
+        // never burn verifier calls when higher-priority findings fill the cap.
+        let remainingMinorityWarningSlots = Math.max(
+          0,
+          commentCap - majorityHighSeverityCount - verifiedMinorityBlockerCount,
+        );
+        uncertain.forEach((f, idx) => {
+          if (f.severity !== "warning") return;
+          if (remainingMinorityWarningSlots <= 0) {
+            preVerifyReconciliationFindings.push(f);
+            return;
+          }
+          const target = pickNonAuthorVerifier(findingAuthorVoters(f), false);
+          if (!target) {
+            skippedUnverifiableMinority += 1;
+            return;
+          }
+          minorityCandidateCount += 1;
+          remainingMinorityWarningSlots -= 1;
+          ensureVerifyGroup(target).minorityFindingIndices.push(idx);
+        });
+      }
     }
     if (skippedUnverifiableMinority > 0) {
       logger.debug(
@@ -6226,13 +6359,8 @@ async function produceReviewCore(input: {
         { skipped: skippedUnverifiableMinority },
       );
     }
-    const shouldVerifyMinority = minorityGroups.size > 0;
 
-    if (
-      (shouldVerifyMajority || shouldVerifyMinority) &&
-      hasCheckout &&
-      !diffPath
-    ) {
+    if (verifyGroups.size > 0 && hasCheckout && !diffPath) {
       diffLease = acquireDiffFile(scopedFiles, logger, req.runCache);
       diffPath = diffLease.path;
     }
@@ -6246,50 +6374,47 @@ async function produceReviewCore(input: {
           }
         : baseVerifyOpts;
 
-    const majorityPromise = shouldVerifyMajority
-      ? (() => {
-          const majorityGroups = new Map<
-            string,
-            {
-              target: EnsembleVerifierTarget;
-              findingIndices: number[];
-              concernIndices: number[];
-            }
-          >();
-          const addToMajorityGroup = (
-            target: EnsembleVerifierTarget,
-            findingIdx?: number,
-            concernIdx?: number,
-          ): void => {
-            let group = majorityGroups.get(target.key);
-            if (!group) {
-              group = { target, findingIndices: [], concernIndices: [] };
-              majorityGroups.set(target.key, group);
-            }
-            if (findingIdx !== undefined) group.findingIndices.push(findingIdx);
-            if (concernIdx !== undefined) group.concernIndices.push(concernIdx);
-          };
-
-          inline.forEach((f, idx) => {
-            const target = pickNonAuthorVerifier(findingAuthorVoters(f), true);
-            if (target) addToMajorityGroup(target, idx, undefined);
-          });
-          review.concerns.forEach((c, idx) => {
-            const concernAuthors = c.model ? [normalizeModelId(c.model)] : [];
-            const target = pickNonAuthorVerifier(concernAuthors, true);
-            if (target) addToMajorityGroup(target, undefined, idx);
-          });
-
-          const multiGroup = majorityGroups.size > 1;
-          return Promise.all(
-            [...majorityGroups.values()].map(
-              async ({ target, findingIndices, concernIndices }) => {
-                const batchFindings = findingIndices
+    const multiGroup = verifyGroups.size > 1;
+    const verifyOutcomes =
+      verifyGroups.size > 0
+        ? await Promise.all(
+            [...verifyGroups.values()].map(
+              async ({
+                target,
+                majorityFindingIndices,
+                minorityFindingIndices,
+                concernIndices,
+              }) => {
+                const majorityCount = majorityFindingIndices.length;
+                const minorityCount = minorityFindingIndices.length;
+                const hasMajorityInGroup =
+                  majorityCount > 0 || concernIndices.length > 0;
+                const hasMinorityInGroup = minorityCount > 0;
+                const majorityBatchFindings = majorityFindingIndices
                   .map((i) => inline[i])
                   .filter((f): f is Finding => f !== undefined);
+                const minorityBatchFindings = minorityFindingIndices
+                  .map((i) => uncertain[i])
+                  .filter((f): f is Finding => f !== undefined);
+                const batchFindings = [
+                  ...majorityBatchFindings,
+                  ...minorityBatchFindings,
+                ];
                 const batchConcerns = concernIndices
                   .map((i) => review.concerns[i])
                   .filter((c): c is Concern => c !== undefined);
+
+                const primaryCacheSuffix =
+                  !hasMajorityInGroup && hasMinorityInGroup
+                    ? `minority/${target.harness.name}`
+                    : hasMajorityInGroup && hasMinorityInGroup
+                      ? multiGroup
+                        ? `combined/${target.harness.name}`
+                        : undefined
+                      : multiGroup
+                        ? `majority/${target.harness.name}`
+                        : undefined;
+
                 const v = await verifyInline(
                   req,
                   cacheKeyPrefix,
@@ -6300,7 +6425,8 @@ async function produceReviewCore(input: {
                   hasCheckout,
                   {
                     ...effectiveVerifyOpts,
-                    ...(target !== defaultVerifier
+                    ...(target !== defaultVerifier ||
+                    (!hasMajorityInGroup && hasMinorityInGroup)
                       ? {
                           harness: target.harness,
                           harnessEnv: target.harnessEnv,
@@ -6310,11 +6436,64 @@ async function produceReviewCore(input: {
                           cacheRetention: target.cacheRetention,
                         }
                       : {}),
-                    ...(multiGroup
-                      ? { cacheSuffix: `majority/${target.harness.name}` }
+                    ...(primaryCacheSuffix
+                      ? { cacheSuffix: primaryCacheSuffix }
+                      : {}),
+                    ...(hasMinorityInGroup
+                      ? majorityCount > 0
+                        ? {
+                            sameBatchDuplicateBaseCount: majorityCount,
+                            minorityStartIdx: majorityCount,
+                          }
+                        : {
+                            confirmedFindings: inline,
+                            minorityStartIdx: 0,
+                          }
                       : {}),
                   },
                 );
+
+                // Normalize every duplicateOf reference into a tagged target
+                // (either an original `inline` index or an earlier minority
+                // local index in the same group) so merged, fallback, and
+                // minority-only passes share one resolution path.
+                type NormalizedDuplicateTarget =
+                  | { readonly kind: "inline"; readonly origInlineIdx: number }
+                  | {
+                      readonly kind: "minority";
+                      readonly groupLocalIdx: number;
+                    };
+                const normalizedDuplicateOfByLocalIdx = new Map<
+                  number,
+                  NormalizedDuplicateTarget
+                >();
+                if (hasMinorityInGroup) {
+                  for (const [localIdx, dup] of v.duplicateOfByIdx) {
+                    if (localIdx < majorityCount) continue;
+                    if (majorityCount > 0) {
+                      if (dup < majorityCount) {
+                        const origInlineIdx = majorityFindingIndices[dup];
+                        if (origInlineIdx !== undefined) {
+                          normalizedDuplicateOfByLocalIdx.set(localIdx, {
+                            kind: "inline",
+                            origInlineIdx,
+                          });
+                        }
+                      } else if (dup < localIdx) {
+                        normalizedDuplicateOfByLocalIdx.set(localIdx, {
+                          kind: "minority",
+                          groupLocalIdx: dup,
+                        });
+                      }
+                    } else {
+                      normalizedDuplicateOfByLocalIdx.set(localIdx, {
+                        kind: "inline",
+                        origInlineIdx: dup,
+                      });
+                    }
+                  }
+                }
+
                 const failedVerifiers: string[] = [];
                 const recordFailedVerifier = (
                   t: EnsembleVerifierTarget,
@@ -6328,8 +6507,10 @@ async function produceReviewCore(input: {
                 if (v.status !== "failed" && v.status !== "invalid") {
                   return {
                     target,
-                    findingIndices,
+                    majorityFindingIndices,
+                    minorityFindingIndices,
                     concernIndices,
+                    normalizedDuplicateOfByLocalIdx,
                     v,
                     failedVerifiers,
                   };
@@ -6338,8 +6519,10 @@ async function produceReviewCore(input: {
                   recordFailedVerifier(target);
                   return {
                     target,
-                    findingIndices,
+                    majorityFindingIndices,
+                    minorityFindingIndices,
                     concernIndices,
+                    normalizedDuplicateOfByLocalIdx,
                     v,
                     failedVerifiers,
                   };
@@ -6349,38 +6532,31 @@ async function produceReviewCore(input: {
                 // the failed/invalid pass and attempt bounded 1-hop fallback to
                 // another ensemble leg (preferring non-author legs and bypassing
                 // any explicit verifier short-circuit).
-                const fallbackGroups = new Map<
-                  string,
-                  {
-                    target: EnsembleVerifierTarget;
-                    localFindingIndices: number[];
-                    localConcernIndices: number[];
-                  }
-                >();
-                const addToFallbackGroup = (
+                type FallbackGroup = {
+                  readonly target: EnsembleVerifierTarget;
+                  readonly localMajorityIndices: number[];
+                  readonly localMinorityIndices: number[];
+                  readonly localConcernIndices: number[];
+                };
+                const fallbackGroups = new Map<string, FallbackGroup>();
+                const ensureFallbackGroup = (
                   fbTarget: EnsembleVerifierTarget,
-                  localFindingIdx?: number,
-                  localConcernIdx?: number,
-                ): void => {
+                ): FallbackGroup => {
                   let group = fallbackGroups.get(fbTarget.key);
                   if (!group) {
                     group = {
                       target: fbTarget,
-                      localFindingIndices: [],
+                      localMajorityIndices: [],
+                      localMinorityIndices: [],
                       localConcernIndices: [],
                     };
                     fallbackGroups.set(fbTarget.key, group);
                   }
-                  if (localFindingIdx !== undefined) {
-                    group.localFindingIndices.push(localFindingIdx);
-                  }
-                  if (localConcernIdx !== undefined) {
-                    group.localConcernIndices.push(localConcernIdx);
-                  }
+                  return group;
                 };
 
                 let unrecoveredWithoutFallback = 0;
-                findingIndices.forEach((origIdx, localIdx) => {
+                majorityFindingIndices.forEach((origIdx, localIdx) => {
                   if (
                     v.confirmedIds.has(localIdx) ||
                     v.rejectedIds.has(localIdx)
@@ -6401,7 +6577,35 @@ async function produceReviewCore(input: {
                     unrecoveredWithoutFallback += 1;
                     return;
                   }
-                  addToFallbackGroup(fbTarget, localIdx, undefined);
+                  ensureFallbackGroup(fbTarget).localMajorityIndices.push(
+                    localIdx,
+                  );
+                });
+                minorityFindingIndices.forEach((uncertainIdx, mIdx) => {
+                  const localIdx = majorityCount + mIdx;
+                  if (
+                    v.confirmedIds.has(localIdx) ||
+                    v.rejectedIds.has(localIdx)
+                  ) {
+                    return;
+                  }
+                  const f = uncertain[uncertainIdx];
+                  if (!f) return;
+                  const fbTarget = pickNonAuthorVerifier(
+                    findingAuthorVoters(f),
+                    false,
+                    {
+                      bypassExplicitVerifier: true,
+                      excludeTarget: target,
+                    },
+                  );
+                  if (!fbTarget) {
+                    unrecoveredWithoutFallback += 1;
+                    return;
+                  }
+                  ensureFallbackGroup(fbTarget).localMinorityIndices.push(
+                    localIdx,
+                  );
                 });
                 concernIndices.forEach((origIdx, localIdx) => {
                   if (
@@ -6423,22 +6627,26 @@ async function produceReviewCore(input: {
                     unrecoveredWithoutFallback += 1;
                     return;
                   }
-                  addToFallbackGroup(fbTarget, undefined, localIdx);
+                  ensureFallbackGroup(fbTarget).localConcernIndices.push(
+                    localIdx,
+                  );
                 });
 
                 if (fallbackGroups.size === 0) {
                   recordFailedVerifier(target);
                   return {
                     target,
-                    findingIndices,
+                    majorityFindingIndices,
+                    minorityFindingIndices,
                     concernIndices,
+                    normalizedDuplicateOfByLocalIdx,
                     v,
                     failedVerifiers,
                   };
                 }
 
                 logger.warn(
-                  "Majority verification failed; falling back to panel verifier",
+                  "Verification failed; falling back to panel verifier",
                   {
                     failedVerifier: target.model ?? target.harness.name,
                     status: v.status,
@@ -6477,17 +6685,31 @@ async function produceReviewCore(input: {
                   [...fallbackGroups.values()].map(
                     async ({
                       target: fbTarget,
-                      localFindingIndices,
+                      localMajorityIndices,
+                      localMinorityIndices,
                       localConcernIndices,
                     }) => {
-                      const fbFindings = localFindingIndices
+                      const fbMajorityFindings = localMajorityIndices
                         .map((localIdx) => {
-                          const origIdx = findingIndices[localIdx];
+                          const origIdx = majorityFindingIndices[localIdx];
                           return origIdx !== undefined
                             ? inline[origIdx]
                             : undefined;
                         })
                         .filter((f): f is Finding => f !== undefined);
+                      const fbMinorityFindings = localMinorityIndices
+                        .map((localIdx) => {
+                          const uIdx =
+                            minorityFindingIndices[localIdx - majorityCount];
+                          return uIdx !== undefined
+                            ? uncertain[uIdx]
+                            : undefined;
+                        })
+                        .filter((f): f is Finding => f !== undefined);
+                      const fbFindings = [
+                        ...fbMajorityFindings,
+                        ...fbMinorityFindings,
+                      ];
                       const fbConcerns = localConcernIndices
                         .map((localIdx) => {
                           const origIdx = concernIndices[localIdx];
@@ -6496,6 +6718,16 @@ async function produceReviewCore(input: {
                             : undefined;
                         })
                         .filter((c): c is Concern => c !== undefined);
+                      const fbMajCount = localMajorityIndices.length;
+                      const fbHasMin = localMinorityIndices.length > 0;
+                      const fbHasMaj =
+                        fbMajCount > 0 || localConcernIndices.length > 0;
+                      const fbPrefix =
+                        !fbHasMaj && fbHasMin
+                          ? "minority-fallback"
+                          : fbHasMaj && fbHasMin
+                            ? "combined-fallback"
+                            : "majority-fallback";
                       const fbV = await verifyInline(
                         req,
                         cacheKeyPrefix,
@@ -6512,12 +6744,24 @@ async function produceReviewCore(input: {
                           reasoning: fbTarget.reasoning,
                           maxTurns: fbTarget.maxTurns,
                           cacheRetention: fbTarget.cacheRetention,
-                          cacheSuffix: `majority-fallback/${fbTarget.harness.name}/${target.key}`,
+                          cacheSuffix: `${fbPrefix}/${fbTarget.harness.name}/${target.key}`,
+                          ...(fbHasMin
+                            ? fbMajCount > 0
+                              ? {
+                                  sameBatchDuplicateBaseCount: fbMajCount,
+                                  minorityStartIdx: fbMajCount,
+                                }
+                              : {
+                                  confirmedFindings: inline,
+                                  minorityStartIdx: 0,
+                                }
+                            : {}),
                         },
                       );
                       return {
                         fbTarget,
-                        localFindingIndices,
+                        localMajorityIndices,
+                        localMinorityIndices,
                         localConcernIndices,
                         fbV,
                       };
@@ -6527,7 +6771,8 @@ async function produceReviewCore(input: {
 
                 for (const {
                   fbTarget,
-                  localFindingIndices,
+                  localMajorityIndices,
+                  localMinorityIndices,
                   localConcernIndices,
                   fbV,
                 } of fbResults) {
@@ -6550,7 +6795,19 @@ async function produceReviewCore(input: {
                     recordFailedVerifier(target);
                     recordFailedVerifier(fbTarget);
                   }
-                  localFindingIndices.forEach((origLocalIdx, fbLocalIdx) => {
+                  const fbMajCount = localMajorityIndices.length;
+                  localMajorityIndices.forEach((origLocalIdx, fbLocalIdx) => {
+                    if (fbV.confirmedIds.has(fbLocalIdx)) {
+                      mergedConfirmedIds.add(origLocalIdx);
+                      const kept = fbV.keptByIdx.get(fbLocalIdx);
+                      if (kept) mergedKeptByIdx.set(origLocalIdx, kept);
+                    } else if (fbV.rejectedIds.has(fbLocalIdx)) {
+                      mergedRejectedIds.add(origLocalIdx);
+                      mergedKeptByIdx.delete(origLocalIdx);
+                    }
+                  });
+                  localMinorityIndices.forEach((origLocalIdx, mIdx) => {
+                    const fbLocalIdx = fbMajCount + mIdx;
                     if (fbV.confirmedIds.has(fbLocalIdx)) {
                       mergedConfirmedIds.add(origLocalIdx);
                       const kept = fbV.keptByIdx.get(fbLocalIdx);
@@ -6558,6 +6815,41 @@ async function produceReviewCore(input: {
                       const dup = fbV.duplicateOfByIdx.get(fbLocalIdx);
                       if (dup !== undefined) {
                         mergedDuplicateOfByIdx.set(origLocalIdx, dup);
+                        if (fbMajCount > 0) {
+                          if (dup < fbMajCount) {
+                            const origMajLocal = localMajorityIndices[dup];
+                            const origInlineIdx =
+                              origMajLocal !== undefined
+                                ? majorityFindingIndices[origMajLocal]
+                                : undefined;
+                            if (origInlineIdx !== undefined) {
+                              normalizedDuplicateOfByLocalIdx.set(
+                                origLocalIdx,
+                                { kind: "inline", origInlineIdx },
+                              );
+                            }
+                          } else if (dup < fbLocalIdx) {
+                            const origMinLocal =
+                              localMinorityIndices[dup - fbMajCount];
+                            if (
+                              origMinLocal !== undefined &&
+                              origMinLocal < origLocalIdx
+                            ) {
+                              normalizedDuplicateOfByLocalIdx.set(
+                                origLocalIdx,
+                                {
+                                  kind: "minority",
+                                  groupLocalIdx: origMinLocal,
+                                },
+                              );
+                            }
+                          }
+                        } else {
+                          normalizedDuplicateOfByLocalIdx.set(origLocalIdx, {
+                            kind: "inline",
+                            origInlineIdx: dup,
+                          });
+                        }
                       }
                     } else if (fbV.rejectedIds.has(fbLocalIdx)) {
                       mergedRejectedIds.add(origLocalIdx);
@@ -6588,7 +6880,7 @@ async function produceReviewCore(input: {
                 }
 
                 const mergedKept: Finding[] = [];
-                for (let i = 0; i < findingIndices.length; i++) {
+                for (let i = 0; i < batchFindings.length; i++) {
                   const f = mergedKeptByIdx.get(i);
                   if (f) mergedKept.push(f);
                 }
@@ -6600,8 +6892,10 @@ async function produceReviewCore(input: {
 
                 return {
                   target,
-                  findingIndices,
+                  majorityFindingIndices,
+                  minorityFindingIndices,
                   concernIndices,
+                  normalizedDuplicateOfByLocalIdx,
                   v: {
                     ...v,
                     kept: mergedKept,
@@ -6623,230 +6917,13 @@ async function produceReviewCore(input: {
                 };
               },
             ),
-          );
-        })()
-      : Promise.resolve(undefined);
-
-    const minorityPromise = shouldVerifyMinority
-      ? Promise.all(
-          [...minorityGroups.values()].map(async ({ target, indices }) => {
-            const batchFindings = indices
-              .map((i) => uncertain[i])
-              .filter((f): f is Finding => f !== undefined);
-            const mv = await verifyInline(
-              req,
-              cacheKeyPrefix,
-              files,
-              batchFindings,
-              [],
-              harnessCwd,
-              hasCheckout,
-              {
-                ...effectiveVerifyOpts,
-                harness: target.harness,
-                harnessEnv: target.harnessEnv,
-                model: target.model,
-                reasoning: target.reasoning,
-                maxTurns: target.maxTurns,
-                cacheRetention: target.cacheRetention,
-                cacheSuffix: `minority/${target.harness.name}`,
-                confirmedFindings: inline,
-              },
-            );
-            const failedVerifiers: string[] = [];
-            const recordFailedVerifier = (t: EnsembleVerifierTarget): void => {
-              const label = `verify:${t.model ?? t.harness.name}`;
-              if (!failedVerifiers.includes(label)) {
-                failedVerifiers.push(label);
-              }
-            };
-
-            if (mv.status !== "failed" && mv.status !== "invalid") {
-              return { indices, mv, failedVerifiers };
-            }
-            if (req.signal?.aborted) {
-              recordFailedVerifier(target);
-              return { indices, mv, failedVerifiers };
-            }
-
-            // Collect findings that did not receive a verdict on the failed/invalid
-            // pass and attempt fallback to a non-author panel verifier (bypassing
-            // any explicit verifier short-circuit).
-            const fallbackGroups = new Map<
-              string,
-              { target: EnsembleVerifierTarget; localIndices: number[] }
-            >();
-            let unrecoveredWithoutFallback = 0;
-            indices.forEach((uncertainIdx, localIdx) => {
-              if (
-                mv.confirmedIds.has(localIdx) ||
-                mv.rejectedIds.has(localIdx)
-              ) {
-                return;
-              }
-              const f = uncertain[uncertainIdx];
-              if (!f) return;
-              const fbTarget = pickNonAuthorVerifier(
-                findingAuthorVoters(f),
-                false,
-                {
-                  bypassExplicitVerifier: true,
-                  excludeTarget: target,
-                },
-              );
-              if (!fbTarget) {
-                unrecoveredWithoutFallback += 1;
-                return;
-              }
-              const group = fallbackGroups.get(fbTarget.key);
-              if (group) group.localIndices.push(localIdx);
-              else {
-                fallbackGroups.set(fbTarget.key, {
-                  target: fbTarget,
-                  localIndices: [localIdx],
-                });
-              }
-            });
-
-            if (fallbackGroups.size === 0) {
-              recordFailedVerifier(target);
-              return { indices, mv, failedVerifiers };
-            }
-
-            logger.warn(
-              "Minority verification failed; falling back to non-author panel verifier",
-              {
-                failedVerifier: target.model ?? target.harness.name,
-                status: mv.status,
-                fallbackTargets: [...fallbackGroups.values()].map(
-                  (g) => g.target.model ?? g.target.harness.name,
-                ),
-              },
-            );
-
-            const mergedKeptByIdx = new Map(mv.keptByIdx);
-            const mergedConfirmedIds = new Set(mv.confirmedIds);
-            const mergedRejectedIds = new Set(mv.rejectedIds);
-            const mergedDuplicateOfByIdx = new Map(mv.duplicateOfByIdx);
-            const mergedVerifyModels = [...mv.verifyModels];
-            let effectiveStatus: ReviewDiagnostics["verify"] =
-              unrecoveredWithoutFallback > 0 ? mv.status : "passed";
-            let effectiveVerifyModel = mv.verifyModel;
-            let effectiveVerifyHarness = mv.verifyHarness;
-
-            const fbResults = await Promise.all(
-              [...fallbackGroups.values()].map(
-                async ({ target: fbTarget, localIndices }) => {
-                  const fbFindings = localIndices
-                    .map((localIdx) => {
-                      const uIdx = indices[localIdx];
-                      return uIdx !== undefined ? uncertain[uIdx] : undefined;
-                    })
-                    .filter((f): f is Finding => f !== undefined);
-                  const fbMv = await verifyInline(
-                    req,
-                    cacheKeyPrefix,
-                    files,
-                    fbFindings,
-                    [],
-                    harnessCwd,
-                    hasCheckout,
-                    {
-                      ...effectiveVerifyOpts,
-                      harness: fbTarget.harness,
-                      harnessEnv: fbTarget.harnessEnv,
-                      model: fbTarget.model,
-                      reasoning: fbTarget.reasoning,
-                      maxTurns: fbTarget.maxTurns,
-                      cacheRetention: fbTarget.cacheRetention,
-                      cacheSuffix: `minority-fallback/${fbTarget.harness.name}/${target.key}`,
-                      confirmedFindings: inline,
-                    },
-                  );
-                  return { fbTarget, localIndices, fbMv };
-                },
-              ),
-            );
-
-            for (const { fbTarget, localIndices, fbMv } of fbResults) {
-              for (const m of fbMv.verifyModels) {
-                if (!mergedVerifyModels.includes(m)) mergedVerifyModels.push(m);
-              }
-              if (fbMv.status === "passed") {
-                effectiveVerifyModel = fbMv.verifyModel ?? effectiveVerifyModel;
-                effectiveVerifyHarness = fbMv.verifyHarness;
-              } else {
-                effectiveStatus = mergeVerifyStatus(
-                  effectiveStatus === "passed" ? mv.status : effectiveStatus,
-                  fbMv.status,
-                );
-                recordFailedVerifier(target);
-                recordFailedVerifier(fbTarget);
-              }
-              localIndices.forEach((origLocalIdx, fbLocalIdx) => {
-                if (fbMv.confirmedIds.has(fbLocalIdx)) {
-                  mergedConfirmedIds.add(origLocalIdx);
-                  const kept = fbMv.keptByIdx.get(fbLocalIdx);
-                  if (kept) mergedKeptByIdx.set(origLocalIdx, kept);
-                  const dup = fbMv.duplicateOfByIdx.get(fbLocalIdx);
-                  if (dup !== undefined) {
-                    mergedDuplicateOfByIdx.set(origLocalIdx, dup);
-                  }
-                } else if (fbMv.rejectedIds.has(fbLocalIdx)) {
-                  mergedRejectedIds.add(origLocalIdx);
-                }
-              });
-            }
-
-            if (effectiveStatus !== "passed") {
-              recordFailedVerifier(target);
-            }
-
-            const mergedKept: Finding[] = [];
-            for (let i = 0; i < indices.length; i++) {
-              const f = mergedKeptByIdx.get(i);
-              if (f) mergedKept.push(f);
-            }
-
-            return {
-              indices,
-              mv: {
-                ...mv,
-                kept: mergedKept,
-                keptByIdx: mergedKeptByIdx,
-                confirmedIds: mergedConfirmedIds,
-                rejectedIds: mergedRejectedIds,
-                duplicateOfByIdx: mergedDuplicateOfByIdx,
-                status: effectiveStatus,
-                verifyModel: effectiveVerifyModel,
-                verifyModels: mergedVerifyModels,
-                verifyHarness: effectiveVerifyHarness,
-              },
-              failedVerifiers,
-            };
-          }),
-        )
-      : Promise.resolve(undefined);
-
-    const [majorityOutcomes, minorityOutcomes] = await Promise.all([
-      majorityPromise,
-      minorityPromise,
-    ]);
+          )
+        : undefined;
 
     const verifyDegradedLegs: string[] = [];
     const confirmedInlineIndices = new Map<number, number>();
-    if (majorityOutcomes) {
-      const keptFindingsByIdx = new Map<number, Finding>();
-      const keptConcernsByIdx = new Map<number, Concern>();
-      let anyCalibratedConcerns = false;
-
-      for (const {
-        target,
-        findingIndices,
-        concernIndices,
-        v,
-        failedVerifiers,
-      } of majorityOutcomes) {
+    if (verifyOutcomes) {
+      for (const { target, v, failedVerifiers } of verifyOutcomes) {
         verify = mergeVerifyStatus(verify, v.status);
         recordVerifyAttribution(
           v.verifyModels.length > 0
@@ -6870,8 +6947,29 @@ async function produceReviewCore(input: {
             verifyDegradedLegs.push(label);
           }
         }
+      }
+    }
+
+    if (verifyOutcomes && hasVerifiableMajority) {
+      const keptFindingsByIdx = new Map<number, Finding>();
+      for (const idx of passthroughMajorityFindingIndices) {
+        const f = inline[idx];
+        if (f) keptFindingsByIdx.set(idx, f);
+      }
+      const keptConcernsByIdx = new Map<number, Concern>();
+      for (const idx of passthroughConcernIndices) {
+        const c = review.concerns[idx];
+        if (c) keptConcernsByIdx.set(idx, c);
+      }
+      let anyCalibratedConcerns = false;
+
+      for (const {
+        majorityFindingIndices,
+        concernIndices,
+        v,
+      } of verifyOutcomes) {
         anyCalibratedConcerns = anyCalibratedConcerns || v.calibratedConcerns;
-        findingIndices.forEach((origIdx, localIdx) => {
+        majorityFindingIndices.forEach((origIdx, localIdx) => {
           const kept = v.keptByIdx.get(localIdx);
           if (kept) keptFindingsByIdx.set(origIdx, kept);
         });
@@ -6914,6 +7012,12 @@ async function produceReviewCore(input: {
       ) {
         review = { ...review, concerns: afterProfileConcerns };
       }
+    } else if (verifyOutcomes) {
+      // No majority items were verified (e.g. only passthrough nits existed
+      // alongside minority candidates); map surviving inline indices 1:1.
+      inline.forEach((_, i) => {
+        confirmedInlineIndices.set(i, i);
+      });
     }
 
     // Verified high-severity minority promotion: promote on an explicit
@@ -6924,7 +7028,10 @@ async function produceReviewCore(input: {
     // blocker is never silently hidden behind a clean check.
     let totalMinorityDeduped = 0;
     let totalUnverifiedBlockersSurfaced = 0;
-    if (minorityOutcomes) {
+    const minorityGroupOutcomes = verifyOutcomes?.filter(
+      (o) => o.minorityFindingIndices.length > 0,
+    );
+    if (minorityGroupOutcomes && minorityGroupOutcomes.length > 0) {
       const promoted: Finding[] = [];
       const mergedInline = [...inline];
       const removedFromUncertain = new Set<number>();
@@ -6969,43 +7076,62 @@ async function produceReviewCore(input: {
         };
       };
 
-      for (const { indices, mv, failedVerifiers } of minorityOutcomes) {
-        verify = mergeVerifyStatus(verify, mv.status);
-        recordVerifyAttribution(
-          mv.verifyModels.length > 0
-            ? mv.verifyModels
-            : mv.verifyModel
-              ? [mv.verifyModel]
-              : [],
-          mv.verifyHarness,
-        );
-        if (mv.status === "failed" || mv.status === "invalid") {
-          for (const leg of failedVerifiers) {
-            if (!verifyDegradedLegs.includes(leg)) {
-              verifyDegradedLegs.push(leg);
-            }
-          }
-        }
+      for (const {
+        majorityFindingIndices,
+        minorityFindingIndices,
+        normalizedDuplicateOfByLocalIdx,
+        v: mv,
+      } of minorityGroupOutcomes) {
+        const majorityCount = majorityFindingIndices.length;
+        const resolvedMinorityTargets = new Map<
+          number,
+          { readonly list: "inline" | "promoted"; readonly idx: number }
+        >();
 
-        indices.forEach((uncertainIdx, localIdx) => {
+        minorityFindingIndices.forEach((uncertainIdx, mIdx) => {
+          const localIdx = majorityCount + mIdx;
           if (mv.confirmedIds.has(localIdx)) {
             const calibrated = mv.keptByIdx.get(localIdx);
             if (!calibrated) return;
-            const duplicateOf = mv.duplicateOfByIdx.get(localIdx);
-            const confirmedIdx =
-              duplicateOf === undefined
-                ? undefined
-                : confirmedInlineIndices.get(duplicateOf);
-            if (confirmedIdx !== undefined) {
-              const existing = mergedInline[confirmedIdx];
-              if (existing) {
-                mergedInline[confirmedIdx] = mergePromotedIntoExisting(
-                  existing,
-                  calibrated,
-                );
-                removedFromUncertain.add(uncertainIdx);
-                totalMinorityDeduped++;
-                return;
+            const dupTarget = normalizedDuplicateOfByLocalIdx.get(localIdx);
+            if (dupTarget?.kind === "inline") {
+              const confirmedIdx = confirmedInlineIndices.get(
+                dupTarget.origInlineIdx,
+              );
+              if (confirmedIdx !== undefined) {
+                const existing = mergedInline[confirmedIdx];
+                if (existing) {
+                  mergedInline[confirmedIdx] = mergePromotedIntoExisting(
+                    existing,
+                    calibrated,
+                  );
+                  resolvedMinorityTargets.set(localIdx, {
+                    list: "inline",
+                    idx: confirmedIdx,
+                  });
+                  removedFromUncertain.add(uncertainIdx);
+                  totalMinorityDeduped++;
+                  return;
+                }
+              }
+            } else if (dupTarget?.kind === "minority") {
+              const earlier = resolvedMinorityTargets.get(
+                dupTarget.groupLocalIdx,
+              );
+              if (earlier) {
+                const targetArr =
+                  earlier.list === "inline" ? mergedInline : promoted;
+                const existing = targetArr[earlier.idx];
+                if (existing) {
+                  targetArr[earlier.idx] = mergePromotedIntoExisting(
+                    existing,
+                    calibrated,
+                  );
+                  resolvedMinorityTargets.set(localIdx, earlier);
+                  removedFromUncertain.add(uncertainIdx);
+                  totalMinorityDeduped++;
+                  return;
+                }
               }
             }
             if (!keep.has(calibrated.severity)) {
@@ -7053,6 +7179,10 @@ async function produceReviewCore(input: {
                   candidate,
                 );
               }
+              resolvedMinorityTargets.set(localIdx, {
+                list: "inline",
+                idx: inlineMatchIdx,
+              });
               totalMinorityDeduped++;
               return;
             }
@@ -7071,9 +7201,17 @@ async function produceReviewCore(input: {
                   candidate,
                 );
               }
+              resolvedMinorityTargets.set(localIdx, {
+                list: "promoted",
+                idx: promotedMatchIdx,
+              });
               totalMinorityDeduped++;
               return;
             }
+            resolvedMinorityTargets.set(localIdx, {
+              list: "promoted",
+              idx: promoted.length,
+            });
             promoted.push(candidate);
           } else if (mv.rejectedIds.has(localIdx)) {
             removedFromUncertain.add(uncertainIdx);
@@ -7210,7 +7348,7 @@ async function produceReviewCore(input: {
         ? { minorityDeduped: totalMinorityDeduped }
         : {}),
       offDiff: dropped.length,
-      cappedDropped: 0,
+      cappedDropped: preVerifyCappedWarnings.length,
       salvagedFindings: counts.salvagedFindings,
       degradedLegs: combinedDegradedLegs,
       ...(fallbackLegs.length > 0 ? { fallbackLegs } : {}),
@@ -7304,7 +7442,7 @@ async function produceReviewCore(input: {
     const nextPartialPatchState = input.scopeFiltered
       ? undefined
       : patchIdSkipMode !== "off" &&
-          isTruncatedOnlyDegraded(diagnostics) &&
+          isBoundedRecoverableDegraded(diagnostics) &&
           !truncatedCheckpointDecision.advanceCheckpoint &&
           patchCoveredByAllLegs.size > 0 &&
           !pull.filesTruncated
@@ -7333,7 +7471,7 @@ async function produceReviewCore(input: {
       inline,
       uncertain,
       overflow: [],
-      commentCap: req.maxComments ?? DEFAULT_MAX_COMMENTS,
+      commentCap,
       dropped,
       diagnostics,
       headSha: pull.headSha,
@@ -7357,6 +7495,9 @@ async function produceReviewCore(input: {
         : {}),
       ...(preVerifyDismissedFindings.length > 0
         ? { dismissedFindings: preVerifyDismissedFindings }
+        : {}),
+      ...(preVerifyReconciliationFindings.length > 0
+        ? { preVerifyCappedFindings: preVerifyReconciliationFindings }
         : {}),
       ...(nextPatchState ? { patchState: nextPatchState } : {}),
       ...(nextPartialPatchState
@@ -7781,13 +7922,51 @@ type VerifyShardOutcome = {
   readonly resolvedModel?: string;
 };
 
+/** Default reasoning effort for verification passes when not explicitly configured. */
+export const DEFAULT_VERIFY_REASONING: ReasoningEffort = "medium";
+
+/**
+ * Resolve effective verifier reasoning for a verification shard.
+ * Explicit `verifyReasoning` always wins. Otherwise, if the caller or leg
+ * fallback reasoning is `"low"`, stay at `"low"`. Escalate to `"high"` when
+ * any blocker or cross-model disagreement is present in the shard; default to
+ * `"medium"` for routine warnings.
+ */
+export function resolveEffectiveVerifyReasoning(opts: {
+  readonly explicitVerifyReasoning?: ReasoningEffort;
+  readonly fallbackReasoning?: ReasoningEffort;
+  readonly findings: readonly Finding[];
+  readonly concerns: readonly Concern[];
+  readonly hasCrossModelDispute?: boolean;
+}): ReasoningEffort {
+  if (opts.explicitVerifyReasoning !== undefined) {
+    return opts.explicitVerifyReasoning;
+  }
+  if (opts.fallbackReasoning === "low") {
+    return "low";
+  }
+  const hasBlocker =
+    opts.findings.some((f) => f.severity === "blocker") ||
+    opts.concerns.some((c) => c.severity === "blocker");
+  const hasDispute =
+    opts.hasCrossModelDispute === true ||
+    opts.findings.some(
+      (f) =>
+        f.consensus !== undefined &&
+        f.consensus.panelModels.length >= 2 &&
+        f.consensus.agreement < 1,
+    );
+  if (hasBlocker || hasDispute) {
+    return "high";
+  }
+  return DEFAULT_VERIFY_REASONING;
+}
+
 export function buildVerifyShards(
   findings: readonly Finding[],
   concerns: readonly Concern[],
-  separateSmallFiles = false,
 ): VerifyShard[] {
-  const small = findings.length < VERIFY_SHARD_MIN_FINDINGS;
-  if (small && (!separateSmallFiles || findings.length < 2)) {
+  if (findings.length < VERIFY_SHARD_MIN_FINDINGS) {
     return [
       {
         shardIdx: 0,
@@ -7827,9 +8006,9 @@ export function buildVerifyShards(
     Array<{ readonly globalIdx: number; readonly finding: Finding }>
   > = [];
   for (const chunk of chunks) {
-    const target =
-      !small &&
-      bins.find((bin) => bin.length + chunk.length <= VERIFY_SHARD_MAX_SIZE);
+    const target = bins.find(
+      (bin) => bin.length + chunk.length <= VERIFY_SHARD_MAX_SIZE,
+    );
     if (target) {
       target.push(...chunk);
     } else {
@@ -7919,6 +8098,10 @@ async function verifyInline(
     readonly signal?: AbortSignal;
     readonly cacheSuffix?: string;
     readonly confirmedFindings?: readonly Finding[];
+    /** When majority and minority findings share one batch, majority findings occupy indices `0..sameBatchDuplicateBaseCount - 1`. */
+    readonly sameBatchDuplicateBaseCount?: number;
+    /** Start index of minority findings in `findings`, used for per-shard cross-model dispute reasoning. */
+    readonly minorityStartIdx?: number;
     readonly trace?: (event: HarnessTraceEvent) => void;
   } = {},
 ): Promise<{
@@ -7954,8 +8137,7 @@ async function verifyInline(
   const verifyEverystateAvailable =
     opts.everystateAvailable ?? (hasCheckout && hasShell && hasEverystate());
   const verifyModel = opts.model ?? req.verifyModel ?? req.model;
-  const verifyReasoning =
-    opts.reasoning ?? req.verifyReasoning ?? req.reasoning;
+  const fallbackVerifyReasoning = opts.reasoning ?? req.reasoning;
   const verifyMaxTurns = Math.min(
     opts.maxTurns ?? req.maxTurns ?? DEFAULT_VERIFY_MAX_TURNS,
     DEFAULT_VERIFY_MAX_TURNS,
@@ -7974,18 +8156,11 @@ async function verifyInline(
     opts.cacheRetention ?? req.cacheRetention,
   );
   const confirmedPaths = new Set(opts.confirmedFindings?.map((f) => f.path));
-  // Small minority batches used to share one inspection budget across
-  // unrelated files. Keep the complete prompt for duplicate checks, but
-  // give each file its own bounded inspection and verdict assignment.
-  const separateSmallFiles =
-    verifyAgentic && opts.confirmedFindings !== undefined;
-  const shards = buildVerifyShards(findings, concerns, separateSmallFiles);
+  const sameBatchBaseCount = opts.sameBatchDuplicateBaseCount;
+  const shards = buildVerifyShards(findings, concerns);
   const sharded = shards.length > 1;
-  const shareCandidates =
-    sharded && findings.length < VERIFY_SHARD_MIN_FINDINGS;
   const systemPrompt = buildVerifySystemPrompt({
     agentic: verifyAgentic,
-    shareCandidates,
     shell: hasShell,
     everystateAvailable: verifyEverystateAvailable,
     conventions: opts.conventions,
@@ -8032,7 +8207,31 @@ async function verifyInline(
       (j) => findings.length + j,
     );
     const expectedGlobalIds = [...shard.findingIndices, ...concernGlobalIds];
-    const promptFindings = shareCandidates ? findings : shard.findings;
+    const minorityStartIdx = opts.minorityStartIdx;
+    const shardHasMinority =
+      minorityStartIdx !== undefined &&
+      shard.findingIndices.some((idx) => idx >= minorityStartIdx);
+    const shardHasSameBatchDuplicates = (() => {
+      if (sameBatchBaseCount === undefined) return false;
+      const seenPaths = new Set<string>();
+      for (let i = 0; i < shard.findings.length; i++) {
+        const f = shard.findings[i];
+        const gIdx = shard.findingIndices[i];
+        if (!f || gIdx === undefined) continue;
+        if (gIdx >= sameBatchBaseCount && seenPaths.has(f.path)) {
+          return true;
+        }
+        seenPaths.add(f.path);
+      }
+      return false;
+    })();
+    const shardVerifyReasoning = resolveEffectiveVerifyReasoning({
+      explicitVerifyReasoning: req.verifyReasoning,
+      fallbackReasoning: fallbackVerifyReasoning,
+      findings: shard.findings,
+      concerns: shard.concerns,
+      hasCrossModelDispute: shardHasMinority,
+    });
     // Only stateless `whip` (`-no-session -cache-key`) safely shares
     // `baseVerifyCacheKey` across concurrent shards so providers reuse the
     // identical system + PR prefix KV cache. Stateful harnesses like `pi`
@@ -8076,7 +8275,7 @@ async function verifyInline(
           () =>
             verifyHarness.review({
               systemPrompt,
-              userPrompt: buildVerifyUserPrompt(promptFindings, files, {
+              userPrompt: buildVerifyUserPrompt(shard.findings, files, {
                 cwdSubdir: verifyAgentic ? opts.cwdSubdir : undefined,
                 title: opts.title,
                 description: opts.description,
@@ -8094,12 +8293,8 @@ async function verifyInline(
                 changedExports: opts.changedExports,
                 concerns: shard.concerns,
                 confirmedFindings: opts.confirmedFindings,
-                findingIndices: shareCandidates
-                  ? undefined
-                  : shard.findingIndices,
-                assignedIndices: shareCandidates
-                  ? expectedGlobalIds
-                  : undefined,
+                sameBatchDuplicateReferences: shardHasSameBatchDuplicates,
+                findingIndices: shard.findingIndices,
                 concernIndices: concernGlobalIds,
               }),
               model: verifyModel,
@@ -8264,14 +8459,23 @@ async function verifyInline(
         let synthesizedSuggestions = 0;
         let attachedProofs = 0;
 
+        const shardFindingIdxSet = new Set(shard.findingIndices);
         shard.findings.forEach((f, localIdx) => {
           const globalIdx = shard.findingIndices[localIdx];
           if (globalIdx === undefined) return;
           const v = result.verdicts.get(globalIdx);
-          if (
+          const isConfirmedDup =
             v?.duplicateOf !== undefined &&
-            opts.confirmedFindings?.[v.duplicateOf]?.path === f.path
-          ) {
+            opts.confirmedFindings?.[v.duplicateOf]?.path === f.path;
+          const isSameBatchDup =
+            v?.duplicateOf !== undefined &&
+            sameBatchBaseCount !== undefined &&
+            globalIdx >= sameBatchBaseCount &&
+            v.duplicateOf >= 0 &&
+            v.duplicateOf < globalIdx &&
+            shardFindingIdxSet.has(v.duplicateOf) &&
+            findings[v.duplicateOf]?.path === f.path;
+          if (isConfirmedDup || isSameBatchDup) {
             duplicateOfByIdx.set(globalIdx, v.duplicateOf);
           }
           if (v?.real === false) {
@@ -8415,18 +8619,18 @@ async function verifyInline(
       }
     };
 
-    const first = await runShardAttempt(0, verifyReasoning);
+    const first = await runShardAttempt(0, shardVerifyReasoning);
     if (
       first.outcome.status !== "passed" &&
       first.retryable &&
       !req.signal?.aborted
     ) {
       const retryReasoning = first.timedOut
-        ? stepDownReasoningForTimeout(verifyReasoning)
-        : verifyReasoning;
+        ? stepDownReasoningForTimeout(shardVerifyReasoning)
+        : shardVerifyReasoning;
       req.logger.warn("Retrying failed verify shard once", {
         status: first.outcome.status,
-        ...(first.timedOut && retryReasoning !== verifyReasoning
+        ...(first.timedOut && retryReasoning !== shardVerifyReasoning
           ? { reasoning: retryReasoning }
           : {}),
         ...(sharded ? { shardIdx: shard.shardIdx } : {}),

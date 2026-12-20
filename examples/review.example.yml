@@ -23,7 +23,7 @@ jobs:
           model: moonshotai/kimi-k3.1-pro
           reasoning: medium
           verify-model: gpt-5.6-luna # optional: cross-model verification (unset = reuse model, or prefer non-author surviving leg on ensembles with default fallback)
-          verify-reasoning: high     # optional: reasoning effort for verification (unset = reuse reasoning)
+          verify-reasoning: high     # optional: reasoning effort for verification (unset = medium, escalating to high on blockers/disputes)
           dir: inference # scope a monorepo to one folder (optional)
 
   # --- Variant B: external (claude + API key secret) ------------------------

@@ -1,14 +1,14 @@
 # Truncated-Checkpoint Recovery Formal Model (`formal/truncated-checkpoint`)
 
-Models Loupe's multi-push checkpoint state machine for repeated turn-capped (`truncatedLegs`-only) degraded runs so large PRs cannot loop forever on the same baseline while preserving safety guarantees for transient turn-caps and hard degradations.
+Models Loupe's multi-push checkpoint state machine for repeated soft coverage-degraded (`truncatedLegs`, `fallbackLegs`, or full-coverage headless `mode === "fallback"`) runs so large PRs cannot loop forever on the same baseline while preserving safety guarantees for transient turn-caps/fallbacks and hard degradations.
 
 ## Code Mapping
 
 | TLA+ symbol | Source |
 | --- | --- |
 | `RunClean` | Non-degraded publish in `packages/core/src/github.ts` (`makeSummaryMarker`) and `packages/core/src/index.ts` |
-| `RunTruncatedOnly` | `isTruncatedOnlyDegraded` + `resolveTruncatedCheckpointDecision` in `packages/core/src/github.ts` and `produceReviewCore` in `packages/core/src/index.ts` |
-| `RunHardDegraded` | Non-truncation degradation (`failedLegs`, `uncoveredFiles`, `fallback`, `verify: failed/invalid`, `malformed`, `unknown` history) resetting `truncatedStreak: 0` on the persisted summary row |
+| `RunTruncatedOnly` | `isBoundedRecoverableDegraded` + `resolveTruncatedCheckpointDecision` in `packages/core/src/github.ts` and `produceReviewCore` in `packages/core/src/index.ts` |
+| `RunHardDegraded` | Hard degradation (`degradedLegs`, `uncoveredFiles`, `failedShards`, `verify: failed/invalid`, `malformed`, `salvaged`, `unknown` history) resetting `truncatedStreak: 0` on the persisted summary row |
 | `baselineSha` | `sha=` baseline written on `<!-- loupe:summary:... -->` and read by `getLastReviewedCheckpoint` |
 | `truncatedStreak` | `truncatedStreak` / `truncatedCheckpointAdvanced` fields on `CombinedSummaryRow` (`<!-- loupe:row:... -->`) |
 | `lastDegraded` / `lastStaleDismissed` / `lastGhostResolved` | `degraded=1 attemptedSha=` marker, `!isDegraded(published.diagnostics)` stale-dismissal gate, and `degraded` guard in `reconcilePriorThreads` |
