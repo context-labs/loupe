@@ -2,7 +2,7 @@
   "harness": "pi",
   "model": "litellm:claude-sonnet-5-5",
   "verifyHarness": "pi",
-  "verifyModel": "litellm:gemini-4-hydrogen",
+  "verifyModel": "litellm:gemini-helium",
   "verifyReasoning": "medium",
   "timezone": "PST",
   "maxTurns": 15,
@@ -77,7 +77,7 @@
       ],
       "reasoning": "medium",
       "verifyHarness": "pi",
-      "verifyModel": "litellm:gemini-4-hydrogen",
+      "verifyModel": "litellm:gemini-helium",
       "ensemble": [
         {
           "model": "litellm:gpt-6.2-sol",
