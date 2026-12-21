@@ -2,7 +2,7 @@
   "harness": "pi",
   "model": "litellm:claude-sonnet-5-5",
   "verifyHarness": "pi",
-  "verifyModel": "litellm:gemini-4-hydrogen",
+  "verifyModel": "litellm:gemini-helium",
   "verifyReasoning": "medium",
   "timezone": "PST",
   "maxTurns": 15,
@@ -21,7 +21,7 @@
         "gpt-6.2-sol",
         "claude-sonnet-5-5",
         "gemini-4-neon",
-        "gemini-4-hydrogen"
+        "gemini-helium"
       ],
       "contextWindow": 1000000,
       "maxTokens": 65536,
@@ -34,12 +34,12 @@
       "gpt-6.2-sol",
       "claude-sonnet-5-5",
       "gemini-4-neon",
-      "gemini-4-hydrogen"
+      "gemini-helium"
     ],
     "fallbackModels": [
       "litellm:gpt-6.2-sol",
       "litellm:claude-sonnet-5-5",
-      "litellm:gemini-4-hydrogen",
+      "litellm:gemini-helium",
       "litellm:gemini-4-neon"
     ],
     "modelOverrides": {
@@ -77,7 +77,7 @@
       ],
       "reasoning": "medium",
       "verifyHarness": "pi",
-      "verifyModel": "litellm:gemini-4-hydrogen",
+      "verifyModel": "litellm:gemini-helium",
       "ensemble": [
         {
           "model": "litellm:gpt-6.2-sol",
@@ -111,7 +111,7 @@
         "**/dist/**"
       ],
       "harness": "pi",
-      "model": "litellm:gemini-4-hydrogen",
+      "model": "litellm:gemini-helium",
       "reasoning": "medium",
       "maxTurns": 12,
       "verifyHarness": "pi",
