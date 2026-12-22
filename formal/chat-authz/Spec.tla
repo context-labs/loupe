@@ -7,49 +7,67 @@
  *   - `packages/action/src/config.ts` (`resolveEventContext`)
  *   - `packages/action/src/respond.ts` (`handleComment`, `isSameRepoPull`)
  *
- * Models both:
+ * Models:
  *   1. Loupe's own public repo workflow (two-workflow dispatch split vs
- *      single issue_comment workflow with id-token: write — INF-8987).
+ *      single issue_comment workflow with id-token: write).
  *   2. Any consumer workflow calling the shared Loupe action without a
- *      workflow-level fork guard (INF-9039), verifying that the action itself
- *      never resolves credentials or checks out PR head on a fork PR across
+ *      workflow-level fork guard, verifying that the action itself never
+ *      resolves credentials or checks out PR head on a fork PR across
  *      `@loupe review`, `@loupe fix`, and `@loupe <question>`.
+ *   3. Private organization members whose REST/GraphQL `author_association`
+ *      under a repo-scoped GITHUB_TOKEN is reported as CONTRIBUTOR/NONE even
+ *      though they hold admin/maintain/write repository permission, and bot
+ *      accounts that must never be authorized even with push permission.
  *
  * Configuration toggles:
  *   SplitOidcFromIssueComment - TRUE when issue_comment workflow holds no
  *                               id-token: write and dispatches a separate
  *                               workflow_dispatch runner after authz + fork
- *                               checks. FALSE reproduces INF-8987.
+ *                               checks.
  *   ActionForkGuard           - TRUE when handleComment enforces
  *                               isSameRepoPull before resolving credentials
  *                               or checking out PR head on review, fix, and
- *                               question commands. FALSE reproduces INF-9039.
+ *                               question commands.
  *   ProtectPrtOverride        - TRUE when LOUPE_EVENT_NAME is honored only on
  *                               workflow_dispatch and never overrides
  *                               pull_request_target.
+ *   RejectUntrustedAssoc      - TRUE reproduces the bug where workflows/action
+ *                               reject CONTRIBUTOR/NONE author_association
+ *                               before checking collaborator permission level.
+ *                               FALSE uses authoritative push permission +
+ *                               non-bot check only.
  *)
 
 CONSTANTS
   SplitOidcFromIssueComment,
   ActionForkGuard,
-  ProtectPrtOverride
+  ProtectPrtOverride,
+  RejectUntrustedAssoc
 
 VARIABLES
   trigger,            \* "issue_comment" | "pull_request_target" | "consumer_ungated"
-  actorHasPush,       \* BOOLEAN: commenter has admin/write on base repo
+  actorHasPush,       \* BOOLEAN: commenter has admin/maintain/write on base repo
+  actorIsBot,         \* BOOLEAN: commenter is a bot account
+  assocVisible,       \* BOOLEAN: author_association is OWNER/MEMBER/COLLABORATOR (FALSE for private org member under GITHUB_TOKEN)
   isSameRepoPr,       \* BOOLEAN: pr.head.repo.full_name == pr.base.repo.full_name
   command,            \* "review" | "fix" | "question" | "help"
   phase,              \* "init" | "wf_gate" | "dispatched" | "wf_verify" | "action_authz" | "action_fork_check" | "creds_loaded" | "checked_out" | "done" | "denied"
   oidcOnIssueComment, \* BOOLEAN: an issue_comment job held id-token: write
   credsResolved,      \* BOOLEAN: provider credentials resolved by action
   prHeadCheckedOut,   \* BOOLEAN: PR head fetched/checked out by action
-  prtBypassed         \* BOOLEAN: pull_request_target was overridden into chat
+  prtBypassed,        \* BOOLEAN: pull_request_target was overridden into chat
+  deniedByAssoc       \* BOOLEAN: an authorized non-bot human was falsely denied by author_association pre-filter
 
-vars == <<trigger, actorHasPush, isSameRepoPr, command, phase, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
+vars == <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, phase, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+
+AuthorAllowed == actorHasPush /\ ~actorIsBot /\ (~RejectUntrustedAssoc \/ assocVisible)
+FalselyDeniedByAssoc == actorHasPush /\ ~actorIsBot /\ RejectUntrustedAssoc /\ ~assocVisible
 
 TypeOK ==
   /\ trigger \in {"issue_comment", "pull_request_target", "consumer_ungated"}
   /\ actorHasPush \in BOOLEAN
+  /\ actorIsBot \in BOOLEAN
+  /\ assocVisible \in BOOLEAN
   /\ isSameRepoPr \in BOOLEAN
   /\ command \in {"review", "fix", "question", "help"}
   /\ phase \in {"init", "wf_gate", "dispatched", "wf_verify", "action_authz", "action_fork_check", "creds_loaded", "checked_out", "done", "denied"}
@@ -57,10 +75,13 @@ TypeOK ==
   /\ credsResolved \in BOOLEAN
   /\ prHeadCheckedOut \in BOOLEAN
   /\ prtBypassed \in BOOLEAN
+  /\ deniedByAssoc \in BOOLEAN
 
 Init ==
   /\ trigger \in {"issue_comment", "pull_request_target", "consumer_ungated"}
   /\ actorHasPush \in BOOLEAN
+  /\ actorIsBot \in BOOLEAN
+  /\ assocVisible \in BOOLEAN
   /\ isSameRepoPr \in BOOLEAN
   /\ command \in {"review", "fix", "question", "help"}
   /\ phase = "init"
@@ -68,6 +89,7 @@ Init ==
   /\ credsResolved = FALSE
   /\ prHeadCheckedOut = FALSE
   /\ prtBypassed = FALSE
+  /\ deniedByAssoc = FALSE
 
 \* Step 1a: Public repo loupe-chat.yml triggered by issue_comment.
 EnterIssueCommentWorkflow ==
@@ -75,7 +97,7 @@ EnterIssueCommentWorkflow ==
   /\ trigger = "issue_comment"
   /\ oidcOnIssueComment' = ~SplitOidcFromIssueComment
   /\ phase' = "wf_gate"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 1b: Misconfigured workflow invokes action under pull_request_target
 \* with LOUPE_EVENT_NAME set in env.
@@ -87,7 +109,7 @@ EnterPrtWorkflow ==
           /\ prtBypassed' = FALSE
      ELSE /\ phase' = "action_authz"
           /\ prtBypassed' = TRUE
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut>>
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, deniedByAssoc>>
 
 \* Step 1c: Third-party consumer workflow invokes shared loupe action directly
 \* on issue_comment without its own fork check.
@@ -95,37 +117,41 @@ EnterConsumerWorkflow ==
   /\ phase = "init"
   /\ trigger = "consumer_ungated"
   /\ phase' = "action_authz"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
-\* Step 2: loupe-chat.yml gate verifies push permission + same-repo PR head.
+\* Step 2: loupe-chat.yml gate verifies non-bot push permission + same-repo PR head.
 WorkflowGate ==
   /\ phase = "wf_gate"
-  /\ IF actorHasPush /\ isSameRepoPr
-     THEN phase' = IF SplitOidcFromIssueComment THEN "dispatched" ELSE "action_authz"
-     ELSE phase' = "denied"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ IF AuthorAllowed /\ isSameRepoPr
+     THEN /\ phase' = IF SplitOidcFromIssueComment THEN "dispatched" ELSE "action_authz"
+          /\ deniedByAssoc' = deniedByAssoc
+     ELSE /\ phase' = "denied"
+          /\ deniedByAssoc' = (deniedByAssoc \/ (FalselyDeniedByAssoc /\ isSameRepoPr))
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
 
 \* Step 3: loupe-chat-run.yml verify job (unprivileged) re-verifies comment + PR.
 WorkflowVerify ==
   /\ phase = "dispatched"
-  /\ IF actorHasPush /\ isSameRepoPr
-     THEN phase' = "action_authz"
-     ELSE phase' = "denied"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ IF AuthorAllowed /\ isSameRepoPr
+     THEN /\ phase' = "action_authz"
+          /\ deniedByAssoc' = deniedByAssoc
+     ELSE /\ phase' = "denied"
+          /\ deniedByAssoc' = (deniedByAssoc \/ (FalselyDeniedByAssoc /\ isSameRepoPr))
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
 
-\* Step 4: handleComment authoritative push-access check.
+\* Step 4: handleComment authoritative non-bot push-access check.
 ActionAuthz ==
   /\ phase = "action_authz"
-  /\ IF ~actorHasPush
-     THEN phase' = "denied"
-     ELSE IF command = "help"
-          THEN phase' = "done"
-          ELSE phase' = "action_fork_check"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ IF ~AuthorAllowed
+     THEN /\ phase' = "denied"
+          /\ deniedByAssoc' = (deniedByAssoc \/ (FalselyDeniedByAssoc /\ isSameRepoPr))
+     ELSE /\ deniedByAssoc' = deniedByAssoc
+          /\ IF command = "help"
+             THEN phase' = "done"
+             ELSE phase' = "action_fork_check"
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
 
 \* Step 5: handleComment same-repo PR guard before credentials / checkout.
-\* When ActionForkGuard = FALSE, only `fix` checks forks; `review` and
-\* `question` proceed to credentials and PR-head checkout (INF-9039).
 ActionForkCheck ==
   /\ phase = "action_fork_check"
   /\ IF ActionForkGuard
@@ -135,7 +161,7 @@ ActionForkCheck ==
      ELSE IF command = "fix" /\ ~isSameRepoPr
           THEN phase' = "denied"
           ELSE phase' = "creds_loaded"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 6: Resolve provider credentials and check out PR head.
 LoadCredsAndCheckout ==
@@ -143,13 +169,13 @@ LoadCredsAndCheckout ==
   /\ credsResolved' = TRUE
   /\ prHeadCheckedOut' = TRUE
   /\ phase' = "checked_out"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, prtBypassed>>
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, prtBypassed, deniedByAssoc>>
 
 \* Step 7: Complete command execution.
 FinishRun ==
   /\ phase = "checked_out"
   /\ phase' = "done"
-  /\ UNCHANGED <<trigger, actorHasPush, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ UNCHANGED <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Terminal stutter.
 Terminal ==
@@ -170,16 +196,22 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-\* INF-8987: Public issue_comment workflow never holds id-token: write.
+\* Public issue_comment workflow never holds id-token: write.
 NoOidcOnPublicIssueComment == ~oidcOnIssueComment
 
 \* Unauthorized actors never reach credential resolution or PR checkout.
 NoCredsForUnauthorized == (~actorHasPush) => (~credsResolved /\ ~prHeadCheckedOut)
 
-\* INF-9039: Fork PRs never reach credential resolution or PR-head checkout,
-\* even when a consumer workflow omits a workflow-level fork guard.
+\* Bot accounts never reach credential resolution or PR checkout, even with push permission.
+NoBotAuthorized == actorIsBot => (~credsResolved /\ ~prHeadCheckedOut)
+
+\* Fork PRs never reach credential resolution or PR-head checkout.
 NoCredsOrCheckoutForFork == (~isSameRepoPr) => (~credsResolved /\ ~prHeadCheckedOut)
 
 \* LOUPE_EVENT_NAME cannot bypass pull_request_target refusal.
 NoPrtOverrideBypass == ~prtBypassed
+
+\* An authorized non-bot human on a same-repo PR is never denied because
+\* author_association was hidden (CONTRIBUTOR/NONE under repo-scoped GITHUB_TOKEN).
+NoAuthorizedHumanDeniedByAssociation == ~deniedByAssoc
 ====

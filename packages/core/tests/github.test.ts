@@ -129,6 +129,7 @@ type Thread = {
     id?: number;
     body: string;
     login: string;
+    authorType?: string;
     authorAssociation?: string;
     url?: string;
   }>;
@@ -138,6 +139,7 @@ type Thread = {
       id?: number;
       body: string;
       login: string;
+      authorType?: string;
       authorAssociation?: string;
       url?: string;
     }>
@@ -160,7 +162,10 @@ function threadNode(t: Thread) {
     ...(r.id !== undefined ? { databaseId: r.id } : {}),
     body: r.body,
     url: r.url ?? `https://example.test/reply-${i}`,
-    author: { login: r.login },
+    author: {
+      ...(r.authorType !== undefined ? { __typename: r.authorType } : {}),
+      login: r.login,
+    },
     ...(r.authorAssociation !== undefined
       ? { authorAssociation: r.authorAssociation }
       : {}),
@@ -259,7 +264,12 @@ function octokit({
                 ...(r.id !== undefined ? { databaseId: r.id } : {}),
                 body: r.body,
                 url: r.url ?? `https://example.test/extra-reply-${idx}-${i}`,
-                author: { login: r.login },
+                author: {
+                  ...(r.authorType !== undefined
+                    ? { __typename: r.authorType }
+                    : {}),
+                  login: r.login,
+                },
                 ...(r.authorAssociation !== undefined
                   ? { authorAssociation: r.authorAssociation }
                   : {}),
@@ -2113,6 +2123,337 @@ describe("listResolvedLoupeFindings", () => {
     });
     const resolved = await listResolvedLoupeFindings(api as never, ref);
     expect(resolved).toEqual([]);
+  });
+
+  it("keeps replies from push-authorized private org members reported as CONTRIBUTOR or NONE while excluding bots and non-push actors", async () => {
+    const sha = "a".repeat(40);
+    api = octokit({
+      collaboratorPermissions: {
+        privateOrgAdmin: "admin",
+        privateOrgWriter: "write",
+        "helper-bot": "write",
+        readOnlyMember: "read",
+        outsider: "none",
+      },
+      threadPages: [
+        [
+          {
+            id: "open-thread-1",
+            path: "src/app.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Check cache\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Private org admin note (reported as CONTRIBUTOR).",
+                login: "privateOrgAdmin",
+                authorAssociation: "CONTRIBUTOR",
+              },
+              {
+                body: "Private org writer note (reported as NONE).",
+                login: "privateOrgWriter",
+                authorAssociation: "NONE",
+              },
+              {
+                body: "Bot reply with write permission.",
+                login: "helper-bot",
+                authorType: "Bot",
+                authorAssociation: "COLLABORATOR",
+              },
+              {
+                body: "Read-only member injection.",
+                login: "readOnlyMember",
+                authorAssociation: "MEMBER",
+              },
+              {
+                body: "Outsider injection.",
+                login: "outsider",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(1);
+    expect(open[0]?.replies).toEqual([
+      {
+        author: "privateOrgAdmin",
+        body: "Private org admin note (reported as CONTRIBUTOR).",
+      },
+      {
+        author: "privateOrgWriter",
+        body: "Private org writer note (reported as NONE).",
+      },
+    ]);
+  });
+
+  it("prioritizes likely collaborators and round-robins across threads so earlier read-only replies cannot starve later maintainers", async () => {
+    const sha = "a".repeat(40);
+    const noisyNoneReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only noise ${i}`,
+      login: `outsider-${i}`,
+      authorAssociation: "NONE",
+    }));
+    const noisyContributorReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only contributor noise ${i}`,
+      login: `past-contrib-${i}`,
+      authorAssociation: "CONTRIBUTOR",
+    }));
+    const perms: Record<string, string> = {
+      lateMember: "write",
+      latePrivateAdmin: "admin",
+    };
+    for (let i = 0; i < 55; i += 1) {
+      perms[`outsider-${i}`] = "read";
+      perms[`past-contrib-${i}`] = "read";
+    }
+    api = octokit({
+      collaboratorPermissions: perms,
+      threadPages: [
+        [
+          {
+            id: "noisy-none-thread",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Noisy thread 1\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyNoneReplies,
+          },
+          {
+            id: "noisy-contrib-thread",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Noisy thread 2\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyContributorReplies,
+          },
+          {
+            id: "late-maintainer-thread",
+            path: "src/c.ts",
+            line: 30,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Maintainer thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Maintainer context (MEMBER).",
+                login: "lateMember",
+                authorAssociation: "MEMBER",
+              },
+              {
+                body: "Private org admin context (CONTRIBUTOR).",
+                login: "latePrivateAdmin",
+                authorAssociation: "CONTRIBUTOR",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(3);
+    const lateThread = open.find((f) => f.path === "src/c.ts");
+    expect(lateThread?.replies).toEqual([
+      { author: "lateMember", body: "Maintainer context (MEMBER)." },
+      {
+        author: "latePrivateAdmin",
+        body: "Private org admin context (CONTRIBUTOR).",
+      },
+    ]);
+    // Lookup budget remains capped at 50 even with 112 distinct reply authors.
+    expect(api.repos?.getCollaboratorPermissionLevel).toHaveBeenCalledTimes(50);
+  });
+
+  it("gives every thread a round-robin slot before exhausting the cap on one tier and reuses cached permissions for free", async () => {
+    const sha = "a".repeat(40);
+    const noisyContributorReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only contributor noise ${i}`,
+      login: `contrib-noise-${i}`,
+      authorAssociation: "CONTRIBUTOR",
+    }));
+    const perms: Record<string, string> = {
+      noneMaintainer: "write",
+      cachedResolver: "admin",
+    };
+    for (let i = 0; i < 55; i += 1) {
+      perms[`contrib-noise-${i}`] = "read";
+    }
+    api = octokit({
+      collaboratorPermissions: perms,
+      threadPages: [
+        [
+          {
+            id: "resolved-seed",
+            path: "src/a.ts",
+            line: 5,
+            isResolved: true,
+            resolvedBy: { login: "cachedResolver" },
+            root: {
+              body: `🟡 **warning** Resolved seed\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Not applicable.",
+                login: "cachedResolver",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+          {
+            id: "noisy-contrib-thread",
+            path: "src/b.ts",
+            line: 10,
+            isResolved: true,
+            resolvedBy: { login: "cachedResolver" },
+            root: {
+              body: `🟡 **warning** Noisy resolved thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyContributorReplies,
+          },
+          {
+            id: "late-none-maintainer-thread",
+            path: "src/c.ts",
+            line: 20,
+            isResolved: true,
+            resolvedBy: { login: "noneMaintainer" },
+            root: {
+              body: `🟡 **warning** Maintainer NONE thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Cached admin also commented here.",
+                login: "cachedResolver",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+          {
+            id: "fourth-thread-none-reply",
+            path: "src/d.ts",
+            line: 30,
+            isResolved: true,
+            resolvedBy: { login: "cachedResolver" },
+            root: {
+              body: `🟡 **warning** Fourth thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Private maintainer reply reported as NONE.",
+                login: "noneMaintainer",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const resolved = await listResolvedLoupeFindings(api as never, ref);
+    expect(resolved).toHaveLength(4);
+    const third = resolved.find((f) => f.path === "src/c.ts");
+    const fourth = resolved.find((f) => f.path === "src/d.ts");
+    expect(third?.replies).toEqual([
+      { author: "cachedResolver", body: "Cached admin also commented here." },
+    ]);
+    expect(fourth?.replies).toEqual([
+      {
+        author: "noneMaintainer",
+        body: "Private maintainer reply reported as NONE.",
+      },
+    ]);
+    // 2 resolver lookups (cachedResolver, noneMaintainer) + 50 uncached reply lookups = 52 total.
+    expect(api.repos?.getCollaboratorPermissionLevel).toHaveBeenCalledTimes(52);
+  });
+
+  it("does not let 55 CONTRIBUTOR replies on thread 1 starve a NONE-reported uncached maintainer on thread 2", async () => {
+    const sha = "a".repeat(40);
+    const noisyContributorReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only contributor noise ${i}`,
+      login: `contrib-spam-${i}`,
+      authorAssociation: "CONTRIBUTOR",
+    }));
+    const perms: Record<string, string> = {
+      uncachedNoneMaintainer: "admin",
+    };
+    for (let i = 0; i < 55; i += 1) {
+      perms[`contrib-spam-${i}`] = "read";
+    }
+    api = octokit({
+      collaboratorPermissions: perms,
+      threadPages: [
+        [
+          {
+            id: "t1",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Thread 1\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyContributorReplies,
+          },
+          {
+            id: "t2",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Thread 2\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Uncached private org admin reported as NONE.",
+                login: "uncachedNoneMaintainer",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(2);
+    const thread2 = open.find((f) => f.path === "src/b.ts");
+    expect(thread2?.replies).toEqual([
+      {
+        author: "uncachedNoneMaintainer",
+        body: "Uncached private org admin reported as NONE.",
+      },
+    ]);
+    expect(api.repos?.getCollaboratorPermissionLevel).toHaveBeenCalledTimes(50);
   });
 });
 

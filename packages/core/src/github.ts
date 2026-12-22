@@ -2218,7 +2218,7 @@ type ReviewThreadCommentNode = {
   databaseId?: number | null;
   body: string;
   url: string;
-  author: { login: string } | null;
+  author: { __typename?: string | null; login: string } | null;
   authorAssociation?: string | null;
   replyTo: { id: string } | null;
 };
@@ -2275,7 +2275,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           viewerCanResolve
           comments(first: 50) {
             pageInfo { hasNextPage endCursor }
-            nodes { databaseId body url author { login } authorAssociation replyTo { id } }
+            nodes { databaseId body url author { __typename login } authorAssociation replyTo { id } }
           }
         }
       }
@@ -2289,7 +2289,7 @@ query LoupeReviewThreadComments($threadId: ID!, $after: String) {
     ... on PullRequestReviewThread {
       comments(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { databaseId body url author { login } authorAssociation replyTo { id } }
+        nodes { databaseId body url author { __typename login } authorAssociation replyTo { id } }
       }
     }
   }
@@ -2697,6 +2697,20 @@ const collaboratorPermissionCache = new WeakMap<
   Map<string, Promise<boolean>>
 >();
 
+function collaboratorPermissionCacheKey(ref: PullRef, login: string): string {
+  return `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}/${login.toLowerCase()}`;
+}
+
+function getCachedCollaboratorWriteAccess(
+  octokit: Octokit,
+  ref: PullRef,
+  login: string,
+): Promise<boolean> | undefined {
+  return collaboratorPermissionCache
+    .get(octokit)
+    ?.get(collaboratorPermissionCacheKey(ref, login));
+}
+
 /**
  * Check whether `login` holds write/maintain/admin permission on `ref`'s repo,
  * caching lookups per `(octokit, owner, repo, login)`. Returns `undefined` when
@@ -2716,7 +2730,7 @@ async function checkCollaboratorWriteAccess(
     perOctokit = new Map<string, Promise<boolean>>();
     collaboratorPermissionCache.set(octokit, perOctokit);
   }
-  const cacheKey = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}/${login.toLowerCase()}`;
+  const cacheKey = collaboratorPermissionCacheKey(ref, login);
   let pending = perOctokit.get(cacheKey);
   if (!pending) {
     pending = octokit.repos
@@ -2799,6 +2813,33 @@ async function isAuthorizedResolver(
   return !opts?.requirePositive;
 }
 
+const MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS = 50;
+
+/** Scheduling priority for collaborator permission lookups across PR threads.
+ * Association is NEVER used to grant or deny access when the permission API is
+ * available; it only orders which uncached authors are checked first within the
+ * lookup cap so noisy read-only threads cannot starve maintainers. */
+function replyLookupPriority(authorAssociation?: string | null): 0 | 1 | 2 {
+  if (isTrustedAssociation(authorAssociation)) return 0;
+  if (authorAssociation?.toUpperCase() === "CONTRIBUTOR") return 1;
+  return 2;
+}
+
+interface CandidateFindingReply {
+  readonly author: string;
+  readonly authorKey: string;
+  readonly authorAssociation?: string | null;
+  readonly text: string;
+  readonly matchesAuthorizedResolver: boolean;
+}
+
+interface PendingLoupeFinding {
+  readonly base: Omit<OpenLoupeFinding, "replies">;
+  readonly commandDismissReason?: string;
+  readonly effectiveResolvedBy?: string;
+  readonly candidateReplies: readonly CandidateFindingReply[];
+}
+
 /** Shared walker over this PR's loupe-authored review threads, selecting either
  * the resolved or the unresolved ones, along with whether pagination hit MAX_PAGES. */
 async function listLoupeFindingsByResolution(
@@ -2816,7 +2857,7 @@ async function listLoupeFindingsByResolution(
   const filterByScope =
     opts?.matchScopeExactly === true || normalizedScope !== undefined;
   const self = await getSelfLogin(octokit);
-  const findings: OpenLoupeFinding[] = [];
+  const pendingFindings: PendingLoupeFinding[] = [];
   let after: string | null = null;
   let pages = 0;
   do {
@@ -2901,63 +2942,195 @@ async function listLoupeFindingsByResolution(
           "",
         )
         .trim();
-      const replies: ThreadReply[] = [];
+      const candidateReplies: CandidateFindingReply[] = [];
       for (const c of allComments.slice(1)) {
         if (!c) continue;
         const author = c.author?.login;
         if (!author) continue;
         if (isSameActor(author, self)) continue;
-        if (isBotLogin(author)) continue;
-        const matchesAuthorizedResolver =
-          effectiveResolvedBy !== undefined &&
-          isSameActor(author, effectiveResolvedBy);
-        if (!matchesAuthorizedResolver) {
-          const hasAssoc =
-            typeof c.authorAssociation === "string" &&
-            c.authorAssociation.length > 0;
-          if (hasAssoc && !isTrustedAssociation(c.authorAssociation)) continue;
-          const collabTrusted = await checkCollaboratorWriteAccess(
-            octokit,
-            ref,
-            author,
-          );
-          if (collabTrusted === false) continue;
-          if (!hasAssoc && collabTrusted === undefined) continue;
-        }
+        if (c.author?.__typename === "Bot" || isBotLogin(author)) continue;
         const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
-        if (text) replies.push({ author, body: text });
-      }
-      if (
-        commandDismissReason &&
-        !replies.some((r) =>
-          r.body.toLowerCase().includes(commandDismissReason.toLowerCase()),
-        )
-      ) {
-        replies.push({
-          author: effectiveResolvedBy ?? "reviewer",
-          body: commandDismissReason,
+        if (!text) continue;
+        candidateReplies.push({
+          author,
+          authorKey: author.toLowerCase(),
+          authorAssociation: c.authorAssociation,
+          text,
+          matchesAuthorizedResolver:
+            effectiveResolvedBy !== undefined &&
+            isSameActor(author, effectiveResolvedBy),
         });
       }
       const threadLine = thread.line ?? thread.originalLine ?? null;
-      findings.push({
-        reviewer: marker.reviewer,
-        path: thread.path,
-        ...(threadLine === null ? {} : { line: threadLine }),
-        ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
-        ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
-        body,
-        sha: marker.sha,
-        ...(marker.scope ? { scope: marker.scope } : {}),
-        ...(root.url ? { url: root.url } : {}),
-        ...(fingerprint ? { fingerprint } : {}),
-        ...(replies.length > 0 ? { replies } : {}),
-        ...(resolved && effectiveResolvedBy
-          ? { resolvedBy: effectiveResolvedBy }
-          : {}),
+      pendingFindings.push({
+        base: {
+          reviewer: marker.reviewer,
+          path: thread.path,
+          ...(threadLine === null ? {} : { line: threadLine }),
+          ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
+          ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
+          body,
+          sha: marker.sha,
+          ...(marker.scope ? { scope: marker.scope } : {}),
+          ...(root.url ? { url: root.url } : {}),
+          ...(fingerprint ? { fingerprint } : {}),
+          ...(resolved && effectiveResolvedBy
+            ? { resolvedBy: effectiveResolvedBy }
+            : {}),
+        },
+        ...(commandDismissReason ? { commandDismissReason } : {}),
+        ...(effectiveResolvedBy ? { effectiveResolvedBy } : {}),
+        candidateReplies,
       });
     }
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (after && ++pages < MAX_PAGES);
+
+  const hasPermApi =
+    typeof octokit.repos?.getCollaboratorPermissionLevel === "function";
+  const replyPermCache = new Map<string, boolean | undefined>();
+  if (hasPermApi) {
+    // Reuse already-cached permission decisions (for example from earlier
+    // resolver checks) for free so they never consume budget slots or get
+    // dropped when the uncached lookup cap is reached. Then schedule uncached
+    // authors round-robin across threads (with each thread ordering its own
+    // unique authors by association priority tier, newest first, and each round
+    // visiting higher-priority threads first) so a single noisy thread cannot
+    // starve another thread's maintainer even if reported as `NONE`.
+    interface ScheduledReplyAuthor {
+      readonly author: string;
+      readonly authorKey: string;
+      readonly priority: 0 | 1 | 2;
+    }
+    const perThreadQueues: Array<ScheduledReplyAuthor[]> = [];
+    for (const pending of pendingFindings) {
+      const seenInThread = new Map<
+        string,
+        { author: string; priority: 0 | 1 | 2; order: number }
+      >();
+      let order = 0;
+      for (let i = pending.candidateReplies.length - 1; i >= 0; i -= 1) {
+        const reply = pending.candidateReplies[i];
+        if (!reply || reply.matchesAuthorizedResolver) continue;
+        if (replyPermCache.has(reply.authorKey)) continue;
+        const cached = getCachedCollaboratorWriteAccess(
+          octokit,
+          ref,
+          reply.author,
+        );
+        if (cached !== undefined) {
+          replyPermCache.set(reply.authorKey, await cached);
+          continue;
+        }
+        const priority = replyLookupPriority(reply.authorAssociation);
+        const existing = seenInThread.get(reply.authorKey);
+        if (!existing) {
+          seenInThread.set(reply.authorKey, {
+            author: reply.author,
+            priority,
+            order: order++,
+          });
+        } else if (priority < existing.priority) {
+          seenInThread.set(reply.authorKey, {
+            author: reply.author,
+            priority,
+            order: existing.order,
+          });
+        }
+      }
+      const queue: ScheduledReplyAuthor[] = [...seenInThread.entries()]
+        .sort(
+          (a, b) => a[1].priority - b[1].priority || a[1].order - b[1].order,
+        )
+        .map(([authorKey, entry]) => ({
+          author: entry.author,
+          authorKey,
+          priority: entry.priority,
+        }));
+      perThreadQueues.push(queue);
+    }
+
+    const scheduled: Array<{ author: string; authorKey: string }> = [];
+    const scheduledKeys = new Set<string>();
+    const threadCursors = perThreadQueues.map(() => 0);
+    while (scheduled.length < MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) {
+      const roundEntries: ScheduledReplyAuthor[] = [];
+      for (let t = 0; t < perThreadQueues.length; t += 1) {
+        const queue = perThreadQueues[t];
+        if (!queue) continue;
+        let cursor = threadCursors[t] ?? 0;
+        while (cursor < queue.length) {
+          const candidate = queue[cursor];
+          cursor += 1;
+          if (
+            !candidate ||
+            replyPermCache.has(candidate.authorKey) ||
+            scheduledKeys.has(candidate.authorKey)
+          ) {
+            continue;
+          }
+          roundEntries.push(candidate);
+          break;
+        }
+        threadCursors[t] = cursor;
+      }
+      if (roundEntries.length === 0) break;
+      roundEntries.sort((a, b) => a.priority - b.priority);
+      for (const entry of roundEntries) {
+        if (scheduledKeys.has(entry.authorKey)) continue;
+        scheduledKeys.add(entry.authorKey);
+        scheduled.push({ author: entry.author, authorKey: entry.authorKey });
+        if (scheduled.length >= MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) break;
+      }
+    }
+
+    for (const { author, authorKey } of scheduled) {
+      const collabTrusted = await checkCollaboratorWriteAccess(
+        octokit,
+        ref,
+        author,
+      );
+      replyPermCache.set(authorKey, collabTrusted);
+    }
+  }
+
+  const findings: OpenLoupeFinding[] = [];
+  for (const pending of pendingFindings) {
+    const replies: ThreadReply[] = [];
+    for (const reply of pending.candidateReplies) {
+      if (!reply.matchesAuthorizedResolver) {
+        if (hasPermApi) {
+          if (!replyPermCache.has(reply.authorKey)) continue;
+          const collabTrusted = replyPermCache.get(reply.authorKey);
+          if (collabTrusted !== undefined) {
+            if (!collabTrusted) continue;
+          } else if (!isTrustedAssociation(reply.authorAssociation)) {
+            continue;
+          }
+        } else if (!isTrustedAssociation(reply.authorAssociation)) {
+          continue;
+        }
+      }
+      replies.push({ author: reply.author, body: reply.text });
+    }
+    const dismissReason = pending.commandDismissReason;
+    if (
+      dismissReason &&
+      !replies.some((r) =>
+        r.body.toLowerCase().includes(dismissReason.toLowerCase()),
+      )
+    ) {
+      replies.push({
+        author: pending.effectiveResolvedBy ?? "reviewer",
+        body: dismissReason,
+      });
+    }
+    findings.push({
+      ...pending.base,
+      ...(replies.length > 0 ? { replies } : {}),
+    });
+  }
+
   const truncated = Boolean(after);
   findings.sort(
     (a, b) =>

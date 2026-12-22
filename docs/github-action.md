@@ -68,8 +68,8 @@ jobs:
     if: >-
       ( github.event_name == 'pull_request_review_comment' ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ) &&
-      contains(github.event.comment.body, '@loupe') &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      github.event.comment.user.type != 'Bot' &&
+      contains(github.event.comment.body, '@loupe')
     runs-on: ubuntu-latest
     permissions:
       contents: read
