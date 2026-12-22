@@ -1893,6 +1893,7 @@ export function reviewResultFromProduced(
 
 /** Options for {@link publishReview} that let a caller adjust what gets posted. */
 export type PublishOptions = {
+  readonly signal?: AbortSignal;
   /** Override inline findings (e.g. after cross-reviewer dedupe). */
   readonly inline?: readonly Finding[];
   /** Override diagnostics (e.g. with crossReviewerDropped filled in). */
@@ -2162,6 +2163,7 @@ async function publishReviewDetailed(
   logger: Logger,
   opts?: PublishOptions,
 ): Promise<PublishReviewDetailedResult> {
+  opts?.signal?.throwIfAborted();
   // Apply the comment cap here, on the deduped set, so what posts inline,
   // what renders as the summary's overflow section, and what the caller's
   // ReviewResult reports are consistent, and unique findings are only demoted
@@ -2269,6 +2271,7 @@ async function publishReviewDetailed(
     logger,
     {
       reviewerName: produced.reviewerName,
+      signal: opts?.signal,
       ...(produced.commentScope ? { commentScope: produced.commentScope } : {}),
       headSha: produced.headSha,
       priorSha: produced.priorSha,
@@ -2630,6 +2633,7 @@ async function sweepStrandedThreadsIfFresh(
     return empty;
   }
   return cleanupStrandedThreads(req.octokit, req.ref, headPaths, logger, {
+    signal: req.signal,
     reviewerName: req.reviewerName,
     priorComments: req.priorComments,
     ...(opts.clearedReason ? { clearedReason: opts.clearedReason } : {}),
@@ -7977,6 +7981,7 @@ async function finalizeScopeClearedStandalone(
       req.octokit,
       req.ref,
       {
+        signal: req.signal,
         reviewerName: req.reviewerName,
         headSha: produced.headSha,
         ...(req.commentScope ? { commentScope: req.commentScope } : {}),
@@ -7999,6 +8004,7 @@ async function finalizeScopeClearedStandalone(
     return;
   }
   await dismissStaleLoupeRequestChanges(req.octokit, req.ref, logger, {
+    signal: req.signal,
     runHeadSha: produced.headSha,
     hasActiveBlockers: false,
     degraded: false,
@@ -8017,6 +8023,7 @@ async function finalizeScopeClearedStandalone(
 export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
   const { logger } = req;
   const produced = await produceReview(req);
+  req.signal?.throwIfAborted();
 
   if (produced.empty) {
     const result = reviewResultFromProduced(produced);
@@ -8034,6 +8041,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
         produced.empty.sweptStranded)
     ) {
       await dismissStaleLoupeRequestChanges(req.octokit, req.ref, logger, {
+        signal: req.signal,
         runHeadSha: produced.headSha,
         hasActiveBlockers: false,
         degraded: false,
@@ -8090,6 +8098,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     produced,
     req.logger,
     {
+      signal: req.signal,
       priorComments: req.priorComments,
       deferSummary: req.deferSummary,
       prefetchedResolved: req.prefetchedResolved,
@@ -8121,6 +8130,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     !isDegraded(published.diagnostics)
   ) {
     await dismissStaleLoupeRequestChanges(req.octokit, req.ref, req.logger, {
+      signal: req.signal,
       runHeadSha: produced.headSha,
       hasActiveBlockers: false,
       degraded: false,

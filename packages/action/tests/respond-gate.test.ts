@@ -2432,7 +2432,7 @@ describe("respond hardening regressions", () => {
     ]);
   });
 
-  it("allows @loupe dismiss retry to post missing dismissal marker on already-resolved thread and short-circuits once marker exists", async () => {
+  it("restores a missing dismissal marker and repeats the trusted confirmation on retry", async () => {
     state.merged = false;
     state.closed = false;
     resolveReviewThread.mockClear();
@@ -2461,7 +2461,7 @@ describe("respond hardening regressions", () => {
       "<!-- loupe:dismissed-by:alice reason:intentional tradeoff -->",
     );
 
-    // 2. Thread is already resolved AND already carries a trusted Loupe dismissal marker -> short-circuit.
+    // Only the last reply counts as a trusted dismissal.
     resolveReviewThread.mockClear();
     replyToReviewComment.mockClear();
     listLoupeThreads.mockResolvedValueOnce([
@@ -2494,7 +2494,7 @@ describe("respond hardening regressions", () => {
       expect.anything(),
       expect.anything(),
       500,
-      "This Loupe review thread is already dismissed.",
+      posted1,
     );
   });
 
@@ -4888,61 +4888,97 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
     }
   });
 
-  it("automatically runs incremental delta re-review in-process after a successful @loupe fix push", async () => {
-    state.merged = false;
-    state.closed = false;
-    const { root, bareDir, workDir, headSha } = setupRepo();
-    const prevExitCode = process.exitCode;
-    process.exitCode = 0;
-    runReviews.mockClear();
-    postIssueComment.mockClear();
-    updateIssueComment.mockClear();
-    loadReviewers.mockClear();
-    const trustedReviewers = [{ name: "trusted-code", guidance: "base rules" }];
-    loadReviewers.mockReturnValueOnce(trustedReviewers as never);
-    try {
-      harnessReview.mockImplementationOnce(async (ctx) => {
-        writeFileSync(join(ctx.workdir, "src/app.ts"), "export const v = 2;\n");
-        return "Applied fix.";
-      });
-      await handleComment(
-        {
-          ...eventConfig("@loupe fix update v to 2", "OWNER", "alice"),
-          workdir: workDir,
-          configPath: "/trusted/.loupe/config.json",
-        },
-        logger,
-      );
-      const pushedSha = spawnSync(
-        "git",
-        ["rev-parse", "refs/heads/feat/test"],
-        { cwd: bareDir, encoding: "utf8" },
-      ).stdout.trim();
-      expect(pushedSha).not.toBe(headSha);
-      expect(process.exitCode).toBe(0);
-      expect(runReviews).toHaveBeenCalledTimes(1);
-      expect(runReviews.mock.calls[0]?.[2]).toEqual(
-        expect.objectContaining({
-          full: false,
-          checkoutValid: true,
-          checkedOutSha: pushedSha,
-          prefetchedReviewers: trustedReviewers,
-        }),
-      );
-      const updatedBody = String(updateIssueComment.mock.calls.at(-1)?.[3]);
-      expect(updatedBody).toContain("Pushed a fix to `feat/test`");
-      expect(updatedBody).toContain(
-        `Re-review of \`${pushedSha.slice(0, 7)}\``,
-      );
-      expect(updatedBody).toContain("- **code**: ✅ No issues");
-    } finally {
-      process.exitCode = prevExitCode;
-      pullsGet.mockImplementation(async () => defaultPr());
-      harnessReview.mockReset();
-      harnessReview.mockResolvedValue("Looks safe.");
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  it.each(["posted", "post failed", "post and edits failed"])(
+    "automatically runs incremental delta re-review after a successful @loupe fix push (confirmation %s)",
+    async (confirmation) => {
+      state.merged = false;
+      state.closed = false;
+      const { root, bareDir, workDir, headSha } = setupRepo();
+      const prevExitCode = process.exitCode;
+      process.exitCode = 0;
+      runReviews.mockClear();
+      postIssueComment.mockClear();
+      updateIssueComment.mockClear();
+      loadReviewers.mockClear();
+      const trustedReviewers = [
+        { name: "trusted-code", guidance: "base rules" },
+      ];
+      loadReviewers.mockReturnValueOnce(trustedReviewers as never);
+      postIssueComment.mockResolvedValueOnce(123);
+      if (confirmation !== "posted") {
+        postIssueComment.mockRejectedValueOnce(
+          new Error("confirmation failed"),
+        );
+      }
+      if (confirmation === "post and edits failed") {
+        updateIssueComment
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new Error("ack edit failed"))
+          .mockRejectedValueOnce(new Error("completion edit failed"));
+      }
+      try {
+        harnessReview.mockImplementationOnce(async (ctx) => {
+          writeFileSync(
+            join(ctx.workdir, "src/app.ts"),
+            "export const v = 2;\n",
+          );
+          return "Applied fix.";
+        });
+        await handleComment(
+          {
+            ...eventConfig("@loupe fix update v to 2", "OWNER", "alice"),
+            workdir: workDir,
+            configPath: "/trusted/.loupe/config.json",
+          },
+          logger,
+        );
+        const pushedSha = spawnSync(
+          "git",
+          ["rev-parse", "refs/heads/feat/test"],
+          { cwd: bareDir, encoding: "utf8" },
+        ).stdout.trim();
+        expect(pushedSha).not.toBe(headSha);
+        expect(process.exitCode).toBe(0);
+        expect(runReviews).toHaveBeenCalledTimes(1);
+        expect(runReviews.mock.calls[0]?.[2]).toEqual(
+          expect.objectContaining({
+            full: false,
+            checkoutValid: true,
+            checkedOutSha: pushedSha,
+            prefetchedReviewers: trustedReviewers,
+          }),
+        );
+        if (confirmation !== "posted") {
+          expect(loggerWarn).toHaveBeenCalledWith(
+            expect.stringContaining("confirmation"),
+            expect.objectContaining({ error: "confirmation failed" }),
+          );
+          expect(updateIssueComment.mock.calls[1]?.slice(2)).toEqual([
+            123,
+            postIssueComment.mock.calls[1]?.[2],
+          ]);
+          expect(updateIssueComment.mock.invocationCallOrder[1]).toBeLessThan(
+            runReviews.mock.invocationCallOrder[0]!,
+          );
+        }
+        expect(updateIssueComment.mock.calls.at(-1)?.[2]).toBe(
+          confirmation === "posted" ? 42 : 123,
+        );
+        const updatedBody = String(updateIssueComment.mock.calls.at(-1)?.[3]);
+        expect(updatedBody).toContain("Pushed a fix to `feat/test`");
+        expect(updatedBody).toContain(
+          `Re-review of \`${pushedSha.slice(0, 7)}\``,
+        );
+        expect(updatedBody).toContain("- **code**: ✅ No issues");
+      } finally {
+        process.exitCode = prevExitCode;
+        pullsGet.mockImplementation(async () => defaultPr());
+        harnessReview.mockReset();
+        harnessReview.mockResolvedValue("Looks safe.");
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("automatically runs incremental delta re-review after an inline thread @loupe fix push", async () => {
     state.merged = false;

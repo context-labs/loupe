@@ -1485,6 +1485,73 @@ describe("runLoupeMcpStdio", () => {
     expect(noMatchPayload.reviewers).toEqual([]);
   });
 
+  it.each([false, true])(
+    "reports incomplete coverage unless a blocker requires changes (multi %s)",
+    async (multi) => {
+      const workdir = makeTempDir("loupe-mcp-coverage-");
+      if (multi) {
+        mkdirSync(join(workdir, ".loupe"));
+        writeFileSync(
+          join(workdir, ".loupe", "config.json"),
+          JSON.stringify({
+            reviewers: [{ name: "bugs" }, { name: "security" }],
+          }),
+        );
+      }
+      const clean = makeCleanReviewResult();
+      let result = clean;
+      const client = await connectClient({
+        rootDir: workdir,
+        collectLocalDiff: vi.fn().mockReturnValue({
+          baseRef: "main",
+          headSha: "abcdef1234567890",
+          title: "Fix",
+          description: "",
+          files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+          headPaths: new Set(["src/app.ts"]),
+        }),
+        resolveHarness: vi
+          .fn()
+          .mockResolvedValue({ harness: makeFakeHarness(), harnessEnv: {} }),
+        runLocalReview: async (req) =>
+          req.reviewerName === "bugs" ? clean : result,
+      });
+      const verdict = async () => {
+        const response = await client.callTool({
+          name: "loupe_review_local",
+          arguments: { workdir },
+        });
+        expect(response.isError).toBe(false);
+        return JSON.parse(textContent(response)).verdict;
+      };
+      expect(await verdict()).toBe("approve");
+      result = {
+        ...clean,
+        diagnostics: { ...clean.diagnostics, uncoveredFiles: 1 },
+      };
+      expect(await verdict()).toBe("incomplete");
+      result = {
+        ...clean,
+        diagnostics: { ...clean.diagnostics, verify: "failed" },
+      };
+      expect(await verdict()).toBe("incomplete");
+      result = {
+        ...result,
+        requestedChanges: true,
+        inlineCount: 1,
+        inline: [
+          {
+            path: "src/app.ts",
+            line: 1,
+            severity: "blocker",
+            body: "Data loss.",
+          },
+        ],
+      };
+      expect(await verdict()).toBe("request_changes");
+    },
+  );
+
   it("preserves surviving reviewer findings on partial failure and never emits approve", async () => {
     const workdir = makeTempDir("loupe-mcp-partial-");
     mkdirSync(join(workdir, ".loupe"), { recursive: true });
@@ -1676,19 +1743,7 @@ describe("runLoupeMcpStdio", () => {
             inline: findings,
             dropped: [],
             commentCap: req.maxComments ?? 10,
-            diagnostics: {
-              model: "test-model",
-              harness: "fake",
-              profile: "chill",
-              verified: false,
-              rawFindings: findings.length,
-              verifiedDropped: 0,
-              filteredByProfile: 0,
-              offDiffDropped: 0,
-              cappedDropped: 0,
-              crossReviewerDropped: 0,
-              reconciledDropped: 0,
-            },
+            diagnostics: makeCleanReviewResult().diagnostics,
           } as unknown as ProducedReview;
         });
 
