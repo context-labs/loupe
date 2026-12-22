@@ -320,7 +320,7 @@ jobs:
       - name: Respond
         continue-on-error: true
         # Inline review-comment payload fields above take effect once pinned to v0.24.0.
-        uses: context-labs/loupe@67eb4882cd044693a64de53fa365d1d41ba48248 # v0.43.0
+        uses: context-labs/loupe@e9fd5fd76adae70df2580c84ea72f0b864262c4a # v0.44.0
         with:
           config: .loupe/config.json
         env:
