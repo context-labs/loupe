@@ -808,6 +808,7 @@ describe("commentScope isolation", () => {
     ];
 
     const octokit = {
+      pulls: { get: vi.fn(async () => ({ data: { head: { sha: SHA_B } } })) },
       users: {
         getAuthenticated: vi.fn(async () => ({
           data: { login: "loupe-bot[bot]" },

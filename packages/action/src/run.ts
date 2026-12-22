@@ -383,6 +383,7 @@ export async function publishReviewPullRequest(
   diagnostics: ReviewDiagnostics,
 ): Promise<string> {
   const { logger } = input;
+  input.signal?.throwIfAborted();
   return publishReview(
     input.octokit ?? makeOctokit(input.token, logger),
     {
@@ -395,6 +396,7 @@ export async function publishReviewPullRequest(
     {
       inline,
       diagnostics,
+      signal: input.signal,
       gitToken: input.token,
       priorComments: input.priorComments,
       deferSummary: input.deferSummary,

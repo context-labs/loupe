@@ -346,6 +346,11 @@ export type HarnessContext = {
   readonly model?: string;
   /** Optional fallback model specs tried in order when the primary model fails. */
   readonly fallbackModels?: readonly string[];
+  /**
+   * Optional model ids that harness-level or config-level failover must not
+   * select (for example, finding author models during independent verification).
+   */
+  readonly excludedFallbackModels?: readonly string[];
   /** Allow the agent to use tools and explore the checkout (vs diff-only). */
   readonly agentic?: boolean;
   /**

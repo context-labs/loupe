@@ -69,7 +69,7 @@ const silentLogger: Logger = {
 };
 
 describe("publishReviewPullRequest", () => {
-  it("forwards gitToken from input.token to publishReview for shallow commit fetches", async () => {
+  it("forwards the cancellation signal and git token to publishReview", async () => {
     publishReviewMock.mockClear();
     makeOctokitMock.mockClear();
 
@@ -111,6 +111,7 @@ describe("publishReviewPullRequest", () => {
       repo: "repo",
       pullNumber: 42,
       token: "ghs_test_shallow_fetch_token",
+      signal: new AbortController().signal,
       harnessName: "whip",
       conventionPaths: [],
       providers: [],
@@ -135,6 +136,7 @@ describe("publishReviewPullRequest", () => {
       | PublishOptions
       | undefined;
     expect(opts?.gitToken).toBe("ghs_test_shallow_fetch_token");
+    expect(opts?.signal).toBe(input.signal);
     expect("gitToken" in produced).toBe(false);
   });
 

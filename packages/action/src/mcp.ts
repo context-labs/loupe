@@ -14,6 +14,7 @@ import {
   fenceUntrusted,
   harvestPullRequestOutcomes,
   hasCacheEnabledDetectorLeg,
+  isDegraded,
   listLoupeThreads,
   makeOctokit,
   matchesReviewerScope,
@@ -1426,9 +1427,11 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           const verdict =
             onlyResult.requestedChanges || hasBlockerConcern
               ? "request_changes"
-              : findings.length > 0 || only.concerns.length > 0
-                ? "comment"
-                : "approve";
+              : isDegraded(onlyResult.diagnostics)
+                ? "incomplete"
+                : findings.length > 0 || only.concerns.length > 0
+                  ? "comment"
+                  : "approve";
           return toolJsonResult({
             findings,
             concerns: only.concerns,
@@ -1559,7 +1562,10 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
         const verdict =
           anyRequestedChanges || hasBlockerConcern
             ? "request_changes"
-            : failedCount > 0
+            : failedCount > 0 ||
+                reviewerEntries.some(
+                  (entry) => entry.ok && isDegraded(entry.diagnostics),
+                )
               ? "incomplete"
               : mergedFindings.length > 0 || mergedConcerns.length > 0
                 ? "comment"
