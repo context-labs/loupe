@@ -513,6 +513,7 @@ export function mergeEnsemble(
     models: Set<string>;
     legs: Set<string>;
     legIndices: Set<number>;
+    legVoterEdges: Map<number, Set<string>>;
   };
   const clusters: Cluster[] = [];
   const enclosingSymbol = options?.enclosingSymbol;
@@ -560,6 +561,12 @@ export function mergeEnsemble(
       target.models.add(member.voterId);
       target.legs.add(member.legVoterId);
       target.legIndices.add(member.legIndex);
+      let legVoters = target.legVoterEdges.get(member.legIndex);
+      if (!legVoters) {
+        legVoters = new Set();
+        target.legVoterEdges.set(member.legIndex, legVoters);
+      }
+      legVoters.add(member.voterId);
       target.members.push(member);
       if (isStronger(member.finding, target.rep.finding)) target.rep = member;
     } else {
@@ -570,6 +577,7 @@ export function mergeEnsemble(
         models: new Set([member.voterId]),
         legs: new Set([member.legVoterId]),
         legIndices: new Set([member.legIndex]),
+        legVoterEdges: new Map([[member.legIndex, new Set([member.voterId])]]),
       });
     }
   }
@@ -595,7 +603,7 @@ export function mergeEnsemble(
     const includeAgreedLegs =
       agreedLegs.length !== agreedModels.length ||
       agreedLegs.some((leg, idx) => leg !== agreedModels[idx]);
-    const independentVotes = Math.min(c.models.size, c.legIndices.size);
+    const independentVotes = maxBipartiteMatching(c.legVoterEdges);
     const consensus: FindingConsensus = {
       agreedModels,
       panelModels,
@@ -621,6 +629,37 @@ export function mergeEnsemble(
     );
   }
   return { confirmed, uncertain };
+}
+
+/**
+ * Maximum cardinality bipartite matching over `(legIndex, voterId)` vote edges
+ * via augmenting-path DFS. Ensures overlapping shard/batch fallback votes
+ * across legs (e.g. leg 0 reporting X+Y while legs 1 and 2 both fall back to Z)
+ * count only pairwise-independent `(leg, model)` votes.
+ */
+function maxBipartiteMatching(
+  edges: ReadonlyMap<number, ReadonlySet<string>>,
+): number {
+  const matchedVoter = new Map<string, number>();
+  const augment = (legIndex: number, visited: Set<string>): boolean => {
+    const voters = edges.get(legIndex);
+    if (!voters) return false;
+    for (const voter of voters) {
+      if (visited.has(voter)) continue;
+      visited.add(voter);
+      const owner = matchedVoter.get(voter);
+      if (owner === undefined || augment(owner, visited)) {
+        matchedVoter.set(voter, legIndex);
+        return true;
+      }
+    }
+    return false;
+  };
+  let matches = 0;
+  for (const legIndex of edges.keys()) {
+    if (augment(legIndex, new Set())) matches++;
+  }
+  return matches;
 }
 
 function selectClusterRepresentative(

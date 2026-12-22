@@ -3652,6 +3652,7 @@ export function reconcilePriorThreads(input: {
     readonly finding: Finding;
     readonly prior: PriorThreadSnapshot;
     readonly score: Pass2Score;
+    readonly isRetained: boolean;
   };
 
   const scorePass2Pair = (
@@ -3726,6 +3727,9 @@ export function reconcilePriorThreads(input: {
     if (a.score.isOutdatedRank !== b.score.isOutdatedRank) {
       return a.score.isOutdatedRank - b.score.isOutdatedRank;
     }
+    if (a.isRetained !== b.isRetained) {
+      return a.isRetained ? 1 : -1;
+    }
     if (a.finding.path !== b.finding.path) {
       return a.finding.path < b.finding.path ? -1 : 1;
     }
@@ -3777,6 +3781,7 @@ export function reconcilePriorThreads(input: {
           finding,
           prior: t,
           score: scorePass2Pair(finding, t),
+          isRetained: false,
         };
         if (!best || comparePass2Pairs(candidate, best) < 0) {
           best = candidate;
@@ -3801,15 +3806,26 @@ export function reconcilePriorThreads(input: {
     return best?.prior;
   };
 
+  const matchedRetainedFindings = new Set<Finding>();
+
   // Pass 1: stable code-context fingerprint + semantic similarity check.
   for (const finding of inline) {
     const match = findBestMatch(finding, 1);
     if (match) claimThread(finding, match);
   }
+  for (const finding of retainedFindings) {
+    const match = findBestMatch(finding, 1);
+    if (match) {
+      claimedThreadIds.add(match.threadId);
+      matchedRetainedFindings.add(finding);
+    }
+  }
 
   // Pass 2: exact normalized body match on the same path, disambiguated
-  // globally by title match and line proximity so identical bodies on different
-  // lines match deterministically regardless of thread or finding order.
+  // globally across both inline and retained (overflow/dedup) findings by title
+  // match and line proximity so identical bodies on different lines match
+  // deterministically regardless of thread or finding order, and a weaker
+  // inline match never steals a retained finding's active thread.
   const pass2Pairs: Pass2Pair[] = [];
   for (const finding of inline) {
     if (matchedByFinding.has(finding)) continue;
@@ -3821,11 +3837,33 @@ export function reconcilePriorThreads(input: {
         finding,
         prior: t,
         score: scorePass2Pair(finding, t),
+        isRetained: false,
+      });
+    }
+  }
+  for (const finding of retainedFindings) {
+    if (matchedRetainedFindings.has(finding)) continue;
+    const key = dismissalKey(finding.path, finding.body);
+    for (const t of priorThreads) {
+      if (claimedThreadIds.has(t.threadId)) continue;
+      if (dismissalKey(t.path, t.body) !== key) continue;
+      pass2Pairs.push({
+        finding,
+        prior: t,
+        score: scorePass2Pair(finding, t),
+        isRetained: true,
       });
     }
   }
   pass2Pairs.sort(comparePass2Pairs);
   for (const pair of pass2Pairs) {
+    if (pair.isRetained) {
+      if (matchedRetainedFindings.has(pair.finding)) continue;
+      if (claimedThreadIds.has(pair.prior.threadId)) continue;
+      claimedThreadIds.add(pair.prior.threadId);
+      matchedRetainedFindings.add(pair.finding);
+      continue;
+    }
     if (matchedByFinding.has(pair.finding)) continue;
     if (claimedThreadIds.has(pair.prior.threadId)) continue;
     claimThread(pair.finding, pair.prior);
@@ -3838,14 +3876,16 @@ export function reconcilePriorThreads(input: {
     if (match) claimThread(finding, match);
   }
 
-  // Protect prior threads whose findings remain active via overflow, cross-reviewer
-  // dedup, or PR-level concerns so they are never falsely marked Verified fixed.
+  // Protect remaining prior threads whose findings stay active via overflow,
+  // cross-reviewer dedup, or PR-level concerns so they are never falsely marked
+  // Verified fixed.
   for (const finding of retainedFindings) {
-    const match =
-      findBestMatch(finding, 1) ??
-      findBestMatch(finding, 2) ??
-      findBestMatch(finding, 3);
-    if (match) claimedThreadIds.add(match.threadId);
+    if (matchedRetainedFindings.has(finding)) continue;
+    const match = findBestMatch(finding, 3);
+    if (match) {
+      claimedThreadIds.add(match.threadId);
+      matchedRetainedFindings.add(finding);
+    }
   }
   if (concerns.length > 0) {
     for (const t of priorThreads) {

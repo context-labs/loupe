@@ -11168,5 +11168,34 @@ describe("degraded reviews do not advance incremental baseline", () => {
     expect(
       planMovedOntoOldLine.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
     ).toEqual(["PRRT_FIXED_LINE10"]);
+
+    // A stronger retained (overflow/dedup) finding reserves its own Pass 2
+    // thread so a weaker inline finding cannot steal it, while retained
+    // findings only protect threads and never enter `kept` or `toPost`.
+    const newInlineFinding = {
+      path: "src/handlers.ts",
+      line: 12,
+      severity: "blocker" as const,
+      title: "Create handler skips auth",
+      body: sharedBody,
+    };
+    const retainedOverflowFinding = {
+      path: "src/handlers.ts",
+      line: 80,
+      severity: "warning" as const,
+      title: "Delete handler skips auth",
+      body: sharedBody,
+    };
+    const planRetainedProtection = reconcilePriorThreads({
+      inline: [newInlineFinding],
+      retainedFindings: [retainedOverflowFinding],
+      fingerprints: new Map([[newInlineFinding, "fp-new-12-create"]]),
+      priorThreads: [activeThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([12, 80])]]),
+    });
+    expect(planRetainedProtection.kept).toHaveLength(0);
+    expect(planRetainedProtection.toPost).toEqual([newInlineFinding]);
+    expect(planRetainedProtection.toVerifyFixedAndResolve).toHaveLength(0);
   });
 });

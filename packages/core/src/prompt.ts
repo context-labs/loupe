@@ -113,7 +113,8 @@ Severity rubric:
 const REVIEW_PROCEDURE = `
 Procedure — do these before writing any finding:
 1. For every exported function, method, or type in your assigned focus files
-   whose signature OR behavior changed (sync→async,
+   (or all reviewed files when no focus list is provided) whose signature OR
+   behavior changed (sync→async,
    pure→prompting/blocking/interactive, new side effect, changed default,
    changed return shape), read the matching call sites listed under "Call sites
    of changed exports" (and any others you find for those exports) and check
@@ -773,7 +774,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
 
     const callSitesNote = input.callSites?.trim()
       ? fenceUntrusted(
-          "Call sites of changed exports (outside the diff, repo-relative path:line). Read the call sites for exports whose signature or behavior changed in your assigned focus files and check they still hold:",
+          "Call sites of changed exports (outside the diff, repo-relative path:line). Read the call sites for exports whose signature or behavior changed in your assigned focus files (or all reviewed files when no focus list is provided) and check they still hold:",
           input.callSites.trim(),
           CALL_SITES_FENCE_OPTS,
         )
@@ -1023,7 +1024,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         })()
       : "";
   const callSitesNote = input.callSites?.trim()
-    ? `Call sites of changed exports (outside the diff, repo-relative path:line). Read the call sites for exports whose signature or behavior changed in your assigned focus files and check they still hold:\n\n${input.callSites.trim()}`
+    ? `Call sites of changed exports (outside the diff, repo-relative path:line). Read the call sites for exports whose signature or behavior changed in your assigned focus files (or all reviewed files when no focus list is provided) and check they still hold:\n\n${input.callSites.trim()}`
     : "";
   const formalSpecsNote = input.formalSpecs?.trim()
     ? fenceUntrusted(

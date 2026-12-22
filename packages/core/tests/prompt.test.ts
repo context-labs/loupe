@@ -1842,17 +1842,28 @@ describe("shared-prefix prompt layout", () => {
     expect(parts.tail).toContain("+export const a = 1;");
 
     // Call-site prompt header and system procedure scope mandatory reading to
-    // exports whose behavior changed in assigned focus files.
+    // exports whose behavior changed in assigned focus files (or all reviewed
+    // files when no focus list is provided).
     expect(parts.sharedPrefix).toContain(
-      "Read the call sites for exports whose signature or behavior changed in your assigned focus files",
+      "Read the call sites for exports whose signature or behavior changed in your assigned focus files (or all reviewed files when no focus list is provided)",
     );
     expect(parts.sharedPrefix).not.toContain(
       "Read each one and check it still holds",
     );
 
+    const legacyUser = buildUserPrompt({
+      title: "feat: full review",
+      description: "",
+      files: bigFiles,
+      callSites: "src/caller-a.ts:10",
+    });
+    expect(legacyUser).toContain(
+      "Read the call sites for exports whose signature or behavior changed in your assigned focus files (or all reviewed files when no focus list is provided)",
+    );
+
     const sys = buildSystemPrompt({ agentic: true });
     expect(sys).toContain(
-      "For every exported function, method, or type in your assigned focus files",
+      "For every exported function, method, or type in your assigned focus files\n   (or all reviewed files when no focus list is provided)",
     );
     expect(sys).toContain("Ignore listed call sites belonging only to other");
   });

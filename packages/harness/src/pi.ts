@@ -1718,7 +1718,7 @@ function turnBudgetNotice(
     return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (1 clean tool turn left before final response); batch remaining essential checks next with read_files or parallel calls, then finalize cleanly]`;
   }
   if (remainingToolTurns === 1) {
-    return `\n\n[turn budget: turn ${turnCount}/${maxTurns}; emit your final JSON response next without calling tools (another tool call forces wrap-up and marks coverage degraded; only run one more tool call if essential evidence is still missing)]`;
+    return `\n\n[turn budget: turn ${turnCount}/${maxTurns}; emit your final response next without calling tools (another tool call forces wrap-up and marks coverage degraded; only run one more tool call if essential evidence is still missing)]`;
   }
   if (remainingToolTurns === 0) {
     return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (final tool batch completed); emit your final response next without calling more tools]`;
@@ -2509,10 +2509,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           excludedFallbackKeys.add(resolvedKey.toLowerCase());
           const resolvedNorm = normalizeModelIdForExclusion(resolvedKey);
           if (resolvedNorm) excludedFallbackKeys.add(resolvedNorm);
-          const idNorm = normalizeModelIdForExclusion(
-            resolvedExcluded.model.id,
-          );
-          if (idNorm) excludedFallbackKeys.add(idNorm);
         } catch {
           // Excluded model may not be configured in this harness; normalized string keys still match.
         }
@@ -2532,10 +2528,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         const resolvedKey = `${resolved.model.provider}/${resolved.model.id}`;
         return (
           excludedFallbackKeys.has(resolvedKey.toLowerCase()) ||
-          excludedFallbackKeys.has(normalizeModelIdForExclusion(resolvedKey)) ||
-          excludedFallbackKeys.has(
-            normalizeModelIdForExclusion(resolved.model.id),
-          )
+          excludedFallbackKeys.has(normalizeModelIdForExclusion(resolvedKey))
         );
       };
       const rawFallbacks = [
@@ -4195,6 +4188,7 @@ const EXCLUSION_GATEWAY_PREFIXES = new Set([
   "litellm",
   "inference-net",
   "inference",
+  "whip",
 ]);
 
 const EXCLUSION_BARE_MODEL_PROVIDERS: readonly (readonly [RegExp, string])[] = [
@@ -4222,11 +4216,14 @@ function normalizeModelIdForExclusion(raw: string): string {
     const colon = id.indexOf(":");
     id = `${id.slice(0, colon)}/${id.slice(colon + 1)}`;
   }
-  const parts = id.split("/").filter(Boolean);
-  if (parts.length >= 2 && EXCLUSION_GATEWAY_PREFIXES.has(parts[0] ?? "")) {
+  let parts = id.split("/").filter(Boolean);
+  while (parts.length >= 2 && EXCLUSION_GATEWAY_PREFIXES.has(parts[0] ?? "")) {
     const remainder = parts.slice(1).join("/");
     if (parts.length >= 3 || inferExclusionBareProvider(remainder)) {
       id = remainder;
+      parts = id.split("/").filter(Boolean);
+    } else {
+      break;
     }
   }
   const slash = id.indexOf("/");
