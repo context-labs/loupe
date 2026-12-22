@@ -3,7 +3,7 @@ output: prefixed
 
 env:
   NODE_MAJOR_VERSION: "24"
-  BUN_VERSION: '{{.BUN_VERSION | default "1.4.5"}}'
+  BUN_VERSION: '{{.BUN_VERSION | default "1.5.0"}}'
 
 tasks:
   format:
