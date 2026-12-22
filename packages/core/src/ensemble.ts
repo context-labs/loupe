@@ -434,13 +434,52 @@ export function mergeEnsemble(
   const effectiveThreshold =
     threshold ?? majority(Math.max(2, panelModels.length));
 
+  // Build variant map including any per-finding shard-fallback models so
+  // sharded fallback provenance preserves the actual originating model while
+  // keeping `panelModels` fixed at the configured panel denominator.
+  const memberListWithFindings: NormalizedPanelMember[] = [];
+  for (const m of allMembers) {
+    const norm = normalizePanelMember(m);
+    if (norm) memberListWithFindings.push(norm);
+  }
+  for (const leg of legs) {
+    const legCanon = normalizeModelId(leg.model);
+    for (const finding of leg.findings) {
+      if (!finding.model) continue;
+      const findingCanon = normalizeModelId(finding.model);
+      if (!findingCanon || findingCanon === legCanon) continue;
+      const norm = normalizePanelMember({
+        model: finding.model,
+        harness: leg.harness,
+        reasoning: leg.reasoning,
+      });
+      if (norm) memberListWithFindings.push(norm);
+    }
+  }
+  const findingVariants = buildModelVariantMap(memberListWithFindings);
+
   // Flatten into one stream tagged with voter id, then sort by (path, line).
   type Member = { voterId: string; finding: Finding };
   const flat: Member[] = [];
   legs.forEach((leg, i) => {
-    const voterId = legVoterIds[i];
-    if (!voterId) return;
+    const legVoterId = legVoterIds[i];
+    if (!legVoterId) return;
+    const legCanon = normalizeModelId(leg.model);
     for (const finding of leg.findings) {
+      let voterId = legVoterId;
+      if (finding.model) {
+        const findingCanon = normalizeModelId(finding.model);
+        if (findingCanon && findingCanon !== legCanon) {
+          const normFindingMember = normalizePanelMember({
+            model: finding.model,
+            harness: leg.harness,
+            reasoning: leg.reasoning,
+          });
+          if (normFindingMember) {
+            voterId = formatVoterId(normFindingMember, findingVariants);
+          }
+        }
+      }
       flat.push({ voterId, finding });
     }
   });

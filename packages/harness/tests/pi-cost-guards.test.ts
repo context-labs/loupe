@@ -799,3 +799,316 @@ describe("pi thinking-limit recovery stays on the same model", () => {
     );
   });
 });
+
+describe("pi compaction accounting, actual-usage estimation, and break-even hysteresis", () => {
+  it("keeps watermark, sessionCompactions, and read cache untouched on a no-op compaction (foldedCount === 0)", async () => {
+    // 1. Unit check: tiny tool results never fold -> foldedCount === 0, watermark unchanged.
+    const tiny = transcript(4, 20);
+    const noop = compactPiContextWithWatermark(tiny, {
+      contextWindow: 1_000_000,
+      maxTokensThreshold: 10,
+      keepRecentTurns: 2,
+    });
+    expect(noop.foldedCount).toBe(0);
+    expect(noop.foldedToolCallIds).toEqual([]);
+    expect(noop.estimatedSavedTokens).toBe(0);
+    expect(noop.compactedUpToIndex).toBe(0);
+    expect(noop.messages).toEqual(tiny);
+
+    // 2. Live harness check: tiny reads that cannot fold never increment
+    // sessionCompactions and never invalidate cached reads.
+    const workdir = makeTempDir("loupe-pi-noop-compact-");
+    writeFileSync(join(workdir, "small.ts"), "export const x = 1;\n");
+    writeFileSync(join(workdir, "small2.ts"), "export const y = 2;\n");
+    const logger = makeLogger();
+    let turn = 0;
+    let rereadText = "";
+    const streamFn: StreamFn = (model, context) => {
+      turn += 1;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        if (turn === 1) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "s1",
+                  name: "read_file",
+                  arguments: { path: "small.ts" },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        if (turn === 2) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "s2",
+                  name: "read_file",
+                  arguments: { path: "small2.ts" },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        if (turn === 3) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "s3",
+                  name: "read_file",
+                  arguments: { path: "small.ts" },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        const lastTool = [...context.messages]
+          .reverse()
+          .find((m) => m.role === "toolResult");
+        rereadText = textOfToolResult(lastTool);
+        pushDone(
+          stream,
+          makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+        );
+      });
+      return stream;
+    };
+
+    const res = await piHarness({
+      streamFn,
+      compactionKeepRecentTurns: 1,
+      compactionMaxTokens: 10,
+    }).review(
+      makeHarnessContext(workdir, { agentic: true, maxTurns: 6, logger }),
+    );
+    expect(res).toBe("ok");
+    expect(rereadText).toContain("[unchanged; already read earlier");
+    const summaryCall = logger.info.mock.calls.find(
+      ([msg]) => msg === "pi session complete",
+    );
+    expect(summaryCall?.[1]?.compactions).toBeUndefined();
+  });
+
+  it("uses actual prompt tokens (input + cacheRead + cacheWrite + new-message delta) and avoids premature char-overestimate compaction", async () => {
+    const workdir = makeTempDir("loupe-pi-actual-usage-");
+    // Each file is ~40,000 chars (~11.4k char-estimated tokens). 6 files = ~69k char-est.
+    const line = `export const line = "${"a".repeat(80)}"; // `;
+    const bigBody = Array.from({ length: 380 }, (_, i) => `${line}${i}`).join(
+      "\n",
+    );
+    for (let i = 1; i <= 6; i++) {
+      writeFileSync(join(workdir, `f${i}.ts`), bigBody);
+    }
+
+    const snapshots: AgentMessage[][] = [];
+    let turn = 0;
+    const streamFn: StreamFn = (model, context) => {
+      turn += 1;
+      snapshots.push(context.messages.map((m) => structuredClone(m)));
+      const stream = createAssistantMessageEventStream();
+      // Report realistic BPE prompt tokens lower than char/3.5 overestimate
+      // (about 7,500 tokens per file instead of 11,500, still well above the
+      // 25% plausibility floor): 5 files = 37,500 actual tokens, well below 64k!
+      const actualPrompt = Math.max(1_000, (turn - 1) * 7_500 + 1_000);
+      const makeUsageMsg = (
+        content: AssistantMessage["content"],
+        stopReason: AssistantMessage["stopReason"],
+      ): AssistantMessage => ({
+        ...makeAssistantMessage(model, content, stopReason),
+        usage: {
+          input: Math.floor(actualPrompt * 0.4),
+          output: 50,
+          cacheRead: Math.floor(actualPrompt * 0.6),
+          cacheWrite: 0,
+          totalTokens: actualPrompt + 50,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+      });
+      queueMicrotask(() => {
+        if (turn <= 6) {
+          pushDone(
+            stream,
+            makeUsageMsg(
+              [
+                {
+                  type: "toolCall",
+                  id: `u-${turn}`,
+                  name: "read_file",
+                  arguments: { path: `f${turn}.ts` },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        pushDone(
+          stream,
+          makeUsageMsg([{ type: "text", text: "done" }], "stop"),
+        );
+      });
+      return stream;
+    };
+
+    const res = await piHarness({ streamFn }).review(
+      makeHarnessContext(workdir, { agentic: true, maxTurns: 10 }),
+    );
+    expect(res).toBe("done");
+    // Turn 7 has char estimate > 64k (~69k), yet actual observed prompt tokens
+    // (~38.5k + ~11.4k delta = ~50k) are below 64k so no compaction fired.
+    const finalSnap = snapshots[6]!;
+    expect(estimatePiContextTokens(finalSnap)).toBeGreaterThan(64_000);
+    const compactedCount = finalSnap.filter((m) =>
+      textOfToolResult(m).startsWith("[compacted tool_result "),
+    ).length;
+    expect(compactedCount).toBe(0);
+  });
+
+  it("skips discretionary folds that fail cache break-even hysteresis, but forces mandatory folds near contextWindow ceiling", () => {
+    // 4 turns of 2,000-char results (~580 tokens each). Folding turns 1..2 saves ~1,100 tokens.
+    const msgs = transcript(4, 2_000);
+    // Discretionary trigger (observedPromptTokens = 5,000 >= maxTokensThreshold = 4,000),
+    // but large cached prefix (40,000 tokens) and only 2 remaining turns -> break-even fails!
+    const skipped = compactPiContextWithWatermark(msgs, {
+      contextWindow: 200_000,
+      maxTokensThreshold: 4_000,
+      keepRecentTurns: 2,
+      observedPromptTokens: 5_000,
+      cachedPrefixTokens: 40_000,
+      cachedMessageCount: msgs.length,
+      remainingTurns: 2,
+    });
+    expect(skipped.foldedCount).toBe(0);
+    expect(skipped.compactedUpToIndex).toBe(0);
+
+    // Same transcript with small cached prefix and many remaining turns -> breaks even and folds!
+    const folded = compactPiContextWithWatermark(msgs, {
+      contextWindow: 200_000,
+      maxTokensThreshold: 4_000,
+      keepRecentTurns: 2,
+      observedPromptTokens: 5_000,
+      cachedPrefixTokens: 500,
+      cachedMessageCount: msgs.length,
+      remainingTurns: 10,
+    });
+    expect(folded.foldedCount).toBe(2);
+    expect(folded.foldedToolCallIds).toEqual(["call-1", "call-2"]);
+    expect(folded.estimatedSavedTokens).toBeGreaterThan(500);
+    expect(folded.compactedUpToIndex).toBe(5);
+
+    // Mandatory safety ceiling (observedPromptTokens >= contextWindow - outputReserve - safetyMargin)
+    // ALWAYS folds even when cached prefix is huge and remainingTurns is 1!
+    const mandatory = compactPiContextWithWatermark(msgs, {
+      contextWindow: 20_000,
+      outputReserve: 4_000,
+      safetyMargin: 2_000,
+      maxTokensThreshold: 100_000,
+      keepRecentTurns: 2,
+      observedPromptTokens: 14_500,
+      cachedPrefixTokens: 14_000,
+      cachedMessageCount: msgs.length,
+      remainingTurns: 1,
+    });
+    expect(mandatory.foldedCount).toBe(2);
+    expect(mandatory.foldedToolCallIds).toEqual(["call-1", "call-2"]);
+  });
+
+  it("honors ctx.compactionMaxTokens and whipConfig.modelOverrides compactionMaxTokens in live piHarness", async () => {
+    const workdir = makeTempDir("loupe-pi-compact-override-");
+    const body = Array.from(
+      { length: 40 },
+      (_, i) => `export const v${i} = "${"z".repeat(45)}";`,
+    ).join("\n");
+    for (let i = 1; i <= 4; i++) {
+      writeFileSync(join(workdir, `m${i}.ts`), body);
+    }
+
+    const runWith = async (overrides: Partial<HarnessContext>) => {
+      let turn = 0;
+      let sawCompacted = false;
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        sawCompacted ||= context.messages.some((m) =>
+          textOfToolResult(m).startsWith("[compacted tool_result "),
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= 4) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: `o${turn}`,
+                    name: "read_file",
+                    arguments: { path: `m${turn}.ts` },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+          );
+        });
+        return stream;
+      };
+      await piHarness({
+        streamFn,
+        compactionKeepRecentTurns: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 8,
+          ...overrides,
+        }),
+      );
+      return sawCompacted;
+    };
+
+    // High threshold via ctx.compactionMaxTokens prevents compaction; low threshold triggers it.
+    expect(await runWith({ compactionMaxTokens: 50_000 })).toBe(false);
+    expect(await runWith({ compactionMaxTokens: 1_500 })).toBe(true);
+
+    // Model override triggers compaction when ctx.compactionMaxTokens is unset.
+    expect(
+      await runWith({
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["m"],
+          modelOverrides: {
+            "anthropic/claude-opus-4-6": { compactionMaxTokens: 1_500 },
+          },
+        },
+      }),
+    ).toBe(true);
+  });
+});

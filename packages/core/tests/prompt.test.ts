@@ -1750,4 +1750,64 @@ describe("shared-prefix prompt layout", () => {
       userPlain.split("Findings to verify:")[0],
     );
   });
+
+  it("places <reviewer-instructions> immediately before CLOSING_JSON_REMINDER after shard/delta/diff tail blocks while keeping sharedPrefix byte-identical", () => {
+    const sharedFiles: DiffFile[] = [
+      {
+        path: "src/a.ts",
+        patch: "@@ -1,1 +1,2 @@\n export const a = 1;\n+export const a2 = 2;\n",
+      },
+      {
+        path: "src/b.ts",
+        patch: "@@ -1,1 +1,2 @@\n export const b = 1;\n+export const b2 = 2;\n",
+      },
+    ];
+    const baseOpts = {
+      title: "feat: shared prefix ordering",
+      description:
+        "Verifies trusted reviewer instructions stay at the end of the user prompt.",
+      files: sharedFiles,
+      diffPath: "/tmp/loupe/pr.diff",
+      promptLayout: "shared-prefix" as const,
+      deltaDiff: "@@ -1,1 +1,2 @@\n+export const a2 = 2;",
+    };
+    const shard1 = buildUserPromptParts({
+      ...baseOpts,
+      reviewerGuidance: "Focus on auth invariants.",
+      reviewerProfile: "quiet",
+      focusPaths: ["src/a.ts"],
+      shard: { index: 1, total: 2 },
+    });
+    const shard2 = buildUserPromptParts({
+      ...baseOpts,
+      reviewerGuidance: "Focus on migration safety.",
+      reviewerProfile: "assertive",
+      focusPaths: ["src/b.ts"],
+      shard: { index: 2, total: 2 },
+    });
+
+    // sharedPrefix remains byte-identical across reviewers/shards.
+    expect(shard1.sharedPrefix).toBe(shard2.sharedPrefix);
+
+    // In tail: shard/diff/delta come BEFORE <reviewer-instructions>, which comes
+    // immediately BEFORE CLOSING_JSON_REMINDER.
+    const shardIdx = shard1.tail.indexOf("Review shard 1/2");
+    const diffCloseIdx = shard1.tail.lastIndexOf("</untrusted-pr-diff>");
+    const instrOpenIdx = shard1.tail.indexOf("<reviewer-instructions>");
+    const instrCloseIdx = shard1.tail.indexOf("</reviewer-instructions>");
+    const closingIdx = shard1.tail.indexOf(
+      "Return ONLY one raw JSON object matching the required review schema",
+    );
+
+    expect(shardIdx).toBeGreaterThanOrEqual(0);
+    expect(diffCloseIdx).toBeGreaterThan(shardIdx);
+    expect(instrOpenIdx).toBeGreaterThan(diffCloseIdx);
+    expect(instrCloseIdx).toBeGreaterThan(instrOpenIdx);
+    expect(closingIdx).toBeGreaterThan(instrCloseIdx);
+    expect(
+      shard1.tail
+        .slice(instrCloseIdx + "</reviewer-instructions>".length, closingIdx)
+        .trim(),
+    ).toBe("");
+  });
 });

@@ -4892,4 +4892,181 @@ describe("produceReview patch-id incremental skip integration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("treats gleam.toml and manifest.toml as manifests and tracks Gleam imports, local path deps, and @external FFI", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-gleam-patchid-"));
+    try {
+      writeRepoFile(
+        dir,
+        "gleam.toml",
+        [
+          'name = "app"',
+          'version = "1.0.0"',
+          "",
+          "[dependencies]",
+          'gleam_stdlib = ">= 0.44.0 and < 2.0.0"',
+          'shared_lib = { path = "../shared_lib" }',
+          "",
+        ].join("\n"),
+      );
+      writeRepoFile(
+        dir,
+        "packages/app/gleam.toml",
+        [
+          'name = "app"',
+          'version = "1.0.0"',
+          "",
+          "[dependencies]",
+          'shared = { path = "../shared" }',
+          "",
+        ].join("\n"),
+      );
+      writeRepoFile(
+        dir,
+        "packages/shared/gleam.toml",
+        'name = "shared"\nversion = "1.0.0"\n',
+      );
+      writeRepoFile(
+        dir,
+        "packages/shared/src/shared/auth.gleam",
+        "pub fn check() { True }\n",
+      );
+      writeRepoFile(
+        dir,
+        "packages/app/src/app/util.gleam",
+        "pub fn helper() { 1 }\n",
+      );
+      writeRepoFile(
+        dir,
+        "packages/app/src/app_ffi.erl",
+        "-module(app_ffi).\n-export([now/0]).\nnow() -> 0.\n",
+      );
+      writeRepoFile(
+        dir,
+        "packages/app/src/app/js_ffi.mjs",
+        "export function now() { return 0; }\n",
+      );
+      const gleamSource = [
+        "// import fake/commented_mod",
+        '// @external(erlang, "commented_ffi", "fn")',
+        "import app/util as u",
+        "import shared/auth.{",
+        "  check,",
+        "}",
+        "",
+        '@external(erlang, "app_ffi", "now")',
+        '@external(javascript, "./js_ffi.mjs", "now")',
+        "pub fn now() -> Int",
+        "",
+        "pub fn label() -> String {",
+        '  "import fake/in_string\\n@external(erlang, \\"str_ffi\\", \\"x\\")"',
+        "}",
+        "",
+      ].join("\n");
+      writeRepoFile(dir, "packages/app/src/app/handler.gleam", gleamSource);
+
+      const handlerFile: DiffFile = {
+        path: "packages/app/src/app/handler.gleam",
+        patch:
+          "@@ -1,2 +1,2 @@\n import app/util as u\n-pub fn x() { 0 }\n+pub fn x() { 1 }",
+      };
+      const evalDelta = (deltaFiles: string[]) =>
+        evaluatePatchIdSkip({
+          mode: "on",
+          candidateFiles: [handlerFile],
+          priorPatches: {
+            baseSha: SHA_BASE_1,
+            filePatchIds: {
+              "packages/app/src/app/handler.gleam":
+                computeFileSkipFingerprint(handlerFile)!,
+            },
+          },
+          currentBaseSha: SHA_BASE_2,
+          mergeBaseDelta: { status: "ok", files: new Set(deltaFiles) },
+          openThreadPaths: { status: "ok", paths: new Set() },
+          workdir: dir,
+        });
+
+      // 1. Manifest changes (gleam.toml and manifest.toml) block skipping.
+      expect(evalDelta(["gleam.toml"]).wouldSkipFiles).toEqual([]);
+      expect(evalDelta(["manifest.toml"]).wouldSkipFiles).toEqual([]);
+
+      // 2. Direct Gleam import, local path dep import, Erlang FFI, and JS FFI all block skipping.
+      for (const dep of [
+        "packages/app/src/app/util.gleam",
+        "packages/shared/src/shared/auth.gleam",
+        "packages/app/src/app_ffi.erl",
+        "packages/app/src/app/js_ffi.mjs",
+      ]) {
+        const res = evalDelta([dep]);
+        expect(res.wouldSkipFiles).toEqual([]);
+        expect(
+          res.guardReasons["packages/app/src/app/handler.gleam"],
+        ).toContain("base_modified_dependency");
+      }
+
+      // 3. Commented-out or string-literal imports/externals do NOT falsely block skipping.
+      const ignored = evalDelta([
+        "packages/app/src/fake/commented_mod.gleam",
+        "packages/app/src/commented_ffi.erl",
+        "packages/app/src/fake/in_string.gleam",
+        "packages/app/src/str_ffi.erl",
+      ]);
+      expect(ignored.wouldSkipFiles).toEqual([
+        "packages/app/src/app/handler.gleam",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open on unclosed Gleam multiline import blocks or malformed @external attributes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-gleam-failopen-"));
+    try {
+      writeRepoFile(dir, "gleam.toml", 'name = "app"\nversion = "1.0.0"\n');
+      writeRepoFile(
+        dir,
+        "src/broken_import.gleam",
+        "import app/util.{\n  helper,\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/broken_ext.gleam",
+        '@external(erlang, "app_ffi"\npub fn bad() -> Int\n',
+      );
+      const files: DiffFile[] = [
+        {
+          path: "src/broken_import.gleam",
+          patch: "@@ -1,1 +1,2 @@\n+import app/util.{",
+        },
+        {
+          path: "src/broken_ext.gleam",
+          patch: '@@ -1,1 +1,2 @@\n+@external(erlang, "app_ffi"',
+        },
+      ];
+      const res = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: files,
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: Object.fromEntries(
+            files.map((f) => [f.path, computeFileSkipFingerprint(f)!]),
+          ),
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: { status: "ok", files: new Set(["src/other.gleam"]) },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(res.wouldSkipFiles).toEqual([]);
+      expect(res.guardReasons["src/broken_import.gleam"]).toContain(
+        "dependency_parse_failed",
+      );
+      expect(res.guardReasons["src/broken_ext.gleam"]).toContain(
+        "dependency_parse_failed",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

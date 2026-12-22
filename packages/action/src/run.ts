@@ -69,6 +69,7 @@ export type RunInput = {
   readonly verifyHarnessName?: HarnessName;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  readonly verifyMaxTurns?: number;
   readonly full?: boolean;
   readonly prefetchedPull?: PullContext;
   readonly prefetchedConventions?: {
@@ -87,6 +88,7 @@ export type RunInput = {
   readonly timezone?: string;
   readonly whipConfig?: WhipConfig;
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly verifyCommand?: string;
   readonly verifyCommandGlobs?: readonly string[];
   readonly inlineDiffMaxChars?: number;
@@ -222,6 +224,9 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
               ? { reasoning: leg.reasoning }
               : {}),
             ...(leg.maxTurns !== undefined ? { maxTurns: leg.maxTurns } : {}),
+            ...(leg.compactionMaxTokens !== undefined
+              ? { compactionMaxTokens: leg.compactionMaxTokens }
+              : {}),
             ...(legCacheRetention !== undefined
               ? { cacheRetention: legCacheRetention }
               : {}),
@@ -291,6 +296,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     verifyHarnessEnv: resolved.verifyHarnessEnv,
     verifyModel: input.verifyModel,
     verifyReasoning: input.verifyReasoning,
+    verifyMaxTurns: input.verifyMaxTurns,
     full: input.full,
     prefetchedPull: input.prefetchedPull,
     prefetchedConventions: input.prefetchedConventions,
@@ -305,6 +311,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     skills: input.skills,
     timezone: input.timezone,
     maxTurns: input.maxTurns,
+    compactionMaxTokens: input.compactionMaxTokens,
     verifyCommand: input.verifyCommand,
     verifyCommandGlobs: input.verifyCommandGlobs,
     inlineDiffMaxChars: input.inlineDiffMaxChars,

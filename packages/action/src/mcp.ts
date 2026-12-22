@@ -1291,6 +1291,8 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   reviewerProfile?.verifyModel ?? settings.verifyModel,
                 verifyReasoning:
                   reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
+                verifyMaxTurns:
+                  reviewerProfile?.verifyMaxTurns ?? settings.verifyMaxTurns,
                 // Boolean opt-out only: the command string never comes from config.
                 verifyCommand:
                   reviewerProfile?.verifyCommand === false
@@ -1307,6 +1309,9 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                 skills: reviewerProfile?.skills,
                 timezone: settings.timezone ?? "UTC",
                 maxTurns: reviewerProfile?.maxTurns ?? settings.maxTurns,
+                compactionMaxTokens:
+                  reviewerProfile?.compactionMaxTokens ??
+                  settings.compactionMaxTokens,
                 maxComments:
                   reviewerProfile?.maxComments ?? settings.maxComments,
                 inlineDiffMaxChars:

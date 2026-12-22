@@ -85,6 +85,7 @@ export type EnsembleLegConfig = {
   readonly harness?: HarnessName;
   readonly reasoning?: ReasoningEffort;
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly cacheRetention?: PromptCacheRetention;
 };
 
@@ -96,6 +97,7 @@ export type EnsembleLeg = {
   readonly harnessEnv?: Record<string, string>;
   readonly reasoning?: ReasoningEffort;
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly cacheRetention?: PromptCacheRetention;
 };
 

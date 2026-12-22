@@ -4,6 +4,8 @@
   "verifyHarness": "pi",
   "verifyModel": "anthropic/claude-sonnet-4-6",
   "verifyReasoning": "high",
+  "verifyMaxTurns": 8,
+  "compactionMaxTokens": 128000,
   "timezone": "PST",
   "dir": "inference",
   "precedentsFile": "precedents.md",
@@ -60,7 +62,8 @@
     "modelOverrides": {
       "moonshotai/kimi-k3.1-pro": {
         "contextWindow": 262144,
-        "maxTokens": 32768
+        "maxTokens": 32768,
+        "compactionMaxTokens": 160000
       },
       "anthropic/claude-sonnet-4-6": {
         "compat": {
