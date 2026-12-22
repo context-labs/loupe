@@ -2801,6 +2801,31 @@ async function isAuthorizedResolver(
 
 const MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS = 50;
 
+/** Scheduling priority for collaborator permission lookups across PR threads.
+ * Association is NEVER used to grant or deny access when the permission API is
+ * available; it only orders which uncached authors are checked first within the
+ * lookup cap so noisy read-only threads cannot starve maintainers. */
+function replyLookupPriority(authorAssociation?: string | null): 0 | 1 | 2 {
+  if (isTrustedAssociation(authorAssociation)) return 0;
+  if (authorAssociation?.toUpperCase() === "CONTRIBUTOR") return 1;
+  return 2;
+}
+
+interface CandidateFindingReply {
+  readonly author: string;
+  readonly authorKey: string;
+  readonly authorAssociation?: string | null;
+  readonly text: string;
+  readonly matchesAuthorizedResolver: boolean;
+}
+
+interface PendingLoupeFinding {
+  readonly base: Omit<OpenLoupeFinding, "replies">;
+  readonly commandDismissReason?: string;
+  readonly effectiveResolvedBy?: string;
+  readonly candidateReplies: readonly CandidateFindingReply[];
+}
+
 /** Shared walker over this PR's loupe-authored review threads, selecting either
  * the resolved or the unresolved ones, along with whether pagination hit MAX_PAGES. */
 async function listLoupeFindingsByResolution(
@@ -2818,9 +2843,7 @@ async function listLoupeFindingsByResolution(
   const filterByScope =
     opts?.matchScopeExactly === true || normalizedScope !== undefined;
   const self = await getSelfLogin(octokit);
-  const findings: OpenLoupeFinding[] = [];
-  const replyPermCache = new Map<string, boolean | undefined>();
-  let remainingReplyPermLookups = MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS;
+  const pendingFindings: PendingLoupeFinding[] = [];
   let after: string | null = null;
   let pages = 0;
   do {
@@ -2905,76 +2928,152 @@ async function listLoupeFindingsByResolution(
           "",
         )
         .trim();
-      const replies: ThreadReply[] = [];
+      const candidateReplies: CandidateFindingReply[] = [];
       for (const c of allComments.slice(1)) {
         if (!c) continue;
         const author = c.author?.login;
         if (!author) continue;
         if (isSameActor(author, self)) continue;
         if (c.author?.__typename === "Bot" || isBotLogin(author)) continue;
-        const matchesAuthorizedResolver =
-          effectiveResolvedBy !== undefined &&
-          isSameActor(author, effectiveResolvedBy);
-        if (!matchesAuthorizedResolver) {
-          const authorKey = author.toLowerCase();
-          let collabTrusted: boolean | undefined;
-          if (replyPermCache.has(authorKey)) {
-            collabTrusted = replyPermCache.get(authorKey);
-          } else if (
-            typeof octokit.repos?.getCollaboratorPermissionLevel === "function"
-          ) {
-            if (remainingReplyPermLookups <= 0) continue;
-            remainingReplyPermLookups -= 1;
-            collabTrusted = await checkCollaboratorWriteAccess(
-              octokit,
-              ref,
-              author,
-            );
-            replyPermCache.set(authorKey, collabTrusted);
-          } else {
-            collabTrusted = undefined;
-            replyPermCache.set(authorKey, undefined);
-          }
-          if (collabTrusted !== undefined) {
-            if (!collabTrusted) continue;
-          } else if (!isTrustedAssociation(c.authorAssociation)) {
-            continue;
-          }
-        }
         const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
-        if (text) replies.push({ author, body: text });
-      }
-      if (
-        commandDismissReason &&
-        !replies.some((r) =>
-          r.body.toLowerCase().includes(commandDismissReason.toLowerCase()),
-        )
-      ) {
-        replies.push({
-          author: effectiveResolvedBy ?? "reviewer",
-          body: commandDismissReason,
+        if (!text) continue;
+        candidateReplies.push({
+          author,
+          authorKey: author.toLowerCase(),
+          authorAssociation: c.authorAssociation,
+          text,
+          matchesAuthorizedResolver:
+            effectiveResolvedBy !== undefined &&
+            isSameActor(author, effectiveResolvedBy),
         });
       }
       const threadLine = thread.line ?? thread.originalLine ?? null;
-      findings.push({
-        reviewer: marker.reviewer,
-        path: thread.path,
-        ...(threadLine === null ? {} : { line: threadLine }),
-        ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
-        ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
-        body,
-        sha: marker.sha,
-        ...(marker.scope ? { scope: marker.scope } : {}),
-        ...(root.url ? { url: root.url } : {}),
-        ...(fingerprint ? { fingerprint } : {}),
-        ...(replies.length > 0 ? { replies } : {}),
-        ...(resolved && effectiveResolvedBy
-          ? { resolvedBy: effectiveResolvedBy }
-          : {}),
+      pendingFindings.push({
+        base: {
+          reviewer: marker.reviewer,
+          path: thread.path,
+          ...(threadLine === null ? {} : { line: threadLine }),
+          ...(parsedHeader.title ? { title: parsedHeader.title } : {}),
+          ...(parsedHeader.severity ? { severity: parsedHeader.severity } : {}),
+          body,
+          sha: marker.sha,
+          ...(marker.scope ? { scope: marker.scope } : {}),
+          ...(root.url ? { url: root.url } : {}),
+          ...(fingerprint ? { fingerprint } : {}),
+          ...(resolved && effectiveResolvedBy
+            ? { resolvedBy: effectiveResolvedBy }
+            : {}),
+        },
+        ...(commandDismissReason ? { commandDismissReason } : {}),
+        ...(effectiveResolvedBy ? { effectiveResolvedBy } : {}),
+        candidateReplies,
       });
     }
     after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (after && ++pages < MAX_PAGES);
+
+  const hasPermApi =
+    typeof octokit.repos?.getCollaboratorPermissionLevel === "function";
+  const replyPermCache = new Map<string, boolean | undefined>();
+  if (hasPermApi) {
+    // Schedule unique reply authors by association priority tier, round-robin
+    // across threads (newest reply first within each thread) so a single noisy
+    // thread of read-only authors cannot starve later threads' maintainers.
+    const perThreadBuckets: Array<
+      Record<0 | 1 | 2, Array<{ author: string; authorKey: string }>>
+    > = [];
+    for (const pending of pendingFindings) {
+      const seenInThread = new Map<
+        string,
+        { author: string; priority: 0 | 1 | 2 }
+      >();
+      for (let i = pending.candidateReplies.length - 1; i >= 0; i -= 1) {
+        const reply = pending.candidateReplies[i];
+        if (!reply || reply.matchesAuthorizedResolver) continue;
+        const priority = replyLookupPriority(reply.authorAssociation);
+        const existing = seenInThread.get(reply.authorKey);
+        if (!existing || priority < existing.priority) {
+          seenInThread.set(reply.authorKey, { author: reply.author, priority });
+        }
+      }
+      const buckets: Record<
+        0 | 1 | 2,
+        Array<{ author: string; authorKey: string }>
+      > = { 0: [], 1: [], 2: [] };
+      for (const [authorKey, entry] of seenInThread) {
+        buckets[entry.priority].push({ author: entry.author, authorKey });
+      }
+      perThreadBuckets.push(buckets);
+    }
+
+    const scheduled: Array<{ author: string; authorKey: string }> = [];
+    const scheduledKeys = new Set<string>();
+    for (const tier of [0, 1, 2] as const) {
+      let round = 0;
+      while (scheduled.length < MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) {
+        let sawAny = false;
+        for (const buckets of perThreadBuckets) {
+          const entry = buckets[tier][round];
+          if (!entry) continue;
+          sawAny = true;
+          if (scheduledKeys.has(entry.authorKey)) continue;
+          scheduledKeys.add(entry.authorKey);
+          scheduled.push(entry);
+          if (scheduled.length >= MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) break;
+        }
+        if (!sawAny) break;
+        round += 1;
+      }
+      if (scheduled.length >= MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) break;
+    }
+
+    for (const { author, authorKey } of scheduled) {
+      const collabTrusted = await checkCollaboratorWriteAccess(
+        octokit,
+        ref,
+        author,
+      );
+      replyPermCache.set(authorKey, collabTrusted);
+    }
+  }
+
+  const findings: OpenLoupeFinding[] = [];
+  for (const pending of pendingFindings) {
+    const replies: ThreadReply[] = [];
+    for (const reply of pending.candidateReplies) {
+      if (!reply.matchesAuthorizedResolver) {
+        if (hasPermApi) {
+          if (!replyPermCache.has(reply.authorKey)) continue;
+          const collabTrusted = replyPermCache.get(reply.authorKey);
+          if (collabTrusted !== undefined) {
+            if (!collabTrusted) continue;
+          } else if (!isTrustedAssociation(reply.authorAssociation)) {
+            continue;
+          }
+        } else if (!isTrustedAssociation(reply.authorAssociation)) {
+          continue;
+        }
+      }
+      replies.push({ author: reply.author, body: reply.text });
+    }
+    const dismissReason = pending.commandDismissReason;
+    if (
+      dismissReason &&
+      !replies.some((r) =>
+        r.body.toLowerCase().includes(dismissReason.toLowerCase()),
+      )
+    ) {
+      replies.push({
+        author: pending.effectiveResolvedBy ?? "reviewer",
+        body: dismissReason,
+      });
+    }
+    findings.push({
+      ...pending.base,
+      ...(replies.length > 0 ? { replies } : {}),
+    });
+  }
+
   const truncated = Boolean(after);
   findings.sort(
     (a, b) =>

@@ -2196,6 +2196,96 @@ describe("listResolvedLoupeFindings", () => {
       },
     ]);
   });
+
+  it("prioritizes likely collaborators and round-robins across threads so earlier read-only replies cannot starve later maintainers", async () => {
+    const sha = "a".repeat(40);
+    const noisyNoneReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only noise ${i}`,
+      login: `outsider-${i}`,
+      authorAssociation: "NONE",
+    }));
+    const noisyContributorReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only contributor noise ${i}`,
+      login: `past-contrib-${i}`,
+      authorAssociation: "CONTRIBUTOR",
+    }));
+    const perms: Record<string, string> = {
+      lateMember: "write",
+      latePrivateAdmin: "admin",
+    };
+    for (let i = 0; i < 55; i += 1) {
+      perms[`outsider-${i}`] = "read";
+      perms[`past-contrib-${i}`] = "read";
+    }
+    api = octokit({
+      collaboratorPermissions: perms,
+      threadPages: [
+        [
+          {
+            id: "noisy-none-thread",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Noisy thread 1\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyNoneReplies,
+          },
+          {
+            id: "noisy-contrib-thread",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Noisy thread 2\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyContributorReplies,
+          },
+          {
+            id: "late-maintainer-thread",
+            path: "src/c.ts",
+            line: 30,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Maintainer thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Maintainer context (MEMBER).",
+                login: "lateMember",
+                authorAssociation: "MEMBER",
+              },
+              {
+                body: "Private org admin context (CONTRIBUTOR).",
+                login: "latePrivateAdmin",
+                authorAssociation: "CONTRIBUTOR",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(3);
+    const lateThread = open.find((f) => f.path === "src/c.ts");
+    expect(lateThread?.replies).toEqual([
+      { author: "lateMember", body: "Maintainer context (MEMBER)." },
+      {
+        author: "latePrivateAdmin",
+        body: "Private org admin context (CONTRIBUTOR).",
+      },
+    ]);
+    // Lookup budget remains capped at 50 even with 112 distinct reply authors.
+    expect(api.repos?.getCollaboratorPermissionLevel).toHaveBeenCalledTimes(50);
+  });
 });
 
 describe("dismissalKey", () => {
