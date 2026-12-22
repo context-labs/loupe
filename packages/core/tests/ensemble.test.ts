@@ -1281,4 +1281,64 @@ describe("selectEnsembleSummary", () => {
     );
     expect(selectedFallbackOnly).toBe("Leg B summary: cache map is unbounded.");
   });
+
+  it("caps agreement at 1.0 even when duplicate panel leg models emit findings from distinct resolved models", () => {
+    const sharedFinding: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing signature check",
+      body: "Webhook payload is parsed without verifying the HMAC signature.",
+    };
+    const merged = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          findings: [{ ...sharedFinding, model: "openai/gpt-5.4" }],
+        },
+        {
+          model: "openai/gpt-5.4",
+          findings: [{ ...sharedFinding, model: "anthropic/claude-opus-4-6" }],
+        },
+      ],
+      undefined,
+      {
+        panelModels: ["openai/gpt-5.4", "openai/gpt-5.4"],
+      },
+    );
+    expect(merged.confirmed).toHaveLength(1);
+    expect(merged.confirmed[0]?.consensus?.agreement).toBeLessThanOrEqual(1);
+  });
+
+  it("never lets a single leg satisfy quorum by emitting the same finding under two distinct resolved models", () => {
+    const sharedFinding: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing signature check",
+      body: "Webhook payload is parsed without verifying the HMAC signature.",
+    };
+    const merged = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          findings: [
+            { ...sharedFinding, model: "openai/gpt-5.4" },
+            { ...sharedFinding, model: "anthropic/claude-opus-4-6" },
+          ],
+        },
+        {
+          model: "anthropic/claude-opus-4-6",
+          findings: [],
+        },
+      ],
+      undefined,
+      {
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      },
+    );
+    expect(merged.confirmed).toHaveLength(0);
+    expect(merged.uncertain).toHaveLength(1);
+    expect(merged.uncertain[0]?.consensus?.agreement).toBe(0.5);
+  });
 });

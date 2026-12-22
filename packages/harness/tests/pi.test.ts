@@ -4277,6 +4277,64 @@ process.exit(2);
       expect(seen5).toEqual(["primary-gw/primary-a", "primary-gw/sibling-b"]);
     });
 
+    it("never fails over into harness-level options.fallbackModels that match ctx.excludedFallbackModels", async () => {
+      const workdir = makeTempDir("loupe-pi-excluded-fallback-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+
+      const seen: string[] = [];
+      const streamFn: StreamFn = (model) => {
+        seen.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.id === "claude-opus-4-6") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 429 quota exceeded",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: `verified by ${model.id}` }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const resolvedModels: string[] = [];
+      const out = await piHarness({
+        streamFn,
+        maxTurnRetries: 0,
+        retryBaseDelayMs: 1,
+        fallbackModels: ["openai/gpt-5.4", "google/gemini-2.5-pro"],
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          excludedFallbackModels: ["openai/gpt-5.4"],
+          onResolvedModel: (m) => resolvedModels.push(m),
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test-key",
+            OPENAI_API_KEY: "sk-openai-test-key",
+            GEMINI_API_KEY: "sk-gemini-test-key",
+          },
+        }),
+      );
+
+      expect(out).toBe("verified by gemini-2.5-pro");
+      expect(seen).toEqual([
+        "anthropic/claude-opus-4-6",
+        "google/gemini-2.5-pro",
+      ]);
+      expect(resolvedModels).not.toContain("openai/gpt-5.4");
+    });
+
     it("appends JSON-only output instruction to wrap-up and empty-text recovery prompts", async () => {
       const workdir = makeTempDir("loupe-pi-json-recovery-");
       writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
@@ -6320,10 +6378,10 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(finalResults.get("t1")).not.toContain("[turn budget:");
       expect(finalResults.get("t2a")).not.toContain("[turn budget:");
       expect(finalResults.get("t2b")).toMatch(
-        /\n\n\[turn budget: turn 2\/5 \(2 tool turns left before final wrap-up\); batch remaining reads with read_files or parallel calls and conclude when ready\]$/,
+        /\n\n\[turn budget: turn 2\/5 \(1 clean tool turn left before final response\); batch remaining essential checks next with read_files or parallel calls, then finalize cleanly\]$/,
       );
       expect(finalResults.get("t3")).toMatch(
-        /\n\n\[turn budget: turn 3\/5 \(1 tool turn left before final wrap-up\); run any final check now or emit your final response next\]$/,
+        /\n\n\[turn budget: turn 3\/5; emit your final JSON response next without calling tools \(another tool call forces wrap-up and marks coverage degraded; only run one more tool call if essential evidence is still missing\)\]$/,
       );
       expect(finalResults.get("t4")).toMatch(
         /\n\n\[turn budget: turn 4\/5 \(final tool batch completed\); emit your final response next without calling more tools\]$/,

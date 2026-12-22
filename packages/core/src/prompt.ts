@@ -112,17 +112,20 @@ Severity rubric:
  */
 const REVIEW_PROCEDURE = `
 Procedure — do these before writing any finding:
-1. For every exported function, method, or type whose signature OR behavior
-   changed (sync→async, pure→prompting/blocking/interactive, new side effect,
-   changed default, changed return shape), read every call site listed under
-   "Call sites of changed exports" and any others you find. Check each caller
-   still holds. A behavior change propagates: if a caller wraps the changed
-   function in a spinner, lock, transaction, retry, or timeout, ask whether
-   that wrapper is still valid. A function that newly prompts, blocks on
-   input, or writes to the terminal while running inside a progress
-   spinner or any wrapper that owns the terminal is a defect, not a
-   cosmetic issue: the spinner redraws over the prompt and the user cannot
-   read or answer it. Report it at the line that introduced the prompt.
+1. For every exported function, method, or type in your assigned focus files
+   whose signature OR behavior changed (sync→async,
+   pure→prompting/blocking/interactive, new side effect, changed default,
+   changed return shape), read the matching call sites listed under "Call sites
+   of changed exports" (and any others you find for those exports) and check
+   each caller still holds. Ignore listed call sites belonging only to other
+   shards or exports whose behavior did not change. A behavior change
+   propagates: if a caller wraps the changed function in a spinner, lock,
+   transaction, retry, or timeout, ask whether that wrapper is still valid. A
+   function that newly prompts, blocks on input, or writes to the terminal while
+   running inside a progress spinner or any wrapper that owns the terminal is a
+   defect, not a cosmetic issue: the spinner redraws over the prompt and the
+   user cannot read or answer it. Report it at the line that introduced the
+   prompt.
 2. Follow one more hop when the caller is itself a thin wrapper (e.g. a
    \`login()\` that just calls the changed function): its callers inherit the
    change too.
@@ -765,12 +768,12 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
               }),
               PR_FILES_FENCE_OPTS,
             ),
-            `The complete unified diff is written to \`${input.diffPath}\`. Read only the hunks relevant to your assigned files (${diffReadHint}) and inspect the surrounding code in the checkout.`,
+            `The complete unified diff is written to \`${input.diffPath}\`. If your assigned hunks are not already inlined below, read only the hunks relevant to your assigned files from \`${input.diffPath}\` (${diffReadHint}); otherwise skip reading \`${input.diffPath}\` for those hunks and inspect surrounding code in the checkout.`,
           ].join("\n\n");
 
     const callSitesNote = input.callSites?.trim()
       ? fenceUntrusted(
-          "Call sites of changed exports (outside the diff, repo-relative path:line). Read each one and check it still holds:",
+          "Call sites of changed exports (outside the diff, repo-relative path:line). Read the call sites for exports whose signature or behavior changed in your assigned focus files and check they still hold:",
           input.callSites.trim(),
           CALL_SITES_FENCE_OPTS,
         )
@@ -923,7 +926,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
 
     const callSitesSupplementNote = input.callSitesSupplement?.trim()
       ? fenceUntrusted(
-          "Additional call sites for this pass's focus files (omitted from the canonical PR-wide cap above; read each one and check it still holds):",
+          "Additional call sites for this pass's focus files (omitted from the canonical PR-wide cap above; read those whose export signature or behavior changed and check they still hold):",
           input.callSitesSupplement.trim(),
           CALL_SITES_FENCE_OPTS,
         )
@@ -1020,7 +1023,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         })()
       : "";
   const callSitesNote = input.callSites?.trim()
-    ? `Call sites of changed exports (outside the diff, repo-relative path:line). Read each one and check it still holds:\n\n${input.callSites.trim()}`
+    ? `Call sites of changed exports (outside the diff, repo-relative path:line). Read the call sites for exports whose signature or behavior changed in your assigned focus files and check they still hold:\n\n${input.callSites.trim()}`
     : "";
   const formalSpecsNote = input.formalSpecs?.trim()
     ? fenceUntrusted(

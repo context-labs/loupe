@@ -460,7 +460,12 @@ export function mergeEnsemble(
 
   // Flatten into one stream tagged with resolved model voter id and originating
   // panel leg voter id, then sort by (path, line).
-  type Member = { voterId: string; legVoterId: string; finding: Finding };
+  type Member = {
+    voterId: string;
+    legVoterId: string;
+    legIndex: number;
+    finding: Finding;
+  };
   const flat: Member[] = [];
   legs.forEach((leg, i) => {
     const legVoterId = legVoterIds[i];
@@ -489,7 +494,7 @@ export function mergeEnsemble(
           }
         }
       }
-      flat.push({ voterId, legVoterId, finding });
+      flat.push({ voterId, legVoterId, legIndex: i, finding });
     }
   });
   flat.sort((a, b) =>
@@ -507,6 +512,7 @@ export function mergeEnsemble(
     members: Member[];
     models: Set<string>;
     legs: Set<string>;
+    legIndices: Set<number>;
   };
   const clusters: Cluster[] = [];
   const enclosingSymbol = options?.enclosingSymbol;
@@ -553,6 +559,7 @@ export function mergeEnsemble(
     if (target) {
       target.models.add(member.voterId);
       target.legs.add(member.legVoterId);
+      target.legIndices.add(member.legIndex);
       target.members.push(member);
       if (isStronger(member.finding, target.rep.finding)) target.rep = member;
     } else {
@@ -562,6 +569,7 @@ export function mergeEnsemble(
         members: [member],
         models: new Set([member.voterId]),
         legs: new Set([member.legVoterId]),
+        legIndices: new Set([member.legIndex]),
       });
     }
   }
@@ -587,11 +595,14 @@ export function mergeEnsemble(
     const includeAgreedLegs =
       agreedLegs.length !== agreedModels.length ||
       agreedLegs.some((leg, idx) => leg !== agreedModels[idx]);
+    const independentVotes = Math.min(c.models.size, c.legIndices.size);
     const consensus: FindingConsensus = {
       agreedModels,
       panelModels,
       agreement:
-        panelModels.length > 0 ? agreedModels.length / panelModels.length : 0,
+        panelModels.length > 0
+          ? Math.min(1, independentVotes / panelModels.length)
+          : 0,
       ...(includeAgreedLegs ? { agreedLegs } : {}),
     };
     const resolvedModel =
@@ -605,7 +616,7 @@ export function mergeEnsemble(
       consensus,
       ...(resolvedModel ? { model: resolvedModel } : {}),
     };
-    (c.models.size >= effectiveThreshold ? confirmed : uncertain).push(
+    (independentVotes >= effectiveThreshold ? confirmed : uncertain).push(
       withConsensus,
     );
   }

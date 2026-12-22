@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   assembleCombinedSummary,
   changedFilesBetween,
+  changedFilesBetweenDetailed,
   changedFilesBetweenViaGit,
   changedLinesBetweenViaApi,
   changedLinesBetweenViaGit,
@@ -2255,6 +2256,73 @@ describe("changedFilesBetween local git fallback", () => {
         { workdir: "/nonexistent/loupe-git-dir", logger },
       ),
     ).rejects.toThrow(/300 files/);
+  });
+
+  it("rejects behind/diverged three-dot compare without local git and falls back to exact git diff when checkout exists", async () => {
+    const { root, shallow, shaBase, shaHead } = makeRepoWithTwoCommits();
+    try {
+      // Simulate force-push rollback (shaHead -> shaBase): GitHub three-dot compare returns status:"behind", files:[].
+      const behindApi = {
+        repos: {
+          compareCommits: vi.fn(async () => ({
+            data: { status: "behind", files: [] },
+          })),
+        },
+      };
+      // Without local git checkout, must throw rather than return empty paths.
+      await expect(
+        changedFilesBetweenDetailed(behindApi as never, ref, shaHead, shaBase, {
+          workdir: "/nonexistent/loupe-git-dir",
+          logger,
+        }),
+      ).rejects.toThrow(/behind/i);
+
+      // With local git checkout, computes exact two-tree diff capturing rolled-back files.
+      const rollbackDelta = await changedFilesBetweenDetailed(
+        behindApi as never,
+        ref,
+        shaHead,
+        shaBase,
+        { workdir: shallow, logger },
+      );
+      expect(rollbackDelta.paths).toEqual(new Set(["old.ts", "new name.ts"]));
+      expect(rollbackDelta.compareDeltaDiff).toBeUndefined();
+
+      // Diverged history must also reject without local git and use exact git diff with checkout.
+      const divergedApi = {
+        repos: {
+          compareCommits: vi.fn(async () => ({
+            data: {
+              status: "diverged",
+              files: [
+                { filename: "only-head.ts", patch: "@@ -1 +1 @@\n-a\n+b" },
+              ],
+            },
+          })),
+        },
+      };
+      await expect(
+        changedFilesBetweenDetailed(
+          divergedApi as never,
+          ref,
+          shaBase,
+          shaHead,
+          { workdir: "/nonexistent/loupe-git-dir", logger },
+        ),
+      ).rejects.toThrow(/diverged/i);
+
+      const divergedDelta = await changedFilesBetweenDetailed(
+        divergedApi as never,
+        ref,
+        shaBase,
+        shaHead,
+        { workdir: shallow, logger },
+      );
+      expect(divergedDelta.paths).toEqual(new Set(["old.ts", "new name.ts"]));
+      expect(divergedDelta.compareDeltaDiff).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -10873,5 +10941,232 @@ describe("degraded reviews do not advance incremental baseline", () => {
     expect(tMeta.graphqlErrorTypes).toEqual(["SERVICE_UNAVAILABLE"]);
     expect(tMeta.forbiddenLatched).toBe(false);
     expect(tMeta.skippedByLatch).toBe(false);
+  });
+
+  it("disambiguates Pass 2 identical normalized bodies by title and line proximity regardless of thread or finding order", () => {
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const sharedBody =
+      "Missing authorization check before mutating tenant state.";
+    const fixedThread = {
+      threadId: "PRRT_FIXED_LINE10",
+      rootCommentId: 501,
+      path: "src/handlers.ts",
+      line: 10,
+      body: `#### 🔴 Update handler skips auth\n<sub>**Blocker** · \`code\`</sub>\n\n${sharedBody}`,
+      severity: "blocker" as const,
+      title: "Update handler skips auth",
+      fingerprint: "fp-old-10",
+      sha: shaPrev,
+      isOutdated: false,
+      viewerCanResolve: true,
+      hasPriorDismissalMarker: false,
+      verifiedFixedShas: [],
+    };
+    const activeThread = {
+      threadId: "PRRT_ACTIVE_LINE80",
+      rootCommentId: 502,
+      path: "src/handlers.ts",
+      line: 80,
+      body: `#### 🔴 Delete handler skips auth\n<sub>**Blocker** · \`code\`</sub>\n\n${sharedBody}`,
+      severity: "blocker" as const,
+      title: "Delete handler skips auth",
+      fingerprint: "fp-old-80",
+      sha: shaPrev,
+      isOutdated: false,
+      viewerCanResolve: true,
+      hasPriorDismissalMarker: false,
+      verifiedFixedShas: [],
+    };
+    const activeFinding = {
+      path: "src/handlers.ts",
+      line: 82,
+      severity: "blocker" as const,
+      title: "Delete handler skips auth",
+      body: sharedBody,
+    };
+
+    // Order 1: fixed thread appears before active thread.
+    const planForward = reconcilePriorThreads({
+      inline: [activeFinding],
+      fingerprints: new Map([[activeFinding, "fp-new-82"]]),
+      priorThreads: [fixedThread, activeThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10])]]),
+    });
+    expect(planForward.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_ACTIVE_LINE80",
+    ]);
+    expect(
+      planForward.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FIXED_LINE10"]);
+
+    // Order 2: reversed priorThreads produces identical reconciliation.
+    const planReversed = reconcilePriorThreads({
+      inline: [activeFinding],
+      fingerprints: new Map([[activeFinding, "fp-new-82"]]),
+      priorThreads: [activeThread, fixedThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10])]]),
+    });
+    expect(planReversed.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_ACTIVE_LINE80",
+    ]);
+    expect(
+      planReversed.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FIXED_LINE10"]);
+
+    // Identical titles too: closest line still disambiguates and never resolves the active thread.
+    const untitledFixed = {
+      ...fixedThread,
+      threadId: "PRRT_UNTITLED_10",
+      title: undefined,
+      body: `🔴 **blocker** ${sharedBody}`,
+    };
+    const untitledActive = {
+      ...activeThread,
+      threadId: "PRRT_UNTITLED_80",
+      title: undefined,
+      body: `🔴 **blocker** ${sharedBody}`,
+    };
+    const untitledFinding = {
+      path: "src/handlers.ts",
+      line: 81,
+      severity: "blocker" as const,
+      body: sharedBody,
+    };
+    const planByLine = reconcilePriorThreads({
+      inline: [untitledFinding],
+      fingerprints: new Map([[untitledFinding, "fp-new-81"]]),
+      priorThreads: [untitledFixed, untitledActive],
+      headSha: shaNext,
+    });
+    expect(planByLine.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_UNTITLED_80",
+    ]);
+    expect(
+      planByLine.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_UNTITLED_10"]);
+
+    // Two active findings in reversed order still pair deterministically with their matching threads.
+    const finding10 = {
+      path: "src/handlers.ts",
+      line: 11,
+      severity: "blocker" as const,
+      body: sharedBody,
+    };
+    const planBothReversed = reconcilePriorThreads({
+      inline: [untitledFinding, finding10],
+      fingerprints: new Map([
+        [untitledFinding, "fp-new-81"],
+        [finding10, "fp-new-11"],
+      ]),
+      priorThreads: [untitledFixed, untitledActive],
+      headSha: shaNext,
+    });
+    expect(
+      planBothReversed.kept.map((k) => [k.finding.line, k.prior.threadId]),
+    ).toEqual([
+      [81, "PRRT_UNTITLED_80"],
+      [11, "PRRT_UNTITLED_10"],
+    ]);
+
+    // Exact line proximity beats a far-away thread even if the far-away fixed
+    // thread shares the exact title while the active thread's title was slightly reworded.
+    const farExactTitleFixed = {
+      ...fixedThread,
+      threadId: "PRRT_FAR_FIXED_10",
+      line: 10,
+      title: "Null pointer dereference",
+      body: `#### 🔴 Null pointer dereference\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const exactLineRewordedActive = {
+      ...activeThread,
+      threadId: "PRRT_EXACT_ACTIVE_80",
+      line: 80,
+      title: "Null pointer dereference in export",
+      body: `#### 🔴 Null pointer dereference in export\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const line80Finding = {
+      path: "src/handlers.ts",
+      line: 80,
+      severity: "blocker" as const,
+      title: "Null pointer dereference",
+      body: sharedBody,
+    };
+    const planProximityFirst = reconcilePriorThreads({
+      inline: [line80Finding],
+      fingerprints: new Map([[line80Finding, "fp-new-80"]]),
+      priorThreads: [farExactTitleFixed, exactLineRewordedActive],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10, 80])]]),
+    });
+    expect(planProximityFirst.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_EXACT_ACTIVE_80",
+    ]);
+    expect(
+      planProximityFirst.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FAR_FIXED_10"]);
+
+    // Conversely, an exact-title thread beyond 15 lines beats a closer thread
+    // with an unrelated title when normalized bodies match.
+    const nearUnrelatedFixed = {
+      ...fixedThread,
+      threadId: "PRRT_NEAR_UNRELATED_12",
+      line: 12,
+      title: "Auth bypass in login",
+      body: `#### 🔴 Auth bypass in login\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const farExactTitleActive = {
+      ...activeThread,
+      threadId: "PRRT_FAR_EXACT_80",
+      line: 80,
+      title: "Null pointer dereference in export",
+      body: `#### 🔴 Null pointer dereference in export\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const shiftedExportFinding = {
+      path: "src/handlers.ts",
+      line: 15,
+      severity: "blocker" as const,
+      title: "Null pointer dereference in export",
+      body: sharedBody,
+    };
+    const planTitleCompat = reconcilePriorThreads({
+      inline: [shiftedExportFinding],
+      fingerprints: new Map([[shiftedExportFinding, "fp-new-15"]]),
+      priorThreads: [nearUnrelatedFixed, farExactTitleActive],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([12, 80])]]),
+    });
+    expect(planTitleCompat.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_FAR_EXACT_80",
+    ]);
+    expect(
+      planTitleCompat.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_NEAR_UNRELATED_12"]);
+
+    // When a still-broken handler moves onto a fixed handler's former line and
+    // both share a body and similar (but distinct) titles, exact title still
+    // keeps the active handler's thread and resolves the fixed handler's thread.
+    const movedDeleteFinding = {
+      path: "src/handlers.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Delete handler skips auth",
+      body: sharedBody,
+    };
+    const planMovedOntoOldLine = reconcilePriorThreads({
+      inline: [movedDeleteFinding],
+      fingerprints: new Map([[movedDeleteFinding, "fp-new-10-delete"]]),
+      priorThreads: [fixedThread, activeThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10, 80])]]),
+    });
+    expect(planMovedOntoOldLine.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_ACTIVE_LINE80",
+    ]);
+    expect(
+      planMovedOntoOldLine.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FIXED_LINE10"]);
   });
 });

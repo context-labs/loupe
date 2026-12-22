@@ -1810,4 +1810,50 @@ describe("shared-prefix prompt layout", () => {
         .trim(),
     ).toBe("");
   });
+
+  it("gates shared-prefix pr.diff reading on absent inline hunks and scopes caller inspection to focus-file exports", () => {
+    const bigFiles: DiffFile[] = [
+      { path: "src/a.ts", patch: "@@ -1,1 +1,2 @@\n+export const a = 1;" },
+      {
+        path: "src/b.ts",
+        patch: `@@ -1,1 +1,2 @@\n+export const b = "${"x".repeat(600)}";`,
+      },
+    ];
+    const parts = buildUserPromptParts({
+      title: "feat: scoped shard",
+      description: "",
+      files: bigFiles,
+      diffPath: "/tmp/loupe/pr.diff",
+      promptLayout: "shared-prefix",
+      focusPaths: ["src/a.ts"],
+      inlineDiffMaxChars: 300,
+      callSites: "src/caller-a.ts:10\nsrc/caller-b.ts:20",
+      shard: { index: 1, total: 2 },
+    });
+
+    // Shared prefix keeps disk-read instruction conditional so tail-inlined shards
+    // are not told to re-read pr.diff from disk.
+    expect(parts.sharedPrefix).toContain(
+      "If your assigned hunks are not already inlined below",
+    );
+    expect(parts.sharedPrefix).toContain(
+      "otherwise skip reading `/tmp/loupe/pr.diff` for those hunks",
+    );
+    expect(parts.tail).toContain("+export const a = 1;");
+
+    // Call-site prompt header and system procedure scope mandatory reading to
+    // exports whose behavior changed in assigned focus files.
+    expect(parts.sharedPrefix).toContain(
+      "Read the call sites for exports whose signature or behavior changed in your assigned focus files",
+    );
+    expect(parts.sharedPrefix).not.toContain(
+      "Read each one and check it still holds",
+    );
+
+    const sys = buildSystemPrompt({ agentic: true });
+    expect(sys).toContain(
+      "For every exported function, method, or type in your assigned focus files",
+    );
+    expect(sys).toContain("Ignore listed call sites belonging only to other");
+  });
 });
