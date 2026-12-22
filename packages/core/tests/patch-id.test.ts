@@ -5069,4 +5069,106 @@ describe("produceReview patch-id incremental skip integration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("decodes valid Gleam \\u{HEX} Unicode escapes in @external paths and fails open on invalid escapes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-gleam-unicode-"));
+    try {
+      writeRepoFile(dir, "gleam.toml", 'name = "app"\nversion = "1.0.0"\n');
+      writeRepoFile(
+        dir,
+        "src/ffi.mjs",
+        "export function run() { return 1; }\n",
+      );
+      writeRepoFile(
+        dir,
+        "src/escaped.gleam",
+        '@external(javascript, "./ffi\\u{2E}mjs", "run")\npub fn run() -> Int\n',
+      );
+      writeRepoFile(
+        dir,
+        "src/bad_surrogate.gleam",
+        '@external(javascript, "./ffi\\u{D800}mjs", "run")\npub fn run() -> Int\n',
+      );
+      writeRepoFile(
+        dir,
+        "src/bad_range.gleam",
+        '@external(javascript, "./ffi\\u{110000}mjs", "run")\npub fn run() -> Int\n',
+      );
+      writeRepoFile(
+        dir,
+        "src/bad_empty.gleam",
+        '@external(javascript, "./ffi\\u{}mjs", "run")\npub fn run() -> Int\n',
+      );
+      writeRepoFile(
+        dir,
+        "src/bad_unknown.gleam",
+        '@external(javascript, "./ffi\\zmjs", "run")\npub fn run() -> Int\n',
+      );
+
+      const escapedFile: DiffFile = {
+        path: "src/escaped.gleam",
+        patch:
+          '@@ -1,1 +1,2 @@\n+@external(javascript, "./ffi\\u{2E}mjs", "run")',
+      };
+      const evalEscaped = (deltaFiles: string[]) =>
+        evaluatePatchIdSkip({
+          mode: "on",
+          candidateFiles: [escapedFile],
+          priorPatches: {
+            baseSha: SHA_BASE_1,
+            filePatchIds: {
+              "src/escaped.gleam": computeFileSkipFingerprint(escapedFile)!,
+            },
+          },
+          currentBaseSha: SHA_BASE_2,
+          mergeBaseDelta: { status: "ok", files: new Set(deltaFiles) },
+          openThreadPaths: { status: "ok", paths: new Set() },
+          workdir: dir,
+        });
+
+      // Valid \u{2E} decodes to "." -> resolves src/ffi.mjs and blocks skipping when it changes.
+      const hit = evalEscaped(["src/ffi.mjs"]);
+      expect(hit.wouldSkipFiles).toEqual([]);
+      expect(hit.guardReasons["src/escaped.gleam"]).toContain(
+        "base_modified_dependency",
+      );
+
+      // Unrelated file change still skips cleanly.
+      const miss = evalEscaped(["src/unrelated.gleam"]);
+      expect(miss.wouldSkipFiles).toEqual(["src/escaped.gleam"]);
+
+      // Malformed / invalid escapes fail open (dependency_parse_failed).
+      const badFiles: DiffFile[] = [
+        { path: "src/bad_surrogate.gleam", patch: "@@ -1,1 +1,2 @@\n+x" },
+        { path: "src/bad_range.gleam", patch: "@@ -1,1 +1,2 @@\n+x" },
+        { path: "src/bad_empty.gleam", patch: "@@ -1,1 +1,2 @@\n+x" },
+        { path: "src/bad_unknown.gleam", patch: "@@ -1,1 +1,2 @@\n+x" },
+      ];
+      const badRes = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: badFiles,
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: Object.fromEntries(
+            badFiles.map((f) => [f.path, computeFileSkipFingerprint(f)!]),
+          ),
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["src/unrelated.gleam"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(badRes.wouldSkipFiles).toEqual([]);
+      for (const f of badFiles) {
+        expect(badRes.guardReasons[f.path]).toContain(
+          "dependency_parse_failed",
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1127,4 +1127,61 @@ describe("selectEnsembleSummary", () => {
     );
     expect(selected).toBe("Retry loop lacks backoff under throttling.");
   });
+
+  it("does not double-count one model config when a primary leg and fallback leg share a voter id alongside an unrelated reasoning fallback", () => {
+    const sharedFinding: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing signature check",
+      body: "Webhook payload is parsed without verifying the HMAC signature.",
+    };
+    const unrelatedFinding: Finding = {
+      path: "src/other.ts",
+      line: 42,
+      severity: "warning",
+      title: "Unbounded cache map",
+      body: "Cache map grows without eviction.",
+    };
+
+    const merged = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          reasoning: "high",
+          findings: [sharedFinding],
+        },
+        {
+          model: "anthropic/claude-opus-4-6",
+          reasoning: "high",
+          // Shard fell back to openai/gpt-5.4 under the same reasoning level.
+          findings: [{ ...sharedFinding, model: "openai/gpt-5.4" }],
+        },
+        {
+          model: "google/gemini-4-neon",
+          reasoning: "low",
+          // Unrelated finding fell back to openai/gpt-5.4 at reasoning: "low",
+          // forcing reasoning qualification in findingVariants.
+          findings: [{ ...unrelatedFinding, model: "openai/gpt-5.4" }],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          { model: "openai/gpt-5.4", reasoning: "high" },
+          { model: "anthropic/claude-opus-4-6", reasoning: "high" },
+          { model: "google/gemini-4-neon", reasoning: "low" },
+        ],
+      },
+    );
+
+    // 3-leg panel requires 2 votes for majority; openai/gpt-5.4@high must only count once.
+    expect(merged.confirmed).toHaveLength(0);
+    const authFinding = merged.uncertain.find((f) => f.path === "src/auth.ts");
+    expect(authFinding).toBeDefined();
+    expect(authFinding?.consensus?.agreedModels).toEqual([
+      "openai/gpt-5.4@high",
+    ]);
+    expect(authFinding?.consensus?.panelModels).toHaveLength(3);
+  });
 });

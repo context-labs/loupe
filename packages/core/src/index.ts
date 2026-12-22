@@ -1527,6 +1527,8 @@ export type CommonReviewRequest = {
   readonly maxTurns?: number;
   /** Optional discretionary context compaction trigger ceiling in tokens (harness default 64000). */
   readonly compactionMaxTokens?: number;
+  /** Explicit invocation-level compactionMaxTokens override (wins over per-leg config). */
+  readonly compactionMaxTokensOverride?: number;
   /**
    * Max inline comments per review (default 10). When there are more findings,
    * they are ranked by severity (blocker > warning > nit), the top ones go
@@ -5442,7 +5444,8 @@ async function produceReviewCore(input: {
                   harnessEnv: req.harnessEnv,
                   reasoning: req.reasoning,
                   maxTurns: req.maxTurns,
-                  compactionMaxTokens: req.compactionMaxTokens,
+                  compactionMaxTokens:
+                    req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
                   cacheRetention: req.cacheRetention,
                 }
               : {
@@ -5452,7 +5455,9 @@ async function produceReviewCore(input: {
                   reasoning: entry.reasoning ?? req.reasoning,
                   maxTurns: entry.maxTurns ?? req.maxTurns,
                   compactionMaxTokens:
-                    entry.compactionMaxTokens ?? req.compactionMaxTokens,
+                    req.compactionMaxTokensOverride ??
+                    entry.compactionMaxTokens ??
+                    req.compactionMaxTokens,
                   cacheRetention: entry.cacheRetention ?? req.cacheRetention,
                 },
           )
@@ -5513,7 +5518,8 @@ async function produceReviewCore(input: {
       harnessEnv: req.harnessEnv,
       reasoning: req.reasoning,
       maxTurns: req.maxTurns,
-      compactionMaxTokens: req.compactionMaxTokens,
+      compactionMaxTokens:
+        req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
       cacheRetention: req.cacheRetention,
     };
 
@@ -5856,7 +5862,8 @@ async function produceReviewCore(input: {
         harnessEnv: req.harnessEnv,
         reasoning: req.reasoning,
         maxTurns: req.maxTurns,
-        compactionMaxTokens: req.compactionMaxTokens,
+        compactionMaxTokens:
+          req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
         cacheRetention: req.cacheRetention,
       };
       const anchorHasShell = anchorLeg.harness.capabilities?.shell !== false;
@@ -6261,7 +6268,7 @@ async function produceReviewCore(input: {
             : survivingLegs
           : [];
 
-      const pickIndependentSurvivingLeg = ():
+      const pickDistinctModelSurvivingLeg = ():
         | EnsembleVerifierTarget
         | undefined => {
         if (candidateLegs.length === 0) return undefined;
@@ -6273,19 +6280,25 @@ async function produceReviewCore(input: {
           candidateLegs.find(
             (leg) => !authorModels.has(normalizeModelId(leg.effectiveModel)),
           );
-        const diffVoterLeg =
-          diffModelLeg ??
-          candidateLegs.find((leg) => {
-            const voterId = legVoterIdMap.get(leg);
-            return voterId !== undefined && !authorVoters.has(voterId);
-          });
+        return diffModelLeg ? toLegVerifierTarget(diffModelLeg) : undefined;
+      };
+
+      const pickDistinctVoterSurvivingLeg = ():
+        | EnsembleVerifierTarget
+        | undefined => {
+        if (candidateLegs.length === 0) return undefined;
+        const diffVoterLeg = candidateLegs.find((leg) => {
+          const voterId = legVoterIdMap.get(leg);
+          return voterId !== undefined && !authorVoters.has(voterId);
+        });
         return diffVoterLeg ? toLegVerifierTarget(diffVoterLeg) : undefined;
       };
 
       // Enforce author exclusion even when an explicit verifyModel is configured:
       // if the configured verifier matches a finding's originating model (including
-      // after producer failover), prefer an independent peer leg or fallback model
-      // before falling back to the author model when no other model exists.
+      // after producer failover), prefer a distinct-model peer leg or independent
+      // fallback model before considering a same-model different-reasoning peer,
+      // and only fall back to the author model when no other model exists.
       if (hasExplicitVerifier && !pickOpts?.bypassExplicitVerifier) {
         if (!defaultMatchesAuthor) {
           return isExcludedTarget(defaultVerifier, excluded)
@@ -6293,7 +6306,9 @@ async function produceReviewCore(input: {
             : defaultVerifier;
         }
         const independentPeer =
-          pickIndependentSurvivingLeg() ?? pickIndependentFallbackTarget();
+          pickDistinctModelSurvivingLeg() ??
+          pickIndependentFallbackTarget() ??
+          pickDistinctVoterSurvivingLeg();
         if (independentPeer) {
           return independentPeer;
         }
@@ -6315,13 +6330,12 @@ async function produceReviewCore(input: {
           : defaultVerifier;
       }
 
-      const independentLeg = pickIndependentSurvivingLeg();
-      if (independentLeg) {
-        return independentLeg;
-      }
-      const independentFallback = pickIndependentFallbackTarget();
-      if (independentFallback) {
-        return independentFallback;
+      const independentPeer =
+        pickDistinctModelSurvivingLeg() ??
+        pickIndependentFallbackTarget() ??
+        pickDistinctVoterSurvivingLeg();
+      if (independentPeer) {
+        return independentPeer;
       }
       if (!allowAnchorFallback) {
         return undefined;
@@ -6560,6 +6574,7 @@ async function produceReviewCore(input: {
 
                 const collectExcludedFallbackModels = (
                   items: readonly Finding[],
+                  concerns: readonly Concern[],
                   verifierModel: string | undefined,
                 ): ReadonlySet<string> | undefined => {
                   const verifierNorm = verifierModel
@@ -6576,10 +6591,21 @@ async function produceReviewCore(input: {
                       }
                     }
                   }
+                  for (const concern of concerns) {
+                    if (concern.model) {
+                      const norm = normalizeModelId(
+                        splitModelVoterSuffix(concern.model).base,
+                      );
+                      if (norm && norm !== verifierNorm) {
+                        authors.add(norm);
+                      }
+                    }
+                  }
                   return authors.size > 0 ? authors : undefined;
                 };
                 const primaryExcludedFallbacks = collectExcludedFallbackModels(
                   batchFindings,
+                  batchConcerns,
                   target.model,
                 );
 
@@ -6901,6 +6927,7 @@ async function produceReviewCore(input: {
                             : "majority-fallback";
                       const fbExcludedFallbacks = collectExcludedFallbackModels(
                         fbFindings,
+                        fbConcerns,
                         fbTarget.model,
                       );
                       const fbV = await verifyInline(
@@ -8328,7 +8355,9 @@ async function verifyInline(
           DEFAULT_VERIFY_MAX_TURNS,
         );
   const verifyCompactionMaxTokens =
-    opts.compactionMaxTokens ?? req.compactionMaxTokens;
+    req.compactionMaxTokensOverride ??
+    opts.compactionMaxTokens ??
+    req.compactionMaxTokens;
   const verifyWhipConfig =
     req.whipConfig &&
     req.whipConfig.fallbackModels &&

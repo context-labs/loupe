@@ -89,6 +89,8 @@ export type RunInput = {
   readonly whipConfig?: WhipConfig;
   readonly maxTurns?: number;
   readonly compactionMaxTokens?: number;
+  /** Explicit invocation-level compactionMaxTokens override (wins over per-leg config). */
+  readonly compactionMaxTokensOverride?: number;
   readonly verifyCommand?: string;
   readonly verifyCommandGlobs?: readonly string[];
   readonly inlineDiffMaxChars?: number;
@@ -173,6 +175,7 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
   readonly verifyHarnessName?: HarnessName;
   readonly ensembleModels?: readonly EnsembleLegSpec[];
   readonly cacheRetentionOverride?: PromptCacheRetention;
+  readonly compactionMaxTokensOverride?: number;
   readonly resolveOne: (
     harnessName: string,
   ) => Promise<{ harness: Harness; harnessEnv: Record<string, string> }>;
@@ -205,13 +208,24 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
     ? await Promise.all(
         input.ensembleModels.map(async (leg): Promise<EnsembleModelInput> => {
           if (typeof leg === "string") {
-            return input.cacheRetentionOverride !== undefined
-              ? { model: leg, cacheRetention: input.cacheRetentionOverride }
+            return input.cacheRetentionOverride !== undefined ||
+              input.compactionMaxTokensOverride !== undefined
+              ? {
+                  model: leg,
+                  ...(input.cacheRetentionOverride !== undefined
+                    ? { cacheRetention: input.cacheRetentionOverride }
+                    : {}),
+                  ...(input.compactionMaxTokensOverride !== undefined
+                    ? { compactionMaxTokens: input.compactionMaxTokensOverride }
+                    : {}),
+                }
               : leg;
           }
           const legResolved = leg.harness ? await get(leg.harness) : undefined;
           const legCacheRetention =
             input.cacheRetentionOverride ?? leg.cacheRetention;
+          const legCompactionMaxTokens =
+            input.compactionMaxTokensOverride ?? leg.compactionMaxTokens;
           return {
             model: leg.model,
             ...(legResolved
@@ -224,8 +238,8 @@ export async function resolveEnsembleAndVerifyHarnesses(input: {
               ? { reasoning: leg.reasoning }
               : {}),
             ...(leg.maxTurns !== undefined ? { maxTurns: leg.maxTurns } : {}),
-            ...(leg.compactionMaxTokens !== undefined
-              ? { compactionMaxTokens: leg.compactionMaxTokens }
+            ...(legCompactionMaxTokens !== undefined
+              ? { compactionMaxTokens: legCompactionMaxTokens }
               : {}),
             ...(legCacheRetention !== undefined
               ? { cacheRetention: legCacheRetention }
@@ -257,6 +271,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     verifyHarnessName: input.verifyHarnessName,
     ensembleModels: input.ensembleModels,
     cacheRetentionOverride: input.cacheRetentionOverride,
+    compactionMaxTokensOverride: input.compactionMaxTokensOverride,
     resolveOne: (harnessName) =>
       resolveHarness({
         harnessName,
@@ -312,6 +327,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     timezone: input.timezone,
     maxTurns: input.maxTurns,
     compactionMaxTokens: input.compactionMaxTokens,
+    compactionMaxTokensOverride: input.compactionMaxTokensOverride,
     verifyCommand: input.verifyCommand,
     verifyCommandGlobs: input.verifyCommandGlobs,
     inlineDiffMaxChars: input.inlineDiffMaxChars,

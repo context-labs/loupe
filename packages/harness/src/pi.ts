@@ -2810,7 +2810,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           let turnRetriesForModel = 0;
           turnThinkingOverride = undefined;
           let activeContext = context;
-          let activeContextWindow = getActiveResolved().model.contextWindow;
 
           const switchToFallbackModel = (
             failedMessage: AssistantMessage | undefined,
@@ -2860,39 +2859,36 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             reportResolvedModel();
             const nextModel = getActiveResolved().model;
             resetObservedPromptEstimate();
-            if (nextModel.contextWindow < activeContextWindow) {
-              try {
-                const { outputReserve, safetyMargin } =
-                  computeModelSafetyBounds(nextModel);
-                const compacted = compactPiContextWithWatermark(
-                  activeContext.messages,
-                  {
-                    contextWindow: nextModel.contextWindow,
-                    thresholdRatio: compactionThresholdRatio,
-                    keepRecentTurns: compactionKeepRecentTurns,
-                    minCompactedUpToIndex: compactedUpToIndex,
-                    maxTokensThreshold: getActiveCompactionMaxTokens(),
-                    outputReserve,
-                    safetyMargin,
-                  },
-                );
-                recordActualCompaction(compacted);
-                pendingTransformMessageCount = compacted.messages.length;
-                pendingTransformEstimatedTokens = estimatePiContextTokens(
-                  compacted.messages,
-                );
-                activeContext = normalizeContext({
-                  messages: compacted.messages as Message[],
-                });
-                activeContextWindow = nextModel.contextWindow;
-              } catch (err) {
-                log.warn(
-                  "fallback context compaction failed; keeping current messages",
-                  {
-                    error: err instanceof Error ? err.message : String(err),
-                  },
-                );
-              }
+            try {
+              const { outputReserve, safetyMargin } =
+                computeModelSafetyBounds(nextModel);
+              const compacted = compactPiContextWithWatermark(
+                activeContext.messages,
+                {
+                  contextWindow: nextModel.contextWindow,
+                  thresholdRatio: compactionThresholdRatio,
+                  keepRecentTurns: compactionKeepRecentTurns,
+                  minCompactedUpToIndex: compactedUpToIndex,
+                  maxTokensThreshold: getActiveCompactionMaxTokens(),
+                  outputReserve,
+                  safetyMargin,
+                },
+              );
+              recordActualCompaction(compacted);
+              pendingTransformMessageCount = compacted.messages.length;
+              pendingTransformEstimatedTokens = estimatePiContextTokens(
+                compacted.messages,
+              );
+              activeContext = normalizeContext({
+                messages: compacted.messages as Message[],
+              });
+            } catch (err) {
+              log.warn(
+                "fallback context compaction failed; keeping current messages",
+                {
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
             }
             log.warn("switching pi harness to fallback model", {
               from: previousModel,

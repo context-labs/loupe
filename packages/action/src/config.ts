@@ -290,6 +290,8 @@ export type Config = {
   readonly maxTurns?: number;
   /** Optional context compaction token threshold for built-in pi sessions (default 64,000). */
   readonly compactionMaxTokens?: number;
+  /** Explicit LOUPE_COMPACTION_MAX_TOKENS override (wins over per-reviewer and per-leg config). */
+  readonly compactionMaxTokensOverride?: number;
   /** Opt-in type-check command, env-only (see build note). */
   readonly verifyCommand?: string;
   /** Optional glob list gating which reviewers await `verifyCommand`. */
@@ -535,6 +537,7 @@ export function loadConfig(
     maxTurns: explicitMaxTurns ?? file.maxTurns,
     compactionMaxTokens:
       explicitCompactionMaxTokens ?? file.compactionMaxTokens,
+    compactionMaxTokensOverride: explicitCompactionMaxTokens,
     // Env-only by design: verifyCommand executes a shell command in the runner,
     // and `file` is the PR-head .loupe.json (attacker-controlled on forks). It
     // must come from the base-controlled workflow env, never from head config.

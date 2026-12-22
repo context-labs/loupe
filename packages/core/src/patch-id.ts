@@ -1654,12 +1654,59 @@ function parseGleamSourceDependencies(source: string): ParsedGleamSource {
       if (ch === "\\") {
         if (idx + 1 >= n) return null;
         const escaped = source[idx + 1] ?? "";
-        if (escaped === "n") out += "\n";
-        else if (escaped === "r") out += "\r";
-        else if (escaped === "t") out += "\t";
-        else out += escaped;
-        idx += 2;
-        continue;
+        if (escaped === "n") {
+          out += "\n";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "r") {
+          out += "\r";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "t") {
+          out += "\t";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "f") {
+          out += "\f";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "\\" || escaped === '"') {
+          out += escaped;
+          idx += 2;
+          continue;
+        }
+        if (escaped === "u" && source[idx + 2] === "{") {
+          const hexStart = idx + 3;
+          let hexEnd = hexStart;
+          while (
+            hexEnd < n &&
+            hexEnd - hexStart < 6 &&
+            /[0-9a-fA-F]/.test(source[hexEnd] ?? "")
+          ) {
+            hexEnd += 1;
+          }
+          const hexLen = hexEnd - hexStart;
+          if (hexLen < 1 || hexLen > 6 || source[hexEnd] !== "}") {
+            return null;
+          }
+          const cp = Number.parseInt(source.slice(hexStart, hexEnd), 16);
+          if (
+            !Number.isFinite(cp) ||
+            cp < 0 ||
+            cp > 0x10ffff ||
+            (cp >= 0xd800 && cp <= 0xdfff)
+          ) {
+            return null;
+          }
+          out += String.fromCodePoint(cp);
+          idx = hexEnd + 1;
+          continue;
+        }
+        return null;
       }
       if (ch === '"') {
         return { value: out, end: idx + 1 };

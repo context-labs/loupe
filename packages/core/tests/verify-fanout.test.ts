@@ -1193,4 +1193,178 @@ describe("verify fanout optimizations", () => {
     );
     expect(fallbackVerify?.model).not.toBe("fallback/model-x");
   });
+
+  it("enforces compactionMaxTokensOverride over ensemble leg compactionMaxTokens", async () => {
+    const octokit = makeOctokit();
+    const observedByModel = new Map<string, number | undefined>();
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.model) observedByModel.set(ctx.model, ctx.compactionMaxTokens);
+        return reviewJson([]);
+      },
+    };
+
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        verify: false,
+        compactionMaxTokens: 80_000,
+        compactionMaxTokensOverride: 25_000,
+        ensembleModels: [
+          { model: "openai/gpt-5.4", compactionMaxTokens: 120_000 },
+          { model: "anthropic/claude-opus-4-6" },
+        ],
+      }),
+    );
+    expect(observedByModel.get("openai/gpt-5.4")).toBe(25_000);
+    expect(observedByModel.get("anthropic/claude-opus-4-6")).toBe(25_000);
+
+    observedByModel.clear();
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        verify: false,
+        compactionMaxTokens: 80_000,
+        ensembleModels: [
+          { model: "openai/gpt-5.4", compactionMaxTokens: 120_000 },
+          { model: "anthropic/claude-opus-4-6" },
+        ],
+      }),
+    );
+    expect(observedByModel.get("openai/gpt-5.4")).toBe(120_000);
+    expect(observedByModel.get("anthropic/claude-opus-4-6")).toBe(80_000);
+  });
+
+  it("prefers an independent fallback model over a same-model different-reasoning peer leg for verification", async () => {
+    const octokit = makeOctokit();
+    const verifyModels: (string | undefined)[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyModels.push(ctx.model);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        if (ctx.reasoning === "high") {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Solo high-reasoning bug",
+              body: "x.trim() throws when x is undefined.",
+            },
+          ]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          { model: "openai/gpt-5.4", reasoning: "high" },
+          { model: "openai/gpt-5.4", reasoning: "low" },
+        ],
+        verifyModel: "openai/gpt-5.4",
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["openai/gpt-5.4"],
+          fallbackModels: ["anthropic/claude-opus-4-6"],
+        },
+      }),
+    );
+
+    expect(verifyModels).toEqual(["anthropic/claude-opus-4-6"]);
+  });
+
+  it("excludes concern author models from verifier fallbackModels on both primary and fallback verify calls", async () => {
+    const octokit = makeOctokit();
+    const seenVerifyFallbacks: {
+      model: string | undefined;
+      fallbacks: readonly string[] | undefined;
+    }[] = [];
+    let verifyAttempt = 0;
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyAttempt += 1;
+          seenVerifyFallbacks.push({
+            model: ctx.model,
+            fallbacks: ctx.whipConfig?.fallbackModels,
+          });
+          // Fail the first verifier target (including its retry) so panel fallback runs.
+          if (ctx.model === "anthropic/claude-opus-4-6") {
+            throw new Error("transient verifier outage");
+          }
+          return JSON.stringify({
+            verdicts: [],
+            concernVerdicts: [{ id: 1, real: true, reason: "confirmed" }],
+          });
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return JSON.stringify({
+            summary: "found concern",
+            findings: [],
+            concerns: [
+              {
+                title: "Missing migration rollback",
+                detail: "Schema change drops column without rollback path.",
+                severity: "warning",
+              },
+            ],
+            highlights: [],
+          });
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-4-neon",
+        ],
+        verifyModel: "anthropic/claude-opus-4-6",
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["openai/gpt-5.4"],
+          fallbackModels: ["openai/gpt-5.4", "xai/grok-4"],
+        },
+      }),
+    );
+
+    expect(verifyAttempt).toBeGreaterThanOrEqual(2);
+    // Primary verifier (claude-opus-4-6) and panel fallback verifier (gemini-4-neon)
+    // must both exclude concern author openai/gpt-5.4 from fallbackModels.
+    const primarySeen = seenVerifyFallbacks.find(
+      (c) => c.model === "anthropic/claude-opus-4-6",
+    );
+    const panelFallbackSeen = seenVerifyFallbacks.find(
+      (c) => c.model === "google/gemini-4-neon",
+    );
+    expect(primarySeen?.fallbacks).toEqual(["xai/grok-4"]);
+    expect(panelFallbackSeen?.fallbacks).toEqual(["xai/grok-4"]);
+    expect(produced.review.concerns).toHaveLength(1);
+  });
 });

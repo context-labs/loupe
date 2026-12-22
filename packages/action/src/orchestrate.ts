@@ -1800,8 +1800,11 @@ async function runReviewsInner(
           maxTurns: exp?.maxTurns ?? r.maxTurns ?? config.maxTurns,
           compactionMaxTokens:
             exp?.compactionMaxTokens ??
+            config.compactionMaxTokensOverride ??
             r.compactionMaxTokens ??
             config.compactionMaxTokens,
+          compactionMaxTokensOverride:
+            exp?.compactionMaxTokens ?? config.compactionMaxTokensOverride,
           maxComments: exp?.maxComments ?? r.maxComments ?? config.maxComments,
           inlineDiffMaxChars: r.inlineDiffMaxChars ?? config.inlineDiffMaxChars,
           sharding: r.sharding ?? config.sharding,
@@ -1849,6 +1852,9 @@ async function runReviewsInner(
         verifyReasoning: config.verifyReasoning,
         verifyMaxTurns: config.verifyMaxTurns,
         compactionMaxTokens: config.compactionMaxTokens,
+        compactionMaxTokensOverride:
+          config.explicitInputs?.compactionMaxTokens ??
+          config.compactionMaxTokensOverride,
         profile: config.profile,
         guidance: config.guidance,
         precedentsText: config.precedentsText,

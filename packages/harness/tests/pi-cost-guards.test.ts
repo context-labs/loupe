@@ -1111,4 +1111,110 @@ describe("pi compaction accounting, actual-usage estimation, and break-even hyst
       }),
     ).toBe(true);
   });
+
+  it("re-evaluates compaction on fallback switch even when fallback model has equal contextWindow", async () => {
+    const workdir = makeTempDir("loupe-pi-fallback-equal-window-");
+    const body = Array.from(
+      { length: 40 },
+      (_, i) => `export const f${i} = "${"q".repeat(45)}";`,
+    ).join("\n");
+    for (let i = 1; i <= 3; i++) {
+      writeFileSync(join(workdir, `f${i}.ts`), body);
+    }
+
+    let turn = 0;
+    let sawCompactedOnPrimary = false;
+    let sawCompactedOnFallback = false;
+    const seenModels: string[] = [];
+
+    const streamFn: StreamFn = (model, context) => {
+      turn += 1;
+      seenModels.push(model.id);
+      const hasCompacted = context.messages.some((m) =>
+        textOfToolResult(m).startsWith("[compacted tool_result "),
+      );
+      if (model.id === "custom/primary") {
+        sawCompactedOnPrimary ||= hasCompacted;
+      } else if (model.id === "custom/fallback") {
+        sawCompactedOnFallback ||= hasCompacted;
+      }
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        if (turn <= 3) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `fb${turn}`,
+                  name: "read_file",
+                  arguments: { path: `f${turn}.ts` },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        if (model.id === "custom/primary") {
+          const errMsg: AssistantMessage = {
+            ...makeAssistantMessage(model, [], "error"),
+            errorMessage: "HTTP 503 service unavailable",
+          };
+          stream.push({ type: "error", reason: "error", error: errMsg });
+          return;
+        }
+        pushDone(
+          stream,
+          makeAssistantMessage(
+            model,
+            [{ type: "text", text: "done on fallback" }],
+            "stop",
+          ),
+        );
+      });
+      return stream;
+    };
+
+    const reply = await piHarness({
+      streamFn,
+      maxTurnRetries: 0,
+      compactionKeepRecentTurns: 1,
+    }).review(
+      makeHarnessContext(workdir, {
+        agentic: true,
+        maxTurns: 8,
+        model: "custom/primary",
+        whipConfig: {
+          provider: {
+            name: "gw",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["custom/primary", "custom/fallback"],
+          fallbackModels: ["custom/fallback"],
+          modelOverrides: {
+            "custom/primary": {
+              contextWindow: 128_000,
+              compactionMaxTokens: 50_000,
+            },
+            // Same contextWindow as primary, but stricter compactionMaxTokens.
+            "custom/fallback": {
+              contextWindow: 128_000,
+              compactionMaxTokens: 1_500,
+            },
+          },
+        },
+        env: { TEST_KEY: "sk-test" },
+      }),
+    );
+
+    expect(reply).toBe("done on fallback");
+    expect(seenModels).toContain("custom/primary");
+    expect(seenModels).toContain("custom/fallback");
+    expect(sawCompactedOnPrimary).toBe(false);
+    expect(sawCompactedOnFallback).toBe(true);
+  });
 });

@@ -464,9 +464,17 @@ export function mergeEnsemble(
   legs.forEach((leg, i) => {
     const legVoterId = legVoterIds[i];
     if (!legVoterId) return;
+    const normLegMember = normalizePanelMember({
+      model: leg.model,
+      harness: leg.harness,
+      reasoning: leg.reasoning,
+    });
+    const resolvedLegVoterId = normLegMember
+      ? formatVoterId(normLegMember, findingVariants)
+      : legVoterId;
     const legCanon = normalizeModelId(leg.model);
     for (const finding of leg.findings) {
-      let voterId = legVoterId;
+      let voterId = resolvedLegVoterId;
       if (finding.model) {
         const findingCanon = normalizeModelId(finding.model);
         if (findingCanon && findingCanon !== legCanon) {
