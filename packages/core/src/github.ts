@@ -2218,7 +2218,7 @@ type ReviewThreadCommentNode = {
   databaseId?: number | null;
   body: string;
   url: string;
-  author: { login: string } | null;
+  author: { __typename?: string | null; login: string } | null;
   authorAssociation?: string | null;
   replyTo: { id: string } | null;
 };
@@ -2275,7 +2275,7 @@ query LoupeReviewThreads($owner: String!, $repo: String!, $number: Int!, $after:
           viewerCanResolve
           comments(first: 50) {
             pageInfo { hasNextPage endCursor }
-            nodes { databaseId body url author { login } authorAssociation replyTo { id } }
+            nodes { databaseId body url author { __typename login } authorAssociation replyTo { id } }
           }
         }
       }
@@ -2289,7 +2289,7 @@ query LoupeReviewThreadComments($threadId: ID!, $after: String) {
     ... on PullRequestReviewThread {
       comments(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { databaseId body url author { login } authorAssociation replyTo { id } }
+        nodes { databaseId body url author { __typename login } authorAssociation replyTo { id } }
       }
     }
   }
@@ -2799,6 +2799,8 @@ async function isAuthorizedResolver(
   return !opts?.requirePositive;
 }
 
+const MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS = 50;
+
 /** Shared walker over this PR's loupe-authored review threads, selecting either
  * the resolved or the unresolved ones, along with whether pagination hit MAX_PAGES. */
 async function listLoupeFindingsByResolution(
@@ -2817,6 +2819,8 @@ async function listLoupeFindingsByResolution(
     opts?.matchScopeExactly === true || normalizedScope !== undefined;
   const self = await getSelfLogin(octokit);
   const findings: OpenLoupeFinding[] = [];
+  const replyPermCache = new Map<string, boolean | undefined>();
+  let remainingReplyPermLookups = MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS;
   let after: string | null = null;
   let pages = 0;
   do {
@@ -2907,22 +2911,35 @@ async function listLoupeFindingsByResolution(
         const author = c.author?.login;
         if (!author) continue;
         if (isSameActor(author, self)) continue;
-        if (isBotLogin(author)) continue;
+        if (c.author?.__typename === "Bot" || isBotLogin(author)) continue;
         const matchesAuthorizedResolver =
           effectiveResolvedBy !== undefined &&
           isSameActor(author, effectiveResolvedBy);
         if (!matchesAuthorizedResolver) {
-          const hasAssoc =
-            typeof c.authorAssociation === "string" &&
-            c.authorAssociation.length > 0;
-          if (hasAssoc && !isTrustedAssociation(c.authorAssociation)) continue;
-          const collabTrusted = await checkCollaboratorWriteAccess(
-            octokit,
-            ref,
-            author,
-          );
-          if (collabTrusted === false) continue;
-          if (!hasAssoc && collabTrusted === undefined) continue;
+          const authorKey = author.toLowerCase();
+          let collabTrusted: boolean | undefined;
+          if (replyPermCache.has(authorKey)) {
+            collabTrusted = replyPermCache.get(authorKey);
+          } else if (
+            typeof octokit.repos?.getCollaboratorPermissionLevel === "function"
+          ) {
+            if (remainingReplyPermLookups <= 0) continue;
+            remainingReplyPermLookups -= 1;
+            collabTrusted = await checkCollaboratorWriteAccess(
+              octokit,
+              ref,
+              author,
+            );
+            replyPermCache.set(authorKey, collabTrusted);
+          } else {
+            collabTrusted = undefined;
+            replyPermCache.set(authorKey, undefined);
+          }
+          if (collabTrusted !== undefined) {
+            if (!collabTrusted) continue;
+          } else if (!isTrustedAssociation(c.authorAssociation)) {
+            continue;
+          }
         }
         const text = c.body.replace(/\s+/g, " ").trim().slice(0, 400);
         if (text) replies.push({ author, body: text });

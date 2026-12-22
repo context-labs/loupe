@@ -129,6 +129,7 @@ type Thread = {
     id?: number;
     body: string;
     login: string;
+    authorType?: string;
     authorAssociation?: string;
     url?: string;
   }>;
@@ -138,6 +139,7 @@ type Thread = {
       id?: number;
       body: string;
       login: string;
+      authorType?: string;
       authorAssociation?: string;
       url?: string;
     }>
@@ -160,7 +162,10 @@ function threadNode(t: Thread) {
     ...(r.id !== undefined ? { databaseId: r.id } : {}),
     body: r.body,
     url: r.url ?? `https://example.test/reply-${i}`,
-    author: { login: r.login },
+    author: {
+      ...(r.authorType !== undefined ? { __typename: r.authorType } : {}),
+      login: r.login,
+    },
     ...(r.authorAssociation !== undefined
       ? { authorAssociation: r.authorAssociation }
       : {}),
@@ -259,7 +264,12 @@ function octokit({
                 ...(r.id !== undefined ? { databaseId: r.id } : {}),
                 body: r.body,
                 url: r.url ?? `https://example.test/extra-reply-${idx}-${i}`,
-                author: { login: r.login },
+                author: {
+                  ...(r.authorType !== undefined
+                    ? { __typename: r.authorType }
+                    : {}),
+                  login: r.login,
+                },
                 ...(r.authorAssociation !== undefined
                   ? { authorAssociation: r.authorAssociation }
                   : {}),
@@ -2113,6 +2123,78 @@ describe("listResolvedLoupeFindings", () => {
     });
     const resolved = await listResolvedLoupeFindings(api as never, ref);
     expect(resolved).toEqual([]);
+  });
+
+  it("keeps replies from push-authorized private org members reported as CONTRIBUTOR or NONE while excluding bots and non-push actors", async () => {
+    const sha = "a".repeat(40);
+    api = octokit({
+      collaboratorPermissions: {
+        privateOrgAdmin: "admin",
+        privateOrgWriter: "write",
+        "helper-bot": "write",
+        readOnlyMember: "read",
+        outsider: "none",
+      },
+      threadPages: [
+        [
+          {
+            id: "open-thread-1",
+            path: "src/app.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Check cache\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Private org admin note (reported as CONTRIBUTOR).",
+                login: "privateOrgAdmin",
+                authorAssociation: "CONTRIBUTOR",
+              },
+              {
+                body: "Private org writer note (reported as NONE).",
+                login: "privateOrgWriter",
+                authorAssociation: "NONE",
+              },
+              {
+                body: "Bot reply with write permission.",
+                login: "helper-bot",
+                authorType: "Bot",
+                authorAssociation: "COLLABORATOR",
+              },
+              {
+                body: "Read-only member injection.",
+                login: "readOnlyMember",
+                authorAssociation: "MEMBER",
+              },
+              {
+                body: "Outsider injection.",
+                login: "outsider",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(1);
+    expect(open[0]?.replies).toEqual([
+      {
+        author: "privateOrgAdmin",
+        body: "Private org admin note (reported as CONTRIBUTOR).",
+      },
+      {
+        author: "privateOrgWriter",
+        body: "Private org writer note (reported as NONE).",
+      },
+    ]);
   });
 });
 
