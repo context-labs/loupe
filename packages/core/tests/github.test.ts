@@ -11934,4 +11934,97 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
       expect(resolveStart).toBeGreaterThan(replyEnd);
     }
   });
+
+  it("drains in-flight publish mutations and stops dequeuing new ones before rejecting on abort", async () => {
+    const emptyOutput = {
+      summary: "Clean.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const marker = `<!-- loupe:code sha=${shaPrev} -->`;
+    const threads = Array.from({ length: 5 }, (_, idx) => ({
+      id: `PRRT_DRAIN_${idx + 1}`,
+      path: "src/a.ts",
+      line: (idx + 1) * 10,
+      viewerCanResolve: true,
+      root: {
+        id: 900 + idx,
+        body: `#### 🔴 Issue ${idx + 1}\n<sub>**Blocker** · \`code\`</sub>\n\nBody ${idx + 1}\n\n${marker}`,
+        login: bot.login,
+      },
+    }));
+    const api = octokit({ threadPages: [threads] });
+    const controller = new AbortController();
+
+    const startedResolves: string[] = [];
+    let siblingResolveSettled = false;
+    let releaseSibling!: () => void;
+    const siblingStarted = new Promise<void>((resolve) => {
+      const baseGraphql = api.graphql.getMockImplementation()!;
+      api.graphql.mockImplementation(async (query: string, vars) => {
+        if (query.includes("resolveReviewThread")) {
+          const id = (vars as { threadId: string }).threadId;
+          startedResolves.push(id);
+          if (id === "PRRT_DRAIN_1") {
+            await siblingStarted;
+            controller.abort(new Error("publish cancelled"));
+            throw controller.signal.reason;
+          }
+          if (id === "PRRT_DRAIN_2") {
+            resolve();
+            await new Promise<void>((done) => {
+              releaseSibling = done;
+            });
+            siblingResolveSettled = true;
+            return {};
+          }
+          return {};
+        }
+        return baseGraphql(query, vars);
+      });
+    });
+
+    const postPromise = postReview(
+      api as never,
+      ref,
+      emptyOutput,
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNext,
+        fileCount: 1,
+        refreshPaths: new Set(["src/a.ts"]),
+        signal: controller.signal,
+      },
+    );
+
+    // Wait until worker 1 has thrown and worker 2 is still in flight.
+    await siblingStarted;
+    await new Promise((r) => setTimeout(r, 20));
+    let settledEarly = false;
+    void postPromise.then(
+      () => {
+        settledEarly = true;
+      },
+      () => {
+        settledEarly = true;
+      },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settledEarly).toBe(false);
+    expect(siblingResolveSettled).toBe(false);
+
+    // Releasing the in-flight sibling allows postReview to reject cleanly
+    // without dequeuing remaining threads beyond the initial batch.
+    releaseSibling();
+    await expect(postPromise).rejects.toThrow("publish cancelled");
+    expect(siblingResolveSettled).toBe(true);
+    expect(startedResolves).not.toContain("PRRT_DRAIN_4");
+    expect(startedResolves).not.toContain("PRRT_DRAIN_5");
+  });
 });

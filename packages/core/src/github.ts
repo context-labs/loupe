@@ -3063,18 +3063,31 @@ async function runWithBoundedConcurrency<T>(
 ): Promise<void> {
   if (items.length === 0) return;
   let cursor = 0;
+  let hasError = false;
+  let firstError: unknown;
   const workerCount = Math.max(1, Math.min(concurrency, items.length));
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (cursor < items.length) {
+      while (!hasError && cursor < items.length) {
         const idx = cursor;
         cursor += 1;
         const item = items[idx];
         if (item === undefined) continue;
-        await worker(item, idx);
+        try {
+          await worker(item, idx);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+          break;
+        }
       }
     }),
   );
+  if (hasError) {
+    throw firstError;
+  }
 }
 
 export type ReviewThreadsSnapshot = {

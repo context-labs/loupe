@@ -1716,14 +1716,71 @@ type NativeThinkingBudgets = {
   readonly high: number;
 };
 
+const OPENROUTER_EFFORT_RATIOS: Readonly<
+  Record<keyof NativeThinkingBudgets, number>
+> = {
+  minimal: 0.1,
+  low: 0.2,
+  medium: 0.5,
+  high: 0.8,
+};
+
+function gemini25ThinkingBounds(model: Model<Api>): {
+  readonly min: number;
+  readonly max: number;
+} {
+  const id = model.id.toLowerCase();
+  if (id.includes("2.5-pro")) {
+    return { min: 128, max: 32768 };
+  }
+  if (id.includes("2.5-flash-lite")) {
+    return { min: 512, max: 24576 };
+  }
+  return { min: 128, max: 24576 };
+}
+
+function openRouterGemini25EffortBudgets(
+  model: Model<Api>,
+  maxTokensOverride?: number,
+): NativeThinkingBudgets {
+  const bounds = gemini25ThinkingBounds(model);
+  const rawMaxTokens =
+    maxTokensOverride !== undefined &&
+    Number.isFinite(maxTokensOverride) &&
+    maxTokensOverride > 0
+      ? maxTokensOverride
+      : Number.isFinite(model.maxTokens) && model.maxTokens > 0
+        ? model.maxTokens
+        : 65536;
+  const clamp = (ratio: number): number =>
+    Math.min(
+      bounds.max,
+      Math.max(bounds.min, Math.floor(rawMaxTokens * ratio)),
+    );
+  return {
+    minimal: clamp(OPENROUTER_EFFORT_RATIOS.minimal),
+    low: clamp(OPENROUTER_EFFORT_RATIOS.low),
+    medium: clamp(OPENROUTER_EFFORT_RATIOS.medium),
+    high: clamp(OPENROUTER_EFFORT_RATIOS.high),
+  };
+}
+
+function minThinkingBudgetForModel(model?: Model<Api>): number {
+  if (model && isOpenRouterGemini25BudgetModel(model)) {
+    return gemini25ThinkingBounds(model).min;
+  }
+  return nativeThinkingBudgetsForModel(model).minimal;
+}
+
 function nativeThinkingBudgetsForModel(
   model?: Model<Api>,
 ): NativeThinkingBudgets {
+  if (model && isOpenRouterGemini25BudgetModel(model)) {
+    return openRouterGemini25EffortBudgets(model);
+  }
   if (
     model &&
-    (model.api === "google-generative-ai" ||
-      model.api === "google-vertex" ||
-      isOpenRouterGemini25BudgetModel(model))
+    (model.api === "google-generative-ai" || model.api === "google-vertex")
   ) {
     const id = model.id.toLowerCase();
     if (id.includes("2.5-pro")) {
@@ -1763,8 +1820,9 @@ export function thinkingBudgetsForCharLimit(
     return undefined;
   }
   const native = nativeThinkingBudgetsForModel(model);
+  const minFloor = minThinkingBudgetForModel(model);
   const cap = Math.max(
-    native.minimal,
+    minFloor,
     Math.floor(maxTurnThinkingChars / THINKING_CHARS_PER_TOKEN),
   );
   if (isDynamicGoogleBudgetModel(model)) {
@@ -1782,6 +1840,7 @@ export function thinkingBudgetsForCharLimit(
   if (native.high > cap) budgets.high = cap;
   if (native.medium > cap) budgets.medium = cap;
   if (native.low > cap) budgets.low = cap;
+  if (native.minimal > cap) budgets.minimal = cap;
   return Object.keys(budgets).length > 0 ? budgets : undefined;
 }
 
@@ -2320,20 +2379,34 @@ export function applyOpenRouterThinkingBudgetPayload(
   if (!existingReasoning || typeof existingReasoning !== "object") {
     return undefined;
   }
-  const native = nativeThinkingBudgetsForModel(model);
+  const existingRecord = existingReasoning as Record<string, unknown>;
+  if (typeof existingRecord["effort"] !== "string") {
+    return undefined;
+  }
+  const bounds = gemini25ThinkingBounds(model);
   const maxTokensVal = record["max_tokens"] ?? record["max_completion_tokens"];
-  let budget = Math.max(native.minimal, Math.floor(cappedBudget));
-  if (typeof maxTokensVal === "number" && Number.isFinite(maxTokensVal)) {
-    const answerFloor = Math.floor(maxTokensVal) - 1024;
-    if (answerFloor < native.minimal) {
+  const effectiveMaxTokens =
+    typeof maxTokensVal === "number" &&
+    Number.isFinite(maxTokensVal) &&
+    maxTokensVal > 0
+      ? maxTokensVal
+      : undefined;
+  const effortBudgets = openRouterGemini25EffortBudgets(
+    model,
+    effectiveMaxTokens,
+  );
+  let budget = Math.max(bounds.min, Math.floor(cappedBudget));
+  if (effortBudgets[key] <= budget) {
+    return undefined;
+  }
+  if (effectiveMaxTokens !== undefined) {
+    const answerFloor = Math.floor(effectiveMaxTokens) - 1024;
+    if (answerFloor < bounds.min) {
       return undefined;
     }
     budget = Math.min(budget, answerFloor);
   }
-  const { effort: _effort, ...restReasoning } = existingReasoning as Record<
-    string,
-    unknown
-  >;
+  const { effort: _effort, ...restReasoning } = existingRecord;
   return {
     ...record,
     reasoning: {

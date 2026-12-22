@@ -865,14 +865,15 @@ describe("pi thinking-limit recovery stays on the same model", () => {
     ).toBe(15_000);
   });
 
-  it("aligns OpenRouter Gemini 2.5 reasoning.max_tokens with thinkingBudgets without mutating generous guards or Gemini 3+ models", async () => {
+  it("aligns OpenRouter Gemini 2.5 reasoning.max_tokens with OpenRouter effort ratios without mutating generous guards or Gemini 3+ models", async () => {
     const orGemini25 = resolvePiModel("openrouter/google/gemini-2.5-pro", {
       env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
     }).model;
+    // OpenRouter Gemini 2.5 Pro has maxTokens=32,768: effort medium=16,384 (>15k) and high=26,214 (>15k).
     const budgets = thinkingBudgetsForCharLimit(60_000, orGemini25);
-    expect(budgets).toEqual({ high: 15_000 });
+    expect(budgets).toEqual({ high: 15_000, medium: 15_000 });
 
-    const rewritten = applyOpenRouterThinkingBudgetPayload(
+    const rewrittenHigh = applyOpenRouterThinkingBudgetPayload(
       {
         model: orGemini25.id,
         max_tokens: 65_536,
@@ -882,10 +883,104 @@ describe("pi thinking-limit recovery stays on the same model", () => {
       "high",
       budgets,
     ) as { reasoning?: { effort?: string; max_tokens?: number } };
-    expect(rewritten.reasoning).toEqual({ max_tokens: 15_000 });
+    expect(rewrittenHigh.reasoning).toEqual({ max_tokens: 15_000 });
 
-    // Respects max_tokens output headroom when maxTokens is small, and skips rewriting when answer reserve cannot fit minimal budget.
-    const clamped = applyOpenRouterThinkingBudgetPayload(
+    // Medium effort on OpenRouter (50% of max_tokens) also gets capped to 15,000.
+    const rewrittenMedium = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 65_536,
+        reasoning: { effort: "medium" },
+      },
+      orGemini25,
+      "medium",
+      budgets,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewrittenMedium.reasoning).toEqual({ max_tokens: 15_000 });
+
+    // Low effort on flash-lite (maxTokens=65,535 -> 20% = 13,107): untouched at 60k guard, capped at 40k guard (10,000).
+    const orGemini25FlashLite = resolvePiModel(
+      "openrouter/google/gemini-2.5-flash-lite",
+      { env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" } },
+    ).model;
+    const flashLite60k = thinkingBudgetsForCharLimit(
+      60_000,
+      orGemini25FlashLite,
+    );
+    expect(flashLite60k).toEqual({ high: 15_000, medium: 15_000 });
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini25FlashLite.id,
+          max_tokens: 65_535,
+          reasoning: { effort: "low" },
+        },
+        orGemini25FlashLite,
+        "low",
+        flashLite60k,
+      ),
+    ).toBeUndefined();
+
+    const flashLite40k = thinkingBudgetsForCharLimit(
+      40_000,
+      orGemini25FlashLite,
+    );
+    expect(flashLite40k).toEqual({
+      high: 10_000,
+      medium: 10_000,
+      low: 10_000,
+    });
+    const rewrittenLow = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25FlashLite.id,
+        max_tokens: 65_535,
+        reasoning: { effort: "low" },
+      },
+      orGemini25FlashLite,
+      "low",
+      flashLite40k,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewrittenLow.reasoning).toEqual({ max_tokens: 10_000 });
+
+    // Tight 20k guard (5,000 tokens) also caps minimal effort (10% of 65,535 = 6,553 > 5,000).
+    const flashLite20k = thinkingBudgetsForCharLimit(
+      20_000,
+      orGemini25FlashLite,
+    );
+    expect(flashLite20k).toEqual({
+      high: 5_000,
+      medium: 5_000,
+      low: 5_000,
+      minimal: 5_000,
+    });
+    const rewrittenMinimal = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25FlashLite.id,
+        max_tokens: 65_535,
+        reasoning: { effort: "minimal" },
+      },
+      orGemini25FlashLite,
+      "minimal",
+      flashLite20k,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewrittenMinimal.reasoning).toEqual({ max_tokens: 5_000 });
+
+    // Small max_tokens (8,192 -> high effort = 6,553): untouched when 6,553 <= 15,000,
+    // capped when budget is 6,000, and clamped to answer headroom when max_tokens is 2,048.
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini25.id,
+          max_tokens: 8_192,
+          reasoning: { effort: "high" },
+        },
+        orGemini25,
+        "high",
+        budgets,
+      ),
+    ).toBeUndefined();
+
+    const cappedSmallMax = applyOpenRouterThinkingBudgetPayload(
       {
         model: orGemini25.id,
         max_tokens: 8_192,
@@ -893,24 +988,33 @@ describe("pi thinking-limit recovery stays on the same model", () => {
       },
       orGemini25,
       "high",
-      budgets,
+      { high: 6_000 },
     ) as { reasoning?: { max_tokens?: number } };
-    expect(clamped.reasoning).toEqual({ max_tokens: 7_168 });
+    expect(cappedSmallMax.reasoning).toEqual({ max_tokens: 6_000 });
 
-    const orGemini25FlashLite = {
-      ...orGemini25,
-      id: "google/gemini-2.5-flash-lite",
-    } as Model<Api>;
+    const clampedHeadroom = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 2_048,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      { high: 1_500 },
+    ) as { reasoning?: { max_tokens?: number } };
+    expect(clampedHeadroom.reasoning).toEqual({ max_tokens: 1_024 });
+
+    // Skips rewriting when answer reserve cannot fit model's minimal budget (512 for flash-lite).
     expect(
       applyOpenRouterThinkingBudgetPayload(
         {
           model: orGemini25FlashLite.id,
-          max_tokens: 128,
+          max_tokens: 1_200,
           reasoning: { effort: "high" },
         },
         orGemini25FlashLite,
         "high",
-        { high: 15_000 },
+        { high: 600 },
       ),
     ).toBeUndefined();
 
@@ -950,7 +1054,7 @@ describe("pi thinking-limit recovery stays on the same model", () => {
     let transformedPayload: unknown;
     const streamFn: StreamFn = (model, _context, options) => {
       transformedPayload = options?.onPayload?.(
-        { model: model.id, reasoning: { effort: "high" } },
+        { model: model.id, reasoning: { effort: "medium" } },
         model,
       );
       const stream = createAssistantMessageEventStream();
@@ -966,7 +1070,7 @@ describe("pi thinking-limit recovery stays on the same model", () => {
       makeHarnessContext(workdir, {
         model: "openrouter/google/gemini-2.5-pro",
         agentic: false,
-        reasoning: "high",
+        reasoning: "medium",
         env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
       }),
     );
