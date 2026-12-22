@@ -10099,6 +10099,22 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
             cacheControlFormat: "anthropic",
           },
         },
+        {
+          name: "affinitygw",
+          baseUrl: "https://affinity-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["vllm-affinity"],
+          compat: {
+            promptCacheKeyMode: "disabled",
+            sendSessionAffinityHeaders: true,
+          },
+        },
+        {
+          name: "defaultgw",
+          baseUrl: "https://default-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["vllm-default"],
+        },
       ],
     };
 
@@ -10110,10 +10126,18 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
         cacheRetention: "short",
       }),
     ).toBe(false);
-    // Gateways using Anthropic cache_control breakpoints still support prewarm even when promptCacheKeyMode is disabled.
+    // Gateways using Anthropic cache_control breakpoints or session affinity headers still support prewarm even when promptCacheKeyMode is disabled.
     expect(
       harness.supportsPrewarm?.({
         model: "anthropicgw/claude-via-gw",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "affinitygw/vllm-affinity",
         env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
         whipConfig,
         cacheRetention: "short",
@@ -10150,5 +10174,34 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
       reason: "prompt-cache-key-disabled",
     });
     expect(streamFn).not.toHaveBeenCalled();
+
+    // Direct prewarm without cacheKey on a custom provider whose compat does
+    // not disable promptCacheKeyMode still warms instead of synthesizing disabled.
+    streamFn.mockImplementationOnce((model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: "ok" }],
+          "stop",
+        );
+        stream.push({ type: "done", reason: "stop", message: msg });
+        stream.end();
+      });
+      return stream;
+    });
+    const directRes = await harness.prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "defaultgw/vllm-default",
+      agentic: false,
+      workdir,
+      env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+      whipConfig,
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+    expect(directRes?.skipped).not.toBe(true);
+    expect(streamFn).toHaveBeenCalledTimes(1);
   });
 });

@@ -2443,6 +2443,21 @@ function applyPiCacheKeyCompat(
   };
 }
 
+function isPrewarmBlockedByCacheKeyMode(model: Model<Api>): boolean {
+  if (model.api !== "openai-completions") return false;
+  const openaiModel = model as Model<"openai-completions">;
+  if (openaiModel.compat?.promptCacheKeyMode !== "disabled") {
+    return false;
+  }
+  // Backends using Anthropic cache_control breakpoints or explicit session
+  // affinity routing headers still reuse warmed prefixes without
+  // `prompt_cache_key`.
+  return (
+    !supportsAnthropicCacheControl(model) &&
+    openaiModel.compat?.sendSessionAffinityHeaders !== true
+  );
+}
+
 /**
  * In-process Pi agent harness powered by `@earendil-works/pi-agent-core` and
  * `@earendil-works/pi-ai`. Runs without spawning an external CLI, supports
@@ -2498,12 +2513,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           ),
           true,
         );
-        if (
-          resolved.model.api === "openai-completions" &&
-          (resolved.model as Model<"openai-completions">).compat
-            ?.promptCacheKeyMode === "disabled" &&
-          !supportsAnthropicCacheControl(resolved.model)
-        ) {
+        if (isPrewarmBlockedByCacheKeyMode(resolved.model)) {
           return false;
         }
         const prewarmThinking: ThinkingLevel = ctx.reasoning
@@ -2543,32 +2553,29 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         ...forwardedSecretValues(ctx.env),
       ];
       try {
-        const resolved = applyPiCacheKeyCompat(
-          resolvePiModel(
-            ctx.model,
-            {
-              env: ctx.env,
-              whipConfig: ctx.whipConfig,
-            },
-            options?.modelOverrides,
-          ),
-          ctx.cacheKey !== undefined,
+        const rawResolved = resolvePiModel(
+          ctx.model,
+          {
+            env: ctx.env,
+            whipConfig: ctx.whipConfig,
+          },
+          options?.modelOverrides,
         );
-        if (
-          resolved.model.api === "openai-completions" &&
-          (resolved.model as Model<"openai-completions">).compat
-            ?.promptCacheKeyMode === "disabled" &&
-          !supportsAnthropicCacheControl(resolved.model)
-        ) {
+        const capabilityResolved = applyPiCacheKeyCompat(rawResolved, true);
+        if (isPrewarmBlockedByCacheKeyMode(capabilityResolved.model)) {
           ctx.logger.debug(
             "Skipping shared-prefix pre-warm for promptCacheKeyMode=disabled model",
             {
-              provider: resolved.model.provider,
-              model: resolved.model.id,
+              provider: capabilityResolved.model.provider,
+              model: capabilityResolved.model.id,
             },
           );
           return { skipped: true, reason: "prompt-cache-key-disabled" };
         }
+        const resolved = applyPiCacheKeyCompat(
+          rawResolved,
+          ctx.cacheKey !== undefined,
+        );
         if (
           resolved.apiKey &&
           resolved.apiKey.length >= MIN_SECRET_LENGTH &&

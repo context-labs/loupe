@@ -794,9 +794,35 @@ export function isShallowGitRepo(cwd: string): boolean {
   }
 }
 
+const gitFetchQueues = new Map<string, Promise<void>>();
+
+async function withSerializedGitFetch<T>(
+  gitCommonDir: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = gitFetchQueues.get(gitCommonDir) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolveNext) => {
+    release = resolveNext;
+  });
+  const tail = prev.then(() => next);
+  gitFetchQueues.set(gitCommonDir, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (gitFetchQueues.get(gitCommonDir) === tail) {
+      gitFetchQueues.delete(gitCommonDir);
+    }
+  }
+}
+
 /**
  * Async counterpart of {@link ensureGitCommit} backed by `execFile` so git
- * fetches never block the Node event loop.
+ * fetches never block the Node event loop. Local existence probes run
+ * concurrently, while shallow fetches serialize per git common directory so
+ * concurrent commits never collide on `.git/shallow.lock`.
  */
 export async function ensureGitCommitAsync(
   cwd: string,
@@ -816,30 +842,38 @@ export async function ensureGitCommitAsync(
       timeout: GIT_COMPARE_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
     });
-  if ((await runGit(["rev-parse", "--git-dir"])).status !== 0) return false;
+  const commonDirRes = await runGit(["rev-parse", "--git-common-dir"]);
+  if (commonDirRes.status !== 0) return false;
   if ((await runGit(["cat-file", "-e", `${sha}^{commit}`])).status === 0) {
     return true;
   }
-  const fetchArgs = (refSpec: string): readonly string[] => [
-    "fetch",
-    "--no-tags",
-    "--depth=1",
-    "origin",
-    refSpec,
-  ];
-  if (GIT_FULL_SHA_RE.test(sha)) {
-    await runGit(fetchArgs(sha), fetchEnv);
+  const commonDirRaw = commonDirRes.stdout.trim();
+  const gitCommonDir = commonDirRaw ? resolve(cwd, commonDirRaw) : resolve(cwd);
+  return withSerializedGitFetch(gitCommonDir, async () => {
     if ((await runGit(["cat-file", "-e", `${sha}^{commit}`])).status === 0) {
       return true;
     }
-  }
-  if (opts?.fallbackRef) {
-    await runGit(fetchArgs(opts.fallbackRef), fetchEnv);
-    if ((await runGit(["cat-file", "-e", `${sha}^{commit}`])).status === 0) {
-      return true;
+    const fetchArgs = (refSpec: string): readonly string[] => [
+      "fetch",
+      "--no-tags",
+      "--depth=1",
+      "origin",
+      refSpec,
+    ];
+    if (GIT_FULL_SHA_RE.test(sha)) {
+      await runGit(fetchArgs(sha), fetchEnv);
+      if ((await runGit(["cat-file", "-e", `${sha}^{commit}`])).status === 0) {
+        return true;
+      }
     }
-  }
-  return false;
+    if (opts?.fallbackRef) {
+      await runGit(fetchArgs(opts.fallbackRef), fetchEnv);
+      if ((await runGit(["cat-file", "-e", `${sha}^{commit}`])).status === 0) {
+        return true;
+      }
+    }
+    return false;
+  });
 }
 
 /**

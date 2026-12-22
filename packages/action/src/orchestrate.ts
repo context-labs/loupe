@@ -2649,6 +2649,14 @@ async function runReviewsInner(
                     () => undefined,
                   )
                 : undefined;
+              const snapshotHasResolved =
+                publishReviewThreadsSnapshot?.threads.some(
+                  (t) => t?.isResolved === true,
+                ) ?? false;
+              const snapshotHasOpen =
+                publishReviewThreadsSnapshot?.threads.some(
+                  (t) => t !== null && !t.isResolved,
+                ) ?? false;
               const publishResolved =
                 hasDismissableItems &&
                 typeof listResolvedLoupeFindings === "function"
@@ -2676,6 +2684,14 @@ async function runReviewsInner(
                       return prefetchedResolved;
                     })
                   : prefetchedResolved;
+              // If the snapshot contained both resolved threads (which can
+              // trigger async collaborator permission lookups) and open
+              // threads, drop the snapshot so postReview fetches fresh open
+              // thread state right before clearance mutations and cannot
+              // overwrite a concurrent `@loupe dismiss`.
+              if (snapshotHasResolved && snapshotHasOpen) {
+                publishReviewThreadsSnapshot = undefined;
+              }
 
               const singleReviewerModel =
                 producedReview.diagnostics.model &&
@@ -2867,12 +2883,10 @@ async function runReviewsInner(
                     upgradedBody,
                     signal,
                   );
-                  if (
-                    (liveEntry?.ownerReviewer ?? upgrade.existing.reviewer) ===
-                    label
-                  ) {
-                    publishReviewThreadsSnapshot = undefined;
-                  }
+                  // Any streaming upgrade performs intervening network I/O
+                  // before postReview, so refresh the prior-thread snapshot
+                  // rather than reusing pre-upgrade open thread state.
+                  publishReviewThreadsSnapshot = undefined;
                   const idx = dedupState.entries.findIndex(
                     (entry) =>
                       entry === upgrade.existing ||

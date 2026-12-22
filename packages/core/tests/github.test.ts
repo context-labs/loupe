@@ -11740,6 +11740,22 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
       );
       expect(fallbackMb).toBe(headSha);
       expect(failingCompare).toHaveBeenCalledTimes(1);
+
+      // Concurrent shallow fetches of distinct missing SHAs serialize per git
+      // common dir so `.git/shallow.lock` never rejects a sibling fetch.
+      writeFileSync(join(origin, "a.ts"), "export const a = 3;\n", "utf8");
+      gitExec(origin, ["add", "a.ts"]);
+      gitExec(origin, ["commit", "-m", "head2"]);
+      const head2Sha = gitExec(origin, ["rev-parse", "HEAD"]);
+      const shallowLatest = join(tmp, "shallow-latest");
+      gitExec(tmp, ["clone", "--depth=1", `file://${origin}`, shallowLatest]);
+      const [fetchedBase, fetchedHead] = await Promise.all([
+        ensureGitCommitAsync(shallowLatest, baseSha),
+        ensureGitCommitAsync(shallowLatest, headSha),
+      ]);
+      expect(fetchedBase).toBe(true);
+      expect(fetchedHead).toBe(true);
+      expect(await ensureGitCommitAsync(shallowLatest, head2Sha)).toBe(true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
