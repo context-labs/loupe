@@ -2697,6 +2697,20 @@ const collaboratorPermissionCache = new WeakMap<
   Map<string, Promise<boolean>>
 >();
 
+function collaboratorPermissionCacheKey(ref: PullRef, login: string): string {
+  return `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}/${login.toLowerCase()}`;
+}
+
+function getCachedCollaboratorWriteAccess(
+  octokit: Octokit,
+  ref: PullRef,
+  login: string,
+): Promise<boolean> | undefined {
+  return collaboratorPermissionCache
+    .get(octokit)
+    ?.get(collaboratorPermissionCacheKey(ref, login));
+}
+
 /**
  * Check whether `login` holds write/maintain/admin permission on `ref`'s repo,
  * caching lookups per `(octokit, owner, repo, login)`. Returns `undefined` when
@@ -2716,7 +2730,7 @@ async function checkCollaboratorWriteAccess(
     perOctokit = new Map<string, Promise<boolean>>();
     collaboratorPermissionCache.set(octokit, perOctokit);
   }
-  const cacheKey = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}/${login.toLowerCase()}`;
+  const cacheKey = collaboratorPermissionCacheKey(ref, login);
   let pending = perOctokit.get(cacheKey);
   if (!pending) {
     pending = octokit.repos
@@ -2976,55 +2990,98 @@ async function listLoupeFindingsByResolution(
     typeof octokit.repos?.getCollaboratorPermissionLevel === "function";
   const replyPermCache = new Map<string, boolean | undefined>();
   if (hasPermApi) {
-    // Schedule unique reply authors by association priority tier, round-robin
-    // across threads (newest reply first within each thread) so a single noisy
-    // thread of read-only authors cannot starve later threads' maintainers.
-    const perThreadBuckets: Array<
-      Record<0 | 1 | 2, Array<{ author: string; authorKey: string }>>
-    > = [];
+    // Reuse already-cached permission decisions (for example from earlier
+    // resolver checks) for free so they never consume budget slots or get
+    // dropped when the uncached lookup cap is reached. Then schedule uncached
+    // authors round-robin across threads (with each thread ordering its own
+    // unique authors by association priority tier, newest first, and each round
+    // visiting higher-priority threads first) so a single noisy thread cannot
+    // starve another thread's maintainer even if reported as `NONE`.
+    interface ScheduledReplyAuthor {
+      readonly author: string;
+      readonly authorKey: string;
+      readonly priority: 0 | 1 | 2;
+    }
+    const perThreadQueues: Array<ScheduledReplyAuthor[]> = [];
     for (const pending of pendingFindings) {
       const seenInThread = new Map<
         string,
-        { author: string; priority: 0 | 1 | 2 }
+        { author: string; priority: 0 | 1 | 2; order: number }
       >();
+      let order = 0;
       for (let i = pending.candidateReplies.length - 1; i >= 0; i -= 1) {
         const reply = pending.candidateReplies[i];
         if (!reply || reply.matchesAuthorizedResolver) continue;
+        if (replyPermCache.has(reply.authorKey)) continue;
+        const cached = getCachedCollaboratorWriteAccess(
+          octokit,
+          ref,
+          reply.author,
+        );
+        if (cached !== undefined) {
+          replyPermCache.set(reply.authorKey, await cached);
+          continue;
+        }
         const priority = replyLookupPriority(reply.authorAssociation);
         const existing = seenInThread.get(reply.authorKey);
-        if (!existing || priority < existing.priority) {
-          seenInThread.set(reply.authorKey, { author: reply.author, priority });
+        if (!existing) {
+          seenInThread.set(reply.authorKey, {
+            author: reply.author,
+            priority,
+            order: order++,
+          });
+        } else if (priority < existing.priority) {
+          seenInThread.set(reply.authorKey, {
+            author: reply.author,
+            priority,
+            order: existing.order,
+          });
         }
       }
-      const buckets: Record<
-        0 | 1 | 2,
-        Array<{ author: string; authorKey: string }>
-      > = { 0: [], 1: [], 2: [] };
-      for (const [authorKey, entry] of seenInThread) {
-        buckets[entry.priority].push({ author: entry.author, authorKey });
-      }
-      perThreadBuckets.push(buckets);
+      const queue: ScheduledReplyAuthor[] = [...seenInThread.entries()]
+        .sort(
+          (a, b) => a[1].priority - b[1].priority || a[1].order - b[1].order,
+        )
+        .map(([authorKey, entry]) => ({
+          author: entry.author,
+          authorKey,
+          priority: entry.priority,
+        }));
+      perThreadQueues.push(queue);
     }
 
     const scheduled: Array<{ author: string; authorKey: string }> = [];
     const scheduledKeys = new Set<string>();
-    for (const tier of [0, 1, 2] as const) {
-      let round = 0;
-      while (scheduled.length < MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) {
-        let sawAny = false;
-        for (const buckets of perThreadBuckets) {
-          const entry = buckets[tier][round];
-          if (!entry) continue;
-          sawAny = true;
-          if (scheduledKeys.has(entry.authorKey)) continue;
-          scheduledKeys.add(entry.authorKey);
-          scheduled.push(entry);
-          if (scheduled.length >= MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) break;
+    const threadCursors = perThreadQueues.map(() => 0);
+    while (scheduled.length < MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) {
+      const roundEntries: ScheduledReplyAuthor[] = [];
+      for (let t = 0; t < perThreadQueues.length; t += 1) {
+        const queue = perThreadQueues[t];
+        if (!queue) continue;
+        let cursor = threadCursors[t] ?? 0;
+        while (cursor < queue.length) {
+          const candidate = queue[cursor];
+          cursor += 1;
+          if (
+            !candidate ||
+            replyPermCache.has(candidate.authorKey) ||
+            scheduledKeys.has(candidate.authorKey)
+          ) {
+            continue;
+          }
+          roundEntries.push(candidate);
+          break;
         }
-        if (!sawAny) break;
-        round += 1;
+        threadCursors[t] = cursor;
       }
-      if (scheduled.length >= MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) break;
+      if (roundEntries.length === 0) break;
+      roundEntries.sort((a, b) => a.priority - b.priority);
+      for (const entry of roundEntries) {
+        if (scheduledKeys.has(entry.authorKey)) continue;
+        scheduledKeys.add(entry.authorKey);
+        scheduled.push({ author: entry.author, authorKey: entry.authorKey });
+        if (scheduled.length >= MAX_FINDINGS_REPLY_PERMISSION_LOOKUPS) break;
+      }
     }
 
     for (const { author, authorKey } of scheduled) {
